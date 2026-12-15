@@ -159,7 +159,9 @@ async def reserve_wallet_order(
 
     An exit larger than the last snapshot shows is counted as new exposure here,
     because that snapshot may predate the fill it wants to close. The send claim
-    repeats the check on a fresh snapshot.
+    repeats the check on a fresh snapshot. While latched, the reservation
+    and the command commit with the episode that admitted this reduction.
+    Its sweep can then distinguish the order from earlier in-flight sends.
 
     Args:
         repository: Market and instrument evidence for EUR valuation.
@@ -170,12 +172,16 @@ async def reserve_wallet_order(
     """
     reservations = await store.reservations()
     request = WalletSendRequest(client_id, terms)
+    episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
+    intent = terms.document()
+    if episode is not None:
+        intent["halt_episode_id"] = episode
     upper_eur = await _require_exposure(repository, store, request, evidence, reservations.values())
     store.session.add(
         LiveWalletReservation(
             wallet_id=store.wallet_id,
             client_id=client_id,
-            intent=terms.document(),
+            intent=intent,
             upper_eur=str(upper_eur),
         )
     )

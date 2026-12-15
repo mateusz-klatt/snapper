@@ -1709,9 +1709,18 @@ configured database.
     what remains unknown, even if the venue is unreachable. Wallet owners see
     their wallets. Reset permission holders see all available details.
 
-Orders created up to 60 seconds after the latch are swept too. This covers
-orders that were in flight and clocks that differ. It can cancel a closing
-order placed in that minute, so place it again afterwards.
+A Kraken close can be placed immediately. When the wallet reserves a proven
+reduction under the latch, it records the episode in the same transaction.
+The sweep leaves that order alone for this episode only. The send claim
+checks the proof again. An earlier order, including a protective order, stays
+a target even if its host clock was fast. A later stop after reset covers
+orders admitted during the previous episode.
+
+For a missing acknowledgement, the sweep holds the cancel until the command,
+the order projection, a venue event or the open-order scan identifies the
+venue order. Check the wallet, venue, instrument and order identifiers if a
+cancel stays pending. Conflicting evidence needs reconciliation. An inventory
+scan cannot authorize a new venue-only cancel after its episode ends.
 
 **The stop never closes a position, and it cancels protective orders.** Resting
 stop-loss, take-profit and reduce-only orders are included in the sweep.
@@ -1749,6 +1758,13 @@ A Kraken spot order passes a set latch only when durable evidence proves all of 
     side, fits inside the position
 - the position already contains every stored fill
 
+A sibling sale can debit both the execution size and a base-asset fee.
+Until the fee currency and amount are known, the proof reserves up to twice
+the outstanding size, since a fee booked in base must be smaller than the
+fill. This can delay a second sale. The position includes booked fees, and
+only gross executions settle a reported venue fill. A later unrelated fill
+does not release that claim.
+
 Trading mode still applies, and so do the caps as described under
 [Live caps and closing orders](#live-caps-and-closing-orders).
 
@@ -1760,7 +1776,9 @@ Trading mode still applies, and so do the caps as described under
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
 
 An empty latch table reads as unavailable, never as released. Migration 0083
-creates the released row. A stop repairs a missing or damaged latch.
+seeds a release only when creating the table. Replaying the migration
+preserves a missing current row. A stop repairs it into a latched episode.
+Downgrade requires exactly one current row in the released state.
 
 ### Releasing the latch
 

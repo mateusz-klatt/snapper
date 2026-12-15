@@ -16,6 +16,7 @@ from sqlalchemy import update
 
 from snapper.application.trade import live_halt_protection
 from snapper.application.trade import live_halt_sweep
+from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import latch_live_halt
@@ -34,6 +35,7 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import where_current_revision
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.application.trade.test_live_halt_venue import _venue
 from tests.helpers.live_halt import HALT_MARKET
@@ -69,7 +71,9 @@ async def _cancels(repository: SQLAlchemyRepository) -> list[TradeCommand]:
     async with repository.session() as session:
         rows = await session.scalars(
             select(TradeCommand)
-            .where(TradeCommand.command_type == "cancel", TradeCommand.known_to > datetime.now(UTC))
+            .where(
+                TradeCommand.command_type == "cancel", where_current_revision(TradeCommand.known_to)
+            )
             .order_by(TradeCommand.created_at, TradeCommand.id)
         )
         return list(rows.all())
@@ -366,14 +370,14 @@ async def test_background_sweep_finishes_a_stop_that_never_swept(
     assert {row.client_order_id for row in await _cancels(halt_repo)} == {"resting", "revived"}
 
 
-async def test_order_admitted_under_the_latch_is_left_alone(
+async def test_order_without_episode_proof_remains_a_target(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
-    """Keep a proven reduction that was admitted while the latch was set.
+    """A recent timestamp alone cannot prove admission under this stop.
 
     Given: A stop from two minutes ago.
-    When: An order created now is working and the sweep repeats.
-    Then: It gets no cancel.
+    When: An order appears without a reservation proving episode admission.
+    Then: The sweep requests its cancellation.
     """
     async with halt_repo.session() as session:
         await latch_live_halt(session, "Stop", SYSTEM_ACTOR)
@@ -383,9 +387,8 @@ async def test_order_admitted_under_the_latch_is_left_alone(
             .values(latched_at=datetime.now(UTC) - timedelta(minutes=2))
         )
         await session.commit()
-    await add_rows(halt_repo, halt_order("reduction", age=timedelta(0)))
-    assert (await stop(halt_repo)).results == ()
-    assert await _cancels(halt_repo) == []
+    await add_rows(halt_repo, halt_order("unproven", age=timedelta(0)))
+    assert [row.client_order_id for row in (await stop(halt_repo)).results] == ["unproven"]
 
 
 async def test_lost_ack_on_a_created_row_is_cancelled_when_the_venue_id_arrives(
@@ -587,3 +590,61 @@ def test_cancel_attempt_parser_refuses_malformed_keys(key: str | None) -> None:
     Then: There is none.
     """
     assert live_halt_cancel_attempt(key) is None
+
+
+async def test_skewed_order_is_still_swept(halt_repo: SQLAlchemyRepository) -> None:
+    """Cover pre-stop orders from a fast host.
+
+    Given: A committed order dated ten minutes ahead.
+    When: A stop commits on this worker.
+    Then: The command is a sweep target and prevents an implicit reset.
+    """
+    replay = halt_order("replay", status="created")
+    replay.origin = "replay"
+    await add_rows(halt_repo, halt_order("ahead", age=-timedelta(minutes=10)), replay)
+    report = await stop(halt_repo)
+    assert [row.client_order_id for row in report.results] == ["ahead"]
+    assert [row.client_order_id for row in (await _status(halt_repo)).results] == ["ahead"]
+    assert report.state.episode_id
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        with pytest.raises(LiveHaltRequestError, match="unresolved"):
+            await reset_live_halt(
+                session, "review", OWNER_ACTOR, episode_id=report.state.episode_id
+            )
+
+
+@pytest.mark.parametrize(
+    "wrong", ["wallet_public_id", "exchange", "instrument", "mode", "command_public_id"]
+)
+async def test_foreign_ack_never_releases_held_cancel(
+    halt_repo: SQLAlchemyRepository, wrong: str
+) -> None:
+    """Resolve held cancels only with evidence for their exact target.
+
+    Given: A client id reused outside the target's execution scope.
+    When: A foreign acknowledgement arrives, then the correct one.
+    Then: Only the correct id can be dispatched.
+    """
+    target = halt_order("shared", status="created")
+    await add_rows(halt_repo, target)
+    await stop(halt_repo)
+    foreign = halt_event("shared", event_type="order_accepted")
+    foreign.exchange_order_id = "foreign"
+    setattr(
+        foreign,
+        wrong,
+        {"exchange": "kraken_futures", "instrument": "ETH-USD", "mode": "paper"}.get(
+            wrong, str(uuid7())
+        ),
+    )
+    await add_rows(halt_repo, foreign)
+    sweeper = LiveHaltSweeper(halt_repo)
+    await sweeper.run_once()
+    assert (await _cancels(halt_repo))[0].status == "awaiting_target"
+    own = halt_event("shared", event_type="order_accepted")
+    own.command_public_id = target.public_id
+    own.exchange_order_id = "own"
+    await add_rows(halt_repo, own)
+    await sweeper.run_once()
+    assert (await _cancels(halt_repo))[0].exchange_order_id == "own"

@@ -10,9 +10,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from itertools import groupby
 from typing import Final
 
+from sqlalchemy import String
 from sqlalchemy import and_
+from sqlalchemy import cast
 from sqlalchemy import func
 from sqlalchemy import or_
 from sqlalchemy import select
@@ -32,12 +35,16 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Instrument
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import Order
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.models import is_open_ended_version
-from snapper.data.repository import where_open_version
+from snapper.data.repository import where_current_revision
+from snapper.data.repository_types import TradeCommandRow
 
 ORDER_COMMAND_TYPES: Final[tuple[str, ...]] = ("create", "submit")
 """Command types that place an order. Cancels and replaces reuse its client id."""
@@ -59,15 +66,6 @@ _REFUSED_COMMAND_STATUSES: Final[frozenset[str]] = frozenset(
 
 SETTLEMENT_WINDOW: Final[timedelta] = timedelta(minutes=15)
 """How long an ended order may still owe a fill row the venue gave no total for."""
-
-SWEEP_GRACE: Final[timedelta] = timedelta(seconds=60)
-"""Slack after the latch time in which a new order may still predate the stop.
-
-A latch becomes visible when its transaction commits, and clocks differ
-between hosts. An order created inside the slack may have been admitted
-before the stop was visible, so the sweep cancels it, even when it would
-only have reduced a position.
-"""
 
 _FILL_EVENT: Final[str] = "fill_observed"
 _TERMINAL_EVENT: Final[str] = "order_terminal"
@@ -137,7 +135,7 @@ async def open_latch_versions(session: AsyncSession) -> Sequence[LiveHaltLatch]:
     """
     rows = await session.scalars(
         select(LiveHaltLatch).where(
-            LiveHaltLatch.scope == LIVE_HALT_SCOPE, where_open_version(LiveHaltLatch)
+            LiveHaltLatch.scope == LIVE_HALT_SCOPE, where_current_revision(LiveHaltLatch.known_to)
         )
     )
     return rows.all()
@@ -159,7 +157,7 @@ async def latched_episodes(session: AsyncSession, since: datetime) -> list[Latch
         .where(
             LiveHaltLatch.scope == LIVE_HALT_SCOPE,
             LiveHaltLatch.state == LIVE_HALT_STATE_LATCHED,
-            or_(LiveHaltLatch.latched_at >= since, where_open_version(LiveHaltLatch)),
+            or_(LiveHaltLatch.latched_at >= since, where_current_revision(LiveHaltLatch.known_to)),
         )
         .order_by(LiveHaltLatch.id)
     )
@@ -211,10 +209,10 @@ async def instrument_identity(
                 Symbol,
                 and_(
                     Instrument.symbol_public_id == Symbol.public_id,
-                    where_open_version(Symbol),
+                    where_current_revision(Symbol.known_to),
                 ),
             )
-            .where(*filters, where_open_version(Instrument))
+            .where(*filters, where_current_revision(Instrument.known_to))
         )
     ).all()
     if len(rows) != 1:
@@ -246,7 +244,7 @@ async def live_position_quantity(
                 Position.wallet_public_id == wallet_public_id,
                 Position.instrument_public_id == instrument_public_id,
                 Position.mode == "live",
-                where_open_version(Position),
+                where_current_revision(Position.known_to),
             )
         )
     ).all()
@@ -270,7 +268,7 @@ def _live_fills(wallet_public_id: str, market: tuple[str, str]) -> tuple[ColumnE
         VenueEvent.instrument == native_instrument,
         VenueEvent.mode == "live",
         VenueEvent.event_type == _FILL_EVENT,
-        where_open_version(VenueEvent),
+        where_current_revision(VenueEvent.known_to),
     )
 
 
@@ -357,11 +355,10 @@ def _order_commands(
     """Match the open version of every order command of one wallet on one market."""
     exchange, native_instrument = market
     return (
+        *_live_order_filters(),
         TradeCommand.wallet_public_id == wallet_public_id,
         TradeCommand.exchange == exchange,
         TradeCommand.instrument == native_instrument,
-        TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
-        where_open_version(TradeCommand),
     )
 
 
@@ -370,11 +367,11 @@ async def committed_same_side_quantity(
 ) -> Decimal:
     """Sum what every other order on the same side may still take from the position.
 
-    A non-terminal order counts at its full quantity, even when part of it is
-    already filled. An order that ended inside the settlement window, or that
-    the venue reported filled after the position's last consumed event, or
-    a cancelled order with a positive terminal total, counts
-    for the part of its fill that no durable fill row explains yet.
+    A working order claims its unbooked size. Positive terminal totals remain
+    outstanding until matched by gross executions, even when an unrelated
+    fill advances the watermark. For an unsettled sale the fee currency is
+    unknown. Booking debits less than one additional fill size in base, so
+    reserve that upper bound until the actual fee reaches the position.
 
     Args:
         session: Caller-owned session.
@@ -384,66 +381,59 @@ async def committed_same_side_quantity(
     Returns:
         The total quantity claimed by the sibling orders.
     """
+    same_order = (
+        VenueEvent.client_order_id == TradeCommand.client_order_id,
+        VenueEvent.wallet_public_id == TradeCommand.wallet_public_id,
+        VenueEvent.exchange == TradeCommand.exchange,
+        VenueEvent.instrument == TradeCommand.instrument,
+        VenueEvent.mode == "live",
+        where_current_revision(VenueEvent.known_to),
+    )
     reported_filled = (
         select(VenueEvent.id)
-        .where(
-            VenueEvent.client_order_id == TradeCommand.client_order_id,
-            VenueEvent.wallet_public_id == scope.wallet_public_id,
-            VenueEvent.event_type == _TERMINAL_EVENT,
-            or_(
-                and_(
-                    TradeCommand.status == TradeCommandStatusEnum.FILLED.value,
-                    VenueEvent.id > scope.consumed_event_id,
-                ),
-                and_(
-                    TradeCommand.status == TradeCommandStatusEnum.CANCELLED.value,
-                    VenueEvent.cum_fill_size > 0,
-                ),
-            ),
-            where_open_version(VenueEvent),
-        )
+        .where(*same_order, VenueEvent.event_type == _TERMINAL_EVENT, VenueEvent.cum_fill_size > 0)
+        .correlate(TradeCommand)
         .exists()
     )
-    query = select(TradeCommand).where(
-        *_order_commands(scope.wallet_public_id, scope.market),
-        TradeCommand.side == scope.side,
-        or_(
-            TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
-            TradeCommand.timestamp >= now - SETTLEMENT_WINDOW,
-            reported_filled,
-        ),
+    query = (
+        select(TradeCommand, VenueEvent)
+        .outerjoin(
+            VenueEvent,
+            and_(
+                *same_order,
+                VenueEvent.event_type.in_(_SETTLEMENT_EVENTS),
+                or_(VenueEvent.event_type != _FILL_EVENT, VenueEvent.id <= scope.consumed_event_id),
+            ),
+        )
+        .where(
+            *_order_commands(scope.wallet_public_id, scope.market),
+            TradeCommand.side == scope.side,
+            or_(
+                TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
+                TradeCommand.status == TradeCommandStatusEnum.FILLED.value,
+                TradeCommand.timestamp >= now - SETTLEMENT_WINDOW,
+                reported_filled,
+            ),
+        )
+        .order_by(TradeCommand.id)
     )
     if scope.exclude_client_order_id:
         query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
     total = Decimal(0)
-    for command in (await session.scalars(query)).all():
-        if command.status in TERMINAL_COMMAND_STATUSES:
-            total += await _unsettled_quantity(session, command)
-        else:
-            total += Decimal(str(command.quantity))
-    return total
+    rows = await session.execute(query)
+    for command, group in groupby(rows, key=lambda row: row[0]):
+        events = [event for _, event in group if event is not None]
+        total += _unsettled_quantity(command, events)
+    return total * 2 if scope.side == "sell" else total
 
 
-async def _unsettled_quantity(session: AsyncSession, command: TradeCommand) -> Decimal:
-    """Return the part of an ended order's fill that has no durable fill row yet.
+def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> Decimal:
+    """Subtract only projected gross executions from the possible gross fill.
 
-    The venue's final cumulative fill is exact when its terminal event
-    carries one. Without it the whole quantity may have filled. A refused
-    order counts only when the venue may have seen it. Both the terminal
-    total and the recorded executions are gross. Their difference is the
-    outstanding execution size. Only the position fold books fees, so a
-    base fee cannot explain a missing execution or claim inventory twice.
+    A working order may fill completely. An ended order can release the
+    unfilled part if the venue gave a final total. Fees already debited by
+    the projection never settle a missing execution.
     """
-    events = (
-        await session.scalars(
-            select(VenueEvent).where(
-                VenueEvent.client_order_id == command.client_order_id,
-                VenueEvent.wallet_public_id == command.wallet_public_id,
-                VenueEvent.event_type.in_(_SETTLEMENT_EVENTS),
-                where_open_version(VenueEvent),
-            )
-        )
-    ).all()
     if command.status in _REFUSED_COMMAND_STATUSES and not events:
         return Decimal(0)
     recorded_gross = sum(
@@ -454,42 +444,193 @@ async def _unsettled_quantity(session: AsyncSession, command: TradeCommand) -> D
         for e in events
         if e.event_type == _TERMINAL_EVENT and e.cum_fill_size is not None
     ]
-    expected = max(reported) if reported else Decimal(str(command.quantity))
+    expected = Decimal(str(command.quantity))
+    if reported and command.status in TERMINAL_COMMAND_STATUSES:
+        expected = max(reported)
     missing = expected - recorded_gross
     return (
         missing if missing > 0 and not within_close_noise(recorded_gross, expected) else Decimal(0)
     )
 
 
-async def working_live_orders(
-    session: AsyncSession, latched_at: datetime
-) -> Sequence[TradeCommand]:
-    """Load every pre-stop order command that may reach or rest at a live venue.
+def _live_order_filters() -> tuple[ColumnElement[bool], ...]:
+    """Select current live order intents, excluding replay and cancel commands."""
+    return (
+        TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
+        TradeCommand.exchange != ExchangeEnum.PAPER.value,
+        TradeCommand.mode == "live",
+        TradeCommand.origin == "live",
+        where_current_revision(TradeCommand.known_to),
+    )
 
-    ``created`` counts, because the outbox publishes a command before it marks
-    it dispatched. An order created after :data:`SWEEP_GRACE` is not a target:
-    the executor saw the latch and refused it unless it is a proven reduction.
+
+def _venue_order_id() -> ColumnElement[str | None]:
+    """Recover a wallet acknowledgement before the trade projection catches up."""
+    accepted = (
+        select(LiveWalletReservationFact.detail["exchange_id"].as_string())
+        .where(
+            TradeCommand.exchange == ExchangeEnum.KRAKEN.value,
+            LiveWalletReservationFact.wallet_id == cast(TradeCommand.wallet_public_id, String),
+            LiveWalletReservationFact.client_id == TradeCommand.client_order_id,
+            LiveWalletReservationFact.fact == "accepted",
+        )
+        .correlate(TradeCommand)
+        .scalar_subquery()
+    )
+    return func.coalesce(func.nullif(TradeCommand.exchange_order_id, ""), accepted)
+
+
+async def inventory_command(
+    session: AsyncSession,
+    wallet: str,
+    market: tuple[str, str],
+    venue_id: str,
+    client_id: str | None,
+) -> TradeCommand | None:
+    """Identify a venue order without trusting a client id from another wallet.
+
+    Args:
+        session: Reader transaction.
+        wallet: Wallet whose open orders were read.
+        market: Exchange and native instrument.
+        venue_id: Order identifier from the open inventory.
+        client_id: Optional venue client identifier.
+
+    Returns:
+        The command with that venue id, falling back only to a local order
+        whose venue id is still unknown.
+    """
+    exchange, instrument = market
+    known_id = _venue_order_id()
+    local = TradeCommand.wallet_public_id == wallet
+    return await session.scalar(
+        select(TradeCommand)
+        .where(
+            *_live_order_filters(),
+            TradeCommand.exchange == exchange,
+            TradeCommand.instrument == instrument,
+            or_(
+                known_id == venue_id,
+                and_(
+                    known_id.is_(None),
+                    local,
+                    or_(
+                        TradeCommand.client_order_id == client_id,
+                        TradeCommand.venue_client_id == client_id,
+                    ),
+                ),
+            ),
+        )
+        .order_by(
+            known_id.is_not(None).desc(),
+            local.desc(),
+            TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES).desc(),
+        )
+        .limit(1)
+    )
+
+
+def _admitted_in_episode(episode_id: str) -> ColumnElement[bool]:
+    """Match only the immutable Kraken reservation proven under this stop.
+
+    Args:
+        episode_id: Active stop identity.
+
+    Returns:
+        A correlated predicate on the wallet-scoped client order identity.
+    """
+    return (
+        select(LiveWalletReservation.client_id)
+        .where(
+            TradeCommand.exchange == ExchangeEnum.KRAKEN.value,
+            LiveWalletReservation.wallet_id == cast(TradeCommand.wallet_public_id, String),
+            LiveWalletReservation.client_id == TradeCommand.client_order_id,
+            LiveWalletReservation.intent["halt_episode_id"].as_string() == episode_id,
+        )
+        .exists()
+    )
+
+
+async def working_live_orders(session: AsyncSession, episode_id: str) -> Sequence[TradeCommand]:
+    """Find every working order except reductions admitted by this stop.
+
+    The outbox can publish a created command before marking it dispatched.
+    Neither the originating host's clock nor the time of a later revision
+    establishes which side of the stop admitted the order.
 
     Args:
         session: Caller-owned session.
-        latched_at: Start of the latch episode.
+        episode_id: Active stop identity.
 
     Returns:
-        Open versions of live order commands that are not terminal, oldest first.
+        Open versions of working live commands, oldest first.
     """
     rows = await session.scalars(
         select(TradeCommand)
         .where(
-            TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
-            TradeCommand.exchange != ExchangeEnum.PAPER.value,
-            TradeCommand.mode == "live",
+            *_live_order_filters(),
             TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
-            TradeCommand.created_at <= latched_at + SWEEP_GRACE,
-            where_open_version(TradeCommand),
+            ~_admitted_in_episode(episode_id),
         )
         .order_by(TradeCommand.created_at, TradeCommand.id)
     )
     return rows.all()
+
+
+async def halt_target_id(session: AsyncSession, cancel: TradeCommandRow) -> str | None:
+    """Resolve a held sweep cancel only from its own execution scope.
+
+    Args:
+        session: Reader transaction.
+        cancel: A held halt cancel linked to the original command.
+
+    Returns:
+        The unique venue id across the command, projection and fill or ack evidence.
+
+    Raises:
+        MultipleResultsFound: When the sources disagree. Leave the cancel held.
+    """
+    wallet, client = cancel["wallet_public_id"], cancel["client_order_id"]
+    exchange, instrument = cancel["exchange"], cancel["instrument"]
+    target = cancel["supersedes_command_id"]
+    venue_id = _venue_order_id()
+    command = select(venue_id).where(
+        *_live_order_filters(),
+        TradeCommand.public_id == target,
+        TradeCommand.wallet_public_id == wallet,
+        TradeCommand.client_order_id == client,
+        TradeCommand.exchange == exchange,
+        TradeCommand.instrument == instrument,
+        venue_id != "",
+    )
+    events = select(VenueEvent.exchange_order_id).where(
+        VenueEvent.wallet_public_id == wallet,
+        VenueEvent.client_order_id == client,
+        VenueEvent.exchange == exchange,
+        VenueEvent.instrument == instrument,
+        VenueEvent.mode == "live",
+        VenueEvent.event_type.in_(("order_accepted", _FILL_EVENT)),
+        or_(VenueEvent.command_public_id.is_(None), VenueEvent.command_public_id == target),
+        VenueEvent.exchange_order_id != "",
+        where_current_revision(VenueEvent.known_to),
+    )
+    orders = (
+        select(Order.exchange_order_id)
+        .join(Instrument, Instrument.public_id == Order.instrument_public_id)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .where(
+            Order.wallet_public_id == wallet,
+            Order.client_order_id == client,
+            Order.mode == "live",
+            Order.exchange_order_id != "",
+            Instrument.exchange == exchange,
+            Symbol.native_symbol == instrument,
+            where_current_revision(Order.known_to),
+            where_current_revision(Instrument.known_to),
+            where_current_revision(Symbol.known_to),
+        )
+    )
+    return (await session.scalars(command.union(events, orders))).one_or_none()
 
 
 async def latch_cancel_commands(session: AsyncSession, episode_id: str) -> Sequence[TradeCommand]:
@@ -508,7 +649,7 @@ async def latch_cancel_commands(session: AsyncSession, episode_id: str) -> Seque
         .where(
             TradeCommand.command_type == "cancel",
             TradeCommand.idempotency_key.startswith(prefix, autoescape=True),
-            where_open_version(TradeCommand),
+            where_current_revision(TradeCommand.known_to),
         )
         .order_by(TradeCommand.created_at, TradeCommand.id)
     )
@@ -533,10 +674,10 @@ async def stopped_by_live_halt(session: AsyncSession, command_public_ids: Sequen
     prefix = f"{LIVE_HALT_CANCEL_KEY_PREFIX}:"
     related = select(TradeCommand.public_id).where(
         or_(TradeCommand.public_id.in_(ids), TradeCommand.supersedes_command_id.in_(ids)),
-        where_open_version(TradeCommand),
+        where_current_revision(TradeCommand.known_to),
     )
     evidence = select(TradeCommand.id).where(
-        where_open_version(TradeCommand),
+        where_current_revision(TradeCommand.known_to),
         or_(
             and_(
                 TradeCommand.command_type == "cancel",

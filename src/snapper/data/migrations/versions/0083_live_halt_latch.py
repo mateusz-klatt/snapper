@@ -16,11 +16,6 @@ from uuid import uuid7
 import sqlalchemy as sa
 from alembic import op
 
-from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
-from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
-from snapper.data.models import KNOWN_TO_MAX
-from snapper.data.models import Setting
-
 revision: str = "0083"
 down_revision: str | None = "0082"
 branch_labels: str | Sequence[str] | None = None
@@ -35,6 +30,7 @@ _TIMESTAMP = sa.DateTime(timezone=True)
 
 def upgrade() -> None:
     """Create the latch table and its active-row indexes, then seed ``released``."""
+    installed = sa.inspect(op.get_bind()).has_table(_TABLE)
     op.create_table(
         _TABLE,
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
@@ -84,7 +80,8 @@ def upgrade() -> None:
         postgresql_where=sa.text("client_public_id IS NOT NULL"),
         if_not_exists=True,
     )
-    _seed_released()
+    if not installed:
+        _seed_released()
     _seed_cap_exemption()
 
 
@@ -112,11 +109,9 @@ def _active(bind: sa.Connection) -> sa.TextClause:
 
 
 def _seed_released() -> None:
-    """Insert the released row unless an open version already exists."""
+    """Seed only a newly created table. A missing current row is a fault."""
     bind = op.get_bind()
     latches = _latches()
-    if bind.scalar(sa.select(latches.c.state).where(_active(bind)).limit(1)) is not None:
-        return
     bind.execute(
         sa.insert(latches).values(
             public_id=str(uuid7()),
@@ -134,22 +129,20 @@ def _seed_released() -> None:
 
 
 def downgrade() -> None:
-    """Drop the latch table unless its active version is latched.
+    """Require one explicit, current release while excluding concurrent stops.
 
     Raises:
-        RuntimeError: When the live halt latch is currently set.
+        RuntimeError: When the current latch is missing, ambiguous or set.
     """
     latches = _latches()
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
         bind.execute(sa.text("LOCK TABLE live_halt_latches IN ACCESS EXCLUSIVE MODE"))
-    latched = bind.scalar(
-        sa.select(sa.func.count())
-        .select_from(latches)
-        .where(latches.c.state == "latched", _active(bind))
-    )
-    if latched:
-        raise RuntimeError("Cannot downgrade while the live halt latch is set")
+    else:
+        bind.execute(sa.text("UPDATE live_halt_latches SET state = state WHERE 0 = 1"))
+    states = bind.scalars(sa.select(latches.c.state).where(_active(bind))).all()
+    if states != ["released"]:
+        raise RuntimeError("Cannot downgrade without a single released live halt latch")
     op.drop_index("uq_live_halt_latches_scope", table_name=_TABLE)
     op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE)
     op.drop_table(_TABLE)
@@ -159,17 +152,32 @@ def downgrade() -> None:
 def _seed_cap_exemption() -> None:
     """Seed the fail-closed policy while retaining an existing policy and its history."""
     bind = op.get_bind()
-    key = LIVE_CAP_REDUCTION_EXEMPTION
-    if bind.scalar(sa.select(Setting.id).where(Setting.key == key).limit(1)) is None:
+    key = "live_cap_reduction_exemption_enabled"
+    settings = sa.table(
+        "settings",
+        sa.column("key"),
+        sa.column("value"),
+        sa.column("category"),
+        sa.column("description"),
+        sa.column("is_encrypted"),
+        sa.column("public_id", _UUID),
+        sa.column("session_id", _UUID),
+        sa.column("sequence_id"),
+        sa.column("timestamp", _TIMESTAMP),
+        sa.column("known_to", _TIMESTAMP),
+    )
+    if bind.scalar(sa.select(settings.c.key).where(settings.c.key == key).limit(1)) is None:
         bind.execute(
-            sa.insert(Setting).values(
+            sa.insert(settings).values(
                 key=key,
                 value="false",
                 category="risk",
-                description=LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
+                description="Allow proven position reductions to exceed live size caps.",
+                is_encrypted=False,
+                public_id=str(uuid7()),
                 session_id=str(uuid7()),
                 sequence_id=1,
                 timestamp=datetime.now(UTC),
-                known_to=KNOWN_TO_MAX,
+                known_to=datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC),
             )
         )

@@ -18,21 +18,25 @@ from typing import Final
 
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade.cancel_target import CancelHydrationStamp
+from snapper.application.trade.cancel_target import hydrate_awaiting_target_cancel
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt import read_live_halt
+from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data.live_halt_store import SWEEP_GRACE
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.live_halt_store import inventory_command
 from snapper.data.live_halt_store import latch_cancel_commands
 from snapper.data.models import Control
+from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
@@ -102,9 +106,7 @@ class LiveHaltVenueGuard:
             state = await read_live_halt(session)
         if state.latched and state.latched_at is not None and state.episode_id is not None:
             for order in await self.client.get_orders(status=ExchangeOrderStatusEnum.OPEN):
-                await self._enforce_order(
-                    order, state, state.episode_id, state.latched_at + SWEEP_GRACE
-                )
+                await self._enforce_order(order, state, state.episode_id)
 
             await self._record_inventory(state.episode_id)
 
@@ -134,41 +136,50 @@ class LiveHaltVenueGuard:
                 await session.commit()
 
     async def _enforce_order(
-        self, order: ExchangeOrderSnapshot, state: LiveHaltState, episode_id: str, cutoff: datetime
+        self, order: ExchangeOrderSnapshot, state: LiveHaltState, episode_id: str
     ) -> None:
         """Leave admitted orders, judge swept ones, and cancel the rest."""
-        command: TradeCommandRow | None = None
-        if order.client_order_id:
-            command = await self.repository.get_active_create_command_by_client_order_id(
-                order.client_order_id, self.exchange
-            )
-        if command is not None and command["wallet_public_id"] != self.wallet_public_id:
-            return
-        if command is None or command["status"] in TERMINAL_COMMAND_STATUSES:
-            await self._cancel_unclaimed(order, state, command)
-        elif command["created_at"] <= cutoff:
-            await self._settle_unknown_cancels(command["public_id"], episode_id)
-
-    async def _settle_unknown_cancels(self, target_public_id: str, episode_id: str) -> None:
-        """Fail a sent cancel whose order the venue still lists as open."""
         async with self.repository.session() as session:
-            stale = [
-                cancel.public_id
-                for cancel in await latch_cancel_commands(session, episode_id)
-                if cancel.supersedes_command_id == target_public_id
-                and cancel.status in _SENT_CANCEL_STATUSES
-                and datetime.now(UTC) - cancel.timestamp > UNKNOWN_CANCEL_AGE
-            ]
-        for public_id in stale:
+            command = await inventory_command(
+                session,
+                self.wallet_public_id,
+                (self.exchange, order.symbol),
+                order.id,
+                order.client_order_id,
+            )
+        if command is not None and command.wallet_public_id != self.wallet_public_id:
+            return
+        if command is None or command.status in TERMINAL_COMMAND_STATUSES:
+            await self._cancel_unclaimed(order, state, command)
+            return
+        async with self.repository.session() as session:
+            cancels = await latch_cancel_commands(session, episode_id)
+        for cancel in cancels:
+            if cancel.supersedes_command_id == command.public_id:
+                await self._reconcile_cancel(cancel, order.id)
+
+    async def _reconcile_cancel(self, cancel: TradeCommand, venue_id: str) -> None:
+        """Recover missing acknowledgements and retry stale sends for a still-open order."""
+        now = datetime.now(UTC)
+        if cancel.status == TradeCommandStatusEnum.AWAITING_TARGET:
+            await hydrate_awaiting_target_cancel(
+                self.repository,
+                SQLAlchemyRepository._trade_command_to_row(cancel),
+                venue_id,
+                CancelHydrationStamp(
+                    now, self.tracker.session_id, self.tracker.next_sequence("live_halt.hydrate")
+                ),
+            )
+        elif cancel.status in _SENT_CANCEL_STATUSES and now - cancel.timestamp > UNKNOWN_CANCEL_AGE:
             await fail_cancel_command(
                 self.repository,
-                public_id,
+                cancel.public_id,
                 "venue still lists the order as open after the cancel",
                 self.tracker,
             )
 
     async def _cancel_unclaimed(
-        self, order: ExchangeOrderSnapshot, state: LiveHaltState, command: TradeCommandRow | None
+        self, order: ExchangeOrderSnapshot, state: LiveHaltState, command: TradeCommand | None
     ) -> None:
         """Cancel an open order without a working command and audit the answer."""
         document: JsonObject = {
@@ -179,13 +190,18 @@ class LiveHaltVenueGuard:
             "client_order_id": order.client_order_id,
             "wallet_public_id": self.wallet_public_id,
             "order_type": str(order.type),
-            "reduce_only": order.reduce_only or bool(command and command["reduce_only"]),
+            "reduce_only": order.reduce_only or bool(command and command.reduce_only),
             "venue_status": None,
         }
-        try:
-            await self._record_target("live-halt-venue-target", document)
-        except Exception as exc:
-            logger.error("Live halt could not record pending cancel: {}", type(exc).__name__)
+        async with self.repository.session() as session:
+            await reserve_live_halt_write(session)
+            current = await read_live_halt(session)
+            if not current.latched or current.episode_id != state.episode_id:
+                return
+            try:
+                await self._record_target(session, "live-halt-venue-target", document)
+            except Exception as exc:
+                logger.error("Live halt could not record pending cancel: {}", type(exc).__name__)
         error: str | None = None
         answer: str | None = None
         try:
@@ -199,13 +215,17 @@ class LiveHaltVenueGuard:
             order.id,
             error or answer,
         )
-        await self._record_target(
-            "live-halt-venue-cancel", {**document, "venue_status": answer, "error": error}
-        )
+        async with self.repository.session() as session:
+            await self._record_target(
+                session,
+                "live-halt-venue-cancel",
+                {**document, "venue_status": answer, "error": error},
+            )
 
-    async def _record_target(self, message_type: str, document: JsonObject) -> None:
+    async def _record_target(
+        self, session: AsyncSession, message_type: str, document: JsonObject
+    ) -> None:
         """Make venue-only targets visible to reset even while the cancel is on the wire."""
         write = HaltWrite(_GUARD, datetime.now(UTC), self.tracker)
-        async with self.repository.session() as session:
-            audit_live_halt(session, message_type, document, write)
-            await session.commit()
+        audit_live_halt(session, message_type, document, write)
+        await session.commit()
