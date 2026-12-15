@@ -357,9 +357,9 @@ class KrakenWalletAdmission:
 
         At most one filled reservation closes, the one Kraken reported first
         among those whose positions agree. The others need further pairs. An
-        order without a fill needs no pair and is not limited. No reservation
-        settles or closes while its durable fill events do not account for
-        Kraken's report, see :func:`_close_withheld`.
+        order without a fill also needs an agreeing pair and does not spend
+        it. A reservation settles or closes only when its durable fill
+        events account for Kraken's report, see :func:`_close_withheld`.
 
         Returns:
             Whether the snapshot closed a filled reservation and is spent.
