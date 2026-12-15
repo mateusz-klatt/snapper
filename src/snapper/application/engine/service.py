@@ -47,6 +47,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.partitioning import ShardOwnership
@@ -1415,6 +1416,8 @@ class TradingEngineService:
 
         For flip transitions, closing_proceeds estimates the cash freed by
         closing the existing position so the opening cap reflects post-close state.
+        A paper flip pays fees on both portions. Keep the existing sizing
+        reserve as a floor even when simulated fees are disabled.
 
         Args:
             opening_qty: Unsigned quantity for the new direction.
@@ -1425,13 +1428,17 @@ class TradingEngineService:
             Capped and rounded opening quantity (unsigned).
         """
         self._sync_portfolio_multiplier()
-        fee_rate = self.cfg.fee_bps / 10000.0
+        fee_rate = self.cfg.fee_bps / 10_000.0
         exposure = self.portfolio.notional_exposure(self.instrument, current_price)
         base_cash = (
             self.portfolio.cash - exposure
             if self.position_qty < 0
             else self.portfolio.cash + closing_proceeds
         )
+        if self.exchange == ExchangeEnum.PAPER:
+            paper_rate = get_bootstrap_settings().paper_fee_rate
+            base_cash -= closing_proceeds * paper_rate
+            fee_rate = max(fee_rate, paper_rate)
         reserve = max(0.01, base_cash * 1e-3)
         cash_avail = max(base_cash - reserve, 0.0)
         effective_cash = cash_avail / (1.0 + fee_rate)

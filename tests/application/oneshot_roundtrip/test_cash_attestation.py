@@ -21,7 +21,6 @@ from snapper.application.oneshot_roundtrip.cash_attestation import CashAttestati
 from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
 from snapper.application.oneshot_roundtrip.cash_attestation import cash_attested_at
 from snapper.application.oneshot_roundtrip.constants import BUY_CASH_BUFFER_RATE
-from snapper.application.oneshot_roundtrip.constants import BUY_FEE_RATE
 from snapper.application.oneshot_roundtrip.evidence import _flat_funded_balances
 from snapper.application.oneshot_roundtrip.evidence import cash_close_allowed
 from snapper.application.oneshot_roundtrip.evidence import claimed_buy_limit
@@ -392,7 +391,7 @@ def test_required_buy_quote_rejects_invalid_inputs_and_includes_limit_fee() -> N
     assert required_buy_quote(QUANTITY, None) is None
     assert required_buy_quote(QUANTITY, 0.0) is None
     assert required_buy_quote(QUANTITY, float("nan")) is None
-    expected = (QUANTITY * Decimal("80000.0")) * (Decimal(1) + BUY_FEE_RATE)
+    expected = QUANTITY * Decimal("80000.0") * Decimal("1.008")
     assert required_buy_quote(QUANTITY, 80_000.0) == expected
 
 
@@ -401,8 +400,9 @@ def test_required_buy_quote_rejects_invalid_inputs_and_includes_limit_fee() -> N
     [
         ("4.80", 80_000.0, False),
         ("4.8192", 80_000.0, False),
-        ("4.8672", 80_000.0, False),
-        ("4.867392", 80_000.0, True),
+        ("4.867392", 80_000.0, False),
+        ("4.886783", 80_000.0, False),
+        ("4.886784", 80_000.0, True),
         ("10.0", 80_000.0, True),
     ],
 )
@@ -471,7 +471,7 @@ def test_marketable_limit_requires_fresh_ask_and_respects_ceiling(
         assert quote <= Decimal(str(limit)) <= quote * (1 + BUY_CASH_BUFFER_RATE)
 
 
-async def _seed_tight_eur_balance(repo: SQLAlchemyRepository, free_eur: str = "4.867392") -> None:
+async def _seed_tight_eur_balance(repo: SQLAlchemyRepository, free_eur: str = "4.886784") -> None:
     """Set the fixture wallet balance to a tight EUR free amount."""
     async with repo.session() as session:
         account = await session.scalar(select(VenueAccountState))

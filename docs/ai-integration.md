@@ -757,12 +757,17 @@ instrument.
 
 Every `HeartbeatConsult` envelope also attempts to include a `macro`
 cross-asset snapshot built at consult time from complete persisted 1m
-`kraken_equities` candles. `macro_contract_symbol` selects the quarterly
-CME equity-index contract and defaults to `MNQU6-CME` (the September 2026
-Micro Nasdaq-100 future); rotate this parameter as part of the operator's
-quarterly contract-roll runbook. `macro_stale_after_minutes` defaults to
-`10.0`. The snapshot carries `symbol`, `as_of`, server-computed
-`age_minutes`, `session`, `change_1h_pct`,
+`kraken_equities` candles. `macro_contract_symbol` defaults to the product
+root `MNQ` (Micro Nasdaq-100 future). A product root needs no quarterly
+action: the strategy reads the two nearest quarterly contracts and uses the
+nearer one until its newest candle lags the next contract by more than
+`macro_stale_after_minutes` (default `10.0`) or it expires (third Friday,
+08:30 in Chicago). A full symbol such as `MNQH7-CME` pins one contract and
+never rolls. The macro section is omitted when the newest candle is too
+old: from before the last session while CME is closed, or from before the
+previous session while it is open. An expired contract therefore never
+reaches the reviewer. The snapshot carries `symbol`, `as_of` (the time of the newest
+candle, not of the consult), server-computed `age_minutes`, `session`, `change_1h_pct`,
 `change_since_session_open_pct`, and `realized_vol_24h_pct`. The change
 fields use the latest complete print against the print at least one hour
 earlier and the current CME session's opening price, while realized
