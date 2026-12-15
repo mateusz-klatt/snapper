@@ -238,7 +238,6 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
-from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import AllExchange
 from snapper.core.types import ExchangeEnum
@@ -1680,9 +1679,6 @@ the engine on its REJECTED publish, so a replayed frame arriving after
 the mode flips to ``enabled`` must NOT auto-place — the engine decides
 anew.
 """
-LATE_TERMINAL_PAYLOAD: Final = '{"after_terminal_projection":true}'
-"""Durable marker for an increased fill target received after order closure."""
-
 _ORDER_LIFECYCLE_EVENT_TYPES: tuple[str, ...] = (
     "order_accepted",
     "order_rejected",
@@ -6359,15 +6355,13 @@ class Repository(ABC):
         exchange: str | None,
         as_of: datetime,
         wallet_public_id: str = "",
-        *,
-        include_terminal_gaps: bool = False,
     ) -> list[OrderRow]:
-        """Retrieve working orders and optionally recent terminal fill gaps.
+        """Retrieve non-terminal orders for startup recovery.
 
         Returns orders with active status (open, pending, pending_new,
         new, partially_filled) for a given exchange (or all exchanges
-        when ``exchange`` is ``None``). Trader and executor startup also
-        request outstanding fills discovered after terminal projection.
+        when ``exchange`` is ``None``). Used exclusively by executor and
+        trader recovery, not by API endpoints.
 
         Args:
             exchange: Exchange name to filter by, or ``None`` to skip
@@ -6384,8 +6378,6 @@ class Repository(ABC):
                 ``pending_orders``. The legacy default ``""`` skips the
                 filter for backwards compatibility with the single-
                 wallet template path.
-            include_terminal_gaps: Include recent increases above the recorded
-                fill for trader and executor restart only.
 
         Returns:
             Active order dicts ordered by created_at ASC (chronological
@@ -17628,10 +17620,8 @@ class SQLAlchemyRepository(Repository):
         exchange: str | None,
         as_of: datetime,
         wallet_public_id: str = "",
-        *,
-        include_terminal_gaps: bool = False,
     ) -> list[OrderRow]:
-        """Retrieve working orders and optionally recent terminal fill gaps.
+        """Retrieve non-terminal orders for startup recovery.
 
         Clock-free: rows are selected by the current-version sentinel,
         never by a caller-clock temporal window — an order stamped by a
@@ -17639,33 +17629,10 @@ class SQLAlchemyRepository(Repository):
         order whose fills must route exactly, so hiding it behind
         ``where_active(..., as_of=now)`` would silently uninstall its
         pending route and let a later fill scope-route into a sibling
-        (the Phase-0 clock-skew bug class). Only the optional
-        supplemental terminal evidence is time bounded. It restores fill
-        correlation without representing the order as working to other readers.
+        (the Phase-0 clock-skew bug class). ``as_of`` is kept for
+        interface compatibility and deliberately unused.
         """
-        recoverable: ColumnElement[bool] = Order.status.in_(self._ACTIVE_ORDER_STATUSES)
-        if include_terminal_gaps:
-            increased = exists().where(
-                VenueEvent.known_to == KNOWN_TO_MAX,
-                VenueEvent.event_type == "order_terminal_quantity",
-                VenueEvent.payload_json == LATE_TERMINAL_PAYLOAD,
-                VenueEvent.client_order_id == Order.client_order_id,
-                VenueEvent.wallet_public_id == Order.wallet_public_id,
-                VenueEvent.exchange == Instrument.exchange,
-                VenueEvent.instrument == Symbol.native_symbol,
-                VenueEvent.mode == Order.mode,
-                or_(
-                    VenueEvent.exchange_order_id.is_(None),
-                    VenueEvent.exchange_order_id == "",
-                    VenueEvent.exchange_order_id == Order.exchange_order_id,
-                ),
-                VenueEvent.cum_fill_size > Order.filled_size,
-                VenueEvent.received_at >= as_of - timedelta(seconds=TERMINAL_FILL_TIMEOUT_SECONDS),
-            )
-            recoverable = or_(
-                recoverable,
-                and_(Order.status.in_(("canceled", "expired")), Order.mode == "live", increased),
-            )
+        del as_of
         async with self.session() as s:
             query = (
                 select(Order, Instrument, Symbol)
@@ -17685,7 +17652,7 @@ class SQLAlchemyRepository(Repository):
                 )
                 .where(
                     Order.known_to == KNOWN_TO_MAX,
-                    recoverable,
+                    Order.status.in_(self._ACTIVE_ORDER_STATUSES),
                 )
                 .order_by(Order.created_at)
             )

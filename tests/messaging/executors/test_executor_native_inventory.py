@@ -336,7 +336,6 @@ async def test_startup_parks_actual_orders_without_legacy_lookup_or_adoption(
         exchange="kraken_futures",
         as_of=repository.get_active_orders_for_recovery.await_args.kwargs["as_of"],
         wallet_public_id=executor.wallet_public_id,
-        include_terminal_gaps=True,
     )
 
 
