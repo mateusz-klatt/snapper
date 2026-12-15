@@ -5,6 +5,7 @@ whose clock runs ahead of this process can never hide a latch, a position or a
 working order. Callers own the session and its transaction.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,6 +18,8 @@ from sqlalchemy import String
 from sqlalchemy import and_
 from sqlalchemy import cast
 from sqlalchemy import func
+from sqlalchemy import literal_column
+from sqlalchemy import not_
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,12 +28,15 @@ from sqlalchemy.sql.elements import ColumnElement
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.trade.trade_service import FillIdentity
+from snapper.application.trade.trade_service import fill_identity_keys
 from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
+from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import PositionProduct
-from snapper.core.live_halt_risk import remaining_claim
+from snapper.core.live_halt_risk import ended_remainder
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Instrument
@@ -69,6 +75,7 @@ SETTLEMENT_WINDOW: Final[timedelta] = timedelta(minutes=15)
 
 _FILL_EVENT: Final[str] = "fill_observed"
 _TERMINAL_EVENT: Final[str] = "order_terminal"
+_FILLED_STATUS: Final[str] = "filled"
 _SETTLEMENT_EVENTS: Final[tuple[str, ...]] = (
     _FILL_EVENT,
     _TERMINAL_EVENT,
@@ -76,6 +83,10 @@ _SETTLEMENT_EVENTS: Final[tuple[str, ...]] = (
     "order_submit_unknown",
 )
 """Venue evidence that an order may have traded, and how much."""
+
+_ACTIVE_SQLITE: Final[str] = "'9999-12-31 23:59:59.000000'"
+_ACTIVE_POSTGRESQL: Final[str] = "'9999-12-31T23:59:59+00:00'"
+"""The open-version sentinel as the partial index states it, per dialect."""
 
 _QUANTITY_TOLERANCE: Final[Decimal] = Decimal("1e-9")
 """Rounding slack between float fill rows and the projected position."""
@@ -280,8 +291,8 @@ async def position_product(
 ) -> PositionProduct | None:
     """Attribute the current spot position cycle to cash inventory or margin.
 
-    Walks the fills back from the newest one until they explain the whole
-    position. Every one of them must belong to exactly one stored order
+    Walks the distinct fills back from the newest one until they explain the
+    whole position, skipping redelivered rows as the trader does. Every one of them must belong to exactly one stored order
     command, and those commands must agree on borrowing: no leverage is cash,
     any leverage is margin.
 
@@ -296,31 +307,25 @@ async def position_product(
         add up to the position.
     """
     fills = (
-        await session.execute(
-            select(
-                VenueEvent.client_order_id,
-                VenueEvent.side,
-                VenueEvent.fill_size,
-                VenueEvent.fee,
-                VenueEvent.fee_asset,
-            )
-            .where(*_live_fills(wallet_public_id, market))
-            .order_by(VenueEvent.id.desc())
+        await session.scalars(
+            select(VenueEvent).where(*_live_fills(wallet_public_id, market)).order_by(VenueEvent.id)
         )
     ).all()
     remaining = position
     cycle: set[str | None] = set()
     base = native_base_asset(market[1])
     unit = resolve_position_quantity_unit(market[0])
-    for client_order_id, side, size, fee, asset in fills:
+    for fill in reversed(_distinct_fills(fills)):
         if abs(remaining) <= _QUANTITY_TOLERANCE:
             break
-        direction = (side or "").lower()
+        direction = (fill.side or "").lower()
         if direction not in ("buy", "sell"):
             return None
-        signed = booked_signed_quantity(direction, size or 0.0, fee or 0.0, asset, base, unit)
+        signed = booked_signed_quantity(
+            direction, fill.fill_size or 0.0, fill.fee or 0.0, fill.fee_asset, base, unit
+        )
         remaining -= Decimal(str(signed))
-        cycle.add(client_order_id)
+        cycle.add(fill.client_order_id)
     if abs(remaining) > _QUANTITY_TOLERANCE or None in cycle:
         return None
     return await _commands_product(session, wallet_public_id, market, cycle)
@@ -410,15 +415,14 @@ async def committed_same_side_quantity(
             ),
         )
         .where(
-            *_order_commands(scope.wallet_public_id, scope.market),
-            TradeCommand.side == scope.side,
+            *_open_intents(scope, session.get_bind().dialect.name),
             or_(
                 TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
                 TradeCommand.timestamp >= now - SETTLEMENT_WINDOW,
                 _unsettled_history(same_order, booked_fill),
             ),
         )
-        .order_by(TradeCommand.id)
+        .order_by(TradeCommand.id, VenueEvent.id)
     )
     if scope.exclude_client_order_id:
         query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
@@ -430,6 +434,31 @@ async def committed_same_side_quantity(
     return total
 
 
+def _open_intents(scope: SiblingScope, dialect: str) -> tuple[ColumnElement[bool], ...]:
+    """Match the current live order intents of one wallet, market and side.
+
+    The terms repeat the predicate of the partial index
+    ``ix_trade_commands_wallet_market_side`` as literals. A planner proves
+    that a partial index applies only from constants, never from bound
+    parameters, so the scan then reads the index and not the history.
+    """
+    exchange, native_instrument = scope.market
+    sentinel = _ACTIVE_POSTGRESQL if dialect == "postgresql" else _ACTIVE_SQLITE
+    return (
+        TradeCommand.wallet_public_id == scope.wallet_public_id,
+        TradeCommand.exchange == exchange,
+        TradeCommand.exchange != ExchangeEnum.PAPER.value,
+        TradeCommand.instrument == native_instrument,
+        TradeCommand.side == scope.side,
+        TradeCommand.known_to == literal_column(sentinel),
+        TradeCommand.mode == literal_column("'live'"),
+        TradeCommand.origin == literal_column("'live'"),
+        TradeCommand.command_type.in_(
+            [literal_column(f"'{kind}'") for kind in ORDER_COMMAND_TYPES]
+        ),
+    )
+
+
 def _unsettled_history(
     same_order: tuple[ColumnElement[bool], ...], booked_fill: tuple[ColumnElement[bool], ...]
 ) -> ColumnElement[bool]:
@@ -437,10 +466,12 @@ def _unsettled_history(
 
     The order is filled, or the venue reported a positive final total. Its
     expected total is the largest reported one, else the ordered quantity. It
-    is dropped only when exactly one booked execution has a size and that size
-    reaches the expected total. Comparing two floats orders them exactly as
-    their decimal forms, so the decimal fold would count nothing for such a
-    row. No float is summed: an order with several executions always passes.
+    is dropped only when it has exactly one booked fill row, with a finite size
+    that reaches the expected total. Comparing two floats orders them exactly
+    as their decimal forms, so the decimal fold would count nothing for such a
+    row. No float is summed. An order with several fill rows always passes,
+    so a redelivered duplicate or an id-less fill is always folded in Python
+    after deduplication, and so does a missing, infinite or NaN size.
     """
     terminal = (*same_order, VenueEvent.event_type == _TERMINAL_EVENT)
     reported_filled = (
@@ -451,11 +482,18 @@ def _unsettled_history(
     )
     reported_total = (
         select(func.max(VenueEvent.cum_fill_size))
-        .where(*terminal, VenueEvent.cum_fill_size.is_not(None))
+        .where(
+            *same_order,
+            VenueEvent.cum_fill_size.is_not(None),
+            or_(
+                VenueEvent.event_type == _TERMINAL_EVENT,
+                and_(*booked_fill, VenueEvent.status == _FILLED_STATUS),
+            ),
+        )
         .correlate(TradeCommand)
         .scalar_subquery()
     )
-    booked = (*same_order, *booked_fill, VenueEvent.fill_size.is_not(None))
+    booked = (*same_order, *booked_fill)
     booked_count = (
         select(func.count(VenueEvent.id)).where(*booked).correlate(TradeCommand).scalar_subquery()
     )
@@ -469,7 +507,9 @@ def _unsettled_history(
         or_(TradeCommand.status == TradeCommandStatusEnum.FILLED.value, reported_filled),
         or_(
             booked_count != 1,
+            booked_size.is_(None),
             booked_size < func.coalesce(reported_total, TradeCommand.quantity),
+            not_(booked_size < math.inf),
         ),
     )
 
@@ -483,18 +523,96 @@ def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> 
     """
     if command.status in _REFUSED_COMMAND_STATUSES and not events:
         return Decimal(0)
+    events = _distinct_fills(events)
     recorded_gross = sum(
         (Decimal(str(e.fill_size or 0)) for e in events if e.event_type == _FILL_EVENT), Decimal(0)
     )
-    reported = [
-        Decimal(str(e.cum_fill_size))
-        for e in events
-        if e.event_type == _TERMINAL_EVENT and e.cum_fill_size is not None
-    ]
-    expected = Decimal(str(command.quantity))
-    if reported and command.status in TERMINAL_COMMAND_STATUSES:
-        expected = max(reported)
-    return remaining_claim(expected, recorded_gross)
+    reported = [Decimal(str(e.cum_fill_size)) for e in events if _states_cumulative(e)]
+    cumulative = max(reported) if reported and command.status in TERMINAL_COMMAND_STATUSES else None
+    quantity = Decimal(str(command.quantity))
+    return ended_remainder(quantity, OrderExecution(recorded_gross, cumulative))
+
+
+def _distinct_fills(events: Sequence[VenueEvent]) -> list[VenueEvent]:
+    """Drop redelivered fill rows of one order, keeping the first, as the trader does.
+
+    The identity is that of :meth:`TradeService.dedup_fill_events`, so a fill
+    that the position booked once is subtracted once.
+    """
+    seen: set[str] = set()
+    distinct: list[VenueEvent] = []
+    for event in sorted(events, key=lambda item: item.id):
+        if event.event_type == _FILL_EVENT:
+            keys = fill_identity_keys(
+                FillIdentity(
+                    event.exec_id,
+                    event.trade_id,
+                    event.client_order_id,
+                    event.fill_size,
+                    event.fill_price,
+                )
+            )
+            if any(key in seen for key in keys):
+                continue
+            seen.update(keys)
+        distinct.append(event)
+    return distinct
+
+
+def _states_cumulative(event: VenueEvent) -> bool:
+    """Return whether an event durably states the venue's final executed quantity."""
+    if event.cum_fill_size is None:
+        return False
+    return event.event_type == _TERMINAL_EVENT or (
+        event.event_type == _FILL_EVENT and event.status == _FILLED_STATUS
+    )
+
+
+async def ended_executions(
+    session: AsyncSession, wallet_public_id: str, client_order_ids: Sequence[str]
+) -> dict[str, OrderExecution]:
+    """Read the durable execution evidence of ended Kraken orders for the send boundary.
+
+    Every current fill event counts as seen, whether or not the position
+    consumed it yet, because the send boundary compares with the account
+    snapshot and not with the projection.
+
+    Args:
+        session: Caller-owned session.
+        wallet_public_id: Wallet that placed the orders.
+        client_order_ids: Client ids of the ended orders.
+
+    Returns:
+        Evidence keyed by client id, only for orders with at least one event.
+    """
+    if not client_order_ids:
+        return {}
+    rows = await session.execute(
+        select(VenueEvent)
+        .where(
+            VenueEvent.wallet_public_id == wallet_public_id,
+            VenueEvent.exchange == ExchangeEnum.KRAKEN.value,
+            VenueEvent.mode == "live",
+            VenueEvent.client_order_id.in_(client_order_ids),
+            VenueEvent.event_type.in_((_FILL_EVENT, _TERMINAL_EVENT)),
+            where_current_revision(VenueEvent.known_to),
+        )
+        .order_by(VenueEvent.id)
+    )
+    grouped: dict[str, list[VenueEvent]] = {}
+    for event in rows.scalars():
+        grouped.setdefault(str(event.client_order_id), []).append(event)
+    return {client_id: _execution(events) for client_id, events in grouped.items()}
+
+
+def _execution(events: Sequence[VenueEvent]) -> OrderExecution:
+    """Fold one order's events into its seen executions and stated cumulative."""
+    events = _distinct_fills(events)
+    executed = sum(
+        (Decimal(str(e.fill_size or 0)) for e in events if e.event_type == _FILL_EVENT), Decimal(0)
+    )
+    reported = [Decimal(str(e.cum_fill_size)) for e in events if _states_cumulative(e)]
+    return OrderExecution(executed, max(reported) if reported else None)
 
 
 def _live_order_filters() -> tuple[ColumnElement[bool], ...]:

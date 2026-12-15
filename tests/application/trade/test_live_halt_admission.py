@@ -604,34 +604,42 @@ async def test_futures_sibling_leaves_the_rest_of_the_position_to_a_stop(
 
 
 @pytest.mark.parametrize(
-    ("asset", "leverage", "fits"),
-    [("BTC", None, "0.3976"), ("BTC", 2, "0.3976"), ("USD", None, "0.4"), ("USD", 2, "0.4")],
+    ("asset", "fee", "leverage", "fits"),
+    [
+        ("BTC", 0.0024, None, "0.3976"),
+        ("BTC", 0.0024, 2, "0.3976"),
+        ("USD", 0.0024, None, "0.4"),
+        ("USD", 0.0024, 2, "0.4"),
+        ("BTC", -0.0006, None, "0.4006"),
+    ],
 )
 async def test_partly_filled_sibling_claims_only_its_remaining_quantity(
-    halt_repo: SQLAlchemyRepository, asset: str, leverage: int | None, fits: str
+    halt_repo: SQLAlchemyRepository, asset: str, fee: float, leverage: int | None, fits: str
 ) -> None:
     """Size an exit to the held position minus what the sibling may still sell.
 
     Given: A long of one and a sale of 0.6 that filled 0.3 with a 0.8 percent fee,
-        charged in base or, as with ``oflags=fciq``, in quote.
+        charged in base or, as with ``oflags=fciq``, in quote, or with a maker
+        rebate paid in base.
     When: Sales of the exact free quantity, of 0.4 and just above the free
         quantity arrive at both gates and the cap proof.
     Then: Only sales that fit the held position minus the open 0.3 pass. A
-        booked fee is never given back, so unrelated coins cannot fund it.
+        booked fee is never given back, so unrelated coins cannot fund it, and
+        a rebate only adds what it booked.
     """
     await seed_position(halt_repo, 1, leverage=leverage)
     partial = halt_event("sibling", side="sell", size=0.3)
-    partial.fee, partial.fee_asset = 0.0024, asset
+    partial.fee, partial.fee_asset = fee, asset
     sibling = halt_order("sibling", quantity=0.6, status="partially_filled", leverage=leverage)
     await add_rows(halt_repo, sibling, partial)
     booked = await _book_fills(halt_repo, partial.shard_key)
-    assert booked == pytest.approx(0.6976 if asset == "BTC" else 0.7)
+    assert booked == pytest.approx(float(fits) + 0.3)
     await stop(halt_repo)
     exit_sell = replace(_SELL, quantity=float(fits), leverage=leverage, reduce_only=bool(leverage))
     assert await _refusal(halt_repo, exit_sell) is None
     assert await _proven(halt_repo, exit_sell)
     stop_sell = replace(exit_sell, quantity=0.4)
-    expected = None if asset == "USD" else LIVE_HALT_REDUCTION_UNPROVEN
+    expected = None if float(fits) >= 0.4 else LIVE_HALT_REDUCTION_UNPROVEN
     assert await _refusal(halt_repo, stop_sell) == expected
     over_sale = replace(exit_sell, quantity=float(fits) + 0.001)
     assert await _refusal(halt_repo, over_sale) == LIVE_HALT_REDUCTION_UNPROVEN
@@ -648,6 +656,7 @@ async def test_float_sum_cannot_settle_a_split_fill(halt_repo: SQLAlchemyReposit
     """
     first = halt_event("split", side="sell", size=70000000.00000001)
     second = halt_event("split", side="sell", size=70000000.00000001)
+    first.exec_id, second.exec_id = "E1", "E2"
     split = halt_order("split", status="filled", quantity=140000000.00000003)
     await add_rows(halt_repo, split, first, second)
     scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, second.id)
@@ -691,3 +700,47 @@ async def test_settled_history_is_filtered_before_it_leaves_the_database(
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.25)) is None
     assert sorted(set(folded)) == ["cancelled", "missing"]
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.26)) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def test_filled_fill_event_states_the_final_total(halt_repo: SQLAlchemyRepository) -> None:
+    """Accept the venue cumulative of a filled fill event as the order's final total.
+
+    Given: An old filled sale of one whose only fill of 0.5 Kraken marks filled
+        with a cumulative of 0.5, booked into a position of 1.5.
+    When: A sale of the whole position and one just above it arrive.
+    Then: The ended sibling claims nothing, so the whole position is sellable.
+    """
+    await seed_position(halt_repo, 2)
+    fill = halt_event("ended", side="sell", size=0.5, total=0.5)
+    fill.status = "filled"
+    await add_rows(halt_repo, halt_order("ended", status="filled"), fill)
+    await _project(halt_repo, 1.5, fill.id)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.5)) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.501)) == LIVE_HALT_LATCHED
+
+
+@pytest.mark.parametrize("status", ["partially_filled", "filled"])
+async def test_redelivered_fill_counts_once(halt_repo: SQLAlchemyRepository, status: str) -> None:
+    """Never let a duplicated fill row settle or shrink a sibling's claim.
+
+    Given: A sale of one, working or long since filled, whose first 0.5 fill
+        E1 was stored twice while its second fill is still missing, and a
+        position that booked E1 once.
+    When: Sales of the free 1.0 and just above it arrive.
+    Then: The missing 0.5 stays claimed, the position still explains itself,
+        and only the free quantity passes.
+    """
+    await seed_position(halt_repo, 2)
+    first, again = (halt_event("sibling", side="sell", size=0.5) for _ in range(2))
+    first.exec_id = again.exec_id = "E1"
+    await add_rows(halt_repo, halt_order("sibling", status=status), first, again)
+    await _project(halt_repo, 1.5, again.id)
+    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, again.id)
+    async with halt_repo.session() as session:
+        assert await committed_same_side_quantity(session, scope, datetime.now(UTC)) == Decimal(
+            "0.5"
+        )
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.0)) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN

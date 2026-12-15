@@ -14,7 +14,9 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -106,3 +108,86 @@ async def test_postgres_filters_settled_history_in_sql(
         claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
     assert sorted(set(folded)) == ["cancelled", "missing"]
     assert claim == Decimal("1.0")
+
+
+def _literal(value: object) -> str:
+    """Render one captured statement parameter as an untyped PostgreSQL literal."""
+    text_value = value.isoformat() if isinstance(value, datetime) else str(value)
+    return "'" + text_value.replace("'", "''") + "'"
+
+
+async def _partial_sibling_index(repository: SQLAlchemyRepository) -> str:
+    """Return the cloned sibling index name, checking that it is the partial one."""
+    schema = repository.engine.get_execution_options()["schema_translate_map"][None]
+    async with repository.engine.connect() as connection:
+        rows = (
+            await connection.execute(
+                text("SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = :schema"),
+                {"schema": schema},
+            )
+        ).all()
+    shape = "(wallet_public_id, exchange, instrument, side, id) WHERE"
+    names = [name for name, definition in rows if shape in definition]
+    assert len(names) == 1
+    definition = next(definition for name, definition in rows if name == names[0])
+    for term in ("known_to =", "mode)::text = 'live'", "origin)::text = 'live'", "'submit'"):
+        assert term in definition
+    return str(names[0])
+
+
+async def test_postgres_sibling_scan_reads_the_partial_index(
+    postgres_repo: SQLAlchemyRepository,
+) -> None:
+    """Plan the real sibling statement on PostgreSQL against the partial index.
+
+    Given: A small seeded table with closed revisions, paper rows, other
+        wallets, settled cancels and one working live sale, and sequential
+        scans disabled.
+    When: PostgreSQL explains the generic plan of the captured statement, the
+        plan a prepared statement settles on after a few executions.
+    Then: It reads the partial index. A generic plan cannot use it unless the
+        statement states the index predicate as literals.
+    """
+    rows: list[TradeCommand | VenueEvent] = []
+    for index in range(20):
+        order = halt_order(f"history-{index}", status="cancelled", quantity=0.25)
+        order.wallet_public_id = str(uuid4()) if index % 2 else HALT_WALLET
+        order.mode = "paper" if index % 5 == 0 else "live"
+        if index % 7 == 0:
+            order.known_to = datetime.now(UTC)
+        rows.append(order)
+    rows.append(halt_order("current", status="accepted", quantity=0.5))
+    async with postgres_repo.session() as session:
+        for row in rows:
+            session.add(row)
+        await session.commit()
+    index_name = await _partial_sibling_index(postgres_repo)
+    captured: list[tuple[str, Sequence[object]]] = []
+
+    def capture(
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: Sequence[object],
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        """Keep the sibling statement and its parameters."""
+        if "trade_commands" in statement and "venue_events" in statement:
+            captured.append((statement, parameters))
+
+    event.listen(postgres_repo.engine.sync_engine, "before_cursor_execute", capture)
+    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, 0)
+    async with postgres_repo.session() as session:
+        claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
+        statement, parameters = captured[-1]
+        connection = await session.connection()
+        await connection.exec_driver_sql("ANALYZE trade_commands")
+        await connection.exec_driver_sql("SET LOCAL enable_seqscan = off")
+        await connection.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+        await connection.exec_driver_sql(f"PREPARE sibling_scan AS {statement}")
+        values = ", ".join(_literal(value) for value in parameters)
+        plan = await connection.exec_driver_sql(f"EXPLAIN EXECUTE sibling_scan({values})")
+        details = " ".join(str(row[0]) for row in plan)
+    assert claim == Decimal("0.5")
+    assert index_name in details

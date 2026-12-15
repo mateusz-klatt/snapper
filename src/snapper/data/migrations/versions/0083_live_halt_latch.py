@@ -7,13 +7,20 @@ its successor. Downgrade refuses while the active version is latched, because
 dropping the table would silently release a stop the owner or the drawdown
 trigger set.
 
-It also indexes trade commands by wallet, market and side. Every admission
-under a set latch sums the other orders of one wallet on one market and side,
-inside a two second bound and under the shared latch lock. Without the index
-that scan reads the whole command history of every wallet.
+It also indexes the current live order intents by wallet, market, side and
+id. Every admission under a set latch sums the other orders of one wallet on
+one market and side, inside a two second bound and under the shared latch
+lock. The partial index holds only current revisions of live create and
+submit commands, so that scan never reads closed revisions or other wallets.
+On PostgreSQL it is built and dropped ``CONCURRENTLY`` in an autocommit block
+after the latch transaction commits, with lock and statement timeouts. An
+interrupted concurrent build can leave an INVALID index, which must be
+dropped before the upgrade is rerun.
 """
 
+from collections.abc import Iterator
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import UTC
 from datetime import datetime
 from uuid import uuid7
@@ -32,6 +39,8 @@ _KNOWN_TO_ACTIVE_SQLITE = "known_to = '9999-12-31 23:59:59.000000'"
 _UUID = sa.String(36).with_variant(sa.Uuid(as_uuid=False), "postgresql")
 _TIMESTAMP = sa.DateTime(timezone=True)
 _SIBLING_INDEX = "ix_trade_commands_wallet_market_side"
+_SIBLING_COLUMNS = ("wallet_public_id", "exchange", "instrument", "side", "id")
+_OPEN_INTENT = "mode = 'live' AND origin = 'live' AND command_type IN ('create', 'submit')"
 
 
 def upgrade() -> None:
@@ -86,15 +95,62 @@ def upgrade() -> None:
         postgresql_where=sa.text("client_public_id IS NOT NULL"),
         if_not_exists=True,
     )
-    op.create_index(
-        _SIBLING_INDEX,
-        "trade_commands",
-        ["wallet_public_id", "exchange", "instrument", "side"],
-        if_not_exists=True,
-    )
     if not installed:
         _seed_released()
     _seed_cap_exemption()
+    _create_sibling_index()
+
+
+def _create_sibling_index() -> None:
+    """Build the sibling scan index, concurrently and bounded on PostgreSQL.
+
+    The latch table and seeds commit first, so no latch lock is held during the
+    build, and trade command writes continue while it runs.
+    """
+    if op.get_bind().dialect.name != "postgresql":
+        op.create_index(
+            _SIBLING_INDEX,
+            "trade_commands",
+            list(_SIBLING_COLUMNS),
+            sqlite_where=sa.text(f"{_KNOWN_TO_ACTIVE_SQLITE} AND {_OPEN_INTENT}"),
+            if_not_exists=True,
+        )
+        return
+    with op.get_context().autocommit_block(), _bounded_ddl():
+        op.create_index(
+            _SIBLING_INDEX,
+            "trade_commands",
+            list(_SIBLING_COLUMNS),
+            postgresql_where=sa.text(f"{_KNOWN_TO_ACTIVE_PG} AND {_OPEN_INTENT}"),
+            postgresql_concurrently=True,
+            if_not_exists=True,
+        )
+
+
+def _drop_sibling_index() -> None:
+    """Drop the sibling scan index after the latch transaction has committed."""
+    if op.get_bind().dialect.name != "postgresql":
+        op.drop_index(_SIBLING_INDEX, table_name="trade_commands", if_exists=True)
+        return
+    with op.get_context().autocommit_block(), _bounded_ddl():
+        op.drop_index(
+            _SIBLING_INDEX,
+            table_name="trade_commands",
+            postgresql_concurrently=True,
+            if_exists=True,
+        )
+
+
+@contextmanager
+def _bounded_ddl() -> Iterator[None]:
+    """Bound how long concurrent index DDL may wait for a lock and run."""
+    op.execute("SET lock_timeout = '5s'")
+    op.execute("SET statement_timeout = '15min'")
+    try:
+        yield
+    finally:
+        op.execute("RESET statement_timeout")
+        op.execute("RESET lock_timeout")
 
 
 def _latches() -> sa.TableClause:
@@ -155,11 +211,11 @@ def downgrade() -> None:
     states = bind.scalars(sa.select(latches.c.state).where(_active(bind))).all()
     if states != ["released"]:
         raise RuntimeError("Cannot downgrade without a single released live halt latch")
-    op.drop_index("uq_live_halt_latches_scope", table_name=_TABLE)
-    op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE)
+    op.drop_index("uq_live_halt_latches_scope", table_name=_TABLE, if_exists=True)
+    op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE, if_exists=True)
     op.drop_table(_TABLE)
-    op.drop_index("ix_control_client_message", table_name="control")
-    op.drop_index(_SIBLING_INDEX, table_name="trade_commands")
+    op.drop_index("ix_control_client_message", table_name="control", if_exists=True)
+    _drop_sibling_index()
 
 
 def _seed_cap_exemption() -> None:

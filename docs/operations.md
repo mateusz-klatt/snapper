@@ -1770,6 +1770,15 @@ credited nor reserved. With a long of 1.0 and a sale of 0.6 that has filled
 - if the fee was charged in quote, for example with `oflags=fciq`, the position
     is 0.7, and a stop of 0.4 passes
 
+An ended sibling claims nothing once a durable `order_terminal` event or a
+filled `fill_observed` event states its cumulative executed quantity and the
+booked fills reach it. Without that total it may still have executed its whole
+quantity, so it keeps the rest of its claim.
+
+A redelivered fill counts once. Fill events are matched on their execution or
+trade id, else on order, size and price, as the trader books them, so a
+duplicate row can neither settle a sibling nor shrink its claim.
+
 A future fee ends at the venue. Kraken cannot sell more cash than the account
 holds, and it clamps a `reduce_only` order to the open position. Only gross
 executions settle a reported venue fill. A later unrelated fill does not
@@ -1789,6 +1798,14 @@ An empty latch table reads as unavailable, never as released. Migration 0083
 seeds a release only when creating the table. Replaying the migration
 preserves a missing current row. A stop repairs it into a latched episode.
 Downgrade requires exactly one current row in the released state.
+
+The same migration adds a partial index over the current live create and
+submit commands, by wallet, market, side and id, so the sibling scan never
+reads closed revisions, paper orders or other wallets. On PostgreSQL the index
+is built and dropped `CONCURRENTLY` after the latch table change commits, with
+a 5 second lock timeout and a 15 minute statement timeout. An interrupted
+concurrent build can leave an INVALID index: drop
+`ix_trade_commands_wallet_market_side` and rerun the upgrade.
 
 ### Releasing the latch
 

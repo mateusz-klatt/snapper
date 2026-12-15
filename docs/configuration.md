@@ -724,7 +724,13 @@ with `reduce_only` against the opposite side of the same pair, or a limit buy of
 the held quantity covers it, after every other working or unsettled order that
 can use up the same holding is subtracted. An order that Kraken lists as partly
 executed is subtracted only by its remainder, because its executed part already
-left the held quantity. Cash and margin do not cover each
+left the held quantity. An order that Kraken reported ended is subtracted by nothing
+once a durable `order_terminal` event or a filled `fill_observed` event states
+its cumulative executed quantity and its fill events account for all of it.
+A redelivered fill event counts once. Otherwise it keeps its whole claim. A cumulative above its fill events is
+logged as a warning, because the terminal event often arrives just before its
+fills, and as an error once the terminal report is older than the 15 minute
+settlement window. Cash and margin do not cover each
 other. A margin order without `reduce_only` could open the opposite side, so it
 counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
 in full too. At the send boundary a cash sell or reduce-only order that is not

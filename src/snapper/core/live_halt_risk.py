@@ -169,6 +169,56 @@ def remaining_claim(quantity: Decimal, executed: Decimal) -> Decimal:
     return missing
 
 
+@dataclass(frozen=True, slots=True)
+class OrderExecution:
+    """Durable execution evidence of one ended order.
+
+    Attributes:
+        executed: Exact gross executions accounted for the order.
+        cumulative: The venue's cumulative executed quantity from a durable
+            ``order_terminal`` event or a filled ``fill_observed`` event, or
+            None when no such event states one.
+    """
+
+    executed: Decimal
+    cumulative: Decimal | None
+
+
+def ended_remainder(quantity: Decimal, execution: OrderExecution) -> Decimal:
+    """Return what an ended order may still take from a position.
+
+    The venue's cumulative replaces the ordered quantity once it is durable.
+    Without it the whole ordered quantity may still have executed. Both the
+    admission proof and the send boundary release an ended order only when
+    this is zero with a stated cumulative.
+
+    Args:
+        quantity: Ordered quantity.
+        execution: Durable execution evidence of the order.
+
+    Returns:
+        The remaining claim, see :func:`remaining_claim`.
+    """
+    total = quantity if execution.cumulative is None else execution.cumulative
+    return remaining_claim(total, execution.executed)
+
+
+def ended_without_claim(quantity: Decimal, execution: OrderExecution | None) -> bool:
+    """Return whether durable evidence proves an ended order can take nothing more.
+
+    Args:
+        quantity: Ordered quantity.
+        execution: Durable execution evidence, or None when there is none.
+
+    Returns:
+        True only with a stated venue cumulative that the accounted
+        executions reach.
+    """
+    if execution is None or execution.cumulative is None:
+        return False
+    return not ended_remainder(quantity, execution)
+
+
 def _exceeds(quantity: Decimal, available: Decimal) -> bool:
     """Ignore only the float projection error tolerated by live close sizing."""
     return quantity > available and not within_close_noise(available, quantity)

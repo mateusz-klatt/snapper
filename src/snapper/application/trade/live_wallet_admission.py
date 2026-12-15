@@ -26,6 +26,7 @@ from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import marked_kraken_notional
 from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.core.live_halt_risk import remaining_claim
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -44,6 +45,8 @@ from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import SETTLEMENT_WINDOW
+from snapper.data.live_halt_store import ended_executions
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
 from snapper.data.repository import Repository
@@ -220,7 +223,7 @@ async def claim_wallet_send(
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
     others = reservations.values()
     closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
-    claims = exit_claims(snapshot.evidence, others)
+    claims = await _exit_claims(store, snapshot.evidence, others)
     if closing and uncovered_quantity(snapshot.evidence, terms, claims):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
     await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
@@ -236,6 +239,37 @@ async def claim_wallet_send(
         },
     )
     return deadline
+
+
+async def _exit_claims(
+    store: LiveWalletStore, evidence: WalletEvidence, reservations: Iterable[WalletReservation]
+) -> list[WalletOrderTerms]:
+    """Load the durable evidence of reported orders and build the coverage view.
+
+    A reported order whose venue cumulative exceeds every fill seen for it
+    keeps its claim. The terminal event often arrives just before its fills,
+    so that gap is a warning at first. It becomes an error once the terminal
+    report is older than the settlement window, because the account snapshot
+    may then reflect fills that Snapper cannot attribute.
+    """
+    others = list(reservations)
+    reported = {
+        item.client_id: item.terminal.received_at for item in others if item.terminal is not None
+    }
+    ended = await ended_executions(store.session, store.wallet_id, list(reported))
+    for client_id, execution in ended.items():
+        total = execution.cumulative
+        if total is None or not remaining_claim(total, execution.executed):
+            continue
+        stale = datetime.now(UTC) - reported[client_id] >= SETTLEMENT_WINDOW
+        logger.log(
+            "ERROR" if stale else "WARNING",
+            "Live order {} reports {} executed, but its fill events show {}: unaccounted fills",
+            client_id,
+            total,
+            execution.executed,
+        )
+    return exit_claims(evidence, others, ended)
 
 
 async def _require_exposure(
@@ -263,7 +297,8 @@ async def _require_exposure(
     }
     others = list(reservations)
     counted = pending_quantities(evidence, others)
-    covered = not uncovered_quantity(evidence, terms, exit_claims(evidence, others))
+    claims = await _exit_claims(store, evidence, others)
+    covered = not uncovered_quantity(evidence, terms, claims)
     upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
     if covered:
         return upper_eur

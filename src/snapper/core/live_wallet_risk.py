@@ -21,6 +21,7 @@ price moves can take the positions above it.
 """
 
 from collections.abc import Iterable
+from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
@@ -32,6 +33,8 @@ from decimal import Decimal
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import OrderExecution
+from snapper.core.live_halt_risk import ended_without_claim
 from snapper.core.live_halt_risk import remaining_claim
 
 LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
@@ -516,7 +519,9 @@ def pending_quantities(
 
 
 def exit_claims(
-    evidence: WalletEvidence, reservations: Iterable[WalletReservation]
+    evidence: WalletEvidence,
+    reservations: Iterable[WalletReservation],
+    ended: Mapping[str, OrderExecution],
 ) -> list[WalletOrderTerms]:
     """List what every other counted order may still take from the held quantities.
 
@@ -524,18 +529,24 @@ def exit_claims(
     open venue order Kraken lists with an executed part claims only its
     remainder, see :func:`snapper.core.live_halt_risk.remaining_claim`, as the
     admission proof does. Open orders are read before positions, so the listed
-    execution is already in the held quantity. Exposure still counts the whole
-    reservation.
+    execution is already in the held quantity. A reservation that Kraken
+    reported ended claims nothing once its durable events prove it, see
+    :func:`snapper.core.live_halt_risk.ended_without_claim`. Its executed part
+    has already left the held quantity, so it is not counted twice. Exposure
+    still counts the whole reservation.
 
     Args:
         evidence: Current account snapshot.
         reservations: Reservations that are not closed, without the candidate.
+        ended: Durable execution evidence of reported orders, by client id.
 
     Returns:
         Terms resized to the quantity each order may still execute.
     """
     claims: list[WalletOrderTerms] = []
     for terms, reservation in pending_quantities(evidence, reservations):
+        if reservation is not None and _ended(reservation, ended):
+            continue
         listed = [
             order.filled for order in evidence.orders if reservation and reservation.holds(order)
         ]
@@ -543,6 +554,13 @@ def exit_claims(
         if remaining:
             claims.append(replace(terms, quantity=remaining))
     return claims
+
+
+def _ended(reservation: WalletReservation, ended: Mapping[str, OrderExecution]) -> bool:
+    """Return whether a reported order is proven to take nothing more."""
+    if reservation.terminal is None:
+        return False
+    return ended_without_claim(reservation.terms.quantity, ended.get(reservation.client_id))
 
 
 def uncovered_quantity(

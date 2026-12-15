@@ -44,7 +44,8 @@ from tests.helpers.live_halt import HALT_WALLET
 _MIGRATION = import_module("snapper.data.migrations.versions.0083_live_halt_latch")
 _SIBLING_INDEX = "ix_trade_commands_wallet_market_side"
 _SIBLING_TABLE = "trade_commands"
-_SIBLING_COLUMNS = ("wallet_public_id", "exchange", "instrument", "side")
+_SIBLING_COLUMNS = ("wallet_public_id", "exchange", "instrument", "side", "id")
+_OPEN_INTENT = "mode = 'live' AND origin = 'live' AND command_type IN ('create', 'submit')"
 
 
 def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
@@ -107,6 +108,95 @@ def test_sqlite_migration_seeds_released_and_guards_an_active_stop() -> None:
             assert _SIBLING_INDEX not in indexes
     finally:
         engine.dispose()
+
+
+def _postgres_migration(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, list[str]]:
+    """Patch the migration onto a recorded PostgreSQL connection.
+
+    Returns:
+        The bind and the ordered log of autocommit, DDL and SQL steps.
+    """
+    steps: list[str] = []
+    bind = MagicMock(dialect=SimpleNamespace(name="postgresql"))
+    bind.scalars.return_value.all.return_value = ["released"]
+    bind.scalar.return_value = 1
+    context = MagicMock()
+    context.autocommit_block.return_value.__enter__.side_effect = lambda: steps.append("commit")
+    context.autocommit_block.return_value.__exit__.side_effect = lambda *_: steps.append("begin")
+
+    def record(name: str) -> MagicMock:
+        """Record a DDL call with its index name and keywords."""
+        return MagicMock(
+            side_effect=lambda *args, **kwargs: steps.append(f"{name}:{args[0]}:{sorted(kwargs)}")
+        )
+
+    operations = SimpleNamespace(
+        get_bind=lambda: bind,
+        get_context=lambda: context,
+        execute=lambda sql: steps.append(str(sql)),
+        create_index=record("create"),
+        drop_index=record("drop"),
+        drop_table=record("drop_table"),
+        create_table=record("create_table"),
+    )
+    monkeypatch.setattr(_MIGRATION, "op", operations)
+    bind.execute.side_effect = lambda sql, *_: steps.append(str(sql))
+    return bind, steps
+
+
+def test_postgres_builds_the_sibling_index_concurrently_after_the_latch_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never hold a latch or table lock while the trade command index builds.
+
+    Given: A PostgreSQL migration connection.
+    When: The sibling index is created and dropped.
+    Then: Both run concurrently in an autocommit block, with lock and statement
+        timeouts that are reset afterwards, and the drop tolerates a missing index.
+    """
+    _, steps = _postgres_migration(monkeypatch)
+    _MIGRATION._create_sibling_index()
+    _MIGRATION._drop_sibling_index()
+    bounds = [
+        "SET lock_timeout = '5s'",
+        "SET statement_timeout = '15min'",
+    ]
+    resets = ["RESET statement_timeout", "RESET lock_timeout"]
+    create = (
+        f"create:{_SIBLING_INDEX}:['if_not_exists', 'postgresql_concurrently', 'postgresql_where']"
+    )
+    drop = f"drop:{_SIBLING_INDEX}:['if_exists', 'postgresql_concurrently', 'table_name']"
+    assert steps == [
+        "commit",
+        *bounds,
+        create,
+        *resets,
+        "begin",
+        "commit",
+        *bounds,
+        drop,
+        *resets,
+        "begin",
+    ]
+
+
+def test_postgres_downgrade_drops_the_sibling_index_after_the_latch_lock_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release the latch table lock before any trade command index DDL.
+
+    Given: A PostgreSQL migration connection with a released latch.
+    When: Downgrade runs.
+    Then: The latch table is locked and dropped, and only after the
+        autocommit block commits that transaction is the index dropped.
+    """
+    _, steps = _postgres_migration(monkeypatch)
+    _MIGRATION.downgrade()
+    lock = next(i for i, step in enumerate(steps) if "ACCESS EXCLUSIVE" in step)
+    commit = steps.index("commit")
+    sibling = next(i for i, step in enumerate(steps) if step.startswith(f"drop:{_SIBLING_INDEX}"))
+    assert lock < steps.index(f"drop_table:{_MIGRATION._TABLE}:[]") < commit < sibling
+    assert all(step.split(":")[2].count("if_exists") for step in steps if step.startswith("drop:"))
 
 
 def test_postgres_downgrade_checks_the_open_timestamp(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,12 +337,23 @@ def test_migration_preserves_damaged_history(operation: str, empty: bool) -> Non
         engine.dispose()
 
 
-def _sibling_index_shape(engine: sa.Engine) -> tuple[tuple[str, ...], bool] | None:
-    """Return the migrated index columns and uniqueness, or None when absent."""
+def _sibling_index_shape(engine: sa.Engine) -> tuple[tuple[str, ...], bool, str] | None:
+    """Return the migrated index columns, uniqueness and DDL, or None when absent."""
     for index in sa.inspect(engine).get_indexes(_SIBLING_TABLE):
         if index["name"] == _SIBLING_INDEX:
-            return tuple(str(name) for name in index["column_names"]), bool(index["unique"])
+            with engine.connect() as connection:
+                ddl = connection.scalar(
+                    text("SELECT sql FROM sqlite_master WHERE name = :name"),
+                    {"name": _SIBLING_INDEX},
+                )
+            columns = tuple(str(name) for name in index["column_names"])
+            return columns, bool(index["unique"]), str(ddl)
     return None
+
+
+def _partial_on_open_intents(ddl: str) -> bool:
+    """Tell whether index DDL keeps only current live create and submit commands."""
+    return "known_to = '9999-12-31 23:59:59.000000'" in ddl and _OPEN_INTENT in ddl
 
 
 @pytest.fixture
@@ -267,18 +368,23 @@ def migrated_head(migrated_db_path: Path) -> Iterator[tuple[sa.Engine, Config]]:
 
 
 def test_0083_creates_the_sibling_scan_index(migrated_head: tuple[sa.Engine, Config]) -> None:
-    """The head schema carries the non-unique wallet, market and side index."""
+    """The head schema carries the partial wallet, market, side and id index."""
     engine, _ = migrated_head
-    assert _sibling_index_shape(engine) == (_SIBLING_COLUMNS, False)
+    shape = _sibling_index_shape(engine)
+    assert shape is not None
+    assert shape[:2] == (_SIBLING_COLUMNS, False)
+    assert _partial_on_open_intents(shape[2])
 
 
 def test_0083_model_declares_the_sibling_scan_index() -> None:
-    """The ORM table declares the same index, so both schema sources agree."""
-    declared = {
-        index.name: tuple(column.name for column in index.columns)
-        for index in TradeCommand.__table__.indexes
-    }
-    assert declared[_SIBLING_INDEX] == _SIBLING_COLUMNS
+    """The ORM table declares the same partial index, so both schema sources agree."""
+    declared = {index.name: index for index in TradeCommand.__table__.indexes}
+    index = declared[_SIBLING_INDEX]
+    assert tuple(column.name for column in index.columns) == _SIBLING_COLUMNS
+    assert _partial_on_open_intents(str(index.dialect_options["sqlite"]["where"]))
+    postgresql = str(index.dialect_options["postgresql"]["where"])
+    assert "known_to = '9999-12-31T23:59:59+00:00'" in postgresql
+    assert _OPEN_INTENT in postgresql
 
 
 def test_0083_downgrade_and_upgrade_round_trip_the_sibling_scan_index(
@@ -291,7 +397,9 @@ def test_0083_downgrade_and_upgrade_round_trip_the_sibling_scan_index(
     assert _SIBLING_INDEX not in names
     assert "ix_trade_commands_client_order_id" in names
     command.upgrade(config, "0083")
-    assert _sibling_index_shape(engine) == (_SIBLING_COLUMNS, False)
+    shape = _sibling_index_shape(engine)
+    assert shape is not None
+    assert shape[:2] == (_SIBLING_COLUMNS, False)
 
 
 async def test_0083_sibling_scan_reads_the_index(migrated_db_path: Path) -> None:
@@ -299,7 +407,8 @@ async def test_0083_sibling_scan_reads_the_index(migrated_db_path: Path) -> None
 
     Given: The head-migrated schema.
     When: The live halt sibling scan runs and SQLite explains its statement.
-    Then: The trade commands are read through the new index.
+    Then: The trade commands are read through the partial index, which the
+        planner can only choose when the query states its predicate literally.
     """
     repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{migrated_db_path}")
     captured: list[tuple[str, Sequence[object]]] = []

@@ -9,6 +9,7 @@ import contextlib
 import copy
 import json
 from collections.abc import AsyncIterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -27,6 +28,7 @@ from uuid import uuid7
 
 import ccxt
 import pytest
+from loguru import logger
 from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy import text
@@ -84,6 +86,7 @@ from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.data import live_wallet_store
+from snapper.data.live_halt_store import SETTLEMENT_WINDOW
 from snapper.data.live_wallet_fills import stalled_wallet_fills
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
@@ -1419,6 +1422,128 @@ async def test_partly_filled_exit_claims_only_its_remaining_quantity(
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(oversell)
     assert create.await_count == sent
+
+
+async def _record_executions(
+    wallet_case: WalletCase, client_id: str, fills: Sequence[str], cumulative: str | None
+) -> None:
+    """Store the durable fill events and terminal event of one ended order.
+
+    A fill written as ``0.3=E1`` carries the execution id ``E1``.
+    """
+    now = datetime.now(UTC)
+    rows = [("fill_observed", *fill.partition("=")[::2], None) for fill in fills]
+    rows.append(("order_terminal", None, "", cumulative))
+    async with wallet_case.primary.session() as session:
+        for event_type, size, exec_id, total in rows:
+            session.add(
+                VenueEvent(
+                    exec_id=exec_id or None,
+                    event_type=event_type,
+                    shard_key=f"kraken.{_PAIR}.live",
+                    exchange="kraken",
+                    instrument=_PAIR,
+                    mode="live",
+                    side="sell",
+                    client_order_id=client_id,
+                    fill_size=None if size is None else float(size),
+                    cum_fill_size=None if total is None else float(total),
+                    wallet_public_id=wallet_case.credential.wallet_public_id,
+                    received_at=now,
+                    timestamp=now,
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                )
+            )
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("fills", "cumulative", "admitted"),
+    [
+        (("0.1", "0.2"), "0.3", True),
+        (("0.3",), None, False),
+        (("0.2",), "0.3", False),
+        (("0.15=E1", "0.15=E1"), "0.3", False),
+    ],
+)
+async def test_ended_exit_claims_nothing_only_with_a_complete_durable_total(
+    wallet_case: WalletCase, fills: tuple[str, ...], cumulative: str | None, admitted: bool
+) -> None:
+    """Release an ended sibling's claim only when its venue total is fully accounted.
+
+    Given: A long of one and an exit of 0.6 that Kraken reports cancelled after
+        0.3 executed, before the settlement delay, while the account holds 0.7.
+    When: A stop of 0.4 reaches the send boundary, with durable events whose
+        total is complete, missing, larger than the fills seen, or reached
+        only by a redelivered duplicate fill.
+    Then: Only the complete total frees the sibling's claim. A total above the
+        fills keeps the claim and is logged as a warning at first.
+    """
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
+    await wallet_case.observation("1")
+    sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
+    txid = await wallet_case.place(sibling)
+    wallet_case.venue.finish(txid, "0.3", "canceled")
+    await wallet_case.observation("0.7")
+    await _record_executions(wallet_case, sibling.client_order_id, fills, cumulative)
+    stop_exit = wallet_case.request(0.4, OrderSideEnum.SELL)
+    await wallet_case.command(stop_exit)
+    assert await _send_levels(wallet_case, stop_exit, admitted) == (
+        {"WARNING"} if cumulative is not None and not admitted else set()
+    )
+    assert (wallet_case.venue.sent().client_order_id == stop_exit.client_order_id) is admitted
+
+
+async def test_unaccounted_total_escalates_after_the_settlement_window(
+    wallet_case: WalletCase,
+) -> None:
+    """Warn about a terminal that arrived before its fills, and alert if the gap stays.
+
+    Given: An ended exit whose venue total of 0.3 exceeds its one fill of 0.2.
+    When: A stop is sent at once, and again after the settlement window.
+    Then: The first is refused with a warning. Later the report has settled, so
+        the stop fits beside its stated executed quantity, and the gap that is
+        still there is logged as an error.
+    """
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
+    await wallet_case.observation("1")
+    sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
+    txid = await wallet_case.place(sibling)
+    wallet_case.venue.finish(txid, "0.3", "canceled")
+    await wallet_case.observation("0.7")
+    await _record_executions(wallet_case, sibling.client_order_id, ("0.2",), "0.3")
+    stop_exit = wallet_case.request(0.4, OrderSideEnum.SELL)
+    await wallet_case.command(stop_exit)
+    assert await _send_levels(wallet_case, stop_exit, False) == {"WARNING"}
+    _Clock.offset += SETTLEMENT_WINDOW
+    assert await _send_levels(wallet_case, stop_exit, True) == {"ERROR"}
+
+
+async def _send_levels(
+    wallet_case: WalletCase, request: ExchangeOrderRequest, admitted: bool
+) -> set[str]:
+    """Send an order and return the levels of the unaccounted fill messages."""
+    levels: set[str] = set()
+
+    def keep(message: str) -> None:
+        """Remember the level of an unaccounted fill message."""
+        level, _, text = message.partition("|")
+        if "unaccounted" in text:
+            levels.add(level)
+
+    sink = logger.add(keep, level="WARNING", format="{level.name}|{message}")
+    try:
+        if admitted:
+            await wallet_case.gate().submit(request)
+        else:
+            with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+                await wallet_case.gate().submit(request)
+    finally:
+        logger.remove(sink)
+    return levels
 
 
 async def test_short_cover_uses_each_unit_once(wallet_case: WalletCase) -> None:
