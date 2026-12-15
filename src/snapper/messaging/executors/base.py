@@ -653,6 +653,14 @@ apply_fill LRU). At one fill per second this covers ~3 hours of
 lookback — far beyond any venue replay window — while capping memory.
 """
 
+_FILL_LOCK_RESOLVE_ATTEMPTS = 3
+"""Times one execution frame is correlated again after its holder changed.
+
+A frame that waited on the fill lock while tracking ended or was replaced
+is correlated again. Repeated changes are not expected; after this many the
+frame is dropped with an error and reconciliation books from the venue.
+"""
+
 _ORPHAN_MAX_FRAMES_PER_ORDER = 256
 """Most execution frames buffered for one venue order id before its ack.
 
@@ -832,6 +840,9 @@ class PendingOrderState:
             order and cannot leak.
         confirmed_requested_cancel: Venue-confirmed cancel awaiting evidence
             or projection. Native Futures reconciliation retries it directly.
+        cancel_reported_filled: Filled quantity in the venue's cancel
+            response. While it exceeds the booked quantity the cancel is held
+            and tracking stays, so reconciliation can book the remainder.
         recovered: True when the request was rebuilt from the Order row,
             which carries no strategy tag.
         terminal_row_projection: Result of projecting durable terminal evidence
@@ -848,6 +859,10 @@ class PendingOrderState:
         recovery_blocked: Why recovery could not prove the published prefix
             by execution ID. While set, nothing more publishes for the order:
             no replay, no corrective, and live fills are only recorded.
+        published_total_record: Filled quantity on the order row at startup
+            recovery. Only a successful publish writes it, so it is an
+            independent record of the published total that the executions
+            plane must explain. None when no such record was read.
         unpublished_fees: Recorded fees by execution ID awaiting replay. A journal
             lookup can recover between the durable write and a publish retry,
             but both deliveries must agree with the recorded amount and asset.
@@ -883,6 +898,8 @@ class PendingOrderState:
     unpublished_fills: dict[str, ExecutionUpdate | VenueEventRow] = field(default_factory=dict)
     published_exec_ids: set[str] = field(default_factory=set)
     recovery_blocked: str | None = None
+    published_total_record: float | None = None
+    cancel_reported_filled: float = 0.0
 
 
 def _ledger_boundary_mark(
@@ -1497,7 +1514,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not exchange_order_id or not client_order_id:
             return False
         seeds = await self._read_recovery_watermarks(
-            client_order_id, db_order["public_id"], exchange_name
+            client_order_id, db_order["public_id"], exchange_name, db_order.get("filled_size")
         )
         snapshot, classification = await self._resolve_recovery_snapshot(
             exchange_order_id, db_order, exchange_by_id, exchange_name
@@ -1544,6 +1561,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             order_public_id=db_order["public_id"],
             exchange_order_id=exchange_order_id,
             recovered=True,
+            published_total_record=db_order.get("filled_size"),
         )
         self._apply_recovery_watermarks(pending, seeds, exchange_name)
         self.pending_orders[client_order_id] = pending
@@ -1776,6 +1794,29 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return None
 
     @staticmethod
+    def _unexplained_published_total(
+        execs: list[ExecutionRow], published_total_record: float | None
+    ) -> str | None:
+        """Name a published total that the executions plane cannot reconstruct.
+
+        Only a successful publish writes the order row's filled quantity, so
+        it records what reached the engine. When it exceeds the published
+        executions, a fill or corrective published and then lost its
+        execution insert. That quantity may be booked under an ID that no
+        durable fill row carries, so replaying a recorded fill could book it
+        twice. Without a record there is nothing to compare.
+        """
+        if published_total_record is None:
+            return None
+        explained = sum(row.get("size") or 0.0 for row in execs)
+        if published_total_record <= explained + 1e-9 * max(1.0, published_total_record):
+            return None
+        return (
+            f"the order row records {published_total_record} published but the "
+            f"executions explain only {explained}"
+        )
+
+    @staticmethod
     def _published_fill_prefix(
         fill_rows: list[VenueEventRow], published_exec_ids: set[str]
     ) -> float:
@@ -1829,14 +1870,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         client_order_id: str,
         order_public_id: str,
         exchange_name: OrderExchange,
+        published_total_record: float | None = None,
     ) -> _RecoveryWatermarks | None:
         """Seed published quantity from the contiguous prefix proven by identity.
 
         All proven fees, including fills after an execution insert hole,
         count immediately. Replay advances quantity past those later fills
-        once it has repaired the hole. A failed executions read, or any
-        published quantity that its own durable row cannot explain, sets
-        ``blocked_reason``: replaying then could book a fill twice. An
+        once it has repaired the hole. A failed executions read, any
+        published quantity that its own durable row cannot explain, or an
+        order-row published total (``published_total_record``) above the
+        published executions sets ``blocked_reason``: replaying then could
+        book a fill twice. An
         unreadable durable plane returns None. Repositories without a
         durable plane use the execution size sum for both quantity seeds.
         """
@@ -1873,7 +1917,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execs = []
             blocked_reason: str | None = f"the executions read failed: {e}"
         else:
-            blocked_reason = self._unproven_publication(execs, fill_rows)
+            blocked_reason = self._unproven_publication(
+                execs, fill_rows
+            ) or self._unexplained_published_total(execs, published_total_record)
         exec_fees, published_exec_ids = self._published_recovery_evidence(execs, fill_rows)
         return _RecoveryWatermarks(
             self._published_fill_prefix(fill_rows, published_exec_ids),
@@ -3844,7 +3890,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for the reconciliation retry, and ``CANCELLED`` is published.
         """
         if result and result.status == ExchangeOrderStatusEnum.CANCELED:
-            await self._finalize_successful_cancel(cancel, exchange_name)
+            await self._finalize_successful_cancel(
+                cancel, exchange_name, float(result.filled or 0.0)
+            )
             await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
             logger.info(
                 f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
@@ -3854,19 +3902,24 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         logger.warning(f"[{exchange_name}] Cancel request for {cancel.exchange_order_id} failed")
 
     async def _finalize_successful_cancel(
-        self, cancel: OrderCancelData, exchange_name: OrderExchange
+        self, cancel: OrderCancelData, exchange_name: OrderExchange, reported_filled: float = 0.0
     ) -> None:
         """Finalize a venue-confirmed cancel under the tracked order's fill lock.
 
         Publish queued fills first; while any stays queued, keep correlation
-        so reconciliation replays it before the terminal. Keep correlation
-        until terminal evidence and any applicable order-row update succeed. This leaves a failed projection eligible for reconciliation
-        and an active row eligible for startup recovery. An untracked order still
-        gets a terminal attempt using its durable create or submit command.
+        so reconciliation replays it before the terminal. A cancel response
+        whose filled quantity exceeds the booked quantity is held the same
+        way, with an error, so reconciliation books the remainder from the
+        venue before the terminal. Keep correlation until terminal evidence
+        and any applicable order-row update succeed. This leaves a failed
+        projection eligible for reconciliation and an active row eligible for
+        startup recovery. An untracked order still gets a terminal attempt
+        using its durable create or submit command.
 
         Args:
             cancel: The cancel request the venue confirmed.
             exchange_name: Executor exchange, for lookups and logs.
+            reported_filled: Filled quantity in the venue's cancel response.
         """
         client_id = self.client_by_exchange.get(cancel.exchange_order_id, "")
         holder = self.pending_orders.get(client_id) if client_id else None
@@ -3876,9 +3929,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return
         async with holder.fill_lock:
             holder.confirmed_requested_cancel = cancel
+            holder.cancel_reported_filled = max(holder.cancel_reported_filled, reported_filled)
             if not await self._drain_unpublished_fills(
                 holder, cancel.exchange_order_id, exchange_name
             ):
+                return
+            if self._cancel_fill_unbooked(holder, exchange_name):
                 return
             if not await self._record_confirmed_cancel_terminal(cancel, holder, exchange_name):
                 return
@@ -3890,6 +3946,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 return
             self.client_by_exchange.pop(cancel.exchange_order_id, None)
             self._forget_pending_order(client_id)
+
+    @staticmethod
+    def _cancel_fill_unbooked(holder: PendingOrderState, exchange_name: OrderExchange) -> bool:
+        """Hold a cancel whose response reports more fill than was booked.
+
+        Returns:
+            True when the terminal must wait for reconciliation to book the rest.
+        """
+        if holder.cancel_reported_filled <= holder.last_seen_cum_qty + 1e-12:
+            return False
+        logger.error(
+            f"[{exchange_name}] Cancel for {holder.request.client_order_id} HELD: the "
+            f"cancel reports {holder.cancel_reported_filled} filled but only "
+            f"{holder.last_seen_cum_qty} is booked. Tracking stays, so reconciliation "
+            f"books the remainder from the venue before the terminal"
+        )
+        return True
 
     async def _project_terminal_order_row(
         self,
@@ -7718,17 +7791,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return exchange_order.filled <= pending.last_seen_cum_qty + 1e-12
 
     async def _retry_blocked_recovery(
-        self, pending: PendingOrderState, exchange_order: ExchangeOrderSnapshot
+        self,
+        pending: PendingOrderState,
+        exchange_oid: str,
+        exchange_order: ExchangeOrderSnapshot,
     ) -> bool:
-        """Lift a fill-recovery block only on exact evidence.
+        """Lift a fill-recovery block only on an exact proof from durable rows.
 
-        A proven prefix that already covers the venue fill leaves nothing to
-        book. Otherwise both durable planes are read again. An exact proof
-        replaces every watermark and queues unpublished rows under their own
-        IDs, so the gap corrective books only the venue-ahead remainder, once,
-        under its stable recon ID. Anything less keeps the order blocked.
-        The fill lock keeps a live fill from landing between the read and
-        the reseed.
+        A venue snapshot never lifts a block: a stale or zero snapshot says
+        nothing about what was published. Both durable planes are read again,
+        with the order row's published total. An exact proof replaces every
+        watermark and queues unpublished rows under their own IDs. The fill
+        lock is held from the read through the replay of that queue, so no
+        live fill can land between them. The gap corrective then books only
+        the venue-ahead remainder, once, under its stable recon ID. Anything
+        less keeps the order blocked.
 
         Returns:
             True when the block was lifted.
@@ -7736,17 +7813,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         client_order_id = pending.request.client_order_id
         async with pending.fill_lock:
-            if exchange_order.filled <= pending.last_seen_cum_qty + 1e-12:
-                pending.recovery_blocked = None
-                logger.warning(
-                    f"[{exchange_name}] Fill recovery unblocked for {client_order_id}: "
-                    f"the proven prefix covers the venue fill of {exchange_order.filled}"
-                )
-                return True
             seeds = None
             if pending.order_public_id is not None:
                 seeds = await self._read_recovery_watermarks(
-                    client_order_id, pending.order_public_id, exchange_name
+                    client_order_id,
+                    pending.order_public_id,
+                    exchange_name,
+                    pending.published_total_record,
                 )
             if seeds is None or seeds.blocked_reason is not None:
                 reason = seeds.blocked_reason if seeds is not None else "durable planes unreadable"
@@ -7758,10 +7831,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 return False
             self._apply_recovery_watermarks(pending, seeds, exchange_name)
-        logger.warning(
-            f"[{exchange_name}] Fill recovery unblocked for {client_order_id}: the "
-            f"published prefix is now proven by exec id"
-        )
+            logger.warning(
+                f"[{exchange_name}] Fill recovery unblocked for {client_order_id}: the "
+                f"published prefix is now proven by exec id"
+            )
+            await self._publish_queued_fills(pending, exchange_oid, exchange_name)
         return True
 
     async def _replay_before_correction(
@@ -7845,7 +7919,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         proves the published prefix exactly.
         """
         if pending.recovery_blocked is not None and not await self._retry_blocked_recovery(
-            pending, exchange_order
+            pending, exchange_oid, exchange_order
         ):
             return "deferred"
         if exchange_order.filled <= pending.last_seen_cum_qty:
@@ -8556,8 +8630,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             True when no fill awaits publication; False holds the terminal.
         """
+        if pending.recovery_blocked is None and await self._publish_queued_fills(
+            pending, exchange_order_id, exchange_name
+        ):
+            return True
+        logger.warning(
+            f"[{exchange_name}] Terminal for {pending.request.client_order_id} HELD: "
+            f"{len(pending.unpublished_fills)} recorded fills await publication "
+            f"(recovery blocked: {pending.recovery_blocked}); reconciliation replays "
+            f"them before the terminal"
+        )
+        return False
+
+    async def _publish_queued_fills(
+        self,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Publish queued fills in order under the caller's fill lock.
+
+        Returns:
+            True when the queue emptied or tracking ended; False when a
+            publish still fails.
+        """
         client_order_id = pending.request.client_order_id
-        while pending.recovery_blocked is None and pending.unpublished_fills:
+        while pending.unpublished_fills:
             exec_id, entry = next(iter(pending.unpublished_fills.items()))
             retry = self._unpublished_fill_update(
                 entry, exchange_order_id, pending.request, exchange_name
@@ -8566,16 +8664,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if self.pending_orders.get(client_order_id) is not pending:
                 return True
             if exec_id in pending.unpublished_fills:
-                break
-        if pending.recovery_blocked is None and not pending.unpublished_fills:
-            return True
-        logger.warning(
-            f"[{exchange_name}] Terminal for {client_order_id} HELD: "
-            f"{len(pending.unpublished_fills)} recorded fills await publication "
-            f"(recovery blocked: {pending.recovery_blocked}); reconciliation replays "
-            f"them before the terminal"
-        )
-        return False
+                return False
+        return True
 
     async def _handle_lifecycle_ack(
         self,
@@ -9012,20 +9102,52 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         exchange_name = self._get_exchange_name()
         try:
-            self._cleanup_expired_orphans()
-            resolved = self._resolve_execution_order(execution, exchange_name)
-            if resolved is None:
-                return
-            exchange_order_id, client_order_id, original_order = resolved
-            holder = self.pending_orders.get(client_order_id)
-            if holder is None:
-                return
-            async with holder.fill_lock:
-                await self._apply_correlated_execution(
-                    execution, exchange_order_id, client_order_id, original_order, exchange_name
-                )
+            for _attempt in range(_FILL_LOCK_RESOLVE_ATTEMPTS):
+                if await self._apply_under_current_holder(execution, exchange_name):
+                    return
+            logger.error(
+                f"[{exchange_name}] Execution {execution.exec_id} for order "
+                f"{execution.order_id} dropped: its tracking changed while it waited on "
+                f"the fill lock {_FILL_LOCK_RESOLVE_ATTEMPTS} times; reconciliation "
+                f"books any remainder from the venue"
+            )
         except Exception as e:
             logger.error(f"[{exchange_name}] Error processing execution: {e}")
+
+    async def _apply_under_current_holder(
+        self, execution: ExecutionUpdate, exchange_name: OrderExchange
+    ) -> bool:
+        """Apply one frame while the order it was correlated to still tracks it.
+
+        A frame can wait on the fill lock while a cancel or terminal ends
+        tracking. Without its holder every per-order dedupe is skipped, so a
+        fill already covered by a corrective would publish again. After the
+        lock is acquired the holder is checked once more. A changed holder
+        sends the frame back through correlation. A cancel or expiry frame
+        carries no quantity and keeps its record-once terminal path.
+
+        Returns:
+            False when the holder changed while the frame waited.
+        """
+        self._cleanup_expired_orphans()
+        resolved = self._resolve_execution_order(execution, exchange_name)
+        if resolved is None:
+            return True
+        exchange_order_id, client_order_id, original_order = resolved
+        holder = self.pending_orders[client_order_id]
+        async with holder.fill_lock:
+            if self.pending_orders.get(
+                client_order_id
+            ) is not holder and execution.exec_type not in ("canceled", "expired"):
+                logger.warning(
+                    f"[{exchange_name}] Execution {execution.exec_id} for {client_order_id} "
+                    f"waited on the fill lock while tracking changed; correlating it again"
+                )
+                return False
+            await self._apply_correlated_execution(
+                execution, exchange_order_id, client_order_id, original_order, exchange_name
+            )
+        return True
 
     async def _apply_correlated_execution(
         self,

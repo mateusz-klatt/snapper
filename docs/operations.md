@@ -997,7 +997,12 @@ blocks the order instead when any of these holds:
 - an execution row has no exec id (legacy history);
 - an execution published more than its own fill row, or has no fill row at
     all. A cumulative poll or a reconciliation corrective absorbed an
-    earlier fill's quantity under another id.
+    earlier fill's quantity under another id;
+- at startup recovery, the order row's `filled_size` is larger than the
+    sum of the order's `executions`. Only a successful publish writes
+    `filled_size`, so the difference was published, for example by a
+    corrective that absorbed a recorded fill and then lost its execution
+    insert. Replaying that recorded fill would book it twice.
 
 A blocked order publishes nothing more: no replay, no corrective, and no
 terminal. Live fills for it are written to `venue_events` but not
@@ -1009,16 +1014,16 @@ logs `Fill recovery still BLOCKED` at ERROR. A confirmed cancel or a stream
 terminal is held as well, so the engine's in-flight guard for the order
 stays held.
 
-Each reconciliation pass retries the proof. The block lifts by itself in
-two cases:
-
-- the venue's filled quantity no longer exceeds the proven prefix, so
-    there is nothing left to book;
-- a fresh read of both planes proves the prefix by exec id. A transient
-    `executions` read failure usually clears this way. Recovery then
-    replays the unpublished rows under their own ids, and the gap corrective
-    books only the venue-ahead remainder, once, under its stable
-    `recon-{order}-c{cum}` id.
+Each reconciliation pass retries the proof. The block lifts by itself only
+when a fresh read of both planes proves the prefix by exec id and the
+`executions` explain the `filled_size` read at startup. A venue snapshot
+never lifts a block, so a stale or zero snapshot cannot clear it and then
+let a corrective book a published fill again. A transient `executions`
+read failure usually clears this way. Recovery then replays the
+unpublished rows under their own ids while it still holds the order's fill
+lock, so no live fill can land between the proof and the replay. The gap
+corrective books only the venue-ahead remainder, once, under its stable
+`recon-{order}-c{cum}` id.
 
 To clear a block that does not lift by itself:
 
@@ -1032,6 +1037,21 @@ To clear a block that does not lift by itself:
 3. Leave the executor running for the next reconciliation pass, or restart
     it. Once the proof holds, the block lifts and the log shows
     `Fill recovery unblocked for <client_order_id>`.
+
+Ghost adoption reads no `filled_size` record, so there the check rests on
+the two durable planes alone.
+
+#### Confirmed cancels with unbooked fills
+
+A venue-confirmed cancel ends tracking only when the cancel response's
+filled quantity is already booked. When the response reports more, the
+executor logs `Cancel for <client_order_id> HELD: the cancel reports ...`
+at ERROR and keeps the order tracked. The next reconciliation pass reads
+the canceled order, books the remainder as a corrective, and then emits
+the terminal. A fill frame that waited on the order's fill lock while a
+cancel or terminal ended tracking is correlated again after it gets the
+lock, so it cannot skip the order's dedupe and publish a quantity that a
+corrective already booked.
 
 ### Executor task supervision and service restarts
 
