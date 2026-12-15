@@ -1502,6 +1502,9 @@ was already recorded. Before observing native inventory, Kraken Futures
 reconciliation retries locally retained cancel confirmations and stream
 terminals whose evidence was recorded. On startup, before the private
 stream starts, it restores confirmed terminals from durable events.
+Recovery converts stored order types, including `stop` and `stop_limit`,
+to their venue equivalents before registering the order. A malformed
+terminal is logged separately so the remaining orders can recover.
 Periodic inventory reads never register orders or replay fills. Inventory
 absence alone cannot establish terminal status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
@@ -1537,9 +1540,11 @@ zero, missing or already booked quantity the review starts at confirmation.
 Reconciliation reads the venue order during review and checks it before
 closing the row, even if its first poll comes after the interval. This
 preserves the original fill watermarks for a higher report or missed trade.
+If the database update fails, the review stays due and reconciliation
+retries the update even when the venue can no longer return the order.
 During review the trader can size new orders before a previously unknown
-fill is reported. Retries preserve the highest quantity and resend a
-failed notification.
+fill is reported. Reconciliation retries a failed terminal notification
+with the highest reported quantity while the fill gap is still open.
 
 The executor keeps the row active for late stream fills and reconciliation.
 It closes tracking on the first reconciliation after the deadline if the
@@ -1548,7 +1553,11 @@ recovers a gap. Both use the highest recorded terminal quantity for the
 same client order, shard and wallet. Venue IDs must agree when both
 are present. A lower or unavailable venue snapshot cannot erase that
 evidence. Duplicate reports and deferred corrections do not reset the
-deadline.
+deadline. A fill already waiting on the order lock when cleanup wins
+uses the original order's published quantity and fees to book only the
+missing delta. The updated row keeps its terminal status. A higher
+terminal quantity waiting on the same lock is recorded for recovery.
+Both handlers discard stale work if another order has taken the client ID.
 
 An untracked cancel or an id-less fill discarded as a duplicate can leave
 the engine waiting the full 420 seconds. Both processes log an error on
