@@ -4,10 +4,13 @@ import re
 import subprocess
 from fnmatch import fnmatchcase
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import cast
 
 import pytest
 import yaml
+
+from scripts.check_type_drift import get_files_to_check
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PROJECT_SCOPES = (
@@ -59,6 +62,136 @@ _PARENT_EXCLUSIONS = (
     | _PARENT_TEMPORARY_SOURCE_EXCLUSIONS
     | {_PARENT_BINARY_ASSET_EXCLUSION}
 )
+_FRONTEND_CONFIG_PATH = Path("frontend/sonar-project.properties")
+_FRONTEND_GENERATED_CPD_EXCLUSION = (
+    "sonar.cpd.exclusions",
+    "src/types/*.generated.ts,src/lib/schemas/*.generated.zod.ts",
+)
+"""The only suppression a submodule may carry: duplication detection skips the frontend's
+generated OpenAPI/WebSocket types and Zod schemas. Those files are deterministic generator
+output whose repeated operation shapes are not maintainable duplication, and every added
+endpoint would otherwise re-trigger the new-code duplication gate. The files stay analysed
+for issues, coverage and security; only copy-paste detection is narrowed, and only to these
+exact generated globs."""
+_SCOPE_KEYS = frozenset(
+    {"sonar.sources", "sonar.tests", "sonar.test.inclusions", "sonar.inclusions"}
+)
+_ALLOWED_PROPERTY_KEYS: dict[Path, frozenset[str]] = {
+    _PARENT_CONFIG_PATH: frozenset(
+        {
+            "sonar.projectKey",
+            "sonar.organization",
+            "sonar.sources",
+            "sonar.tests",
+            "sonar.python.coverage.reportPaths",
+            "sonar.test.inclusions",
+            "sonar.exclusions",
+            "sonar.python.version",
+            "sonar.sourceEncoding",
+        }
+    ),
+    _FRONTEND_CONFIG_PATH: frozenset(
+        {
+            "sonar.projectKey",
+            "sonar.organization",
+            "sonar.host.url",
+            "sonar.sources",
+            "sonar.tests",
+            "sonar.test.inclusions",
+            "sonar.cpd.exclusions",
+            "sonar.typescript.tsconfigPaths",
+            "sonar.javascript.environments",
+            "sonar.javascript.lcov.reportPaths",
+            "sonar.typescript.lcov.reportPaths",
+            "sonar.sourceEncoding",
+        }
+    ),
+    Path("integrations/snapper-mcp/sonar-project.properties"): frozenset(
+        {
+            "sonar.projectKey",
+            "sonar.organization",
+            "sonar.host.url",
+            "sonar.sources",
+            "sonar.tests",
+            "sonar.test.inclusions",
+            "sonar.typescript.tsconfigPaths",
+            "sonar.javascript.environments",
+            "sonar.javascript.lcov.reportPaths",
+            "sonar.typescript.lcov.reportPaths",
+            "sonar.sourceEncoding",
+        }
+    ),
+    Path("integrations/snapper-delegate/sonar-project.properties"): frozenset(
+        {
+            "sonar.projectKey",
+            "sonar.organization",
+            "sonar.host.url",
+            "sonar.sources",
+            "sonar.tests",
+            "sonar.test.inclusions",
+            "sonar.python.version",
+            "sonar.python.coverage.reportPaths",
+            "sonar.sourceEncoding",
+        }
+    ),
+    Path("ios/sonar-project.properties"): frozenset(
+        {
+            "sonar.projectKey",
+            "sonar.organization",
+            "sonar.host.url",
+            "sonar.sources",
+            "sonar.tests",
+            "sonar.test.inclusions",
+            "sonar.coverageReportPaths",
+            "sonar.sourceEncoding",
+            "sonar.python.version",
+        }
+    ),
+    Path("android/sonar-project.properties"): frozenset(
+        {
+            "sonar.projectKey",
+            "sonar.organization",
+            "sonar.sourceEncoding",
+            "sonar.kotlin.source.version",
+            "sonar.java.source",
+            "sonar.sources",
+            "sonar.tests",
+            "sonar.test.inclusions",
+            "sonar.coverage.jacoco.xmlReportPaths",
+        }
+    ),
+}
+"""Every key each Sonar config may set. Any other key, including a tuning key such as
+``sonar.cpd.<language>.minimumTokens`` or a per-language exclusion, fails, so a new key is
+a reviewed change to this table rather than a silent widening of what the scanner skips."""
+_PINNED_SCOPE_VALUES: dict[Path, dict[str, str | frozenset[str]]] = {
+    relative_path: {
+        "sonar.sources": ".",
+        "sonar.tests": ".",
+        "sonar.test.inclusions": test_inclusions,
+        **(
+            {"sonar.exclusions": _PARENT_EXCLUSIONS} if relative_path == _PARENT_CONFIG_PATH else {}
+        ),
+        **(
+            dict([_FRONTEND_GENERATED_CPD_EXCLUSION])
+            if relative_path == _FRONTEND_CONFIG_PATH
+            else {}
+        ),
+    }
+    for relative_path, _project_root, test_inclusions in _PROJECT_SCOPES
+}
+"""Exact values of the keys that decide what is analysed. A string must match verbatim; a
+set must equal the comma-separated items, each listed once."""
+_FRONTEND_GENERATOR_OUTPUTS = frozenset(
+    path.relative_to(_REPO_ROOT / "frontend").as_posix()
+    for path in get_files_to_check(_REPO_ROOT)
+    if path.is_relative_to(_REPO_ROOT / "frontend")
+)
+"""Frontend files written by the ``ui-gen-*`` targets, taken from the type-drift check."""
+_CANONICAL_PROPERTY_LINE = re.compile(r"(?P<key>sonar\.[A-Za-z0-9_.-]+)=(?P<value>[!-\[\]-~]+)")
+"""One active line: a lowercase ``sonar.`` key, a bare ``=``, and a printable ASCII value
+without whitespace or backslashes, so Java's escapes and continuations cannot occur."""
+_JAVA_LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _INDEPENDENT_DELEGATE_SOURCE_WITNESS = (
     "integrations/snapper-delegate/src/snapper_delegate/runner.py"
 )
@@ -118,17 +251,32 @@ _INLINE_SUPPRESSION_PATTERNS = (
 )
 
 
-def _read_properties(config_path: Path) -> dict[str, str]:
-    """Parse active key-value properties from one Sonar configuration."""
+def _parse_canonical_properties(text: str) -> dict[str, str]:
+    """Parse Sonar properties, refusing any syntax whose Java decoding could differ.
+
+    Lines split exactly where ``java.util.Properties`` splits them, and ``#`` or ``!``
+    lines are comments. Every other non-blank line must be canonical and set a new key,
+    which rules out escapes, continuations, ``:`` or whitespace separators, padding
+    around ``=``, and a later line overriding an earlier one.
+    """
     properties: dict[str, str] = {}
-    for line in config_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    for line in _JAVA_LINE_BREAK.split(text):
+        stripped = line.lstrip(" \t\f")
+        if not stripped or stripped[0] in "#!":
             continue
-        key, separator, value = stripped.partition("=")
-        assert separator, f"Malformed Sonar property in {config_path}: {line}"
-        properties[key.strip()] = value.strip()
+        match = _CANONICAL_PROPERTY_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"non-canonical Sonar property line: {line!r}")
+        key = match["key"]
+        if key in properties:
+            raise ValueError(f"duplicate Sonar property: {key}")
+        properties[key] = match["value"]
     return properties
+
+
+def _read_properties(config_path: Path) -> dict[str, str]:
+    """Parse the canonical active properties of one Sonar configuration file."""
+    return _parse_canonical_properties(config_path.read_text(encoding="utf-8"))
 
 
 def _is_suppressive_property(key: str) -> bool:
@@ -140,6 +288,50 @@ def _is_suppressive_property(key: str) -> bool:
         or normalized_key.endswith(".file.suffixes")
         or (normalized_key.endswith(".inclusions") and normalized_key != "sonar.test.inclusions")
     )
+
+
+def _is_scope_property(key: str) -> bool:
+    """Return whether a key decides what is analysed or how duplication is detected."""
+    return (
+        key in _SCOPE_KEYS
+        or key.casefold().startswith("sonar.cpd.")
+        or _is_suppressive_property(key)
+    )
+
+
+def _matches_pinned(value: str | None, expected: str | frozenset[str]) -> bool:
+    """Return whether a property value equals its pinned string or item set."""
+    if value is None:
+        return False
+    if isinstance(expected, str):
+        return value == expected
+    items = value.split(",")
+    return len(items) == len(set(items)) and frozenset(items) == expected
+
+
+def _policy_violations(relative_path: Path, properties: dict[str, str]) -> list[str]:
+    """List every way one config departs from its allowed keys and pinned scope.
+
+    Only the parent's exact ``sonar.exclusions`` and the frontend's exact generated-code
+    ``sonar.cpd.exclusions`` are pinned suppressions, so either value changed, or either
+    key in any other config, is a violation.
+    """
+    pinned = _PINNED_SCOPE_VALUES[relative_path]
+    violations = [
+        f"unexpected key {key}"
+        for key in sorted(properties.keys() - _ALLOWED_PROPERTY_KEYS[relative_path])
+    ]
+    violations.extend(
+        f"unpinned scope key {key}"
+        for key in sorted(properties)
+        if _is_scope_property(key) and key not in pinned
+    )
+    violations.extend(
+        f"{key} differs from its pinned value"
+        for key, expected in sorted(pinned.items())
+        if not _matches_pinned(properties.get(key), expected)
+    )
+    return violations
 
 
 def _is_document_or_test(relative_path: Path) -> bool:
@@ -205,36 +397,26 @@ def _workflow_action_steps(workflow_path: Path) -> list[tuple[str, int, dict[str
 
 
 @pytest.mark.parametrize(
-    ("relative_path", "project_root", "expected_test_inclusions"),
-    _PROJECT_SCOPES,
+    ("relative_path", "project_root"),
+    [(relative_path, project_root) for relative_path, project_root, _ in _PROJECT_SCOPES],
 )
 def test_sonar_configs_analyze_the_full_checked_out_scope(
     relative_path: Path,
     project_root: Path,
-    expected_test_inclusions: str,
 ) -> None:
-    """Require the complete declared scope and only approved exact exclusions.
+    """Require the complete declared scope, allowed keys and only approved exclusions.
 
     Given: one of the active Snapper Sonar project configurations,
-    When: its source, test, and suppressive properties are inspected,
+    When: its canonical properties are checked against the key allowlist and pinned scope,
     Then: the complete checked-out project is analyzed with tests classified explicitly,
-        and only the parent carries the explicitly approved exact exclusions.
+        and only the parent and the frontend's generated-code duplication allowlist
+        carry the explicitly approved exact exclusions.
     """
     assert project_root.is_dir()
     properties = _read_properties(_REPO_ROOT / relative_path)
-    assert properties["sonar.sources"] == "."
-    assert properties["sonar.tests"] == "."
-    assert properties["sonar.test.inclusions"] == expected_test_inclusions
-
-    suppressions = {key for key in properties if _is_suppressive_property(key)}
+    assert _policy_violations(relative_path, properties) == []
     if relative_path == _PARENT_CONFIG_PATH:
-        exclusions = frozenset(
-            item.strip() for item in properties["sonar.exclusions"].split(",") if item.strip()
-        )
-        assert exclusions == _PARENT_EXCLUSIONS, (
-            "only independently analyzed projects, the temporary oversized repository "
-            "module, and the binary showcase GIF may be excluded"
-        )
+        exclusions = frozenset(properties["sonar.exclusions"].split(","))
         assert (_REPO_ROOT / _INDEPENDENT_DELEGATE_SOURCE_WITNESS).is_file()
         assert (_REPO_ROOT / next(iter(_PARENT_TEMPORARY_SOURCE_EXCLUSIONS))).is_file()
         with (_REPO_ROOT / _PARENT_BINARY_ASSET_EXCLUSION).open("rb") as asset:
@@ -242,8 +424,233 @@ def test_sonar_configs_analyze_the_full_checked_out_scope(
         assert any(
             fnmatchcase(_INDEPENDENT_DELEGATE_SOURCE_WITNESS, pattern) for pattern in exclusions
         )
-        suppressions.remove("sonar.exclusions")
-    assert suppressions == set()
+
+
+def test_frontend_config_carries_exactly_the_generated_cpd_exclusion() -> None:
+    """Pin the frontend's single approved suppression to its exact value.
+
+    Given: the checked-out frontend Sonar configuration,
+    When: its suppressive properties are collected,
+    Then: the generated-code duplication exclusion is the only one, with the exact globs.
+    """
+    properties = _read_properties(_REPO_ROOT / _FRONTEND_CONFIG_PATH)
+    suppressive = {key: value for key, value in properties.items() if _is_suppressive_property(key)}
+    assert suppressive == dict([_FRONTEND_GENERATED_CPD_EXCLUSION])
+
+
+def test_frontend_generated_cpd_globs_match_exactly_the_generator_outputs() -> None:
+    """Keep the duplication globs on generator output and away from hand-written code.
+
+    Given: the files tracked by the frontend repository and the ``ui-gen-*`` outputs,
+    When: the approved duplication globs are matched against the tracked files,
+    Then: they match exactly the generator outputs, so a hand-written
+        ``*.generated.ts`` file next to them fails until a generator writes it.
+    """
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=_REPO_ROOT / "frontend",
+        check=True,
+        capture_output=True,
+    ).stdout.split(b"\0")
+    tracked_paths = [PurePosixPath(raw.decode("utf-8")) for raw in tracked if raw]
+    globs = _FRONTEND_GENERATED_CPD_EXCLUSION[1].split(",")
+    matched = {
+        path.as_posix() for path in tracked_paths if any(path.full_match(glob) for glob in globs)
+    }
+    assert len(_FRONTEND_GENERATOR_OUTPUTS) == 7
+    assert matched == _FRONTEND_GENERATOR_OUTPUTS
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "sonar.sources=.\r\nsonar.tests=.\r\n",
+            {"sonar.sources": ".", "sonar.tests": "."},
+            id="crlf-line-endings",
+        ),
+        pytest.param(
+            "sonar.sources=.\rsonar.tests=.",
+            {"sonar.sources": ".", "sonar.tests": "."},
+            id="bare-cr-line-endings",
+        ),
+        pytest.param(
+            "! sonar.cpd.exclusions=**/*\n  # sonar.exclusions=**\nsonar.sources=.",
+            {"sonar.sources": "."},
+            id="bang-and-hash-comments",
+        ),
+        pytest.param(
+            "# a comment ending in a backslash \\\nsonar.sources=.\n \t\n",
+            {"sonar.sources": "."},
+            id="comment-is-not-continued",
+        ),
+    ],
+)
+def test_canonical_properties_parse_like_java(text: str, expected: dict[str, str]) -> None:
+    """Read comments and line breaks the way ``java.util.Properties`` does.
+
+    Given: raw property text using CRLF, CR, ``!``/``#`` comments or blank lines,
+    When: it is parsed canonically,
+    Then: exactly the properties Java would load are returned.
+    """
+    assert _parse_canonical_properties(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            "sonar.cpd.exclusions=src/types/*.generated.ts\nsonar.cpd.exclusion\\u0073=**/*",
+            id="unicode-escape-in-key",
+        ),
+        pytest.param("sonar.cpd.exclusions=\\u002a\\u002a", id="unicode-escape-in-value"),
+        pytest.param(
+            "sonar.cpd.exclusions=src/types/*.generated.ts,\\\n    src/lib/**",
+            id="continuation-line",
+        ),
+        pytest.param(
+            "sonar.cpd.exclusions=src/types/*.generated.ts\nsonar.cpd.exclusions=**/*",
+            id="duplicate-key",
+        ),
+        pytest.param("SONAR.CPD.EXCLUSIONS=**/*", id="uppercase-key"),
+        pytest.param("sonar.cpd.exclusions:**/*", id="colon-separator"),
+        pytest.param("sonar.cpd.exclusions **/*", id="whitespace-separator"),
+        pytest.param("sonar.cpd.exclusions = **/*", id="spaces-around-equals"),
+        pytest.param("  sonar.cpd.exclusions=**/*", id="indented-line"),
+        pytest.param("sonar.sources=. ", id="trailing-whitespace"),
+        pytest.param("sonar.sources=", id="empty-value"),
+        pytest.param("sonar.sources=src\\main", id="backslash-in-value"),
+    ],
+)
+def test_non_canonical_properties_are_rejected(text: str) -> None:
+    """Refuse property syntax whose Java decoding could hide a suppression.
+
+    Given: raw property text with an escape, continuation, duplicate key, case change,
+        alternative separator, padding or empty value,
+    When: it is parsed canonically,
+    Then: parsing fails instead of returning a value Sonar might decode differently.
+    """
+    with pytest.raises(ValueError, match="non-canonical|duplicate"):
+        _parse_canonical_properties(text)
+
+
+_MCP_CONFIG_PATH = Path("integrations/snapper-mcp/sonar-project.properties")
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "overrides"),
+    [
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.cpd.exclusions": f"{_FRONTEND_GENERATED_CPD_EXCLUSION[1]},src/lib/**"},
+            id="frontend-extra-glob",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.cpd.exclusions": "src/types/*.generated.ts"},
+            id="frontend-different-cpd-value",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.cpd.typescript.minimumTokens": "999999"},
+            id="frontend-cpd-minimum-tokens",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.cpd.js.exclusions": "**"},
+            id="frontend-language-cpd-exclusion",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.inclusions": "src/types/**"},
+            id="frontend-source-inclusion",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.coverage.exclusions": "src/types/*.generated.ts"},
+            id="frontend-coverage-exclusion",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.exclusions": "src/types/*.generated.ts"},
+            id="frontend-source-exclusion",
+        ),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.issue.ignore.multicriteria": "e1"},
+            id="frontend-issue-ignore",
+        ),
+        pytest.param(_FRONTEND_CONFIG_PATH, {"sonar.sources": "src"}, id="frontend-sources"),
+        pytest.param(
+            _FRONTEND_CONFIG_PATH,
+            {"sonar.test.inclusions": "src/**"},
+            id="frontend-test-inclusions",
+        ),
+        pytest.param(_FRONTEND_CONFIG_PATH, {"sonar.verbose": "true"}, id="frontend-unknown-key"),
+        pytest.param(
+            _MCP_CONFIG_PATH,
+            dict([_FRONTEND_GENERATED_CPD_EXCLUSION]),
+            id="mcp-same-cpd-property",
+        ),
+        pytest.param(
+            Path("integrations/snapper-delegate/sonar-project.properties"),
+            dict([_FRONTEND_GENERATED_CPD_EXCLUSION]),
+            id="delegate-same-cpd-property",
+        ),
+        pytest.param(
+            Path("ios/sonar-project.properties"),
+            dict([_FRONTEND_GENERATED_CPD_EXCLUSION]),
+            id="ios-same-cpd-property",
+        ),
+        pytest.param(
+            Path("android/sonar-project.properties"),
+            dict([_FRONTEND_GENERATED_CPD_EXCLUSION]),
+            id="android-same-cpd-property",
+        ),
+        pytest.param(
+            _PARENT_CONFIG_PATH,
+            dict([_FRONTEND_GENERATED_CPD_EXCLUSION]),
+            id="parent-same-cpd-property",
+        ),
+        pytest.param(
+            _PARENT_CONFIG_PATH,
+            {"sonar.exclusions": "frontend/**,frontend/**"},
+            id="parent-changed-exclusions",
+        ),
+        pytest.param(
+            _MCP_CONFIG_PATH,
+            {"sonar.cpd.typescript.minimumTokens": "999999"},
+            id="mcp-cpd-minimum-tokens",
+        ),
+    ],
+)
+def test_policy_rejects_keys_and_values_outside_the_allowlist(
+    relative_path: Path,
+    overrides: dict[str, str],
+) -> None:
+    """Approve only the pinned scope of each config and nothing near it.
+
+    Given: the checked-out properties of one config with one key added or changed,
+    When: its policy violations are computed,
+    Then: an extra or different glob, a tuning or suppressive key, a changed scope value,
+        an unknown key, or the frontend's property in any other config is a violation.
+    """
+    properties = {**_read_properties(_REPO_ROOT / relative_path), **overrides}
+    assert _policy_violations(relative_path, properties) != []
+
+
+def test_policy_requires_every_pinned_scope_key() -> None:
+    """Fail when a pinned scope key, such as the approved exclusion, is removed.
+
+    Given: the frontend properties without the generated-code duplication exclusion,
+    When: its policy violations are computed,
+    Then: the missing pinned key is reported.
+    """
+    properties = _read_properties(_REPO_ROOT / _FRONTEND_CONFIG_PATH)
+    del properties["sonar.cpd.exclusions"]
+    assert _policy_violations(_FRONTEND_CONFIG_PATH, properties) == [
+        "sonar.cpd.exclusions differs from its pinned value"
+    ]
 
 
 @pytest.mark.parametrize("project_root", _TRACKED_TEXT_PROJECT_ROOTS)
