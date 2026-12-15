@@ -1605,8 +1605,8 @@ class TestGhostAdoptionHardening:
         )
         ex.repository.get_executions_for_order = AsyncMock(
             return_value=[
-                {"size": 0.4, "fee": 0.01, "fee_asset": "EUR"},
-                {"size": 0.2, "fee": 0.02, "fee_asset": "EUR"},
+                {"size": 0.4, "exec_id": "e-1", "fee": 0.01, "fee_asset": "EUR"},
+                {"size": 0.2, "exec_id": "e-2", "fee": 0.02, "fee_asset": "EUR"},
             ]
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())

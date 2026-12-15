@@ -396,9 +396,19 @@ emits); ``emitted`` is asserted from the COMMITTED watermark (advanced
 only on publish success), so a swallowed corrective publish failure
 also reports ``deferred``; ``no_gap`` is the ordinary clean outcome."""
 
-_RecoveryWatermarks = tuple[float, float, list[VenueEventRow], dict[str, float]]
 _PortfolioReconciliationKey = tuple[str, str, str, str, int]
 _SpotPrecisionEvidenceWork = tuple[SQLAlchemyRepository, VenueAccountAttemptRow]
+
+
+@dataclass(frozen=True)
+class _RecoveryWatermarks:
+    """Quantity, fee and identity evidence shared by recovery and adoption."""
+
+    last_seen_cum_qty: float
+    last_recorded_cum_qty: float
+    fill_rows: list[VenueEventRow]
+    published_fees: dict[str, float]
+    published_exec_ids: set[str]
 
 
 @dataclass(frozen=True)
@@ -831,11 +841,14 @@ class PendingOrderState:
         oneshot: Whether the order belongs to a one-shot journal. An unresolved
             Kraken lookup leaves this as None and uses exact fill deltas until
             the next lookup can classify the order.
-        unpublished_fees: Recorded Kraken fees by execution ID. A journal
+        recovered_published_exec_ids: Recovered publication evidence kept
+            with the order so a cache eviction cannot hide a proven fill.
+        unpublished_fees: Recorded fees by execution ID awaiting replay. A journal
             lookup can recover between the durable write and a publish retry,
             but both deliveries must agree with the recorded amount and asset.
-        unpublished_fills: The corresponding Kraken frames or recovered rows in
-            durable order, retried before later stream fills or gap corrections.
+        unpublished_fills: Live Kraken frames or recovered rows in durable
+            order, including proven later rows that advance quantity once
+            earlier gaps are replayed.
     """
 
     request: OrderRequestData
@@ -863,6 +876,7 @@ class PendingOrderState:
     oneshot: bool | None = None
     unpublished_fees: dict[str, tuple[float, str]] = field(default_factory=dict)
     unpublished_fills: dict[str, ExecutionUpdate | VenueEventRow] = field(default_factory=dict)
+    recovered_published_exec_ids: set[str] = field(default_factory=set)
 
 
 def _ledger_boundary_mark(
@@ -1432,7 +1446,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ``gap = filled - last_seen = 0`` by construction). Sequence:
 
         1. Read the durable plane (``venue_events`` cumulative fill rows)
-           and the published plane (``executions`` sum — rows are inserted
+           and the published plane (``executions`` rows — inserted
            only after a successful publish) and seed the dual watermarks
            from what each plane actually proves.
         2. Resolve the venue snapshot and classify open / terminal /
@@ -1442,8 +1456,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         3. Register the pending entry FIRST (real ``db_order_id`` PK, so
            post-recovery status updates hit the actual row) and pre-warm
            the exec-id LRU with already-published row ids.
-        4. Republish recorded-but-unpublished ID-BEARING rows (the
-           ``durable_max - exec_sum`` tail) through the normal pipeline
+        4. Republish recorded-but-unproven ID-BEARING rows through the normal pipeline
            under their ORIGINAL exec ids — every consumer (engine
            ``apply_fill``, checkpoint replay, executions insert's partial
            unique index) dedupes by exec id, so a consumer that already
@@ -1511,34 +1524,39 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> tuple[PendingOrderState, list[VenueEventRow]]:
         """Create and register the pending state for one recovery row."""
         client_order_id = db_order["client_order_id"]
-        fill_rows: list[VenueEventRow]
         if seeds is None:
             venue_filled = float(snapshot.filled or 0.0) if snapshot is not None else 0.0
-            last_seen, durable_max, fill_rows = venue_filled, venue_filled, []
-            published_fee_seed: dict[str, float] = {}
+            seeds = _RecoveryWatermarks(venue_filled, venue_filled, [], {}, set())
             logger.error(
                 f"[{exchange_name}] Recovery: durable fill history unreadable for "
                 f"{client_order_id} - falling back to venue-truth seeding "
                 f"(downtime gap for this order will NOT be healed)"
             )
-        else:
-            last_seen, durable_max, fill_rows, published_fee_seed = seeds
         pending = PendingOrderState(
             request=self._build_recovered_request(db_order, client_order_id, exchange_name),
             db_order_id=db_order.get("id"),
             order_public_id=db_order["public_id"],
             exchange_order_id=exchange_order_id,
-            last_seen_cum_qty=last_seen,
-            last_recorded_cum_qty=durable_max,
-            last_recorded_fee=self._sum_row_fees(fill_rows),
-            last_published_fee=published_fee_seed,
             recovered=True,
         )
-        self._absorb_idless_recovery_fills(client_order_id, pending, fill_rows, exchange_name)
-        self._seed_unpublished_fills(pending, fill_rows, exchange_name)
+        self._apply_recovery_watermarks(pending, seeds, exchange_name)
         self.pending_orders[client_order_id] = pending
         self.client_by_exchange[exchange_order_id] = client_order_id
-        return pending, fill_rows
+        return pending, seeds.fill_rows
+
+    def _apply_recovery_watermarks(
+        self, pending: PendingOrderState, seeds: _RecoveryWatermarks, exchange_name: OrderExchange
+    ) -> None:
+        """Restore both fee planes and queue recorded rows in cumulative order."""
+        pending.last_seen_cum_qty = seeds.last_seen_cum_qty
+        pending.last_recorded_cum_qty = seeds.last_recorded_cum_qty
+        pending.last_recorded_fee = self._sum_row_fees(seeds.fill_rows)
+        pending.last_published_fee = seeds.published_fees
+        pending.recovered_published_exec_ids = seeds.published_exec_ids
+        self._absorb_idless_recovery_fills(
+            pending.request.client_order_id, pending, seeds.fill_rows, exchange_name
+        )
+        self._seed_unpublished_fills(pending, seeds.fill_rows)
 
     def _absorb_idless_recovery_fills(
         self,
@@ -1665,32 +1683,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return False
         return True
 
-    def _published_fee_seed(
-        self, execs: list[ExecutionRow], kraken_rows: list[VenueEventRow]
-    ) -> dict[str, float]:
-        """Count each published fee once, even after a failed execution insert.
+    def _published_recovery_evidence(
+        self, execs: list[ExecutionRow], fill_rows: list[VenueEventRow]
+    ) -> tuple[dict[str, float], set[str]]:
+        """Recover the fee totals and their execution identities together.
 
         A later insert can succeed after an earlier one failed. Its size can
-        cover the missing row in the quantity seed. Only the execution IDs
-        tell us which commissions the database already includes.
-
-        Args:
-            execs: Execution rows for one order.
-            kraken_rows: Durable Kraken fills for that order, empty on other venues.
-
-        Returns:
-            Signed fee totals keyed by fee asset.
+        match or exceed the missing fill's size. An execution ID proves
+        which fill published. The local cache can also prove publication
+        when this process logged the durable fill and its execution insert
+        failed.
         """
         totals: dict[str, float] = {}
-        counted: set[str | None] = set()
+        counted: set[str] = set()
         for execution_row in execs:
-            counted.add(execution_row.get("exec_id"))
+            if exec_id := execution_row.get("exec_id"):
+                counted.add(exec_id)
             fee = execution_row.get("fee") or 0.0
             if not fee:
                 continue
             asset = execution_row.get("fee_asset") or ""
             totals[asset] = totals.get(asset, 0.0) + fee
-        for row in kraken_rows:
+        for row in fill_rows:
             exec_id = row["exec_id"]
             if not exec_id or exec_id in counted or exec_id not in self._seen_exec_ids:
                 continue
@@ -1698,7 +1712,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             fee, asset = self._recorded_fee(row)
             if asset or fee:
                 totals[asset] = totals.get(asset, 0.0) + fee
-        return totals
+        return totals, counted
+
+    @staticmethod
+    def _published_fill_prefix(
+        fill_rows: list[VenueEventRow], published_exec_ids: set[str]
+    ) -> float:
+        """Advance through ordered rows until the first fill without publication evidence."""
+        last_seen = 0.0
+        for row in fill_rows:
+            cum = row["cum_fill_size"]
+            if cum is None or cum <= last_seen + 1e-12:
+                continue
+            if row["exec_id"] not in published_exec_ids:
+                break
+            last_seen = cum
+        return last_seen
 
     @staticmethod
     def _sum_row_fees(fill_rows: list[VenueEventRow]) -> dict[str, float]:
@@ -1739,39 +1768,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         client_order_id: str,
         order_public_id: str,
         exchange_name: OrderExchange,
-    ) -> tuple[float, float, list[VenueEventRow], dict[str, float]] | None:
-        """Read both truth planes and derive honest watermark seeds.
+    ) -> _RecoveryWatermarks | None:
+        """Seed published quantity from the contiguous prefix proven by identity.
 
-        Returns:
-            ``(last_seen_seed, durable_max, fill_rows, published_fee_seed)``
-            where ``published_fee_seed`` includes signed execution fees
-            and any missing Kraken fees proven published by this process.
-            Comparing net totals by asset loses signed components
-            (a published ``+0.10`` charge plus an unpublished ``-0.15``
-            rebate net to opposite-sign totals, and any netting rule
-            then mis-anchors later cumulative correctives): a row recorded before the crash but never
-            published carries fee the engine was never charged, so
-            seeding the published fee watermark from ALL durable rows
-            would make the republished tail (and any cumulative-fee
-            corrective) silently fee-less. The republish path advances
-            the watermark per successful publish through the normal
-            booking pipeline, and
-            ``last_seen_seed = min(executions_sum, durable_max)`` (the
-            engine was never told more than what was durably recorded —
-            the clamp guards pre-dual-watermark history), or None when
-            the durable plane is unreadable (caller falls back to legacy
-            venue-truth seeding for this order only). An unreadable
-            published plane seeds the committed watermark CONSERVATIVELY
-            to 0.0 and republishes the entire ID-BEARING durable tail —
-            seeding it to the durable max would permanently mark a
-            recorded-but-unpublished fill as shown (the engine never saw
-            it, the venue matches the durable plane, so no later recon
-            gap could ever surface it); republishing is idempotent
-            because every consumer dedupes by exec id. ID-LESS rows are
-            never republished — they count as shown per the recovery
-            policy (see :meth:`_recover_single_order`).
-            Non-SQLAlchemy repositories have no durable plane: both seeds
-            come from the executions sum and no rows exist to republish.
+        All proven fees, including fills after an execution insert hole,
+        count immediately. Replay advances quantity past those later fills
+        once it has repaired the hole. When the executions read fails,
+        replay relies on local publication evidence and resends unproven
+        ID-bearing rows under their original IDs. An unreadable durable
+        plane returns None. Repositories without a durable plane use the
+        execution size sum for both quantity seeds.
         """
         repository = self._require_repository()
         now = datetime.now(UTC)
@@ -1779,14 +1785,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             try:
                 execs = await repository.get_executions_for_order(order_public_id, now)
                 exec_sum = sum(e["size"] for e in execs)
-                exec_fees = self._published_fee_seed(execs, [])
+                exec_fees, published_exec_ids = self._published_recovery_evidence(execs, [])
             except Exception as e:
                 logger.warning(
                     f"[{exchange_name}] Recovery: executions unreadable for {client_order_id}: {e}"
                 )
                 exec_sum = 0.0
                 exec_fees = {}
-            return exec_sum, exec_sum, [], exec_fees
+                published_exec_ids = set()
+            return _RecoveryWatermarks(exec_sum, exec_sum, [], exec_fees, published_exec_ids)
         try:
             fill_rows = await repository.get_fill_venue_events_for_order(client_order_id)
         except Exception as e:
@@ -1801,19 +1808,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 durable_max = row_cum
         try:
             execs = await repository.get_executions_for_order(order_public_id, now)
-            exec_sum = sum(e["size"] for e in execs)
         except Exception as e:
             logger.warning(
                 f"[{exchange_name}] Recovery: executions unreadable for "
-                f"{client_order_id} - republishing the full durable tail "
+                f"{client_order_id} - republishing unproven durable fills "
                 f"(idempotent via exec-id/fallback dedupe): {e}"
             )
             execs = []
-            exec_sum = 0.0
-        exec_fees = self._published_fee_seed(
-            execs, fill_rows if exchange_name == ExchangeEnum.KRAKEN else []
+        exec_fees, published_exec_ids = self._published_recovery_evidence(execs, fill_rows)
+        return _RecoveryWatermarks(
+            self._published_fill_prefix(fill_rows, published_exec_ids),
+            durable_max,
+            fill_rows,
+            exec_fees,
+            published_exec_ids,
         )
-        return min(exec_sum, durable_max), durable_max, fill_rows, exec_fees
 
     async def _resolve_recovery_snapshot(
         self,
@@ -1895,11 +1904,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self,
         pending: PendingOrderState,
         rows: list[VenueEventRow],
-        exchange_name: OrderExchange,
     ) -> None:
-        """Keep the first durable row per Kraken execution beyond the published prefix."""
-        if exchange_name != ExchangeEnum.KRAKEN:
-            return
+        """Queue the first durable row per execution beyond the published prefix."""
         seen: set[str] = set()
         seeded_cum = pending.last_seen_cum_qty
         for row in rows:
@@ -1945,7 +1951,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             recorded_fee=(fee, asset),
         )
         logger.info(
-            f"[{exchange_name}] Recovery: republishing recorded-but-unpublished fill "
+            f"[{exchange_name}] Recovery: replaying recorded fill "
             f"{row['exec_id']} (cum={row['cum_fill_size']})"
         )
         return update
@@ -6992,10 +6998,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         opposite failure: it marks recorded-but-unpublished fills (and
         their fees) as shown, silencing the fill-gap corrective that
         would deliver them. So adoption reuses the startup-recovery
-        seeding verbatim (``_read_recovery_watermarks``): committed
-        quantity = min(executions, durable), durable quantity = durable
-        max, published fees = executions plus missing Kraken fees proven
-        by the cache, recorded fees = deduped durable rows. The next fill-gap
+        seeding verbatim (``_read_recovery_watermarks``): the committed
+        quantity starts at the proven prefix, durable quantity at the
+        durable max, published fees include all proven fills, and recorded
+        fees come from deduped durable rows. The next fill-gap
         corrective then delivers any venue-ahead remainder WITH its fee.
         Requires the repaired ``order_public_id`` (the executions plane
         is keyed by it); FAIL-CLOSED without it or on a failed read —
@@ -7028,12 +7034,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"could double-book already-published fills)"
             )
             return False
-        last_seen, durable_max, fill_rows, exec_fees = seeds
-        pending.last_seen_cum_qty = last_seen
-        pending.last_recorded_cum_qty = durable_max
-        pending.last_recorded_fee = self._sum_row_fees(fill_rows)
-        pending.last_published_fee = exec_fees
-        self._seed_unpublished_fills(pending, fill_rows, exchange_name)
+        self._apply_recovery_watermarks(pending, seeds, exchange_name)
         return True
 
     async def _retry_rejected_restore(self, public_id: str) -> None:
@@ -8777,12 +8778,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if execution.last_qty is None and execution.cum_qty is None:
             return False
         exec_id = getattr(execution, "exec_id", None)
-        if exec_id and exec_id in self._seen_exec_ids:
+        pending = self.pending_orders.get(client_order_id)
+        if exec_id and self._has_published_exec_id(exec_id, pending):
             logger.debug(f"Skipping duplicate fill {exec_id} for {client_order_id}")
             return True
         if execution.last_qty is None:
             return False
-        pending = self.pending_orders.get(client_order_id)
         if (
             pending is not None
             and execution.cum_qty is not None
@@ -8794,6 +8795,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return True
         return False
+
+    def _has_published_exec_id(self, exec_id: str, pending: PendingOrderState | None) -> bool:
+        """Check local publication and the order's recovered evidence."""
+        return exec_id in self._seen_exec_ids or (
+            pending is not None and exec_id in pending.recovered_published_exec_ids
+        )
 
     def _register_seen_exec_id(self, exec_id: str | None) -> None:
         """Record a PUBLISHED fill's exec id in the bounded LRU.
@@ -8942,7 +8949,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending.unpublished_fees.pop(exec_id)
         cum = entry["cum_fill_size"] if isinstance(entry, dict) else entry.cum_qty
         if (
-            exec_id in self._seen_exec_ids
+            self._has_published_exec_id(exec_id, pending)
             and cum is not None
             and cum > pending.last_seen_cum_qty + 1e-12
         ):

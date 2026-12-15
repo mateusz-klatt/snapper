@@ -10599,7 +10599,7 @@ async def test_kraken_unpublished_fee_survives_recovery(route: str, fee: float, 
         first,
         _fill_row(0.4, 0.3, "ws-fee", fee=9.0),
     ]
-    repo.get_executions_for_order.return_value = [{"size": 0.1}]
+    repo.get_executions_for_order.return_value = [{"size": 0.1, "exec_id": "prefix"}]
     executor.repository = repo
     executor._recovered_oneshot = AsyncMock(return_value=False)
     if route == "restart":
@@ -10993,7 +10993,7 @@ async def test_adopted_seen_fill_restores_published_watermarks(fee: float | None
     """Resume replay after an execution insert was lost in this process.
 
     Given: A published fill whose execution row is missing at adoption,
-    When: A later stream fill triggers replay of the already seen ID,
+    When: Adoption restores the prefix from the local publication cache and another trade arrives,
     Then: Only the later fill publishes and its quantity and fee exclude the prefix.
     """
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
@@ -11012,7 +11012,7 @@ async def test_adopted_seen_fill_restores_published_watermarks(fee: float | None
     executor.repository = repo
     pending.order_public_id = "pub-c1"
     assert await executor._seed_adoption_watermarks(pending, order.client_order_id)
-    assert pending.last_seen_cum_qty == 0.0
+    assert pending.last_seen_cum_qty == 0.4
     if fee == 0.0:
         assert await executor._replay_before_correction(pending, "ex-1")
         assert pending.last_published_fee == {"EUR": 0.0}
@@ -11073,6 +11073,102 @@ async def test_adoption_counts_each_published_fee_once(second_size: float) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "exchange", "second_size"),
+    [
+        ("restart", "kraken", 0.3),
+        ("restart", "kraken", 0.4),
+        ("adopt", "kraken", 0.3),
+        ("adopt", "kraken", 0.4),
+        ("restart", "walutomat", 0.3),
+    ],
+)
+async def test_recovery_replays_execution_insert_hole(
+    route: str, exchange: OrderExchange, second_size: float
+) -> None:
+    """Recover an earlier fill by identity when the later execution is already stored.
+
+    Given: Two published fills with durable venue rows, but only the second execution insert succeeds,
+    When: A fresh executor restarts or adopts the order and discovers a venue-ahead fill,
+    Then: It repairs the missing execution under its original ID and books the corrective once.
+    """
+    instrument = "EUR-PLN" if exchange == "walutomat" else "BTC-EUR"
+    asset = instrument.partition("-")[2]
+    order = make_order(exchange=exchange, instrument=instrument, mode="live", quantity=2.0)
+    original, pending, published, recorded = _kraken_fee_executor(order)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.insert_execution.side_effect = [SQLAlchemyError("first execution insert failed"), None]
+    client = AsyncMock(spec=ExchangeClientBase)
+    client.repository = repo
+    client._tracker = SequenceTracker()
+    client._log_execution_to_db = ExchangeClientBase._log_execution_to_db.__get__(client)
+    original.exchange_client = client
+    original._get_exchange_name = MagicMock(return_value=exchange)
+    pending.order_public_id = "pub-c1"
+    first = replace(_kraken_fee_stream(order), exec_id="first", cum_fee=0.4, cum_fee_currency=asset)
+    second_cum = 0.4 + second_size
+    await original._process_execution(first)
+    await original._process_execution(
+        replace(first, exec_id="second", last_qty=second_size, cum_qty=second_cum, cum_fee=0.7)
+    )
+    repo.get_fill_venue_events_for_order.return_value = [
+        entry.args[0] for entry in recorded.await_args_list
+    ]
+    repo.get_executions_for_order.return_value = [repo.insert_execution.await_args_list[1].kwargs]
+    repo.insert_execution.side_effect = None
+
+    recovered, _, replayed, rewrites = _kraken_fee_executor(order)
+    recovered.pending_orders.clear()
+    recovered.client_by_exchange.clear()
+    recovered.repository = repo
+    recovered.exchange_client = client
+    recovered._get_exchange_name = MagicMock(return_value=exchange)
+    recovered._publish_order_status = AsyncMock(return_value=True)
+    recovered._recovered_oneshot = AsyncMock(return_value=False)
+    snapshot = replace(_kraken_fee_snapshot(order), status=ExchangeOrderStatusEnum.OPEN, amount=2.0)
+    if route == "restart":
+        db_order = _make_db_order(instrument=instrument, exchange=exchange, size=2.0)
+        assert await recovered._recover_single_order(db_order, {"ex-1": snapshot}, exchange)
+    else:
+        repo.get_order_identity_for_client_order_id.return_value = (1, "pub-c1", "ex-1")
+        command = _durable_command(material={"instrument": instrument, "quantity": 2.0})
+        await recovered._adopt_dispatched_snapshot(command, order, snapshot, "c1", exchange)
+        adopted = recovered.pending_orders[order.client_order_id]
+        assert await recovered._reconcile_fill_gap(exchange, "ex-1", adopted, snapshot) == "emitted"
+
+    expected = [
+        ("first", 0.4, 0.4, asset),
+        ("second", pytest.approx(second_size), pytest.approx(0.3), asset),
+        ("recon-ex-1-c1.0", pytest.approx(1.0 - second_cum), pytest.approx(0.3), asset),
+    ]
+    history = [cast(ExecutionData, entry.args[1]) for entry in published.await_args_list]
+    replay = [cast(ExecutionData, entry.args[1]) for entry in replayed.await_args_list]
+    assert [
+        (fill.trade_id, fill.last_size, fill.fee, fill.fee_asset) for fill in history
+    ] == expected[:2]
+    assert [(fill.trade_id, fill.last_size, fill.fee, fill.fee_asset) for fill in replay] == [
+        expected[0],
+        expected[2],
+    ]
+    rows = [
+        cast(RecordVenueEventParams, entry.args[0])
+        for entry in recorded.await_args_list + rewrites.await_args_list
+        if entry.args[0]["event_type"] == "fill_observed"
+    ]
+    assert [
+        (row["exec_id"], row["fill_size"], row["fee"], row["fee_asset"]) for row in rows
+    ] == expected
+    fees_by_id = {row["exec_id"]: row["fee"] for row in rows}
+    assert all(fill.fee == fees_by_id[fill.trade_id] for fill in history + replay)
+    inserts = [entry.kwargs for entry in repo.insert_execution.await_args_list[1:]]
+    assert [(row["exec_id"], row["size"], row["fee"], row["fee_asset"]) for row in inserts] == [
+        expected[1],
+        expected[0],
+        expected[2],
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("increment", [0.0, 5e-13])
 async def test_seed_skips_nonadvancing_durable_fills(increment: float) -> None:
     """Seed each increasing cumulative once, even under different IDs.
@@ -11089,7 +11185,7 @@ async def test_seed_skips_nonadvancing_durable_fills(increment: float) -> None:
         _fill_row(0.8, 0.4, "next"),
     ]
     pending.last_recorded_cum_qty = 0.8
-    executor._seed_unpublished_fills(pending, rows, "kraken")
+    executor._seed_unpublished_fills(pending, rows)
     assert list(pending.unpublished_fills) == list(pending.unpublished_fees) == ["first", "next"]
     await executor._republish_recovery_fill_rows(rows, "ex-1", pending, "kraken")
     assert [c.args[1].trade_id for c in published.await_args_list] == ["first", "next"]
@@ -11187,7 +11283,7 @@ async def test_replay_stops_after_fill_removes_order(route: str) -> None:
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", quantity=0.4)
     executor, pending, published, _ = _kraken_fee_executor(order)
     rows = [_fill_row(0.4, 0.4, "terminal"), _fill_row(0.8, 0.4, "later")]
-    executor._seed_unpublished_fills(pending, rows, "kraken")
+    executor._seed_unpublished_fills(pending, rows)
     if route == "restart":
         await executor._republish_recovery_fill_rows(rows, "ex-1", pending, "kraken")
     else:
@@ -11468,7 +11564,7 @@ class TestRecoveryWatermarkSeeding:
     def _executor(
         self,
         fill_rows: list[dict[str, Any]],
-        exec_sizes: list[float],
+        execs: list[tuple[str | None, float]],
         snap_filled: float = 0.0,
         snap_status: ExchangeOrderStatusEnum = ExchangeOrderStatusEnum.OPEN,
         db_order: dict[str, Any] | None = None,
@@ -11489,7 +11585,9 @@ class TestRecoveryWatermarkSeeding:
         repo = AsyncMock(spec=SQLAlchemyRepository)
         repo.get_active_orders_for_recovery = AsyncMock(return_value=[db_order or _make_db_order()])
         repo.get_fill_venue_events_for_order = AsyncMock(return_value=fill_rows)
-        repo.get_executions_for_order = AsyncMock(return_value=[{"size": s} for s in exec_sizes])
+        repo.get_executions_for_order = AsyncMock(
+            return_value=[{"exec_id": exec_id, "size": size} for exec_id, size in execs]
+        )
         ex.repository = repo
         ex._record_venue_event = AsyncMock()
         ex.msg_publisher = SimpleNamespace(send=AsyncMock())
@@ -11505,7 +11603,9 @@ class TestRecoveryWatermarkSeeding:
         Then: Both clamp to durable_max and nothing is republished.
         """
         ex = self._executor(
-            fill_rows=[_fill_row(0.5, 0.5, "f1")], exec_sizes=[0.5, 0.5], snap_filled=0.5
+            fill_rows=[_fill_row(0.5, 0.5, "f1")],
+            execs=[("f1", 0.5), ("ahead", 0.5)],
+            snap_filled=0.5,
         )
         await ex._recover_pending_orders("kraken")
         pending = ex.pending_orders["c1"]
@@ -11531,7 +11631,7 @@ class TestRecoveryWatermarkSeeding:
             _fill_row(1.0, 0.3, "f3", price=102.0),
         ]
         ex = self._executor(
-            fill_rows=rows, exec_sizes=[0.3], snap_filled=1.0, db_order=_make_db_order(size=2.0)
+            fill_rows=rows, execs=[("f1", 0.3)], snap_filled=1.0, db_order=_make_db_order(size=2.0)
         )
         await ex._recover_pending_orders("kraken")
         sent = _recovery_sent_fills(ex)
@@ -11557,7 +11657,7 @@ class TestRecoveryWatermarkSeeding:
         """
         ex = self._executor(
             fill_rows=[_fill_row(0.5, 0.5, "f1")],
-            exec_sizes=[0.5],
+            execs=[("f1", 0.5)],
             snap_filled=1.0,
             db_order=_make_db_order(size=2.0),
         )
@@ -11580,7 +11680,7 @@ class TestRecoveryWatermarkSeeding:
         rows = [_fill_row(0.5, 0.5, "f1"), _fill_row(1.0, 0.5, "recon-ex-1-c1.0")]
         ex = self._executor(
             fill_rows=rows,
-            exec_sizes=[0.5, 0.5],
+            execs=[("f1", 0.5), ("recon-ex-1-c1.0", 0.5)],
             snap_filled=1.0,
             db_order=_make_db_order(size=2.0),
         )
@@ -11603,7 +11703,7 @@ class TestRecoveryWatermarkSeeding:
         """
         ex = self._executor(
             fill_rows=[],
-            exec_sizes=[],
+            execs=[],
             snap_filled=0.5,
             snap_status=ExchangeOrderStatusEnum.CANCELED,
         )
@@ -11621,7 +11721,7 @@ class TestRecoveryWatermarkSeeding:
         """The real integer PK reaches db_order_id for status updates."""
         db_order = _make_db_order()
         db_order["id"] = 4242
-        ex = self._executor(fill_rows=[], exec_sizes=[], db_order=db_order)
+        ex = self._executor(fill_rows=[], execs=[], db_order=db_order)
         await ex._recover_pending_orders("kraken")
         assert ex.pending_orders["c1"].db_order_id == 4242
 
@@ -11634,7 +11734,7 @@ class TestRecoveryWatermarkSeeding:
         Then: Both watermarks seed from the venue snapshot (today's
             behavior, no correctives, never a double-apply).
         """
-        ex = self._executor(fill_rows=[], exec_sizes=[], snap_filled=0.7)
+        ex = self._executor(fill_rows=[], execs=[], snap_filled=0.7)
         ex.repository.get_fill_venue_events_for_order = AsyncMock(
             side_effect=RuntimeError("db down")
         )
@@ -11658,7 +11758,7 @@ class TestRecoveryWatermarkSeeding:
         """
         ex = self._executor(
             fill_rows=[_fill_row(0.5, 0.5, "f1")],
-            exec_sizes=[],
+            execs=[],
             snap_filled=1.0,
             db_order=_make_db_order(size=2.0),
         )
@@ -11688,7 +11788,7 @@ class TestRecoveryWatermarkSeeding:
         ]
         ex = self._executor(
             fill_rows=rows,
-            exec_sizes=[],
+            execs=[],
             snap_filled=0.8,
             db_order=_make_db_order(size=2.0),
         )
@@ -11699,15 +11799,13 @@ class TestRecoveryWatermarkSeeding:
         assert pending.last_recorded_cum_qty == pytest.approx(0.8)
 
     @pytest.mark.asyncio
-    async def test_idless_cum_below_republished_tail_is_noop(self) -> None:
-        """An id-less row already covered by republished ids changes nothing.
+    async def test_idless_cum_used_when_execution_has_no_matching_row(self) -> None:
+        """Count the id-less fill before replaying the later fill by its ID.
 
-        Given: An id-less row at cum 0.6 alongside an id-bearing row at
-            cum 0.8 whose republish advances the committed watermark past
-            the id-less cumulative,
-        When: Recovery finishes the row sweep,
-        Then: The id-less counted-as-shown adjustment is a no-op (the
-            committed watermark already exceeds it).
+        Given: An execution without a matching durable row and a later
+            id-less row at cum 0.6 followed by an ID-bearing row at cum 0.8,
+        When: Recovery replays the later fill,
+        Then: The id-less row supplies the cumulative seed for the replay.
         """
         rows = [
             _fill_row(0.6, 0.1, None, price=4.32),
@@ -11715,7 +11813,7 @@ class TestRecoveryWatermarkSeeding:
         ]
         ex = self._executor(
             fill_rows=rows,
-            exec_sizes=[0.5],
+            execs=[(None, 0.5)],
             snap_filled=0.8,
             db_order=_make_db_order(size=2.0),
         )
@@ -11743,7 +11841,7 @@ class TestRecoveryWatermarkSeeding:
         ]
         ex = self._executor(
             fill_rows=rows,
-            exec_sizes=[],
+            execs=[],
             snap_filled=0.8,
             db_order=_make_db_order(size=2.0),
         )
@@ -11766,7 +11864,7 @@ class TestRecoveryWatermarkSeeding:
         """
         ex = self._executor(
             fill_rows=[_fill_row(0.5, 0.5, None, price=4.32)],
-            exec_sizes=[],
+            execs=[],
             snap_filled=0.8,
             db_order=_make_db_order(size=2.0),
         )
@@ -11788,7 +11886,7 @@ class TestRecoveryWatermarkSeeding:
         """
         first = _make_db_order()
         second = _make_db_order(client_order_id="c2", exchange_order_id="ex-2")
-        ex = self._executor(fill_rows=[], exec_sizes=[], snap_filled=0.5)
+        ex = self._executor(fill_rows=[], execs=[], snap_filled=0.5)
         snap1 = SimpleNamespace(
             id="ex-1", filled=0.5, price=100.0, status=ExchangeOrderStatusEnum.OPEN
         )
@@ -11810,7 +11908,7 @@ class TestRecoveryWatermarkSeeding:
             _fill_row(0.5, 0.5, "f1"),
             {**_fill_row(0.0, 0.0, "weird"), "cum_fill_size": None},
         ]
-        ex = self._executor(fill_rows=rows, exec_sizes=[0.5], snap_filled=0.5)
+        ex = self._executor(fill_rows=rows, execs=[("f1", 0.5)], snap_filled=0.5)
         await ex._recover_pending_orders("kraken")
         pending = ex.pending_orders["c1"]
         assert pending.last_recorded_cum_qty == pytest.approx(0.5)
@@ -11828,7 +11926,7 @@ class TestRecoveryWatermarkSeeding:
         """
         ex = self._executor(
             fill_rows=[],
-            exec_sizes=[],
+            execs=[],
             snap_filled=1.0,
             snap_status=ExchangeOrderStatusEnum.CLOSED,
         )
