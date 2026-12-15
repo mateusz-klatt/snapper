@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,6 +32,9 @@ from snapper.messaging.schemas.data import ExecutionData
 from tests.application.engine.live_strategy_fixtures import live_order_policy
 from tests.application.engine.live_strategy_fixtures import wire_live_order_backend
 from tests.helpers.order_resolution import WALLET
+from tests.helpers.order_resolution import add_event
+from tests.helpers.order_resolution import booked_row
+from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import guard_row
 
 
@@ -199,19 +203,18 @@ async def test_unguarded_engine_inserts_without_guard_row() -> None:
     assert live.resolution_scope == ("", "kraken", "BTC-USD")
 
 
-async def test_oneshot_guard_opens_before_dispatch(guard: OrderResolutionGuard) -> None:
-    """A journaled one-shot order is guarded before the outbox is notified.
+def test_oneshot_guard_is_mirrored(guard: OrderResolutionGuard) -> None:
+    """A journaled one-shot order is mirrored as unresolved; without a guard nothing is.
 
     Given: a live engine with a guard,
-    When: the one-shot guard is opened,
-    Then: the order is unresolved; without a guard nothing happens.
+    When: the one-shot guard committed by the journal is mirrored,
+    Then: the order is unresolved in the engine's scope.
     """
     engine = live_engine(guard)
-    await engine._open_oneshot_guard("cid-oneshot", "buy", 0.25)
-    assert guard.key_of("cid-oneshot") is not None
+    engine._track_oneshot_guard("cid-oneshot", "buy", 0.25)
     assert guard.scope_of("cid-oneshot") == engine.resolution_scope
     engine.order_resolution = None
-    await engine._open_oneshot_guard("cid-none", "buy", 0.25)
+    engine._track_oneshot_guard("cid-none", "buy", 0.25)
     assert not guard.is_unresolved("cid-none")
 
 
@@ -271,3 +274,34 @@ async def test_oneshot_dispatch_guards_before_notifying_outbox(
         "buy", 0.25, 100.0, {"policy": live_order_policy()}
     )
     assert dispatch is not None and seen == [True]
+
+
+async def test_terminal_fill_hold_expiry_with_unbooked_fill_keeps_refusing(
+    guard: OrderResolutionGuard,
+) -> None:
+    """Once the 420 s terminal-fill hold has passed, an unbooked fill still blocks increases.
+
+    Given: a durable guard whose order the venue filled 1.0 while 0.5 is
+        booked, a FILLED terminal that cleared the in-flight gate, and 421 s
+        elapsed,
+    When: the sweep runs and the engine re-sizes against its stale position,
+    Then: proof keeps the guard, an increase is refused and an exit of the
+        booked position is allowed.
+    """
+    repository = guard._store._repository
+    row = guard_row("cid-1", 1.0)
+    row["opened_at"] = datetime.now(UTC) - timedelta(seconds=421)
+    await OrderResolutionStore(repository).open_guard(row)
+    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(1), booked_fills=[booked_row("cid-1", "e1", 0.5)]
+    )
+    engine = live_engine(guard, position=0.5)
+    guard.reset()
+    engine.order_in_flight = False
+    engine._in_flight_since = time.monotonic() - 421.0
+    await guard.sweep()
+    assert guard.is_unresolved("cid-1")
+    assert engine.prepare_desired_units(1.5, 100.0, live_order_policy()) is None
+    assert engine.last_sizing_refusal_reason == REFUSAL_CODE
+    assert engine.prepare_desired_units(0.0, 100.0, live_order_policy()) is not None

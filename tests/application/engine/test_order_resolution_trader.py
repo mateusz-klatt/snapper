@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 from unittest.mock import Mock
 
 import pytest
+from loguru import logger
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +22,7 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.data.models import OrderBookedFill
+from snapper.data.models import OrderResolutionFact
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
@@ -36,6 +38,7 @@ from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import guard_row
+from tests.helpers.order_resolution import open_tracked
 
 
 @pytest.fixture
@@ -275,13 +278,12 @@ async def test_pending_and_failed_dedupe_reads(
     live = engine()
     row = coord._booked_fill_row(live, fill())
     assert row is not None
-    assert await coord._fill_durably_booked(None) is False
     coord._unbooked_fills[row["shard_key"]] = [row]
-    assert await coord._fill_durably_booked(row) is True
+    assert await coord._fill_durably_booked(guard_of(coord), row) is True
     coord._unbooked_fills.clear()
     monkeypatch.setattr(guard_of(coord), "booked_exec_keys", AsyncMock(side_effect=OSError("down")))
     with pytest.raises(OSError):
-        await coord._fill_durably_booked(row)
+        await coord._fill_durably_booked(guard_of(coord), row)
     assert coord._recovery_certification_failed is True
     coord.order_resolution = None
     assert coord._booked_fill_row(live, fill()) is None
@@ -341,7 +343,7 @@ async def test_cancel_event_offers_guard_to_proof_without_releasing(
     Then: the guard stays unresolved.
     """
     coord = coordinator(monkeypatch, repository)
-    await guard_of(coord).open_durable(guard_row("cid-1"))
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
     await add_event(repository, "fill_observed", status="partial", fill_size=0.4, cum_fill_size=0.4)
     await add_event(repository, "order_terminal", status="canceled")
     monkeypatch.setattr(coord, "_project_paired_execution_leg_terminal", AsyncMock())
@@ -375,7 +377,7 @@ async def test_acceptance_after_rejection_holds_before_rearm(
     Then: the order is unresolved again; wallet-less or unguarded frames are ignored.
     """
     coord = coordinator(monkeypatch, repository)
-    await guard_of(coord).open_durable(guard_row("cid-1"))
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
     await add_event(repository, "order_rejected")
     await coord._resolve_order_guard("cid-1")
     assert not guard_of(coord).is_unresolved("cid-1")
@@ -470,14 +472,126 @@ async def test_trading_loop_supervises_order_resolution_sweep(
     assert len(supervised) == 4
 
 
-def test_recovered_fill_without_size_or_order_is_not_booked() -> None:
-    """A recovered fill with no size or no client order id yields no booking row.
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"fill_size": None, "client_order_id": "cid-1", "exec_id": "E1", "trade_id": None},
+        {"fill_size": 1.0, "client_order_id": None, "exec_id": "E1", "trade_id": None},
+        {"fill_size": 1.0, "client_order_id": "cid-1", "exec_id": None, "trade_id": None},
+    ],
+)
+def test_recovered_fill_without_size_order_or_id_is_not_booked(
+    event: dict[str, str | float | None],
+) -> None:
+    """A recovered fill without a size, a client order id or an execution id is not booked.
 
-    Given: durable fill events missing their size or their client order id,
+    Given: durable fill events each missing one of them,
     When: the booking rows are built,
-    Then: none is built.
+    Then: none is built, so no fallback key can merge two fills.
     """
-    event = cast(Any, {"fill_size": None, "client_order_id": "cid-1"})
-    assert trader_module._booked_fill_from_event(event, "s") is None
-    event = cast(Any, {"fill_size": 1.0, "client_order_id": None})
-    assert trader_module._booked_fill_from_event(event, "s") is None
+    assert trader_module._booked_fill_from_event(cast(Any, event), "s") is None
+
+
+def _wire_fill_path(
+    monkeypatch: pytest.MonkeyPatch, coord: TraderCoordinator, live: TradingEngineService
+) -> None:
+    """Route fills to one engine and commit its checkpoint as the trade-service sync would."""
+    coord.engines["k"] = live
+    monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
+    monkeypatch.setattr(
+        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e: f)
+    )
+    monkeypatch.setattr(coord, "_resolve_contract_fill_units", AsyncMock())
+
+    async def sync(_fill: ExecutionData, eng: TradingEngineService, _event: object) -> None:
+        """Commit the shard checkpoint."""
+        await coord._commit_checkpoint(eng._shard_key)
+
+    monkeypatch.setattr(coord, "_sync_fill_to_trade_service", sync)
+
+
+async def test_fill_without_exec_id_is_refused_held_and_alerted(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A live fill without a venue execution id is never booked or merged.
+
+    Given: a guarded live order and a fill without a trade id,
+    When: the fill is handled,
+    Then: it is not applied, the projection is no longer certified, the guard
+        is held and an ERROR is logged.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    _wire_fill_path(monkeypatch, coord, live)
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
+    levels: list[str] = []
+    sink = logger.add(lambda message: levels.append(message.record["level"].name))
+    try:
+        await coord._handle_execution_fill(
+            "orders.events.kraken.BTC-USD.executed", fill(trade_id=None)
+        )
+    finally:
+        logger.remove(sink)
+    assert live.position_qty == 0.0
+    assert coord._recovery_certification_failed is True
+    assert "ERROR" in levels
+    async with repository.session() as session:
+        assert await session.scalar(select(func.count()).select_from(OrderBookedFill)) == 0
+        held = await session.scalar(
+            select(OrderResolutionFact.kind).where(OrderResolutionFact.fact == "hold")
+        )
+    assert held == "fill_without_exec_id"
+
+
+async def test_fill_after_release_reopens_guard_and_refuses_increase(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A fill booked after the release warns and reopens the guard for admission.
+
+    Given: an order whose guard proof released after a rejection,
+    When: a fill for it arrives and is booked,
+    Then: a WARNING is logged, the guard reopens as generation 1, the fill is
+        booked, and an exposure-increasing order is refused.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    _wire_fill_path(monkeypatch, coord, live)
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
+    await add_event(repository, "order_rejected")
+    await coord._resolve_order_guard("cid-1")
+    assert not guard_of(coord).is_unresolved("cid-1")
+    levels: list[str] = []
+    sink = logger.add(lambda message: levels.append(message.record["level"].name))
+    try:
+        await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
+    finally:
+        logger.remove(sink)
+    assert "WARNING" in levels
+    assert live.position_qty == 1.0
+    assert guard_of(coord).key_of("cid-1") == GuardKey(WALLET, "kraken", "cid-1", 1)
+    assert guard_of(coord).exposure_refusal(
+        live.resolution_scope, "buy", 0.1, live.position_qty, reduce_only=False
+    )
+    async with repository.session() as session:
+        assert await session.scalar(select(func.count()).select_from(OrderBookedFill)) == 1
+
+
+async def test_failed_reopen_refuses_fill_and_decertifies(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A fill whose guard cannot be reopened is not applied.
+
+    Given: a store whose reopen fails,
+    When: a fill arrives,
+    Then: the error propagates, nothing is applied and certification fails.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    _wire_fill_path(monkeypatch, coord, live)
+    monkeypatch.setattr(
+        guard_of(coord), "reopen_after_late_fill", AsyncMock(side_effect=OSError("down"))
+    )
+    with pytest.raises(OSError):
+        await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
+    assert live.position_qty == 0.0
+    assert coord._recovery_certification_failed is True

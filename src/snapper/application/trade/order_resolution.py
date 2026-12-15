@@ -15,6 +15,10 @@ through the CLI. The in-memory engine guard (the 60 s working-order timer,
 ``cancelled`` and rejection handling) no longer decides exposure: those
 paths release only the one-order-at-a-time gate.
 
+Late fills: a fill booked for an order whose guard was already released
+reopens the guard as a new generation with a warning, so new exposure is
+refused again until proof.
+
 Alerting: an open guard logs a warning after two minutes and an error after
 fifteen, once per order and level, and :meth:`health` feeds the same levels
 into the reconciler heartbeat.
@@ -62,7 +66,6 @@ class _Tracked:
     quantity: float
     opened_at: datetime
     booked: float = 0.0
-    durable: bool = True
     alerted: HealthStatusEnum | None = None
 
     @property
@@ -85,12 +88,10 @@ class GuardHealth:
     meta: JsonObject = field(default_factory=dict)
 
 
-def _tracked(row: OrderResolutionGuardInsertRow, *, durable: bool) -> _Tracked:
+def _tracked(row: OrderResolutionGuardInsertRow) -> _Tracked:
     """Build the mirror entry for a guard row."""
     key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
-    return _Tracked(
-        key, row["instrument"], row["side"], row["quantity"], row["opened_at"], durable=durable
-    )
+    return _Tracked(key, row["instrument"], row["side"], row["quantity"], row["opened_at"])
 
 
 def _from_open(guard: OpenGuard) -> _Tracked:
@@ -222,16 +223,13 @@ class OrderResolutionGuard:
             f"exceeds the booked position {abs(position_qty)}"
         )
 
-    def track(self, row: OrderResolutionGuardInsertRow, *, durable: bool = True) -> None:
-        """Mirror a guard the engine just opened.
+    def track(self, row: OrderResolutionGuardInsertRow) -> None:
+        """Mirror a guard whose row committed with the order's command.
 
         Args:
             row: Guard row.
-            durable: False when the guard row could not be written, so only
-                this process knows the order; the guard then stays until an
-                owner reset or a restart rebuilds it from the live order.
         """
-        self._orders.setdefault(row["client_order_id"], _tracked(row, durable=durable))
+        self._orders.setdefault(row["client_order_id"], _tracked(row))
 
     def note_booked(self, client_order_id: str, quantity: float) -> None:
         """Add a durably booked fill to an order's booked quantity.
@@ -243,26 +241,6 @@ class OrderResolutionGuard:
         order = self._orders.get(client_order_id)
         if order is not None:
             order.booked += quantity
-
-    async def open_durable(self, row: OrderResolutionGuardInsertRow) -> None:
-        """Open a guard outside the command transaction, failing closed.
-
-        The order is mirrored before the write, and a failed write keeps it in
-        memory so this process still refuses new exposure.
-
-        Args:
-            row: Guard row.
-        """
-        self.track(row, durable=False)
-        try:
-            await self._store.open_guard(row)
-        except Exception:
-            logger.exception(
-                "Order resolution guard for {} could not be written; it is held in memory only",
-                row["client_order_id"],
-            )
-            return
-        self._orders[row["client_order_id"]].durable = True
 
     async def resolve(self, client_order_id: str) -> ResolutionProof | None:
         """Try to release one order's guard on proof.
@@ -276,8 +254,6 @@ class OrderResolutionGuard:
         order = self._orders.get(client_order_id)
         if order is None:
             return None
-        if not order.durable:
-            return ResolutionProof("held")
         proof = await self._store.prove_and_release(order.key, self._clock())
         if proof.released:
             self._orders.pop(client_order_id, None)
@@ -291,6 +267,29 @@ class OrderResolutionGuard:
         elif proof.outcome != "unknown_guard":
             order.booked = proof.booked
         return proof
+
+    async def reopen_after_late_fill(self, key: GuardKey) -> bool:
+        """Reopen a released guard before a fill booked after its release is applied.
+
+        Args:
+            key: Wallet, exchange and order of the fill.
+
+        Returns:
+            True when the guard was reopened.
+        """
+        if key.client_order_id in self._orders:
+            return False
+        reopened = await self._store.reopen_after_late_fill(key, self._clock())
+        if reopened is None:
+            return False
+        await self.refresh()
+        logger.warning(
+            "Fill for {} arrived after its guard was released; the guard reopened as "
+            "generation {} and new exposure is refused until proof",
+            key.client_order_id,
+            reopened.generation,
+        )
+        return True
 
     async def contradict_if_rejected(self, key: GuardKey) -> bool:
         """Keep or reopen an order's guard when an acceptance follows its rejection.
@@ -359,14 +358,19 @@ class OrderResolutionGuard:
             await self.resolve(client_order_id)
 
     async def refresh(self) -> None:
-        """Replace the mirror with the durable open guards, keeping memory-only ones."""
+        """Replace the mirror with the durable open guards, keeping alert levels.
+
+        An order tracked while the read was in flight committed after the read
+        may have started, so it is kept rather than dropped.
+        """
+        before = set(self._orders)
         durable = await self._store.list_open()
-        memory_only = {cid: order for cid, order in self._orders.items() if not order.durable}
+        tracked_meanwhile = {cid: order for cid, order in self._orders.items() if cid not in before}
         alerted = {cid: order.alerted for cid, order in self._orders.items()}
         self._orders = {guard.key.client_order_id: _from_open(guard) for guard in durable}
         for cid, order in self._orders.items():
             order.alerted = alerted.get(cid)
-        for cid, order in memory_only.items():
+        for cid, order in tracked_meanwhile.items():
             self._orders.setdefault(cid, order)
 
     async def sweep(self) -> None:
@@ -434,18 +438,3 @@ def _level(age: timedelta) -> HealthStatusEnum | None:
     if age >= WARNING_AFTER:
         return HealthStatusEnum.WARNING
     return None
-
-
-def fill_exec_key(client_order_id: str, exec_id: str | None, size: float, price: float) -> str:
-    """Key one execution exactly as the engine's in-memory dedupe keys it.
-
-    Args:
-        client_order_id: Order of the execution.
-        exec_id: Venue execution identifier, when known.
-        size: Execution size.
-        price: Execution price.
-
-    Returns:
-        The venue identifier, or a fallback built from order, size and price.
-    """
-    return exec_id or f"fallback-{client_order_id}-{size}-{price}"

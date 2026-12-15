@@ -7,6 +7,7 @@ unique key rejects a second booking inside the checkpoint transaction.
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -16,6 +17,8 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import OrderResolutionFact
 from snapper.data.models import OrderResolutionGuard
@@ -25,11 +28,14 @@ from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import VenueEvidence
 from snapper.data.order_resolution_store import assess_evidence
 from snapper.data.order_resolution_store import begin_guard_transaction
+from snapper.data.order_resolution_store import guard_row_for_command
+from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.order_resolution_store import unresolved_reason
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import OrderRow
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
@@ -395,3 +401,124 @@ async def test_guard_transaction_dialects() -> None:
     assert session.execute.await_count == 2
     with pytest.raises(NotImplementedError):
         await begin_guard_transaction(session, "mysql", "cid-1")
+
+
+async def _started(repository: SQLAlchemyRepository, cid: str) -> None:
+    """Record the Kraken wallet admission's dispatch marker for one order."""
+    async with repository.session() as session:
+        session.add(
+            LiveWalletReservation(wallet_id=WALLET, client_id=cid, intent={}, upper_eur="1")
+        )
+        await session.flush()
+        session.add(
+            LiveWalletReservationFact(
+                wallet_id=WALLET, client_id=cid, fact="started", recorded_at=NOW
+            )
+        )
+        await session.commit()
+
+
+async def test_refusal_before_send_releases_only_without_dispatch_marker(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A durable refusal before send proves nothing reached the venue, unless a marker says so.
+
+    Given: three dispatched commands refused by the executor before send; one
+        also has the wallet's ``started`` marker and one a venue event with a
+        venue order id,
+    When: proof runs,
+    Then: only the order without marker and venue id is released.
+    """
+    store = OrderResolutionStore(repository)
+    for cid in ("cid-1", "cid-2", "cid-3"):
+        await store.open_guard(guard_row(cid))
+        assert await store.refuse_before_send(key(cid), "material unproven", NOW) == key(cid)
+    await _started(repository, "cid-2")
+    await add_event(repository, "order_submit_unknown", cid="cid-3", exchange_order_id="X3")
+    assert (await store.prove_and_release(key("cid-1"), NOW)).outcome == "released"
+    assert (await store.prove_and_release(key("cid-2"), NOW)).outcome == "not_terminal"
+    assert (await store.prove_and_release(key("cid-3"), NOW)).outcome == "not_terminal"
+    assert await store.refuse_before_send(key("cid-2"), "again", NOW) == key("cid-2")
+    assert await store.refuse_before_send(key("cid-1"), "released", NOW) is None
+    assert await store.refuse_before_send(key("cid-9"), "unknown", NOW) is None
+    refusals = [fact for fact in await facts(repository) if fact[2] == "refused"]
+    assert len(refusals) == 3
+
+
+async def test_late_fill_reopens_released_guard_until_proven_again(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A fill after the release reopens the guard without a hold, and proof releases it again.
+
+    Given: a guard released after a 1.0 fill was booked,
+    When: a 0.2 fill arrives later and is booked,
+    Then: generation 1 opens, holds until the venue cumulative matches, then releases.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(1), booked_fills=[booked_row("cid-1", "e1", 1.0)]
+    )
+    assert (await store.prove_and_release(key(), NOW)).released
+    assert await store.reopen_after_late_fill(key(), NOW) == key(generation=1)
+    assert await store.reopen_after_late_fill(key(), NOW) is None
+    assert await store.reopen_after_late_fill(key("cid-9"), NOW) is None
+    await repository.upsert_checkpoint(
+        checkpoint_row(2), booked_fills=[booked_row("cid-1", "e2", 0.2)]
+    )
+    late = await store.prove_and_release(key(generation=1), NOW)
+    assert (late.outcome, late.booked) == ("booked_mismatch", 1.2)
+    await add_event(repository, "fill_observed", status="filled", fill_size=0.2, cum_fill_size=1.2)
+    assert (await store.prove_and_release(key(generation=1), NOW)).released
+
+
+async def test_recovery_review_parks_and_holds(repository: SQLAlchemyRepository) -> None:
+    """An order parked for recovery review is guarded and held, whatever its prior state.
+
+    Given: an order without a guard, an open one and a released one,
+    When: the executor parks each for review,
+    Then: each has a held open guard of kind recovery_review.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row("cid-open"))
+    await store.open_guard(guard_row("cid-done"))
+    await add_event(repository, "order_rejected", cid="cid-done")
+    assert (await store.prove_and_release(key("cid-done"), NOW)).released
+    assert await store.park_for_review(guard_row("cid-new"), "ValueError", NOW) == key("cid-new")
+    assert await store.park_for_review(guard_row("cid-open"), "ValueError", NOW) == key("cid-open")
+    assert await store.park_for_review(guard_row("cid-done"), "ValueError", NOW) == key(
+        "cid-done", 1
+    )
+    held = {(g.key.client_order_id, g.key.generation, g.hold_kind) for g in await store.list_open()}
+    assert held == {
+        ("cid-new", 0, "recovery_review"),
+        ("cid-open", 0, "recovery_review"),
+        ("cid-done", 1, "recovery_review"),
+    }
+
+
+def test_guard_rows_from_orders_and_commands() -> None:
+    """Guard rows come from live order rows and command rows, never paper or wallet-less ones.
+
+    Given: live, paper and wallet-less order rows and a command row,
+    When: guard rows are built,
+    Then: only the live order and the command yield one.
+    """
+    order = cast(
+        OrderRow,
+        {
+            "client_order_id": "cid-1",
+            "mode": "live",
+            "wallet_public_id": WALLET,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "side": "buy",
+            "size": 1.0,
+            "created_at": NOW,
+        },
+    )
+    assert guard_row_for_order(order) == guard_row()
+    assert guard_row_for_order(cast(OrderRow, {**order, "mode": "paper"})) is None
+    assert guard_row_for_order(cast(OrderRow, {**order, "wallet_public_id": None})) is None
+    assert guard_row_for_command(command_row("cid-1", "created")) == guard_row()

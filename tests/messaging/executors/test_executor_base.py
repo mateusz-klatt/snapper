@@ -37,6 +37,7 @@ import snapper.messaging.executors.base as base_module
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
@@ -48,6 +49,8 @@ from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.data.models import Symbol
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import RecordVenueEventParams
@@ -15916,3 +15919,140 @@ class TestStreamCancellationEvidenceFirst:
             "kraken",
         )
         assert ex._unrecorded_order_terminal_dropped_cids == set()
+
+
+@pytest.fixture
+async def resolution_repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide a SQLite repository with the order-resolution schema."""
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'orr.db').as_posix()}")
+    await repository.create_all()
+    try:
+        yield repository
+    finally:
+        await repository.engine.dispose()
+
+
+def _live_db_order(client_order_id: str = "c1", mode: str = "live") -> dict[str, Any]:
+    """Build a recovered live order row of the intent wallet."""
+    return {**_make_db_order(client_order_id), "mode": mode, "wallet_public_id": _INTENT_WALLET}
+
+
+@pytest.mark.asyncio
+async def test_failed_recovery_parks_order_for_review(
+    resolution_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An order whose restore fails blocks new exposure until an owner reset.
+
+    Given: a live order whose recovery raises,
+    When: startup recovery runs,
+    Then: its guard is opened and held with kind recovery_review.
+    """
+    ex: Any = MergedDummyExecutor()
+    client = AsyncMock()
+    client.get_orders = AsyncMock(return_value=[])
+    ex.exchange_client = client
+    ex.repository = resolution_repository
+    monkeypatch.setattr(
+        resolution_repository,
+        "get_active_orders_for_recovery",
+        AsyncMock(return_value=[_live_db_order()]),
+    )
+    ex._recover_single_order = AsyncMock(side_effect=ValueError("unknown order type"))
+    await ex._recover_pending_orders("kraken")
+    guards = await OrderResolutionStore(resolution_repository).list_open()
+    assert [(g.key.client_order_id, g.hold_kind) for g in guards] == [("c1", "recovery_review")]
+
+
+@pytest.mark.asyncio
+async def test_recovery_review_skips_and_survives_failures(
+    resolution_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parking is skipped without a SQL store or for paper, and a failed write is logged.
+
+    Given: a mock repository, a paper order, and a store whose write fails,
+    When: orders are parked,
+    Then: nothing is written and the failure does not raise.
+    """
+    ex: Any = MergedDummyExecutor()
+    ex.repository = MagicMock()
+    await ex._park_for_recovery_review(_live_db_order(), "x")
+    ex.repository = resolution_repository
+    await ex._park_for_recovery_review(_live_db_order(mode="paper"), "x")
+    monkeypatch.setattr(
+        OrderResolutionStore, "park_for_review", AsyncMock(side_effect=OSError("down"))
+    )
+    await ex._park_for_recovery_review(_live_db_order(), "x")
+    assert await OrderResolutionStore(resolution_repository).list_open() == []
+
+
+@pytest.mark.asyncio
+async def test_refusal_before_send_is_recorded_for_live_orders(
+    resolution_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-send refusals of live orders reach the guard store; others are skipped.
+
+    Given: a guarded live order, a paper order and a failing store,
+    When: refusals before send are recorded,
+    Then: only the live order gets a refusal fact and a failure does not raise.
+    """
+    ex: Any = MergedDummyExecutor()
+    ex.repository = resolution_repository
+    store = OrderResolutionStore(resolution_repository)
+    await store.open_guard(
+        {
+            "wallet_public_id": _INTENT_WALLET,
+            "exchange": "kraken",
+            "client_order_id": "c1",
+            "instrument": "BTC-USD",
+            "side": "buy",
+            "quantity": 1.0,
+            "opened_at": datetime.now(UTC),
+        }
+    )
+    live = make_order(exchange="kraken", mode="live", wallet_public_id=_INTENT_WALLET)
+    await ex._record_refusal_before_send(make_order(mode="paper"), "x")
+    await ex._record_refusal_before_send(live, "material")
+    proof = await store.prove_and_release(
+        GuardKey(_INTENT_WALLET, "kraken", "c1"), datetime.now(UTC)
+    )
+    assert proof.outcome == "released"
+    monkeypatch.setattr(
+        OrderResolutionStore, "refuse_before_send", AsyncMock(side_effect=OSError("down"))
+    )
+    await ex._record_refusal_before_send(live, "material")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["material", "rotation", "held"])
+async def test_presend_refusals_are_recorded(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Every refusal that stops a live CREATE before the venue call is recorded.
+
+    Given: a live order refused for unproven material, a rotated credential,
+        or material that fails before dispatch,
+    When: the order is processed,
+    Then: the refusal before send is recorded once.
+    """
+    ex: Any = MergedDummyExecutor()
+    ex.publisher = SimpleNamespace(send_multipart=AsyncMock())
+    ex.running = True
+    ex._publish_order_status = AsyncMock(return_value=True)
+    ex._record_refusal_before_send = AsyncMock()
+    monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: True)
+    _given_durable_intent(ex, _durable_command("c1"))
+    _enable_live_trading(ex)
+    errors = {
+        "material": TradeCommandMaterialUnavailableError(None, "x"),
+        "rotation": OneshotCredentialRotationError("rotated"),
+    }
+    if failure == "held":
+        ex._require_consistent_command_material = AsyncMock(
+            side_effect=TradeCommandMaterialUnavailableError(None, "x")
+        )
+        assert await ex._refuse_inconsistent_command_material(make_order()) is True
+    else:
+        ex._execute_live_order = AsyncMock(side_effect=errors[failure])
+        ex._refuse_before_live_submit = AsyncMock(return_value=False)
+        await ex._process_order(
+            make_order(exchange="kraken", mode="live", wallet_public_id=_INTENT_WALLET)
+        )
+    ex._record_refusal_before_send.assert_awaited_once()

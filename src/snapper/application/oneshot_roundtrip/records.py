@@ -133,6 +133,8 @@ class AdmissionRequest:
     submitted_notional_usd: float | None
     ownership: ShardOwnership | None
     identity_factory: Callable[[], CommandIdentity]
+    resolution_guard: bool = False
+    """Commit an order-resolution guard row with the command, in its transaction."""
 
 
 @dataclass(frozen=True)

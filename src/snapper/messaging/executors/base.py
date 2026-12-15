@@ -134,6 +134,9 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -1310,11 +1313,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for db_order in db_active:
             try:
                 result = await self._recover_single_order(db_order, exchange_by_id, exchange_name)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     f"[{exchange_name}] Recovery failed for order "
                     f"{db_order.get('client_order_id')} - continuing sweep"
                 )
+                await self._park_for_recovery_review(db_order, f"recovery failed: {exc}")
                 continue
             if result:
                 recovered += 1
@@ -2721,6 +2725,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 exchange_name,
                 exc,
             )
+            await self._record_refusal_before_send(order, f"command material unproven: {exc}")
             return
         except OneshotCredentialRotationError as exc:
             self._forget_pending_order(order.client_order_id)
@@ -2730,6 +2735,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 exchange_name,
                 exc,
             )
+            await self._record_refusal_before_send(order, f"credential rotation: {exc}")
             return
         except AmbiguousOrderSubmitError as e:
             await self._handle_ambiguous_submit(order, e)
@@ -4397,8 +4403,56 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 self._get_exchange_name(),
                 exc,
             )
+            await self._record_refusal_before_send(order, f"command material unproven: {exc}")
             return True
         return False
+
+    def _order_resolution_store(self) -> OrderResolutionStore | None:
+        """Return the durable order-resolution store, or None without a SQL repository."""
+        repository = self.repository
+        if not isinstance(repository, SQLAlchemyRepository):
+            return None
+        return OrderResolutionStore(repository)
+
+    async def _record_refusal_before_send(self, order: OrderRequestData, reason: str) -> None:
+        """Record durably that a live order was refused before any venue send.
+
+        The coordinator's proof treats the refusal as terminal only while no
+        venue event and no dispatch marker exists for the order. A failed
+        write leaves the order guarded, which fails closed.
+        """
+        store = self._order_resolution_store()
+        wallet_public_id = order.wallet_public_id or self.wallet_public_id
+        if store is None or order.mode != ExecutionModeEnum.LIVE or not wallet_public_id:
+            return
+        key = GuardKey(wallet_public_id, self._get_exchange_name(), order.client_order_id)
+        try:
+            await store.refuse_before_send(key, reason, datetime.now(UTC))
+        except Exception:
+            logger.exception(
+                "Refusal before send for {} could not be recorded; its guard stays open",
+                order.client_order_id,
+            )
+
+    async def _park_for_recovery_review(self, order: OrderRow, reason: str) -> None:
+        """Hold the order-resolution guard of an order that recovery could not restore.
+
+        Until an owner reset, the coordinator refuses new exposure on the
+        order's wallet and instrument. A failed write is logged at CRITICAL;
+        the order's ordinary guard, if any, still blocks new exposure.
+        """
+        store = self._order_resolution_store()
+        if store is None:
+            return
+        try:
+            row = guard_row_for_order(order)
+            if row is not None:
+                await store.park_for_review(row, reason, datetime.now(UTC))
+        except Exception:
+            logger.opt(exception=True).critical(
+                "Order {} needs recovery review but its guard could not be held",
+                order.get("client_order_id"),
+            )
 
     async def _execute_live_order(self, order: OrderRequestData) -> str:
         """Execute an order on the exchange and return the exchange order ID.

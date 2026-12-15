@@ -5,8 +5,10 @@ from datetime import datetime
 from datetime import timedelta
 from uuid import uuid7
 
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import BookedFillInsertRow
 from snapper.data.repository_types import CheckpointUpsertRow
@@ -123,3 +125,13 @@ async def add_event(
             )
         )
         await session.commit()
+
+
+async def open_tracked(
+    repository: SQLAlchemyRepository,
+    guard: OrderResolutionGuard,
+    row: OrderResolutionGuardInsertRow,
+) -> None:
+    """Commit a guard row as a command insert would, then mirror it."""
+    await OrderResolutionStore(repository).open_guard(row)
+    guard.track(row)

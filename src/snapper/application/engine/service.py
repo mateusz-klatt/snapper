@@ -69,6 +69,7 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.order_resolution_store import guard_row_for_command
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -904,15 +905,7 @@ class TradingEngineService:
         """Build the guard row that commits with a live command, when a guard is attached."""
         if self.order_resolution is None:
             return None
-        return {
-            "wallet_public_id": row["wallet_public_id"],
-            "exchange": str(row["exchange"]),
-            "client_order_id": row["client_order_id"],
-            "instrument": row["instrument"],
-            "side": str(row["side"]),
-            "quantity": float(row["quantity"]),
-            "opened_at": row["created_at"],
-        }
+        return guard_row_for_command(row)
 
     def _refuse_unresolved_exposure(
         self, prepared: PreparedStrategyOrder, policy: LiveStrategyOrderPolicy | None
@@ -1323,23 +1316,21 @@ class TradingEngineService:
             return None
         if result.command_public_id is None:
             return None
-        await self._open_oneshot_guard(result.client_order_id, side, quantity)
+        self._track_oneshot_guard(result.client_order_id, side, quantity)
         if self._outbox is not None:
             self._outbox.notify()
         return _OrderDispatch(result.client_order_id, result.command_public_id)
 
-    async def _open_oneshot_guard(
-        self, client_order_id: str, side: TradeSide, quantity: float
-    ) -> None:
-        """Guard a journaled one-shot order before the outbox may dispatch it.
+    def _track_oneshot_guard(self, client_order_id: str, side: TradeSide, quantity: float) -> None:
+        """Mirror the guard that the one-shot journal committed with its command.
 
-        The journal commits the command in its own transaction, so the guard
-        follows in a second one; a failed write keeps the guard in memory.
+        The guard row is written in the journal's transaction, so a one-shot
+        command never exists, and the outbox is never notified, without it.
         """
         guard = self.order_resolution
         if guard is None:
             return
-        await guard.open_durable(
+        guard.track(
             {
                 "wallet_public_id": self.wallet_public_id,
                 "exchange": str(self.exchange),
@@ -1441,6 +1432,7 @@ class TradingEngineService:
             submitted_notional_usd=notional,
             ownership=self._ownership,
             identity_factory=self._oneshot_command_identity,
+            resolution_guard=self.order_resolution is not None,
         )
         try:
             return await workflow.admit_oneshot(self._repository, request)

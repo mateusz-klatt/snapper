@@ -11,9 +11,9 @@ import pytest
 from loguru import logger
 
 from snapper.application.trade.order_resolution import OrderResolutionGuard
-from snapper.application.trade.order_resolution import fill_exec_key
 from snapper.core.types import HealthStatusEnum
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.repository import SQLAlchemyRepository
@@ -23,6 +23,7 @@ from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import guard_row
+from tests.helpers.order_resolution import open_tracked
 
 SCOPE = (WALLET, "kraken", "BTC-USD")
 
@@ -122,36 +123,29 @@ async def test_resolve_releases_only_on_proof(
     assert await guard.resolve("cid-1") is None
 
 
-async def test_open_durable_fails_closed_in_memory(
-    guard: OrderResolutionGuard, monkeypatch: pytest.MonkeyPatch
+async def test_refresh_keeps_orders_tracked_during_the_read(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A guard that cannot be written stays in memory and is never proved.
+    """An order tracked while a refresh reads the database is not dropped.
 
-    Given: a store whose write fails,
-    When: a one-shot guard is opened and later offered to proof,
-    Then: it stays unresolved, proof answers held, and refresh keeps it.
+    Given: a durable guard, and a second order tracked while the read is in flight,
+    When: the refresh completes,
+    Then: both orders are unresolved.
     """
-    monkeypatch.setattr(guard._store, "open_guard", AsyncMock(side_effect=RuntimeError("down")))
-    await guard.open_durable(guard_row())
-    assert guard.is_unresolved("cid-1")
-    assert (await guard.resolve("cid-1")) == ResolutionProof("held")
-    await guard.refresh()
-    assert guard.is_unresolved("cid-1")
-
-
-async def test_open_durable_writes_guard(
-    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
-) -> None:
-    """A durable one-shot guard survives a mirror refresh.
-
-    Given: a one-shot guard opened through the store,
-    When: the mirror is rebuilt from the database,
-    Then: the guard is still unresolved.
-    """
-    await guard.open_durable(guard_row())
+    await open_tracked(repository, guard, guard_row())
     guard.reset()
+    store = guard._store
+    read = store.list_open
+
+    async def read_while_tracking() -> list[OpenGuard]:
+        """Track an order committed after the read started."""
+        rows = await read()
+        guard.track(guard_row("cid-late"))
+        return rows
+
+    monkeypatch.setattr(store, "list_open", read_while_tracking)
     await guard.refresh()
-    assert guard.unresolved_orders() == ["cid-1"]
+    assert sorted(guard.unresolved_orders()) == ["cid-1", "cid-late"]
 
 
 async def test_hold_and_contradiction(
@@ -166,10 +160,11 @@ async def test_hold_and_contradiction(
     assert await guard.hold("cid-x", "fill_recovery_blocked", "why") is False
     guard.track(guard_row())
     assert await guard.hold("cid-1", "fill_recovery_blocked", "why") is False
-    await guard.open_durable(guard_row())
+    guard.reset()
+    await open_tracked(repository, guard, guard_row())
     assert await guard.hold("cid-1", "fill_recovery_blocked", "why") is True
     assert await guard.hold("cid-1", "fill_recovery_blocked", "why") is False
-    await guard.open_durable(guard_row("cid-2"))
+    await open_tracked(repository, guard, guard_row("cid-2"))
     await add_event(repository, "order_rejected", cid="cid-2")
     assert (await guard.resolve("cid-2")) == ResolutionProof("released")
     key = GuardKey(WALLET, "kraken", "cid-2")
@@ -194,7 +189,10 @@ async def test_rebuild_opens_live_orders_and_never_clears(
 
 
 async def test_sweep_alerts_at_two_and_fifteen_minutes(
-    guard: OrderResolutionGuard, clock: Clock, monkeypatch: pytest.MonkeyPatch
+    guard: OrderResolutionGuard,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
 ) -> None:
     """The sweep warns after two minutes and errors after fifteen, once each.
 
@@ -202,7 +200,7 @@ async def test_sweep_alerts_at_two_and_fifteen_minutes(
     When: the sweep runs at 1, 3, 4 and 16 minutes, then proof raises,
     Then: one warning, one error, no repeats, and the failure is logged.
     """
-    await guard.open_durable(guard_row())
+    await open_tracked(repository, guard, guard_row())
     messages: list[tuple[str, str]] = []
     sink = logger.add(
         lambda message: messages.append((message.record["level"].name, message.record["message"]))
@@ -238,15 +236,29 @@ async def test_health_levels(guard: OrderResolutionGuard) -> None:
     assert guard.health("walutomat", NOW + timedelta(hours=1)).status == HealthStatusEnum.HEALTHY
 
 
-def test_fill_exec_key_matches_engine_dedupe() -> None:
-    """Execution keys use the venue id, or the engine's fallback without one.
+async def test_late_fill_reopens_released_guard(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """A fill after the release reopens the guard as a new generation.
 
-    Given: fills with and without a venue id,
-    When: they are keyed,
-    Then: the keys match the engine's in-memory dedupe keys.
+    Given: a guard released on a rejection, a tracked order and an unknown one,
+    When: a late fill is announced for each,
+    Then: only the released guard reopens, with a warning, as generation 1.
     """
-    assert fill_exec_key("cid", "T1", 1.0, 2.0) == "T1"
-    assert fill_exec_key("cid", None, 1.0, 2.0) == "fallback-cid-1.0-2.0"
+    await open_tracked(repository, guard, guard_row("cid-2"))
+    await add_event(repository, "order_rejected", cid="cid-2")
+    assert (await guard.resolve("cid-2")) == ResolutionProof("released")
+    guard.track(guard_row("cid-open"))
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(message.record["level"].name))
+    try:
+        assert await guard.reopen_after_late_fill(GuardKey(WALLET, "kraken", "cid-2")) is True
+    finally:
+        logger.remove(sink)
+    assert messages == ["WARNING"]
+    assert guard.key_of("cid-2") == GuardKey(WALLET, "kraken", "cid-2", 1)
+    assert await guard.reopen_after_late_fill(GuardKey(WALLET, "kraken", "cid-open")) is False
+    assert await guard.reopen_after_late_fill(GuardKey(WALLET, "kraken", "cid-9")) is False
 
 
 def test_guard_clock_defaults_to_utc(repository: SQLAlchemyRepository) -> None:
@@ -257,3 +269,18 @@ def test_guard_clock_defaults_to_utc(repository: SQLAlchemyRepository) -> None:
     Then: the time is in UTC.
     """
     assert OrderResolutionGuard(OrderResolutionStore(repository))._clock().tzinfo == UTC
+
+
+async def test_order_parked_for_review_blocks_exposure(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """An order the executor parked for recovery review refuses new exposure on its scope.
+
+    Given: an order without a guard that the executor parks for review,
+    When: the coordinator refreshes and proof runs,
+    Then: increases are refused and proof keeps the guard held.
+    """
+    await OrderResolutionStore(repository).park_for_review(guard_row("cid-r"), "ValueError", NOW)
+    await guard.refresh()
+    assert guard.exposure_refusal(SCOPE, "buy", 0.1, 0.0, reduce_only=False) is not None
+    assert (await guard.resolve("cid-r")) == ResolutionProof("held")

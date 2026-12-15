@@ -80,7 +80,6 @@ from snapper.application.trade.order_resolution import (
     SWEEP_SECONDS as ORDER_RESOLUTION_SWEEP_SECONDS,
 )
 from snapper.application.trade.order_resolution import OrderResolutionGuard
-from snapper.application.trade.order_resolution import fill_exec_key
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
@@ -116,6 +115,7 @@ from snapper.core.wallet_short import compute_legacy_wallet_short
 from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import AccrualLedgerInsertRow
@@ -124,7 +124,6 @@ from snapper.data.repository_types import BookedFillInsertRow
 from snapper.data.repository_types import CheckpointUpsertRow
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import InstrumentSpecRow
-from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
 from snapper.data.repository_types import PairedExecutionGroupRow
@@ -351,38 +350,18 @@ class ActiveOrderRecoveryContext:
     mode: str
 
 
-def _guard_row_for_order(order: OrderRow) -> OrderResolutionGuardInsertRow | None:
-    """Build a guard row for a recovered live order, or None for paper and wallet-less rows."""
-    wallet_public_id = order.get("wallet_public_id")
-    if order["mode"] != ExecutionModeEnum.LIVE or not wallet_public_id:
-        return None
-    return {
-        "wallet_public_id": wallet_public_id,
-        "exchange": order["exchange"],
-        "client_order_id": order["client_order_id"],
-        "instrument": order["instrument"],
-        "side": order["side"],
-        "quantity": order["size"],
-        "opened_at": order["created_at"],
-    }
-
-
 def _booked_fill_from_event(event: VenueEventRow, shard_key: str) -> BookedFillInsertRow | None:
     """Build the dedupe row a recovered fill would have been booked under."""
     size = event["fill_size"]
     client_order_id = event["client_order_id"]
-    if size is None or not client_order_id:
+    exec_key = event["exec_id"] or event["trade_id"]
+    if size is None or not client_order_id or not exec_key:
         return None
     return {
         "wallet_public_id": event.get("wallet_public_id") or "",
         "exchange": event["exchange"],
         "client_order_id": client_order_id,
-        "exec_key": fill_exec_key(
-            client_order_id,
-            event["exec_id"] or event["trade_id"],
-            size,
-            event["fill_price"] or 0.0,
-        ),
+        "exec_key": exec_key,
         "quantity": size,
         "shard_key": shard_key,
         "booked_at": datetime.now(UTC),
@@ -4889,7 +4868,7 @@ class TraderCoordinator(RegisterableProcess):
         guard = self.order_resolution
         if guard is None:
             return
-        rows = [row for row in map(_guard_row_for_order, self._active_live_orders) if row]
+        rows = [row for row in map(guard_row_for_order, self._active_live_orders) if row]
         await guard.rebuild(rows)
         for client_order_id in guard.unresolved_orders():
             await self._adopt_recovered_bookings(guard, client_order_id)
@@ -4932,31 +4911,82 @@ class TraderCoordinator(RegisterableProcess):
     def _booked_fill_row(
         self, engine: TradingEngineService, fill: ExecutionData
     ) -> BookedFillInsertRow | None:
-        """Build the durable dedupe row for a live fill, keyed like the engine's dedupe."""
+        """Build the durable dedupe row for a live fill, keyed by its venue execution id."""
         if self.order_resolution is None or engine.mode != ExecutionModeEnum.LIVE:
             return None
         return {
             "wallet_public_id": engine.wallet_public_id or "",
             "exchange": str(engine.exchange),
             "client_order_id": fill.client_order_id,
-            "exec_key": fill_exec_key(
-                fill.client_order_id, fill.trade_id, fill.last_size, fill.last_price
-            ),
+            "exec_key": fill.trade_id or "",
             "quantity": fill.last_size,
             "shard_key": engine._shard_key,
             "booked_at": datetime.now(UTC),
         }
 
-    async def _fill_durably_booked(self, row: BookedFillInsertRow | None) -> bool:
+    async def _admit_live_booking(
+        self, engine: TradingEngineService, fill: ExecutionData
+    ) -> tuple[bool, BookedFillInsertRow | None]:
+        """Decide whether a fill may be applied, and the row it will be booked under.
+
+        A live fill without a venue execution id is refused: it could neither
+        be deduplicated nor booked without risking a merge. A fill already
+        booked is dropped. A fill for an order whose guard was released
+        reopens the guard before it is applied.
+
+        Returns:
+            Whether to apply the fill, and its booking row for live fills.
+        """
+        row = self._booked_fill_row(engine, fill)
+        guard = self.order_resolution
+        if row is None or guard is None:
+            return True, None
+        key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+        if not row["exec_key"]:
+            await self._refuse_fill_without_exec_id(guard, key, fill)
+            return False, None
+        if await self._fill_durably_booked(guard, row):
+            logger.info(
+                "ZMQTrader: Durably booked fill ignored - {} trade_id={} {}",
+                fill.client_order_id,
+                fill.trade_id,
+                fill.instrument,
+            )
+            return False, None
+        try:
+            await guard.reopen_after_late_fill(key)
+        except Exception:
+            self._recovery_certification_failed = True
+            raise
+        return True, row
+
+    async def _refuse_fill_without_exec_id(
+        self, guard: OrderResolutionGuard, key: GuardKey, fill: ExecutionData
+    ) -> None:
+        """Refuse a live fill without a venue execution id, hold its guard and alert."""
+        self._recovery_certification_failed = True
+        logger.error(
+            "ZMQTrader: live fill for {} ({} {}@{} on {}) has no venue execution id; it is not "
+            "booked, the projection is no longer certified and the order is held until "
+            "snapper order-resolution-reset",
+            fill.client_order_id,
+            fill.side,
+            fill.last_size,
+            fill.last_price,
+            fill.instrument,
+        )
+        await guard.reopen_after_late_fill(key)
+        await guard.hold(fill.client_order_id, "fill_without_exec_id", "live fill without an id")
+
+    async def _fill_durably_booked(
+        self, guard: OrderResolutionGuard, row: BookedFillInsertRow
+    ) -> bool:
         """Return whether a fill was already booked, in memory or durably.
 
         Raises:
             Exception: A failed dedupe read refuses the fill and quarantines
                 the projection rather than risk a second booking.
         """
-        guard = self.order_resolution
-        if row is None or guard is None:
-            return False
         pending = self._unbooked_fills.get(row["shard_key"], [])
         if any(_same_execution(row, other) for other in pending):
             return True
@@ -5064,12 +5094,8 @@ class TraderCoordinator(RegisterableProcess):
         if fill.status == FillStatusEnum.FILLED:
             self._retire_rearmable_cid(fill.client_order_id)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
-        booked_fill = self._booked_fill_row(engine, engine_fill)
-        if await self._fill_durably_booked(booked_fill):
-            logger.info(
-                f"ZMQTrader: Durably booked fill ignored - {fill.client_order_id} "
-                f"trade_id={engine_fill.trade_id} {fill.instrument} on {parsed.exchange}"
-            )
+        admitted, booked_fill = await self._admit_live_booking(engine, engine_fill)
+        if not admitted:
             return
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
