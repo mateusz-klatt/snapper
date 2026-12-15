@@ -6,6 +6,11 @@ live orders. A latch or an owner reset closes the active version and inserts
 its successor. Downgrade refuses while the active version is latched, because
 dropping the table would silently release a stop the owner or the drawdown
 trigger set.
+
+It also indexes trade commands by wallet, market and side. Every admission
+under a set latch sums the other orders of one wallet on one market and side,
+inside a two second bound and under the shared latch lock. Without the index
+that scan reads the whole command history of every wallet.
 """
 
 from collections.abc import Sequence
@@ -26,6 +31,7 @@ _KNOWN_TO_ACTIVE_PG = "known_to = '9999-12-31T23:59:59+00:00'"
 _KNOWN_TO_ACTIVE_SQLITE = "known_to = '9999-12-31 23:59:59.000000'"
 _UUID = sa.String(36).with_variant(sa.Uuid(as_uuid=False), "postgresql")
 _TIMESTAMP = sa.DateTime(timezone=True)
+_SIBLING_INDEX = "ix_trade_commands_wallet_market_side"
 
 
 def upgrade() -> None:
@@ -78,6 +84,12 @@ def upgrade() -> None:
         ["client_public_id", "message_type", "id"],
         sqlite_where=sa.text("client_public_id IS NOT NULL"),
         postgresql_where=sa.text("client_public_id IS NOT NULL"),
+        if_not_exists=True,
+    )
+    op.create_index(
+        _SIBLING_INDEX,
+        "trade_commands",
+        ["wallet_public_id", "exchange", "instrument", "side"],
         if_not_exists=True,
     )
     if not installed:
@@ -147,6 +159,7 @@ def downgrade() -> None:
     op.drop_index("ix_live_halt_latches_public_id", table_name=_TABLE)
     op.drop_table(_TABLE)
     op.drop_index("ix_control_client_message", table_name="control")
+    op.drop_index(_SIBLING_INDEX, table_name="trade_commands")
 
 
 def _seed_cap_exemption() -> None:
