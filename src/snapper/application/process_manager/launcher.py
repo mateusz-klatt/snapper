@@ -160,6 +160,15 @@ transient (DB blip, slow dependency) while bounding the damage of a
 genuinely broken config to a handful of rows before the level-triggered
 parked signal takes over."""
 
+_RECONCILE_CONFIG_FETCH_TIMEOUT_S: Final[float] = 30.0
+"""Ceiling for reading desired-state configs from the DB at the start of a reconcile pass.
+
+Bounded independently from :data:`_RECONCILE_ONE_TIMEOUT_S` so a wedged DB
+socket during a transient PostgreSQL outage releases ``_reconcile_lock``
+promptly without wrapping the full pass in an outer timeout that could cancel
+a wedged config before its per-config failure budget is recorded or starve
+later strategies."""
+
 _RECONCILE_ONE_TIMEOUT_S: Final[float] = 120.0
 """Ceiling for converging ONE process inside a reconcile pass.
 
@@ -658,6 +667,7 @@ class ProcessLauncherService:
         """
         publisher = self._msg_publisher
         if publisher is None:
+            self.last_summary_ok = False
             return
         slug = self.coordinator_topic_slug()
         topic = f"{_PROCESSES_SUMMARY_STREAM}.{slug}"
@@ -1998,7 +2008,10 @@ class ProcessLauncherService:
         a fresh full pass right after the current one.
         """
         async with self._reconcile_lock:
-            configs = await self.get_process_configs()
+            configs = await asyncio.wait_for(
+                self.get_process_configs(),
+                _RECONCILE_CONFIG_FETCH_TIMEOUT_S,
+            )
             for config in configs:
                 if not self.autostart_includes(config):
                     continue

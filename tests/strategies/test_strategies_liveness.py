@@ -12,10 +12,14 @@ import pytest
 import yaml
 import zmq
 
+from snapper.application.process_manager import launcher as launcher_module
 from snapper.application.process_manager.launcher import ProcessLauncherService
+from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.cli import app as app_module
 from snapper.config.env_contract import KNOWN_ENV_KEYS
 from snapper.config.settings import AppSettings
+from snapper.core.types import ProcessAutostartProfileEnum
+from snapper.core.types import ProcessRoleEnum
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.validated_socket import SUBSCRIBER_HEARTBEAT_IVL_MS
 from snapper.messaging.infrastructure.validated_socket import SUBSCRIBER_HEARTBEAT_TIMEOUT_MS
@@ -415,12 +419,12 @@ async def test_engine_summary_loop_bounds_hang_and_recovers_after_db_outage(
 async def test_reconcile_loop_bounds_hang_and_recovers_after_db_outage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bound hanging reconcile passes and recover cleanly after transient DB errors.
+    """Handle config-fetch timeouts and DB errors cleanly across reconcile passes.
 
-    Given: A launcher whose reconcile_desired_state hangs on pass 1, raises ConnectionError
-        on pass 2, and succeeds on pass 3,
-    When: _reconcile_loop executes three passes with a short timeout,
-    Then: The hanging pass times out without blocking the loop and pass 3 succeeds cleanly.
+    Given: A launcher whose reconcile_desired_state raises TimeoutError on pass 1,
+        raises ConnectionError on pass 2, and succeeds on pass 3,
+    When: _reconcile_loop executes three passes,
+    Then: Both transient failures are logged without stopping the loop and pass 3 recovers.
     """
     attempt = 0
 
@@ -429,7 +433,7 @@ async def test_reconcile_loop_bounds_hang_and_recovers_after_db_outage(
             nonlocal attempt
             attempt += 1
             if attempt == 1:
-                await asyncio.Event().wait()
+                raise TimeoutError
             if attempt == 2:
                 raise ConnectionError("PG restarting")
 
@@ -442,7 +446,6 @@ async def test_reconcile_loop_bounds_hang_and_recovers_after_db_outage(
         if passes >= 3:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(app_module, "_RECONCILE_PASS_TIMEOUT_SECONDS", 0.02)
     monkeypatch.setattr(app_module, "_RECONCILE_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(app_module.asyncio, "sleep", _fast_sleep)
 
@@ -736,3 +739,217 @@ async def test_strategy_reconnect_subscriber_socket_when_subscriber_was_none(
 
     assert strategy.subscriber is not None
     fake_ctx.socket.assert_called_once_with(zmq.SUB)
+
+
+@pytest.mark.asyncio
+async def test_missing_summary_publisher_marks_tick_and_liveness_unhealthy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Report unhealthy when no summary publisher is attached to ProcessLauncherService.
+
+    Given: A real ProcessLauncherService with no message publisher attached,
+    When: _run_summary_tick and _engine_summary_loop run one tick,
+    Then: last_summary_ok flips to False, the tick returns False, and evaluate_liveness_file
+        reports unhealthy rather than passing silently with zero emissions.
+    """
+    settings = SimpleNamespace(
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xsub="tcp://127.0.0.1:7500",
+        process_autostart_profile=ProcessAutostartProfileEnum.STRATEGY,
+        coordinator_instance_id=2,
+        coordinator_label="strategies",
+    )
+    launcher = ProcessLauncherService(cast(AppSettings, settings))
+
+    ok = await app_module._run_summary_tick(launcher)
+    assert ok is False
+    assert launcher.last_summary_ok is False
+
+    liveness_path = tmp_path / "no-pub.json"
+    healthy_during_loop: bool | None = None
+
+    async def _capture_and_cancel(delay: float) -> None:
+        nonlocal healthy_during_loop
+        del delay
+        healthy_during_loop, _ = evaluate_liveness_file(liveness_path, max_age_seconds=60.0)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(app_module, "_SUMMARY_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(app_module.asyncio, "sleep", _capture_and_cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._engine_summary_loop(launcher, liveness_path=liveness_path)
+
+    assert healthy_during_loop is False
+
+
+@pytest.mark.asyncio
+async def test_run_strategies_engine_reports_unhealthy_when_audit_publisher_init_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Report unhealthy end-to-end when strategies-engine audit publisher startup fails.
+
+    Given: _run_strategies_engine where build_audit_publisher raises during startup,
+    When: The engine starts its summary loop and emits its first liveness snapshot,
+    Then: The snapshot records summary_ok=False with last_summary_ok_at=None and fails
+        evaluate_liveness_file.
+    """
+    liveness_path = tmp_path / "engine-no-pub.json"
+    monkeypatch.setenv(LIVENESS_FILE_ENV_VAR, str(liveness_path))
+
+    fake_settings = SimpleNamespace(
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xsub="tcp://127.0.0.1:7500",
+        zmq_broker_xpub="",
+        process_autostart_profile=ProcessAutostartProfileEnum.ALL,
+        coordinator_instance_id=2,
+        coordinator_label="strategies",
+    )
+    fake_settings_service = SimpleNamespace(shutdown=AsyncMock())
+    fake_ai_service = SimpleNamespace(
+        set_msg_publisher=MagicMock(),
+        start_bus_listener=AsyncMock(),
+        stop_bus_listener=AsyncMock(),
+    )
+
+    monkeypatch.setattr(app_module, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(
+        app_module, "get_settings_service", AsyncMock(return_value=fake_settings_service)
+    )
+    monkeypatch.setattr(app_module, "get_settings_with_service", lambda _svc: fake_settings)
+    monkeypatch.setattr(app_module, "discover_processes", lambda: None)
+    monkeypatch.setattr(
+        app_module,
+        "build_audit_publisher",
+        MagicMock(side_effect=OSError("broker unreachable")),
+    )
+    monkeypatch.setattr(app_module, "get_ai_review_service", lambda: fake_ai_service)
+    monkeypatch.setattr(
+        ProcessLauncherService, "sync_registry_to_database", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(ProcessLauncherService, "start_all_processes", AsyncMock(return_value=None))
+    monkeypatch.setattr(ProcessLauncherService, "stop_all_processes", AsyncMock(return_value=None))
+    monkeypatch.setattr(app_module, "_SUMMARY_INTERVAL_SECONDS", 0.01)
+
+    observed_health: bool | None = None
+    observed_payload: dict[str, object] | None = None
+
+    async def _wait_for_snapshot() -> None:
+        nonlocal observed_health, observed_payload
+        for _ in range(100):
+            if liveness_path.exists():
+                observed_payload = json.loads(liveness_path.read_text(encoding="utf-8"))
+                observed_health, _ = evaluate_liveness_file(liveness_path, max_age_seconds=60.0)
+                return
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(app_module, "_await_shutdown_signal", _wait_for_snapshot)
+
+    await app_module._run_strategies_engine()
+
+    assert observed_payload is not None
+    assert observed_payload["summary_ok"] is False
+    assert observed_payload["last_summary_ok_at"] is None
+    assert observed_health is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_pass_preserves_failure_budget_and_reaches_later_strategies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserve per-config failure budget and prevent starvation of later strategies.
+
+    Given: Two enabled strategy configs where config fetch is slow and the first strategy
+        wedges beyond _RECONCILE_ONE_TIMEOUT_S,
+    When: _run_reconcile_pass runs,
+    Then: The first strategy hits its inner timeout and records a failure against its budget,
+        and the second strategy is still reconciled in the same pass.
+    """
+    settings = SimpleNamespace(
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xsub="tcp://127.0.0.1:7500",
+        process_autostart_profile=ProcessAutostartProfileEnum.STRATEGY,
+        coordinator_instance_id=2,
+        coordinator_label="strategies",
+    )
+    launcher = ProcessLauncherService(cast(AppSettings, settings))
+    wedged = ProcessConfigModel(
+        name="strategy_wedged",
+        enabled=True,
+        mode="thread",
+        class_path="snapper.strategies.demo.Demo",
+        method="run",
+        parameters={},
+        role=ProcessRoleEnum.STRATEGY,
+    )
+    healthy = ProcessConfigModel(
+        name="strategy_healthy",
+        enabled=True,
+        mode="thread",
+        class_path="snapper.strategies.demo.Demo",
+        method="run",
+        parameters={},
+        role=ProcessRoleEnum.STRATEGY,
+    )
+
+    async def _slow_fetch() -> list[ProcessConfigModel]:
+        await asyncio.sleep(0.025)
+        return [wedged, healthy]
+
+    reconciled: list[str] = []
+
+    async def _reconcile_one(config: ProcessConfigModel) -> None:
+        if config.name == "strategy_wedged":
+            await asyncio.Event().wait()
+        reconciled.append(config.name)
+
+    monkeypatch.setattr(launcher, "get_process_configs", _slow_fetch)
+    monkeypatch.setattr(launcher, "_reconcile_one", _reconcile_one)
+    monkeypatch.setattr(launcher_module, "_RECONCILE_CONFIG_FETCH_TIMEOUT_S", 0.06)
+    monkeypatch.setattr(launcher_module, "_RECONCILE_ONE_TIMEOUT_S", 0.04)
+
+    ok = await app_module._run_reconcile_pass(launcher)
+
+    assert ok is True
+    assert launcher._reconcile_start_failures.get("strategy_wedged") == 1
+    assert reconciled == ["strategy_healthy"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_desired_state_bounds_wedged_config_fetch_and_releases_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bound a hanging desired-state DB read and release _reconcile_lock for recovery.
+
+    Given: A ProcessLauncherService whose get_process_configs hangs on pass 1 and
+        returns cleanly on pass 2,
+    When: _run_reconcile_pass runs twice with a short _RECONCILE_CONFIG_FETCH_TIMEOUT_S,
+    Then: Pass 1 returns False after timing out and releases _reconcile_lock, and pass 2
+        succeeds cleanly.
+    """
+    settings = SimpleNamespace(
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xsub="tcp://127.0.0.1:7500",
+        process_autostart_profile=ProcessAutostartProfileEnum.STRATEGY,
+        coordinator_instance_id=2,
+        coordinator_label="strategies",
+    )
+    launcher = ProcessLauncherService(cast(AppSettings, settings))
+    calls = 0
+
+    async def _flaky_fetch() -> list[ProcessConfigModel]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        return []
+
+    monkeypatch.setattr(launcher, "get_process_configs", _flaky_fetch)
+    monkeypatch.setattr(launcher_module, "_RECONCILE_CONFIG_FETCH_TIMEOUT_S", 0.02)
+
+    assert await app_module._run_reconcile_pass(launcher) is False
+    assert launcher._reconcile_lock.locked() is False
+    assert await app_module._run_reconcile_pass(launcher) is True
+    assert calls == 2

@@ -878,9 +878,6 @@ _SUMMARY_INTERVAL_SECONDS: Final[float] = 5.0
 _SUMMARY_SNAPSHOT_TIMEOUT_SECONDS: Final[float] = 15.0
 """Upper bound on one summary broadcast so a wedged DB socket cannot hang the loop."""
 
-_RECONCILE_PASS_TIMEOUT_SECONDS: Final[float] = 150.0
-"""Upper bound on one reconcile pass so a wedged DB read cannot hold _reconcile_lock forever."""
-
 
 async def _run_summary_tick(launcher: ProcessLauncherService) -> bool:
     """Execute one bounded summary broadcast and report whether it succeeded."""
@@ -898,7 +895,7 @@ async def _run_summary_tick(launcher: ProcessLauncherService) -> bool:
     except Exception as exc:
         _cli_logger.warning("Strategies summary snapshot failed: %s", exc)
         return False
-    return getattr(launcher, "last_summary_ok", True) is not False
+    return getattr(launcher, "last_summary_ok", True) is True
 
 
 async def _engine_summary_loop(
@@ -957,17 +954,11 @@ _RECONCILE_INTERVAL_SECONDS = 10.0
 
 
 async def _run_reconcile_pass(launcher: ProcessLauncherService) -> bool:
-    """Run one bounded desired-state reconcile pass and report whether it succeeded."""
+    """Run one desired-state reconcile pass and report whether it succeeded."""
     try:
-        await asyncio.wait_for(
-            launcher.reconcile_desired_state(),
-            timeout=_RECONCILE_PASS_TIMEOUT_SECONDS,
-        )
+        await launcher.reconcile_desired_state()
     except TimeoutError:
-        _cli_logger.warning(
-            "Desired-state reconcile pass timed out after %.1fs",
-            _RECONCILE_PASS_TIMEOUT_SECONDS,
-        )
+        _cli_logger.warning("Desired-state reconcile pass timed out while reading configs")
         return False
     except Exception as exc:
         _cli_logger.warning("Desired-state reconcile pass failed: %s", exc)
@@ -976,13 +967,14 @@ async def _run_reconcile_pass(launcher: ProcessLauncherService) -> bool:
 
 
 async def _reconcile_loop(launcher: ProcessLauncherService) -> None:
-    """Converge running processes to the DB desired-state every ~10s, bounded.
+    """Converge running processes to the DB desired-state every ~10s, observable.
 
     The coordinator-side driver of the control plane: an operator
     enable/disable/restart (a ``PATCH /desired-state`` write) takes effect
-    within one tick without a manual restart. Each pass is bounded by
-    :data:`_RECONCILE_PASS_TIMEOUT_SECONDS` so a transient database outage
-    cannot stall the loop or hold ``_reconcile_lock`` indefinitely.
+    within one tick without a manual restart. Config reads and per-process
+    convergences are bounded independently inside ``reconcile_desired_state``
+    so a transient database outage cannot hold ``_reconcile_lock`` forever
+    and one wedged process cannot starve subsequent strategies.
 
     Args:
         launcher: The coordinator's process launcher service.
