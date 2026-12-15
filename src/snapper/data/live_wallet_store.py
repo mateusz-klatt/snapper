@@ -417,6 +417,82 @@ def _kraken_credential(wallet_id: str) -> tuple[ColumnElement[bool], ...]:
     )
 
 
+async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[WalletReservation]:
+    """Load the reservations an operator closed that no agreeing snapshots confirm yet.
+
+    An operator close ends a claim only once the last two complete snapshots
+    of one account were both requested after it and agree on the order's
+    position, see :meth:`snapper.core.live_wallet_risk.WalletEvidence.agrees`.
+    Until then the reservation still claims what it sent.
+
+    Args:
+        session: Caller-owned session.
+        wallet_id: Canonical public ID of the wallet.
+
+    Returns:
+        The released reservations that still claim.
+    """
+    closed = {
+        fact.client_id: fact.recorded_at
+        for fact in await session.scalars(
+            select(LiveWalletReservationFact).where(
+                LiveWalletReservationFact.wallet_id == wallet_id,
+                LiveWalletReservationFact.fact == "closed",
+            )
+        )
+        if (fact.detail or {}).get("basis") == "operator"
+    }
+    if not closed:
+        return []
+    facts: dict[str, dict[str, LiveWalletReservationFact]] = {}
+    for fact in await session.scalars(
+        select(LiveWalletReservationFact).where(
+            LiveWalletReservationFact.wallet_id == wallet_id,
+            LiveWalletReservationFact.client_id.in_(closed),
+        )
+    ):
+        facts.setdefault(fact.client_id, {})[fact.fact] = fact
+    pair = await _last_pair(session, wallet_id)
+    claiming: list[WalletReservation] = []
+    for row in await session.scalars(
+        select(LiveWalletReservation).where(
+            LiveWalletReservation.wallet_id == wallet_id,
+            LiveWalletReservation.client_id.in_(closed),
+        )
+    ):
+        reservation = _reservation(row, facts[row.client_id])
+        at = closed[row.client_id]
+        if not (
+            pair is not None
+            and min(snapshot.requested_at for snapshot in pair) > at
+            and pair[0].evidence.agrees(pair[1].evidence, reservation.terms)
+        ):
+            claiming.append(reservation)
+    return claiming
+
+
+async def _last_pair(
+    session: AsyncSession, wallet_id: str
+) -> tuple[WalletSnapshot, WalletSnapshot] | None:
+    """Read the last two reads of a wallet when both are complete and of one account."""
+    rows = (
+        await session.scalars(
+            select(LiveWalletObservation)
+            .where(LiveWalletObservation.wallet_id == wallet_id)
+            .order_by(LiveWalletObservation.id.desc())
+            .limit(2)
+        )
+    ).all()
+    snapshots = [
+        WalletSnapshot(row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence))
+        for row in rows
+        if row.account_id is not None and row.evidence is not None
+    ]
+    if len(snapshots) < 2 or snapshots[0].account_id != snapshots[1].account_id:
+        return None
+    return snapshots[0], snapshots[1]
+
+
 def _reservation(
     row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
 ) -> WalletReservation:

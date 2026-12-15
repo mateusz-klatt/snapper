@@ -7,14 +7,13 @@ command is written and again in the executor right before the venue call. A
 venue that commits a durable send claim checks a third time inside that claim,
 see :func:`require_fenced_live_halt_admission`.
 
-The proof reads only the latch, positions, venue events and order commands. It
-does not use the wallet reservation ledger.
+The proof reads the latch, positions, venue events and order commands. A
+sibling order keeps its full claim until its wallet reservation closes, so the
+proof also reads which reservations closed.
 """
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC
-from datetime import datetime
 from decimal import Decimal
 from typing import Final
 
@@ -34,7 +33,6 @@ from snapper.core.live_halt_risk import ReductionEvidence
 from snapper.core.live_halt_risk import ReductionVerdict
 from snapper.core.live_halt_risk import reduction_verdict
 from snapper.core.types import ExchangeEnum
-from snapper.data.live_halt_store import PositionAttribution
 from snapper.data.live_halt_store import SiblingScope
 from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.live_halt_store import instrument_identity
@@ -234,20 +232,16 @@ async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reducti
         )
         market = (order.exchange, native)
         position = await live_position_quantity(session, wallet, instrument_id, market)
-        attribution = (
-            PositionAttribution("margin", Decimal(0))
-            if derivative
-            else await position_product(session, wallet, market, position.quantity)
-        )
-        claims = await committed_same_side_quantity(
-            session,
-            SiblingScope(wallet, market, side, order.client_order_id, position.consumed_event_id),
-            datetime.now(UTC),
-        )
         evidence = ReductionEvidence(
             position=position.quantity,
-            product=None if attribution is None else attribution.product,
-            committed_same_side=claims + (Decimal(0) if attribution is None else attribution.doubt),
+            product=(
+                "margin"
+                if derivative
+                else await position_product(session, wallet, market, position.quantity)
+            ),
+            committed_same_side=await committed_same_side_quantity(
+                session, SiblingScope(wallet, market, side, order.client_order_id)
+            ),
         )
     except Exception as exc:
         logger.warning("Live halt reduction unproven: {}", type(exc).__name__)

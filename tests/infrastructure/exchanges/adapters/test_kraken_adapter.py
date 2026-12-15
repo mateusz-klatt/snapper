@@ -29,7 +29,6 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TimeInForceEnum
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
-from snapper.infrastructure.exchanges.contracts import is_lifecycle_only
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenExecutionFeeSchema
 
 
@@ -980,35 +979,3 @@ def test_parse_kraken_execution_with_no_time_in_force() -> None:
     }
     result = parse_kraken_execution(raw_data)
     assert result.time_in_force is None
-
-
-@pytest.mark.parametrize(
-    ("frame", "cumulative", "lifecycle"),
-    [
-        ({"exec_type": "canceled", "order_status": "canceled", "cum_qty": 0}, 0.0, False),
-        ({"exec_type": "canceled", "order_status": "canceled"}, None, False),
-        ({"exec_type": "new", "order_status": "new", "cum_qty": 0}, 0.0, True),
-    ],
-)
-def test_explicit_zero_cumulative_is_kept(
-    frame: dict[str, object], cumulative: float | None, lifecycle: bool
-) -> None:
-    """Keep Kraken's stated zero cumulative apart from a missing one.
-
-    Given: Execution frames that state a zero cumulative or leave it out.
-    When: They are parsed.
-    Then: A stated zero stays zero, so a cancel records that nothing was
-        executed, an absent value stays None, and a resting acknowledgement
-        with a zero cumulative is still no fill.
-    """
-    raw_data: dict[str, Any] = {
-        "order_id": "OQCLSE-BW3P3-BUCMWZ",
-        "symbol": "BTC/USD",
-        "side": "sell",
-        "order_type": "limit",
-        "timestamp": "2024-12-22T10:00:00.000000Z",
-        **frame,
-    }
-    result = parse_kraken_execution(raw_data)
-    assert result.cum_qty == cumulative
-    assert is_lifecycle_only(result) is lifecycle
