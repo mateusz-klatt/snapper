@@ -17656,19 +17656,21 @@ async def test_terminal_restore_retries_rollback(exchange: OrderExchange, method
 async def test_terminal_restore_exhausted(exchange: OrderExchange) -> None:
     """Bound retries for an unusable order with a durable expiry.
 
-    Given: The stored order type cannot be decoded,
+    Given: A replay outage persists across several cycles,
     When: Reconciliation outlives the retry budget,
     Then: One alert requests manual repair and the confirmed expiry closes the row.
     """
     ex = _retained_restart_executor(exchange, "unavailable")
     _isolate_terminal_retries(ex)
     repo = cast(AsyncMock, ex.repository)
-    repo.get_active_orders_for_recovery.return_value[0]["order_type"] = "invalid"
+    replay = AsyncMock(side_effect=OSError("replay unavailable"))
+    ex._republish_recovery_fill_rows = replay
     with patch.object(base_module.logger, "error") as alert:
         await ex._recover_pending_orders(exchange)
         for _ in range(8):
             await ex._reconcile_with_exchange()
-        assert 1 < repo.get_order_lifecycle_events.await_count <= 4
+        assert replay.await_count == 3
+        assert repo.get_order_lifecycle_events.await_count == 4
         cast(MagicMock, ex.exchange_client)._log_order_update_to_db.assert_awaited_once_with(
             db_order_id=5, status=ExchangeOrderStatusEnum.EXPIRED
         )
@@ -17903,3 +17905,118 @@ async def test_late_rest_only_resumes_recent_matching_terminal() -> None:
         ex.exchange_client.cancel_order.return_value.filled = 0.75
         await ex._process_cancel(_cancel_request())
     assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filled", [None, 0.0, 0.25, 0.75])
+async def test_cancel_waiting_on_failed_terminal_replay(filled: float | None) -> None:
+    """Preserve the cancel result without adopting an incomplete recovery.
+
+    Given: A Futures startup retry has registered both routes and holds the fill lock,
+    When: REST confirms cancellation while replay is blocked and replay then fails,
+    Then: The untracked result reaches storage and the trader before a clean retry.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    client = cast(MagicMock, ex.exchange_client)
+    read = repo.get_order_lifecycle_events
+    read.side_effect = [OSError("startup"), read.return_value]
+    repo.get_fill_venue_events_for_order.return_value = [_fill_row(0.25, 0.25, "first")]
+    repo.get_executions_for_order.return_value = [{"size": 0.25}]
+    await ex._recover_pending_orders("kraken_futures")
+    cancel = _cancel_request(exchange="kraken_futures")
+    cancel.client_order_id = "c1"
+    cancel.exchange_order_id = "ex-1"
+    client.cancel_order = AsyncMock(
+        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=filled)
+    )
+    release = asyncio.Event()
+
+    async def fail_replay(*_args: object) -> None:
+        """Fail after the cancel handler has queued behind the fill lock."""
+        await release.wait()
+        raise OSError("replay failed")
+
+    with patch.object(ex, "_republish_recovery_fill_rows", side_effect=fail_replay):
+        tick = asyncio.create_task(ex._reconcile_with_exchange())
+        await asyncio.sleep(0)
+        holder = ex.pending_orders["c1"]
+        assert holder.fill_lock.locked()
+        task = asyncio.create_task(ex._process_cancel(cancel))
+        await asyncio.sleep(0)
+        blocked = not task.done()
+        release.set()
+        await asyncio.gather(tick, task)
+    assert blocked and holder.recovery_failed
+    assert not ex.pending_orders and not ex.client_by_exchange
+    repo.insert_order_terminal_once.assert_awaited_once()
+    row = repo.insert_order_terminal_once.await_args.args[0]
+    assert (row["event_type"], row["cum_fill_size"]) == ("order_terminal", filled or None)
+    (event,) = _recovery_sent_fills(ex)
+    assert isinstance(event, OrderEventData)
+    assert event.event == OrderEventEnum.CANCELLED
+    assert event.cumulative_filled_quantity == (filled or None)
+    assert not ex._resume_terminal_increase(holder, "ex-1", 0.75)
+    read.side_effect = None
+    await ex._reconcile_with_exchange()
+    assert ex.pending_orders["c1"] is not holder
+    assert ex.client_by_exchange == {"ex-1": "c1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+@pytest.mark.parametrize("tail", ["duplicate", "dust"])
+async def test_completing_recovery_fill_stops_replay(exchange: OrderExchange, tail: str) -> None:
+    """Stop replay after the first row closes the order.
+
+    Given: A complete recorded trade followed by a duplicate or dust row,
+    When: Ordinary spot recovery or confirmed Futures recovery replays the trade,
+    Then: The order closes once without an exception or a scheduled retry.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    client = cast(MagicMock, ex.exchange_client)
+    client._log_execution_to_db = AsyncMock()
+    if exchange == "kraken":
+        repo.get_order_lifecycle_events.return_value = []
+    first = _fill_row(1.0, 1.0, "complete")
+    extra = first.copy() if tail == "duplicate" else _fill_row(1.00000001, 0.00000001, "dust")
+    repo.get_fill_venue_events_for_order.return_value = [first, extra]
+    with patch.object(base_module.logger, "exception") as failure:
+        await ex._recover_pending_orders(exchange)
+        failure.assert_not_called()
+    assert not ex.pending_orders and not ex.client_by_exchange
+    assert ex._terminal_restore_attempts == {}
+    (fill,) = _recovery_sent_fills(ex)
+    assert isinstance(fill, ExecutionData) and fill.last_size == 1.0
+    client._log_execution_to_db.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+@pytest.mark.parametrize("field", ["order_type", "side"])
+async def test_invalid_terminal_identity_skips_restore_retries(
+    exchange: OrderExchange, field: str
+) -> None:
+    """Resolve invalid order details from confirmed terminal evidence immediately.
+
+    Given: A scoped expiry with an undecodable order type or side,
+    When: Startup and subsequent reconciliation cycles run,
+    Then: Recovery reports the bad field once and never retries the invalid order.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    _isolate_terminal_retries(ex)
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_active_orders_for_recovery.return_value[0][field] = "invalid"
+    with patch.object(base_module.logger, "error") as alert:
+        await ex._recover_pending_orders(exchange)
+        for _ in range(5):
+            await ex._reconcile_with_exchange()
+        repo.get_order_lifecycle_events.assert_awaited_once_with(["c1"])
+        alert.assert_called_once()
+        assert "invalid" in str(alert.call_args)
+        assert "manually" in str(alert.call_args)
+    assert not ex.pending_orders and not ex.client_by_exchange
+    cast(MagicMock, ex.exchange_client)._log_order_update_to_db.assert_awaited_once_with(
+        db_order_id=5, status=ExchangeOrderStatusEnum.EXPIRED
+    )

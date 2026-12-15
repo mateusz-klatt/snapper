@@ -1513,16 +1513,23 @@ A malformed terminal is logged separately so the remaining orders can recover.
 Spot and Futures retry an unavailable startup snapshot during reconciliation.
 Once the snapshot succeeds, only failed startup identities still present in
 a fresh snapshot qualify for retry. The executor holds the order's fill lock
-through replay and terminal handling. A failed replay removes its own
-registration. A settled or replaced order leaves the retry set.
+through replay and terminal handling. A completing fill ends replay for
+that order, even when duplicate rows follow it. A failed replay removes
+its own registration. A REST cancel waiting on that lock still records
+and publishes its result as an untracked cancel. Only a fresh recovery
+can install the failed order again. Settled or replaced orders leave the
+retry set.
 
-The executor logs the first failure for each order. After three failed
-attempts, it checks ownership and terminal evidence once more. A confirmed
-cancel or expiry closes the order without changing its fill total. If the
-evidence remains unavailable, the executor leaves the status alone. In
-either case an error requests manual reconciliation. Check the venue fill
-history and the recorded position before resuming trading. Missing inventory
-alone cannot establish terminal status.
+A confirmed terminal with an invalid order type or side goes straight to
+manual reconciliation. The executor projects the verified status and logs
+the invalid value once. For transient failures, the executor logs the first
+failure for each order. After three failed attempts, it checks ownership
+and terminal evidence once more. A confirmed cancel or expiry closes the
+order without changing its fill total. If evidence remains unavailable,
+the executor leaves the status alone. In either case an error requests
+manual reconciliation. Check the venue fill history and the recorded
+position before resuming trading. Missing inventory alone cannot establish
+terminal status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
@@ -1555,6 +1562,8 @@ A duplicate does not extend review. After release, the trader remembers
 the shard, wallet and reported quantity for up to 420 seconds in its bounded
 retired-order index. Late fills still reach the owner. A higher cumulative
 can block sizing again only for the time left in the original budget.
+The trader checks that deadline on receipt, even if no signal has triggered
+a timeout check since the first report.
 
 Unless a requested cancel and a private stream terminal have both arrived,
 the executor keeps the order active for review for 60 seconds after the

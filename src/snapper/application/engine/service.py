@@ -723,8 +723,13 @@ class TradingEngineService:
         if not is_positive_finite(quantity):
             return False
         now = time.monotonic()
-        since = self._released_terminal_starts.get(client_order_id, now)
+        since = (
+            intent.since
+            if intent is not None and previous is not None
+            else self._released_terminal_starts.get(client_order_id, now)
+        )
         if now - since >= self.TERMINAL_FILL_TIMEOUT:
+            self.clear_pending_intent(client_order_id)
             return False
         if intent is None:
             self.track_pending_intent(client_order_id)

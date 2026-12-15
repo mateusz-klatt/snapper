@@ -1583,23 +1583,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if client_id in self.pending_orders:
             return True
         if attempts >= _TERMINAL_RESTORE_LIMIT:
-            status = (
-                ExchangeOrderStatusEnum.EXPIRED
-                if terminal["status"] == "expired"
-                else ExchangeOrderStatusEnum.CANCELED
+            await self._close_unrecoverable_terminal(
+                order, exchange, terminal, "retry limit reached"
             )
-            projected = await self._require_exchange_client()._log_order_update_to_db(
-                db_order_id=order["id"], status=status
-            )
-            logger.error(
-                "[{}] Terminal restore exhausted for {} (projection {}). Reconcile missing fills manually.",
-                exchange,
-                client_id,
-                projected,
-            )
-            return True
-        await self._replay_confirmed_terminal(order, exchange, venue_id, terminal)
+        else:
+            await self._replay_confirmed_terminal(order, exchange, venue_id, terminal)
         return True
+
+    async def _close_unrecoverable_terminal(
+        self, order: OrderRow, exchange: OrderExchange, terminal: VenueEventRow, reason: str
+    ) -> None:
+        """Project the verified terminal without fabricating a missing execution."""
+        status = (
+            ExchangeOrderStatusEnum.EXPIRED
+            if terminal["status"] == "expired"
+            else ExchangeOrderStatusEnum.CANCELED
+        )
+        projected = await self._require_exchange_client()._log_order_update_to_db(
+            db_order_id=order["id"], status=status
+        )
+        logger.error(
+            "[{}] Terminal restore stopped for {} ({}), projection {}. Reconcile missing fills manually.",
+            exchange,
+            order["client_order_id"],
+            reason,
+            projected,
+        )
 
     async def _replay_confirmed_terminal(
         self, order: OrderRow, exchange: OrderExchange, venue_id: str, terminal: VenueEventRow
@@ -1612,7 +1621,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return
         if seeds is None:
             raise RuntimeError("Cannot restore confirmed terminal without durable fill history")
-        order, wire_type = _terminal_recovery_types(order)
+        try:
+            order, wire_type = _terminal_recovery_types(order)
+            side = OrderSideEnum(order["side"])
+        except ValueError as exc:
+            await self._close_unrecoverable_terminal(order, exchange, terminal, str(exc))
+            return
         expired = terminal["status"] == "expired"
         update = _SyntheticTerminal(
             order_id=venue_id,
@@ -1621,7 +1635,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 ExchangeOrderStatusEnum.EXPIRED if expired else ExchangeOrderStatusEnum.CANCELED
             ),
             symbol=order["instrument"],
-            side=OrderSideEnum(order["side"]),
+            side=side,
             order_type=wire_type,
             timestamp=datetime.now(UTC),
             cum_qty=max(terminal["cum_fill_size"] or 0.0, snapshot.filled if snapshot else 0.0),
@@ -1813,15 +1827,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         db_order: OrderRow,
         exchange_name: OrderExchange,
     ) -> None:
-        """Republish id-bearing recovered rows beyond the shown cumulative."""
+        """Stop when a completing row removes the holder whose lock protects replay."""
+        client_id = db_order["client_order_id"]
+        holder = self.pending_orders.get(client_id)
         for row in fill_rows:
+            if holder is None or self.pending_orders.get(client_id) is not holder:
+                return
             row_cum = row["cum_fill_size"]
             if row_cum is None:
                 continue
             if covers_fill_quantity(last_seen, row_cum):
                 self._register_seen_exec_id(row["exec_id"])
             else:
-                await self._republish_recorded_fill(row, exchange_order_id, db_order, exchange_name)
+                await self._republish_recorded_fill(
+                    row, exchange_order_id, holder.request, exchange_name
+                )
 
     async def _finish_recovered_order(
         self,
@@ -2102,7 +2122,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self,
         row: VenueEventRow,
         exchange_order_id: str,
-        db_order: OrderRow,
+        request: OrderRequestData,
         exchange_name: OrderExchange,
     ) -> None:
         """Republish one recorded-but-unpublished fill row at recovery.
@@ -2119,7 +2139,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             row: The recorded fill_observed venue event.
             exchange_order_id: Venue order id of the recovering order.
-            db_order: DB order row for instrument/side context.
+            request: Recovered order whose fill lock protects this replay.
             exchange_name: Exchange identifier (logging).
         """
         fees = None
@@ -2130,8 +2150,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             order_id=exchange_order_id,
             exec_type="trade",
             exec_id=row["exec_id"],
-            symbol=db_order["instrument"],
-            side=OrderSideEnum(db_order["side"]),
+            symbol=request.instrument,
+            side=OrderSideEnum(request.side),
             order_type=ExchangeOrderTypeEnum.MARKET,
             order_status=ExchangeOrderStatusEnum.OPEN,
             timestamp=row["venue_timestamp"] or row["timestamp"],
@@ -2144,10 +2164,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Recovery: republishing recorded-but-unpublished fill "
             f"{row['exec_id']} (cum={row['cum_fill_size']})"
         )
-        client_id = db_order["client_order_id"]
-        holder = self.pending_orders[client_id]
         await self._apply_correlated_execution(
-            update, exchange_order_id, client_id, holder.request, exchange_name
+            update, exchange_order_id, request.client_order_id, request, exchange_name
         )
 
     async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
@@ -3990,14 +4008,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 current = self.pending_orders.get(client_id)
                 if current is not None and current is not holder:
                     return
-                if (
-                    holder is not None
-                    and current is None
-                    and not self._resume_terminal_increase(
+                if current is None and holder is not None:
+                    if holder.recovery_failed:
+                        holder = None
+                    elif not self._resume_terminal_increase(
                         holder, cancel.exchange_order_id, reported
-                    )
-                ):
-                    return
+                    ):
+                        return
                 await self._apply_confirmed_cancel(cancel, holder, exchange_name, reported)
             logger.info(
                 f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
@@ -4043,7 +4060,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if holder.stream_terminal_pending is None and holder.confirmed_requested_cancel is None:
             known = holder.last_seen_cum_qty
         if (
-            holder.request.mode != ExecutionModeEnum.LIVE
+            holder.recovery_failed
+            or holder.request.mode != ExecutionModeEnum.LIVE
             or holder.oneshot
             or not is_positive_finite(reported)
             or covers_fill_quantity(known, reported)
