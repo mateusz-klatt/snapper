@@ -14,36 +14,18 @@ from scripts.check_type_drift import get_files_to_check
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PROJECT_SCOPES = (
-    (
-        Path("sonar-project.properties"),
-        _REPO_ROOT,
-        "tests/**",
-    ),
-    (
-        Path("frontend/sonar-project.properties"),
-        _REPO_ROOT / "frontend",
-        "e2e/**,src/test/**,**/*.test.mjs,**/*.test.ts,**/*.test.tsx,**/*.spec.ts,**/*.spec.tsx",
-    ),
+    (Path("sonar-project.properties"), _REPO_ROOT),
+    (Path("frontend/sonar-project.properties"), _REPO_ROOT / "frontend"),
     (
         Path("integrations/snapper-mcp/sonar-project.properties"),
         _REPO_ROOT / "integrations" / "snapper-mcp",
-        "test/**",
     ),
     (
         Path("integrations/snapper-delegate/sonar-project.properties"),
         _REPO_ROOT / "integrations" / "snapper-delegate",
-        "tests/**",
     ),
-    (
-        Path("ios/sonar-project.properties"),
-        _REPO_ROOT / "ios",
-        "SnapperTests/**,SnapperUITests/**",
-    ),
-    (
-        Path("android/sonar-project.properties"),
-        _REPO_ROOT / "android",
-        "app/src/test/**,app/src/androidTest/**",
-    ),
+    (Path("ios/sonar-project.properties"), _REPO_ROOT / "ios"),
+    (Path("android/sonar-project.properties"), _REPO_ROOT / "android"),
 )
 _PARENT_CONFIG_PATH = Path("sonar-project.properties")
 _PARENT_SUBMODULE_EXCLUSIONS = frozenset(
@@ -178,7 +160,7 @@ _SONAR_WORKFLOWS = (
     Path("ios/.github/workflows/sonarcloud.yml"),
     Path("android/.github/workflows/ci.yml"),
 )
-_TRACKED_TEXT_PROJECT_ROOTS = tuple(project_root for _, project_root, _ in _PROJECT_SCOPES)
+_TRACKED_TEXT_PROJECT_ROOTS = tuple(project_root for _, project_root in _PROJECT_SCOPES)
 _WORKFLOW_PROJECT_ROOTS = _TRACKED_TEXT_PROJECT_ROOTS
 _ALL_WORKFLOWS = tuple(
     workflow_path.relative_to(_REPO_ROOT)
@@ -254,6 +236,15 @@ _PINNED_SCAN_JOB_CONDITIONS: dict[Path, str] = {
 Android's ``build-test`` job depends on ``device-test`` and sets ``${{ !cancelled() }}`` so
 the required check runs and fails instead of being skipped when an emulator shard fails. Every
 other scanner job must omit ``if``."""
+_PINNED_SCAN_JOB_NEEDS: dict[Path, str | list[str]] = {
+    Path("android/.github/workflows/ci.yml"): "device-test",
+}
+"""Exact ``needs`` dependencies allowed on a scanner job.
+
+A scanner job with ``needs`` pointing at a job whose ``if`` evaluates to false is skipped by
+GitHub Actions even when the scanner job itself has no ``if``, and GitHub treats a skipped
+required check as passing. Every scanner job except Android's ``build-test`` must omit
+``needs``, and Android's ``build-test`` may depend only on ``device-test``."""
 _QUALITY_GATE_ACTION_PREFIX = "SonarSource/sonarqube-quality-gate-action@"
 _PINNED_QUALITY_GATE_ACTION = (
     "SonarSource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa"
@@ -471,6 +462,28 @@ def _quality_gate_step_violations(job_name: str, gate_step: dict[str, object]) -
     return violations
 
 
+def _scan_job_control_violations(
+    relative_path: Path,
+    job_name: str,
+    job: dict[str, object],
+) -> list[str]:
+    """List how a scanner job's ``if``, ``needs`` or ``continue-on-error`` departs from policy."""
+    violations: list[str] = []
+    expected_condition = _PINNED_SCAN_JOB_CONDITIONS.get(relative_path)
+    if expected_condition is None and "if" in job:
+        violations.append(f"{job_name}: scan job must not be conditional")
+    elif expected_condition is not None and job.get("if") != expected_condition:
+        violations.append(f"{job_name}: scan job condition differs from the pinned contract")
+    expected_needs = _PINNED_SCAN_JOB_NEEDS.get(relative_path)
+    if expected_needs is None and "needs" in job:
+        violations.append(f"{job_name}: scan job must not declare needs")
+    elif expected_needs is not None and job.get("needs") != expected_needs:
+        violations.append(f"{job_name}: scan job needs differs from the pinned contract")
+    if "continue-on-error" in job:
+        violations.append(f"{job_name}: scan job must not set continue-on-error")
+    return violations
+
+
 def _scan_job_violations(
     relative_path: Path,
     document: dict[str, object],
@@ -487,13 +500,7 @@ def _scan_job_violations(
         violations.append(f"{job_name}: workflow-level env reaches the scanner")
     if "env" in job:
         violations.append(f"{job_name}: job-level env reaches the scanner")
-    expected_condition = _PINNED_SCAN_JOB_CONDITIONS.get(relative_path)
-    if expected_condition is None and "if" in job:
-        violations.append(f"{job_name}: scan job must not be conditional")
-    elif expected_condition is not None and job.get("if") != expected_condition:
-        violations.append(f"{job_name}: scan job condition differs from the pinned contract")
-    if "continue-on-error" in job:
-        violations.append(f"{job_name}: scan job must not set continue-on-error")
+    violations.extend(_scan_job_control_violations(relative_path, job_name, job))
     violations.extend(
         _scan_step_violations(job_name, _scan_steps(job), expected_inputs, expected_env)
     )
@@ -537,21 +544,18 @@ def _workflow_action_steps(workflow_path: Path) -> list[tuple[str, int, dict[str
     return action_steps
 
 
-@pytest.mark.parametrize(
-    ("relative_path", "project_root"),
-    [(relative_path, project_root) for relative_path, project_root, _ in _PROJECT_SCOPES],
-)
+@pytest.mark.parametrize(("relative_path", "project_root"), _PROJECT_SCOPES)
 def test_sonar_configs_analyze_the_full_checked_out_scope(
     relative_path: Path,
     project_root: Path,
 ) -> None:
-    """Require the complete declared scope, allowed keys and only approved exclusions.
+    """Require exact pinned key-value contracts across every Snapper Sonar project.
 
     Given: one of the active Snapper Sonar project configurations,
-    When: its canonical properties are checked against the key allowlist and pinned scope,
-    Then: the complete checked-out project is analyzed with tests classified explicitly,
-        and only the parent and the frontend's generated-code duplication allowlist
-        carry the explicitly approved exact exclusions.
+    When: its canonical properties are compared against ``_PINNED_PROPERTY_VALUES``,
+    Then: every expected key matches its pinned value (including sources, tests,
+        coverage paths, project targets and only the explicitly approved exclusions),
+        with no missing, altered or unapproved extra keys.
     """
     assert project_root.is_dir()
     properties = _read_properties(_REPO_ROOT / relative_path)
@@ -995,6 +999,11 @@ def test_scan_contract_rejects_input_and_env_overrides(scope: str, line: str) ->
             id="scan-job-continue-on-error",
         ),
         pytest.param(
+            "    runs-on: ubuntu-latest\n",
+            "    needs: skipped-job\n",
+            id="scan-job-needs",
+        ),
+        pytest.param(
             _FRONTEND_SCAN_ENV_ANCHOR,
             "        if: false\n",
             id="scan-step-if",
@@ -1035,6 +1044,48 @@ def test_scan_contract_rejects_altered_android_job_condition() -> None:
     mutated = original.replace("    if: ${{ !cancelled() }}\n", "    if: false\n", 1)
     assert mutated != original
     assert _scan_contract_violations(android_workflow, mutated) != []
+
+
+@pytest.mark.parametrize(
+    ("workflow_path", "target", "replacement"),
+    [
+        pytest.param(
+            Path(".github/workflows/ci.yml"),
+            "  build-test:\n    runs-on: ubuntu-latest\n",
+            "  skipped-job:\n    if: false\n    runs-on: ubuntu-latest\n    steps: []\n\n"
+            "  build-test:\n    needs: skipped-job\n    runs-on: ubuntu-latest\n",
+            id="parent-needs-skipped-job",
+        ),
+        pytest.param(
+            Path("android/.github/workflows/ci.yml"),
+            "    needs: device-test\n",
+            "    needs: [device-test, skipped-job]\n",
+            id="android-extra-needs",
+        ),
+        pytest.param(
+            Path("android/.github/workflows/ci.yml"),
+            "    needs: device-test\n",
+            "",
+            id="android-removed-needs",
+        ),
+    ],
+)
+def test_scan_contract_rejects_unpinned_scan_job_needs(
+    workflow_path: Path,
+    target: str,
+    replacement: str,
+) -> None:
+    """Refuse unpinned ``needs`` that could skip a scanner job via a skipped dependency.
+
+    Given: the parent or Android CI workflow with ``needs`` added, widened, or dropped on
+        the scanner job,
+    When: the decoded scan contract is checked,
+    Then: the unpinned dependency change is reported.
+    """
+    original = (_REPO_ROOT / workflow_path).read_text(encoding="utf-8")
+    mutated = original.replace(target, replacement, 1)
+    assert mutated != original
+    assert _scan_contract_violations(workflow_path, mutated) != []
 
 
 @pytest.mark.parametrize(
