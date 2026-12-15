@@ -69,6 +69,25 @@ On native Windows, Make runs Python commands in UTF-8 mode. Frontend formatting
 preserves each file's existing line endings (`endOfLine: auto`), allowing Windows,
 Linux, and macOS checkouts to use their local Git line-ending settings.
 
+### Sync merged submodules
+
+After merging a submodule PR, update the parent gitlink to the commit on
+the submodule's `origin/master`. For generated API types, include the updated
+gitlinks in the matching backend PR. Verify the resulting tree before merging.
+
+Run `make sync-gitlinks` from a clean development checkout. It processes all
+initialized modules and can push to configured mirrors when their trees match
+the reviewed commit. It attaches a clean detached checkout to `master`, repairs
+its upstream, and fast-forwards if needed. It checks the parent's index
+independently, so a module already at the target can still have a stale pin.
+
+Review `git diff --cached --submodule=short` before committing. A nonzero
+exit means at least one module needs attention. Successfully staged pins
+remain in the index. Preserve local changes and resolve divergent history
+before retrying. After the parent merge, verify that each module's `HEAD`,
+`origin/master` and the parent gitlink agree and that the checked-out
+branch is `master` with upstream `origin/master`.
+
 Make's test and coverage targets allow 60 seconds per test on native Windows
 and 15 seconds on POSIX hosts. This includes fixture setup: cold subprocess
 startup and the session's complete SQLite migration chain exceed 15 seconds on
