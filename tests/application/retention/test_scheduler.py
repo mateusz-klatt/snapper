@@ -32,8 +32,15 @@ from snapper.server.app import _stop_retention_scheduler
 
 
 @pytest.fixture(autouse=True)
-def _clear_retention_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop retention env vars so each test starts from defaults."""
+def _clear_retention_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Start each test from defaults, in an empty directory with no ``.env``.
+
+    Retention also reads ``.env`` from the working directory, so the developer's
+    own file must not leak into the defaults these tests pin.
+    """
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
     for key in (
         "RETENTION_INTERVAL_SECONDS",
         "RETENTION_DISABLED",
@@ -42,6 +49,16 @@ def _clear_retention_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "RETENTION_OUTPUT_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
+
+
+def test_tests_run_in_an_empty_working_directory() -> None:
+    """Keep the developer's ``.env`` out of the default-setting tests.
+
+    Given: The module's autouse fixture.
+    When: A test runs.
+    Then: Its working directory is empty, so no ``.env`` is read.
+    """
+    assert list(Path.cwd().iterdir()) == []
 
 
 def _build_fake_summary() -> RetentionRunSummary:
@@ -389,7 +406,7 @@ class TestSchedulerEnvDefaults:
         ["RETENTION_DISABLED", "RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"],
     )
     async def test_mistyped_switch_in_env_file_starts_no_scheduler(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_var: str
+        self, monkeypatch: pytest.MonkeyPatch, env_var: str
     ) -> None:
         """Skip the eager tick when only ``.env`` holds a mistyped switch.
 
@@ -397,8 +414,7 @@ class TestSchedulerEnvDefaults:
         When: The server lifespan starts the retention scheduler from that directory.
         Then: Construction fails, no eager tick runs, and no scheduler is attached.
         """
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / ".env").write_text(f"{env_var}=tru\n")
+        Path(".env").write_text(f"{env_var}=tru\n")
         run_once = AsyncMock()
         monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
         app = SimpleNamespace(state=SimpleNamespace())
@@ -409,8 +425,38 @@ class TestSchedulerEnvDefaults:
         run_once.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "line",
+        [
+            'RETENTION_DRY_RUN="true",',
+            "RETENTION_WALLET_OBSERVATIONS_DISABLED: true",
+            "RETENTION_DISABLED",
+        ],
+    )
+    async def test_unparseable_env_file_line_parks_the_scheduler(
+        self, monkeypatch: pytest.MonkeyPatch, line: str
+    ) -> None:
+        """Treat a retention line that dotenv cannot read as disabling retention.
+
+        Given: ``.env`` holds a retention assignment that dotenv drops or reads without a
+            value, and the environment does not set it.
+        When: The server lifespan starts the retention scheduler.
+        Then: The scheduler is attached in the disabled state and no eager tick runs.
+        """
+        Path(".env").write_text(f"{line}\n")
+        run_once = AsyncMock()
+        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
+        app = SimpleNamespace(state=SimpleNamespace())
+
+        await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
+
+        assert app.state.retention_scheduler.disabled is True
+        run_once.assert_not_awaited()
+        await _stop_retention_scheduler(app)
+
+    @pytest.mark.asyncio
     async def test_env_file_settings_apply_with_environment_precedence(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Read every retention setting from ``.env`` unless the environment sets it.
 
@@ -420,8 +466,7 @@ class TestSchedulerEnvDefaults:
         Then: It is disabled with the ``.env`` output directory and the environment's
             interval, and no eager tick runs.
         """
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / ".env").write_text(
+        Path(".env").write_text(
             "RETENTION_DISABLED=true\n"
             "RETENTION_INTERVAL_SECONDS=60\n"
             "RETENTION_OUTPUT_DIR=/srv/archive\n"

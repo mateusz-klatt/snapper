@@ -79,7 +79,14 @@ The three retention switches accept `1`, `true`, `yes`, `0`, `false`, `no`
 or an empty value, ignoring case. Any other value, such as `on` or `tru`,
 stops the retention scheduler from starting, so a mistyped switch never
 deletes rows; the server logs the error and serves the retention metrics
-route as unavailable.
+route as unavailable. A `RETENTION_*` line in `.env` that python-dotenv cannot
+parse, such as `RETENTION_DRY_RUN="true",`, `RETENTION_DRY_RUN: true` or a bare
+`RETENTION_DRY_RUN`, would otherwise be dropped silently and fall back to its
+default. Retention treats such a line as disabled instead, whether or not the
+environment also sets the key: the scheduler starts parked, the retention
+metrics route reports it disabled, and the error names the line numbers. A key
+that is absent from both the environment and `.env` keeps its documented
+default.
 
 The repo-root `.env.example` intentionally ships with Docker-friendly
 overrides for two server values: `SERVER_HOST=0.0.0.0` (so the dev
@@ -733,7 +740,10 @@ lookup starts after the last ID of the previous batch, so a batch that deletes
 nothing cannot be selected again in the same tick. The position carries over to
 the next tick and wraps to the start of the table when a lookup reaches its end,
 so rows that stay locked for longer than one tick's budget cannot starve the
-rows after them. A server restart starts again from the beginning.
+rows after them. Each sweep fixes its upper bound, the highest stored ID, when
+it starts, and rows stored later wait for the next sweep, so a sustained backlog
+of new eligible rows cannot keep the cursor from wrapping. A server restart
+starts again from the beginning.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with

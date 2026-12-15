@@ -37,6 +37,8 @@ from snapper.application.retention.policies import resolve_dry_run
 from snapper.application.retention.policies import resolve_wallet_observations_disabled
 from snapper.application.retention.window import compute_retention_window
 from snapper.config.bootstrap import BootstrapSettingsLoader
+from snapper.config.env_contract import DEFAULT_ENV_FILE
+from snapper.config.env_contract import malformed_env_lines
 from snapper.data.archiver import EventArchiver
 from snapper.data.live_wallet_retention import WALLET_OBSERVATION_RETAIN_DAYS
 from snapper.data.live_wallet_retention import WalletPurgeCursor
@@ -172,7 +174,7 @@ class RetentionService:
             )
             return _failure_result(policy, day_start=None, day_end=None, error=str(exc))
         if dry_run is None:
-            dry_run = resolve_dry_run(BootstrapSettingsLoader().retention_dry_run)
+            dry_run = _read_switches()[0]
         try:
             result = await asyncio.to_thread(
                 self._archiver.export,
@@ -280,15 +282,34 @@ class RetentionService:
         await asyncio.to_thread(self._repo.dispose)
 
 
+def malformed_retention_lines() -> list[int]:
+    """Return the ``.env`` lines that assign a ``RETENTION_`` key python-dotenv cannot read.
+
+    Returns:
+        One-based line numbers; empty when every retention line parses or no ``.env`` exists.
+    """
+    return malformed_env_lines(DEFAULT_ENV_FILE, "RETENTION_")
+
+
 def _read_switches() -> tuple[bool, bool]:
     """Read the dry-run and wallet-cleanup switches, raising on a mistyped value.
 
     A fresh :class:`BootstrapSettingsLoader` reads each switch from the
-    environment, or from ``.env`` when the environment does not set it.
+    environment, or from ``.env`` when the environment does not set it. A
+    retention line in ``.env`` that python-dotenv cannot read turns both
+    deletions off, because the setting it meant to carry is unknown.
 
     Returns:
         ``(dry_run, wallet_observations_disabled)``.
     """
+    malformed = malformed_retention_lines()
+    if malformed:
+        logger.error(
+            "RetentionService: .env lines %s assign retention settings that cannot be "
+            "parsed; skipping all deletions",
+            malformed,
+        )
+        return True, True
     settings = BootstrapSettingsLoader()
     return (
         resolve_dry_run(settings.retention_dry_run),

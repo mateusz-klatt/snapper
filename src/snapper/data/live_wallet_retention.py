@@ -11,6 +11,7 @@ from datetime import datetime
 
 from sqlalchemy import Select
 from sqlalchemy import delete
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -30,18 +31,27 @@ _READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 
 @dataclass(slots=True)
 class WalletPurgeCursor:
-    """Where the next tick's first batch lookup starts.
+    """Where the next tick's first batch lookup starts, within the current sweep.
 
     The retention service keeps one cursor for its lifetime, so each tick resumes
     after the last batch the previous tick handled instead of spending its budget
-    again on a prefix that overlapping runs keep locked. It wraps to the start of
-    the table when a lookup reaches the end.
+    again on a prefix that overlapping runs keep locked. A sweep fixes its upper
+    bound, the highest stored ID, when it starts, and wraps to the start of the
+    table when a lookup reaches that bound. Rows stored later wait for the next
+    sweep, so a sustained backlog cannot keep the cursor from wrapping.
 
     Attributes:
         after_id: The next lookup selects IDs greater than this one.
+        upper_id: The current sweep's last ID, or ``None`` before a sweep starts.
     """
 
     after_id: int = 0
+    upper_id: int | None = None
+
+    def wrap(self) -> None:
+        """End the sweep, so the next lookup starts a new one at the start of the table."""
+        self.after_id = 0
+        self.upper_id = None
 
 
 class WalletPurgeError(RuntimeError):
@@ -64,14 +74,8 @@ class WalletPurgeError(RuntimeError):
         self.purged = purged
 
 
-def _expired_ids(
-    cutoff: datetime, *, after_id: int = 0, batch_ids: Sequence[int] | None = None
-) -> Select[int]:
-    """Find expired rows after a cursor, or recheck a selected batch by ID under row locks.
-
-    The recheck applies every protection again and locks the surviving rows with
-    ``SKIP LOCKED``, so a row that an overlapping run holds is left to that run.
-    """
+def _eligible(cutoff: datetime) -> tuple[Select[int], type[LiveWalletObservation]]:
+    """Select expired rows that no live reader still needs, with the candidate alias."""
     candidate = aliased(LiveWalletObservation)
     newer = aliased(LiveWalletObservation)
     newer_attempt = select(newer.id).where(
@@ -93,8 +97,26 @@ def _expired_ids(
         candidate.account_id.is_(None)
         | (newer_identified & (newer_same_account | ~open_reservation.exists())),
     )
-    if batch_ids is None:
-        return query.where(candidate.id > after_id).order_by(candidate.id).limit(_BATCH_SIZE)
+    return query, candidate
+
+
+def _next_batch(cutoff: datetime, after_id: int, upper_id: int) -> Select[int]:
+    """Find the next expired rows in ``(after_id, upper_id]``, in ID order."""
+    query, candidate = _eligible(cutoff)
+    return (
+        query.where(candidate.id > after_id, candidate.id <= upper_id)
+        .order_by(candidate.id)
+        .limit(_BATCH_SIZE)
+    )
+
+
+def _locked_recheck(cutoff: datetime, batch_ids: Sequence[int]) -> Select[int]:
+    """Recheck a selected batch by ID and lock the rows that still qualify.
+
+    The recheck applies every protection again and locks the surviving rows with
+    ``SKIP LOCKED``, so a row that an overlapping run holds is left to that run.
+    """
+    query, candidate = _eligible(cutoff)
     return query.where(candidate.id.in_(batch_ids)).with_for_update(of=candidate, skip_locked=True)
 
 
@@ -108,7 +130,7 @@ def _delete_batch(cutoff: datetime, batch_ids: Sequence[int]) -> ReturningDelete
     runs the statement under its database write lock.
     """
     locked = (
-        _expired_ids(cutoff, batch_ids=batch_ids)
+        _locked_recheck(cutoff, batch_ids)
         .cte("locked")
         .prefix_with("MATERIALIZED", dialect="postgresql")
     )
@@ -135,23 +157,27 @@ def _purge_batches(
 
     Each lookup starts after the last ID of the previous batch, so a batch whose rows
     are locked by an overlapping run or fail the recheck is not selected again in the
-    same tick. An empty lookup or a short batch reaches the end of the table, so the
-    cursor wraps to the start and the tick ends; the next tick begins there. The
-    cursor moves past a batch only after its deletion commits.
+    same tick. The first lookup of a sweep fixes the sweep's upper bound. An empty
+    lookup or a short batch reaches that bound, so the cursor wraps and the tick
+    ends; the next tick starts a new sweep. The cursor moves past a batch only
+    after its deletion commits.
     """
     for _ in range(_MAX_BATCHES_PER_TICK):
         with session.begin():
             _begin_batch(session)
-            batch_ids = session.scalars(_expired_ids(cutoff, after_id=cursor.after_id)).all()
+            if cursor.upper_id is None:
+                cursor.upper_id = session.scalar(select(func.max(LiveWalletObservation.id))) or 0
+            lookup = _next_batch(cutoff, cursor.after_id, cursor.upper_id)
+            batch_ids = session.scalars(lookup).all()
         if not batch_ids:
-            cursor.after_id = 0
+            cursor.wrap()
             return
         with session.begin():
             _begin_batch(session)
             removed = session.scalars(_delete_batch(cutoff, batch_ids)).all()
         deleted.extend(removed)
         if len(batch_ids) < _BATCH_SIZE:
-            cursor.after_id = 0
+            cursor.wrap()
             return
         cursor.after_id = batch_ids[-1]
 

@@ -134,9 +134,26 @@ def _build_service_with_fake(
 
 
 @pytest.fixture(autouse=True)
-def _clear_wallet_cleanup_switch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with the wallet cleanup switch unset."""
+def _clear_wallet_cleanup_switch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Start every test with the wallet cleanup switch unset, in an empty directory.
+
+    Retention also reads ``.env`` from the working directory, so the developer's
+    own file must not leak into the defaults these tests pin.
+    """
     monkeypatch.delenv("RETENTION_WALLET_OBSERVATIONS_DISABLED", raising=False)
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+
+def test_tests_run_in_an_empty_working_directory() -> None:
+    """Keep the developer's ``.env`` out of the default-setting tests.
+
+    Given: The module's autouse fixture.
+    When: A test runs.
+    Then: Its working directory is empty, so no ``.env`` is read.
+    """
+    assert list(Path.cwd().iterdir()) == []
 
 
 @pytest.fixture
@@ -481,7 +498,7 @@ class TestRunOnce:
 
     @pytest.mark.asyncio
     async def test_switches_set_only_in_env_file_apply(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Honour retention switches from ``.env`` while the environment wins.
 
@@ -491,8 +508,7 @@ class TestRunOnce:
         Then: Archives purge, because the environment wins, and the wallet cleanup is
             skipped, because only ``.env`` sets its switch.
         """
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / ".env").write_text(
+        Path(".env").write_text(
             "RETENTION_DRY_RUN=true\nRETENTION_WALLET_OBSERVATIONS_DISABLED=true\n"
         )
         monkeypatch.setenv("RETENTION_DRY_RUN", "false")
@@ -508,11 +524,37 @@ class TestRunOnce:
         purge_wallet.assert_not_called()
         assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
 
+    @pytest.mark.asyncio
+    async def test_unparseable_env_file_line_disables_deletion(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Treat a retention line that dotenv cannot read as turning deletion off.
+
+        Given: ``.env`` holds ``RETENTION_DRY_RUN="true",``, which dotenv drops, and the
+            environment does not set it.
+        When: The service runs a retention tick.
+        Then: It runs as a dry run: archives do not purge and the wallet cleanup is skipped.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        purge_wallet = MagicMock()
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        fake = _FakeArchiver()
+        service = _build_service_with_fake(fake)
+        Path(".env").write_text('RETENTION_DRY_RUN="true",\n')
+
+        summary = await service.run_once()
+
+        assert fake.calls
+        assert all(call.purge is False for call in fake.calls)
+        assert summary["dry_run"] is True
+        purge_wallet.assert_not_called()
+        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
+
     @pytest.mark.parametrize(
         "env_var", ["RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"]
     )
     def test_mistyped_switch_in_env_file_refuses_construction(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_var: str
+        self, monkeypatch: pytest.MonkeyPatch, env_var: str
     ) -> None:
         """Refuse to build the service when only ``.env`` holds a mistyped switch.
 
@@ -520,9 +562,8 @@ class TestRunOnce:
         When: The service is built from that directory.
         Then: Construction raises, so no tick can delete rows.
         """
-        monkeypatch.chdir(tmp_path)
         monkeypatch.delenv(env_var, raising=False)
-        (tmp_path / ".env").write_text(f"{env_var}=tru\n")
+        Path(".env").write_text(f"{env_var}=tru\n")
         with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
             _build_service_with_fake(_FakeArchiver())
 

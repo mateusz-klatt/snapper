@@ -439,6 +439,56 @@ def test_wallet_cleanup_rotates_past_a_locked_prefix_across_ticks(
     assert _remaining(repo) == [5, 6, 11, 12]
 
 
+def _append(repo: DatabaseRepository, first: int, count: int) -> None:
+    """Store newer failed attempts, which make the wallet's older attempts eligible."""
+    with repo.get_session() as session, session.begin():
+        session.add_all(
+            _observation(row_id, "wallet", None) for row_id in range(first, first + count)
+        )
+
+
+def test_wallet_cleanup_sweep_wraps_at_its_bound_despite_new_backlog(
+    wallet_retention_repo: DatabaseRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound each sweep at its first tick, so rows arriving above it cannot defer the wrap.
+
+    Given: Four eligible rows, the first two held during the first tick, a budget of two
+        batches of two, and four more eligible rows arriving before every later tick.
+    When: Three ticks share one cursor.
+    Then: The second tick stops at the first sweep's bound and wraps, so the third tick
+        deletes the formerly held rows instead of chasing the new backlog.
+    """
+    repo = wallet_retention_repo
+    _seed_expired(repo, 6)
+    monkeypatch.setattr(live_wallet_retention, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(live_wallet_retention, "_MAX_BATCHES_PER_TICK", 2)
+
+    @event.listens_for(repo.engine, "before_cursor_execute", retval=True)
+    def hold_first_rows(
+        _conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> tuple[str, object]:
+        """Simulate an overlapping run that holds the rows up to ID 2."""
+        if not _is_wallet_delete(statement):
+            return statement, parameters
+        held = " AND live_wallet_observations.id > 2 RETURNING "
+        return statement.replace(" RETURNING ", held), parameters
+
+    cursor = WalletPurgeCursor()
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 2
+    event.remove(repo.engine, "before_cursor_execute", hold_first_rows)
+    _append(repo, 7, 4)
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 2
+    assert cursor.after_id == 0
+    _append(repo, 11, 4)
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 4
+    assert _remaining(repo) == [9, 10, 11, 12, 13, 14]
+
+
 def _compiled(statement: Executable) -> str:
     """Render a statement with the PostgreSQL dialect on one line."""
     return " ".join(str(statement.compile(dialect=postgresql.dialect())).split())
@@ -470,7 +520,10 @@ def test_wallet_cleanup_pg_dialect_statements(
     deletions = [sql for sql in rendered if "DELETE FROM live_wallet_observations" in sql]
     assert len(lookups) == 2
     for sql in lookups:
-        assert "AND live_wallet_observations_1.id > %(id_1)s::BIGINT ORDER BY" in sql
+        assert (
+            "AND live_wallet_observations_1.id > %(id_1)s::BIGINT "
+            "AND live_wallet_observations_1.id <= %(id_2)s::BIGINT ORDER BY"
+        ) in sql
         assert "FOR UPDATE" not in sql
     assert len(deletions) == 2
     for sql in deletions:
@@ -527,6 +580,7 @@ def test_wallet_cleanup_pins_read_committed_on_pg() -> None:
     """
     session = MagicMock()
     session.get_bind.return_value.dialect.name = "postgresql"
+    session.scalar.return_value = 9
     session.scalars.return_value.all.return_value = []
     repo = MagicMock(spec=DatabaseRepository)
     repo.get_session.return_value.__enter__.return_value = session
