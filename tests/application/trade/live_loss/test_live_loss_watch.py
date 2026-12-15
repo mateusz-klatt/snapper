@@ -19,6 +19,7 @@ from snapper.application.notify import live_halt_paging as halt_paging
 from snapper.application.notify import live_loss_paging as paging
 from snapper.application.trade import live_loss_watch as watch
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_gate import exposure_block
 from snapper.application.trade.live_loss_sampler import Observation
@@ -42,6 +43,7 @@ from tests.application.trade.live_loss.test_live_loss_sampler import _entry
 from tests.application.trade.live_loss.test_live_loss_sampler import _record
 from tests.application.trade.live_loss.test_live_loss_sampler import _seen
 from tests.application.trade.test_live_halt import _state
+from tests.application.trade.test_live_halt_sweep import _cancels
 from tests.application.trade.test_live_wallet_admission import OrderSideEnum
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _add_wallet
@@ -732,5 +734,76 @@ async def test_pending_credit_does_not_replace_account_fault(
     clock = MagicMock()
     monkeypatch.setattr(watch, "datetime", clock)
     clock.now.return_value = failed.requested_at + timedelta(seconds=121)
+    await watch.watch_live_loss(case.rival)
+    assert not (await _state(case.primary)).latched
+
+
+@pytest.mark.parametrize("working", [True, False])
+async def test_valid_breach_then_outage(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, working: bool
+) -> None:
+    """Stop after failed retakes regardless of exposure.
+
+    Given a valid loss at the limit with a working order or a flat account,
+    When retakes split and then fail to read the account,
+    Then the watch latches at 120 seconds and the sweep cancels any working order.
+    """
+    case = wallet_case
+    await case.observation("0")
+    order = case.request(0.1)
+    if working:
+        command = await case.command(order)
+        venue_id = (await case.gate().submit(order)).id
+        await case.primary.update_trade_command_status(
+            command, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
+        )
+    first = _seen("50")
+    assert await _record(case.primary, first, case.credential) == "breach"
+    async with case.primary.session() as session:
+        sample = await LiveLossStore(session, case.credential.wallet_public_id).latest_attempt()
+        assert sample and sample.valid and sample.breach and sample.exposure is working
+    for delay, fault in ((4, "account_moved"), (119, "account_unreadable")):
+        failed = Observation(
+            first.requested_at + timedelta(seconds=delay), first.account_id, fault=fault
+        )
+        assert await _record(case.primary, failed, case.credential) == "invalid"
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    for seconds in (119, 120):
+        clock.now.return_value = first.requested_at + timedelta(seconds=seconds)
+        await watch.watch_live_loss(case.rival)
+        assert (await _state(case.primary)).latched == (seconds == 120)
+        await LiveHaltSweeper(case.rival).run_once()
+        expected = [order.client_order_id] if working and seconds == 120 else []
+        assert [row.client_order_id for row in await _cancels(case.primary)] == expected
+
+
+async def test_valid_breach_cleared_before_deadline(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a valid recovery clears the breach deadline.
+
+    Given a valid sample at the limit,
+    When a valid sample below the limit arrives just before two minutes,
+    Then the active deadline clears and the watch leaves the latch released.
+    """
+    case = wallet_case
+    first = _seen("50")
+    assert await _record(case.primary, first, case.credential) == "breach"
+    async with case.primary.session() as session:
+        store = LiveLossStore(session, case.credential.wallet_public_id)
+        assert first.account_id
+        anchor = await store.anchor(first.account_id)
+        assert anchor
+        position = await store.position(anchor)
+        assert position.unresolved_since == first.requested_at and position.loss == 50
+    recovered = replace(_seen("51"), requested_at=first.requested_at + timedelta(seconds=119))
+    assert await _record(case.primary, recovered, case.credential) == "valid"
+    async with case.primary.session() as session:
+        position = await LiveLossStore(session, anchor.wallet_id).position(anchor)
+        assert position.unresolved_since is None and position.loss == 49
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = first.requested_at + timedelta(seconds=120)
     await watch.watch_live_loss(case.rival)
     assert not (await _state(case.primary)).latched

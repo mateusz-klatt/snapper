@@ -1731,11 +1731,12 @@ four seconds from the first uncertain sample in each run. An invalid read
 between disputes lets the next dispute get its own fast retake.
 Proven reductions and cancels stay available.
 
-The first invalid sample showing a possible breach or an unvalued incoming
-payment starts a shared two-minute deadline. This includes an invalid
-sample on which both readings breach. Only a valid sample clears it.
-If both readings later show a smaller loss but the sample is still invalid,
-the deadline stands.
+The first valid breach, invalid sample showing a possible breach or
+unvalued incoming payment starts a shared two-minute deadline. This includes
+an invalid sample on which both readings breach. Only a valid sample below
+the limit clears the deadline. If retakes fail after a valid breach, the
+two minutes run from the start of that breach sample. A split or unreadable
+account cannot postpone the halt.
 The trader checks stored evidence every five seconds and latches at the
 deadline even if the last valid sample showed no exposure. Repeated
 attempts and restarts cannot extend it. The `live_halt_latched` alert

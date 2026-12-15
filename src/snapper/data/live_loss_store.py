@@ -78,7 +78,8 @@ class LossPosition:
         pending: Funding that waits for an admin, oldest first.
         limit: Loss limit in force.
         last_breach: Newest breaching sample of this budget.
-        unresolved_since: First possible breach or unvalued inflow since the last valid sample.
+        unresolved_since: First breach, possible breach or unvalued inflow since valid clearance.
+        disputed: Whether invalid evidence after the last valid sample obscures its loss.
     """
 
     anchor: LiveLossAnchor
@@ -87,15 +88,7 @@ class LossPosition:
     limit: Decimal
     last_breach: LiveLossSample | None
     unresolved_since: datetime | None
-
-    @property
-    def disputed(self) -> bool:
-        """Check for a possible loss that still needs a valid reading.
-
-        Returns:
-            Whether the two-minute clock is running.
-        """
-        return self.unresolved_since is not None
+    disputed: bool
 
     @property
     def loss(self) -> Decimal | None:
@@ -341,14 +334,27 @@ class LiveLossStore:
             .order_by(LiveLossSample.id.desc())
             .limit(1)
         )
-        unvalued = LiveLossSample.invalid_reason == FUNDING_UNVALUED
-        unresolved_since = await self.session.scalar(
-            select(func.min(LiveLossSample.requested_at)).where(
-                *scope,
-                LiveLossSample.id > (valid.id if valid else 0),
-                unvalued | LiveLossSample.evidence["possible_breach"].as_boolean().is_(True),
+        cleared = (
+            select(func.coalesce(func.max(LiveLossSample.id), 0))
+            .where(
+                LiveLossSample.wallet_id == self.wallet_id,
+                LiveLossSample.account_id == anchor.account_id,
+                LiveLossSample.valid,
+                ~LiveLossSample.breach,
             )
+            .scalar_subquery()
         )
+        unvalued = LiveLossSample.invalid_reason == FUNDING_UNVALUED
+        possible = LiveLossSample.evidence["possible_breach"].as_boolean().is_(True)
+        unresolved_since, latest = (
+            await self.session.execute(
+                select(func.min(LiveLossSample.requested_at), func.max(LiveLossSample.id)).where(
+                    *scope,
+                    LiveLossSample.id > cleared,
+                    LiveLossSample.breach | unvalued | possible,
+                )
+            )
+        ).one()
         return LossPosition(
             anchor,
             valid,
@@ -356,6 +362,7 @@ class LiveLossStore:
             await read_loss_limit(self.session),
             breach,
             unresolved_since,
+            disputed=latest is not None and latest > (valid.id if valid else 0),
         )
 
     async def last_valid(self, account_id: str) -> LiveLossSample | None:
