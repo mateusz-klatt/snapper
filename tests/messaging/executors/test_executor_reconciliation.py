@@ -1615,14 +1615,14 @@ class TestGhostAdoptionHardening:
         assert pending.last_published_fee == {"EUR": pytest.approx(0.03)}
 
     @pytest.mark.asyncio
-    async def test_watermark_seed_failure_defers_adoption(self) -> None:
-        """A failed seed read defers the adoption — FAIL-CLOSED.
+    async def test_watermark_seed_failure_tracks_blocked_adoption(self) -> None:
+        """A failed seed read after the row repair tracks the order blocked — FAIL-CLOSED.
 
-        Given: the max-cum read raising,
+        Given: the max-cum read raising after the orders row was repaired,
         When: the ghost sweep runs,
-        Then: NO adoption happens this cycle (an untrusted zero
-            watermark could double-book already-published fills) and
-            the next cycle retries.
+        Then: the order is adopted with its fill history marked unread, so
+            nothing books against an untrusted zero watermark, and the
+            repaired row cannot hide the order from every later sweep.
         """
         ex = _make_sweep_executor()
         ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
@@ -1632,16 +1632,17 @@ class TestGhostAdoptionHardening:
             side_effect=RuntimeError("db down")
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())
-        assert "cid-1" not in ex.pending_orders
-        ex._adopt_found_order.assert_not_awaited()
+        assert ex.pending_orders["cid-1"].fill_history_unread
+        ex._adopt_found_order.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_dispatched_found_seed_failure_defers_adoption(self) -> None:
+    async def test_dispatched_found_seed_failure_tracks_blocked_adoption(self) -> None:
         """The dispatched FOUND path is equally fail-closed on seeding.
 
         Given: a venue-found unresolved command whose max-cum read raises,
         When: the per-command verification runs,
-        Then: no adoption and the absence counter survives untouched.
+        Then: the order is adopted with its fill history marked unread, and
+            the absence counter is cleared by the live observation.
         """
         ex = _make_sweep_executor()
         ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=_make_order_snapshot())
@@ -1650,8 +1651,8 @@ class TestGhostAdoptionHardening:
         )
         ex._dispatched_absence_counts["cid-1"] = 1
         await ex._verify_one_dispatched_command(_make_cmd_row())
-        assert "cid-1" not in ex.pending_orders
-        ex._adopt_found_order.assert_not_awaited()
+        assert ex.pending_orders["cid-1"].fill_history_unread
+        ex._adopt_found_order.assert_awaited_once()
         assert "cid-1" not in ex._dispatched_absence_counts
 
     @pytest.mark.asyncio

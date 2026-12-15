@@ -49,6 +49,11 @@ TERMINAL_STATUSES: Final[frozenset[str]] = frozenset(
 
 FILL_EVENT_TYPES: Final[frozenset[str]] = frozenset({"fill_observed"})
 
+_REJECTION_EVENT_TYPES: Final[frozenset[str]] = frozenset(
+    {"order_rejected", "order_breaker_open", "order_interlock_blocked"}
+)
+"""Refusals of one submit, which must not end another command on the shard."""
+
 
 @dataclass
 class PositionProjection:
@@ -655,8 +660,27 @@ class TradeService:
         ``str | None`` so such values assign cleanly; callers that
         compare should use ``TradeCommandStatusEnum`` members which
         equal their underlying string value thanks to ``StrEnum``.
+
+        A rejection, including the breaker and interlock refusals, applies only
+        to the command it names. A rejection retried after the order ended
+        would otherwise clear a newer command that holds the same shard. When
+        either client order ID is unknown, as after a checkpoint restore, the
+        rejection applies as before.
         """
         event_type = event["event_type"]
+        rejected_id = event.get("client_order_id")
+        active_id = shard.command.client_order_id
+        if (
+            event_type in _REJECTION_EVENT_TYPES
+            and rejected_id
+            and active_id
+            and rejected_id != active_id
+        ):
+            logger.warning(
+                f"TradeService: {event_type} for {rejected_id} ignored on "
+                f"{event['shard_key']}; the active command is {active_id}"
+            )
+            return
         if event_type == "order_rejected":
             shard.command.status = TradeCommandStatusEnum.REJECTED
         else:

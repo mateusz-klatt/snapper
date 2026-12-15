@@ -548,7 +548,12 @@ class LiveWalletStore:
         return list(await self.session.scalars(query.order_by(queued.recorded_at)))
 
     async def has_terminal_report(self, client_id: str) -> bool:
-        """Check for Kraken's terminal report or a recorded terminal event.
+        """Check for any record that Kraken finished the order.
+
+        A filled order writes no ``order_terminal`` event, and Kraken can report
+        a terminal order without a usable executed quantity. So a filled fill,
+        an ``unusable_report`` fact and a closed current order or command row
+        count as well as the ``terminal`` fact and a terminal event.
 
         Args:
             client_id: Client order ID.
@@ -556,14 +561,48 @@ class LiveWalletStore:
         Returns:
             Whether the order is known to be finished at the venue.
         """
-        terminal = await self.session.get(
-            LiveWalletReservationFact, (self.wallet_id, client_id, "terminal")
+        facts = await self.session.scalar(
+            select(
+                exists().where(
+                    LiveWalletReservationFact.wallet_id == self.wallet_id,
+                    LiveWalletReservationFact.client_id == client_id,
+                    LiveWalletReservationFact.fact.in_(("terminal", "unusable_report")),
+                )
+            )
         )
-        if terminal is not None:
+        if facts:
             return True
+        terminal_event = or_(
+            VenueEvent.event_type == "order_terminal",
+            and_(VenueEvent.event_type == "fill_observed", VenueEvent.status == "filled"),
+        )
+        closed_rows = (
+            (Order, Order.status.in_(("closed", "canceled", "expired")), Order.known_to),
+            (
+                TradeCommand,
+                TradeCommand.status.in_(("filled", "cancelled", "expired")),
+                TradeCommand.known_to,
+            ),
+        )
         return bool(
             await self.session.scalar(
-                select(exists().where(self._venue_order_event(client_id, ("order_terminal",))))
+                select(
+                    or_(
+                        exists().where(
+                            self._venue_order_event(client_id, VENUE_ORDER_EVENT_TYPES),
+                            terminal_event,
+                        ),
+                        *(
+                            exists().where(
+                                model.wallet_public_id == self.wallet_id,
+                                model.client_order_id == client_id,
+                                where_current_revision(known_to),
+                                closed,
+                            )
+                            for model, closed, known_to in closed_rows
+                        ),
+                    )
+                )
             )
         )
 

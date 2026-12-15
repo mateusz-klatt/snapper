@@ -245,8 +245,7 @@ class KrakenWalletAdmission:
         The questions run after the snapshot committed and without the fence, so
         a slow or failing lookup can neither block nor invalidate it.
         """
-        for client_id, exchange_id in tuple(self.pending_order_ids.items()):
-            await self._remember_order(client_id, exchange_id)
+        await self.remember_pending_orders()
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
                 store = await self._open_current(session)
@@ -261,6 +260,14 @@ class KrakenWalletAdmission:
                 await self._resolve_send(client_id, send)
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+
+    async def remember_pending_orders(self) -> None:
+        """Retry storing each placed order's Kraken ID whose earlier write failed.
+
+        A failure keeps the ID queued; see :meth:`_remember_order`.
+        """
+        for client_id, exchange_id in tuple(self.pending_order_ids.items()):
+            await self._remember_order(client_id, exchange_id)
 
     async def close_unsent(self, client_id: str) -> bool:
         """Return the capacity of an order that was never claimed for sending.

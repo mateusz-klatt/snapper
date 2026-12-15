@@ -304,9 +304,22 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         self._unpublished_rejections.pop(client_id, None)
 
     async def _deliver_rejection(self, order: OrderRequestData) -> bool:
-        """Send REJECTED, or the re-arm for a venue ID that arrived after the rejection."""
+        """Send REJECTED, or the re-arm for a venue ID that arrived after the rejection.
+
+        An acceptance that this executor holds only in memory, because its
+        write has not succeeded yet, holds the rejection queued: REJECTED would
+        release the intent of a live order. Once the acceptance is stored, the
+        retry sends the re-arm instead.
+        """
         client_id = order.client_order_id
         venue_id = await self._venue_id_since_rejection(client_id)
+        if venue_id is None and self._holds_unstored_acceptance(client_id):
+            logger.warning(
+                "Rejected Kraken order {} has an acceptance that is not stored yet; "
+                "its rejection stays queued",
+                client_id,
+            )
+            return False
         if venue_id is None:
             rejected = self._publish_order_status(order, OrderEventEnum.REJECTED)
             if not await self._publish_bounded(client_id, rejected):
@@ -327,6 +340,29 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             order, OrderEventEnum.ACCEPTED, venue_id, reason=_ADOPTED_REARM_REASON
         )
         return await self._publish_bounded(client_id, accepted)
+
+    def _holds_unstored_acceptance(self, client_id: str) -> bool:
+        """Check this executor's memory for a Kraken acceptance awaiting its write."""
+        pending = self.pending_orders.get(client_id)
+        return (
+            client_id in self._unhealed_accept_events
+            or client_id in self._pending_kraken_order_ids
+            or (pending is not None and pending.exchange_order_id is not None)
+        )
+
+    async def _acceptance_follows_rejection(self, client_order_id: str) -> bool:
+        """Check whether this order was rejected before its acceptance was stored.
+
+        An unreadable answer counts as rejected: the re-arm is harmless for a live
+        order, and a plain ACCEPTED cannot restore an intent that REJECTED released.
+        """
+        try:
+            return await self._require_sqlalchemy_repository().has_venue_event(
+                client_order_id, "order_rejected"
+            )
+        except Exception as exc:
+            logger.warning("Cannot read the rejection of Kraken order {}: {}", client_order_id, exc)
+            return True
 
     async def _rejected_order(self, client_id: str) -> OrderRequestData | None:
         """Use the remembered order, or rebuild it from its command after a restart."""

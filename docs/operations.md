@@ -938,12 +938,25 @@ per attempt. A commit whose reply was lost therefore still publishes, and a
 rolled-back one does not. A failed or timed-out publish never undoes the
 committed rejection. Reconciliation, including the first cycle after a
 restart, retries every `reject_queued` fact that has no `reject_published`
-fact until a publish is confirmed. Before each attempt, and after a confirmed
-one, the executor reads the wallet for a venue ID recorded since the
-rejection. If one exists, it publishes the adopted ACCEPTED re-arm instead of,
-or after, REJECTED, so the engine's last message matches Kraken. If Kraken has
-already reported that order terminal, no re-arm is sent. The executor then logs
-`CRITICAL` and pages operators to reconcile the order's fills. An expired, unaccepted send claim on the current
+fact until a publish is confirmed. Each cycle first gathers every acceptance
+it can prove, in this order: the failed `order_accepted` writes, the Kraken
+order IDs still waiting for a ledger write, and the durable fill replays; then
+the Kraken reads (open orders, ghost adoption and unrecorded-order recovery);
+then the wallet refresh, which asks Kraken about every send still in doubt.
+Only then does it retry the queued rejections. A cycle whose Kraken read fails
+retries none. Before each attempt, and after a confirmed one, the executor
+reads the wallet for a venue ID recorded since the rejection. If one exists,
+it publishes the adopted ACCEPTED re-arm instead of, or after, REJECTED, so
+the engine's last message matches Kraken. An acceptance that the executor holds
+only in memory, because its write has not succeeded yet, keeps the rejection
+queued without any publish. When that acceptance write heals, its ACCEPTED
+carries the adopted re-arm reason, because the engine released the intent on
+REJECTED. If Kraken has already finished that order, no re-arm is sent. A
+terminal report or event, a filled fill, an unusable report, or a closed
+current order or command row counts as finished. The executor then logs
+`CRITICAL` and pages operators to reconcile the order's fills. The engine
+applies a rejection only to the command it names: a retried REJECTED of an
+older order cannot clear a newer command on the same shard. An expired, unaccepted send claim on the current
 account counts absence even when the dispatch TTL is disabled, because its only
 send is spent and no late frame can place it.
 
@@ -971,9 +984,14 @@ after the latest rejection. A found order, open or closed, is adopted. Its row
 is repaired as open, so a crash or a deferred fill before the terminal is
 booked leaves it for the next start-up recovery. The terminal execution closes
 the row. Fills already recorded are republished under their own execution IDs,
-which the engine deduplicates, before the corrective for the venue's
-remainder. A fill that reached the engine before the row existed is therefore
-not booked twice. The engine guard then resolves. Venue absence never rejects
+which the engine deduplicates, before the order can take a live or buffered
+fill and before the corrective for the venue's remainder. A fill that reached
+the engine before the row existed is therefore not booked twice. A recorded
+fill whose publish fails stays queued with the rows after it: until a later
+cycle publishes it, live fills wait in the orphan buffer and the corrective and
+terminal wait too. If the fill history cannot be read, at start-up recovery or
+after the row repair, the order is tracked but blocked in the same way, never
+terminalized, until a cycle reads it. The engine guard then resolves. Venue absence never rejects
 such an acknowledged order. It is logged every cycle for an operator to
 reconcile.
 
@@ -1152,9 +1170,11 @@ Orders that went terminal during the downtime get their fill gap healed
 BEFORE the terminal event is projected. Orders the venue cannot verify
 at startup are parked in tracking with DB-derived seeds — the 60s recon
 loop retries them every cycle instead of dropping them. If the durable
-plane is unreadable for an order, recovery degrades to the legacy
-venue-truth seeding for that order only and logs an ERROR (the downtime
-gap for it stays unhealed — fix the DB and restart).
+plane is unreadable for an order, recovery logs an ERROR and keeps the
+order tracked but blocked: no fill, corrective or terminal is booked for
+it, and its live fills wait in the orphan buffer. Each reconciliation
+cycle reads the plane again; once it can, the recorded fills republish
+first and the corrective and terminal follow.
 
 ### Executor task supervision and service restarts
 
