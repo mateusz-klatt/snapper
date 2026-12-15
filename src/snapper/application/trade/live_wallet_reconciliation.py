@@ -132,6 +132,14 @@ class WalletReleaseRefusedError(Exception):
     """An operator release cannot proceed on the current evidence."""
 
 
+class WalletReportUnusableError(ValueError):
+    """Kraken answered about an order, but the answer cannot settle its reservation.
+
+    The read succeeded, so it is no gap in the cycle's evidence: the
+    reservation stays and the stalled-fill page covers it.
+    """
+
+
 type WalletSafetyKind = Literal[
     "credential_changed",
     "unstored_order_id",
@@ -140,6 +148,8 @@ type WalletSafetyKind = Literal[
     "material_unavailable",
     "claim_account_mismatch",
     "late_acceptance",
+    "fill_history_blocked",
+    "rejection_backlog",
 ]
 
 
@@ -239,11 +249,15 @@ class KrakenWalletAdmission:
             await self._remember_order(request.client_order_id, placed.id)
         return placed
 
-    async def refresh(self) -> None:
+    async def refresh(self) -> bool:
         """Snapshot the account, then ask Kraken about every order still in doubt.
 
         The questions run after the snapshot committed and without the fence, so
         a slow or failing lookup can neither block nor invalidate it.
+
+        Returns:
+            Whether the snapshot and every question succeeded. A failed one
+            leaves the evidence incomplete, so no queued rejection may rely on it.
         """
         await self.remember_pending_orders()
         try:
@@ -254,12 +268,17 @@ class KrakenWalletAdmission:
                 await session.commit()
         except Exception as exc:
             logger.warning("Kraken wallet snapshot unavailable: {}", exc)
-            return
+            return False
+        complete = True
         for client_id, send in doubtful.items():
             try:
                 await self._resolve_send(client_id, send)
+            except WalletReportUnusableError as exc:
+                logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+                complete = False
+        return complete
 
     async def remember_pending_orders(self) -> None:
         """Retry storing each placed order's Kraken ID whose earlier write failed.
@@ -672,7 +691,9 @@ class KrakenWalletAdmission:
                 if requested_at < send.deadline + await store.settlement_delay():
                     return
                 if reservation.accepted or await store.has_venue_order(client_id):
-                    raise ValueError("Kraken accepted this order and no longer lists it")
+                    raise WalletReportUnusableError(
+                        "Kraken accepted this order and no longer lists it"
+                    )
                 store.record_fact(client_id, "closed", {"basis": "never_accepted"})
                 await session.commit()
                 return
@@ -680,7 +701,7 @@ class KrakenWalletAdmission:
             self._record_terminal(store, reservation, report, received_at)
             await session.commit()
             if report.filled is None or report.filled > reservation.counted:
-                raise ValueError("Kraken did not state a usable executed quantity")
+                raise WalletReportUnusableError("Kraken did not state a usable executed quantity")
 
     @staticmethod
     def _record_terminal(

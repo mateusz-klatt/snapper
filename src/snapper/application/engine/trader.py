@@ -1213,7 +1213,10 @@ class TraderCoordinator(RegisterableProcess):
             return None
         await self._validate_checkpoint_delta(context, checkpoint, delta_events)
         await self._resolve_contract_fill_units(delta_events)
-        self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events)
+        active_command = await self._checkpoint_active_command(checkpoint, shard_key, now)
+        self._restore_trade_service_from_checkpoint(
+            checkpoint, shard_key, delta_events, active_command
+        )
         self._checkpoint_recovered_shard_keys.add(shard_key)
         if context.wallet_public_id:
             self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
@@ -1602,13 +1605,49 @@ class TraderCoordinator(RegisterableProcess):
             )
             return None
 
+    async def _checkpoint_active_command(
+        self, checkpoint: TradeProjectionCheckpointRow, shard_key: str, now: datetime
+    ) -> TradeCommandRow | None:
+        """Read the durable row of the checkpoint's in-flight command.
+
+        The checkpoint stores only command public IDs. The row supplies the
+        client order ID, so a rejection of another order cannot end this
+        command. A row of another shard, or an unreadable one, gives nothing.
+
+        Args:
+            checkpoint: The owned checkpoint row being recovered.
+            shard_key: This checkpoint's shard key.
+            now: Bitemporal ``as_of`` anchor for the command lookup.
+
+        Returns:
+            The last open command's row, or ``None``.
+        """
+        raw_command_ids: list[object] = json.loads(checkpoint["open_command_ids"] or "[]")
+        if not raw_command_ids or not isinstance(raw_command_ids[-1], str):
+            return None
+        try:
+            command = await self.repository.get_trade_command_by_public_id(
+                raw_command_ids[-1], as_of=now
+            )
+        except Exception as exc:
+            logger.warning(f"ZMQTrader: open command of {shard_key} unreadable: {exc}")
+            return None
+        if command is None or command["shard_key"] != shard_key:
+            return None
+        return command
+
     def _restore_trade_service_from_checkpoint(
         self,
         checkpoint: TradeProjectionCheckpointRow,
         shard_key: str,
         delta_events: list[VenueEventRow],
+        active_command: TradeCommandRow | None = None,
     ) -> None:
-        """Restore TradeService state from one checkpoint plus delta venue events."""
+        """Restore TradeService state from one checkpoint plus delta venue events.
+
+        The in-flight command's durable row, when known, is registered before
+        the delta replay, so a delta rejection of another order cannot end it.
+        """
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
         open_command_ids_raw: list[object] = json.loads(checkpoint["open_command_ids"] or "[]")
         seen_ids: OrderedDict[str, None] = OrderedDict.fromkeys(
@@ -1632,6 +1671,8 @@ class TraderCoordinator(RegisterableProcess):
             seen_exec_ids=seen_ids,
             position_opened_at=checkpoint.get("position_opened_at"),
         )
+        if active_command is not None:
+            self.trade_service.register_command(shard_key, active_command)
         for event in delta_events:
             self.trade_service.apply_venue_event(event)
         if delta_events:

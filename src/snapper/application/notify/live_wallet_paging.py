@@ -24,6 +24,15 @@ from snapper.messaging.schemas.data import AlertType
 _PERMISSION_FOR_FAN_OUT = "read:system_status"
 LIVE_WALLET_SAFETY_TOPIC = "bus.live_wallet_safety"
 LIVE_WALLET_PAGE_PREFIX = "live_wallet_"
+REJECTION_BACKLOG_PAGE_AFTER_MINUTES = 15
+"""Age at which a queued Kraken rejection pages.
+
+Reconciliation runs every minute, so a rejection whose delivery waits on a
+failed Kraken read has been retried about fifteen times by then. A transient
+outage or rate limit heals within a few cycles, so fifteen minutes stays clear
+of those and pages only a backlog that needs an operator. The reservation keeps
+its capacity meanwhile, so the page costs only attention, never exposure.
+"""
 
 
 type LiveWalletSafetyKind = Literal[
@@ -34,6 +43,8 @@ type LiveWalletSafetyKind = Literal[
     "material_unavailable",
     "claim_account_mismatch",
     "late_acceptance",
+    "fill_history_blocked",
+    "rejection_backlog",
 ]
 type _SafetyDescription = tuple[AlertType, str, str, str, JsonObject]
 
@@ -114,6 +125,30 @@ def _describe_wallet_safety_notice(notice: LiveWalletSafetyPage) -> _SafetyDescr
                 " evidence is unavailable. Check the command history. Verification will retry."
             ),
             f"{LIVE_WALLET_PAGE_PREFIX}material_unavailable.{wallet}.{client_id}",
+            payload,
+        )
+    if notice.issue_kind == "fill_history_blocked":
+        return (
+            "order_unknown",
+            "Kraken order fill cannot be booked",
+            (
+                f"A recorded fill of Kraken order {client_id} has no usable price, so the order"
+                " stays blocked. Book the fill from Kraken's trade history, then restart the"
+                " executor."
+            ),
+            f"{LIVE_WALLET_PAGE_PREFIX}fill_history_blocked.{wallet}.{client_id}",
+            payload,
+        )
+    if notice.issue_kind == "rejection_backlog":
+        return (
+            "order_unknown",
+            "Kraken rejection is not delivered",
+            (
+                f"The committed rejection of Kraken order {client_id} has waited more than"
+                f" {REJECTION_BACKLOG_PAGE_AFTER_MINUTES} minutes, because Kraken evidence"
+                " could not be read. Check Kraken and the executor log."
+            ),
+            f"{LIVE_WALLET_PAGE_PREFIX}rejection_backlog.{wallet}.{client_id}",
             payload,
         )
     if notice.issue_kind == "conflicting_material":

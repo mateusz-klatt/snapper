@@ -523,11 +523,14 @@ class LiveWalletStore:
             await repository.insert_venue_event_in_transaction(session, row)
         await session.commit()
 
-    async def unpublished_rejections(self, client_id: str | None = None) -> list[str]:
+    async def unpublished_rejections(
+        self, client_id: str | None = None, *, queued_before: datetime | None = None
+    ) -> list[str]:
         """List committed rejections whose REJECTED publication is not confirmed.
 
         Args:
             client_id: Only check this client order ID.
+            queued_before: Only list rejections queued before this time.
 
         Returns:
             Client order IDs, oldest rejection first.
@@ -545,6 +548,8 @@ class LiveWalletStore:
         )
         if client_id is not None:
             query = query.where(queued.client_id == client_id)
+        if queued_before is not None:
+            query = query.where(queued.recorded_at < queued_before)
         return list(await self.session.scalars(query.order_by(queued.recorded_at)))
 
     async def has_terminal_report(self, client_id: str) -> bool:

@@ -38,6 +38,7 @@ from uuid import UUID
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.notify.live_wallet_paging import REJECTION_BACKLOG_PAGE_AFTER_MINUTES
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_wallet_reconciliation import WalletDispatchState
@@ -269,6 +270,37 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             return
         for client_id in dict.fromkeys((*durable, *self._unpublished_rejections)):
             await self._publish_committed_rejection(client_id)
+
+    async def _page_rejection_backlog(self) -> None:
+        """Page each queued rejection older than the backlog age, once per executor.
+
+        Such a rejection waits on a Kraken read that keeps failing, so the
+        engine keeps its intent and the wallet keeps the reservation until an
+        operator looks. An unreadable queue is logged and retried next cycle.
+        """
+        if not self._uses_kraken_wallet():
+            return
+        cutoff = datetime.now(UTC) - timedelta(minutes=REJECTION_BACKLOG_PAGE_AFTER_MINUTES)
+        try:
+            async with self._require_sqlalchemy_repository().session() as session:
+                store = LiveWalletStore(session, self._wallet_key())
+                stale = await store.unpublished_rejections(queued_before=cutoff)
+        except Exception as exc:
+            logger.warning("Cannot read the Kraken rejection backlog: {}", exc)
+            return
+        for client_id in stale:
+            if client_id in self._rejection_backlog_paged:
+                continue
+            self._rejection_backlog_paged.add(client_id)
+            logger.error(
+                "The rejection of Kraken order {} has waited more than {} minutes; "
+                "reconciliation could not read all Kraken evidence",
+                client_id,
+                REJECTION_BACKLOG_PAGE_AFTER_MINUTES,
+            )
+            self._schedule_wallet_safety_page(
+                WalletSafetyIssue(client_id, kind="rejection_backlog")
+            )
 
     async def _publish_committed_rejection(self, client_id: str) -> None:
         """Publish a durably queued rejection unless acceptance has been recorded since.

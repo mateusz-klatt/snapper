@@ -382,20 +382,20 @@ _GHOST_FOREIGN_WARNED_MAX = 512
 """LRU bound on the warned-foreign-order cid set (process-memory cap)."""
 
 _GAP_FEE_DEFERRAL_MAX = 5
-"""Recon cycles a fill-gap corrective may defer on a missing fee source.
+"""Recon cycles a fee-less fill-gap corrective waits before a CRITICAL log.
 
 Transient failures (transport, fills-page lag) heal within a cycle or
-two; a fills page whose entries AGED OUT never heals — an unbounded
-deferral would hold the terminal projection and the engine's intent
-forever. Past the cap the corrective emits fee-less with a CRITICAL
-manual-reconcile signal."""
+two. A fills page whose entries aged out never heals, and the corrective
+still never emits without a fee: the order stays blocked and the CRITICAL
+log asks for a manual booking from the venue's trade history."""
 
 _GapResult = Literal["emitted", "no_gap", "deferred", "skipped"]
 """Outcome of one fill-gap reconciliation attempt.
 
-``deferred`` means a TRANSIENT fee-source failure blocked an emission
-whose stable exec id would otherwise freeze fee-less — terminal paths
-must NOT pop the pending entry on it, or the retry never happens.
+``deferred`` means a missing fee, held fills or a pending acceptance
+blocked an emission whose stable exec id would otherwise freeze it —
+terminal paths must NOT pop the pending entry on it, or the retry never
+happens.
 ``skipped`` is the documented permanent no-price skip (terminal still
 emits); ``emitted`` is asserted from the COMMITTED watermark (advanced
 only on publish success), so a swallowed corrective publish failure
@@ -821,6 +821,9 @@ class PendingOrderState:
             A row whose publish fails stays here for the reconciliation retry.
         fill_history_unread: The durable fill history could not be read. Until a
             retry reads it, no fill, corrective or terminal is booked for the order.
+        held_fill_frames: Correlated frames that arrived while the order's fills
+            were held, in arrival order. They never expire: each books later under
+            its own exec ID, price and fee, so no corrective can stand in for one.
         wallet_claim_refused: The adapter definitively refused this attempt after it
             claimed the send. A competing executor's claim cannot set this flag.
     """
@@ -853,15 +856,30 @@ class PendingOrderState:
     deferred_wallet_acceptance: Literal["ordinary", "adopted"] | None = None
     adoption_fill_rows: list[VenueEventRow] = field(default_factory=list)
     fill_history_unread: bool = False
+    held_fill_frames: list[ExecutionUpdate] = field(default_factory=list)
 
     @property
     def fill_history_pending(self) -> bool:
         """Report whether durable fills must be read or replayed before new fills book.
 
         Returns:
-            True while the history is unread or rows wait for their replay.
+            True while the history is unread, or rows or held frames wait to book.
         """
-        return self.fill_history_unread or bool(self.adoption_fill_rows)
+        return (
+            self.fill_history_unread or bool(self.adoption_fill_rows) or bool(self.held_fill_frames)
+        )
+
+    @property
+    def fills_held(self) -> bool:
+        """Report whether fills, correctives and terminals must wait for this order.
+
+        A Kraken acceptance that is not stored yet holds them as well, so no
+        fill reaches the engine before its ACCEPTED.
+
+        Returns:
+            True while the fill history is pending or the acceptance is deferred.
+        """
+        return self.fill_history_pending or self.deferred_wallet_acceptance is not None
 
     def mark_wallet_claim_committed(self) -> None:
         """Distinguish a failed attempt after claim from a competing delivery."""
@@ -1038,6 +1056,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._unreserved_commands_reported: set[str] = set()
         self._unsent_material_conflicts: set[str] = set()
         self._unpublished_rejections: dict[str, OrderRequestData] = {}
+        self._unpublishable_fill_alerted: set[str] = set()
+        self._recon_evidence_gaps: list[str] = []
+        self._rejection_backlog_paged: set[str] = set()
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1455,8 +1476,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
            post-recovery status updates hit the actual row) and pre-warm
            the exec-id LRU with already-published row ids.
         4. Republish recorded-but-unpublished ID-BEARING rows (the
-           ``durable_max - exec_sum`` tail) through the normal pipeline
-           under their ORIGINAL exec ids — every consumer (engine
+           ``durable_max - exec_sum`` tail) through the same locked replay
+           queue that adoption uses (:meth:`_settle_fill_history_locked`),
+           under their ORIGINAL exec ids. A row whose publish fails stays
+           queued and blocks every later fill, corrective and terminal until
+           the reconciliation retry publishes it — every consumer (engine
            ``apply_fill``, checkpoint replay, executions insert's partial
            unique index) dedupes by exec id, so a consumer that already
            saw a row ignores it and one that missed it applies it once.
@@ -1502,12 +1526,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             seeds,
             exchange_name,
         )
-        last_seen = self._absorb_idless_recovery_fills(
-            client_order_id, pending, fill_rows, exchange_name
-        )
-        await self._republish_recovery_fill_rows(
-            fill_rows, last_seen, exchange_order_id, pending.request, exchange_name
-        )
+        pending.adoption_fill_rows = fill_rows
+        async with pending.fill_lock:
+            await self._settle_fill_history_locked(pending, exchange_order_id)
         return await self._finish_recovered_order(
             client_order_id,
             exchange_order_id,
@@ -1586,24 +1607,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"publish heals at its next restart via checkpoint replay"
             )
         return last_seen
-
-    async def _republish_recovery_fill_rows(
-        self,
-        fill_rows: list[VenueEventRow],
-        last_seen: float,
-        exchange_order_id: str,
-        request: OrderRequestData,
-        exchange_name: OrderExchange,
-    ) -> None:
-        """Republish id-bearing recovered rows beyond the shown cumulative."""
-        for row in fill_rows:
-            row_cum = row["cum_fill_size"]
-            if row_cum is None:
-                continue
-            if row_cum <= last_seen + 1e-12:
-                self._register_seen_exec_id(row["exec_id"])
-            else:
-                await self._republish_recorded_fill(row, exchange_order_id, request, exchange_name)
 
     async def _finish_recovered_order(
         self,
@@ -1885,33 +1888,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             operator_public_id=db_order.get("operator_public_id"),
         )
 
-    async def _republish_recorded_fill(
-        self,
-        row: VenueEventRow,
-        exchange_order_id: str,
-        request: OrderRequestData,
-        exchange_name: OrderExchange,
-    ) -> None:
-        """Republish one recorded-but-unpublished fill row at recovery or adoption.
-
-        The frame carries the row's ORIGINAL exec id, cumulative, size,
-        price, and fee, and routes through :meth:`_process_execution` —
-        the engine and checkpoint replay dedupe by exec id, the
-        executions insert dedupes via its partial unique index, and the
-        durable write produces a zero-gap row under the same id (replay-
-        deduped). A consumer that already saw the fill ignores it; one
-        that missed it applies it exactly once.
-
-        Args:
-            row: The recorded fill_observed venue event.
-            exchange_order_id: Venue order id of the recovering order.
-            request: The order's request, for instrument and side.
-            exchange_name: Exchange identifier (logging).
-        """
-        await self._process_execution(
-            self._recorded_fill_update(row, exchange_order_id, request, exchange_name)
-        )
-
     @staticmethod
     def _recorded_fill_update(
         row: VenueEventRow,
@@ -1936,6 +1912,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             cum_qty=row["cum_fill_size"],
             last_qty=row["fill_size"],
             last_price=row["fill_price"],
+            average_price=row["fill_price"],
             fees=fees,
         )
         logger.info(
@@ -3288,18 +3265,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Orphaned-execution flushing happens AFTER the durable-write
         attempt: a buffered fill can complete the order and pop its
         pending entry, which would make the ``accept_event_pending``
-        flag unsettable if the write failed. Callers that immediately
-        project the order from a REST snapshot (the terminal-verified
-        ambiguous path) pass ``flush_orphans=False`` to skip the
-        BACKGROUND flush here and instead drain the orphan buffer
-        inline via ``_flush_orphaned_inline`` before reconciling — full
-        WS fill fidelity, no interleaving with the synthetic terminal.
+        flag unsettable if the write failed. Adoption passes
+        ``flush_orphans=False``: it commits ``order_accepted`` and
+        publishes ACCEPTED first, and only then maps the venue ID, so no
+        live frame can book before ACCEPTED. It then replays the durable
+        fills and drains the orphan buffer in
+        :meth:`_settle_fill_history_locked`.
 
         Args:
             order: The original order request.
             exchange_order_id: Venue-assigned order id from the submit.
-            flush_orphans: When False, skip orphaned-execution flushing
-                for this order (caller projects fills from REST).
+            flush_orphans: When False, skip orphaned-execution flushing and
+                map the venue ID only after the ACCEPTED or UNKNOWN publish.
             adopted: When True the ACCEPTED publish carries
                 ``reason="adopted"`` — the running engine's re-arm
                 signal (#155) — and a FAILED publish parks
@@ -3309,7 +3286,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 intent it armed at submit time).
         """
         exchange_name = self._get_exchange_name()
-        self.client_by_exchange[exchange_order_id] = order.client_order_id
+        if flush_orphans:
+            self.client_by_exchange[exchange_order_id] = order.client_order_id
         accept_event: RecordVenueEventParams = {
             "event_type": "order_accepted",
             "exchange_name": exchange_name,
@@ -3342,6 +3320,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._try_process_orphaned(exchange_order_id, order.client_order_id)
         if not defer:
             await self._publish_accepted_submit(order, exchange_order_id, adopted=adopted)
+        if not flush_orphans:
+            self.client_by_exchange[exchange_order_id] = order.client_order_id
 
     async def _publish_accepted_submit(
         self, order: OrderRequestData, exchange_order_id: str, *, adopted: bool
@@ -3684,14 +3664,93 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ExchangeOrderStatusEnum.OPEN,
             ExchangeOrderStatusEnum.PARTIALLY_FILLED,
         )
-        async with pending.fill_lock:
-            replayed = await self._replay_fill_history_locked(pending, snapshot.id)
         await self._finalize_accepted_submit(
-            order, snapshot.id, flush_orphans=is_live and replayed, adopted=is_live
+            order, snapshot.id, flush_orphans=False, adopted=is_live
         )
-        if not is_live and replayed:
-            await self._flush_orphaned_inline(snapshot.id)
-            await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
+        async with pending.fill_lock:
+            settled = await self._settle_fill_history_locked(pending, snapshot.id)
+        if is_live or not settled or self.pending_orders.get(order.client_order_id) is not pending:
+            return
+        await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
+
+    async def _settle_fill_history_locked(
+        self, pending: PendingOrderState, exchange_order_id: str
+    ) -> bool:
+        """Book an order's durable fills and held frames, in order, before any new frame.
+
+        This is the one locked section for startup recovery, adoption, the
+        reconciliation retry and every correlated frame. The caller holds the
+        order's ``fill_lock``. Durable rows replay first, then the frames that
+        waited in the orphan buffer, then the frames held on the order, each
+        under its own exec ID, price and fee. While the history is unread, a
+        row is not published, or the Kraken acceptance is not stored, every
+        waiting frame moves onto the order, where it does not expire. A frame
+        that does not commit stays first in line, so a later frame cannot
+        absorb its quantity at another price and fee.
+
+        Args:
+            pending: The tracked entry whose ``fill_lock`` the caller holds.
+            exchange_order_id: Venue order ID of the order.
+
+        Returns:
+            True when nothing waits any more and the order is still tracked.
+        """
+        settled = pending.deferred_wallet_acceptance is None and (
+            await self._replay_fill_history_locked(pending, exchange_order_id)
+        )
+        orphans = self.orphaned_executions.pop(exchange_order_id, None)
+        if orphans:
+            pending.held_fill_frames[:0] = [frame for frame, _ in orphans]
+        if not settled:
+            return False
+        return await self._drain_held_frames_locked(pending, exchange_order_id)
+
+    async def _drain_held_frames_locked(
+        self, pending: PendingOrderState, exchange_order_id: str
+    ) -> bool:
+        """Apply the frames held on an order in arrival order, while it stays tracked.
+
+        Returns:
+            True when every held frame committed and the order is still tracked.
+        """
+        exchange_name = self._get_exchange_name()
+        client_order_id = pending.request.client_order_id
+        while pending.held_fill_frames:
+            if self.pending_orders.get(client_order_id) is not pending:
+                logger.warning(
+                    f"[{exchange_name}] {client_order_id} ended with "
+                    f"{len(pending.held_fill_frames)} held frames after its terminal; "
+                    f"they are not booked"
+                )
+                pending.held_fill_frames.clear()
+                return False
+            frame = pending.held_fill_frames[0]
+            try:
+                await self._apply_released_frame(
+                    frame, exchange_order_id, client_order_id, pending.request, exchange_name
+                )
+            except Exception as exc:
+                logger.error(f"[{exchange_name}] Held frame {frame.exec_id} failed: {exc}")
+            if not self._frame_committed(pending, frame):
+                logger.warning(
+                    f"[{exchange_name}] Held frame {frame.exec_id} of {client_order_id} did "
+                    f"not commit; it and {len(pending.held_fill_frames) - 1} later frames "
+                    f"wait for the reconciliation retry"
+                )
+                return False
+            pending.held_fill_frames.pop(0)
+        return self.pending_orders.get(client_order_id) is pending
+
+    @staticmethod
+    def _frame_committed(pending: PendingOrderState, frame: ExecutionUpdate) -> bool:
+        """Report whether the committed cumulative covers a frame's absolute cumulative.
+
+        A frame without both a cumulative and a delta carries no quantity this
+        check can prove, so it counts as committed once applied.
+        """
+        if frame.cum_qty is None or frame.last_qty is None:
+            return True
+        return frame.cum_qty <= pending.last_seen_cum_qty + 1e-12
 
     async def _replay_fill_history_locked(
         self, pending: PendingOrderState, exchange_order_id: str
@@ -3753,6 +3812,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.last_seen_cum_qty = row_cum
             return True
         exchange_name = self._get_exchange_name()
+        if not self._fill_row_publishable(row):
+            self._alert_unpublishable_fill_row(pending, row)
+            return False
         try:
             await self._book_correlated_fill(
                 self._recorded_fill_update(row, exchange_order_id, pending.request, exchange_name),
@@ -3764,6 +3826,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as exc:
             logger.warning(f"[{exchange_name}] Durable fill {row['exec_id']} replay failed: {exc}")
         return row_cum <= pending.last_seen_cum_qty + 1e-12
+
+    @staticmethod
+    def _fill_row_publishable(row: VenueEventRow) -> bool:
+        """Report whether a durable fill row carries the price a fill frame needs."""
+        price = row["fill_price"]
+        return price is not None and price > 0.0
+
+    def _alert_unpublishable_fill_row(self, pending: PendingOrderState, row: VenueEventRow) -> None:
+        """Raise one ERROR and one page for a durable fill row that can never be published.
+
+        The row keeps the order blocked: replaying it would publish a fill
+        without a price, and skipping it would let a later fill or corrective
+        absorb its quantity.
+        """
+        client_order_id = pending.request.client_order_id
+        if client_order_id in self._unpublishable_fill_alerted:
+            return
+        self._unpublishable_fill_alerted.add(client_order_id)
+        logger.error(
+            f"[{self._get_exchange_name()}] Durable fill {row['exec_id']} of {client_order_id} "
+            f"has no usable price and can never be published; the order stays blocked. "
+            f"Runbook: docs/operations.md, 'Blocked fill history' - book the fill from "
+            f"Kraken's trade history, then restart the executor."
+        )
+        self._schedule_wallet_safety_page(
+            WalletSafetyIssue(client_order_id, kind="fill_history_blocked")
+        )
 
     async def _handle_ambiguous_submit(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError
@@ -3936,7 +4025,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for the reconciliation retry, and ``CANCELLED`` is published.
         """
         if result and result.status == ExchangeOrderStatusEnum.CANCELED:
-            await self._finalize_successful_cancel(cancel, exchange_name)
+            if not await self._finalize_successful_cancel(cancel, exchange_name):
+                await self._publish_cancel_event(
+                    cancel,
+                    OrderEventEnum.UNKNOWN,
+                    reason="cancel confirmed; fills wait to book before the terminal",
+                )
+                return
             await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
             logger.info(
                 f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
@@ -3947,7 +4042,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     async def _finalize_successful_cancel(
         self, cancel: OrderCancelData, exchange_name: OrderExchange
-    ) -> None:
+    ) -> bool:
         """Finalize a venue-confirmed cancel under the tracked order's fill lock.
 
         Keep correlation until terminal evidence and any applicable order-row
@@ -3955,28 +4050,42 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         and an active row eligible for startup recovery. An untracked order still
         gets a terminal attempt using its durable create or submit command.
 
+        An order whose fills are held first settles them in the shared locked
+        section. While they still cannot book, nothing is recorded: the
+        terminal stays unwritten and the order row stays active, so neither
+        reconciliation nor a restart can skip the order. Reconciliation emits
+        the terminal after the fills.
+
         Args:
             cancel: The cancel request the venue confirmed.
             exchange_name: Executor exchange, for lookups and logs.
+
+        Returns:
+            False while the order's fills hold the terminal back.
         """
         client_id = self.client_by_exchange.get(cancel.exchange_order_id, "")
         holder = self.pending_orders.get(client_id) if client_id else None
         if holder is None:
             self.client_by_exchange.pop(cancel.exchange_order_id, None)
             await self._record_confirmed_cancel_terminal(cancel, None, exchange_name)
-            return
+            return True
         async with holder.fill_lock:
             holder.confirmed_requested_cancel = cancel
+            if holder.fills_held and not await self._settle_fill_history_locked(
+                holder, cancel.exchange_order_id
+            ):
+                return self.pending_orders.get(client_id) is not holder
             if not await self._record_confirmed_cancel_terminal(cancel, holder, exchange_name):
-                return
+                return True
             if self.pending_orders.get(client_id) is not holder:
-                return
+                return True
             if not await self._project_terminal_order_row(
                 holder, ExchangeOrderStatusEnum.CANCELED, cancel.exchange_order_id, exchange_name
             ):
-                return
+                return True
             self.client_by_exchange.pop(cancel.exchange_order_id, None)
             self._forget_pending_order(client_id)
+            return True
 
     async def _project_terminal_order_row(
         self,
@@ -4771,13 +4880,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning("Could not publish live wallet safety alert: {}", exc)
 
     async def _refresh_kraken_wallet_exposure(self) -> None:
-        """Publish wallet admission evidence on startup and during reconciliation."""
+        """Publish wallet admission evidence on startup and during reconciliation.
+
+        A missing admission on a live Kraken wallet, a failed snapshot or an
+        order whose Kraken read failed is a gap in this cycle's evidence.
+        """
         try:
             admission = self._kraken_wallet_admission(self.exchange_client)
-            if admission is not None:
-                await admission.refresh()
+            if admission is None:
+                if self._uses_kraken_wallet():
+                    self._note_evidence_gap("wallet admission")
+                return
+            if not await admission.refresh():
+                self._note_evidence_gap("wallet evidence")
         except Exception as exc:
             logger.warning("Kraken wallet exposure refresh failed: {}", exc)
+            self._note_evidence_gap("wallet evidence")
 
     async def _record_unconfirmed_limit(
         self, request: ExchangeOrderRequest, error: OrderLimitPriceUnconfirmedError
@@ -6739,21 +6857,41 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         2. The Kraken reads: open orders, ghost adoption, unrecorded recovery.
         3. The wallet evidence refresh, which asks Kraken about every send
            still in doubt.
-        4. Only then the queued rejections, which a failed Kraken read skips
-           for this cycle.
+        4. Only then the queued rejections. Any failed read of this cycle
+           skips them: the open orders, a ghost lookup or row repair, the
+           wallet snapshot, a missing wallet admission, or a single
+           ``_resolve_send``. A skipped rejection keeps its intent and its
+           reservation, and :meth:`_page_rejection_backlog` pages one that
+           waits too long.
 
         Args:
             client: The executor's exchange client.
             exchange_name: Exchange name for logs.
         """
+        self._recon_evidence_gaps = []
         await self._remember_pending_venue_ids()
         try:
             await self._reconcile_order_reads(client, exchange_name)
         except Exception:
             await self._refresh_kraken_wallet_exposure()
+            await self._page_rejection_backlog()
             raise
         await self._refresh_kraken_wallet_exposure()
-        await self._retry_unpublished_rejections()
+        if self._recon_evidence_gaps:
+            logger.warning(
+                f"[{exchange_name}] Recon: queued rejections wait for a cycle that reads "
+                f"all Kraken evidence; missing: {', '.join(self._recon_evidence_gaps)}"
+            )
+        else:
+            await self._retry_unpublished_rejections()
+        await self._page_rejection_backlog()
+
+    def _note_evidence_gap(self, reason: str) -> None:
+        """Record a failed acceptance read, which holds this cycle's queued rejections."""
+        self._recon_evidence_gaps.append(reason)
+
+    async def _page_rejection_backlog(self) -> None:
+        """Page a queued rejection that waits too long; see the Kraken executor."""
 
     async def _remember_pending_venue_ids(self) -> None:
         """Store Kraken order IDs whose ledger write failed, before any venue read."""
@@ -6840,19 +6978,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Read and replay the durable fills that recovery or adoption could not finish.
 
         Runs before the order reads, so this cycle's corrective and terminal see
-        the replayed cumulative. The frames that waited in the orphan buffer are
-        then drained in order.
+        the replayed cumulative. The frames that waited for the order are then
+        drained in order, in the same locked section.
         """
         for pending in tuple(self.pending_orders.values()):
             exchange_order_id = pending.exchange_order_id
             if not pending.fill_history_pending or not exchange_order_id:
                 continue
             async with pending.fill_lock:
+                if self.pending_orders.get(pending.request.client_order_id) is not pending:
+                    continue
                 if pending.fill_history_unread:
                     await self._reread_fill_history(pending)
-                replayed = await self._replay_fill_history_locked(pending, exchange_order_id)
-            if replayed:
-                await self._flush_orphaned_inline(exchange_order_id)
+                await self._settle_fill_history_locked(pending, exchange_order_id)
 
     async def _reread_fill_history(self, pending: PendingOrderState) -> None:
         """Seed a blocked order from its durable fill history once it can be read."""
@@ -7045,6 +7183,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"[{exchange_name}] Recon: ghost-order adoptions deferred to later "
                     f"cycles (cap {_GHOST_ADOPT_PER_CYCLE_MAX}/cycle)"
                 )
+                self._note_evidence_gap("ghost adoption cap")
                 return
             if await self._try_adopt_ghost_order(snapshot, cid, adopted, exchange_name):
                 budget -= 1
@@ -7078,6 +7217,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Recon: command lookup failed for ghost order "
                 f"{snapshot.id} (cid={cid}): {e} — retrying next cycle"
             )
+            self._note_evidence_gap(f"ghost command {cid}")
             return None, True
 
     def _resolve_ghost_heal_mode(
@@ -7157,6 +7297,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)
         if not await self._seed_adoption_watermarks(pending, cid):
+            self._note_evidence_gap(f"ghost adoption {cid}")
             return
         self.pending_orders[cid] = pending
         logger.warning(
@@ -7251,6 +7392,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"for {order.client_order_id}: {e} — adoption proceeds; the durable "
                 f"row stays missing until the next adoption-path retry"
             )
+            self._note_evidence_gap(f"order row {order.client_order_id}")
 
     def _mark_foreign_order_warned(self, cid: str) -> None:
         """Record a warned foreign cid with an LRU bound on the set."""
@@ -7625,6 +7767,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)
         if not await self._seed_adoption_watermarks(pending, cid):
+            self._note_evidence_gap(f"ghost adoption {cid}")
             return
         self.pending_orders[cid] = pending
         logger.warning(
@@ -7850,12 +7993,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             Whether the order must wait for :meth:`_retry_fill_histories`.
         """
-        if not pending.fill_history_pending:
+        if not pending.fills_held:
             return False
         logger.warning(
             f"[{self._get_exchange_name()}] Recon: {exchange_order_id} "
-            f"({pending.request.client_order_id}) waits for its durable fill history; "
-            f"no corrective or terminal is booked before it is replayed"
+            f"({pending.request.client_order_id}) waits for its durable fill history, "
+            f"held frames or stored acceptance; no corrective or terminal is booked first"
         )
         return True
 
@@ -7999,37 +8142,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             summary,
         )
 
-    def _maybe_defer_fee_source(
-        self,
-        exchange_name: str,
-        exchange_oid: str,
-        snapshot_has_fee: bool,
-        summary_unusable: bool,
-    ) -> _GapResult | None:
-        """Return a deferral result when fee evidence is temporarily unusable."""
-        if snapshot_has_fee or not summary_unusable:
-            return None
+    def _hold_feeless_corrective(self, exchange_name: str, exchange_oid: str) -> _GapResult:
+        """Hold a fill-gap corrective that no venue fee evidence covers.
+
+        Each fill books with its own price and fee, so a corrective without a
+        fee is never emitted: its stable exec ID would freeze the missing fee
+        for good. The order stays blocked, so its terminal waits as well. Past
+        ``_GAP_FEE_DEFERRAL_MAX`` cycles one CRITICAL log asks for a manual
+        reconciliation; the hold continues.
+
+        Returns:
+            ``deferred``, so terminal paths keep the order tracked.
+        """
         deferral_count = self._gap_fee_deferrals.get(exchange_oid, 0) + 1
-        if deferral_count <= _GAP_FEE_DEFERRAL_MAX:
-            self._gap_fee_deferrals[exchange_oid] = deferral_count
-            logger.warning(
-                f"[{exchange_name}] Recon: deferring the corrective for "
-                f"{exchange_oid} ({deferral_count}/{_GAP_FEE_DEFERRAL_MAX}) — the "
-                f"fee source is unavailable (failed lookup, partial fills page, "
-                f"or an implemented source with no usable rows) and the "
-                f"corrective's stable exec id would freeze a fee-less emission; "
-                f"retrying next cycle"
+        self._gap_fee_deferrals[exchange_oid] = deferral_count
+        if deferral_count == _GAP_FEE_DEFERRAL_MAX:
+            logger.critical(
+                f"[{exchange_name}] Recon: no fee evidence for the fill gap of "
+                f"{exchange_oid} after {_GAP_FEE_DEFERRAL_MAX} cycles; the order stays "
+                f"blocked. Book the gap from the venue's trade history with its fees."
             )
-            return "deferred"
-        self._gap_fee_deferrals.pop(exchange_oid, None)
-        logger.critical(
-            f"[{exchange_name}] Recon: fee source for {exchange_oid} stayed "
-            f"unavailable for {_GAP_FEE_DEFERRAL_MAX} cycles (fills page likely "
-            f"aged out) — emitting the corrective FEE-LESS so the terminal can "
-            f"project; reconcile the fee manually against the venue's fill "
-            f"history"
-        )
-        return None
+        else:
+            logger.warning(
+                f"[{exchange_name}] Recon: holding the corrective for {exchange_oid} "
+                f"({deferral_count}): the snapshot and the fills summary carry no fee"
+            )
+        return "deferred"
 
     @staticmethod
     def _corrective_fill_timestamp(exchange_order: ExchangeOrderSnapshot) -> datetime:
@@ -8160,11 +8298,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"but no price on market order, skipping corrective fill"
             )
             return "skipped"
-        fee_deferral = self._maybe_defer_fee_source(
-            exchange_name, exchange_oid, snapshot_has_fee, resolution.summary_unusable
-        )
-        if fee_deferral is not None:
-            return fee_deferral
+        if self._corrective_fees(exchange_order, resolution.summary) == (None, None):
+            return self._hold_feeless_corrective(exchange_name, exchange_oid)
         logger.warning(
             f"[{exchange_name}] Recon: fill gap for {exchange_oid}: "
             f"exchange={exchange_order.filled} "
@@ -9240,19 +9375,39 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             original_order: The tracked order request.
             exchange_name: Exchange name for logs.
 
-        Durable fills of a recovered or adopted order go first. While they
-        cannot be read or published, the frame waits in the orphan buffer, which
-        the reconciliation retry drains once they are; a frame that expires
-        there is covered by the corrective that follows.
+        Durable fills and frames that wait for the order go first, through
+        :meth:`_settle_fill_history_locked`. While they cannot book, this frame
+        is held on the order behind them and does not expire. If settling ended
+        the order, the frame is not applied.
         """
         holder = self.pending_orders.get(client_order_id)
-        if (
-            holder is not None
-            and holder.fill_history_pending
-            and not await self._replay_fill_history_locked(holder, exchange_order_id)
-        ):
-            self._buffer_orphan(exchange_order_id, execution, exchange_name)
-            return
+        if holder is not None and holder.fills_held:
+            settled = await self._settle_fill_history_locked(holder, exchange_order_id)
+            if self.pending_orders.get(client_order_id) is not holder:
+                logger.warning(
+                    f"[{exchange_name}] {execution.exec_id} for {client_order_id} arrived "
+                    f"after its held fills ended the order; not booked"
+                )
+                return
+            if not settled:
+                holder.held_fill_frames.append(execution)
+                return
+        await self._apply_released_frame(
+            execution, exchange_order_id, client_order_id, original_order, exchange_name
+        )
+
+    async def _apply_released_frame(
+        self,
+        execution: ExecutionUpdate,
+        exchange_order_id: str,
+        client_order_id: str,
+        original_order: OrderRequestData,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Apply one frame that nothing holds: cancellation, lifecycle ack or fill.
+
+        The caller holds the order's ``fill_lock``.
+        """
         if await self._handle_cancellation(
             execution, exchange_order_id, client_order_id, exchange_name
         ):
