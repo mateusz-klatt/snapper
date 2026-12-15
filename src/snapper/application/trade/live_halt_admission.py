@@ -233,6 +233,11 @@ async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reducti
         )
         market = (order.exchange, native)
         position = await live_position_quantity(session, wallet, instrument_id, market)
+        siblings = await committed_same_side_quantity(
+            session,
+            SiblingScope(wallet, market, side, order.client_order_id, position.consumed_event_id),
+            datetime.now(UTC),
+        )
         evidence = ReductionEvidence(
             position=position.quantity,
             product=(
@@ -240,13 +245,8 @@ async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reducti
                 if derivative
                 else await position_product(session, wallet, market, position.quantity)
             ),
-            committed_same_side=await committed_same_side_quantity(
-                session,
-                SiblingScope(
-                    wallet, market, side, order.client_order_id, position.consumed_event_id
-                ),
-                datetime.now(UTC),
-            ),
+            committed_same_side=siblings.quantity,
+            booked_sibling_fees=siblings.booked_base_fees,
         )
     except Exception as exc:
         logger.warning("Live halt reduction unproven: {}", type(exc).__name__)

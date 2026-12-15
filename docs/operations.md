@@ -1758,12 +1758,18 @@ A Kraken spot order passes a set latch only when durable evidence proves all of 
     side, fits inside the position
 - the position already contains every stored fill
 
-A sibling sale can debit both the execution size and a base-asset fee.
-Until the fee currency and amount are known, the proof reserves up to twice
-the outstanding size, since a fee booked in base must be smaller than the
-fill. This can delay a second sale. The position includes booked fees, and
-only gross executions settle a reported venue fill. A later unrelated fill
-does not release that claim.
+Sibling orders count at their gross outstanding size. Fee uncertainty never
+refuses a reduction: with a long of 1.0 and a working sale of 0.6, a stop of
+0.4 passes, and a sale of 0.5 is refused. When a sibling sale has already
+partly filled and paid a base-asset fee, that booked fee is given back to the
+room for its outstanding size, up to 1% of each fill. That ceiling is above
+Kraken's highest spot taker fee. A fee charged in the quote asset, for example
+with `oflags=fciq`, and any Kraken Futures fill book nothing in base and give
+nothing back. Future fees reserve nothing. A cash sale cannot sell more than
+the account holds, and the venue clamps a `reduce_only` order to the open
+position. A shortfall from fees therefore ends at the venue. It does not open
+exposure. Only gross executions settle a reported venue fill. A later
+unrelated fill does not release that claim.
 
 Trading mode still applies, and so do the caps as described under
 [Live caps and closing orders](#live-caps-and-closing-orders).

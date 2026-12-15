@@ -3479,6 +3479,13 @@ class TradeCommand(TemporalMixin, Base):
         Index("ix_trade_commands_shard_key", "shard_key"),
         Index("ix_trade_commands_client_order_id", "client_order_id"),
         Index(
+            "ix_trade_commands_wallet_market_side",
+            "wallet_public_id",
+            "exchange",
+            "instrument",
+            "side",
+        ),
+        Index(
             "uq_trade_commands_idempotency",
             "idempotency_key",
             unique=True,

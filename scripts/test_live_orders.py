@@ -130,6 +130,13 @@ class LiveOrderProbe:
     ) -> ExchangeOrderSnapshot:
         """Use fresh EUR notional, mode and halt latch evidence before submitting this request.
 
+        The released-latch read here is an early refusal only and takes no
+        fence. A stop that commits after it cannot let the probe through: the
+        Kraken gate reserves and claims the send in one wallet transaction,
+        and both steps prove the order against the latch under the shared
+        latch lock, exactly as for an executor order. A probe sent in the gap
+        is cancelled by :meth:`_cancel_if_stopped`.
+
         Args:
             exchange: Venue selected by the scenario runner.
             client: Connected venue client.
