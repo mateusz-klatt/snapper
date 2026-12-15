@@ -522,7 +522,11 @@ class ProcessLauncherService:
 
     @property
     def has_msg_publisher(self) -> bool:
-        """Return whether a bus message publisher is currently attached."""
+        """Return whether a bus message publisher is currently attached.
+
+        Returns:
+            ``True`` when a message publisher is attached, otherwise ``False``.
+        """
         return self._msg_publisher is not None
 
     def set_msg_publisher(self, publisher: MessagePublisher | None) -> None:
