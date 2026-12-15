@@ -6658,6 +6658,16 @@ class TestAdoptedRearmTerminalGuards:
         assert "" not in coord._rearm_retired_cids
 
 
+def _finish_fill_review(engine: TradingEngineService, client_id: str = "order-123") -> None:
+    """Expire just this order's review while preserving concurrent working orders."""
+    assert engine.order_in_flight
+    intent = engine.pending_intents[client_id]
+    assert intent.review_until is not None
+    intent.review_until = time.monotonic()
+    engine._check_in_flight_timeout()
+    assert client_id not in engine.pending_intents
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("already_booked", [False, True])
 async def test_partial_cancel_after_submission_timeout_blocks_stale_close(
@@ -6716,6 +6726,9 @@ async def test_partial_cancel_after_submission_timeout_blocks_stale_close(
         await engine.execute_desired_units(0.0, current_price=50000.0, policy=live_order_policy())
         submit.assert_not_awaited()
         await coord._handle_execution_fill(fill_topic, fill)
+    await engine.execute_desired_units(0.0, current_price=50000.0, policy=live_order_policy())
+    submit.assert_not_awaited()
+    _finish_fill_review(engine, "A")
     assert not engine.order_in_flight
     assert "A" not in coord._order_shard_keys
     assert "A" not in coord._order_shard_wallets
@@ -6816,7 +6829,8 @@ async def test_live_terminal_waits_for_booked_fill_before_next_signal(
         await coord._handle_execution_fill(
             fill_topic, fill.model_copy(update={"last_size": 0.00002})
         )
-        assert "order-123" not in coord._order_shard_keys
+    if timing in {"late", "first"}:
+        _finish_fill_review(engine)
     if timing == "missing":
         engine.pending_intents["order-123"].since = (
             time.monotonic() - engine.TERMINAL_FILL_TIMEOUT - 1.0
@@ -6840,7 +6854,7 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
 
     Given: An active order row, a durable terminal, and a recovered fill alias,
     When: A new coordinator recovers that order,
-    Then: It holds for just the unbooked delta and is ready to book a late fill.
+    Then: It waits for the missing delta and reviews the covered quantity.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -6894,6 +6908,8 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
     started = time.monotonic()
     await coord._recover_active_orders(now)
     gap = state in {"missing-fill", "supplement"}
+    if state == "booked":
+        _finish_fill_review(engine)
     assert engine.order_in_flight is gap
     intent = engine.pending_intents.get(fill.client_order_id)
     assert (intent.terminal_quantity if intent else None) == (0.5 if gap else None)
@@ -6903,6 +6919,7 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
         engine._check_in_flight_timeout()
         assert engine.order_in_flight
         assert engine.apply_fill(fill.model_copy(update={"trade_id": "unbooked"}))
+        _finish_fill_review(engine)
         assert not engine.order_in_flight
 
 
@@ -6910,7 +6927,7 @@ async def test_active_order_recovery_restores_terminal_fill_hold(
 async def test_recovered_working_order_keeps_its_booked_quantity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify a cancel after a restart does not wait for fills booked before it.
+    """Review an already booked cancellation without waiting for a duplicate fill.
 
     Given: A working order whose partial fill was booked before the restart,
     When: The order is recovered without a terminal and then cancelled,
@@ -6943,7 +6960,8 @@ async def test_recovered_working_order_keeps_its_booked_quantity(
     await coord._recover_active_orders(datetime.now(UTC))
     assert engine.order_in_flight
     assert engine.pending_intents[fill.client_order_id].terminal_quantity is None
-    assert not engine.hold_terminal_fill(fill.client_order_id, 0.25)
+    assert engine.hold_terminal_fill(fill.client_order_id, 0.25)
+    _finish_fill_review(engine)
     assert engine.hold_terminal_fill(fill.client_order_id, 0.5)
 
 
@@ -6952,7 +6970,7 @@ def test_adopted_order_keeps_its_booked_quantity() -> None:
 
     Given: An order with one fill booked while armed and one while released,
     When: The order is adopted again and its terminal reports both fills,
-    Then: Nothing is left to wait for, and old orders are dropped from memory.
+    Then: Review completes without a further fill and old orders are dropped from memory.
     """
     engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
     assert engine.rearm_pending_intent("order-123")
@@ -6961,7 +6979,8 @@ def test_adopted_order_keeps_its_booked_quantity() -> None:
     assert engine.clear_pending_intent("order-123")
     assert engine.apply_fill(fill.model_copy(update={"trade_id": "released"}))
     assert engine.rearm_pending_intent("order-123")
-    assert not engine.hold_terminal_fill("order-123", 0.5)
+    assert engine.hold_terminal_fill("order-123", 0.5)
+    _finish_fill_review(engine)
     assert engine.hold_terminal_fill("order-123", 0.75)
     engine.booked_by_order.update({f"old-{index}": Decimal(1) for index in range(9_999)})
     later = fill.model_copy(update={"trade_id": "later", "client_order_id": "order-456"})
@@ -6975,7 +6994,7 @@ def test_terminal_fill_hold_compares_futures_contracts() -> None:
 
     Given: A terminal reporting 12 contracts of 0.001 BTC each,
     When: Two fills add up to 12 contracts,
-    Then: The guard releases only after the second fill is booked.
+    Then: The guard releases after booking and reviewing the second fill.
     """
     engine = TradingEngineService("BTC-USD-PERP", MagicMock(), exchange="kraken_futures")
     assert engine.rearm_pending_intent("order-123")
@@ -6995,6 +7014,7 @@ def test_terminal_fill_hold_compares_futures_contracts() -> None:
     assert engine.order_in_flight
     last = fill.model_copy(update={"trade_id": "final", "last_size": 7.0})
     assert engine.apply_fill(last, contract_size=Decimal("0.001"))
+    _finish_fill_review(engine)
     assert not engine.order_in_flight
     assert engine.position_qty == 12.0
 
@@ -7059,6 +7079,7 @@ async def test_recover_terminal_and_working_order_independently(
         await coord._handle_execution_fill(topic, working if settle_first == "live" else late)
     assert engine.order_in_flight
     await coord._handle_execution_fill(topic, working if settle_first == "terminal" else late)
+    _finish_fill_review(engine, late.client_order_id)
     assert not engine.order_in_flight
     assert late.client_order_id not in coord._order_shard_keys
 
@@ -7154,6 +7175,8 @@ async def test_weak_terminal_route_survives_for_larger_report(
     )
     topic = "orders.events.kraken.BTC-USD.cancelled"
     await coord._dispatch_order_event(topic, event.publish_to(topic))
+    if booked:
+        _finish_fill_review(owner, "A")
     assert not owner.order_in_flight
     assert coord._mark_order_in_flight(owner, "B")
     stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
@@ -7163,6 +7186,7 @@ async def test_weak_terminal_route_survives_for_larger_report(
     fill = _make_fill(client_order_id="A", last_size=0.5 - booked, status="partial")
     fill_topic = "orders.events.kraken.BTC-USD.executed"
     await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    _finish_fill_review(owner, "A")
     assert set(owner.pending_intents) == {"B"}
     assert "A" not in coord._order_shard_keys
     weak_b = event.model_copy(update={"client_order_id": "B", "cumulative_filled_quantity": None})
@@ -7184,7 +7208,7 @@ async def test_recovery_missing_venue_id_keeps_owned_evidence(
 
     Given: A replayed fill and a confirmed cancel with one missing venue ID,
     When: Recovery joins them by client ID, wallet and shard,
-    Then: It holds only for an outstanding delta and counts the booked fill once.
+    Then: It counts the booked fill once and reviews the covered quantity.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -7219,6 +7243,7 @@ async def test_recovery_missing_venue_id_keeps_owned_evidence(
     await coord._recover_active_orders(datetime.now(UTC))
     assert engine.booked_by_order[fill.client_order_id] == Decimal("0.25")
     if missing == "fill":
+        _finish_fill_review(engine)
         assert not engine.order_in_flight
         assert coord._find_engine_for_fill(fill) is engine
         assert coord._recent_terminal_route(fill.client_order_id) is not None
@@ -7235,7 +7260,7 @@ async def test_late_terminal_route_keeps_owner_after_release(
 
     Given: A partitioned order with an unbooked quarter-unit confirmation,
     When: The hold ends and both a duplicate and a stronger terminal arrive,
-    Then: Only the larger target can rearm and the late fill reaches its original wallet.
+    Then: Only remaining time permits rearming and the fill reaches its original wallet.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -7271,6 +7296,7 @@ async def test_late_terminal_route_keeps_owner_after_release(
         engine._check_in_flight_timeout()
     else:
         await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+        _finish_fill_review(engine)
     assert not engine.order_in_flight
     await coord._dispatch_order_event(topic, event.publish_to(topic))
     assert not engine.order_in_flight
@@ -7279,9 +7305,78 @@ async def test_late_terminal_route_keeps_owner_after_release(
     assert engine.booked_by_order["order-123"] == Decimal("0.25")
     stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
     await coord._dispatch_order_event(topic, stronger.publish_to(topic))
-    assert engine.order_in_flight
-    assert coord._order_shard_wallets["order-123"] == WALLET
+    assert engine.order_in_flight is not timeout
+    if not timeout:
+        assert coord._order_shard_wallets["order-123"] == WALLET
     last = fill.model_copy(update={"trade_id": "last", "size": 0.5})
     await coord._dispatch_order_event(fill_topic, last.publish_to(fill_topic))
+    if not timeout:
+        _finish_fill_review(engine)
     assert not engine.order_in_flight
     assert engine.booked_by_order["order-123"] == Decimal("0.50")
+
+
+@pytest.mark.parametrize("prebooked", [False, True])
+def test_review_blocks_sizing_until_first_deadline(
+    monkeypatch: pytest.MonkeyPatch, prebooked: bool
+) -> None:
+    """Keep the original guard while a partial terminal is still under review.
+
+    Given: A quarter unit books before or after a positive cancellation,
+    When: A higher report arrives near the end of the review interval,
+    Then: There is no admission gap and the first 420-second deadline still releases.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    fill = _make_fill(last_size=0.25, size=0.25, status="partial")
+    if prebooked:
+        assert engine.apply_fill(fill)
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    if not prebooked:
+        now = 200.0
+        assert engine.apply_fill(fill)
+    now += 59
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    assert engine.hold_terminal_fill("order-123", 0.5)
+    now = 519.0
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight
+    now = 520.0
+    engine._check_in_flight_timeout()
+    assert not engine.order_in_flight
+    assert not engine.hold_terminal_fill("order-123", 0.75)
+
+
+@pytest.mark.parametrize("booked_at", [200.0, 510.0])
+def test_review_release_preserves_budget_for_late_report(
+    monkeypatch: pytest.MonkeyPatch, booked_at: float
+) -> None:
+    """Preserve elapsed time across review release and subsequent reactivation.
+
+    Given: A quarter-unit gap closes before the deadline,
+    When: A duplicate then a larger cumulative arrive after booking,
+    Then: Review lasts at most sixty seconds and reactivation uses only the remaining budget.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    now = booked_at
+    assert engine.apply_fill(_make_fill(last_size=0.25, size=0.25, status="partial"))
+    now = min(booked_at + 60, 520.0) - 1
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight
+    engine._released_terminal_starts.update((str(index), 0.0) for index in range(10_000))
+    now += 1
+    engine._check_in_flight_timeout()
+    assert len(engine._released_terminal_starts) == 10_000
+    assert "0" not in engine._released_terminal_starts
+    assert not engine.order_in_flight
+    assert engine.hold_terminal_fill("order-123", 0.5) is (now < 520.0)
+    now = 520.0
+    engine._check_in_flight_timeout()
+    assert not engine.order_in_flight

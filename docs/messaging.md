@@ -1505,8 +1505,12 @@ stream starts, it restores confirmed terminals from durable events.
 Recovery converts stored order types, including `stop` and `stop_limit`,
 to their venue equivalents before registering the order. A malformed
 terminal is logged separately so the remaining orders can recover.
-Periodic inventory reads never register orders or replay fills. Inventory
-absence alone cannot establish terminal status.
+If the startup query fails, Futures retries it on the next inventory cycle.
+After a successful query, only failed startup identities still present in
+the latest active rows qualify for another attempt. The executor holds the
+order's fill lock across replay and terminal handling. A failed replay
+removes its own registration. A settled order leaves the retry set.
+Inventory absence alone cannot establish terminal status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
@@ -1525,14 +1529,20 @@ The executor uses the highest quantity reported by REST or the stream.
 Kraken Futures reads back the order when a cancel reply lacks order details.
 If that read fails, the executor follows the ambiguous-cancel path.
 The 60-second submission timeout leaves the dispatch shard and full wallet
-available to identify the owner of a resting order. A later terminal blocks
-that engine from sizing new orders until it books the reported quantity.
-Booking the missing fill or reaching the 420-second timeout releases the
-guard. A zero, missing or already booked quantity adds no delay, including
-on trader restart. After release the trader remembers the shard, wallet
-and reported quantity for up to 420 seconds in its bounded retired-order
-index. Late fills still reach the owner. Only a higher cumulative can
-start another hold.
+available to identify the owner of a resting order. A positive terminal
+blocks sizing until the engine books the reported quantity and reviews it
+for 60 seconds. If the quantity is already booked, review begins immediately.
+The event carries no source count, so the trader also waits this interval
+when both sources have already reported. A zero or missing quantity alone
+does not start a sizing guard.
+
+The first positive report starts a single 420-second budget per order in
+each process. Booking, review and any subsequent increase share that budget.
+For example, a fill booked after 410 seconds leaves ten seconds for review.
+A duplicate does not extend review. After release, the trader remembers
+the shard, wallet and reported quantity for up to 420 seconds in its bounded
+retired-order index. Late fills still reach the owner. A higher cumulative
+can block sizing again only for the time left in the original budget.
 
 When only one source has reported, the executor keeps the order active
 for review for 60 seconds after the reported amount is booked. For a
@@ -1542,8 +1552,7 @@ closing the row, even if its first poll comes after the interval. This
 preserves the original fill watermarks for a higher report or missed trade.
 If the database update fails, the review stays due and reconciliation
 retries the update even when the venue can no longer return the order.
-During review the trader can size new orders before a previously unknown
-fill is reported. Reconciliation retries a failed terminal notification
+Reconciliation retries a failed terminal notification
 with the highest reported quantity while the fill gap is still open.
 
 The executor keeps the row active for late stream fills and reconciliation.
@@ -1556,7 +1565,10 @@ evidence. Duplicate reports and deferred corrections do not reset the
 deadline. A fill already waiting on the order lock when cleanup wins
 uses the original order's published quantity and fees to book only the
 missing delta. The updated row keeps its terminal status. A higher
-terminal quantity waiting on the same lock is recorded for recovery.
+terminal quantity waiting on the same lock restores the route, reopens
+the row for any missing fill and publishes the new target. If the budget
+has expired, the executor makes one final venue read on reconciliation
+without restarting the trader's guard.
 Both handlers discard stale work if another order has taken the client ID.
 
 An untracked cancel or an id-less fill discarded as a duplicate can leave

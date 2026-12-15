@@ -58,6 +58,7 @@ from snapper.core.partitioning import compute_shard_key
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
+from snapper.core.types import TERMINAL_REVIEW_SECONDS
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatusEnum
@@ -93,6 +94,7 @@ class _PendingIntent:
     since: float
     unknown: bool = False
     terminal_quantity: float | None = None
+    review_until: float | None = None
 
 
 @dataclass(frozen=True)
@@ -432,6 +434,15 @@ class TradingEngineService:
         )
 
     @cached_property
+    def _released_terminal_starts(self) -> OrderedDict[str, float]:
+        """Retain the original time budget across release and stronger reports.
+
+        Returns:
+            First guard start times for the most recent ten thousand terminal orders.
+        """
+        return OrderedDict()
+
+    @cached_property
     def pending_intents(self) -> dict[str, _PendingIntent]:
         """Keep independent guards when restart finds several orders on one engine.
 
@@ -523,6 +534,9 @@ class TradingEngineService:
         """Expire each guard independently, preserving unknown submissions."""
         now = time.monotonic()
         for client_id, intent in tuple(self.pending_intents.items()):
+            if intent.review_until is not None and now >= intent.review_until:
+                self.clear_pending_intent(client_id)
+                continue
             elapsed = now - intent.since
             quantity = intent.terminal_quantity
             timeout = self.IN_FLIGHT_TIMEOUT if quantity is None else self.TERMINAL_FILL_TIMEOUT
@@ -670,53 +684,64 @@ class TradingEngineService:
             self.booked_by_order.popitem(last=False)
 
     def _settle_pending_fill(self, fill: ExecutionData, intent: _PendingIntent) -> None:
-        """Clear the guard once the order is complete or its terminal quantity is booked."""
-        quantity = intent.terminal_quantity
-        if quantity is None:
-            complete = fill.status == FillStatusEnum.FILLED
-        else:
-            booked = self.booked_by_order.get(fill.client_order_id, Decimal(0))
-            complete = covers_fill_quantity(float(booked), quantity)
-        if complete:
-            self.clear_pending_intent(fill.client_order_id)
+        """Review a booked terminal before allowing sizing against the new position."""
+        if intent.terminal_quantity is None:
+            if fill.status == FillStatusEnum.FILLED:
+                self.clear_pending_intent(fill.client_order_id)
+            return
+        self._review_terminal_fill(fill.client_order_id, intent)
+
+    def _review_terminal_fill(self, client_id: str, intent: _PendingIntent) -> None:
+        """Review each covered target once, within the original recovery budget."""
+        booked = float(self.booked_by_order.get(client_id, Decimal(0)))
+        if not covers_fill_quantity(booked, intent.terminal_quantity or 0.0):
+            intent.review_until = None
+        elif intent.review_until is None:
+            intent.review_until = min(
+                time.monotonic() + TERMINAL_REVIEW_SECONDS,
+                intent.since + self.TERMINAL_FILL_TIMEOUT,
+            )
 
     def hold_terminal_fill(self, client_order_id: str, reported_quantity: float | None) -> bool:
-        """Hold this order's guard and route while its venue-reported fill is unbooked.
+        """Hold positive terminal reports through booking and a bounded review.
 
-        The caller verifies ownership before handing us a terminal. A resting
-        order can outlive its submission guard, so recreate it for a gap.
-        The seven-minute window gives the executor's minute reconciliation
-        loop room to exhaust its five fee-source deferrals and publish a
-        correction. Duplicate terminals preserve the first deadline.
+        A resting order can outlive its submission guard. The coordinator
+        verifies ownership before handing us a terminal. The wire carries
+        no source count, so even a covered positive report gets one review
+        interval. A stronger target can use only the remaining time.
 
         Args:
             client_order_id: Terminal order's client id.
             reported_quantity: Gross terminal quantity in venue units, when known.
 
         Returns:
-            Whether the matching order still needs to book a terminal fill.
+            Whether the guard still protects an unbooked or provisional quantity.
         """
         intent = self.pending_intents.get(client_order_id)
         previous = intent.terminal_quantity if intent is not None else None
         quantity = max(previous or 0.0, reported_quantity or 0.0)
-        booked = self.booked_by_order.get(client_order_id, Decimal(0))
-        if covers_fill_quantity(float(booked), quantity):
+        if not is_positive_finite(quantity):
+            return False
+        now = time.monotonic()
+        since = self._released_terminal_starts.get(client_order_id, now)
+        if now - since >= self.TERMINAL_FILL_TIMEOUT:
             return False
         if intent is None:
             self.track_pending_intent(client_order_id)
             intent = self.pending_intents[client_order_id]
         if previous is None:
-            intent.since = time.monotonic()
+            intent.since = since
             logger.warning(
-                "Holding signal admission for terminal order {} on {} until its fill is booked "
+                "Holding signal admission for terminal order {} on {} through fill review "
                 "(booked {}, venue reported {})",
                 client_order_id,
                 self.instrument,
-                booked,
+                self.booked_by_order.get(client_order_id, Decimal(0)),
                 quantity,
             )
         intent.terminal_quantity = quantity
         intent.unknown = False
+        self._review_terminal_fill(client_order_id, intent)
         return True
 
     def clear_pending_intent(self, client_order_id: str) -> bool:
@@ -736,8 +761,12 @@ class TradingEngineService:
             return False
         self.order_in_flight = bool(self.pending_intents)
         self._notify_pending_change(client_order_id, None)
-        if intent.terminal_quantity is not None and self.terminal_fill_release_listener is not None:
-            self.terminal_fill_release_listener(client_order_id, intent.terminal_quantity)
+        if intent.terminal_quantity is not None:
+            self._released_terminal_starts[client_order_id] = intent.since
+            if len(self._released_terminal_starts) > 10_000:
+                self._released_terminal_starts.popitem(last=False)
+            if self.terminal_fill_release_listener is not None:
+                self.terminal_fill_release_listener(client_order_id, intent.terminal_quantity)
         return True
 
     def rearm_pending_intent(self, client_order_id: str) -> bool:
