@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Final
 from uuid import UUID
 
@@ -33,12 +34,13 @@ from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import PositionProduct
+from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data.live_wallet_store import unconfirmed_releases
+from snapper.data.live_wallet_store import operator_releases
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
@@ -388,7 +390,7 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     because the position may not show them yet. An exit larger than the rest
     is deferred until the reservation closes. An operator close counts only
     once two complete snapshots after it agree, see
-    :func:`snapper.data.live_wallet_store.unconfirmed_releases`. An order
+    :func:`unconfirmed_releases`. An order
     stored without a wallet reservation predates the wallet and claims while
     it works.
 
@@ -411,7 +413,17 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
         LiveWalletReservationFact.fact == "closed",
     )
     reserved = select(LiveWalletReservation.client_id).where(*owned).exists()
-    query = select(TradeCommand.client_order_id, TradeCommand.instrument, TradeCommand.quantity)
+    started = aliased(LiveWalletReservationFact)
+    query = select(
+        TradeCommand.client_order_id, TradeCommand.instrument, TradeCommand.quantity, started.detail
+    ).outerjoin(
+        started,
+        and_(
+            started.wallet_id == cast(TradeCommand.wallet_public_id, String),
+            started.client_id == TradeCommand.client_order_id,
+            started.fact == "started",
+        ),
+    )
     query = query.where(
         *_open_intents(scope, session.get_bind().dialect.name),
         or_(
@@ -422,8 +434,10 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     if scope.exclude_client_order_id:
         query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
     claims = {
-        str(client_id): Decimal(str(quantity))
-        for client_id, instrument, quantity in await session.execute(query)
+        str(client_id): (
+            Decimal(str(quantity)) if detail is None else wallet_decimal(detail["quantity"])
+        )
+        for client_id, instrument, quantity, detail in await session.execute(query)
         if native_base_asset(instrument) == base
     }
     for reservation in await unconfirmed_releases(session, wallet):
@@ -438,11 +452,40 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     return sum(claims.values(), Decimal(0))
 
 
+async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[WalletReservation]:
+    """Keep operator releases claimed until snapshots agree and evidence has no contradiction.
+
+    Args:
+        session: Caller-owned session.
+        wallet_id: Canonical public ID of the wallet.
+
+    Returns:
+        Released reservations that still claim their sent quantity.
+    """
+    releases = await operator_releases(session, wallet_id)
+    clients = [
+        item.client_id for item, confirmed in releases if confirmed and item.terminal is not None
+    ]
+    executions = await ended_executions(session, wallet_id, clients)
+    return [
+        item
+        for item, confirmed in releases
+        if not confirmed
+        or (
+            item.terminal is not None
+            and ended_evidence(
+                item.terminal, executions.get(item.client_id, OrderExecution(Decimal(0), None))
+            )
+            == "disagrees"
+        )
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class ContradictedOrder:
     """A Kraken order whose durable fill events contradict Kraken's report.
 
-    Its wallet reservation stays open, so it keeps its full claim.
+    Its wallet reservation keeps its full claim pending reconciliation.
 
     Attributes:
         wallet_public_id: Wallet that placed it.
@@ -460,7 +503,7 @@ class ContradictedOrder:
 
 
 async def contradicted_orders(session: AsyncSession) -> list[ContradictedOrder]:
-    """List every open wallet reservation whose durable fills contradict Kraken's report.
+    """List contradictory fills for open reservations and operator releases.
 
     Args:
         session: Caller-owned session.
@@ -477,6 +520,7 @@ async def contradicted_orders(session: AsyncSession) -> list[ContradictedOrder]:
                 closed.wallet_id == LiveWalletReservationFact.wallet_id,
                 closed.client_id == LiveWalletReservationFact.client_id,
                 closed.fact == "closed",
+                func.coalesce(closed.detail["basis"].as_string(), "") != "operator",
             ),
         )
         .order_by(LiveWalletReservationFact.recorded_at)
@@ -489,7 +533,7 @@ async def contradicted_orders(session: AsyncSession) -> list[ContradictedOrder]:
         ended |= {(wallet, client): execution for client, execution in found.items()}
     contradicted: list[ContradictedOrder] = []
     for fact in reported:
-        terminal = WalletTerminal(fact.recorded_at, wallet_decimal((fact.detail or {})["filled"]))
+        terminal = WalletTerminal(fact.recorded_at, _reported_quantity(fact))
         execution = ended.get((fact.wallet_id, fact.client_id), OrderExecution(Decimal(0), None))
         if ended_evidence(terminal, execution) == "disagrees":
             contradicted.append(
@@ -498,10 +542,22 @@ async def contradicted_orders(session: AsyncSession) -> list[ContradictedOrder]:
                     fact.client_id,
                     terminal.filled,
                     execution.cumulative,
-                    max(execution.executed, execution.floor),
+                    (
+                        max(execution.executed, execution.floor)
+                        if execution.executed.is_finite()
+                        else execution.executed
+                    ),
                 )
             )
     return contradicted
+
+
+def _reported_quantity(fact: LiveWalletReservationFact) -> Decimal:
+    """Preserve malformed terminal evidence as a contradiction that can be paged."""
+    try:
+        return Decimal(str((fact.detail or {}).get("filled")))
+    except InvalidOperation:
+        return Decimal("NaN")
 
 
 def _open_intents(scope: SiblingScope, dialect: str) -> tuple[ColumnElement[bool], ...]:
@@ -648,6 +704,9 @@ def _execution(events: Sequence[VenueEvent], step: Decimal | None = None) -> Ord
     with or without an id or a final status. The step is the instrument's
     quantity step, when the catalog knows it.
     """
+    invalid = _invalid_execution_quantity(events)
+    if invalid is not None:
+        return OrderExecution(invalid, None)
     executed = _executed(events)
     reported = [Decimal(str(e.cum_fill_size)) for e in events if _states_cumulative(e)]
     shown = [
@@ -660,6 +719,17 @@ def _execution(events: Sequence[VenueEvent], step: Decimal | None = None) -> Ord
     return OrderExecution(
         executed, max(reported) if reported else None, max(shown, default=executed), step
     )
+
+
+def _invalid_execution_quantity(events: Sequence[VenueEvent]) -> Decimal | None:
+    """Find invalid quantities before summing fills or comparing them on a lot step."""
+    for event in events:
+        for raw in (event.fill_size, event.cum_fill_size):
+            if raw is not None:
+                size = Decimal(str(raw))
+                if not size.is_finite() or size < 0:
+                    return size
+    return None
 
 
 def _live_order_filters() -> tuple[ColumnElement[bool], ...]:

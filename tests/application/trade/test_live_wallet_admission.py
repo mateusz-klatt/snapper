@@ -90,7 +90,6 @@ from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.data import live_wallet_store
-from snapper.data.live_halt_store import SETTLEMENT_WINDOW
 from snapper.data.live_wallet_fills import stalled_wallet_fills
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
@@ -989,11 +988,11 @@ async def test_report_is_validated_and_recorded_once(
 
 
 async def test_cancelled_order_without_fill_returns_its_capacity(wallet_case: WalletCase) -> None:
-    """Close an unfilled order after one confirming snapshot.
+    """Close an unfilled order after two agreeing snapshots.
 
     Given: An order cancelled with an explicit executed quantity of zero.
     When: The settlement delay has passed.
-    Then: One snapshot returns the capacity.
+    Then: A second agreeing snapshot returns the capacity.
     """
     await wallet_case.observation("0.8")
     txid = await wallet_case.place(wallet_case.request(0.2))
@@ -1002,6 +1001,9 @@ async def test_cancelled_order_without_fill_returns_its_capacity(wallet_case: Wa
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(wallet_case.request(0.01))
     await wallet_case.refresh_after(70)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(wallet_case.request(0.01))
+    await wallet_case.refresh_after(1)
     await wallet_case.require_room(0.2)
 
 
@@ -1009,8 +1011,8 @@ async def test_settlement_delay_is_configurable(wallet_case: WalletCase) -> None
     """Apply the operator's delay instead of the default.
 
     Given: A delay of 300 seconds and an expired order.
-    When: 200 and then 400 seconds have passed.
-    Then: Only the later snapshot returns the capacity.
+    When: Snapshots arrive 200, 400 and 401 seconds after the report.
+    Then: The two later snapshots can return the capacity.
     """
     await wallet_case.set_value("live_wallet_settlement_delay_seconds", "300")
     await wallet_case.observation("0")
@@ -1021,6 +1023,8 @@ async def test_settlement_delay_is_configurable(wallet_case: WalletCase) -> None
     await wallet_case.refresh_after(200)
     assert "closed" not in await wallet_case.facts(client_id)
     await wallet_case.refresh_after(200)
+    assert "closed" not in await wallet_case.facts(client_id)
+    await wallet_case.refresh_after(1)
     assert "closed" in await wallet_case.facts(client_id)
 
 
@@ -1052,8 +1056,8 @@ async def test_one_snapshot_pair_closes_one_filled_order(wallet_case: WalletCase
 
     Given: Three buys Kraken reports as filled and one as cancelled, while its balance stays stale.
     When: Snapshot after snapshot misses the same fills.
-    Then: The cancelled order needs no pair, and each filled one needs a pair of its own. The
-        oldest report goes first and no snapshot serves two of them.
+    Then: The cancelled order needs a pair, and each filled one needs a pair of its own.
+        The oldest filled report goes first and no snapshot serves two filled orders.
     """
     await wallet_case.observation("0")
     orders = [await wallet_case.place(wallet_case.request(0.2)) for _ in range(4)]
@@ -1072,7 +1076,7 @@ async def test_one_snapshot_pair_closes_one_filled_order(wallet_case: WalletCase
     for _ in range(6):
         await wallet_case.refresh_after(30)
         seen.append(await closed())
-    assert seen == [[3], [2, 3], [2, 3], [0, 2, 3], [0, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]
+    assert seen == [[], [2, 3], [2, 3], [0, 2, 3], [0, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]
 
 
 async def test_filled_order_that_does_not_close_is_paged_once(
@@ -1436,19 +1440,17 @@ async def test_second_exit_cannot_sell_more_than_is_held(
 
 
 @pytest.mark.parametrize("leverage", [None, 2])
-async def test_partly_filled_exit_claims_only_its_remaining_quantity(
+async def test_partly_filled_exit_claims_the_full_sent_quantity(
     wallet_case: WalletCase, leverage: int | None
 ) -> None:
-    """Cover a stop by the held quantity minus what a working exit may still sell.
+    """Hold back an exit that fits only if a working sibling's partial fill is deducted.
 
-    Given: A long of one and a resting exit of 0.6 that Kraken lists with 0.3
-        executed, while the next snapshot holds 0.7.
-    When: A stop of 0.4 and then a further exit of 0.01 reach the send boundary.
-    Then: The stop is sent. The further exit is uncovered, so it counts as new
-        exposure in a full wallet and is refused before any send.
+    Given: A working sale of 0.6, a partial fill of 0.3 and a held balance of 0.7.
+    When: Another sale of 0.4 reaches the send boundary.
+    Then: The new sale is refused because the sibling still claims the full 0.6.
     """
-    create = wallet_case.venue.create_order
     await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
     await wallet_case.observation("0" if leverage else "1", long="1" if leverage else "0")
     sibling = _margin(wallet_case.request(0.6, OrderSideEnum.SELL), leverage)
     txid = await wallet_case.place(sibling)
@@ -1456,26 +1458,28 @@ async def test_partly_filled_exit_claims_only_its_remaining_quantity(
     await wallet_case.observation("0" if leverage else "0.7", long="0.7" if leverage else "0")
     stop_exit = _margin(wallet_case.request(0.4, OrderSideEnum.SELL), leverage)
     await wallet_case.command(stop_exit)
-    await wallet_case.gate().submit(stop_exit)
-    assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
-    wallet_case.venue.accept(wallet_case.venue.sent())
-    sent = create.await_count
-    await wallet_case.observation("0" if leverage else "0.7", long="0.7" if leverage else "0")
-    oversell = _margin(wallet_case.request(0.01, OrderSideEnum.SELL), leverage)
-    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
-        await wallet_case.command(oversell)
-    assert create.await_count == sent
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        await wallet_case.gate().submit(stop_exit)
+    wallet_case.venue.create_order.assert_awaited_once()
 
 
 async def _record_executions(
-    wallet_case: WalletCase, client_id: str, fills: Sequence[str], cumulative: str | None
+    wallet_case: WalletCase,
+    client_id: str,
+    fills: Sequence[str],
+    cumulative: str | None,
+    *,
+    instrument: str = _PAIR,
 ) -> None:
     """Store the durable fill events and terminal event of one ended order.
 
     A fill written as ``0.3=E1`` carries the execution id ``E1``.
     """
     now = datetime.now(UTC)
-    rows = [("fill_observed", *fill.partition("=")[::2], None) for fill in fills]
+    rows: list[tuple[str, str | None, str, str | None]] = [
+        ("fill_observed", size, exec_id, None)
+        for size, _, exec_id in (fill.partition("=") for fill in fills)
+    ]
     rows.append(("order_terminal", None, "", cumulative))
     async with wallet_case.primary.session() as session:
         for event_type, size, exec_id, total in rows:
@@ -1483,9 +1487,9 @@ async def _record_executions(
                 VenueEvent(
                     exec_id=exec_id or None,
                     event_type=event_type,
-                    shard_key=f"kraken.{_PAIR}.live",
+                    shard_key=f"kraken.{instrument}.live",
                     exchange="kraken",
-                    instrument=_PAIR,
+                    instrument=instrument,
                     mode="live",
                     side="sell",
                     client_order_id=client_id,
@@ -1503,46 +1507,35 @@ async def _record_executions(
 
 @dataclass(frozen=True)
 class _EndedCase:
-    """Durable events, Kraken's report and the expected send outcome of one ended sibling."""
+    """Durable events, Kraken's report and whether settlement can close the reservation."""
 
     fills: tuple[str, ...]
     cumulative: str | None
     reported: str
-    settle: bool
-    admitted: bool
-    levels: frozenset[str] = frozenset()
+    closes: bool
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.3", settle=True, admitted=True),
-        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.3", settle=False, admitted=False),
-        _EndedCase(("0.3=E1",), None, "0.3", settle=True, admitted=True),
-        _EndedCase((), None, "0", settle=False, admitted=True),
-        _EndedCase(("0.2=E1",), "0.3", "0.3", True, False, frozenset({"WARNING"})),
-        _EndedCase(("0.15=E1", "0.15=E1"), "0.3", "0.3", True, False, frozenset({"WARNING"})),
-        _EndedCase(("0.15", "0.15"), "0.3", "0.3", True, False, frozenset({"WARNING"})),
-        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.25", True, False, frozenset({"ERROR"})),
-        _EndedCase((), "0.1", "0", False, False, frozenset({"ERROR"})),
+        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.3", True),
+        _EndedCase(("0.3=E1",), None, "0.3", True),
+        _EndedCase((), None, "0", True),
+        _EndedCase(("0.2=E1",), "0.3", "0.3", False),
+        _EndedCase(("0.15=E1", "0.15=E1"), "0.3", "0.3", False),
+        _EndedCase(("0.15", "0.15"), "0.3", "0.3", False),
+        _EndedCase(("0.1=E1", "0.2=E2"), "0.3", "0.25", False),
+        _EndedCase((), "0.1", "0", False),
     ],
 )
-async def test_ended_exit_claims_nothing_only_against_a_snapshot_that_includes_it(
+async def test_ended_exit_keeps_its_claim_until_its_reservation_closes(
     wallet_case: WalletCase, case: _EndedCase
 ) -> None:
-    """Release an ended sibling's claim only when balances must include its executions.
+    """Require both agreeing snapshots and accounted fills to release an ended exit.
 
-    Given: A long of one and an exit of 0.6 that Kraken reports cancelled after
-        an executed quantity, while the account holds 0.7.
-    When: A stop of 0.7 reaches the send boundary before or after the
-        settlement delay, on a snapshot that moved, so the reservation is
-        settled but not closed, with durable events that account for Kraken's
-        report, are missing, short, redelivered or id-less, or disagree.
-    Then: A sibling that executed nothing frees its claim at once. One that
-        executed frees it only when settled and its identified fills account
-        for Kraken's report, because Kraken's balance can trail its
-        executions. Fills still owed are a warning at first, a disagreement
-        with Kraken's report an error.
+    Given: An ended sibling and durable fills that may or may not account for its report.
+    When: An exit is attempted before and after the wallet takes an agreeing snapshot pair.
+    Then: Only the combination of agreeing snapshots and accounted fills releases the claim.
     """
     await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
     await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
@@ -1554,39 +1547,21 @@ async def test_ended_exit_claims_nothing_only_against_a_snapshot_that_includes_i
     await _record_executions(wallet_case, sibling.client_order_id, case.fills, case.cumulative)
     stop_exit = wallet_case.request(0.7, OrderSideEnum.SELL)
     await wallet_case.command(stop_exit)
-    if case.settle:
-        await wallet_case.refresh_after(120)
-        assert "settled" in await wallet_case.facts(sibling.client_order_id)
-        wallet_case.venue.balances = {"XXBT": "0.71", "ZEUR": "500"}
-    assert await _send_levels(wallet_case, stop_exit, case.admitted) == case.levels
-    sent = wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
-    assert sent is case.admitted
-
-
-async def test_unaccounted_total_escalates_after_the_settlement_window(
-    wallet_case: WalletCase,
-) -> None:
-    """Warn about a terminal that arrived before its fills, and alert if the gap stays.
-
-    Given: An ended exit whose venue total of 0.3 exceeds its one fill of 0.2.
-    When: A stop is sent at once, and again after the settlement window.
-    Then: The first is refused with a warning. Later the report has settled, so
-        the stop fits beside its stated executed quantity, and the gap that is
-        still there is logged as an error.
-    """
-    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
-    await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
-    await wallet_case.observation("1")
-    sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
-    txid = await wallet_case.place(sibling)
-    wallet_case.venue.finish(txid, "0.3", "canceled", record=False)
-    await wallet_case.observation("0.7")
-    await _record_executions(wallet_case, sibling.client_order_id, ("0.2=E1",), "0.3")
-    stop_exit = wallet_case.request(0.4, OrderSideEnum.SELL)
-    await wallet_case.command(stop_exit)
-    assert await _send_levels(wallet_case, stop_exit, False) == {"WARNING"}
-    _Clock.offset += SETTLEMENT_WINDOW
-    assert await _send_levels(wallet_case, stop_exit, True) == {"ERROR"}
+    await wallet_case.refresh_after(120)
+    assert "closed" not in await wallet_case.facts(sibling.client_order_id)
+    wallet_case.venue.balances["XXBT"] = "0.71"
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        await wallet_case.gate().submit(stop_exit)
+    await wallet_case.refresh_after(120)
+    facts = await wallet_case.facts(sibling.client_order_id)
+    assert ("closed" in facts) is case.closes
+    if case.closes:
+        await wallet_case.gate().submit(stop_exit)
+        assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
+    else:
+        assert "settled" not in facts
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+            await wallet_case.gate().submit(stop_exit)
 
 
 async def test_id_less_fill_contradicting_a_zero_total_keeps_the_claim(
@@ -1598,8 +1573,7 @@ async def test_id_less_fill_contradicting_a_zero_total_keeps_the_claim(
         fill of 0.3 and was then reported cancelled with nothing executed.
     When: Two BTC-EUR sales of 0.5 are sent against an unchanged balance.
     Then: The first fits beside the BTC-USD sale, which still claims its 0.5.
-        The second would sell the same BTC again and is refused. Both log the
-        contradiction as an error.
+        The second would sell the same BTC again and is refused.
     """
     await _add_pair(wallet_case, "BTC", "USD", 100.0)
     _fx(monkeypatch, wallet_case, 0.8)
@@ -1616,10 +1590,11 @@ async def test_id_less_fill_contradicting_a_zero_total_keeps_the_claim(
     assert "closed" not in await wallet_case.facts(sibling.client_order_id)
     part = wallet_case.request(0.5, OrderSideEnum.SELL)
     await wallet_case.command(part)
-    assert await _send_levels(wallet_case, part, True) == {"ERROR"}
+    await wallet_case.gate().submit(part)
     rest = wallet_case.request(0.5, OrderSideEnum.SELL)
     await wallet_case.command(rest)
-    assert await _send_levels(wallet_case, rest, False) == {"ERROR"}
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        await wallet_case.gate().submit(rest)
 
 
 async def test_agreeing_balances_do_not_close_a_fill_the_events_disagree_with(
@@ -1646,31 +1621,7 @@ async def test_agreeing_balances_do_not_close_a_fill_the_events_disagree_with(
     finally:
         logger.remove(sink)
     assert "closed" not in await wallet_case.facts(sibling.client_order_id)
-    assert any("stays reserved" in error and "disagrees" in error for error in errors)
-
-
-async def _send_levels(
-    wallet_case: WalletCase, request: ExchangeOrderRequest, admitted: bool
-) -> set[str]:
-    """Send an order and return the levels of the unaccounted fill messages."""
-    levels: set[str] = set()
-
-    def keep(message: str) -> None:
-        """Remember the level of an unaccounted fill message."""
-        level, _, text = message.partition("|")
-        if "unaccounted" in text:
-            levels.add(level)
-
-    sink = logger.add(keep, level="WARNING", format="{level.name}|{message}")
-    try:
-        if admitted:
-            await wallet_case.gate().submit(request)
-        else:
-            with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
-                await wallet_case.gate().submit(request)
-    finally:
-        logger.remove(sink)
-    return levels
+    assert any("stays fully reserved" in error and "disagrees" in error for error in errors)
 
 
 async def test_short_cover_uses_each_unit_once(wallet_case: WalletCase) -> None:
@@ -1840,6 +1791,7 @@ async def test_existing_duplicate_wallet_is_refused_until_the_first_retires(
     wallet_case.venue.finish(txid, "0", "canceled")
     await wallet_case.refresh_after(1)
     await wallet_case.refresh_after(70)
+    await wallet_case.refresh_after(1)
     await credential_until(datetime.now(UTC))
     await twin.gate().refresh()
     assert await twin.command(twin.request(0.1))
@@ -2517,7 +2469,7 @@ async def test_low_limit_is_budgeted_at_the_mark_of_its_position(wallet_case: Wa
             await wallet_case.command(order)
 
 
-async def _add_pair(wallet_case: WalletCase, base: str, quote: str, close: float) -> None:
+async def _add_pair(wallet_case: WalletCase, base: str, quote: str, close: float) -> str:
     """Add one Kraken pair with a fresh mark, beside BTC-EUR."""
     now = datetime.now(UTC)
     clock = {"session_id": str(uuid7()), "sequence_id": 1, "timestamp": now}
@@ -2550,6 +2502,7 @@ async def _add_pair(wallet_case: WalletCase, base: str, quote: str, close: float
             )
         )
         await session.commit()
+    return instrument_id
 
 
 def _fx(monkeypatch: pytest.MonkeyPatch, wallet_case: WalletCase, rate: float) -> None:
@@ -3715,11 +3668,18 @@ async def _store_cash_position(wallet_case: WalletCase, quantity: float) -> None
 async def _store_opening(wallet_case: WalletCase, opening: TradeCommand, fill: VenueEvent) -> None:
     """Store the position and watermark from the opening fill."""
     projection = await _book_wallet_fill(wallet_case, opening, fill)
+    await _store_projection(wallet_case, wallet_case.instrument_id, projection)
+
+
+async def _store_projection(
+    wallet_case: WalletCase, instrument_id: str, projection: FillProjection
+) -> None:
+    """Store the trader's booked position and venue event watermark for one pair."""
     async with wallet_case.primary.session() as session:
         session.add(
             Position(
                 wallet_public_id=wallet_case.credential.wallet_public_id,
-                instrument_public_id=wallet_case.instrument_id,
+                instrument_public_id=instrument_id,
                 mode="live",
                 quantity=projection["position_qty"],
                 realized_pnl=0,
@@ -3823,16 +3783,14 @@ async def test_inventory_identity_from_wallet_acceptance(wallet_case: WalletCase
     client.cancel_order.assert_awaited_once_with("unknown", _PAIR)
 
 
-async def test_reservation_releases_a_settled_sibling_its_snapshot_includes(
+async def test_exit_reservation_waits_for_a_settled_sibling_to_close(
     wallet_case: WalletCase,
 ) -> None:
-    """Size an exit at reservation against the time of the snapshot it reads.
+    """Keep the cap in force until the sibling's reservation closes.
 
-    Given: A full wallet whose sibling sale of 0.6 executed 0.3, with a
-        matching identified fill, and settled on a snapshot that shows 0.7.
-    When: An exit of the remaining 0.7 is reserved.
-    Then: The snapshot already includes the sibling's execution, so the exit
-        is covered and the exposure cap does not apply.
+    Given: A full wallet with a sibling that has settled after its first snapshot.
+    When: Another sale asks for a reservation before and after its sibling closes.
+    Then: Only the second attempt is a covered exit that can exceed the exposure cap.
     """
     await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
     await wallet_case.observation("1")
@@ -3845,37 +3803,100 @@ async def test_reservation_releases_a_settled_sibling_its_snapshot_includes(
     assert {"terminal", "settled"} <= await wallet_case.facts(sibling.client_order_id)
     assert "closed" not in await wallet_case.facts(sibling.client_order_id)
     await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "50")
-    assert await wallet_case.command(wallet_case.request(0.7, OrderSideEnum.SELL))
+    exit_order = wallet_case.request(0.7, OrderSideEnum.SELL)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(exit_order)
+    await wallet_case.refresh_after(120)
+    assert await wallet_case.command(exit_order)
 
 
-async def test_latched_exit_behind_an_unsettled_sibling_is_deferred(
+@pytest.mark.parametrize("reported", ["0.1", "0.6"], ids=["contradiction", "agreement"])
+async def test_cross_pair_exit_defers_then_retries_on_settlement(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reported: str
+) -> None:
+    """Keep a BTC-USD sale's full claim against a BTC-EUR reduction until closure.
+
+    Given: One BTC held and a BTC-USD sale of 0.6 booked at 0.6, with a matching
+        or contradictory Kraken total.
+    When: A BTC-EUR stop of 0.9 is sent under the latch, then retried.
+    Then: Both cases defer initially. Only agreeing settlement lets the same stop send.
+    """
+    usd_instrument = await _add_pair(wallet_case, "BTC", "USD", 100.0)
+    _fx(monkeypatch, wallet_case, 0.8)
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
+    await wallet_case.observation("1.0")
+    await _store_cash_position(wallet_case, 1.0)
+    sibling = replace(wallet_case.request(0.6, OrderSideEnum.SELL), symbol="BTC-USD")
+    txid = await wallet_case.place(sibling)
+    wallet_case.venue.finish(txid, reported, "canceled", record=False)
+    await _record_executions(
+        wallet_case, sibling.client_order_id, ("0.6=E1",), None, instrument="BTC-USD"
+    )
+    events = await wallet_case.primary.get_venue_events_after("kraken.BTC-USD.live", 0)
+    projection = TradeService().project_fill_state_from_events(events)
+    assert projection["position_qty"] == pytest.approx(-0.6)
+    await _store_projection(wallet_case, usd_instrument, projection)
+    await wallet_case.refresh_after(1)
+    if reported == "0.6":
+        wallet_case.venue.balances["XXBT"] = "0.95"
+    await wallet_case.refresh_after(120)
+    wallet_case.venue.balances["XXBT"] = "1.0"
+    stop_exit = wallet_case.request(0.9, OrderSideEnum.SELL)
+    command_id = await wallet_case.command(stop_exit)
+    await _stop(wallet_case.rival)
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+        await wallet_case.gate().submit(stop_exit)
+    assert await wallet_case.facts(stop_exit.client_order_id) == set()
+    wallet_case.venue.create_order.assert_awaited_once()
+    await wallet_case.refresh_after(120)
+    if reported == "0.1":
+        assert "settled" not in await wallet_case.facts(sibling.client_order_id)
+        async with wallet_case.primary.live_wallet_writer(sibling.wallet_public_id) as session:
+            await wallet_case.gate().release(session, sibling.client_order_id)
+            await session.commit()
+        assert "closed" in await wallet_case.facts(sibling.client_order_id)
+        await wallet_case.refresh_after(1)
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+            await wallet_case.gate().submit(stop_exit)
+    else:
+        assert "closed" in await wallet_case.facts(sibling.client_order_id)
+        await wallet_case.gate().submit(stop_exit)
+        assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
+    async with wallet_case.primary.session() as session:
+        status = await session.scalar(
+            select(TradeCommand.status).where(TradeCommand.public_id == command_id)
+        )
+    assert status == "created"
+
+
+async def test_operator_close_keeps_exit_deferred_until_snapshots_agree(
     wallet_case: WalletCase,
 ) -> None:
-    """Defer an exit that the holding covers but an unsettled sibling still claims.
+    """Hold an exit through an operator close and two disagreeing account reads.
 
-    Given: A latched wallet holding one, and a resting sibling sale of 0.6
-        that the halt proof already treats as ended without execution.
-    When: A stop of 0.6 is sent.
-    Then: The wallet still counts the resting sibling, so the stop does not
-        fit beside it, and it is deferred as an unproven reduction.
+    Given: A BTC sale with an operator close and a latched halt.
+    When: The exit retries as the account reads first disagree and then agree.
+    Then: The exit is deferred until the reads agree, then it sends.
     """
-    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
     await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
     await wallet_case.observation("1")
     await _store_cash_position(wallet_case, 1)
     sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
-    await wallet_case.place(sibling)
-    async with wallet_case.primary.session() as session:
-        await session.execute(
-            update(TradeCommand)
-            .where(TradeCommand.client_order_id == sibling.client_order_id)
-            .values(status="cancelled")
-        )
-        await session.commit()
-    await _record_executions(wallet_case, sibling.client_order_id, (), "0")
-    await _stop(wallet_case.rival)
-    stop_exit = wallet_case.request(0.6, OrderSideEnum.SELL)
+    txid = await wallet_case.place(sibling)
+    del wallet_case.venue.open[txid]
+    stop_exit = wallet_case.request(0.9, OrderSideEnum.SELL)
     await wallet_case.command(stop_exit)
+    await _stop(wallet_case.rival)
+    _Clock.offset += timedelta(seconds=120)
+    async with wallet_case.primary.live_wallet_writer(sibling.wallet_public_id) as session:
+        await wallet_case.gate().release(session, sibling.client_order_id)
+        await session.commit()
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
         await wallet_case.gate().submit(stop_exit)
-    wallet_case.venue.create_order.assert_awaited_once()
+    wallet_case.venue.balances["XXBT"] = "0.95"
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+        await wallet_case.gate().submit(stop_exit)
+    await wallet_case.gate().submit(stop_exit)
+    assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id

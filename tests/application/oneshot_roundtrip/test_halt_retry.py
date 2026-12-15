@@ -157,14 +157,31 @@ async def _seed_sibling_sell(repo: SQLAlchemyRepository, client_id: str) -> None
                 timestamp=now,
             )
         )
+        session.add(
+            LiveWalletReservation(wallet_id=WALLET, client_id=client_id, intent={}, upper_eur="1")
+        )
+        await session.flush()
+        session.add(
+            LiveWalletReservationFact(
+                wallet_id=WALLET,
+                client_id=client_id,
+                fact="started",
+                recorded_at=now,
+                detail={
+                    "quantity": str(QUANTITY),
+                    "account_id": "account",
+                    "deadline": now.isoformat(),
+                },
+            )
+        )
         await session.commit()
 
 
 async def _cancel_sibling(repo: SQLAlchemyRepository, client_id: str) -> None:
     """End the sibling sell as Kraken reports a cancel that executed nothing.
 
-    Its wallet reservation records the report of nothing executed and closes,
-    which proves the cancel's total although no venue event states it.
+    Store the close fact produced by wallet reconciliation after confirming
+    the zero-fill report with an agreeing snapshot pair.
     """
     now = datetime.now(UTC)
     async with repo.session() as session:
@@ -173,10 +190,6 @@ async def _cancel_sibling(repo: SQLAlchemyRepository, client_id: str) -> None:
             .where(TradeCommand.client_order_id == client_id)
             .values(status="cancelled", timestamp=now - timedelta(hours=1))
         )
-        session.add(
-            LiveWalletReservation(wallet_id=WALLET, client_id=client_id, intent={}, upper_eur="1")
-        )
-        await session.flush()
         for fact, detail in (("terminal", {"filled": "0"}), ("closed", {"basis": "snapshot"})):
             session.add(
                 LiveWalletReservationFact(

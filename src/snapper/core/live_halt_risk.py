@@ -110,8 +110,8 @@ class ReductionEvidence:
         position: Signed position in base units.
         product: Product that holds the whole position, or None when its
             fills are mixed or cannot be attributed.
-        committed_same_side: Quantity of every other order on the same side
-            that is working, or that ended with fills not yet in the position.
+        committed_same_side: Full claimed quantity of other active siblings
+            on the same side and base asset.
     """
 
     position: Decimal

@@ -141,6 +141,7 @@ def build_contradicted_order_alert_row(
     Returns:
         The alert row for the normal persistence and delivery path.
     """
+    cumulative = "" if order.stated is None else f" The recorded cumulative is {order.stated}."
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -151,7 +152,8 @@ def build_contradicted_order_alert_row(
         title="Live halt exits held back",
         body=(
             f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
-            f"but its fill events show {order.shown}. It keeps its full claim, and exits "
+            f"but its fill events show {order.shown}.{cumulative} "
+            "It keeps its full claim, and exits "
             "of its asset larger than the rest wait until the record is reconciled."
         ),
         payload={
@@ -162,6 +164,7 @@ def build_contradicted_order_alert_row(
             "reported": str(order.reported),
             "stated": None if order.stated is None else str(order.stated),
             "shown": str(order.shown),
+            "severity": "ERROR",
             "body_suppressed": False,
         },
         dedup_key=f"live_halt.{episode.episode_id}.contradicted.{order.client_order_id}",
@@ -323,11 +326,11 @@ class LiveHaltPagingScanner:
             for user, operator in sorted(recipients.items()):
                 await self._page(build_live_halt_alert_row(episode, user, operator), reference)
         if recipients:
-            for episode in episodes:
-                await self._page_protection(episode, recipients, reference)
             active = [episode for episode in episodes if episode.active]
             if active:
                 await self._page_contradicted(active[-1], recipients, reference)
+            for episode in episodes:
+                await self._page_protection(episode, recipients, reference)
 
     async def _page_contradicted(
         self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime

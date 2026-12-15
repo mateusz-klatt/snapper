@@ -25,10 +25,12 @@ from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
-from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
@@ -391,46 +393,74 @@ async def test_loop_survives_a_failed_scan(
     assert scanner._loop_task is None
 
 
-async def test_ended_order_without_evidence_is_paged_at_once(
-    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("reported", "shown"), [("0.1", "0.6"), ("NaN", "0.6"), ("0.1", "Infinity")]
+)
+async def test_contradiction_pages_only_wallet_owners_and_resetters(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, reported: str, shown: str
 ) -> None:
-    """Page each order whose missing evidence holds back exits, as soon as the stop applies.
+    """Page contradictory evidence immediately and keep it within its wallet scope.
 
-    Given: A set latch, an ended sale whose only fill has no id, an ended
-        sale whose identified fill matches its stated total, and one whose
-        stated fill has not arrived yet.
-    When: The scanner runs twice.
-    Then: Every recipient gets one safety-critical page for the blocked sale,
-        naming its market, client id and reason. The settled sale is not
-        paged, and neither is the one whose evidence can still complete.
+    Given: A latched halt, a contradictory report and an order still awaiting its fills.
+    When: The scanner runs twice before the settlement delay.
+    Then: The affected wallet owner and the resetter each get one ERROR page.
     """
     emit = AsyncMock()
     scanner = _scanner(halt_repo, monkeypatch, emit)
+    recipients = _USERS | {"other-wallet-owner": "other-operator"}
+    monkeypatch.setattr(
+        live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=recipients)
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
     episode = await _latch(halt_repo)
     await add_rows(
         halt_repo,
-        halt_order("blocked", quantity=0.5, status="cancelled"),
-        halt_event("blocked", side="sell", size=0.5, exec_id=None),
-        halt_event("blocked", side="sell", event_type="order_terminal", total=0.5),
-        halt_order("settled", quantity=0.5, status="filled"),
-        halt_event("settled", side="sell", size=0.5, total=0.5),
-        halt_order("owed", quantity=0.5, status="cancelled"),
-        halt_event("owed", side="sell", event_type="order_terminal", total=0.5),
+        halt_order("contradicted", quantity=0.6, status="cancelled"),
+        halt_event("contradicted", side="sell", size=float(shown)),
+        halt_order("awaiting-fills", quantity=0.6, status="cancelled"),
     )
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        for client, filled in (("contradicted", reported), ("awaiting-fills", "0.6")):
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=HALT_WALLET, client_id=client, intent={}, upper_eur="60"
+                )
+            )
+            await session.flush()
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=client,
+                    fact="terminal",
+                    recorded_at=now,
+                    detail={"filled": filled},
+                )
+            )
+        await session.commit()
     await scanner.run_once()
     await scanner.run_once()
-    rows = [call.args[0] for call in emit.await_args_list]
-    blocked = [row for row in rows if row["dedup_key"] != f"live_halt.{episode}"]
-    assert [(r["user_public_id"], r["dedup_key"]) for r in blocked] == [
-        ("user-a", f"live_halt.{episode}.blocked.blocked"),
-        ("user-b", f"live_halt.{episode}.blocked.blocked"),
+    rows: list[AlertEventInsertRow] = [call.args[0] for call in emit.await_args_list]
+    assert {
+        row["user_public_id"] for row in rows if row["dedup_key"] == f"live_halt.{episode}"
+    } == (recipients.keys())
+    pages = [row for row in rows if row["dedup_key"] != f"live_halt.{episode}"]
+    assert [(row["user_public_id"], row["dedup_key"]) for row in pages] == [
+        ("user-a", f"live_halt.{episode}.contradicted.contradicted"),
+        ("user-b", f"live_halt.{episode}.contradicted.contradicted"),
     ]
-    payload = blocked[0]["payload"]
-    assert (payload["instrument"], payload["client_order_id"], payload["blocked_reason"]) == (
-        HALT_MARKET,
-        "blocked",
-        "fill without an id",
-    )
-    assert payload["claim"] == "0.5"
-    assert all(r["is_safety_critical"] is True and r["priority"] == "high" for r in blocked)
-    assert "kraken BTC-USD" in blocked[0]["body"]
+    for row in pages:
+        payload = row["payload"]
+        assert payload is not None
+        assert payload["live_wallet_public_id"] == HALT_WALLET
+        assert payload["client_order_id"] == "contradicted"
+        assert payload["reported"] == reported
+        assert payload["shown"] == shown
+        assert payload["severity"] == "ERROR"
+        assert row["is_safety_critical"] is True
+        assert row["priority"] == "high"

@@ -473,9 +473,7 @@ class WalletReservation:
         account = self.send.account_id
         if current.account_id != account or current.requested_at < earliest:
             return None
-        if not self.terminal.filled:
-            return "closed"
-        if not self.settled:
+        if self.terminal.filled and not self.settled:
             return "settled"
         if previous is None or previous.account_id != account or previous.requested_at < earliest:
             return None
@@ -567,6 +565,9 @@ def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
         ``disagrees`` when the stated cumulative or any fill row exceeds
         Kraken's report, else ``missing``, while fills are still owed.
     """
+    sizes = (terminal.filled, execution.executed, execution.cumulative, execution.floor)
+    if any(size is not None and (not size.is_finite() or size < 0) for size in sizes):
+        return "disagrees"
     step = execution.step
     reported = on_step(terminal.filled, step)
     stated = reported if execution.cumulative is None else on_step(execution.cumulative, step)

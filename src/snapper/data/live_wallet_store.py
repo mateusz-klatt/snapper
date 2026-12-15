@@ -417,20 +417,21 @@ def _kraken_credential(wallet_id: str) -> tuple[ColumnElement[bool], ...]:
     )
 
 
-async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[WalletReservation]:
-    """Load the reservations an operator closed that no agreeing snapshots confirm yet.
+async def operator_releases(
+    session: AsyncSession, wallet_id: str
+) -> list[tuple[WalletReservation, bool]]:
+    """Load operator-released reservations with their account snapshot confirmation.
 
-    An operator close ends a claim only once the last two complete snapshots
-    of one account were both requested after it and agree on the order's
-    position, see :meth:`snapper.core.live_wallet_risk.WalletEvidence.agrees`.
-    Until then the reservation still claims what it sent.
+    An operator close is confirmed only when the last two complete snapshots
+    of one account were both requested after the close and agree on the
+    order's position.
 
     Args:
         session: Caller-owned session.
         wallet_id: Canonical public ID of the wallet.
 
     Returns:
-        The released reservations that still claim.
+        Released reservations paired with whether their snapshots confirm the close.
     """
     closed = {
         fact.client_id: fact.recorded_at
@@ -438,9 +439,9 @@ async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[Wa
             select(LiveWalletReservationFact).where(
                 LiveWalletReservationFact.wallet_id == wallet_id,
                 LiveWalletReservationFact.fact == "closed",
+                LiveWalletReservationFact.detail["basis"].as_string() == "operator",
             )
         )
-        if (fact.detail or {}).get("basis") == "operator"
     }
     if not closed:
         return []
@@ -453,7 +454,7 @@ async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[Wa
     ):
         facts.setdefault(fact.client_id, {})[fact.fact] = fact
     pair = await _last_pair(session, wallet_id)
-    claiming: list[WalletReservation] = []
+    releases: list[tuple[WalletReservation, bool]] = []
     for row in await session.scalars(
         select(LiveWalletReservation).where(
             LiveWalletReservation.wallet_id == wallet_id,
@@ -462,13 +463,13 @@ async def unconfirmed_releases(session: AsyncSession, wallet_id: str) -> list[Wa
     ):
         reservation = _reservation(row, facts[row.client_id])
         at = closed[row.client_id]
-        if not (
+        confirmed = (
             pair is not None
             and min(snapshot.requested_at for snapshot in pair) > at
             and pair[0].evidence.agrees(pair[1].evidence, reservation.terms)
-        ):
-            claiming.append(reservation)
-    return claiming
+        )
+        releases.append((reservation, confirmed))
+    return releases
 
 
 async def _last_pair(

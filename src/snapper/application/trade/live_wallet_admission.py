@@ -45,8 +45,8 @@ from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import unconfirmed_releases
 from snapper.data.live_wallet_store import LiveWalletStore
-from snapper.data.live_wallet_store import unconfirmed_releases
 from snapper.data.models import LiveWalletReservation
 from snapper.data.repository import Repository
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -265,9 +265,8 @@ async def _require_exposure(
     database connection. An order is budgeted at the larger of its own price and
     the mark that will value the position it opens.
 
-    Coverage is decided on quantities alone, before any other order is valued.
-    An unsettled reservation, a full wallet or a missing mark on another pair
-    therefore cannot trap a position.
+    Coverage is decided from the holding and sibling claims before any other
+    order is valued. A covered exit skips valuation of unrelated exposure.
     """
     reads = repository.within(store.session)
     terms = request.terms

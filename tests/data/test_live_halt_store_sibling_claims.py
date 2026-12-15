@@ -14,6 +14,8 @@ import pytest
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletTerminal
+from snapper.core.live_wallet_risk import ended_evidence
 from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import SiblingScope
 from snapper.data.live_halt_store import committed_same_side_quantity
@@ -135,7 +137,7 @@ async def test_siblings_claim_their_full_quantity_across_pairs(
         reported filled with fills of 0.6 and that settled after one
         snapshot, a working ETH-USD sale and a working BTC-EUR buy.
     When: The BTC-EUR sale side is scanned.
-    Then: Both BTC sales claim their full quantity, 1.1, and the others
+    Then: Both BTC sales claim their full quantity, 1.6, and the others
         claim nothing.
     """
     buy = _order("buy", "BTC-EUR", "accepted", 3)
@@ -154,7 +156,7 @@ async def test_siblings_claim_their_full_quantity_across_pairs(
     await _reserve(
         halt_repo, "filled", _sell(HALT_MARKET, "0.6"), _Facts((_REPORTED, ("settled", None)))
     )
-    assert await _claim(halt_repo) == Decimal("1.1")
+    assert await _claim(halt_repo) == Decimal("1.6")
 
 
 @pytest.mark.parametrize(
@@ -208,6 +210,33 @@ async def test_reads_before_an_operator_close_do_not_confirm_it(
         _Facts((_REPORTED, ("closed", {"basis": "operator"}))),
     )
     assert await _claim(halt_repo) == Decimal("0.6")
+
+
+async def test_late_contradiction_retains_an_operator_released_claim(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep the full claim when late fill evidence contradicts an operator release.
+
+    Given: An operator close, two agreeing snapshots and a contradictory durable fill.
+    When: The sibling proof and contradiction scan read the order.
+    Then: The full claim stays in place and the order is listed for paging.
+    """
+    await add_rows(
+        halt_repo,
+        _order("operator", HALT_MARKET, "filled", 0.6),
+        halt_event("operator", side="sell", size=0.6),
+    )
+    await _reserve(
+        halt_repo,
+        "operator",
+        _sell(HALT_MARKET, "0.6"),
+        _Facts((("terminal", {"filled": "0.1"}), ("closed", {"basis": "operator"}))),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1))
+    assert await _claim(halt_repo) == Decimal("0.6")
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    assert [order.client_order_id for order in orders] == ["operator"]
 
 
 async def test_an_unreserved_order_claims_only_while_it_works(
@@ -278,7 +307,7 @@ async def test_contradicted_reservations_are_listed(halt_repo: SQLAlchemyReposit
         halt_repo,
         "closed",
         _sell(HALT_MARKET, "0.6"),
-        _Facts((("terminal", {"filled": "0.1"}), ("closed", {"basis": "operator"}))),
+        _Facts((("terminal", {"filled": "0.1"}), ("closed", {"basis": "snapshot"}))),
     )
     async with halt_repo.session() as session:
         listed = await contradicted_orders(session)
@@ -333,3 +362,26 @@ async def test_ended_evidence_carries_the_catalog_lot_step(
     async with halt_repo.session() as session:
         evidence = await ended_executions(session, HALT_WALLET, ["ended"])
     assert evidence["ended"].step == step
+
+
+async def test_durable_execution_does_not_round_away_a_split_fill_shortfall(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Compare the exact durable execution sum against the stated total.
+
+    Given: Two identified fills whose binary float sum rounds up to the stated total.
+    When: The store folds the fills and reconciliation compares the quantities.
+    Then: The stored cumulative is read from the final fill, and the shortfall is missing.
+    """
+    first = halt_event("split", side="sell", size=70000000.00000001, exec_id="E1")
+    last = halt_event(
+        "split", side="sell", size=70000000.00000001, total=140000000.00000003, exec_id="E2"
+    )
+    last.status = "filled"
+    await add_rows(halt_repo, first, last)
+    async with halt_repo.session() as session:
+        execution = (await ended_executions(session, HALT_WALLET, ["split"]))["split"]
+    terminal = WalletTerminal(datetime.now(UTC), Decimal("140000000.00000003"))
+    assert execution.executed == Decimal("140000000.00000002")
+    assert execution.cumulative == terminal.filled
+    assert ended_evidence(terminal, execution) == "missing"
