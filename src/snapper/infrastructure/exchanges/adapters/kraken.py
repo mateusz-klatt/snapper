@@ -339,6 +339,21 @@ def _optional_float(value: Any) -> float | None:
     return float(value) if value else None
 
 
+def _stated_float(value: Any) -> float | None:
+    """Convert a stated number to float, keeping an explicit zero.
+
+    Kraken states a cancel that executed nothing with a zero cumulative. That
+    zero is evidence and must not read as a missing value.
+
+    Args:
+        value: Numeric value or None.
+
+    Returns:
+        Float conversion of the value, or None only when it is absent.
+    """
+    return None if value is None else float(value)
+
+
 def _parse_execution_fees(
     schema: KrakenExecutionSchema, raw_fees: object
 ) -> list[ExecutionFeeBreakdown] | None:
@@ -427,7 +442,7 @@ def parse_kraken_execution(data: dict[str, Any]) -> ExecutionUpdate:
         order_type=_parse_order_type(schema.order_type),
         order_status=_parse_order_status(schema.order_status),
         timestamp=timestamp,
-        cum_qty=_optional_float(schema.cum_qty),
+        cum_qty=_stated_float(schema.cum_qty),
         cum_cost=_optional_float(schema.cum_cost),
         order_userref=schema.order_userref,
         exec_id=schema.exec_id,

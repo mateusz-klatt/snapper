@@ -731,12 +731,37 @@ An exit is an order that can only reduce a holding: a cash sell, a margin order
 with `reduce_only` against the opposite side of the same pair, or a limit buy of
 `EUR-USD`, which pays with held USD. It is admitted without the wallet total when
 the held quantity covers it, after every other working or unsettled order that
-can use up the same holding is subtracted. Cash and margin do not cover each
+can use up the same holding is subtracted. An order that Kraken lists as partly
+executed is subtracted only by its remainder, because its executed part already
+left the held quantity. An order that Kraken reported ended is compared with
+its durable fill events. Only fill events with an execution or trade id count,
+a redelivered one once, and the expected total is the larger of the executed
+quantity Kraken reported and any cumulative an `order_terminal` event or a
+filled `fill_observed` event states. Totals read from float columns are
+compared with Kraken's report on the instrument's quantity step, from its
+catalog `qty_decimals`, and exactly when the catalog has none. An order that
+executed nothing, with no fills and no larger total, is subtracted by nothing
+at once. Kraken's balances can trail its executions, so an order that executed
+is subtracted by nothing only when its identified fills account for the
+expected total, its reservation is settled, and the snapshot was requested
+after Kraken's report. Until then, matching fills limit its claim to what
+Kraken reported executed. Without them it keeps its claim: what was sent
+before settlement, what executed after. Reservation and send both use the time
+of the snapshot they read. Fills still owed are logged as a warning, because
+the terminal event often arrives just before its fills, and as an error once
+the terminal report is older than the 15 minute settlement window. A stated
+total or any fill row, with or without an id, beyond Kraken's report is an
+error at once. Reconciliation closes a filled reservation only when its
+durable fills account for Kraken's report. Agreeing balances alone never close
+it. Cash and margin do not cover each
 other. A margin order without `reduce_only` could open the opposite side, so it
 counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
 in full too. At the send boundary a cash sell or reduce-only order that is not
 covered is refused with `live_wallet_exit_not_covered`. A second exit of the same
-units can therefore be refused until the first one has settled.
+units can therefore be refused until the first one has settled. While the live
+halt latch is set, an exit that the held quantity covers but an unsettled
+sibling still claims is deferred as `live_halt_reduction_unproven` instead, so
+protective orders retry it.
 
 USD cash counts toward the cap. A BTC/USD sale covered by held BTC can go
 through even when the wallet is full. If the USD received is worth more than
@@ -804,6 +829,10 @@ orders whose instrument or price evidence cannot support the shared valuation.
 Kraken spot probes use the same wallet reservation and require a unique
 configured Kraken credential. Exposure increases also need a sealed wallet
 and account, fresh equity below the limit, no recent breach and no pending funding.
+The latch is checked in the transaction that
+claims the send. When a stop commits while a probe is on the wire, the probe
+tries to cancel it and reports the stop. That cancel is best effort, so an
+aggressive probe can still fill.
 Kraken spot verifies CCXT volume and limit-price formatting before AddOrder.
 Walutomat and Kraken Futures lack a transactional halt check at send time.
 Live submissions and probes return `live_halt_unfenced_venue` even with

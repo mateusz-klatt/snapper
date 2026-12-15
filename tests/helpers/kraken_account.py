@@ -1,5 +1,6 @@
 """A Kraken account that answers private reads with the venue's own raw shapes."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
 from decimal import ROUND_DOWN
@@ -33,6 +34,8 @@ class KrakenAccount:
     create_order: AsyncMock = field(
         default_factory=lambda: AsyncMock(return_value=SimpleNamespace(id="OACCEPTED"))
     )
+    executions: Callable[[JsonObject, str], None] | None = None
+    """Stores the durable fill events of an order that finishes with an execution."""
 
     async def answer(self, operation: str, params: dict[str, object]) -> dict[str, object]:
         """Answer one private endpoint, applying the documented client ID filter.
@@ -96,17 +99,23 @@ class KrakenAccount:
         self.open[txid] = raw_order(request, filled)
         return txid
 
-    def finish(self, txid: str, filled: str | None, status: str = "closed") -> None:
+    def finish(
+        self, txid: str, filled: str | None, status: str = "closed", *, record: bool = True
+    ) -> None:
         """Move an order to the closed set with the executed quantity Kraken states.
 
         Args:
             txid: Venue transaction ID.
             filled: Executed quantity, or None when Kraken leaves it out.
             status: Terminal status.
+            record: Whether the executor also stored the matching fill event,
+                as it does for every execution it observes.
         """
         row = self.open.pop(txid) | {"status": status}
         row.pop("vol_exec")
         self.closed[txid] = row if filled is None else row | {"vol_exec": filled}
+        if record and self.executions is not None and filled is not None and Decimal(filled):
+            self.executions(row, filled)
 
     def sent(self) -> ExchangeOrderRequest:
         """Return the last request handed to the transport.

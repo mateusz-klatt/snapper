@@ -60,10 +60,12 @@ class EventFacts(TypedDict, total=False):
         event_type: Durable event type.
         total: Cumulative fill the venue reported.
         exchange: Execution venue.
+        exec_id: Venue execution id of a fill, unique by default, None for none.
     """
 
     side: str
     size: float
+    exec_id: str | None
     event_type: str
     total: float
     exchange: OrderExchange
@@ -137,6 +139,7 @@ def halt_event(client_id: str, **facts: Unpack[EventFacts]) -> VenueEvent:
         side=facts.get("side", "buy"),
         client_order_id=client_id,
         fill_size=facts.get("size"),
+        exec_id=facts.get("exec_id", f"exec-{uuid7()}"),
         cum_fill_size=facts.get("total"),
         wallet_public_id=HALT_WALLET,
         received_at=now,

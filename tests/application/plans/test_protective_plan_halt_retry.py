@@ -59,6 +59,7 @@ from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
@@ -670,7 +671,8 @@ async def test_protective_plan_retries_after_retryable_halt_refusal(
     Given: A latched live halt, a held margin long, a working sibling sell that
         makes the reduction unproven, and an armed bracket or trailing-stop plan.
     When: A breach tick hits during the block, another arrives inside the retry
-        cooldown, then the sibling clears and a later tick arrives after cooldown.
+        cooldown, then the sibling is cancelled with nothing executed and a
+        later tick arrives after cooldown.
     Then: The plan stays armed instead of failing, skips the in-cooldown tick
         without a busy loop, fires once with the plan's idempotency key after
         clearing, and emits no duplicate on subsequent ticks.
@@ -713,6 +715,10 @@ async def test_protective_plan_retries_after_retryable_halt_refusal(
             .values(status="cancelled", timestamp=t0 - timedelta(minutes=30))
         )
         await session.commit()
+    await add_rows(
+        plan_halt_repo,
+        halt_event("sibling-sell", side="sell", event_type="order_terminal", total=0.0),
+    )
 
     with patch("snapper.application.plans.service.datetime") as mock_dt:
         t_retry = t0 + timedelta(seconds=3)

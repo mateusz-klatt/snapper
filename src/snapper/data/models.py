@@ -3482,6 +3482,22 @@ class TradeCommand(TemporalMixin, Base):
         Index("ix_trade_commands_shard_key", "shard_key"),
         Index("ix_trade_commands_client_order_id", "client_order_id"),
         Index(
+            "ix_trade_commands_wallet_market_side",
+            "wallet_public_id",
+            "exchange",
+            "instrument",
+            "side",
+            "id",
+            sqlite_where=text(
+                "known_to = '9999-12-31 23:59:59.000000' AND mode = 'live' AND origin = 'live'"
+                " AND command_type IN ('create', 'submit')"
+            ),
+            postgresql_where=text(
+                "known_to = '9999-12-31T23:59:59+00:00' AND mode = 'live' AND origin = 'live'"
+                " AND command_type IN ('create', 'submit')"
+            ),
+        ),
+        Index(
             "uq_trade_commands_idempotency",
             "idempotency_key",
             unique=True,
