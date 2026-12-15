@@ -245,6 +245,43 @@ A scanner job with ``needs`` pointing at a job whose ``if`` evaluates to false i
 GitHub Actions even when the scanner job itself has no ``if``, and GitHub treats a skipped
 required check as passing. Every scanner job except Android's ``build-test`` must omit
 ``needs``, and Android's ``build-test`` may depend only on ``device-test``."""
+_MASTER_ONLY_TRIGGERS: dict[str, object] = {
+    "push": {"branches": ["master"]},
+    "pull_request": {"branches": ["master"]},
+    "workflow_dispatch": None,
+}
+_MAIN_OR_MASTER_TRIGGERS: dict[str, object] = {
+    "push": {"branches": ["master", "main"]},
+    "pull_request": None,
+    "workflow_dispatch": None,
+}
+_PINNED_SCAN_WORKFLOW_TRIGGERS: dict[Path, dict[str, object]] = {
+    Path(".github/workflows/ci.yml"): _MAIN_OR_MASTER_TRIGGERS,
+    Path("frontend/.github/workflows/sonarcloud.yml"): _MASTER_ONLY_TRIGGERS,
+    Path("integrations/snapper-mcp/.github/workflows/sonarcloud.yml"): _MASTER_ONLY_TRIGGERS,
+    Path("integrations/snapper-delegate/.github/workflows/ci.yml"): _MAIN_OR_MASTER_TRIGGERS,
+    Path("ios/.github/workflows/sonarcloud.yml"): _MASTER_ONLY_TRIGGERS,
+    Path("android/.github/workflows/ci.yml"): _MASTER_ONLY_TRIGGERS,
+}
+"""Exact decoded ``on`` triggers of every Sonar scan workflow.
+
+Prevents narrowing ``pull_request`` with ``paths:`` or ``paths-ignore:`` so a required scan
+workflow cannot be silently skipped on code PRs."""
+_PINNED_SCAN_JOB_NAMES: dict[Path, str | None] = {
+    Path(".github/workflows/ci.yml"): None,
+    Path("frontend/.github/workflows/sonarcloud.yml"): "SonarCloud scan",
+    Path("integrations/snapper-mcp/.github/workflows/sonarcloud.yml"): "SonarCloud scan",
+    Path("integrations/snapper-delegate/.github/workflows/ci.yml"): None,
+    Path("ios/.github/workflows/sonarcloud.yml"): "SonarCloud scan",
+    Path("android/.github/workflows/ci.yml"): None,
+}
+"""Exact ``name`` of each Sonar scanner job so required check names cannot drift or hide."""
+_ALLOWED_DYNAMIC_JOB_NAMES: dict[Path, frozenset[str]] = {
+    Path("android/.github/workflows/ci.yml"): frozenset(
+        {"device-test (shard ${{ matrix.shard }})"}
+    ),
+}
+"""Dynamic job ``name`` expressions allowed on non-scanner jobs (prevents check-name spoofing)."""
 _QUALITY_GATE_ACTION_PREFIX = "SonarSource/sonarqube-quality-gate-action@"
 _PINNED_QUALITY_GATE_ACTION = (
     "SonarSource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa"
@@ -484,9 +521,46 @@ def _scan_job_control_violations(
     return violations
 
 
+def _scan_trigger_and_identity_violations(
+    relative_path: Path,
+    document: dict[object, object],
+    job_name: str,
+    job: dict[str, object],
+) -> list[str]:
+    """Verify exact workflow triggers, scan job name, and absence of strategy matrix."""
+    violations: list[str] = []
+    expected_triggers = _PINNED_SCAN_WORKFLOW_TRIGGERS.get(relative_path)
+    actual_triggers = document.get(True, document.get("on"))
+    if actual_triggers != expected_triggers:
+        violations.append(f"{job_name}: scan workflow triggers differ from the pinned contract")
+    if job.get("name") != _PINNED_SCAN_JOB_NAMES.get(relative_path):
+        violations.append(f"{job_name}: scan job name differs from the pinned contract")
+    if "strategy" in job:
+        violations.append(f"{job_name}: scan job must not declare strategy")
+    return violations
+
+
+def _non_scan_spoofing_violations(
+    relative_path: Path,
+    job_name: str,
+    job: dict[str, object],
+) -> list[str]:
+    """Refuse non-scanner jobs that mimic or dynamically generate a Sonar required check name."""
+    display_name = job.get("name")
+    if not isinstance(display_name, str):
+        return []
+    if display_name == "SonarCloud scan":
+        return [f"{job_name}: non-scan job must not reuse the SonarCloud scan check name"]
+    if "${{" in display_name and display_name not in _ALLOWED_DYNAMIC_JOB_NAMES.get(
+        relative_path, frozenset()
+    ):
+        return [f"{job_name}: unpinned dynamic job name could spoof a required Sonar check"]
+    return []
+
+
 def _scan_job_violations(
     relative_path: Path,
-    document: dict[str, object],
+    document: dict[object, object],
     job_name: str,
     job: dict[str, object],
 ) -> list[str]:
@@ -500,6 +574,7 @@ def _scan_job_violations(
         violations.append(f"{job_name}: workflow-level env reaches the scanner")
     if "env" in job:
         violations.append(f"{job_name}: job-level env reaches the scanner")
+    violations.extend(_scan_trigger_and_identity_violations(relative_path, document, job_name, job))
     violations.extend(_scan_job_control_violations(relative_path, job_name, job))
     violations.extend(
         _scan_step_violations(job_name, _scan_steps(job), expected_inputs, expected_env)
@@ -512,7 +587,7 @@ def _scan_contract_violations(relative_path: Path, workflow_text: str) -> list[s
     """Decode one workflow and list every scan step that departs from its contract."""
     document: object = yaml.safe_load(workflow_text)
     assert isinstance(document, dict)
-    workflow = cast(dict[str, object], document)
+    workflow = cast(dict[object, object], document)
     jobs = workflow.get("jobs")
     assert isinstance(jobs, dict)
     violations: list[str] = []
@@ -521,6 +596,10 @@ def _scan_contract_violations(relative_path: Path, workflow_text: str) -> list[s
         typed_job = cast(dict[str, object], job)
         if _scan_steps(typed_job):
             violations.extend(_scan_job_violations(relative_path, workflow, job_name, typed_job))
+        else:
+            violations.extend(
+                _non_scan_spoofing_violations(relative_path, str(job_name), typed_job)
+            )
     return violations
 
 
@@ -1019,10 +1098,10 @@ def test_scan_contract_rejects_conditional_or_soft_failing_scan(
     anchor: str,
     insertion: str,
 ) -> None:
-    """Refuse ``if`` or ``continue-on-error`` on the scan job or scan step.
+    """Refuse ``if``, ``needs``, or ``continue-on-error`` on the scan job or scan step.
 
-    Given: the frontend scan workflow with ``if`` or ``continue-on-error`` added to the
-        scan job or scan step,
+    Given: the frontend scan workflow with ``if``, ``needs``, or ``continue-on-error``
+        added to the scan job or scan step,
     When: the decoded scan contract is checked,
     Then: the bypass is reported.
     """
@@ -1081,6 +1160,57 @@ def test_scan_contract_rejects_unpinned_scan_job_needs(
         the scanner job,
     When: the decoded scan contract is checked,
     Then: the unpinned dependency change is reported.
+    """
+    original = (_REPO_ROOT / workflow_path).read_text(encoding="utf-8")
+    mutated = original.replace(target, replacement, 1)
+    assert mutated != original
+    assert _scan_contract_violations(workflow_path, mutated) != []
+
+
+@pytest.mark.parametrize(
+    ("workflow_path", "target", "replacement"),
+    [
+        pytest.param(
+            _FRONTEND_SCAN_WORKFLOW,
+            "  pull_request:\n    branches: [master]\n",
+            "  pull_request:\n    branches: [master]\n    paths: [CHANGELOG.md]\n",
+            id="narrowed-pull-request-paths",
+        ),
+        pytest.param(
+            _FRONTEND_SCAN_WORKFLOW,
+            "    name: SonarCloud scan\n",
+            "    name: Renamed scan\n",
+            id="renamed-scan-job",
+        ),
+        pytest.param(
+            Path("frontend/.github/workflows/gitleaks.yml"),
+            "    runs-on: ubuntu-latest\n",
+            "    name: ${{ matrix.check }}\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        check: [scan, SonarCloud scan]\n"
+            "    runs-on: ubuntu-latest\n",
+            id="spoofed-matrix-check-name",
+        ),
+        pytest.param(
+            Path("frontend/.github/workflows/gitleaks.yml"),
+            "    runs-on: ubuntu-latest\n",
+            "    name: SonarCloud scan\n    runs-on: ubuntu-latest\n",
+            id="spoofed-literal-check-name",
+        ),
+    ],
+)
+def test_scan_contract_rejects_trigger_narrowing_and_check_name_spoofing(
+    workflow_path: Path,
+    target: str,
+    replacement: str,
+) -> None:
+    """Refuse narrowing scan triggers or spoofing required check names in another workflow.
+
+    Given: a scan workflow with narrowed ``on:`` paths or renamed job, or a non-scan
+        workflow whose job spoofs ``SonarCloud scan`` literally or via a matrix expression,
+    When: the decoded scan contract is checked,
+    Then: every trigger-narrowing and check-name spoofing bypass is reported.
     """
     original = (_REPO_ROOT / workflow_path).read_text(encoding="utf-8")
     mutated = original.replace(target, replacement, 1)
