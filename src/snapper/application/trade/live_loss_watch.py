@@ -92,8 +92,8 @@ async def _judge(
         and bool(position.pending)
         and now - position.pending[0].detected_at >= LATCH_AFTER
     )
-    straddle = position.straddle_since
-    unresolved = straddle is not None and now - straddle >= BLOCK_AFTER
+    since = position.unresolved_since
+    unresolved = since is not None and now - since >= BLOCK_AFTER
     if stage == "none" and not overdue and not unresolved:
         return _Finding(position, (), None)
     done = await store.outage_steps(position.outage_id)
@@ -102,7 +102,7 @@ async def _judge(
     reason = None
     if unresolved and "latched" not in done:
         steps += ("latched",)
-        reason = "Live equity readings disagree across the loss limit for 2 minutes"
+        reason = "No valid equity sample for 2 minutes after a possible loss at the limit"
     elif stage == "latch" and exposed and "latched" not in done:
         steps += ("latched",)
         reason = (

@@ -1683,7 +1683,7 @@ locally and must still fit the 3 EUR comparison.
 
 A sample with stale marks, conflicting readings, stale ledger evidence or
 an unexplained inflow cannot refresh visibility or authorize a new budget.
-It can still prove a loss. For two fresh valuations on an invalid sample,
+It can still prove a loss. If these checks fail but both valuations are fresh,
 subtract pending inflows from the higher equity, then subtract that result
 from the anchor. With a 100 EUR anchor and no funding, 40 and 50 EUR prove
 at least 50 EUR of loss. If local marks are known to be stale above the dust
@@ -1691,13 +1691,18 @@ allowance, only Kraken's valuation counts toward the two required breaches.
 A split account read cannot prove a loss.
 
 With fresh readings of 40 and 90 EUR, only one valuation breaches. The
-executor immediately blocks new exposure and reset, then retakes the sample.
-Proven reductions and cancels stay available. A valid sample clears the
-dispute. If it remains unresolved for two minutes from the first split
-verdict, the trader latches the halt even when the last valid sample showed
-no exposure. It checks every five seconds using stored evidence. Repeated
-disagreements and restarts do not extend the deadline. The existing
-`live_halt_latched` alert reports the reason.
+executor immediately blocks new exposure and reset. It schedules a retake
+four seconds from the first uncertain sample in each run. An invalid read
+between disputes lets the next dispute get its own fast retake.
+Proven reductions and cancels stay available.
+
+The first split verdict or unvalued incoming payment starts a shared
+two-minute deadline. Only a valid sample clears it. If both readings later
+show a smaller loss but the sample is still invalid, the deadline stands.
+The trader checks stored evidence every five seconds and latches at the
+deadline even if the last valid sample showed no exposure. Repeated
+attempts and restarts cannot extend it. The `live_halt_latched` alert
+reports that no valid sample resolved the possible loss.
 
 A first breach blocks new exposure and schedules a retake four seconds from
 the start of the sample. If a pass takes longer, the next starts immediately
@@ -1727,8 +1732,25 @@ A ledger position more than three minutes old invalidates a reading.
 Deposits, withdrawals, transfers, rewards and unfamiliar types require review.
 Trades, fees, margin, rollover and settled entries do not. New funding alerts
 the owner and blocks increased exposure. Pending inflows are subtracted and
-outflows receive no credit. Confirm signed EUR values per ledger ID after
-checking settlement and cancellations. EUR entries have proposed values.
+outflows receive no credit.
+
+If neither the detection price nor the current price is available for a
+pending credit, the executor still subtracts every priced inflow. It applies
+the usual valuation checks and uses zero for the unknown
+credit only to test for a breach. For example, with a 100 EUR anchor,
+60 EUR of equity and a known 20 EUR deposit, the loss is at least 60 EUR
+even alongside an unpriced reward. Two supported breaches within 60 seconds
+still latch. The sample stays invalid (`funding_unvalued`) and cannot
+refresh visibility, permit a reset or start a budget.
+
+Even apparently unchanged equity may include proceeds from selling an
+unpriced deposit. Every such unvalued sample therefore counts toward the
+two-minute deadline above, including the first breach. This can stop a
+flat account over a small reward even if no money was lost. Check the
+ledger and restore pricing before attempting recovery.
+
+Check settlement and cancellations before confirming signed EUR values per
+ledger ID. EUR entries have proposed values.
 Supply the valuation for other assets. A deposit requires a positive EUR
 amount at least as large as its highest known value at detection or at the
 latest valid sample. Wait for a price if neither provides a valuation.

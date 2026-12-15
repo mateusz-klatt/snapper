@@ -273,8 +273,47 @@ async def test_ledger_lag_duplicate_unknown_and_unpriced(halt_repo: SQLAlchemyRe
         await _record(halt_repo, _seen("70", deposit, _entry("w", "withdrawal", "-50", "70")))
         == "breach"
     )
-    assert await _record(halt_repo, _seen("70", _entry("u", asset="UNKNOWN"))) == "invalid"
+    assert await _record(halt_repo, _seen("70", _entry("u", asset="UNKNOWN"))) == "latched"
     assert (await _last(halt_repo)).invalid_reason == "funding_unvalued"
+
+
+@pytest.mark.parametrize("kind", ["deposit", "reward", "transfer"])
+async def test_unpriced_funding_cannot_hide_a_crash(
+    halt_repo: SQLAlchemyRepository, kind: str
+) -> None:
+    """Keep the ordinary breach window open while an incoming asset has no price.
+
+    Given BTC worth 100 EUR and a pending cash deposit of 20 EUR,
+    When BTC falls to 40 EUR alongside an unpriced credit,
+    Then both samples prove a 60 EUR loss without restoring visibility.
+    """
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    held = replace(
+        _seen("0", _entry("buy", "trade", "1", "1", "BTC"), _entry("pay", "trade", "-100", "0")),
+        reading=AccountReading({"BTC": D(1)}, D(100), D(0), False),
+        marks={"BTC": AssetMark(D(100))},
+    )
+    assert await _record(halt_repo, held) == "valid"
+    before = await _last(halt_repo)
+    crash = replace(
+        _seen("20", _entry("token", kind, "1", "1", "NEW"), _entry("cash", balance="20")),
+        reading=AccountReading({"BTC": D(1), "EUR": D(20), "NEW": D(1)}, D(60), D(0), False),
+        marks={"BTC": AssetMark(D(40))},
+    )
+    assert await _record(halt_repo, crash) == "breach"
+    first = await _last(halt_repo)
+    assert first.breach and not first.valid and first.loss_eur == "60"
+    assert first.invalid_reason == "funding_unvalued"
+    assert not (await _state(halt_repo)).latched
+    retake = replace(crash, requested_at=crash.requested_at + timedelta(seconds=4), ledger=None)
+    assert await _record(halt_repo, retake) == "latched"
+    second = await _last(halt_repo)
+    assert second.evidence and second.evidence["confirms_breach"] == first.public_id
+    assert (await _state(halt_repo)).latched
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert position.sample and position.sample.public_id == before.public_id
+        assert position.loss is None
 
 
 async def test_pending_and_cancelled_withdrawal(halt_repo: SQLAlchemyRepository) -> None:
@@ -924,9 +963,29 @@ async def test_uncertainty_after_breach_keeps_fast_retake(
     assert worker._next_delay("breach", 0).total_seconds() == 4
     assert worker._next_delay("uncertain", 4).total_seconds() == 4
     assert worker._next_delay("invalid", 8).total_seconds() == 4
-    assert worker._next_delay("uncertain", 16).total_seconds() == 20
+    assert worker._next_delay("uncertain", 16).total_seconds() == 4
+    assert worker._next_delay("uncertain", 20).total_seconds() == 20
     assert worker._next_delay("valid", 36).total_seconds() == 20
     assert worker._next_delay("uncertain", 56).total_seconds() == 4
+
+
+async def test_invalid_breaks_uncertain_streak(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry a new possible breach promptly.
+
+    Given a disputed reading and its fast retake,
+    When two invalid samples precede another dispute,
+    Then the next dispute gets its own four-second retake.
+    """
+    worker = LiveLossSampler(
+        halt_repo, KrakenAccount().client(monkeypatch), _REVISION, lambda: False
+    )
+    assert worker._next_delay("uncertain", 0).total_seconds() == 4
+    assert worker._next_delay("invalid", 4).total_seconds() == 20
+    assert worker._next_delay("invalid", 24).total_seconds() == 20
+    assert worker._next_delay("uncertain", 44).total_seconds() == 4
+    assert worker._next_delay("uncertain", 48).total_seconds() == 20
 
 
 @pytest.mark.parametrize("kraken,stale_mark,expected", [(45, 80, "breach"), (80, 45, "invalid")])

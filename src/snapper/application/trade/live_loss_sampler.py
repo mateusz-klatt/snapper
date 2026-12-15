@@ -59,7 +59,9 @@ from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import pending_incoming_eur
 from snapper.core.live_loss_risk import read_equity
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
+from snapper.data.live_loss_store import FUNDING_UNVALUED
 from snapper.data.live_loss_store import LiveLossStore
+from snapper.data.live_loss_store import LossPosition
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import marked_funding
 from snapper.data.live_loss_store import sample_prices
@@ -158,21 +160,19 @@ class LiveLossSampler:
 
     def _next_delay(self, outcome: SampleOutcome, started: float) -> timedelta:
         """Retake a breaching sample at once, and an unreadable retake for a short while."""
+        first_uncertain = outcome == "uncertain" and not self._uncertain_retried
+        self._uncertain_retried = outcome == "uncertain"
         if outcome == "breach":
             self._breach_started = started
-            self._uncertain_retried = False
             return BREACH_RETAKE_DELAY
-        if outcome == "uncertain" and not self._uncertain_retried:
-            self._uncertain_retried = True
+        if first_uncertain:
             return BREACH_RETAKE_DELAY
-        if outcome in ("invalid", "uncertain"):
-            if (
-                self._breach_started is not None
-                and started - self._breach_started <= BREACH_RETAKE_SPAN.total_seconds()
-            ):
-                return BREACH_RETAKE_DELAY
-        else:
-            self._uncertain_retried = False
+        if (
+            outcome in ("invalid", "uncertain")
+            and self._breach_started is not None
+            and started - self._breach_started <= BREACH_RETAKE_SPAN.total_seconds()
+        ):
+            return BREACH_RETAKE_DELAY
         self._breach_started = None
         return SAMPLE_INTERVAL
 
@@ -402,15 +402,12 @@ async def _measure_loss(
     """Compare the sample with its anchor and latch on a confirmed breach."""
     position = await store.position(anchor)
     row.anchor_id = anchor.anchor_id
-    prices = sample_prices(row)
-    pending_in = pending_incoming_eur(marked_funding(item, prices) for item in position.pending)
-    if pending_in is None:
-        row.valid, row.invalid_reason = False, "funding_unvalued"
-        return "invalid"
     sealed = Decimal(anchor.equity_eur)
-    loss = _supported_loss(row, sealed, pending_in, position.limit)
+    loss = _funding_adjusted_loss(row, position, sealed)
     if loss is None:
-        return "uncertain" if (row.evidence or {}).get("possible_breach") else "invalid"
+        if row.invalid_reason == FUNDING_UNVALUED or (row.evidence or {}).get("possible_breach"):
+            return "uncertain"
+        return "invalid"
     row.loss_eur = str(loss)
     last = position.last_breach
     verdict = breach_verdict(loss, position.limit, row.requested_at, _prior_time(row, last))
@@ -424,6 +421,27 @@ async def _measure_loss(
         reason = halt_reason(loss, position.limit, sealed, holdings)
         await latch_live_halt(store.session, reason, LOSS_HALT_ACTOR)
     return "latched"
+
+
+def _funding_adjusted_loss(
+    row: LiveLossSample, position: LossPosition, sealed: Decimal
+) -> Decimal | None:
+    """Use known inflows to prove a breach, never to clear an unpriced credit.
+
+    An unknown positive inflow can only increase the loss. Apply the original
+    reading checks before marking the sample invalid. Even an apparent gain
+    could include proceeds from selling the credit, so start the watch deadline.
+    """
+    prices = sample_prices(row)
+    claims = [marked_funding(item, prices) for item in position.pending]
+    pending = pending_incoming_eur(claims)
+    if pending is not None:
+        return _supported_loss(row, sealed, pending, position.limit)
+    known = pending_incoming_eur(claim for claim in claims if claim.known_values)
+    assert known is not None
+    loss = _supported_loss(row, sealed, known, position.limit)
+    row.valid, row.invalid_reason = False, FUNDING_UNVALUED
+    return loss if loss is not None and loss >= position.limit else None
 
 
 def _supported_loss(

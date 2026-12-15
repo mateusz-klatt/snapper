@@ -224,12 +224,16 @@ claiming its send. A spot buy reserved before a breach can still be refused befo
 it reaches Kraken. The send claim and automatic stop share the live halt
 transaction lock. The executor reads the account outside the wallet fence
 and verifies the loaded credential under that lock before storing a sample.
-When fresh readings straddle the loss limit, new exposure freezes at once.
-Cancels and proven reductions remain available. A valid reading resolves the
-dispute. After two unresolved minutes the trader latches and alerts the owner.
-For an invalid sample, both fresh valuations must support a breach. If local
-marks are known to be stale, only Kraken counts. Two breaches within 60
-seconds still latch immediately.
+When fresh readings straddle the loss limit or a pending inflow has no known
+price, new exposure and reset freeze at once. Cancels and proven reductions
+remain available. After two minutes without a valid sample from the first
+such event, the trader latches and alerts the owner, even on a flat account.
+
+An unpriced credit cannot clear a loss. The executor deducts all priced
+credits and applies the usual reading checks to prove a breach. Disputed
+fresh valuations must both support the breach. If local marks are known
+to be stale, only Kraken counts. Two breaches within 60 seconds still
+latch immediately.
 
 | Refusal | Evidence required before adding exposure |
 | --- | --- |

@@ -4938,9 +4938,12 @@ Status includes `wallet_public_id`, `account_id`, `anchor`, `limit_eur`,
 `loss_eur`, `breach`, `blindness`, `exposure_block` and `pending_funding`.
 Compare `newest_sample` and `last_valid_sample` for validity, age in seconds,
 `kraken_eur`, `own_eur`, `equity_eur`, exposure and holdings. An unknown
-loss is null. Invalid samples can still prove loss through both fresh
-valuations, or through Kraken alone if local marks are stale. A split verdict
-blocks new exposure immediately and latches after two unresolved minutes.
+loss is null. A sample with `invalid_reason` set to `funding_unvalued` can
+still show `breach: true` based on the priced inflows alone. Disputed fresh
+valuations must both support a breach. Only Kraken counts if local marks
+are stale. A split verdict or an unvalued incoming payment blocks increased
+exposure and reset immediately. The halt latches if no valid sample follows
+within two minutes, even if the account was flat.
 
 Before seal or re-anchor, check Kraken for pending withdrawals. Both requests
 require `"confirm_no_pending_withdrawals": true`. Omitting the field or using

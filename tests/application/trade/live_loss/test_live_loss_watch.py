@@ -24,6 +24,7 @@ from snapper.application.trade.live_loss_gate import exposure_block
 from snapper.application.trade.live_loss_sampler import Observation
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_loss_risk import AssetMark
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -37,6 +38,7 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.trade.live_loss.test_live_loss_sampler import _entry
 from tests.application.trade.live_loss.test_live_loss_sampler import _record
 from tests.application.trade.live_loss.test_live_loss_sampler import _seen
 from tests.application.trade.test_live_halt import _state
@@ -562,7 +564,93 @@ async def test_straddle_deadline_latches_and_pages(
     await halt_paging.LiveHaltPagingScanner(repo=case.primary, emit_alert_row=emit).run_once()
     alert = emit.await_args_list[0].args[0]
     assert alert["alert_type"] == "live_halt_latched" and alert["is_safety_critical"]
-    assert "disagree" in alert["body"]
+    assert "possible loss" in alert["body"]
+
+
+@pytest.mark.parametrize("kraken", [40, 100])
+async def test_unpriced_funding_deadline(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, kraken: int
+) -> None:
+    """Bound the uncertainty even if sale proceeds could hide the entire loss.
+
+    Given a previously flat account and an unpriced deposit,
+    When the first sample shows a breach or apparently unchanged equity,
+    Then a later inconclusive sample cannot postpone the two-minute stop.
+    """
+    case = wallet_case
+    first = _seen(str(kraken), _entry("credit", asset="NEW"))
+    assert await _record(case.primary, first, case.credential) == (
+        "breach" if kraken == 40 else "uncertain"
+    )
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = first.requested_at + timedelta(seconds=119)
+    later = replace(_seen("100"), requested_at=clock.now.return_value)
+    assert await _record(case.primary, later, case.credential) == "uncertain"
+    await watch.watch_live_loss(case.rival)
+    assert not (await _state(case.primary)).latched
+    clock.now.return_value += timedelta(seconds=1)
+    await watch.watch_live_loss(case.rival)
+    assert (await _state(case.primary)).latched
+
+
+async def test_unpriced_funding_requires_valid_recovery(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep uncertainty through a failed read and clear it when the price returns.
+
+    Given a low local reading while Kraken includes an unmarked deposit,
+    When the next account read splits and a valid priced sample follows,
+    Then neither the split read nor the old deadline latches the halt.
+    """
+    case = wallet_case
+    credit = _entry("credit", amount="1", balance="1", asset="NEW")
+    first = replace(
+        _seen("40", credit),
+        reading=AccountReading(
+            {"EUR": Decimal(40), "NEW": Decimal(1)}, Decimal(100), Decimal(0), False
+        ),
+    )
+    assert await _record(case.primary, first, case.credential) == "uncertain"
+    split = Observation(datetime.now(UTC), first.account_id, fault="account_moved")
+    assert await _record(case.primary, split, case.credential) == "uncertain"
+    priced = replace(
+        _seen("100", credit),
+        reading=AccountReading(
+            {"EUR": Decimal(100), "NEW": Decimal(1)}, Decimal(160), Decimal(0), False
+        ),
+        marks={"NEW": AssetMark(Decimal(60))},
+    )
+    assert await _record(case.primary, priced, case.credential) == "valid"
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = first.requested_at + timedelta(seconds=121)
+    await watch.watch_live_loss(case.rival)
+    assert not (await _state(case.primary)).latched
+
+
+async def test_straddle_followed_by_invalid_clear_readings(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report the lack of valid clearance accurately.
+
+    Given a split verdict,
+    When both readings subsequently show smaller losses but still disagree,
+    Then the stop explains that no valid sample cleared the possible loss.
+    """
+    case = wallet_case
+    first = await _freeze(case)
+    later = replace(
+        _seen("90"), reading=AccountReading({"EUR": Decimal(90)}, Decimal(80), Decimal(0), False)
+    )
+    assert await _record(case.primary, later, case.credential) == "invalid"
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = first.requested_at + timedelta(seconds=120)
+    await watch.watch_live_loss(case.rival)
+    state = await _state(case.primary)
+    assert state.latched and "No valid equity sample" in state.reason
+    assert "possible loss" in state.reason
 
 
 async def test_straddle_allows_exit_and_clears_on_valid_sample(

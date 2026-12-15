@@ -39,12 +39,13 @@ from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Setting
 from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import upsert_scd2
+from snapper.data.repository import where_current_revision
 from snapper.data.repository import where_open_setting
-from snapper.data.repository import where_open_version
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SEQUENCE: Final[str] = "live_loss"
+FUNDING_UNVALUED: Final[str] = "funding_unvalued"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +79,7 @@ class LossPosition:
         limit: Loss limit in force.
         last_breach: Newest breaching sample of this budget.
         disputed: Whether an unresolved valuation could breach the limit.
-        straddle_since: First unresolved split verdict in the current budget.
+        unresolved_since: First split verdict or unvalued inflow since the last valid sample.
     """
 
     anchor: LiveLossAnchor
@@ -87,7 +88,7 @@ class LossPosition:
     limit: Decimal
     last_breach: LiveLossSample | None
     disputed: bool
-    straddle_since: datetime | None
+    unresolved_since: datetime | None
 
     @property
     def loss(self) -> Decimal | None:
@@ -253,7 +254,9 @@ async def open_anchors(session: AsyncSession) -> Sequence[LiveLossAnchor]:
         Open anchors, oldest first.
     """
     rows = await session.scalars(
-        select(LiveLossAnchor).where(where_open_version(LiveLossAnchor)).order_by(LiveLossAnchor.id)
+        select(LiveLossAnchor)
+        .where(where_current_revision(LiveLossAnchor.known_to))
+        .order_by(LiveLossAnchor.id)
     )
     return rows.all()
 
@@ -300,7 +303,7 @@ class LiveLossStore:
                 select(LiveLossAnchor).where(
                     LiveLossAnchor.wallet_id == self.wallet_id,
                     LiveLossAnchor.account_id == account_id,
-                    where_open_version(LiveLossAnchor),
+                    where_current_revision(LiveLossAnchor.known_to),
                 )
             )
         ).one_or_none()
@@ -332,15 +335,18 @@ class LiveLossStore:
             .order_by(LiveLossSample.id.desc())
             .limit(1)
         )
-        disputed, straddle_since = (
+        unvalued = LiveLossSample.invalid_reason == FUNDING_UNVALUED
+        disputed, unresolved_since = (
             await self.session.execute(
                 select(
                     func.count(),
-                    func.min(LiveLossSample.requested_at).filter(LiveLossSample.breach.is_(False)),
+                    func.min(LiveLossSample.requested_at).filter(
+                        unvalued | LiveLossSample.breach.is_(False)
+                    ),
                 ).where(
                     *scope,
                     LiveLossSample.id > (valid.id if valid else 0),
-                    LiveLossSample.evidence["possible_breach"].as_boolean().is_(True),
+                    unvalued | LiveLossSample.evidence["possible_breach"].as_boolean().is_(True),
                 )
             )
         ).one()
@@ -351,7 +357,7 @@ class LiveLossStore:
             await read_loss_limit(self.session),
             breach,
             disputed > 0,
-            straddle_since,
+            unresolved_since,
         )
 
     async def last_valid(self, account_id: str) -> LiveLossSample | None:
@@ -444,7 +450,7 @@ class LiveLossStore:
                 LiveLossFunding.wallet_id == self.wallet_id,
                 LiveLossFunding.account_id == account_id,
                 LiveLossFunding.state == "pending",
-                where_open_version(LiveLossFunding),
+                where_current_revision(LiveLossFunding.known_to),
             )
             .order_by(LiveLossFunding.detected_at, LiveLossFunding.id)
         )
