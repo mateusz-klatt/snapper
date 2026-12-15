@@ -412,6 +412,14 @@ class _RecoveryWatermarks:
 
 
 @dataclass(frozen=True)
+class _AbsorbedPublication:
+    """Published quantity that recovery cannot attribute to a fill row by ID."""
+
+    surplus: float
+    published_total: float
+
+
+@dataclass(frozen=True)
 class _SpotAnchorCursorCapture:
     """The observer's H0 account-history tip read, bracketed for the anchor chain.
 
@@ -797,8 +805,8 @@ class PendingOrderState:
             publish success, mirroring ``last_seen_cum_qty``. The
             published fee delta anchors HERE. A cumulative fee can
             cover earlier unpublished quantities, while a Kraken
-            stream fee belongs to one trade. Replay recorded Kraken
-            trades before calculating the next delta.
+            stream fee belongs to one trade. Replay recorded
+            trades on every venue before calculating the next delta.
             BOTH fee watermarks track per-currency
             fee-attributed-so-far across BOTH attribution channels:
             cumulative frames (``cum_fee``) SET the currency's entry to
@@ -846,8 +854,8 @@ class PendingOrderState:
         unpublished_fees: Recorded fees by execution ID awaiting replay. A journal
             lookup can recover between the durable write and a publish retry,
             but both deliveries must agree with the recorded amount and asset.
-        unpublished_fills: Live Kraken frames or recovered rows in durable
-            order, including proven later rows that advance quantity once
+        unpublished_fills: Live frames or recovered rows in durable
+            order on every venue, including proven later rows that advance quantity once
             earlier gaps are replayed.
     """
 
@@ -1715,17 +1723,65 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return totals, counted
 
     @staticmethod
+    def _absorbed_publication(
+        execs: list[ExecutionRow], fill_rows: list[VenueEventRow], published_exec_ids: set[str]
+    ) -> _AbsorbedPublication:
+        """Measure published quantity that no fill row of its own explains.
+
+        A publish can absorb an earlier fill whose own publish failed. The
+        absorbing execution is larger than its durable row: a cumulative
+        poll, or a reconciliation corrective that needed no new row. A
+        legacy execution without an ID has no row either. The surplus
+        covers the earlier fill. The total size of all published
+        executions bounds how far that cover may reach. A fill proven only
+        by the local cache adds its row size, because its execution insert
+        failed.
+        """
+        row_sizes: dict[str, float] = {}
+        for row in fill_rows:
+            exec_id = row["exec_id"]
+            if exec_id and exec_id not in row_sizes:
+                row_sizes[exec_id] = row.get("fill_size") or 0.0
+        surplus = 0.0
+        total = 0.0
+        stored: set[str] = set()
+        for execution_row in execs:
+            size = execution_row.get("size") or 0.0
+            total += size
+            exec_id = execution_row.get("exec_id")
+            if exec_id:
+                stored.add(exec_id)
+            surplus += max(0.0, size - row_sizes.get(exec_id or "", 0.0))
+        for exec_id in published_exec_ids - stored:
+            total += row_sizes.get(exec_id, 0.0)
+        return _AbsorbedPublication(surplus=surplus, published_total=total)
+
+    @staticmethod
     def _published_fill_prefix(
-        fill_rows: list[VenueEventRow], published_exec_ids: set[str]
+        fill_rows: list[VenueEventRow],
+        published_exec_ids: set[str],
+        absorbed: _AbsorbedPublication,
     ) -> float:
-        """Advance through ordered rows until the first fill without publication evidence."""
+        """Advance through ordered rows until the first fill without publication evidence.
+
+        A fill without its own execution counts as published only when the
+        absorbed surplus covers its increment and the published total
+        reaches its cumulative. Its ID then joins the proven set.
+        """
         last_seen = 0.0
+        surplus = absorbed.surplus
         for row in fill_rows:
             cum = row["cum_fill_size"]
             if cum is None or cum <= last_seen + 1e-12:
                 continue
-            if row["exec_id"] not in published_exec_ids:
-                break
+            exec_id = row["exec_id"]
+            if exec_id not in published_exec_ids:
+                increment = cum - last_seen
+                if increment > surplus + 1e-12 or cum > absorbed.published_total + 1e-12:
+                    break
+                surplus -= increment
+                if exec_id:
+                    published_exec_ids.add(exec_id)
             last_seen = cum
         return last_seen
 
@@ -1816,8 +1872,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             execs = []
         exec_fees, published_exec_ids = self._published_recovery_evidence(execs, fill_rows)
+        absorbed = self._absorbed_publication(execs, fill_rows, published_exec_ids)
         return _RecoveryWatermarks(
-            self._published_fill_prefix(fill_rows, published_exec_ids),
+            self._published_fill_prefix(fill_rows, published_exec_ids, absorbed),
             durable_max,
             fill_rows,
             exec_fees,
@@ -8899,7 +8956,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         original_order: OrderRequestData,
         exchange_name: OrderExchange,
     ) -> None:
-        """Publish Kraken fills in order and record later trades even if replay stalls.
+        """Publish fills in order and record later trades even if replay stalls.
 
         The caller holds the order's fill lock. Retry directly under that lock
         because routing through _process_execution would acquire it again.
@@ -9208,13 +9265,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         accounting: _FillAccounting,
         execution: ExecutionUpdate,
     ) -> None:
-        """Only a new durable fill can advance the recorded commission."""
+        """Only a new durable fill can advance the recorded commission.
+
+        Every venue queues an ID-bearing fill until its publish succeeds.
+        A later fill then cannot absorb its quantity under another ID,
+        and recovery replays it under its own ID.
+        """
         if durable_holder is None or not accounting.is_fill_frame:
             return
         durable_holder.last_recorded_cum_qty = max(durable_holder.last_recorded_cum_qty, fill.size)
         if accounting.durable_size <= 0:
             return
-        if fill.exchange == ExchangeEnum.KRAKEN and fill.trade_id:
+        if fill.trade_id:
             durable_holder.unpublished_fees[fill.trade_id] = (
                 accounting.durable_fee,
                 fill.fee_asset,
