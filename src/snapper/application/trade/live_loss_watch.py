@@ -98,7 +98,7 @@ async def _judge(
     unresolved = since is not None and now - since >= BLOCK_AFTER
     if stage == "none" and not overdue and not unresolved:
         return _Finding(position, (), None)
-    done = await store.outage_steps(position.outage_id)
+    done = await store.outage_steps(position)
     exposed = (stage == "latch" or overdue) and await _may_be_exposed(store, position)
     steps: tuple[str, ...] = () if stage == "none" or "blind" in done else ("blind",)
     reason, latches = None, "latched" not in done and not latched
@@ -147,6 +147,7 @@ async def _record(session: AsyncSession, finding: _Finding) -> None:
         session.add(
             LiveLossOutage(
                 sample_id=finding.position.outage_id,
+                budget_id=finding.position.anchor.sample_id,
                 step=step,
                 wallet_id=finding.position.anchor.wallet_id,
                 recorded_at=datetime.now(UTC),

@@ -88,6 +88,13 @@ class LiveHaltRequestError(ValueError):
         self.code = code
 
 
+class LiveHaltAuditedRefusalError(LiveHaltRequestError):
+    """A refusal that added its own audit row, which commits although the request fails.
+
+    The refusing action must not have written anything else.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class LiveHaltActor:
     """Who set, swept or reset the latch.
@@ -325,6 +332,8 @@ async def commit_live_halt_write[ResultT](
 ) -> ResultT:
     """Run one latch or reset in a fresh session and commit it.
 
+    A :class:`LiveHaltAuditedRefusalError` commits only the refusal's audit row.
+
     Args:
         repository: Repository for the configured database.
         action: One of the session-level latch operations.
@@ -333,7 +342,11 @@ async def commit_live_halt_write[ResultT](
         The action's result after a successful commit.
     """
     async with repository.session() as session:
-        result = await action(session)
+        try:
+            result = await action(session)
+        except LiveHaltAuditedRefusalError:
+            await session.commit()
+            raise
         await session.commit()
         return result
 

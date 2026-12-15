@@ -26,6 +26,7 @@ from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_loss_risk import FundingClaim
 from snapper.core.live_loss_risk import effective_loss_limit
+from snapper.core.live_loss_risk import funding_value_eur
 from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import pending_incoming_eur
 from snapper.core.live_wallet_risk import WalletMarginSize
@@ -46,6 +47,37 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SEQUENCE: Final[str] = "live_loss"
 FUNDING_UNVALUED: Final[str] = "funding_unvalued"
+_SEEN_DEBIT_SAMPLES: Final[int] = 200
+"""More samples than the 30 minute ledger overlap holds, retakes included."""
+
+
+def _listed(value: object) -> list[object]:
+    """Read a stored JSON list, or nothing."""
+    return value if isinstance(value, list) else []
+
+
+class LiveLossClockError(RuntimeError):
+    """This host's clock lags a stored version by more than the allowed skew."""
+
+
+def require_clock(clock: StoreClock, recorded: datetime) -> None:
+    """Refuse to version a row that this host's clock places in the future.
+
+    Up to the allowed skew the new version simply starts where the old one
+    did. Beyond it the clock is wrong, so nothing is written: the sample is
+    dropped and an admin request is unavailable.
+
+    Args:
+        clock: Event time of this transaction.
+        recorded: Start of the version to replace.
+
+    Raises:
+        LiveLossClockError: When the version starts more than the skew later.
+    """
+    if recorded - clock.now > CLOCK_SKEW:
+        raise LiveLossClockError(
+            f"Host clock {clock.now.isoformat()} lags a stored version from {recorded.isoformat()}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +222,8 @@ def marked_funding(row: LiveLossFunding, prices: dict[str, Decimal]) -> FundingC
         The claim including its stored valuation and the latest mark.
     """
     price = prices.get(row.asset)
-    return funding_claim(row, current_eur=None if price is None else Decimal(row.amount) * price)
+    current = None if price is None else funding_value_eur(Decimal(row.amount), price)
+    return funding_claim(row, current_eur=current)
 
 
 def funding_claim(
@@ -387,26 +420,58 @@ class LiveLossStore:
             )
         ).one_or_none()
 
-    async def last_valid_before(self, account_id: str, before: datetime) -> LiveLossSample | None:
-        """Read the newest valid sample of an account stored before a moment.
+    async def budget_reference(
+        self, anchor: LiveLossAnchor, sample_id: str
+    ) -> LiveLossSample | None:
+        """Read a valid reference sample of the anchor's budget by its public ID.
 
         Args:
-            account_id: Account identity reported by Kraken.
-            before: Exclusive upper bound of the sample's store time.
+            anchor: Open anchor.
+            sample_id: Public ID recorded with a funding entry.
 
         Returns:
-            The sample, or None.
+            The sample, or None when it is missing, invalid, on another
+            account or older than the sample that started the budget.
         """
+        start = (
+            select(LiveLossSample.id)
+            .where(LiveLossSample.public_id == anchor.sample_id)
+            .scalar_subquery()
+        )
         return await self.session.scalar(
-            select(LiveLossSample)
+            select(LiveLossSample).where(
+                LiveLossSample.public_id == sample_id,
+                LiveLossSample.wallet_id == self.wallet_id,
+                LiveLossSample.account_id == anchor.account_id,
+                LiveLossSample.valid,
+                LiveLossSample.id >= start,
+            )
+        )
+
+    async def seen_earn_debits(self, sample: LiveLossSample) -> frozenset[str]:
+        """Collect the Earn debits that walks had read by a sample's commit.
+
+        Args:
+            sample: Reference sample.
+
+        Returns:
+            Venue ledger IDs from that sample and the samples just before it.
+        """
+        rows = await self.session.scalars(
+            select(LiveLossSample.evidence)
             .where(
                 LiveLossSample.wallet_id == self.wallet_id,
-                LiveLossSample.account_id == account_id,
-                LiveLossSample.valid,
-                LiveLossSample.timestamp < before,
+                LiveLossSample.account_id == sample.account_id,
+                LiveLossSample.id <= sample.id,
             )
             .order_by(LiveLossSample.id.desc())
-            .limit(1)
+            .limit(_SEEN_DEBIT_SAMPLES)
+        )
+        return frozenset(
+            str(ledger_id)
+            for evidence in rows
+            if evidence is not None
+            for ledger_id in _listed(evidence.get("earn_debits"))
         )
 
     async def newest_sample(self) -> LiveLossSample | None:
@@ -568,17 +633,22 @@ class LiveLossStore:
             size != WalletMarginSize() for size in snapshot.evidence.margin.values()
         )
 
-    async def outage_steps(self, sample_id: str) -> set[str]:
-        """Read which steps of an outage already happened.
+    async def outage_steps(self, position: LossPosition) -> set[str]:
+        """Read which steps of an outage already happened in the current budget.
+
+        A re-anchor on the outage's own sample starts a budget with no step.
 
         Args:
-            sample_id: Outage identity from :attr:`LossPosition.outage_id`.
+            position: Where the account stands.
 
         Returns:
             Any of ``blind`` and ``latched``.
         """
         rows = await self.session.scalars(
-            select(LiveLossOutage.step).where(LiveLossOutage.sample_id == sample_id)
+            select(LiveLossOutage.step).where(
+                LiveLossOutage.sample_id == position.outage_id,
+                LiveLossOutage.budget_id == position.anchor.sample_id,
+            )
         )
         return set(rows)
 
@@ -661,10 +731,12 @@ class LiveLossStore:
     ) -> None:
         """Version a pending entry while retaining its ledger identity and detection time.
 
-        A host clock behind the stored version, after a step back or across
-        hosts, must neither drop a sample nor refuse a confirmation, so the
-        new version never starts before the one it replaces.
+        A host clock up to the allowed skew behind the stored version, after
+        a step back or across hosts, must neither drop a sample nor refuse a
+        confirmation, so the new version never starts before the one it
+        replaces. A larger lag fails closed, see :func:`require_clock`.
         """
+        require_clock(clock, row.timestamp)
         kept = {
             column: getattr(row, column)
             for column in (
@@ -679,6 +751,7 @@ class LiveLossStore:
                 "ledger_time",
                 "detected_at",
                 "detected_eur",
+                "reference_sample_id",
             )
         }
         await upsert_scd2(

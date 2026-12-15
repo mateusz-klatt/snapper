@@ -68,7 +68,7 @@ class _Page:
 def _outage_page(outage: LiveLossOutage) -> _Page:
     """Describe one outage."""
     return _Page(
-        f"outage.{outage.sample_id}",
+        f"outage.{outage.budget_id}.{outage.sample_id}",
         outage.recorded_at,
         "Live account equity unknown",
         (

@@ -1677,7 +1677,7 @@ the same account or releasing the halt leaves the anchor in place.
 
 ### Before first use
 
-1. Migrate through 0084 after 0083. Keep `live_trading_mode` halted. The
+1. Migrate through 0085 after 0083. Keep `live_trading_mode` halted. The
     credentialed executor needs account identity, balance, trade balance and
     ledger reads in addition to the wallet's existing order and position reads.
 2. Inspect `GET /api/live-loss/status` or `snapper live-loss status`. Check the
@@ -1778,9 +1778,15 @@ the sample's start and its commit, each widened by five seconds of clock
 skew, at which every walked balance equals the sample. Clock skew therefore
 neither admits an earlier debit nor drops a later move. A round trip back to
 the same balances within those few seconds stays pending.
+An Earn debit that any walk had read by the reference sample's commit never
+pairs, and neither does a leg that shares its posting time with another entry
+inside those bounds. Both stay pending.
 An incomplete walk cannot prove a move, so its Earn credits are stored as
-pending. The next complete walk reviews them against the last valid sample
-before they were detected and returns proven internal credits to baseline.
+pending. The next complete walk reviews them against the valid sample recorded
+when they were detected, never one older than the budget, and returns proven
+internal credits to baseline. A walk is complete only at a short page and with
+at least as many distinct entries as Kraken's reported `count`. Otherwise it
+starts over and coverage does not advance.
 Keep each `.F`, `.S`, `.M` and bonded `.B` balance separate and use its
 underlying asset's price. A suffix alone never exempts a transfer.
 Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
@@ -1847,6 +1853,10 @@ Automatic and manual purges keep 30 days of samples, the latest identified
 account per wallet, the latest valid sample per account, both readings behind
 each loss latch, and every sample cited by an anchor version or outage. An
 isolated breach can age out. All funding and anchor versions remain.
+Outage steps belong to the budget, so a re-anchor on the outage's own sample
+starts with none consumed. A host clock more than five seconds behind a stored
+funding or anchor version fails closed: the sample is not stored and admin
+actions answer 503. Funding values use 50 digits, rounded towards a larger loss.
 Downgrade locks the loss tables before checking and refuses even a closed
 anchor. Do not remove history to force a downgrade.
 
@@ -1865,6 +1875,9 @@ usable price feed. Only a human owner with `reset:live_halt` can do this.
 3. Establish a conservative positive EUR value for each credit from independent
     records. Include at least the gross proceeds if sold. Understating a credit
     can hide a loss. The anchor keeps 50 significant digits and rounds upwards.
+    An EUR credit must be confirmed at exactly its ledger amount. Every refused
+    confirmation, including an unknown or already confirmed ledger ID, writes
+    a `live-loss-funding-refused` control audit.
     An amount too small to move it, or longer than 80 characters, is refused.
     If you cannot support a value, keep the halt set.
 4. Send an authenticated `POST /api/live-loss/confirm-funding` with the header

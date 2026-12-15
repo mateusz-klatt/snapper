@@ -3935,19 +3935,24 @@ class LiveLossFunding(TemporalMixin, Base):
     state: Mapped[str] = mapped_column(String(16))
     confirmed_eur: Mapped[str | None] = mapped_column(String(80))
     actor: Mapped[str | None] = mapped_column(String(128))
+    reference_sample_id: Mapped[str | None] = mapped_column(UUIDColumn())
+    """Last valid sample before detection, the only reference that may pair an Earn credit."""
 
 
 class LiveLossOutage(Base):
     """One step of an outage, which the last valid sample before it identifies.
 
     ``blind`` is recorded once the outage blocks new exposure and pages, and
-    ``latched`` when it latched the halt. Each happens once per outage, also
-    after a restart or a reset.
+    ``latched`` when it latched the halt. Each happens once per outage and
+    budget, also after a restart or a reset. A new budget starts afresh even
+    when it was sealed on the outage's sample.
     """
 
     __tablename__ = "live_loss_outages"
     __table_args__ = (CheckConstraint(CK_LIVE_LOSS_OUTAGE_STEP, name="ck_live_loss_outages_step"),)
     sample_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    budget_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    """Sample that started the budget, ``anchor.sample_id``. Empty for rows before 0085."""
     step: Mapped[str] = mapped_column(String(16), primary_key=True)
     wallet_id: Mapped[str] = mapped_column(String(36))
     recorded_at: Mapped[datetime] = mapped_column(TZDateTime())

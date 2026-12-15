@@ -56,6 +56,7 @@ from tests.application.trade.test_live_wallet_admission import _margin
 from tests.application.trade.test_live_wallet_admission import _store_booked_short
 from tests.application.trade.test_live_wallet_admission import _store_cash_position
 from tests.application.trade.test_live_wallet_admission import _wallet_executor
+from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import margin_position
 from tests.helpers.live_halt import seed_cap_reduction_exemption
@@ -94,7 +95,7 @@ async def test_restart_outage_boundaries(
             await restart.engine.dispose()
         async with halt_repo.session() as session:
             store = LiveLossStore(session, wallet)
-            steps = await store.outage_steps(sample.public_id)
+            steps = await store.outage_steps(await store.position(anchor))
             assert ("blind" in steps) == (seconds >= 120)
             assert ("latched" in steps) == (seconds >= 900 and exposed)
             assert (exposure_block(await store.position(anchor), now) is not None) == (
@@ -857,3 +858,43 @@ async def test_latched_breaches_leave_later_outages_armed(
     clock.now.return_value = cleared.requested_at + timedelta(seconds=901)
     await watch.watch_live_loss(case.rival)
     assert (await _state(case.primary)).latched
+
+
+async def test_new_budget_on_the_outage_sample_starts_unconsumed(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scope outage steps to the budget, so a re-anchor cannot inherit a consumed latch.
+
+    Given a sample whose outage already latched the previous budget,
+    When the owner re-anchors on that sample and the account then stays blind with exposure,
+    Then the watch latches again at fifteen minutes.
+    """
+    case = wallet_case
+    wallet = case.credential.wallet_public_id
+    async with case.primary.session() as session:
+        anchor = await LiveLossStore(session, wallet).anchor(ACCOUNT_A)
+        assert anchor
+        sample = loss_sample(wallet)
+        sample.exposure, sample.anchor_id = True, anchor.anchor_id
+        session.add(sample)
+        session.add(
+            LiveLossOutage(
+                sample_id=sample.public_id,
+                budget_id=anchor.sample_id,
+                step="latched",
+                wallet_id=wallet,
+                recorded_at=datetime.now(UTC),
+            )
+        )
+        await session.execute(
+            update(LiveLossAnchor)
+            .where(LiveLossAnchor.anchor_id == anchor.anchor_id)
+            .values(sample_id=sample.public_id, kind="re_anchor")
+        )
+        await session.commit()
+    clock = MagicMock()
+    monkeypatch.setattr(watch, "datetime", clock)
+    clock.now.return_value = sample.requested_at + timedelta(seconds=901)
+    await watch.watch_live_loss(case.rival)
+    assert (await _state(case.primary)).latched
+    assert sorted(await _outage_steps(case)) == ["blind", "latched", "latched"]

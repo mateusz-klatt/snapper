@@ -20,7 +20,9 @@ the middle call prove that all three describe one moment.
 
 ``Ledgers`` (https://docs.kraken.com/api/docs/rest-api/get-ledgers) returns 50
 entries per page, newest first. Its ``count`` is documented not to be the total,
-so a walk ends only at the first page with fewer than 50 entries.
+so a walk ends only at the first page with fewer than 50 entries. It counts as
+complete only with at least ``count`` distinct entries. A short page that
+reports more than the walk holds fails closed, also if ``count`` overstates.
 
 The private calls share one nonce lock with order traffic. A read is skipped
 while an order is in flight or the lock is taken, and tried again until the
@@ -28,6 +30,7 @@ sample's deadline.
 """
 
 import asyncio
+from collections import Counter
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -140,6 +143,21 @@ class AccountReading:
 
 
 @dataclass(frozen=True, slots=True)
+class LedgerReference:
+    """The valid sample an Earn move is proven against.
+
+    Attributes:
+        read_between: Earliest and latest time of its balance read.
+        balances: Its balances.
+        seen_debits: Earn debits that some walk had read by its commit.
+    """
+
+    read_between: tuple[datetime, datetime]
+    balances: dict[str, Decimal]
+    seen_debits: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
 class LedgerPass:
     """What one ledger pass returned.
 
@@ -161,6 +179,18 @@ class LedgerPass:
         """
         return {entry.venue_ledger_id: entry for entry in self.entries if _funding_candidate(entry)}
 
+    def earn_debits(self) -> list[str]:
+        """List the Earn debits read so far, which no later credit may pair with.
+
+        Returns:
+            Venue ledger IDs, sorted.
+        """
+        return sorted(
+            entry.venue_ledger_id
+            for entry in self.entries
+            if is_earn_move(entry.ledger_type, entry.subtype) and Decimal(entry.amount) < 0
+        )
+
     def balances(self) -> list[LedgerBalance]:
         """Project the entries onto the balances they report.
 
@@ -170,11 +200,7 @@ class LedgerPass:
         return [_balance(entry) for entry in self.entries]
 
     def internal_credits(
-        self,
-        read_between: tuple[datetime, datetime],
-        previous: dict[str, Decimal],
-        current: dict[str, Decimal],
-        marks: dict[str, AssetMark],
+        self, reference: LedgerReference, current: dict[str, Decimal], marks: dict[str, AssetMark]
     ) -> set[str]:
         """Exempt only paired Earn legs posted after the reference balances were read.
 
@@ -182,11 +208,13 @@ class LedgerPass:
         with a later credit and count that credit as profit. The reference is
         found by its balances in the ledger, see
         :func:`snapper.core.live_loss_risk.ledger_cut`, so neither the time
-        spent reading nor clock skew moves it.
+        spent reading nor clock skew moves it. A debit that a walk had read by
+        the reference's commit never pairs. Neither does a leg that shares
+        its time with another posting inside the read bounds, because the
+        cut cannot tell on which side of the balance read it lies.
 
         Args:
-            read_between: Earliest and latest time of the reference balance read.
-            previous: Reference balances.
+            reference: Valid sample the move is proven against.
             current: Balances being sampled.
             marks: Prices for the rounding tolerance.
 
@@ -195,10 +223,13 @@ class LedgerPass:
         """
         if not self.complete:
             return set()
-        low, high = (Decimal(str(moment.timestamp())) for moment in read_between)
+        low, high = (Decimal(str(moment.timestamp())) for moment in reference.read_between)
+        previous = reference.balances
         cut = ledger_cut(tuple(self.balances()), previous, marks, (low, high))
         if cut is None:
             return set()
+        times = Counter(Decimal(entry.ledger_time) for entry in self.entries)
+        tied = {moment for moment, count in times.items() if count > 1 and low <= moment <= high}
         window = [entry for entry in self.entries if Decimal(entry.ledger_time) > cut]
         groups: dict[str, list[KrakenLedgerEntry]] = {}
         for entry in window:
@@ -207,9 +238,11 @@ class LedgerPass:
         balances = tuple(_balance(entry) for entry in window)
         internal = set()
         for pair in groups.values():
-            if len(pair) != 2:
+            if len(pair) != 2 or {Decimal(entry.ledger_time) for entry in pair} & tied:
                 continue
             debit, credit = sorted(pair, key=lambda entry: Decimal(entry.amount))
+            if debit.venue_ledger_id in reference.seen_debits:
+                continue
             if _matching_move(debit, credit) and move_reconciled(
                 balances, (_balance(debit), _balance(credit)), previous, current, marks
             ):
@@ -350,6 +383,8 @@ class LedgerWalker:
 
         Return already observed funding even if a later page fails. Only a
         completed walk may advance the cursor or explain a balance increase.
+        A walk that ends with fewer distinct entries than Kraken reported for
+        the window missed some, so it is incomplete and starts over.
 
         Args:
             reader: Policy that yields to order traffic.
@@ -365,7 +400,7 @@ class LedgerWalker:
             for _ in range(_LEDGER_PAGES_PER_PASS):
                 if await walk.next_page(self.client, reader):
                     self._walk = None
-                    return walk.result(complete=True)
+                    return walk.result(complete=len(walk.entries) >= walk.count)
         except Exception as exc:
             logger.warning("Live loss ledger read failed: {}", type(exc).__name__)
         return walk.result(complete=False)
@@ -378,6 +413,8 @@ class _Walk:
     started_at: datetime
     start: datetime
     offset: int = 0
+    count: int = 0
+    """Entries Kraken reported for the window on the latest page."""
     entries: dict[str, KrakenLedgerEntry] = field(default_factory=dict)
 
     async def next_page(self, client: KrakenAccountReader, reader: PatientReader) -> bool:
@@ -389,6 +426,7 @@ class _Walk:
             for entry in page.entries
         )
         self.offset += len(page.entries)
+        self.count = page.count
         return len(page.entries) < KRAKEN_LEDGER_PAGE_SIZE
 
     def result(self, *, complete: bool) -> LedgerPass:

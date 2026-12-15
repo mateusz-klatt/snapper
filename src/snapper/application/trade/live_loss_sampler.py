@@ -35,6 +35,7 @@ from snapper.application.trade.live_loss_account import READ_DEADLINE
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_account import KrakenAccountReader
 from snapper.application.trade.live_loss_account import LedgerPass
+from snapper.application.trade.live_loss_account import LedgerReference
 from snapper.application.trade.live_loss_account import LedgerWalker
 from snapper.application.trade.live_loss_account import PatientReader
 from snapper.application.trade.live_loss_account import SplitReadingError
@@ -53,6 +54,7 @@ from snapper.core.live_loss_risk import EquityReading
 from snapper.core.live_loss_risk import Holding
 from snapper.core.live_loss_risk import account_holdings
 from snapper.core.live_loss_risk import breach_verdict
+from snapper.core.live_loss_risk import funding_value_eur
 from snapper.core.live_loss_risk import halt_reason
 from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
@@ -380,10 +382,10 @@ async def _store_funding(
     funding = seen.ledger.funding()
     internal = set[str]()
     if previous is not None and seen.reading is not None:
-        internal = seen.ledger.internal_credits(
-            _read_between(previous), sample_balances(previous), seen.reading.balances, seen.marks
-        )
-    await _release_paired_credits(store, seen, funding.keys(), clock)
+        reference = await _reference(store, previous)
+        internal = seen.ledger.internal_credits(reference, seen.reading.balances, seen.marks)
+    if anchor is not None:
+        await _release_paired_credits(store, seen, anchor, funding.keys(), clock)
     known = await store.known_ledger_ids(str(seen.account_id), funding)
     for ledger_id, entry in sorted(funding.items()):
         if ledger_id in known:
@@ -404,6 +406,7 @@ async def _store_funding(
                 detected_at=clock.now,
                 detected_eur=None if value is None else str(value),
                 state="baseline" if anchor is None or ledger_id in internal else "pending",
+                reference_sample_id=None if previous is None else previous.public_id,
                 **clock.columns(),
             )
         )
@@ -419,41 +422,47 @@ async def _store_funding(
 
 
 async def _release_paired_credits(
-    store: LiveLossStore, seen: Observation, walked: Iterable[str], clock: StoreClock
+    store: LiveLossStore,
+    seen: Observation,
+    anchor: LiveLossAnchor,
+    walked: Iterable[str],
+    clock: StoreClock,
 ) -> None:
-    """Pair pending credits from the valid sample that preceded their detection.
+    """Pair pending credits from the valid sample recorded when they were detected.
 
-    That sample is no older than the anchor, because no budget can start
-    while funding is pending. A debit after its balance read therefore left
-    value inside the budget, and its credit only brings it back.
+    That sample is bound by its ID, so no clock step can choose another
+    one. It must not precede the sample that started the budget: a debit
+    after its balance read then left value inside the budget, and the
+    credit only brings it back.
     """
     ledger = seen.ledger
     if ledger is None or not ledger.complete or seen.reading is None:
         return
     ids = set(walked)
-    account_id = str(seen.account_id)
     rows = [
         row
-        for row in await store.pending(account_id)
+        for row in await store.pending(anchor.account_id)
         if row.ledger_id in ids and is_earn_move(row.entry_type, row.subtype)
     ]
-    if not rows:
-        return
-    reference = await store.last_valid_before(account_id, min(row.detected_at for row in rows))
-    if reference is None:
-        return
-    paired = ledger.internal_credits(
-        _read_between(reference), sample_balances(reference), seen.reading.balances, seen.marks
-    )
-    for row in rows:
-        if row.ledger_id in paired:
-            logger.info("Live account Earn credit {} paired after all", row.ledger_id)
-            await store.release_credit(row, clock)
+    for sample_id in sorted({row.reference_sample_id or "" for row in rows}):
+        reference = await store.budget_reference(anchor, sample_id)
+        if reference is None:
+            continue
+        found = await _reference(store, reference)
+        paired = ledger.internal_credits(found, seen.reading.balances, seen.marks)
+        for row in rows:
+            if row.reference_sample_id == sample_id and row.ledger_id in paired:
+                logger.info("Live account Earn credit {} paired after all", row.ledger_id)
+                await store.release_credit(row, clock)
 
 
-def _read_between(sample: LiveLossSample) -> tuple[datetime, datetime]:
+async def _reference(store: LiveLossStore, sample: LiveLossSample) -> LedgerReference:
     """Bound a sample's balance read by its start and its commit, allowing for skew."""
-    return sample.requested_at - CLOCK_SKEW, sample.timestamp + CLOCK_SKEW
+    return LedgerReference(
+        (sample.requested_at - CLOCK_SKEW, sample.timestamp + CLOCK_SKEW),
+        sample_balances(sample),
+        await store.seen_earn_debits(sample),
+    )
 
 
 def _value(asset: str, amount: Decimal, marks: dict[str, AssetMark]) -> Decimal | None:
@@ -461,7 +470,7 @@ def _value(asset: str, amount: Decimal, marks: dict[str, AssetMark]) -> Decimal 
     if asset == SETTLEMENT_CURRENCY:
         return amount
     mark = marks.get(asset)
-    return None if mark is None or mark.stale else amount * mark.price_eur
+    return None if mark is None or mark.stale else funding_value_eur(amount, mark.price_eur)
 
 
 async def _measure_loss(
@@ -607,6 +616,7 @@ def _evidence(seen: Observation, judged: _Judgement) -> JsonObject | None:
             for entry in (() if seen.ledger is None else seen.ledger.entries)
         ),
         "holdings": holdings,
+        "earn_debits": [*(() if seen.ledger is None else seen.ledger.earn_debits())],
         "other_prices_eur": {
             asset: str(mark.price_eur)
             for asset, mark in seen.marks.items()

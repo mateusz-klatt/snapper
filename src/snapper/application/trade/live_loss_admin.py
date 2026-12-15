@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltAuditedRefusalError
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt import read_live_halt
@@ -36,13 +37,16 @@ from snapper.core.live_loss_risk import AnchorKind
 from snapper.core.live_loss_risk import OutageStage
 from snapper.core.live_loss_risk import adjusted_anchor_eur
 from snapper.core.live_loss_risk import confirmation_floor_eur
+from snapper.core.live_loss_risk import funding_value_eur
 from snapper.core.live_loss_risk import outage_stage
+from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.data.live_loss_store import FUNDING_UNVALUED
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import funding_claim
 from snapper.data.live_loss_store import open_anchors
 from snapper.data.live_loss_store import read_loss_limit
+from snapper.data.live_loss_store import require_clock
 from snapper.data.live_loss_store import sample_holdings
 from snapper.data.live_loss_store import sample_prices
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -236,22 +240,15 @@ async def confirm_funding(
     work = await _Work.begin(session, request)
     anchor = _require_anchor(work.anchor, anchor_id)
     pending = {row.ledger_id: row for row in await work.store.pending(anchor.account_id)}
-    if not amounts or not amounts.keys() <= pending.keys():
-        raise LiveHaltRequestError(
-            "live_loss_funding_unknown", "Name at least one entry, and only entries still pending"
-        )
-    valid = await work.store.last_valid(anchor.account_id)
-    floors = _floors(anchor, pending.values(), valid, work.newest)
     audit: JsonObject = {"confirmed": {key: str(value) for key, value in amounts.items()}}
+    try:
+        equity = await _checked_funding(work, anchor, pending, amounts, unpriced_episode_id)
+    except LiveHaltRequestError as exc:
+        work.audit("live-loss-funding-refused", {**audit, "error": exc.code, "message": str(exc)})
+        raise LiveHaltAuditedRefusalError(exc.code, str(exc)) from exc
     if unpriced_episode_id is not None:
-        await work.require_unpriced_recovery(unpriced_episode_id)
         audit["episode_id"] = unpriced_episode_id
         audit["unpriced"] = [*sorted(amounts)]
-    for ledger_id, amount in amounts.items():
-        _require_amount(
-            pending[ledger_id], amount, floors[ledger_id], manual=unpriced_episode_id is not None
-        )
-    equity = _adjusted_anchor(Decimal(anchor.equity_eur), amounts.values())
     for ledger_id, amount in amounts.items():
         await work.store.confirm_funding(pending[ledger_id], amount, request.actor.name, work.clock)
     return await work.write(
@@ -265,6 +262,32 @@ async def confirm_funding(
         },
         audit,
     )
+
+
+async def _checked_funding(
+    work: _Work,
+    anchor: LiveLossAnchor,
+    pending: Mapping[str, LiveLossFunding],
+    amounts: Mapping[str, Decimal],
+    unpriced_episode_id: str | None,
+) -> Decimal:
+    """Match every amount to a pending ledger entry and return the moved anchor.
+
+    Each entry is confirmed once: a confirmed one is no longer pending.
+    """
+    if not amounts or not amounts.keys() <= pending.keys():
+        raise LiveHaltRequestError(
+            "live_loss_funding_unknown", "Name at least one entry, and only entries still pending"
+        )
+    valid = await work.store.last_valid(anchor.account_id)
+    floors = _floors(anchor, pending.values(), valid, work.newest)
+    if unpriced_episode_id is not None:
+        await work.require_unpriced_recovery(unpriced_episode_id)
+    for ledger_id, amount in amounts.items():
+        _require_amount(
+            pending[ledger_id], amount, floors[ledger_id], manual=unpriced_episode_id is not None
+        )
+    return _adjusted_anchor(Decimal(anchor.equity_eur), amounts.values())
 
 
 async def live_loss_status(session: AsyncSession) -> list[LiveLossStatus]:
@@ -436,11 +459,27 @@ class _Work:
                 "live_loss_orders_unresolved", "Wait until no order works and every send is settled"
             )
 
+    def audit(self, message_type: str, document: JsonObject) -> None:
+        """Add one control audit row about this wallet and account."""
+        audit_live_halt(
+            self.store.session,
+            message_type,
+            {
+                "wallet_public_id": self.store.wallet_id,
+                "account_id": self.account_id,
+                "reason": self.request.reason.strip(),
+                **document,
+            },
+            HaltWrite(self.request.actor, self.clock.now, self.clock.tracker),
+        )
+
     async def write(
         self, kind: AnchorKind, values: dict[str, object], document: JsonObject
     ) -> LiveLossStatus:
         """Insert the successor version and its audit row, then describe the result."""
         actor, previous = self.request.actor, self.anchor
+        if previous is not None:
+            require_clock(self.clock, previous.timestamp)
         anchor = await self.store.write_anchor(
             self.account_id,
             {
@@ -452,20 +491,15 @@ class _Work:
             },
             self.clock,
         )
-        audit_live_halt(
-            self.store.session,
+        self.audit(
             f"live-loss-{kind.replace('_', '-')}",
             {
-                "wallet_public_id": self.store.wallet_id,
-                "account_id": self.account_id,
-                "reason": self.request.reason.strip(),
                 "previous_anchor_id": None if previous is None else previous.anchor_id,
                 "previous_equity_eur": None if previous is None else previous.equity_eur,
                 "anchor_id": anchor.anchor_id,
                 "equity_eur": anchor.equity_eur,
                 **document,
             },
-            HaltWrite(actor, self.clock.now, self.clock.tracker),
         )
         await self.store.session.flush()
         return await wallet_loss_status(self.store.session, self.store.wallet_id)
@@ -519,6 +553,11 @@ def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal, *, ma
         raise LiveHaltRequestError(
             "live_loss_amount_refused", "Only unpriced credits accept a manual valuation"
         )
+    if units > 0 and row.asset == SETTLEMENT_CURRENCY and amount != units:
+        raise LiveHaltRequestError(
+            "live_loss_amount_refused",
+            f"{row.ledger_id} credited exactly {units} EUR. Confirm that amount",
+        )
     if units > 0 and ((floor <= 0 and not manual) or amount.is_zero()):
         raise LiveHaltRequestError(
             "live_loss_amount_refused",
@@ -552,11 +591,11 @@ def _floors(
             if valid is not None and valid.timestamp >= row.detected_at
             else None
         )
-        current = None if price is None else Decimal(row.amount) * price
+        current = None if price is None else funding_value_eur(Decimal(row.amount), price)
         claim = funding_claim(row, current_eur=current, budget_start=anchor.budget_started_at)
         floor = confirmation_floor_eur(claim)
         if newest is not None and newest.timestamp >= row.detected_at and row.asset in latest:
-            floor = max(floor, claim.amount * latest[row.asset])
+            floor = max(floor, funding_value_eur(claim.amount, latest[row.asset]))
         floors[row.ledger_id] = floor
     return floors
 

@@ -538,6 +538,22 @@ def loss_eur(anchor: Decimal, equity: Decimal, pending_in: Decimal) -> Decimal:
         return anchor - equity + pending_in
 
 
+def funding_value_eur(amount: Decimal, price: Decimal) -> Decimal:
+    """Value signed funding units at a mark, rounding towards a larger loss.
+
+    An incoming value rounds up, so it takes more out of the equity. An
+    outgoing value rounds towards zero, so it credits less to the anchor.
+
+    Args:
+        amount: Signed units.
+        price: EUR per unit.
+
+    Returns:
+        The signed EUR value at the precision of the readings.
+    """
+    return _UP.multiply(amount, price)
+
+
 def adjusted_anchor_eur(anchor: Decimal, amounts: Iterable[Decimal]) -> Decimal | None:
     """Move an anchor by confirmed funding at the precision of the readings.
 

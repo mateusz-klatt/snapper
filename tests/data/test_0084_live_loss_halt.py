@@ -33,6 +33,7 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import Setting
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0084_live_loss_halt")
+_GENERATIONS = import_module("snapper.data.migrations.versions.0085_live_loss_generations")
 _MODELS: tuple[type[Base], ...] = (
     LiveLossAnchor,
     LiveLossSample,
@@ -97,13 +98,15 @@ def test_upgrade_matches_the_models_and_seeds_fifty(dialect: str) -> None:
     """Create exactly the modelled tables and the default limit.
 
     Given: An empty database with the settings table.
-    When: Revision 0084 runs twice.
+    When: Revisions 0084 and 0085 each run twice.
     Then: Columns, nullability and index names equal the models, and one 50 EUR limit exists.
     """
     with _connection(dialect) as connection:
         Setting.__table__.create(connection)
         _MIGRATION.upgrade()
         _MIGRATION.upgrade()
+        _GENERATIONS.upgrade()
+        _GENERATIONS.upgrade()
         database = inspect(connection)
         for model in _MODELS:
             table = model.__table__
@@ -169,3 +172,51 @@ def test_postgresql_downgrade_locks_every_table_before_the_check(
     ]
     assert _MIGRATION._TABLES[0] == "live_loss_anchors"
     operations.drop_table.assert_not_called()
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", _POSTGRESQL])
+def test_generations_backfill_and_collapse(dialect: str) -> None:
+    """Scope existing outage steps to the open budget and collapse them on downgrade.
+
+    Given: An outage step from 0084 and an open anchor of its wallet.
+    When: 0085 upgrades, a step of a later budget is added and 0085 downgrades.
+    Then: The old step takes the open budget, and the downgrade keeps one row per step.
+    """
+    with _connection(dialect) as connection:
+        Setting.__table__.create(connection)
+        _MIGRATION.upgrade()
+        anchor = _anchor()
+        connection.execute(insert(LiveLossAnchor), [anchor])
+        sample_id, now = str(uuid7()), datetime.now(UTC).isoformat()
+        step = {
+            "sample_id": sample_id,
+            "step": "latched",
+            "wallet_id": "wallet",
+            "recorded_at": now,
+        }
+        connection.execute(
+            text(
+                "INSERT INTO live_loss_outages (sample_id, step, wallet_id, recorded_at) "
+                "VALUES (:sample_id, :step, :wallet_id, :recorded_at)"
+            ),
+            step,
+        )
+        _GENERATIONS.upgrade()
+        rows = connection.execute(LiveLossOutage.__table__.select()).all()
+        assert [(row.sample_id, row.budget_id) for row in rows] == [
+            (sample_id, anchor["sample_id"])
+        ]
+        connection.execute(
+            insert(LiveLossOutage),
+            [{**step, "recorded_at": datetime.now(UTC), "budget_id": sample_id}],
+        )
+        _GENERATIONS.downgrade()
+        database = inspect(connection)
+        assert "budget_id" not in {
+            item["name"] for item in database.get_columns("live_loss_outages")
+        }
+        assert "reference_sample_id" not in {
+            item["name"] for item in database.get_columns("live_loss_funding")
+        }
+        assert connection.execute(text("SELECT COUNT(*) FROM live_loss_outages")).scalar() == 1
+        _GENERATIONS.upgrade()

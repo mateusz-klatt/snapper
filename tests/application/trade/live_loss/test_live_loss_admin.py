@@ -1089,3 +1089,86 @@ async def test_version_conflict_is_unavailable(
     assert response.status_code == 503
     assert response.json()["detail"]["error_code"] == "live_loss_state_unavailable"
     assert "live_loss_funding" not in response.text
+
+
+async def _refusals(case: WalletCase) -> list[str]:
+    """Read the committed refusal audits."""
+    async with case.primary.session() as session:
+        rows = await session.scalars(
+            select(Control.payload).where(Control.message_type == "live-loss-funding-refused")
+        )
+        return [json.loads(row or "{}")["error"] for row in rows]
+
+
+async def test_eur_credit_is_confirmed_exactly_once(wallet_case: WalletCase) -> None:
+    """Take an EUR credit's value from its ledger row and audit every refusal.
+
+    Given a pending 10 EUR deposit,
+    When the owner types 11 EUR, names an unknown entry, confirms 10 EUR, then confirms again,
+    Then only the exact amount moves the anchor and each refusal leaves a committed audit row.
+    """
+    case = wallet_case
+    request = _request(case)
+    deposit = loss_funding(request.wallet_id, "10")
+    async with case.primary.session() as session:
+        session.add(deposit)
+        await session.commit()
+
+    async def confirm(amounts: dict[str, Decimal]) -> LiveLossStatus:
+        """Confirm against the anchor in force."""
+        anchor = (await _status(case)).anchor
+        assert anchor
+        return await commit_live_halt_write(
+            case.primary,
+            partial(confirm_funding, request=request, amounts=amounts, anchor_id=anchor.anchor_id),
+        )
+
+    before = (await _status(case)).anchor
+    for amounts in ({deposit.ledger_id: Decimal(11)}, {"unknown": Decimal(10)}):
+        with pytest.raises(LiveHaltRequestError):
+            await confirm(amounts)
+    assert (await _status(case)).anchor == before
+    assert before
+    moved = await confirm({deposit.ledger_id: Decimal("10.00")})
+    assert moved.anchor and Decimal(moved.anchor.equity_eur) == Decimal(before.equity_eur) + 10
+    with pytest.raises(LiveHaltRequestError) as again:
+        await confirm({deposit.ledger_id: Decimal(10)})
+    assert again.value.code == "live_loss_funding_unknown"
+    assert await _refusals(case) == [
+        "live_loss_amount_refused",
+        "live_loss_funding_unknown",
+        "live_loss_funding_unknown",
+    ]
+
+
+async def test_lagging_admin_clock_is_unavailable(wallet_case: WalletCase) -> None:
+    """Refuse to version an anchor that this host's clock places in the future.
+
+    Given an anchor stamped a minute ahead of the API host,
+    When the owner confirms a deposit,
+    Then the route answers 503 and the anchor stays.
+    """
+    case = wallet_case
+    status = await _status(case)
+    assert status.anchor
+    deposit = loss_funding(status.wallet_public_id, "10")
+    async with case.primary.session() as session:
+        session.add(deposit)
+        await session.execute(
+            update(LiveLossAnchor).values(timestamp=datetime.now(UTC) + timedelta(minutes=1))
+        )
+        await session.commit()
+    body = {
+        "wallet_public_id": status.wallet_public_id,
+        "anchor_id": status.anchor.anchor_id,
+        "amounts_eur": {deposit.ledger_id: "10"},
+        "reason": "Verified deposit",
+    }
+    async with _client(case.primary, _OWNER) as client:
+        response = await client.post("confirm-funding", json=body)
+    assert response.status_code == 503, response.text
+    after = (await _status(case)).anchor
+    assert after and (after.anchor_id, after.equity_eur) == (
+        status.anchor.anchor_id,
+        status.anchor.equity_eur,
+    )

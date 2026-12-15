@@ -1965,8 +1965,8 @@ def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> Non
     """
     repo = DatabaseRepository(f"sqlite:///{tmp_path / 'loss.db'}")
     Base.metadata.create_all(repo.engine)
-    sealed, breach, confirmed, blind, ordinary, recent = [
-        loss_sample(HALT_WALLET, age=days * 86400) for days in (32, 32, 32, 32, 32, 1)
+    sealed, breach, confirmed, blind, ordinary, referenced, recent = [
+        loss_sample(HALT_WALLET, age=days * 86400) for days in (32, 32, 32, 32, 32, 32, 1)
     ]
     anchor = loss_anchor(sealed)
     anchor.known_to = recent.timestamp
@@ -1974,9 +1974,15 @@ def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> Non
     confirmed.breach = True
     confirmed.evidence = {**(confirmed.evidence or {}), "confirms_breach": breach.public_id}
     outage = LiveLossOutage(
-        wallet_id=HALT_WALLET, sample_id=blind.public_id, step="blind", recorded_at=recent.timestamp
+        wallet_id=HALT_WALLET,
+        sample_id=blind.public_id,
+        budget_id=sealed.public_id,
+        step="blind",
+        recorded_at=recent.timestamp,
     )
-    expected = {row.public_id for row in (sealed, breach, confirmed, blind, recent)}
+    funding = loss_funding(HALT_WALLET)
+    funding.reference_sample_id = referenced.public_id
+    expected = {row.public_id for row in (sealed, breach, confirmed, blind, referenced, recent)}
     day = sealed.timestamp.date()
     try:
         with repo.get_session() as session:
@@ -1987,10 +1993,11 @@ def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> Non
                     confirmed,
                     blind,
                     ordinary,
+                    referenced,
                     recent,
                     anchor,
                     outage,
-                    loss_funding(HALT_WALLET),
+                    funding,
                 )
             )
             session.commit()

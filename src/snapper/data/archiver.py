@@ -63,6 +63,7 @@ from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
 from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossOutage
 from snapper.data.models import LiveLossSample
 from snapper.data.models import MarketSnapshot
@@ -1089,7 +1090,8 @@ class EventArchiver:
 
         A new anchor can only cite a fresh sample. The watch can only cite
         the latest valid one or an anchor. Keep the latest identified account
-        too, so pruning old evidence cannot reactivate a moved account.
+        too, so pruning old evidence cannot reactivate a moved account, and
+        every reference a funding entry was detected against.
         """
         if spec.model is not LiveLossSample:
             return self._repo.delete_rows_by_id(spec.model, row_ids)
@@ -1114,6 +1116,11 @@ class EventArchiver:
                 sample.id.not_in(identities),
                 sample.public_id.not_in(select(LiveLossAnchor.sample_id)),
                 sample.public_id.not_in(select(LiveLossOutage.sample_id)),
+                sample.public_id.not_in(
+                    select(LiveLossFunding.reference_sample_id).where(
+                        LiveLossFunding.reference_sample_id.is_not(None)
+                    )
+                ),
                 confirms.is_(None),
                 cast(sample.public_id, String).not_in(cited),
             )
