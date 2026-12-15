@@ -68,7 +68,6 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
-from snapper.data.order_resolution_admission import REFUSAL_CODE as RESOLUTION_REFUSAL_CODE
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import guard_row_for_command
 from snapper.data.order_resolution_admission import is_live_create
@@ -896,35 +895,6 @@ class TradingEngineService:
         """
         self._order_resolution = guard
 
-    def _refuse_unresolved_exposure(
-        self, prepared: PreparedStrategyOrder, policy: LiveStrategyOrderPolicy | None
-    ) -> bool:
-        """Refuse a prepared live order that is not proven to only reduce the position.
-
-        Takes precedence over every in-memory release: the working-order
-        timer, ``cancelled`` and rejection clear only the in-flight gate.
-        """
-        guard = self.order_resolution
-        if guard is None:
-            return False
-        quantity = (
-            prepared.quantity.exact
-            if isinstance(prepared.quantity, _LiveQuantity)
-            else Decimal(str(prepared.quantity))
-        )
-        detail = guard.exposure_refusal(
-            self.resolution_scope,
-            prepared.side,
-            float(quantity),
-            prepared.position_qty,
-            reduce_only=prepared.reduce_only,
-        )
-        if detail is None:
-            return False
-        self.last_sizing_refusal_reason = RESOLUTION_REFUSAL_CODE
-        self._log_live_refusal(policy, quantity, detail)
-        return True
-
     def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:
         """Return whether the engine uses linear Kraken Futures contract sizing."""
         return (
@@ -1625,12 +1595,7 @@ class TradingEngineService:
             return None
         if self.exchange == ExchangeEnum.PAPER:
             return self._prepare_paper_order(float(desired_units), current_price)
-        prepared = self._prepare_live_order(
-            desired_units, current_price, policy, max_close_base_qty
-        )
-        if prepared is not None and self._refuse_unresolved_exposure(prepared, policy):
-            return None
-        return prepared
+        return self._prepare_live_order(desired_units, current_price, policy, max_close_base_qty)
 
     def _prepare_paper_order(
         self, desired_units: float, current_price: float

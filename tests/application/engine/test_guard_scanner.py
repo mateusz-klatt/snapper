@@ -35,6 +35,7 @@ from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_ETL_VERSION
@@ -2356,6 +2357,81 @@ async def test_sweep_compensating_flattens_short_leg_with_buy(
     flattens = await _flatten_commands(_repo, "grp-1")
     assert len(flattens) == 1
     assert flattens[0].side == "buy"
+
+
+async def test_resolution_refusal_preserves_guard_and_continues_scan(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Escalate a refused flatten while still cancelling a live sibling.
+
+    Given: a filled futures leg with an unresolved order and a live second leg.
+    When: the scanner tries to flatten the first leg.
+    Then: its guard stays open, the sibling gets a cancel and the pair stays halted.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo)
+    store = OrderResolutionStore(_repo)
+    await store.open_guard(
+        {
+            "wallet_public_id": _WALLET,
+            "exchange": "kraken_futures",
+            "client_order_id": "cmd-0",
+            "instrument": "BTC-USD",
+            "side": "buy",
+            "quantity": 1.0,
+            "opened_at": _T0,
+        }
+    )
+    await _insert_leg(
+        _repo,
+        public_id="leg-1",
+        group_public_id="grp-1",
+        leg_index=1,
+        instrument="ETH-USD",
+        shard_key=_ETH_SHARD,
+        command_public_id="cmd-1",
+    )
+    await _insert_command(
+        _repo, public_id="cmd-1", correlation_id="grp-1", shard_key=_ETH_SHARD, status="dispatched"
+    )
+    trade_service = TradeService()
+    await _scanner(_repo, trade_service=trade_service)._scan_cycle(_T0)
+
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None
+    assert group["status"] == PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION.value
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert legs[0]["status"] == PairedExecutionLegStatusEnum.MANUAL_INTERVENTION.value
+    assert legs[0]["compensation_seq"] == 0
+    assert await _flatten_commands(_repo, "grp-1") == []
+    assert [guard.key.client_order_id for guard in await store.list_open()] == ["cmd-0"]
+    cancels = await _cancel_commands(_repo, "grp-1")
+    assert [cancel.supersedes_command_id for cancel in cancels] == ["cmd-1"]
+    assert await _repo.get_active_paired_execution_halt(_WALLET, "pairs-alpha", _GROUP_KEY)
+    assert trade_service.is_halted(_BTC_SHARD)
+    assert trade_service.is_halted(_ETH_SHARD)
+
+
+async def test_flatten_claim_failure_propagates(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an unexpected claim failure visible to the scanner's retry loop.
+
+    Given: a broken pair with exposure eligible for a flatten.
+    When: the repository fails during the claim.
+    Then: the error propagates and the leg remains eligible for retry.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo)
+    monkeypatch.setattr(
+        _repo,
+        "claim_leg_and_insert_flatten_command",
+        AsyncMock(side_effect=RuntimeError("claim failed")),
+    )
+    with pytest.raises(RuntimeError, match="claim failed"):
+        await _scanner(_repo)._scan_cycle(_T0)
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert legs[0]["status"] == PairedExecutionLegStatusEnum.FILLED.value
 
 
 async def test_live_compensation_above_notional_cap_escalates(

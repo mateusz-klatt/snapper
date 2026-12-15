@@ -3,7 +3,6 @@
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
-from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -139,9 +138,7 @@ async def test_failed_admission_never_notifies_outbox(monkeypatch: pytest.Monkey
     """
     socket = MagicMock()
     socket.tracker = SequenceTracker()
-    engine = TradingEngineService(
-        INSTRUMENT, cast(Any, socket), exchange="kraken", wallet_public_id=WALLET
-    )
+    engine = TradingEngineService(INSTRUMENT, socket, exchange="kraken", wallet_public_id=WALLET)
     wire_live_order_backend(engine)
     engine._caps_enforcer = None
     guard = OrderResolutionGuard(MagicMock())

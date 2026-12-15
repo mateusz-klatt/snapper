@@ -16,6 +16,7 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
+from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import WALLET
@@ -63,31 +64,21 @@ def guard(repository: SQLAlchemyRepository, clock: Clock) -> OrderResolutionGuar
     return OrderResolutionGuard(OrderResolutionStore(repository), clock)
 
 
-def test_admission_refuses_increases_and_admits_proven_reductions(
-    guard: OrderResolutionGuard,
-) -> None:
-    """Only orders proven to reduce the booked position pass while guarded.
+def test_mirror_tracks_booking_in_one_scope(guard: OrderResolutionGuard) -> None:
+    """Track unresolved orders separately from wallet admission.
 
-    Given: no guard, then an unresolved 0.5 sell on a booked long of 1.0,
-    When: orders of each shape are checked,
-    Then: increases and possible overshoots are refused, reductions admitted.
+    Given: an unresolved sell and a partial fill,
+    When: the coordinator updates its local mirror,
+    Then: only the relevant scope reports an unresolved order.
     """
-    assert guard.exposure_refusal(SCOPE, "buy", 5.0, 0.0, reduce_only=False) is None
+    assert guard.unresolved(SCOPE) == []
     row = guard_row("cid-sell", 0.5)
     row["side"] = "sell"
     guard.track(row)
     guard.note_booked("cid-sell", 0.1)
     guard.note_booked("cid-other", 1.0)
-    assert guard.exposure_refusal(SCOPE, "buy", 0.1, 1.0, reduce_only=False) is not None
-    assert guard.exposure_refusal(SCOPE, "buy", 0.1, 0.0, reduce_only=False) is not None
-    assert guard.exposure_refusal(SCOPE, "sell", 0.6, 1.0, reduce_only=False) is None
-    assert guard.exposure_refusal(SCOPE, "sell", 0.7, 1.0, reduce_only=False) is not None
-    assert guard.exposure_refusal(SCOPE, "buy", 0.5, -1.0, reduce_only=False) is None
-    assert guard.exposure_refusal(SCOPE, "sell", 9.0, 1.0, reduce_only=True) is None
-    assert (
-        guard.exposure_refusal((WALLET, "kraken", "ETH-USD"), "buy", 1.0, 0.0, reduce_only=False)
-        is None
-    )
+    assert guard.unresolved((WALLET, "kraken", "ETH-USD")) == []
+    assert guard._orders["cid-sell"].booked == 0.1
     assert guard.unresolved(SCOPE) == ["cid-sell"]
     assert guard.is_unresolved("cid-sell") and not guard.is_unresolved("cid-x")
     assert guard.key_of("cid-x") is None and guard.scope_of("cid-x") is None
@@ -146,6 +137,84 @@ async def test_refresh_keeps_orders_tracked_during_the_read(
     monkeypatch.setattr(store, "list_open", read_while_tracking)
     await guard.refresh()
     assert sorted(guard.unresolved_orders()) == ["cid-1", "cid-late"]
+
+
+async def test_old_sweep_cannot_clear_a_new_projection_hold(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the hold when the sweep receives its snapshot after a newer refresh.
+
+    Given: a sweep has read the guard before an unidentified fill arrives.
+    When: the fill handler persists and reads its hold before the sweep resumes.
+    Then: both the durable guard and its projection hold remain visible.
+    """
+    await open_tracked(repository, guard, guard_row())
+    store = guard._store
+    read = store.list_open
+
+    async def delayed_snapshot() -> list[OpenGuard]:
+        """Complete the fill handler between the sweep's read and its return."""
+        stale = await read()
+        monkeypatch.setattr(store, "list_open", read)
+        await guard.park_unbookable_fill(guard_row())
+        assert guard.has_unbookable_fill(SCOPE)
+        return stale
+
+    monkeypatch.setattr(store, "list_open", delayed_snapshot)
+    await guard.sweep()
+    assert guard.has_unbookable_fill(SCOPE)
+    assert guard.unresolved(SCOPE) == ["cid-1"]
+    assert [row.hold_kind for row in await read()] == ["fill_without_exec_id"]
+
+
+async def test_old_proof_preserves_reopened_generation(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proof result may refer to a superseded generation.
+
+    Given: proof released a cancelled order.
+    When: a late fill reopens it before the proof result reaches the mirror.
+    Then: the mirror keeps the new generation.
+    """
+    await open_tracked(repository, guard, guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    prove = guard._store.prove_and_release
+
+    async def delayed_proof(key: GuardKey, now: datetime) -> ResolutionProof:
+        """Reopen the released order before the previous proof resumes."""
+        proof = await prove(key, now)
+        assert await guard.reopen_after_late_fill(key)
+        return proof
+
+    monkeypatch.setattr(guard._store, "prove_and_release", delayed_proof)
+    assert await guard.resolve("cid-1") == ResolutionProof("released")
+    assert guard.key_of("cid-1") == GuardKey(WALLET, "kraken", "cid-1", 1)
+
+
+async def test_restart_skips_foreign_and_owner_reviewed_fills(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """Only unreviewed local observations require a new hold.
+
+    Given: an unidentified durable fill without an active order.
+    When: the owning coordinator recovers it, then an owner audits the hold.
+    Then: foreign recovery and recovery after the reset open no generation.
+    """
+    await add_event(
+        repository, "fill_observed", status="filled", side="buy", fill_size=1.0, fill_price=100.0
+    )
+    await guard.restore_unbookable_fills(repository, lambda _shard: False)
+    assert guard.unresolved_orders() == []
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    assert guard.has_unbookable_fill(SCOPE)
+    rows = await guard._store.list_open()
+    async with repository.session() as session:
+        await release_by_owner(session, rows, ("owner", "verified"), NOW)
+        await session.commit()
+    guard.reset()
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    assert guard.unresolved_orders() == []
+    assert not guard.has_unbookable_fill(SCOPE)
 
 
 async def test_hold_and_contradiction(
@@ -236,12 +305,33 @@ async def test_health_levels(guard: OrderResolutionGuard) -> None:
     assert guard.health("walutomat", NOW + timedelta(hours=1)).status == HealthStatusEnum.HEALTHY
 
 
+async def test_unidentified_fill_is_scoped_even_if_wallet_ids_share_an_order_id(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """A second wallet with the same client order id cannot hide a missing fill.
+
+    Given: one held order and a matching client order id on a different wallet,
+    When: the coordinator rebuilds its view,
+    Then: only the held wallet's projection remains unavailable.
+    """
+    await guard.park_unbookable_fill(guard_row())
+    other = guard_row()
+    other["wallet_public_id"] = "00000000-0000-7000-8000-000000000075"
+    other["opened_at"] = NOW + timedelta(seconds=1)
+    await OrderResolutionStore(repository).open_guard(other)
+    await guard.refresh()
+    assert guard.has_unbookable_fill(SCOPE)
+    assert not guard.has_unbookable_fill((other["wallet_public_id"], "kraken", "BTC-USD"))
+    guard.reset()
+    assert not guard.has_unbookable_fill(SCOPE)
+
+
 async def test_late_fill_reopens_released_guard(
     guard: OrderResolutionGuard, repository: SQLAlchemyRepository
 ) -> None:
     """A fill after the release reopens the guard as a new generation.
 
-    Given: a guard released on a rejection, a tracked order and an unknown one,
+    Given: a released guard still in the mirror, a tracked order and an unknown one,
     When: a late fill is announced for each,
     Then: only the released guard reopens, with a warning, as generation 1.
     """
@@ -249,6 +339,8 @@ async def test_late_fill_reopens_released_guard(
     await add_event(repository, "order_rejected", cid="cid-2")
     assert (await guard.resolve("cid-2")) == ResolutionProof("released")
     guard.track(guard_row("cid-open"))
+    guard.track(guard_row("cid-2"))
+    assert guard.key_of("cid-2") == GuardKey(WALLET, "kraken", "cid-2")
     messages: list[str] = []
     sink = logger.add(lambda message: messages.append(message.record["level"].name))
     try:
@@ -282,5 +374,5 @@ async def test_order_parked_for_review_blocks_exposure(
     """
     await OrderResolutionStore(repository).park_for_review(guard_row("cid-r"), "ValueError", NOW)
     await guard.refresh()
-    assert guard.exposure_refusal(SCOPE, "buy", 0.1, 0.0, reduce_only=False) is not None
+    assert guard.unresolved(SCOPE) == ["cid-r"]
     assert (await guard.resolve("cid-r")) == ResolutionProof("held")

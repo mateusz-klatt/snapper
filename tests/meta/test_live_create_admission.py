@@ -1,25 +1,29 @@
-"""Meta-audit: every writer of a trade command row passes the central live admission.
+"""Audit statically visible command writes for central live admission.
 
-A live CREATE reaches the venue only from a committed ``trade_commands`` row:
-the outbox polls that table and ``notify()`` only wakes the poller. So the
-order-resolution guard holds for every live order exactly when every function
-that writes a new ``TradeCommand`` row calls ``admit_live_create`` in the same
-transaction before it stages the row. This audit discovers those functions
-statically, in the style of ``scripts/check_delegate_boundary.py``:
+The outbox polls committed ``trade_commands`` rows. Each new order must pass
+``admit_live_create`` in the same transaction before the writer stages its row.
+This audit checks common Python write paths under ``src/snapper`` and
+``proprietary/src``.
 
-- every ``TradeCommand(...)`` construction and every Core ``insert(TradeCommand)``
-  under ``src/snapper`` and ``proprietary/src`` must be preceded, inside the same
-  function, by a call to ``admit_live_create``;
-- the only exemptions are the pinned lifecycle writers, which add SCD2 successor
-  revisions of a command that was admitted when it was created;
-- the one-shot round-trip package never sends, notifies or publishes, so a
-  one-shot order cannot reach the bus outside its journal transaction.
+- ORM construction, Core inserts and passing the model to an unknown factory
+  require an earlier awaited ``admit_live_create`` in the same scope. The audit
+  follows imported and directly assigned names and treats lambdas separately.
+- Literal SQL inserts into ``trade_commands`` are forbidden, including those
+  prepared outside the function that executes them.
+- Each pinned lifecycle writer may construct one SCD2 successor using the
+  existing command's material.
+- One-shot modules must keep sending, notifying and publishing outside the
+  journal writer.
 
-Adding a writer without the admission call, or a send to the one-shot package,
-fails this audit.
+This is a source-order check over backend Python. It cannot prove control flow,
+transaction identity or row equality. Reflection, names passed through containers
+or returned by other modules, dynamically assembled SQL and external scripts
+need separate review. The runtime dispatch guard still checks the committed row.
 """
 
 import ast
+import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
@@ -28,7 +32,26 @@ SCAN_ROOTS: Final = (REPO_ROOT / "src" / "snapper", REPO_ROOT / "proprietary" / 
 ONESHOT_PACKAGE: Final = REPO_ROOT / "src" / "snapper" / "application" / "oneshot_roundtrip"
 ADMISSION: Final = "admit_live_create"
 WRITER_MODEL: Final = "TradeCommand"
-_CORE_INSERTS: Final = frozenset({"insert", "sa_insert", "pg_insert", "sqlite_insert"})
+_MODEL_NAMES: Final = frozenset({WRITER_MODEL})
+_NON_CREATORS: Final = frozenset(
+    {
+        "_spot_owned_command_scope",
+        "aliased",
+        "correlate",
+        "join",
+        "outerjoin",
+        "select",
+        "select_from",
+        "update",
+        "where_active",
+    }
+)
+_SQL_INSERT: Final = re.compile(
+    r"\b(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+"
+    r'(?:(?:\w+|"[^"]+"|\[\w+\]|`\w+`)\s*\.\s*)?'
+    r'["\[`]?trade_commands\b',
+    re.IGNORECASE,
+)
 _ONESHOT_FORBIDDEN: Final = frozenset({"send", "send_multipart", "notify", "publish"})
 _ONESHOT_FORBIDDEN_WRITERS: Final = frozenset({"insert_trade_command"})
 
@@ -46,6 +69,7 @@ entry here needs a review that the function cannot create a new command.
 """
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
+Scope = ast.Module | ast.ClassDef | FunctionNode | ast.Lambda
 
 
 def _call_name(call: ast.Call) -> str | None:
@@ -58,29 +82,107 @@ def _call_name(call: ast.Call) -> str | None:
     return None
 
 
-def _is_command_write(call: ast.Call) -> bool:
-    """Return whether a call constructs or Core-inserts a ``TradeCommand`` row."""
-    name = _call_name(call)
-    if name == WRITER_MODEL:
+def _is_command_model(expr: ast.expr, aliases: frozenset[str]) -> bool:
+    """Recognize the model, its SQLAlchemy table and explicit table constructors."""
+    if isinstance(expr, ast.Name):
+        return expr.id in aliases
+    if isinstance(expr, ast.Attribute):
+        return expr.attr == WRITER_MODEL or (
+            expr.attr in {"__table__", "insert"} and _is_command_model(expr.value, aliases)
+        )
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant):
+        return expr.slice.value == "trade_commands"
+    if isinstance(expr, ast.Call) and _call_name(expr) in {"Table", "table"} and expr.args:
+        name = expr.args[0]
+        return isinstance(name, ast.Constant) and name.value == "trade_commands"
+    return False
+
+
+def _model_aliases(nodes: list[ast.AST], inherited: frozenset[str]) -> frozenset[str]:
+    """Collect import aliases and simple assignments local to this lexical scope."""
+    aliases = inherited.union(
+        node.asname
+        for node in nodes
+        if isinstance(node, ast.alias) and node.name == WRITER_MODEL and node.asname
+    )
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            if _is_command_model(node.value, aliases):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                aliases = aliases.union(t.id for t in targets if isinstance(t, ast.Name))
+    return aliases
+
+
+def _is_command_write(call: ast.Call, aliases: frozenset[str] = _MODEL_NAMES) -> bool:
+    """Treat unknown factories receiving the model as potential command writers."""
+    if _is_command_model(call.func, aliases):
         return True
-    if name not in _CORE_INSERTS or not call.args:
+    name = _call_name(call)
+    if name in _NON_CREATORS:
         return False
-    target = call.args[0]
-    return isinstance(target, ast.Name) and target.id == WRITER_MODEL
+    arguments = [*call.args, *(kw.value for kw in call.keywords)]
+    return any(_is_command_model(arg, aliases) for arg in arguments)
+
+
+def _own_nodes(scope: Scope) -> Iterator[ast.AST]:
+    """Visit statements in source order without borrowing admission from another scope."""
+    pending: list[ast.AST] = (
+        [scope.body] if isinstance(scope, ast.Lambda) else list(reversed(scope.body))
+    )
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(node, Scope):
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _own_calls(function: FunctionNode) -> list[ast.Call]:
-    """Return the calls in a function body, excluding nested function bodies."""
-    calls: list[ast.Call] = []
-    pending: list[ast.AST] = list(function.body)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            continue
-        if isinstance(node, ast.Call):
-            calls.append(node)
-        pending.extend(ast.iter_child_nodes(node))
-    return calls
+    """Return calls in the function body, excluding nested scopes."""
+    return [node for node in _own_nodes(function) if isinstance(node, ast.Call)]
+
+
+def _revision_constructor(nodes: list[ast.AST]) -> ast.Call | None:
+    """Exempt only one direct constructor carrying forward the admitted material."""
+    for node in nodes:
+        if isinstance(node, ast.Call) and _call_name(node) == WRITER_MODEL:
+            if any(
+                kw.arg is None
+                and isinstance(kw.value, ast.Call)
+                and _call_name(kw.value) == "_trade_command_carry_kwargs"
+                for kw in node.keywords
+            ):
+                return node
+    return None
+
+
+def _scope_violations(scope: Scope, rel: str, inherited: frozenset[str]) -> Iterator[str]:
+    """Check each scope independently and forbid raw SQL even after admission."""
+    name = (
+        scope.name
+        if isinstance(scope, (FunctionNode, ast.ClassDef))
+        else ("<lambda>" if isinstance(scope, ast.Lambda) else "<module>")
+    )
+    nodes = list(_own_nodes(scope))
+    aliases = _model_aliases(nodes, inherited)
+    revision = _revision_constructor(nodes) if (rel, name) in REVISION_WRITERS else None
+    admitted = [
+        node.lineno
+        for node in nodes
+        if isinstance(node, ast.Await)
+        and isinstance(node.value, ast.Call)
+        and _call_name(node.value) == ADMISSION
+    ]
+    for node in nodes:
+        if isinstance(node, Scope):
+            yield from _scope_violations(node, rel, aliases)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _SQL_INSERT.search(node.value):
+                yield f"{rel}:{node.lineno}:{name}"
+        elif isinstance(node, ast.Call) and node is not revision:
+            if _is_command_write(node, aliases) and not any(
+                line < node.lineno for line in admitted
+            ):
+                yield f"{rel}:{node.lineno}:{name}"
 
 
 def _functions(tree: ast.Module) -> list[FunctionNode]:
@@ -100,17 +202,11 @@ def admission_violations(path: Path, rel: str) -> list[str]:
     Returns:
         ``rel:line:function`` for each unadmitted command write.
     """
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    violations: list[str] = []
-    for function in _functions(tree):
-        if (rel, function.name) in REVISION_WRITERS:
-            continue
-        calls = _own_calls(function)
-        admitted = [call.lineno for call in calls if _call_name(call) == ADMISSION]
-        for call in calls:
-            if _is_command_write(call) and not any(line < call.lineno for line in admitted):
-                violations.append(f"{rel}:{call.lineno}:{function.name}")
-    return violations
+    source = path.read_text(encoding="utf-8")
+    if WRITER_MODEL not in source and "trade_commands" not in source.lower():
+        return []
+    tree = ast.parse(source, filename=str(path))
+    return list(_scope_violations(tree, rel, _MODEL_NAMES))
 
 
 def oneshot_send_violations(path: Path, rel: str) -> list[str]:
@@ -290,3 +386,102 @@ def test_sources_of_missing_root_are_empty(tmp_path: Path) -> None:
     Then: The list is empty.
     """
     assert _sources(tmp_path / "absent") == []
+
+
+def test_synthetic_aliases_and_factories_are_reported(tmp_path: Path) -> None:
+    """Follow ordinary model aliases and reject unaudited constructor factories.
+
+    Given: imported and assigned names, table expressions and a model passed to a factory.
+    When: the audit scans the writer scopes, including module and lambda bodies.
+    Then: each unadmitted creation is reported without flagging reads or unrelated models.
+    """
+    source = tmp_path / "factory.py"
+    source.write_text(
+        "from snapper.data.models import TradeCommand as Command\n"
+        "from sqlalchemy import insert as put\n"
+        "build = partial(Command, mode='live')\n"
+        "factory = lambda row: Command(**row)\n"
+        "async def writer(s, row):\n"
+        "    model = models.TradeCommand\n"
+        "    s.add(model(**row))\n"
+        "    await s.execute(put(Command).values(**row))\n"
+        "    await s.execute(sa.insert(models.TradeCommand.__table__))\n"
+        "    await s.execute(Command.__table__.insert())\n"
+        "    s.add(make(model=Command, values=row))\n"
+        "    await s.bulk_insert_mappings(Command, [row])\n"
+        "    await s.execute(sa.insert(sa.table('trade_commands')))\n"
+        "    await s.execute(select(Command))\n"
+        "    await s.execute(put(Other))\n"
+        "    admit_live_create(s, row)\n"
+        "    s.add(Command(**row))\n"
+        "async def approved(s, row):\n"
+        "    await admit_live_create(s, row)\n"
+        "    s.add(Command(**row))\n"
+        "    factory = lambda row: TradeCommand(**row)\n"
+        "def unrelated(row):\n"
+        "    model = Other\n"
+        "    return model(**row)\n"
+        "async def table_alias(s):\n"
+        "    table = metadata.tables['trade_commands']\n"
+        "    new = table.insert\n"
+        "    await s.execute(new())\n",
+        encoding="utf-8",
+    )
+    assert sorted(admission_violations(source, source.name)) == sorted(
+        [
+            "factory.py:3:<module>",
+            "factory.py:4:<lambda>",
+            "factory.py:21:<lambda>",
+            "factory.py:28:table_alias",
+            *(f"factory.py:{line}:writer" for line in (7, 8, 9, 10, 11, 12, 13, 17)),
+        ]
+    )
+
+
+def test_literal_sql_command_inserts_are_reported(tmp_path: Path) -> None:
+    """Reject direct command inserts even when the SQL lives outside the writer.
+
+    Given: literal SQL, including quoted names, a schema and SQLite conflict syntax.
+    When: the audit sees raw statements and SQLAlchemy text expressions.
+    Then: it rejects direct inserts and ignores selects and similarly named tables.
+    """
+    source = tmp_path / "direct.py"
+    source.write_text(
+        "SQL = 'INSERT INTO trade_commands (id) VALUES (:id)'\n"
+        "async def write(s, row):\n"
+        '    await s.execute(text(\'insert \\n into "public"."trade_commands" values (1)\'))\n'
+        "    s.exec_driver_sql('INSERT OR IGNORE INTO [trade_commands] VALUES (2)')\n"
+        "    await admit_live_create(s, row)\n"
+        "    await s.execute(text(f'INSERT INTO trade_commands VALUES ({row})'))\n"
+        "    await s.execute(text('SELECT * FROM trade_commands'))\n"
+        "    await s.execute(text('insert into trade_commands_archive values (1)'))\n",
+        encoding="utf-8",
+    )
+    assert sorted(admission_violations(source, source.name)) == [
+        "direct.py:1:<module>",
+        "direct.py:3:write",
+        "direct.py:4:write",
+        "direct.py:6:write",
+    ]
+
+
+def test_revision_exception_only_covers_one_successor(tmp_path: Path) -> None:
+    """An approved lifecycle writer cannot stage an additional unguarded order.
+
+    Given: a lifecycle writer with one valid successor and two extra commands.
+    When: the audit scans that exact file and method name.
+    Then: only one constructor using the material from the existing order is exempt.
+    """
+    rel = "src/snapper/data/repository.py"
+    source = tmp_path / "repository.py"
+    source.write_text(
+        "async def update_trade_command_status(self, existing, row):\n"
+        "    TradeCommand(**row)\n"
+        "    TradeCommand(**self._trade_command_carry_kwargs(existing))\n"
+        "    TradeCommand(**self._trade_command_carry_kwargs(existing))\n",
+        encoding="utf-8",
+    )
+    assert admission_violations(source, rel) == [
+        f"{rel}:2:update_trade_command_status",
+        f"{rel}:4:update_trade_command_status",
+    ]

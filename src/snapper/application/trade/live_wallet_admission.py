@@ -37,12 +37,14 @@ from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import pending_quantities
 from snapper.core.live_wallet_risk import uncovered_quantity
-from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_wallet_inventory import command_wallet_terms
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_dispatch import require_wallet_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import Repository
 from snapper.data.repository_types import TradeCommandInsertRow
 
@@ -109,15 +111,7 @@ def wallet_command_admission(
     async def admit(session: AsyncSession) -> None:
         """Reserve the exact durable terms under the caller's wallet fence."""
         try:
-            terms = WalletOrderTerms(
-                row["instrument"],
-                row["side"],
-                row["order_type"],
-                wallet_decimal(float(row["quantity"])),
-                wallet_limit_price(row["order_type"], row.get("price")),
-                row.get("leverage"),
-                bool(row.get("reduce_only")),
-            )
+            terms = command_wallet_terms(row)
             async with asyncio.timeout(5):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
@@ -131,21 +125,6 @@ def wallet_command_admission(
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
     return admit
-
-
-def wallet_limit_price(order_type: str, price: float | Decimal | None) -> Decimal | None:
-    """Keep the price of a limit order only, as the exact value the executor sends.
-
-    Args:
-        order_type: Wire order type.
-        price: Price of the command or request, when it has one.
-
-    Returns:
-        The limit price, or None for every other order type.
-    """
-    if order_type != "limit":
-        return None
-    return wallet_decimal(None if price is None else float(price))
 
 
 async def reserve_wallet_order(
@@ -216,6 +195,8 @@ async def claim_wallet_send(
     if closing and uncovered_quantity(snapshot.evidence, terms, counted):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
     await _require_exposure(repository, store, terms, snapshot.evidence, others)
+    key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)
+    await require_wallet_dispatch_guard(store.session, repository.dialect_name, key, terms)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
         client_id,

@@ -1049,6 +1049,7 @@ def _make_sweep_executor() -> Any:
     ex = _make_executor()
     ex.wallet_public_id = "wallet-1"
     ex.settings.trade_command_dispatch_ttl_s = 30.0
+    ex._require_dispatch_guard = AsyncMock()
     ex.repository = MagicMock(spec=SQLAlchemyRepository)
     ex.repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
     ex.repository.get_unresolved_dispatched_commands = AsyncMock(return_value=[])
@@ -3215,25 +3216,21 @@ class TestLiveTradingInterlockGate:
         )
 
     @pytest.mark.asyncio
-    async def test_unavailable_mode_blocks_with_mode_unavailable_reason(self) -> None:
-        """An unreadable mode blocks and disposes with the mode-unavailable reason.
+    async def test_unavailable_mode_defers_without_terminal_disposition(self) -> None:
+        """An unreadable mode blocks without inventing a durable decision.
 
         Given: a kraken executor whose mode read collapses to the blocking
             UNAVAILABLE sentinel (no authoritative value — no settings
             service, a timed-out/errored read, or an unrecognized value),
         When: _is_live_trading_interlocked runs,
-        Then: it returns True and disposes with the live_trading_mode_unavailable
-            reason (the default interlock reason for a non-authoritative read),
-            keeping an infrastructure incident distinct from a deliberate halt.
+        Then: it returns True without recording a terminal decision.
         """
         ex = self._executor()
         ex._read_live_trading_mode = AsyncMock(return_value=_LIVE_TRADING_UNAVAILABLE)
         order = order_request_from_command(_make_cmd_row())
         result = await ex._is_live_trading_interlocked(order, ex._get_exchange_name())
         assert result is True
-        ex._handle_interlock_blocked_submit.assert_awaited_once_with(
-            order, "live_trading_mode_unavailable"
-        )
+        ex._handle_interlock_blocked_submit.assert_not_awaited()
 
 
 class TestCorrectiveFeeDeferral:

@@ -920,52 +920,50 @@ lands.
 
 ### Order-resolution guard
 
-The in-flight guard above is in memory and has release valves: the 60s
-working-order timer, `cancelled`, `expired`, and rejections. The
-order-resolution guard is durable and has none of them. Every live CREATE
-passes one admission in the transaction that inserts it, under the wallet's
-execution fence, and commits a row in `order_resolution_guards` with the
-command. This covers strategy orders, manual REST and MCP orders,
-execution-plan children, guard-scanner compensations and journaled one-shot
-orders, so no command, and no outbox notify or poll, exists without its
-guard. While a wallet and instrument have an unresolved order, the admission
-refuses every new order there that could increase exposure: manual, MCP and
-plan submits fail with the `order-resolution-pending` cap, a one-shot leg
-becomes an incident with that reason, and the engine also logs it as the
-sizing refusal. An order passes only when it is flagged reduce-only, or when
-it opposes the booked position (the scope's current trade projection
-checkpoint) and fits inside it after the unbooked quantity of other
-unresolved orders on the same side. Exits therefore keep working, but a
-second order that adds exposure, such as another resting buy, waits until
-the first is resolved. Paper orders are not guarded.
+The in-flight timer controls when the engine can try its next order. The
+database decides whether it can commit that order. Each live CREATE or
+SUBMIT records an `order_resolution_guards` row in the same transaction as
+its command under the wallet execution fence. This includes strategy
+orders, manual REST and MCP orders, plan children, guard-scanner
+compensations and one-shot legs.
 
-An order is resolved, and its guard released, only on proof. Proof runs in
-one transaction under the order's lock: a PostgreSQL advisory lock, or
-`BEGIN IMMEDIATE` on SQLite. It needs terminal evidence, and the booked
-quantity must equal the venue's cumulative fill. Terminal evidence is one of
-three things. The first is a terminal venue fact: a `filled` fill, an
-`order_terminal` event or an uncontradicted rejection. The second is a
-command that expired or was cancelled before it was ever dispatched. The
-third is a refusal before send: the executor stopped the CREATE before the
-venue call (unproven command material, or a credential that no longer
-matches the one-shot journal) and recorded a `refused` fact on the guard.
-Proof accepts that refusal only while the order has no venue event at all
-(so no venue order id) and no dispatch marker (the Kraken wallet
-reservation's `started` fact, written before the venue call). With either
-present, the order stays guarded. The coordinator offers each
-guard to proof after every fill, rejection, cancel and expiry, and sweeps all
-open guards every 15 seconds. A `cancelled` report alone never releases a
-guard whose fills are not all booked. No timer releases a guard either.
+When an order remains unresolved on a wallet, exchange and instrument,
+another order on that scope needs proof that it can only reduce exposure.
+The Kraken wallet snapshot must cover the entire exit after deducting
+other reservations and working orders, including claims on the same asset
+from other pairs. Margin exits also require reduce-only. The command needs
+its own matching reservation. A projection checkpoint, a cached guard or
+the reduce-only flag alone cannot establish inventory. A failed proof
+raises `order-resolution-pending` or places the one-shot leg in an incident.
+Paper commands and cancels do not require a live CREATE guard.
+
+The outbox and executor both check the original admission. A legacy command
+without a matching guard remains blocked. Never create a replacement guard
+to authorize a replay. Kraken checks again in the wallet transaction before
+the send claim commits. Recovery holds, owner resets and reopened generations
+cannot authorize a new send. Missing evidence and read failures hold the
+order for verification. A durable rejection prevents resubmission even
+before the coordinator sweeps the order.
+
+The coordinator checks for release after fills, rejections, cancels and
+expiry, and sweeps open guards every 15 seconds. The wallet fence precedes
+the per-order locks. Terminal fills and cancels require a venue cumulative
+quantity that agrees with durable bookings. An uncontradicted rejection can
+also end the order. The absence of venue events is sufficient only for a
+proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
+A wallet `started` marker rules out this absence proof even if the command
+has since expired. Elapsed time alone never releases a guard.
 
 Fill dedupe is durable as well. Every booked fill is written to
 `order_booked_fills` in the checkpoint transaction that books it. The table
 has a unique key on wallet, exchange, client order id and venue execution id.
 A fill already booked before a restart is dropped before it reaches the
-engine. A live fill without a venue execution id is never applied or booked,
-because it could not be deduplicated: the coordinator logs an ERROR, marks
-the projection as no longer certified and holds the order's guard
-(`fill_without_exec_id`) until an owner reset. If a
-checkpoint still meets a duplicate, the database refuses the whole
+engine. When a live fill lacks a unique venue execution identifier and
+no durable alias can establish it, the coordinator logs an ERROR and holds
+the order (`fill_without_exec_id`) until an audited owner reset. It withholds
+the affected position projection. Proven reductions and unrelated wallets
+remain available. If the hold cannot be persisted, recovery fails closed.
+If a checkpoint still meets a duplicate, the database refuses the whole
 checkpoint. The coordinator then logs a CRITICAL `checkpoint for ... refused`
 line, stops checkpointing that shard and marks its projection as no longer
 certified until a restart recovers it from the database.

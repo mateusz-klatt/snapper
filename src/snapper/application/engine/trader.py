@@ -807,7 +807,7 @@ class TraderCoordinator(RegisterableProcess):
     async def _recover_engine_state(self) -> None:
         """Rebuild engine confirmed state from checkpoints, executions, and active orders.
 
-        Step 0: Read checkpoints, restore TradeService,
+        Step 0: Park unidentified live fills before replay. Restore TradeService from checkpoints,
             replay delta VenueEvents, create engines with restored state;
             correct any fill dropped under the scalar watermark by overlaying
             a chronological venue-event replay (R9).
@@ -820,15 +820,21 @@ class TraderCoordinator(RegisterableProcess):
         Step 3: Reconcile position_cycles against recovered engine state
             so non-flat shards always have an active cycle row and the
             ShardState cycle cache is populated before live fills arrive.
+        Step 4: Restore open guards before publishing position projections so a
+            restart cannot certify a scope with an unidentified live fill.
         """
         now = datetime.now(UTC)
+        if self.order_resolution is not None and isinstance(self.repository, SQLAlchemyRepository):
+            await self.order_resolution.restore_unbookable_fills(
+                self.repository, self._venue_gap_shard_is_local
+            )
         recovered_shards = await self._recover_from_checkpoints(now)
         await self._recover_from_executions(now, recovered_shards)
         await self._recover_venue_event_gaps(now)
         await self._recover_active_orders(now)
         await self._reconcile_position_cycles()
-        await self._rebuild_position_projections()
         await self._rebuild_order_resolution()
+        await self._rebuild_position_projections()
         logger.info(
             f"ZMQTrader: Engine recovery complete: "
             f"{len(self.engines)} engines, "
@@ -1268,6 +1274,7 @@ class TraderCoordinator(RegisterableProcess):
         if delta_events is None:
             return None
         await self._validate_checkpoint_delta(context, checkpoint, delta_events)
+        delta_events = self._bookable_recovery_events(delta_events)
         await self._resolve_contract_fill_units(delta_events)
         self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events)
         self._checkpoint_recovered_shard_keys.add(shard_key)
@@ -1856,6 +1863,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"overlaying unattributed fills"
             )
             return False
+        events = self._bookable_recovery_events(events)
         await self._resolve_contract_fill_units(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         self.trade_service.overlay_fill_state(context.shard_key, projection)
@@ -1948,7 +1956,7 @@ class TraderCoordinator(RegisterableProcess):
             shard_key,
             wallet_public_id,
             checkpoint,
-            events,
+            self._bookable_recovery_events(events),
         )
 
     @staticmethod
@@ -2368,6 +2376,7 @@ class TraderCoordinator(RegisterableProcess):
         if resolved_engine is None:
             return False
         engine, created = resolved_engine
+        context = replace(context, events=self._bookable_recovery_events(context.events))
         await self._resolve_contract_fill_units(context.events)
         self._apply_gap_recovery(context, engine, created=created)
         return True
@@ -3310,6 +3319,7 @@ class TraderCoordinator(RegisterableProcess):
             for offset, fill_row in enumerate(fills)
         ]
         if self._fill_events_sound(replay_events):
+            replay_events = self._bookable_recovery_events(replay_events)
             await self._resolve_contract_fill_units(replay_events)
             return replay_events
         logger.warning(
@@ -4858,6 +4868,13 @@ class TraderCoordinator(RegisterableProcess):
             return None
         return OrderResolutionGuard(OrderResolutionStore(self.repository))
 
+    def _bookable_recovery_events(self, events: list[VenueEventRow]) -> list[VenueEventRow]:
+        """Validate full evidence first, then omit held fills from the position fold."""
+        guard = getattr(self, "order_resolution", None)
+        if guard is None:
+            return events
+        return [event for event in events if not guard.blocks_replay(event)]
+
     async def _rebuild_order_resolution(self) -> None:
         """Rebuild the guards from durable state after recovery; a restart clears none.
 
@@ -4964,19 +4981,33 @@ class TraderCoordinator(RegisterableProcess):
         self, guard: OrderResolutionGuard, key: GuardKey, fill: ExecutionData
     ) -> None:
         """Refuse a live fill without a venue execution id, hold its guard and alert."""
-        self._recovery_certification_failed = True
         logger.error(
-            "ZMQTrader: live fill for {} ({} {}@{} on {}) has no venue execution id; it is not "
-            "booked, the projection is no longer certified and the order is held until "
-            "snapper order-resolution-reset",
+            "ZMQTrader: live fill for {} ({} {}@{} on {} {} wallet {}) has no venue "
+            "execution id. Holding the order and withholding this position projection "
+            "until snapper order-resolution-reset",
             fill.client_order_id,
             fill.side,
             fill.last_size,
             fill.last_price,
+            key.exchange,
             fill.instrument,
+            key.wallet_public_id,
         )
-        await guard.reopen_after_late_fill(key)
-        await guard.hold(fill.client_order_id, "fill_without_exec_id", "live fill without an id")
+        try:
+            await guard.park_unbookable_fill(
+                {
+                    "wallet_public_id": key.wallet_public_id,
+                    "exchange": key.exchange,
+                    "client_order_id": key.client_order_id,
+                    "instrument": fill.instrument,
+                    "side": fill.side,
+                    "quantity": fill.size,
+                    "opened_at": datetime.now(UTC),
+                }
+            )
+        except Exception:
+            self._recovery_certification_failed = True
+            raise
 
     async def _fill_durably_booked(
         self, guard: OrderResolutionGuard, row: BookedFillInsertRow
@@ -5503,7 +5534,9 @@ class TraderCoordinator(RegisterableProcess):
         if fill.trade_id or not isinstance(self.repository, SQLAlchemyRepository):
             return fill
         event = self._live_fill_event(fill, engine)
-        native_alias = await self._resolve_live_fill_aliases(event)
+        native_alias = await self._resolve_live_fill_aliases(
+            event, park_if_missing=engine.order_resolution is not None
+        )
         if native_alias:
             return fill.model_copy(update={"trade_id": native_alias})
         return fill
@@ -5549,11 +5582,14 @@ class TraderCoordinator(RegisterableProcess):
             "wallet_public_id": fill.wallet_public_id or engine.wallet_public_id,
         }
 
-    async def _resolve_live_fill_aliases(self, event: VenueEventRow) -> str | None:
+    async def _resolve_live_fill_aliases(
+        self, event: VenueEventRow, *, park_if_missing: bool = False
+    ) -> str | None:
         """Adopt both native aliases only from a uniquely proven durable live fill.
 
         Args:
             event: Shadow fill to enrich before TradeService dedup and checkpointing.
+            park_if_missing: Let live booking park an id-less execution with no witness.
 
         Returns:
             The enriched event's preferred native alias, if available.
@@ -5573,7 +5609,7 @@ class TraderCoordinator(RegisterableProcess):
                 exchange_order_id=None,
             )
             durable = resolve_live_fill_event(event, events)
-            if durable is None and (event["fill_size"] or 0.0) > 0.0:
+            if durable is None and not park_if_missing and (event["fill_size"] or 0.0) > 0.0:
                 raise ValueError("live execution has no durable fill witness")
         except Exception:
             self._recovery_certification_failed = True
@@ -6610,6 +6646,17 @@ class TraderCoordinator(RegisterableProcess):
         }
         await repository.upsert_position_projection(row)
 
+    def _has_unbookable_fill(self, identity: tuple[str, str, str], components: list[str]) -> bool:
+        """Withhold only the live projection whose wallet and instrument missed a fill."""
+        guard = getattr(self, "order_resolution", None)
+        if guard is None or identity[1] != ExecutionModeEnum.LIVE:
+            return False
+        return any(
+            guard.has_unbookable_fill((identity[2], parsed[0], parsed[1]))
+            for component in components
+            if (parsed := parse_shard_key(component)) is not None
+        )
+
     def _certified_projection_components(
         self,
         identity: tuple[str, str, str],
@@ -6631,6 +6678,13 @@ class TraderCoordinator(RegisterableProcess):
             logger.warning(
                 "TraderCoordinator: position projection refused for {}: "
                 "an instrument fill has no owning engine",
+                identity,
+            )
+            return None
+        if self._has_unbookable_fill(identity, components):
+            logger.warning(
+                "TraderCoordinator: position projection refused for {}: "
+                "a live fill has no venue execution id",
                 identity,
             )
             return None

@@ -21,6 +21,7 @@ order for recovery review (held until an owner reset).
 """
 
 from collections.abc import Iterable
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -44,11 +45,15 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
 from snapper.data.order_locks import begin_order_transaction
+from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 
 RELEASED: Final = "released"
 HOLD: Final = "hold"
+_UNBOOKABLE: Final = "unbookable"
+"""Additional fact for an unidentified fill when another hold is already recorded."""
+FILL_WITHOUT_EXEC_ID: Final = "fill_without_exec_id"
 REFUSED: Final = "refused"
 """Fact recorded by the executor when it refused the order before any send."""
 REFUSED_BEFORE_SEND: Final = "refused_before_send"
@@ -59,9 +64,8 @@ OWNER_RESET: Final = "owner_reset"
 REJECTION_CONTRADICTED: Final = "rejection_contradicted"
 """Hold kind for a rejection that an accepted fact or a terminal report contradicts."""
 
-_REJECTION_TYPES: Final = frozenset(
-    {"order_rejected", "order_breaker_open", "order_interlock_blocked"}
-)
+LOCAL_REFUSALS: Final = frozenset({"order_breaker_open", "order_interlock_blocked"})
+_REJECTION_TYPES: Final = LOCAL_REFUSALS | {"order_rejected"}
 _CONTRADICTING_TYPES: Final = frozenset({"order_accepted", "order_terminal", "fill_observed"})
 _NEVER_DISPATCHED_STATUSES: Final = frozenset({"expired", "cancelled"})
 _CREATE_COMMAND_TYPES: Final = frozenset({"create", "submit"})
@@ -97,6 +101,10 @@ class GuardKey:
     client_order_id: str
     generation: int = 0
 
+    def __post_init__(self) -> None:
+        """Use the same wallet key as the execution fence and native UUID columns."""
+        object.__setattr__(self, "wallet_public_id", canonical_wallet(self.wallet_public_id))
+
 
 @dataclass(frozen=True, slots=True)
 class OpenGuard:
@@ -120,6 +128,7 @@ class VenueEvidence:
     filled_terminal: bool
     never_dispatched: bool
     terminal_cum: float | None = None
+    conflicting: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +184,8 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
         ``terminal_without_cumulative`` or ``not_terminal``.
     """
     types = evidence.event_types
+    if evidence.conflicting:
+        return REJECTION_CONTRADICTED if types & _REJECTION_TYPES else "ambiguous_evidence"
     if types & _REJECTION_TYPES:
         return REJECTION_CONTRADICTED if types & _CONTRADICTING_TYPES else None
     if evidence.never_dispatched:
@@ -253,6 +264,129 @@ async def booked_quantity(session: AsyncSession, key: GuardKey) -> float:
     return float(total or 0.0)
 
 
+async def current_creates(session: AsyncSession, key: GuardKey) -> list[TradeCommand]:
+    """Read live CREATEs scoped by canonical wallet, including SQLite UUID aliases.
+
+    Args:
+        session: Locked session.
+        key: Guard identity.
+
+    Returns:
+        Current commands which share this identity.
+    """
+    query = select(TradeCommand).where(
+        TradeCommand.client_order_id == key.client_order_id,
+        TradeCommand.exchange == key.exchange,
+        TradeCommand.mode == "live",
+        TradeCommand.command_type.in_(_CREATE_COMMAND_TYPES),
+        where_current_revision(TradeCommand.known_to),
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        query = query.where(TradeCommand.wallet_public_id == key.wallet_public_id).limit(2)
+    return [
+        row
+        for row in await session.scalars(query)
+        if canonical_wallet(row.wallet_public_id) == key.wallet_public_id
+    ]
+
+
+async def scoped_events(session: AsyncSession, key: GuardKey) -> list[VenueEvent]:
+    """Retain matching events and ambiguous legacy events for fail-closed checks.
+
+    Args:
+        session: Locked session.
+        key: Guard identity.
+
+    Returns:
+        Live events for the order, in durable sequence.
+    """
+    query = (
+        select(VenueEvent)
+        .where(
+            VenueEvent.client_order_id == key.client_order_id,
+            VenueEvent.exchange == key.exchange,
+            VenueEvent.mode == "live",
+        )
+        .order_by(VenueEvent.id)
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        query = query.where(VenueEvent.wallet_public_id == key.wallet_public_id)
+    return [
+        event
+        for event in await session.scalars(query)
+        if not event.wallet_public_id
+        or canonical_wallet(event.wallet_public_id) == key.wallet_public_id
+    ]
+
+
+def conflicts_with_command(event: VenueEvent, command: TradeCommand) -> bool:
+    """Check that a venue event could belong to the admitted CREATE.
+
+    Args:
+        event: Event inside the wallet and client order scope.
+        command: Active version of the original CREATE.
+
+    Returns:
+        True for ambiguous or conflicting evidence.
+    """
+    return (
+        not event.wallet_public_id
+        or event.received_at < command.created_at
+        or event.instrument != command.instrument
+        or event.side not in {None, command.side}
+        or event.command_public_id not in {None, command.public_id}
+    )
+
+
+def conflicting_disposition(
+    events: Sequence[VenueEvent], kinds: frozenset[str], *, started: bool, venue_id: str | None
+) -> bool:
+    """Forbid a synthetic refusal from resolving a potentially submitted order.
+
+    Args:
+        events: Scoped events ordered by insertion.
+        kinds: Relevant event types.
+        started: An earlier wallet send could have reached the venue.
+        venue_id: Any known order id on the command.
+
+    Returns:
+        True for mutually exclusive dispositions or a later uncertain submission.
+    """
+    refusals = kinds & _REJECTION_TYPES
+    if not refusals:
+        return False
+    if len(refusals) > 1 or kinds & _CONTRADICTING_TYPES or venue_id:
+        return True
+    if refusals & LOCAL_REFUSALS:
+        return started or "order_submit_unknown" in kinds
+    if "order_submit_unknown" not in kinds:
+        return False
+    unknown = [row for row in events if row.event_type == "order_submit_unknown"]
+    rejected = [row for row in events if row.event_type == "order_rejected"]
+    return (
+        unknown[-1].id > rejected[-1].id
+        or max(row.received_at for row in unknown) > rejected[-1].received_at
+    )
+
+
+async def _conflicting_history(
+    session: AsyncSession, key: GuardKey, rows: list[VenueEvent], types: frozenset[str]
+) -> bool:
+    """Apply the dispatch identity and refusal rules to release as well."""
+    commands = await current_creates(session, key)
+    if len(commands) > 1 or any(not row.wallet_public_id for row in rows):
+        return True
+    command = commands[0] if commands else None
+    if command and any(conflicts_with_command(row, command) for row in rows):
+        return True
+    return conflicting_disposition(
+        rows,
+        types,
+        started=bool(types & LOCAL_REFUSALS) and await unresolved_send(session, key),
+        venue_id=command.exchange_order_id if command else None,
+    )
+
+
 async def read_venue_evidence(
     session: AsyncSession, key: GuardKey, *, refused_before_send: bool = False
 ) -> VenueEvidence:
@@ -274,20 +408,7 @@ async def read_venue_evidence(
     Returns:
         The reduced evidence.
     """
-    rows = (
-        await session.execute(
-            select(
-                VenueEvent.event_type,
-                VenueEvent.status,
-                VenueEvent.fill_size,
-                VenueEvent.cum_fill_size,
-            ).where(
-                VenueEvent.client_order_id == key.client_order_id,
-                VenueEvent.exchange == key.exchange,
-                VenueEvent.mode == "live",
-            )
-        )
-    ).all()
+    rows = await scoped_events(session, key)
     types = frozenset(str(row.event_type) for row in rows)
     fills = [row for row in rows if row.event_type == "fill_observed"]
     highest = max((float(row.cum_fill_size or 0.0) for row in rows), default=0.0)
@@ -304,6 +425,7 @@ async def read_venue_evidence(
         bool(filled_rows),
         never_dispatched,
         max(terminal_cums) if terminal_cums else None,
+        bool(rows) and await _conflicting_history(session, key, rows, types),
     )
 
 
@@ -311,16 +433,23 @@ async def _never_reached_venue(
     session: AsyncSession, key: GuardKey, refused_before_send: bool
 ) -> bool:
     """Decide, for an order without venue events, whether nothing reached the venue."""
-    if await _command_never_dispatched(session, key):
-        return True
-    return refused_before_send and not await _send_started(session, key)
+    if await send_started(session, key):
+        return False
+    return refused_before_send or await _command_never_dispatched(session, key)
 
 
-async def _send_started(session: AsyncSession, key: GuardKey) -> bool:
+async def send_started(session: AsyncSession, key: GuardKey) -> bool:
     """Return whether a dispatch marker shows a venue send may have started.
 
     The Kraken wallet admission records ``started`` under the wallet fence
     before the venue call, so its presence means the order may exist.
+
+    Args:
+        session: Session holding the order lock.
+        key: Guarded order.
+
+    Returns:
+        Whether the irreversible send marker exists.
     """
     marker = await session.scalar(
         select(LiveWalletReservationFact.fact).where(
@@ -332,6 +461,39 @@ async def _send_started(session: AsyncSession, key: GuardKey) -> bool:
     return marker is not None
 
 
+async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
+    """Distinguish a local rejection after a claim from an uncertain venue call.
+
+    A circuit breaker can reject the attempt after the wallet claimed the send.
+    Only the durable close from the definitive rejection handler can establish
+    this outcome. The initial marker still prohibits a second send.
+
+    Args:
+        session: Locked session.
+        key: Guarded order.
+
+    Returns:
+        True if a local refusal must not be used to settle the send.
+    """
+    facts = {
+        row.fact: row
+        for row in await session.scalars(
+            select(LiveWalletReservationFact).where(
+                LiveWalletReservationFact.wallet_id == key.wallet_public_id,
+                LiveWalletReservationFact.client_id == key.client_order_id,
+            )
+        )
+    }
+    started = facts.get("started")
+    closed = facts.get("closed")
+    return started is not None and not (
+        closed is not None
+        and closed.detail == {"basis": "rejected"}
+        and closed.recorded_at >= started.recorded_at
+        and facts.keys() == {"started", "closed"}
+    )
+
+
 async def _command_never_dispatched(session: AsyncSession, key: GuardKey) -> bool:
     """Return whether the order's CREATE ended before it was ever dispatched.
 
@@ -340,24 +502,13 @@ async def _command_never_dispatched(session: AsyncSession, key: GuardKey) -> boo
     under the same client order id proves nothing about the order, and a
     venue id means the order may exist at the venue.
     """
-    row = (
-        await session.execute(
-            select(
-                TradeCommand.status, TradeCommand.dispatched_at, TradeCommand.exchange_order_id
-            ).where(
-                TradeCommand.client_order_id == key.client_order_id,
-                TradeCommand.exchange == key.exchange,
-                TradeCommand.command_type.in_(_CREATE_COMMAND_TYPES),
-                where_current_revision(TradeCommand.known_to),
-            )
-        )
-    ).first()
-    if row is None:
+    commands = await current_creates(session, key)
+    if len(commands) != 1:
         return False
     return (
-        str(row.status) in _NEVER_DISPATCHED_STATUSES
-        and row.dispatched_at is None
-        and not row.exchange_order_id
+        str(commands[0].status) in _NEVER_DISPATCHED_STATUSES
+        and commands[0].dispatched_at is None
+        and not commands[0].exchange_order_id
     )
 
 
@@ -417,7 +568,7 @@ async def list_open_guards(
     """
     filters: list[ColumnElement[bool]] = [~_fact_exists(RELEASED)]
     if wallet_public_id is not None:
-        filters.append(OrderResolutionGuard.wallet_public_id == wallet_public_id)
+        filters.append(OrderResolutionGuard.wallet_public_id == canonical_wallet(wallet_public_id))
     if exchange is not None:
         filters.append(OrderResolutionGuard.exchange == exchange)
     if instrument is not None:
@@ -440,7 +591,7 @@ async def list_open_guards(
                 guard.side,
                 guard.quantity,
                 guard.opened_at,
-                facts.get(HOLD),
+                facts.get(_UNBOOKABLE, facts.get(HOLD)),
                 await booked_quantity(session, key),
             )
         )
@@ -492,7 +643,7 @@ async def unresolved_reason(
     facts = await _guard_facts(session, _key(guard))
     if RELEASED in facts:
         return None
-    return facts.get(HOLD, "open")
+    return facts.get(_UNBOOKABLE, facts.get(HOLD, "open"))
 
 
 async def record_contradiction(
@@ -550,10 +701,16 @@ async def _hold_open_generation(
     terms: tuple[str, str, str],
     now: datetime,
 ) -> GuardKey:
-    """Hold the order's open generation, opening the next one after a release."""
+    """Hold the current generation or open the next one after a release.
+
+    Keep the first hold immutable. An unidentified fill also prevents
+    position publication for the life of this generation.
+    """
     held, facts = await _open_generation(session, guard, now)
     if HOLD not in facts:
         session.add(_fact(held, HOLD, now, terms))
+    elif terms[0] == FILL_WITHOUT_EXEC_ID and FILL_WITHOUT_EXEC_ID not in facts.values():
+        session.add(_fact(held, _UNBOOKABLE, now, terms))
     await session.flush()
     return held
 
@@ -635,7 +792,7 @@ class OrderResolutionStore:
             ):
                 await session.commit()
                 return False
-            session.add(OrderResolutionGuard(**row))
+            session.add(OrderResolutionGuard(**{**row, "wallet_public_id": key.wallet_public_id}))
             await session.commit()
             return True
 
@@ -780,11 +937,13 @@ class OrderResolutionStore:
         Returns:
             The held guard's key.
         """
+        row = {**row, "wallet_public_id": canonical_wallet(row["wallet_public_id"])}
         async with self._repository.session() as session:
             await begin_guard_transaction(
                 session,
                 self._repository.dialect_name,
                 GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"]),
+                fence=True,
             )
             guard = await _latest_guard(
                 session, row["wallet_public_id"], row["exchange"], row["client_order_id"]

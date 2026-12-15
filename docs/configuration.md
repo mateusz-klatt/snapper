@@ -786,14 +786,13 @@ limited to one order's per-order cap. It grows with every stale pair.
 
 Migration 0082 refuses a schema downgrade while any of its three ledger tables has rows.
 
-The standalone `scripts/test_live_orders.py` probe requires
-`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
-proven EUR notional bound for each submit. It rejects orders whose
-instrument or price evidence cannot support the shared valuation.
-Kraken spot probes use the same wallet reservation and require a unique
-configured Kraken credential.
-Walutomat verifies both signed form operands before sending. Kraken
-spot verifies CCXT volume and limit-price formatting before AddOrder.
+The standalone `scripts/test_live_orders.py` scenarios create fresh client
+order IDs without durable CREATE admission. The probe refuses these live
+orders even with `--allow-live-orders` and `live_trading_mode=enabled`.
+A mode read, an EUR notional bound and valid credentials cannot substitute
+for the original command and its [order-resolution guard](operations.md#order-resolution-guard).
+Kraken verifies both records again when claiming the send under the wallet
+fence. The direct Walutomat and Futures probe paths also refuse live orders.
 
 The one-shot round trip reads this same row. It claims a buy only while the
 mode is `enabled`. If the mode changes, or a halt is recorded for that

@@ -15,8 +15,10 @@ Usage:
 
     python scripts/test_live_orders.py --allow-live-orders kraken passive_buy
 
-The explicit flag is required even when live trading is enabled. Every
-submit must pass the shared EUR notional gate and a fresh live mode read.
+The explicit flag cannot authorize an unguarded live order. The direct
+scenarios mint fresh client IDs without durable CREATE admission, so they
+cannot place live orders. Only a guarded Kraken command is eligible for
+the wallet's final send check.
 
 Output:
     Prints JSON fixtures to stdout, one per scenario. Copy into unit tests.
@@ -71,6 +73,10 @@ from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings_service
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
+from snapper.data.order_resolution_dispatch import DispatchRejectedError
+from snapper.data.order_resolution_dispatch import require_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -137,6 +143,8 @@ class LiveOrderProbe:
         Returns:
             The venue's response to the admitted order.
         """
+        if exchange != "kraken":
+            raise LiveSubmitRefusalError("order_resolution_guard_required")
         try:
             async with asyncio.timeout(5):
                 instrument_id = await self.repository.get_instrument_public_id_by_symbol(
@@ -155,13 +163,11 @@ class LiveOrderProbe:
         quantity = await executable_live_quantity(self.repository, terms)
         await require_live_order_notional(self.repository, replace(terms, quantity=quantity))
         await self.require_enabled()
-        prepared = replace(
-            request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
-        )
+        prepared = replace(request, amount=float(quantity), enforce_notional_bound=True)
         try:
-            if exchange == "kraken":
-                return await self._submit_kraken(client, prepared, credential)
-            return await client.create_order(prepared)
+            return await self._submit_kraken(client, prepared, credential)
+        except (DispatchGuardUnavailableError, DispatchRejectedError) as exc:
+            raise LiveSubmitRefusalError("order_resolution_guard_required") from exc
         except OrderLimitPriceUnconfirmedError as exc:
             raise OrderNotionalWireBoundError(str(exc)) from exc
 
@@ -171,8 +177,15 @@ class LiveOrderProbe:
         request: ExchangeOrderRequest,
         credential: CredentialVersion | None,
     ) -> ExchangeOrderSnapshot:
-        """Use the same wallet fence and durable send claim for an explicit probe."""
+        """Require the original order admission before even attempting a send claim."""
         gate = self._kraken_gate(client, credential)
+        await require_dispatch_guard(
+            self.repository,
+            GuardKey(gate.credential.wallet_public_id, "kraken", request.client_order_id),
+            request.symbol,
+            request.side.value,
+            request.amount,
+        )
         return await gate.submit(
             replace(request, wallet_public_id=gate.credential.wallet_public_id), probe=True
         )

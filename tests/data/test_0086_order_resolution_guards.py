@@ -1,4 +1,4 @@
-"""Verify migration 0083 adds the order-resolution tables and refuses to drop evidence."""
+"""Verify migration 0086 adds the order-resolution tables and refuses to drop evidence."""
 
 from datetime import UTC
 from datetime import datetime
@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine
 from sqlalchemy import delete
 from sqlalchemy import insert
@@ -47,6 +48,9 @@ def test_order_resolution_migration_cycles_and_guards_evidence(
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     url = f"sqlite:///{migrated_db_path}"
     config.set_main_option("sqlalchemy.url", url)
+    revision = ScriptDirectory.from_config(config).get_revision("0086")
+    assert revision is not None and isinstance(revision.down_revision, str)
+    parent = revision.down_revision
     engine = create_engine(url)
     try:
         assert set(_TABLES) <= set(inspect(engine).get_table_names())
@@ -70,13 +74,13 @@ def test_order_resolution_migration_cycles_and_guards_evidence(
             with pytest.raises(IntegrityError), engine.begin() as connection:
                 connection.execute(insert(OrderBookedFill).values(_booked()))
         with pytest.raises(RuntimeError, match="has rows"):
-            command.downgrade(config, "0082")
+            command.downgrade(config, parent)
         with engine.begin() as connection:
             connection.execute(delete(OrderBookedFill))
             connection.execute(delete(OrderResolutionGuard))
-        command.downgrade(config, "0082")
+        command.downgrade(config, parent)
         assert not set(_TABLES) & set(inspect(engine).get_table_names())
-        command.upgrade(config, "0083")
+        command.upgrade(config, "0086")
         assert set(_TABLES) <= set(inspect(engine).get_table_names())
     finally:
         engine.dispose()

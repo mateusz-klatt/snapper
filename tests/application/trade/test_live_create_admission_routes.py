@@ -3,70 +3,146 @@
 The manual REST and MCP order paths and the plan executor all write their live
 command through ``insert_wallet_admitted_command``. While the wallet and
 instrument have an unresolved order, an order that could add exposure is
-refused with the ``order-resolution-pending`` cap, and a reducing order still
-commits with its own guard.
+refused with the ``order-resolution-pending`` cap. A covered exit commits
+with its matching reservation and guard.
 """
 
 from collections.abc import AsyncIterator
-from collections.abc import Awaitable
-from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import UTC
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
-from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.plans.service import PlanExecutorService
-from snapper.application.trade import live_wallet_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
+from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.data.live_wallet_inventory import command_wallet_terms
+from snapper.data.models import Candle
+from snapper.data.models import Instrument
+from snapper.data.models import LiveWalletObservation
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import OrderResolutionGuard
+from snapper.data.models import Setting
+from snapper.data.models import Symbol
+from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import TradeCommand
+from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
 from snapper.data.order_resolution_admission import REFUSAL_CODE
-from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from tests.helpers.order_resolution import NOW
+from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import SHARD
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import command_row
 
-Admission = Callable[[AsyncSession], Awaitable[None]]
+_INSTRUMENT_ID = "01975a8b-3c7d-7000-8000-cccccccccccc"
+
+
+def _seed_marks(session: AsyncSession, now: datetime) -> None:
+    """Keep BTC and FX marks low enough for all test orders to fit the EUR caps."""
+    stamp = {"timestamp": now, "session_id": SESSION, "sequence_id": 1}
+    pairs = (("BTC", "crypto", _INSTRUMENT_ID), ("EUR", "forex", str(uuid7())))
+    for base, kind, instrument_id in pairs:
+        symbol_id = str(uuid7())
+        session.add_all(
+            (
+                Symbol(
+                    public_id=symbol_id,
+                    native_symbol=f"{base}-USD",
+                    base=base,
+                    quote="USD",
+                    asset_type=kind,
+                    created_at=now,
+                    **stamp,
+                ),
+                Instrument(
+                    public_id=instrument_id, symbol_public_id=symbol_id, exchange="kraken", **stamp
+                ),
+                SymbolExchangeCapability(
+                    symbol_public_id=symbol_id,
+                    exchange="kraken",
+                    can_market_data=True,
+                    can_trade=True,
+                    created_at=now,
+                    **stamp,
+                ),
+                Candle(
+                    instrument_public_id=instrument_id,
+                    timeframe="1m",
+                    open_at=now,
+                    open=1.0,
+                    high=1.0,
+                    low=1.0,
+                    close=1.0,
+                    volume=1.0,
+                    **stamp,
+                ),
+            )
+        )
+
+
+async def _seed_wallet(repo: SQLAlchemyRepository) -> None:
+    """Back real wallet reservations with two spot BTC and a separate half-BTC short."""
+    now = datetime.now(UTC)
+    stamp = {"timestamp": now, "session_id": SESSION, "sequence_id": 1}
+    evidence = WalletEvidence(
+        {"BTC": Decimal(2)}, {"BTC-USD": WalletMarginSize(short=Decimal("0.5"))}
+    )
+    async with repo.session() as session:
+        _seed_marks(session, now)
+        settings = {**LIVE_NOTIONAL_DEFAULTS, **LIVE_WALLET_DEFAULTS}
+        session.add_all(
+            Setting(key=key, value=value, category="risk", **stamp)
+            for key, value in settings.items()
+        )
+        session.add(Wallet(public_id=WALLET, label="guarded", is_paper=False, **stamp))
+        session.add(
+            WalletCredential(
+                wallet_public_id=WALLET,
+                exchange="kraken",
+                credential_type="api_key_secret",
+                encrypted_payload="fixture",
+                **stamp,
+            )
+        )
+        session.add(
+            LiveWalletObservation(
+                wallet_id=WALLET,
+                observed_at=now,
+                account_id="account",
+                evidence=evidence.document(),
+                spent=False,
+            )
+        )
+        await session.commit()
 
 
 @pytest.fixture
-async def repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[SQLAlchemyRepository]:
-    """Provide a long 2.0 BTC wallet with one unresolved buy order.
-
-    The wallet reservation is replaced with a no-op, so only the central
-    order-resolution admission decides.
-    """
-
-    async def reserve(session: AsyncSession) -> None:
-        """Stand in for the Kraken wallet reservation."""
-        del session
-
-    def admission(repository: Repository, row: TradeCommandInsertRow) -> Admission:
-        """Return the no-op reservation for every command."""
-        del repository, row
-        return reserve
-
-    monkeypatch.setattr(live_wallet_admission, "wallet_command_admission", admission)
+async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide a live wallet with an unresolved buy and its reservation."""
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'admit.db').as_posix()}")
-    await repo.create_all()
-    await repo.upsert_checkpoint(checkpoint_row(position=2.0))
-    await repo.insert_trade_command(command_row("cid-open", "created"))
     try:
+        await repo.create_all()
+        await _seed_wallet(repo)
+        await insert_wallet_admitted_command(repo, command_row("cid-open", "created"))
         yield repo
     finally:
         await repo.engine.dispose()
@@ -83,12 +159,20 @@ def order(
     return row
 
 
-async def counts(repository: SQLAlchemyRepository) -> tuple[int, int]:
-    """Return the number of command rows and guard rows."""
+async def _assert_committed(
+    repository: SQLAlchemyRepository, *additional: TradeCommandInsertRow
+) -> None:
+    """Check that the exact commands, guards and matching reservations committed together."""
+    rows = (command_row("cid-open", "created"), *additional)
+    expected = {row["client_order_id"]: command_wallet_terms(row).document() for row in rows}
     async with repository.session() as session:
-        commands = await session.scalar(select(func.count()).select_from(TradeCommand))
-        guards = await session.scalar(select(func.count()).select_from(OrderResolutionGuard))
-    return int(commands or 0), int(guards or 0)
+        commands = await session.scalars(select(TradeCommand.client_order_id))
+        guards = await session.scalars(select(OrderResolutionGuard.client_order_id))
+        reservations = (await session.scalars(select(LiveWalletReservation))).all()
+        assert sorted(commands) == sorted(expected)
+        assert sorted(guards) == sorted(expected)
+        assert {row.wallet_id for row in reservations} == {WALLET}
+        assert {row.client_id: row.intent for row in reservations} == expected
 
 
 def plan_service(repository: SQLAlchemyRepository) -> PlanExecutorService:
@@ -106,7 +190,7 @@ def plan_service(repository: SQLAlchemyRepository) -> PlanExecutorService:
     return service
 
 
-def plan() -> ExecutionPlanRow:
+def plan(child: TradeCommandInsertRow) -> ExecutionPlanRow:
     """Build the service-principal plan row that owns the child orders."""
     return {
         "public_id": "plan-1",
@@ -117,15 +201,15 @@ def plan() -> ExecutionPlanRow:
         "created_by_user_id": None,
         "created_by_strategy": None,
         "created_via": "rest",
-        "instrument_public_id": "instrument-1",
+        "instrument_public_id": _INSTRUMENT_ID,
         "exchange": "kraken",
         "mode": "live",
         "shard_key": SHARD,
         "wallet_public_id": WALLET,
         "operator_public_id": None,
-        "total_quantity": 1.0,
+        "total_quantity": child["quantity"],
         "filled_quantity": 0.0,
-        "side": "buy",
+        "side": child["side"],
         "parent_plan_public_id": None,
         "position_cycle_public_id": None,
         "params": {},
@@ -145,18 +229,23 @@ def plan() -> ExecutionPlanRow:
 async def test_manual_increasing_submit_refused_while_guard_open(
     repository: SQLAlchemyRepository,
 ) -> None:
-    """A manual buy on a long wallet with an unresolved order is refused.
+    """Block exposure even when the checkpoint overstates the available balance.
 
-    Given: a long position and an unresolved buy order,
-    When: a manual buy and an oversized manual sell are submitted,
-    Then: both fail with the order-resolution cap and nothing is written.
+    Given: a checkpoint showing four BTC and fresh wallet evidence of two spot BTC.
+    When: manual spot buys and an oversized sale are submitted under an open guard.
+    Then: all are refused, including the spot buy carrying a reduce-only flag.
     """
-    for row in (order("cid-buy", "buy", 0.1), order("cid-big", "sell", 2.5)):
+    await repository.upsert_checkpoint(checkpoint_row(position=4.0))
+    for row in (
+        order("cid-buy", "buy", 0.1),
+        order("cid-flag", "buy", 0.5, reduce_only=True),
+        order("cid-big", "sell", 2.5),
+    ):
         with pytest.raises(CapsViolationError) as refused:
             await insert_wallet_admitted_command(repository, row)
         assert refused.value.cap_type == REFUSAL_CODE
 
-    assert await counts(repository) == (1, 1)
+    await _assert_committed(repository)
 
 
 async def test_manual_reducing_submit_admitted_with_its_guard(
@@ -164,17 +253,21 @@ async def test_manual_reducing_submit_admitted_with_its_guard(
 ) -> None:
     """A manual reduction commits with its own guard while another order is unresolved.
 
-    Given: a long position of 2.0 and an unresolved buy order,
-    When: a sell of 1.5, a reduce-only buy and then a further sell of 1.0 are submitted,
-    Then: the first two commit with guards, and the last is refused because the
-        unbooked sells would exceed the position.
+    Given: a flat checkpoint, two spot BTC and a separate half-BTC margin short.
+    When: a 1.5 BTC sale and a reduce-only margin buy reserve their holdings.
+    Then: both commit and another one-BTC sale exceeds the remaining spot balance.
     """
-    await insert_wallet_admitted_command(repository, order("cid-sell", "sell", 1.5))
-    await insert_wallet_admitted_command(repository, order("cid-ro", "buy", 0.5, reduce_only=True))
-    with pytest.raises(CapsViolationError):
+    await repository.upsert_checkpoint(checkpoint_row(position=0.0))
+    sell = order("cid-sell", "sell", 1.5)
+    cover = order("cid-ro", "buy", 0.5, reduce_only=True)
+    cover["leverage"] = 2
+    await insert_wallet_admitted_command(repository, sell)
+    await insert_wallet_admitted_command(repository, cover)
+    with pytest.raises(CapsViolationError) as refused:
         await insert_wallet_admitted_command(repository, order("cid-more", "sell", 1.0))
 
-    assert await counts(repository) == (3, 3)
+    assert refused.value.cap_type == REFUSAL_CODE
+    await _assert_committed(repository, sell, cover)
 
 
 async def test_plan_increasing_submit_refused_while_guard_open(
@@ -182,17 +275,18 @@ async def test_plan_increasing_submit_refused_while_guard_open(
 ) -> None:
     """A plan child that adds exposure is refused while an order is unresolved.
 
-    Given: a long position and an unresolved buy order,
-    When: the plan executor emits a buy child,
-    Then: the emit fails with the order-resolution cap and nothing is written.
+    Given: two spot BTC, a checkpoint showing four and an unresolved buy.
+    When: the plan executor emits a buy or a sale of more than two BTC.
+    Then: the guard rejects each child and its reservation rolls back.
     """
-    with pytest.raises(CapsViolationError) as refused:
-        await plan_service(repository)._emit_trade_command(
-            order("cid-plan", "buy", 0.1), plan=plan()
-        )
+    await repository.upsert_checkpoint(checkpoint_row(position=4.0))
+    service = plan_service(repository)
+    for child in (order("cid-plan", "buy", 0.1), order("cid-plan-big", "sell", 2.5)):
+        with pytest.raises(CapsViolationError) as refused:
+            await service._emit_trade_command(child, plan=plan(child))
+        assert refused.value.cap_type == REFUSAL_CODE
 
-    assert refused.value.cap_type == REFUSAL_CODE
-    assert await counts(repository) == (1, 1)
+    await _assert_committed(repository)
 
 
 async def test_plan_reducing_submit_admitted_with_its_guard(
@@ -200,10 +294,12 @@ async def test_plan_reducing_submit_admitted_with_its_guard(
 ) -> None:
     """A plan child that reduces the position commits with its guard.
 
-    Given: a long position of 2.0 and an unresolved buy order,
-    When: the plan executor emits a sell child of 1.0,
-    Then: the child and its guard commit.
+    Given: a flat checkpoint, an unresolved buy and two spot BTC in the wallet.
+    When: the plan executor emits a sell child for one BTC.
+    Then: the child, its reservation and its guard commit together.
     """
-    await plan_service(repository)._emit_trade_command(order("cid-plan", "sell", 1.0), plan=plan())
+    await repository.upsert_checkpoint(checkpoint_row(position=0.0))
+    child = order("cid-plan", "sell", 1.0)
+    await plan_service(repository)._emit_trade_command(child, plan=plan(child))
 
-    assert await counts(repository) == (2, 2)
+    await _assert_committed(repository, child)

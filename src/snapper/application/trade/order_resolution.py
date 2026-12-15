@@ -1,14 +1,8 @@
 """Coordinator-side durable order-resolution guard.
 
-The coordinator owns one :class:`OrderResolutionGuard`. It mirrors the open
-guard rows of :mod:`snapper.data.order_resolution_store` so that engines can
-check admission synchronously, and it is the only path that releases a guard.
-
-Admission: while a wallet and instrument have an open guard, an engine may
-send only an order that is proven to reduce the booked position. That is a
-venue-enforced reduce-only order, or an order against the booked position
-whose size plus the unbooked remainder of every guarded order on the same
-side fits inside the position. Everything else is refused.
+The coordinator mirrors open guards to track recovery and health. Only the
+command transaction admits a live order against unresolved guards, using
+the fenced wallet inventory after outstanding claims.
 
 Release: only :meth:`OrderResolutionGuard.resolve` (proof) or an owner reset
 through the CLI. The in-memory engine guard (the 60 s working-order timer,
@@ -34,16 +28,26 @@ from datetime import timedelta
 from typing import Final
 
 from loguru import logger
+from sqlalchemy import String
+from sqlalchemy import exists
+from sqlalchemy import func
+from sqlalchemy import select
 
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import HealthStatusEnum
-from snapper.data.order_resolution_admission import exposure_refusal
+from snapper.data.models import OrderResolutionFact
+from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_store import FILL_WITHOUT_EXEC_ID
+from snapper.data.order_resolution_store import OWNER_RESET
+from snapper.data.order_resolution_store import RELEASED
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
+from snapper.data.repository_types import VenueEventRow
 
 WARNING_AFTER: Final = timedelta(minutes=2)
 ERROR_AFTER: Final = timedelta(minutes=15)
@@ -71,11 +75,6 @@ class _Tracked:
         """Return the wallet, exchange and instrument this order guards."""
         return (self.key.wallet_public_id, self.key.exchange, self.instrument)
 
-    @property
-    def unbooked(self) -> float:
-        """Return how much more of this order may still fill."""
-        return max(self.quantity - self.booked, 0.0)
-
 
 @dataclass(frozen=True, slots=True)
 class GuardHealth:
@@ -95,7 +94,12 @@ def _tracked(row: OrderResolutionGuardInsertRow) -> _Tracked:
 def _from_open(guard: OpenGuard) -> _Tracked:
     """Build the mirror entry for a guard read back from the database."""
     return _Tracked(
-        guard.key, guard.instrument, guard.side, guard.quantity, guard.opened_at, guard.booked
+        guard.key,
+        guard.instrument,
+        guard.side,
+        guard.quantity,
+        guard.opened_at,
+        guard.booked,
     )
 
 
@@ -116,10 +120,17 @@ class OrderResolutionGuard:
         self._store = store
         self._clock = clock
         self._orders: dict[str, _Tracked] = {}
+        self._unbookable_scopes: set[GuardScope] = set()
+        self._unbookable_orders: set[GuardKey] = set()
+        self._refresh_started = 0
+        self._refresh_applied = 0
 
     def reset(self) -> None:
         """Forget the mirror, for a discarded recovery pass. Durable rows stay."""
         self._orders.clear()
+        self._unbookable_scopes.clear()
+        self._unbookable_orders.clear()
+        self._refresh_applied = self._refresh_started
 
     def is_unresolved(self, client_order_id: str) -> bool:
         """Return whether an order still holds its guard.
@@ -186,32 +197,6 @@ class OrderResolutionGuard:
         """
         return await self._store.booked_exec_keys(key)
 
-    def exposure_refusal(
-        self,
-        scope: GuardScope,
-        side: str,
-        quantity: float,
-        position_qty: float,
-        *,
-        reduce_only: bool,
-    ) -> str | None:
-        """Refuse an order unless it is proven to only reduce the booked position.
-
-        Args:
-            scope: Wallet public id, exchange and instrument of the engine.
-            side: Order side.
-            quantity: Order size in the position's units.
-            position_qty: Booked signed position.
-            reduce_only: Whether the venue enforces reduce-only for this order.
-
-        Returns:
-            None when the order is admitted, otherwise a refusal detail.
-        """
-        pending = [
-            (order.side, order.unbooked) for order in self._orders.values() if order.scope == scope
-        ]
-        return exposure_refusal(pending, side, quantity, position_qty, reduce_only=reduce_only)
-
     def track(self, row: OrderResolutionGuardInsertRow) -> None:
         """Mirror a guard whose row committed with the order's command.
 
@@ -244,7 +229,7 @@ class OrderResolutionGuard:
         if order is None:
             return None
         proof = await self._store.prove_and_release(order.key, self._clock())
-        if proof.released:
+        if proof.released and self.key_of(client_order_id) == order.key:
             self._orders.pop(client_order_id, None)
             logger.info(
                 "Order resolution guard released for {} on {} (booked {}, venue {})",
@@ -266,8 +251,6 @@ class OrderResolutionGuard:
         Returns:
             True when the guard was reopened.
         """
-        if key.client_order_id in self._orders:
-            return False
         reopened = await self._store.reopen_after_late_fill(key, self._clock())
         if reopened is None:
             return False
@@ -302,6 +285,109 @@ class OrderResolutionGuard:
             key.client_order_id,
         )
         return True
+
+    async def park_unbookable_fill(self, row: OrderResolutionGuardInsertRow) -> None:
+        """Atomically guard and hold a live order that lacks a stable execution id.
+
+        Args:
+            row: Observed order scope and cumulative size if its guard is missing.
+        """
+        await self._store.park_for_review(
+            row, "live fill without an id", self._clock(), (FILL_WITHOUT_EXEC_ID, "engine")
+        )
+        await self.refresh()
+
+    async def restore_unbookable_fills(
+        self, repository: GuardRepository, owns: Callable[[str], bool]
+    ) -> None:
+        """Park live fills persisted before a crash or a lost publication.
+
+        A terminal order may be absent from active orders or already released
+        by proof. Only an audited reset covering the observation ends review.
+
+        Args:
+            repository: Source of execution observations and owner resets.
+            owns: Whether this coordinator recovers the observation's shard.
+        """
+        reviewed = exists().where(
+            OrderResolutionFact.wallet_public_id == VenueEvent.wallet_public_id.cast(String),
+            OrderResolutionFact.exchange == VenueEvent.exchange,
+            OrderResolutionFact.client_order_id == VenueEvent.client_order_id,
+            OrderResolutionFact.fact == RELEASED,
+            OrderResolutionFact.kind == OWNER_RESET,
+            OrderResolutionFact.recorded_at >= VenueEvent.received_at,
+        )
+        query = (
+            select(VenueEvent)
+            .where(
+                VenueEvent.mode == "live",
+                VenueEvent.event_type == "fill_observed",
+                func.coalesce(VenueEvent.exec_id, "") == "",
+                func.coalesce(VenueEvent.trade_id, "") == "",
+                VenueEvent.wallet_public_id.cast(String) != "",
+                VenueEvent.client_order_id != "",
+                VenueEvent.side.in_(("buy", "sell")),
+                VenueEvent.fill_size > 0,
+                ~reviewed,
+            )
+            .order_by(VenueEvent.id)
+        )
+        async with repository.session() as session:
+            events = (await session.scalars(query)).all()
+        rows: dict[GuardKey, OrderResolutionGuardInsertRow] = {}
+        for event in events:
+            if not owns(event.shard_key):
+                continue
+            key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id or "")
+            rows[key] = {
+                "wallet_public_id": key.wallet_public_id,
+                "exchange": key.exchange,
+                "client_order_id": key.client_order_id,
+                "instrument": event.instrument,
+                "side": event.side or "",
+                "quantity": event.cum_fill_size or event.fill_size or 0.0,
+                "opened_at": event.received_at,
+            }
+        for row in rows.values():
+            await self._store.park_for_review(
+                row,
+                "unidentified fill during recovery",
+                self._clock(),
+                (FILL_WITHOUT_EXEC_ID, "engine"),
+            )
+        await self.refresh()
+
+    def blocks_replay(self, event: VenueEventRow) -> bool:
+        """Keep a held fill out of replay even when legacy dedupe offers a fallback.
+
+        Args:
+            event: Durable venue observation or execution replay row.
+
+        Returns:
+            True for an unidentified live fill of a held order.
+        """
+        return (
+            event["event_type"] == "fill_observed"
+            and event["mode"] == "live"
+            and not (event.get("exec_id") or event.get("trade_id"))
+            and GuardKey(
+                event.get("wallet_public_id") or "",
+                event["exchange"],
+                event["client_order_id"] or "",
+            )
+            in self._unbookable_orders
+        )
+
+    def has_unbookable_fill(self, scope: GuardScope) -> bool:
+        """Check whether an unidentified live fill prevents position publication.
+
+        Args:
+            scope: Wallet, exchange and instrument of the projection.
+
+        Returns:
+            True while an unreleased guard holds a fill without an execution id.
+        """
+        return scope in self._unbookable_scopes
 
     async def hold(self, client_order_id: str, kind: str, reason: str) -> bool:
         """Keep an order's guard until an owner reset, whatever the venue reports.
@@ -350,10 +436,26 @@ class OrderResolutionGuard:
         """Replace the mirror with the durable open guards, keeping alert levels.
 
         An order tracked while the read was in flight committed after the read
-        may have started, so it is kept rather than dropped.
+        may have started, so it is kept rather than dropped. An older sweep
+        must never overwrite a newer hold read by the fill handler.
         """
+        self._refresh_started += 1
+        sequence = self._refresh_started
         before = set(self._orders)
         durable = await self._store.list_open()
+        if sequence <= self._refresh_applied:
+            return
+        self._refresh_applied = sequence
+        self._unbookable_orders = {
+            GuardKey(guard.key.wallet_public_id, guard.key.exchange, guard.key.client_order_id)
+            for guard in durable
+            if guard.hold_kind == FILL_WITHOUT_EXEC_ID
+        }
+        self._unbookable_scopes = {
+            (guard.key.wallet_public_id, guard.key.exchange, guard.instrument)
+            for guard in durable
+            if guard.hold_kind == FILL_WITHOUT_EXEC_ID
+        }
         tracked_meanwhile = {cid: order for cid, order in self._orders.items() if cid not in before}
         alerted = {cid: order.alerted for cid, order in self._orders.items()}
         self._orders = {guard.key.client_order_id: _from_open(guard) for guard in durable}

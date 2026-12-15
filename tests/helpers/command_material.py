@@ -9,6 +9,7 @@ from snapper.application.engine.service import compute_shard_key
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
@@ -47,6 +48,18 @@ async def seed_command_history(
         strategy_tag=None,
     )
     async with repository.session() as session:
+        if mode == "live" and command_type in {"create", "submit"}:
+            session.add(
+                OrderResolutionGuard(
+                    wallet_public_id=MATERIAL_WALLET,
+                    exchange=exchange,
+                    client_order_id=client_order_id,
+                    instrument="BTC-USD",
+                    side="buy",
+                    quantity=1.0,
+                    opened_at=first_at,
+                )
+            )
         for index, post_only in enumerate(post_only_versions):
             session.add(
                 TradeCommand(

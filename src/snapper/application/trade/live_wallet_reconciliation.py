@@ -18,7 +18,6 @@ from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlre
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
 from snapper.application.trade.live_wallet_admission import reserve_wallet_order
-from snapper.application.trade.live_wallet_admission import wallet_limit_price
 from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -28,8 +27,11 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.data.live_wallet_inventory import wallet_limit_price
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletCredentialChangedError
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
+from snapper.data.order_resolution_dispatch import DispatchRejectedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -84,7 +86,8 @@ class KrakenWalletAdmission:
 
         Args:
             request: Prepared venue order, including its wallet and client identities.
-            probe: Reserve in the same transaction for the direct operator probe.
+            probe: Stage a probe reservation in the same transaction. A probe
+                still needs an independently admitted live command and guard.
 
         Returns:
             The authenticated venue answer for the claimed order.
@@ -293,7 +296,12 @@ class KrakenWalletAdmission:
                 finally:
                     await session.commit()
                 return deadline
-        except (LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError):
+        except (
+            DispatchGuardUnavailableError,
+            DispatchRejectedError,
+            LiveSubmitRefusalError,
+            LiveWalletSubmitAlreadyStartedError,
+        ):
             raise
         except WalletCredentialChangedError as exc:
             raise LiveSubmitRefusalError(str(exc)) from exc
@@ -305,7 +313,10 @@ class KrakenWalletAdmission:
     ) -> datetime:
         """Stage the claim under a live trading mode read in the same transaction."""
         deadline = await claim_wallet_send(self.repository, store, send, snapshot)
-        if await store.setting("live_trading_mode") != "enabled":
+        mode = await store.setting("live_trading_mode")
+        if mode not in {"enabled", "halted", "reduce_only"}:
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        if mode != "enabled":
             raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
         return deadline
 

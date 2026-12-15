@@ -30,6 +30,7 @@ from snapper.core.types import PairedFillProjection
 from snapper.core.types import PairedGroupTerminalizeOutcome
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
@@ -856,7 +857,7 @@ async def _insert_created_command(
     supersedes_command_id: str | None = None,
     creation: tuple[datetime, str] = (_T0, "BTC-USD"),
 ) -> None:
-    """Insert a 'created' submit command with an explicit public_id.
+    """Insert a guarded 'created' submit command with an explicit public_id.
 
     Inserts the ORM row directly (rather than via ``insert_trade_command``)
     so the outbox-gate tests can pin the command's ``public_id`` and bind a
@@ -864,6 +865,17 @@ async def _insert_created_command(
     """
     now, instrument = creation
     async with repo.session() as session:
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=_WALLET_ID,
+                exchange="kraken",
+                client_order_id=public_id,
+                instrument=instrument,
+                side="buy",
+                quantity=1.0,
+                opened_at=now,
+            )
+        )
         session.add(
             TradeCommand(
                 public_id=public_id,
@@ -883,7 +895,7 @@ async def _insert_created_command(
                 created_at=now,
                 correlation_id=correlation_id,
                 supersedes_command_id=supersedes_command_id,
-                wallet_public_id="",
+                wallet_public_id=_WALLET_ID,
                 session_id=_SESSION_ID,
                 sequence_id=1,
                 timestamp=now,

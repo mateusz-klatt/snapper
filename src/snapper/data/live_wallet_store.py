@@ -23,14 +23,9 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_SETTLEMENT_DELAY_SECONDS
-from snapper.core.live_wallet_risk import WalletEvidence
-from snapper.core.live_wallet_risk import WalletOrderTerms
-from snapper.core.live_wallet_risk import WalletReservation
-from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
-from snapper.core.live_wallet_risk import WalletTerminal
-from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_wallet_inventory import WalletInventory
 from snapper.data.models import Instrument
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
@@ -44,7 +39,6 @@ from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
-_SNAPSHOT_MAX_AGE = timedelta(seconds=90)
 _VENUE = ExchangeEnum.KRAKEN
 
 
@@ -61,11 +55,8 @@ class WalletCredentialChangedError(ValueError):
 
 
 @dataclass(frozen=True)
-class LiveWalletStore:
+class LiveWalletStore(WalletInventory):
     """Session-bound access to one live Kraken wallet."""
-
-    session: AsyncSession
-    wallet_id: str
 
     @classmethod
     async def open(
@@ -137,33 +128,6 @@ class LiveWalletStore:
             seconds=float(parse_live_risk_setting(LIVE_WALLET_SETTLEMENT_DELAY_SECONDS, raw))
         )
 
-    async def reservations(self) -> dict[str, WalletReservation]:
-        """Load every reservation that is not closed.
-
-        Returns:
-            Counted reservations keyed by client order ID.
-        """
-        rows = await self.session.scalars(
-            select(LiveWalletReservation).where(
-                LiveWalletReservation.wallet_id == self.wallet_id,
-                ~exists().where(
-                    LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
-                    LiveWalletReservationFact.client_id == LiveWalletReservation.client_id,
-                    LiveWalletReservationFact.fact == "closed",
-                ),
-            )
-        )
-        reserved = {row.client_id: row for row in rows}
-        facts: dict[str, dict[str, LiveWalletReservationFact]] = {key: {} for key in reserved}
-        for fact in await self.session.scalars(
-            select(LiveWalletReservationFact).where(
-                LiveWalletReservationFact.wallet_id == self.wallet_id,
-                LiveWalletReservationFact.client_id.in_(reserved),
-            )
-        ):
-            facts[fact.client_id][fact.fact] = fact
-        return {key: _reservation(row, facts[key]) for key, row in reserved.items()}
-
     async def has_send_claim(self, client_id: str) -> bool:
         """Look up the permanent send claim, including already closed reservations.
 
@@ -179,37 +143,6 @@ class LiveWalletStore:
             )
             is not None
         )
-
-    async def last_snapshot(self) -> WalletSnapshot | None:
-        """Read the most recent attempt to observe the account.
-
-        Returns:
-            The snapshot, or None when there is none or the last attempt failed.
-        """
-        row = await self.session.scalar(
-            select(LiveWalletObservation)
-            .where(LiveWalletObservation.wallet_id == self.wallet_id)
-            .order_by(LiveWalletObservation.id.desc())
-            .limit(1)
-        )
-        if row is None or row.account_id is None or row.evidence is None:
-            return None
-        return WalletSnapshot(
-            row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence), row.spent
-        )
-
-    async def fresh_snapshot(self) -> WalletSnapshot:
-        """Require the last attempt to be complete and recent.
-
-        Returns:
-            The snapshot a command writer may rely on.
-        """
-        snapshot = await self.last_snapshot()
-        if snapshot is None:
-            raise ValueError("The last wallet snapshot is missing or failed")
-        if not timedelta(0) <= datetime.now(UTC) - snapshot.requested_at <= _SNAPSHOT_MAX_AGE:
-            raise ValueError("Wallet snapshot is stale")
-        return snapshot
 
     def record_snapshot(self, requested_at: datetime, snapshot: WalletSnapshot | None) -> None:
         """Append a complete snapshot, or a failed attempt that invalidates earlier ones.
@@ -414,33 +347,4 @@ def _kraken_credential(wallet_id: str) -> tuple[ColumnElement[bool], ...]:
         WalletCredential.exchange == _VENUE,
         where_current_revision(WalletCredential.known_to),
         WalletCredential.credential_type == "api_key_secret",
-    )
-
-
-def _reservation(
-    row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
-) -> WalletReservation:
-    """Rebuild the state of one reservation from its facts."""
-    started, terminal = facts.get("started"), facts.get("terminal")
-    unusable = facts.get("unusable_report")
-    send = report = None
-    if started is not None:
-        detail = started.detail or {}
-        send = WalletSend(
-            str(detail["account_id"]),
-            wallet_decimal(detail["quantity"]),
-            datetime.fromisoformat(str(detail["deadline"])),
-        )
-    if terminal is not None:
-        filled = wallet_decimal((terminal.detail or {})["filled"])
-        report = WalletTerminal(terminal.recorded_at, filled)
-    return WalletReservation(
-        row.client_id,
-        WalletOrderTerms.from_document(row.intent),
-        wallet_decimal(row.upper_eur),
-        send,
-        report,
-        "settled" in facts,
-        "accepted" in facts,
-        None if unusable is None else unusable.recorded_at,
     )

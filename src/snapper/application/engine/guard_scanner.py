@@ -58,6 +58,7 @@ from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedExecutionPolicyEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PairedExecutionGroupRow
 from snapper.data.repository_types import PairedExecutionHaltInsertRow
@@ -677,7 +678,9 @@ class PairedExecutionGuardScanner:
         net short → buy) via the atomic claim-leg-and-insert DAL, keeping the leg
         bound to its ORIGINAL command. The outbox is notified on a successful
         claim. The group is moved to ``compensating`` first so the pair stays
-        halted while compensation runs.
+        halted while compensation runs. A refused claim escalates to manual
+        intervention and leaves any unresolved order guarded. The scan can
+        then continue with the other legs and project the pair's halt.
         """
         open_qty = leg["filled_signed_qty"] - leg["compensated_signed_qty"]
         if abs(open_qty) < _QTY_EPSILON:
@@ -714,7 +717,7 @@ class PairedExecutionGuardScanner:
                 leg_event=(self._tracker.session_id, self._tracker.next_sequence("guard.flatten")),
                 wallet_admission=wallet_command_admission(self._repo, command),
             )
-        except LiveSubmitRefusalError as exc:
+        except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
             logger.error(
                 "Paired compensation refused for leg {}: {}", leg["public_id"], exc.refusal_reason
             )

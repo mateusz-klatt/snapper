@@ -364,8 +364,12 @@ from snapper.data.models import where_current_revision
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
 from snapper.data.order_locks import begin_order_transaction
 from snapper.data.order_locks import lock_wallet_fence
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
+from snapper.data.order_resolution_store import LOCAL_REFUSALS
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
 from snapper.data.pnl_correction_state import IdAggregate
 from snapper.data.pnl_correction_state import PnlCorrectionChunk
@@ -1670,10 +1674,9 @@ _ORDER_SUBMIT_EVIDENCE_EVENT_TYPES: tuple[str, ...] = (
 The duplicate-submit guard drops a replayed command whose
 client_order_id carries any of these — the order is or was live (or its
 state is UNKNOWN pending verification), so re-submitting could double a
-MARKET position. ``order_rejected`` is deliberately EXCLUDED: a cid
-whose only durable history is a rejection definitively never placed,
-and re-publishing such a command is the outbox's legitimate retry path
-— including it would strand every retried command.
+MARKET position. The live guard separately checks ``order_rejected``
+under the order lock, scoped to the wallet and exchange. A definitive
+live rejection always requires a new client order ID.
 ``order_breaker_open`` IS included although that order never placed
 either: the engine's intent releases on its REJECTED publish, so a
 late redispatched frame submitting after the breaker closes would
@@ -27879,13 +27882,11 @@ class SQLAlchemyRepository(Repository):
         order or a reduce-only flatten for a broken / compensating group. The
         row MUST carry an ``idempotency_key``; the active-unique
         ``(idempotency_key)`` index dedups re-emission across scan
-        cycles and coordinator instances. On an ``IntegrityError`` the method
-        RE-CHECKS that an active row already holds this ``idempotency_key``; if so
-        the collision was the expected idempotent dedup and ``None`` is returned,
-        but ANY other integrity failure (a malformed row violating a different
-        constraint) is RE-RAISED rather than silently swallowed — swallowing it
-        would drop a compensation command and leave exposure unflattened. Returns
-        the new command ``public_id`` iff this call inserted it, else ``None``.
+        cycles and coordinator instances. A retry can meet its own open guard
+        before reaching the unique index. After an admission refusal or an
+        integrity error, roll back and return ``None`` only if an active command
+        already holds this key. Otherwise propagate the original failure.
+        Only a new insert returns its ``public_id``.
 
         Raises ``ValueError`` when the row carries no ``idempotency_key``: the
         idempotent dedup hinges on a concrete key, and a null key would make the
@@ -27903,12 +27904,12 @@ class SQLAlchemyRepository(Repository):
         _require_command_wallet(row)
         async with self.session() as s:
             await self._begin_fenced_command_transaction(s, row, None)
-            await admit_live_create(s, row)
-            cmd = TradeCommand(**row)
-            s.add(cmd)
             try:
+                await admit_live_create(s, row)
+                cmd = TradeCommand(**row)
+                s.add(cmd)
                 await s.commit()
-            except IntegrityError:
+            except IntegrityError, OrderResolutionRefusalError:
                 await s.rollback()
                 existing_result = await s.execute(
                     select(TradeCommand.id).where(
@@ -27947,9 +27948,9 @@ class SQLAlchemyRepository(Repository):
         existing.timestamp)`` for the same clock-skew SCD2 non-inversion reason as
         the fill projection, AND inserts the flatten ``TradeCommand``. Doing both
         in one commit means a crash rolls back both — never a claimed leg with no
-        flatten command (or vice versa). On the flatten command's
-        ``idempotency_key`` IntegrityError it RE-CHECKS the active key (a racing
-        duplicate) and returns ``None``, else RE-RAISES. ``command_row`` MUST carry
+        flatten command (or vice versa). After an admission refusal or an integrity
+        error, roll back the leg claim and return ``None`` only for an active
+        duplicate. Otherwise propagate the error. ``command_row`` MUST carry
         an ``idempotency_key``. Returns the flatten command ``public_id`` iff this
         call claimed-and-inserted, else ``None``.
 
@@ -28001,12 +28002,12 @@ class SQLAlchemyRepository(Repository):
                     compensation_seq=new_compensation_seq,
                 )
             )
-            await admit_live_create(s, command_row)
-            cmd = TradeCommand(**command_row)
-            s.add(cmd)
             try:
+                await admit_live_create(s, command_row)
+                cmd = TradeCommand(**command_row)
+                s.add(cmd)
                 await s.commit()
-            except IntegrityError:
+            except IntegrityError, OrderResolutionRefusalError:
                 await s.rollback()
                 existing_result = await s.execute(
                     select(TradeCommand.id).where(
@@ -29536,6 +29537,12 @@ class SQLAlchemyRepository(Repository):
     async def insert_venue_event(self, row: VenueEventInsertRow) -> int:
         """Insert a venue event and return its local_seq.
 
+        Serialize live rejection evidence with the final wallet send claim
+        and guard proof. A writer that needs only the order lock never
+        acquires the wallet fence after it. An unscoped live rejection
+        cannot lock a real wallet on PostgreSQL. SQLite's write reservation
+        covers all wallets, including the legacy empty sentinel.
+
         Callers without a populated ``wallet_public_id`` get the
         empty-string legacy sentinel to satisfy the NOT NULL
         constraint. Production executor paths always populate the
@@ -29543,6 +29550,21 @@ class SQLAlchemyRepository(Repository):
         that have not migrated to providing one.
         """
         async with self.session() as s:
+            cid = row.get("client_order_id")
+            if (
+                cid
+                and row.get("mode") == ExecutionModeEnum.LIVE
+                and row.get("event_type")
+                in {"order_rejected", "order_breaker_open", "order_interlock_blocked"}
+            ):
+                wallet = row.get("wallet_public_id") or ""
+                if not wallet and self.dialect_name == "postgresql":
+                    raise ValueError("A live rejection requires a wallet for the order lock")
+                await begin_order_transaction(s, self.dialect_name, wallet, [cid])
+                if row.get("event_type") in LOCAL_REFUSALS and await unresolved_send(
+                    s, GuardKey(wallet, row.get("exchange", ""), cid)
+                ):
+                    raise ValueError("A local refusal cannot override a wallet send claim")
             row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
             ve = VenueEvent(**row_with_defaults)
             s.add(ve)

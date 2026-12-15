@@ -13,7 +13,6 @@ from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -29,6 +28,7 @@ from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ExecutionData
 from tests.application.engine.live_strategy_fixtures import live_order_policy
@@ -59,7 +59,7 @@ def live_engine(guard: OrderResolutionGuard, position: float = 1.0) -> TradingEn
     socket.send = AsyncMock()
     engine = TradingEngineService(
         "BTC-USD",
-        cast(Any, socket),
+        socket,
         cfg=EngineConfigModel(initial_cash=10000.0),
         exchange="kraken",
         wallet_public_id=WALLET,
@@ -80,6 +80,27 @@ def inserts(engine: TradingEngineService) -> AsyncMock:
     return cast(AsyncMock, engine._repository.insert_trade_command)
 
 
+async def assert_increase_refused(
+    guard: OrderResolutionGuard, engine: TradingEngineService
+) -> None:
+    """Drive the engine through its real transactional admission on a pending scope."""
+    repository = guard._store._repository
+    assert isinstance(repository, SQLAlchemyRepository)
+    if not await guard._store.list_open():
+        await guard._store.open_guard(guard_row("cid-1", 0.5))
+
+    async def insert(row: TradeCommandInsertRow, **_options: object) -> tuple[int, str]:
+        """Run central admission without venue-dependent risk pricing."""
+        return await repository.insert_trade_command(row)
+
+    inserts(engine).side_effect = insert
+    with pytest.raises(CapsViolationError) as refused:
+        await engine.execute_desired_units(2.0, current_price=100.0, policy=live_order_policy())
+    assert refused.value.cap_type == REFUSAL_CODE
+    inserts(engine).assert_awaited_once()
+    assert engine.order_in_flight is False
+
+
 async def test_working_order_timer_does_not_release_unresolved_order(
     guard: OrderResolutionGuard,
 ) -> None:
@@ -91,13 +112,7 @@ async def test_working_order_timer_does_not_release_unresolved_order(
     """
     engine = live_engine(guard)
     engine._in_flight_since = time.monotonic() - engine.IN_FLIGHT_TIMEOUT - 1.0
-    result = await engine.execute_desired_units(
-        2.0, current_price=100.0, policy=live_order_policy()
-    )
-    assert result is None
-    assert engine.order_in_flight is False
-    assert engine.last_sizing_refusal_reason == REFUSAL_CODE
-    inserts(engine).assert_not_awaited()
+    await assert_increase_refused(guard, engine)
 
 
 async def test_long_hold_expiry_does_not_release_unresolved_order(
@@ -113,8 +128,7 @@ async def test_long_hold_expiry_does_not_release_unresolved_order(
     guard._orders["cid-1"].opened_at = datetime(2026, 1, 1, tzinfo=UTC)
     engine._in_flight_since = time.monotonic() - 3600.0
     engine._check_in_flight_timeout()
-    assert engine.prepare_desired_units(2.0, 100.0, live_order_policy()) is None
-    assert engine.last_sizing_refusal_reason == REFUSAL_CODE
+    await assert_increase_refused(guard, engine)
 
 
 async def test_terminal_fill_clear_does_not_release_unresolved_order(
@@ -149,8 +163,7 @@ async def test_terminal_fill_clear_does_not_release_unresolved_order(
     )
     assert engine.apply_fill(fill) is True
     assert engine.order_in_flight is False
-    assert engine.prepare_desired_units(2.0, 100.0, live_order_policy()) is None
-    assert engine.last_sizing_refusal_reason == REFUSAL_CODE
+    await assert_increase_refused(guard, engine)
 
 
 async def test_cancelled_alone_does_not_release_unresolved_order(
@@ -164,7 +177,21 @@ async def test_cancelled_alone_does_not_release_unresolved_order(
     """
     engine = live_engine(guard)
     assert engine.clear_pending_intent("cid-1") is True
-    assert engine.prepare_desired_units(2.0, 100.0, live_order_policy()) is None
+    await assert_increase_refused(guard, engine)
+
+
+async def test_stale_mirror_cannot_block_a_released_scope(guard: OrderResolutionGuard) -> None:
+    """An old mirror entry has no authority over admission.
+
+    Given: a mirror with a pending order and no durable guard,
+    When: the engine sizes and inserts an increase,
+    Then: the writer receives the order despite the stale entry.
+    """
+    engine = live_engine(guard)
+    engine.clear_pending_intent("cid-1")
+    assert await guard._store.list_open() == []
+    assert await engine.execute_desired_units(2.0, 100.0, policy=live_order_policy()) == "cmd-live"
+    inserts(engine).assert_awaited_once()
 
 
 async def test_exit_allowed_while_guarded_and_guards_itself(
@@ -199,10 +226,10 @@ async def test_unguarded_engine_inserts_without_guard_row() -> None:
     """
     socket = MagicMock()
     socket.tracker = SequenceTracker()
-    paper = TradingEngineService("BTC-USD", cast(Any, socket), exchange="paper")
+    paper = TradingEngineService("BTC-USD", socket, exchange="paper")
     paper.order_resolution = MagicMock(spec=OrderResolutionGuard)
     assert paper.order_resolution is None
-    live = TradingEngineService("BTC-USD", cast(Any, socket), exchange="kraken")
+    live = TradingEngineService("BTC-USD", socket, exchange="kraken")
     assert live.order_resolution is None
     assert live.resolution_scope == ("", "kraken", "BTC-USD")
 
@@ -235,7 +262,7 @@ async def test_unguarded_live_engine_inserts_without_guard_row() -> None:
     socket.send = AsyncMock()
     engine = TradingEngineService(
         "BTC-USD",
-        cast(Any, socket),
+        socket,
         cfg=EngineConfigModel(initial_cash=10000.0),
         exchange="kraken",
         wallet_public_id=WALLET,
@@ -307,8 +334,7 @@ async def test_terminal_fill_hold_expiry_with_unbooked_fill_keeps_refusing(
     engine._in_flight_since = time.monotonic() - 421.0
     await guard.sweep()
     assert guard.is_unresolved("cid-1")
-    assert engine.prepare_desired_units(1.5, 100.0, live_order_policy()) is None
-    assert engine.last_sizing_refusal_reason == REFUSAL_CODE
+    await assert_increase_refused(guard, engine)
     assert engine.prepare_desired_units(0.0, 100.0, live_order_policy()) is not None
 
 

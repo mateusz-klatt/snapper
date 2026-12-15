@@ -18,18 +18,50 @@ from unittest.mock import call
 import loguru
 import pytest
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import snapper.application.trade.outbox as outbox_module
 from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data import repository as repository_module
+from snapper.data.models import OrderResolutionGuard
+from snapper.data.order_resolution_admission import guard_row_for_command
+from snapper.data.order_resolution_admission import is_live_create
+from snapper.data.order_resolution_dispatch import require_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
-from tests.helpers.order_resolution import skip_resolution_admission
 
 _ROW_SEQUENCE = count(1)
+
+
+@pytest.fixture(autouse=True)
+def _queue_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply positive admission evidence for mock queues, preserving SQL checks."""
+
+    async def verify(
+        repository: GuardRepository, key: GuardKey, instrument: str, side: str, quantity: float
+    ) -> None:
+        """Only SQL queues own an admission ledger."""
+        if not isinstance(repository, (MagicMock, AsyncMock)):
+            await require_dispatch_guard(repository, key, instrument, side, quantity)
+
+    monkeypatch.setattr(outbox_module, "require_dispatch_guard", verify)
+
+
+def _seed_guarded_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seed many queued entries on one scope to exercise pagination independently."""
+
+    async def stage(session: AsyncSession, row: TradeCommandInsertRow) -> None:
+        """Commit the matching original guard with each live CREATE."""
+        if is_live_create(row):
+            session.add(OrderResolutionGuard(**guard_row_for_command(row)))
+
+    monkeypatch.setattr(repository_module, "admit_live_create", stage)
 
 
 def _make_cmd_row(public_id: str = "cmd-1") -> TradeCommandRow:
@@ -2574,9 +2606,9 @@ class TestOutboxFairScanCursor:
             the ordinary cursor still advances. A restarted outbox reads the live head.
 
         The seeded submits share one live scope, so the order-resolution
-        admission is turned off; it is covered by its own tests.
+        guards are seeded directly. Admission is covered by its own tests.
         """
-        skip_resolution_admission(monkeypatch)
+        _seed_guarded_queue(monkeypatch)
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_late_cancel.db'}")
         await repo.create_all()
         try:
@@ -3118,7 +3150,7 @@ class TestOutboxFairScanCursor:
             SQLite, all 55 BTC submits remain created behind the failing head,
             and the BTC head retries once its backoff expires.
         """
-        skip_resolution_admission(monkeypatch)
+        _seed_guarded_queue(monkeypatch)
         clock = _install_clock(monkeypatch, initial=0.0)
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_fair_scan.db'}")
         await repo.create_all()
