@@ -3942,7 +3942,12 @@ async def test_exit_reservation_waits_for_a_settled_sibling_to_close(
 async def test_latched_reservation_defers_a_contested_exit_in_a_full_wallet(
     wallet_case: WalletCase,
 ) -> None:
-    """Return a retryable refusal when an external sale holds some of the inventory."""
+    """Return a retryable refusal when an external sale holds some of the inventory.
+
+    Given: A latched wallet at its cap and an external sale claiming held inventory.
+    When: A protective exit requests more than the remaining unclaimed inventory.
+    Then: Admission defers the exit as retryable and writes no reservation facts.
+    """
     await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
     await wallet_case.observation("1")
     await _store_cash_position(wallet_case, 1.0)

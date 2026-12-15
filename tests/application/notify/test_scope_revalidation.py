@@ -448,7 +448,12 @@ class TestShouldSkipSend:
 async def test_live_halt_detail_rechecks_current_wallets_and_reset_authority(
     kind: str,
 ) -> None:
-    """Apply wallet access or explicit reset permission on every delayed delivery."""
+    """Apply wallet access or explicit reset permission on every delayed delivery.
+
+    Given: A detailed safety page and a recipient with reset authority or wallet grants.
+    When: The pending page is checked again after the recipient loses those grants.
+    Then: Delivery is skipped while the recipient lacks access to a disclosed wallet.
+    """
     repo = AsyncMock(spec=Repository)
     alert = _alert(operator=None, wallet=None, safety_critical=True)
     alert["alert_type"] = "live_halt_latched"

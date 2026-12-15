@@ -111,7 +111,12 @@ def test_durable_totals_are_compared_on_the_lot_step(
 
 @pytest.mark.parametrize("price", [Decimal(100), None], ids=["known-cost", "unknown-cost"])
 def test_cash_buy_claims_quote_even_if_it_opens_exposure(price: Decimal | None) -> None:
-    """A pending BTC buy competes for the USD used to buy EUR."""
+    """Count a pending BTC buy against the USD used to buy EUR.
+
+    Given: A wallet with USD and a pending BTC-USD buy with known or unknown cost.
+    When: The exit proof checks a new EUR-USD buy against the quote balance.
+    Then: The sibling is not a reduction, but its quote claim reduces coverage.
+    """
     evidence = WalletEvidence({"USD": Decimal(30)}, {})
     sibling = WalletOrderTerms(
         "BTC-USD", "buy", "market" if price is None else "limit", Decimal("0.2"), price, None
