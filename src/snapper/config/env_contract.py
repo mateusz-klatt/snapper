@@ -117,6 +117,11 @@ BOOTSTRAP_ENV_VARS: frozenset[str] = frozenset(
         "PLAN_RECOVERY_AUTO_SETTLE_ENABLED",
         "AWAITING_TARGET_STALE_THRESHOLD_S",
         "POSITION_DUST_NOTIONAL_THRESHOLD",
+        "RETENTION_INTERVAL_SECONDS",
+        "RETENTION_DISABLED",
+        "RETENTION_DRY_RUN",
+        "RETENTION_WALLET_OBSERVATIONS_DISABLED",
+        "RETENTION_OUTPUT_DIR",
     }
 )
 """Aliases of every field on :class:`BootstrapSettingsLoader`.

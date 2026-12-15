@@ -6,6 +6,7 @@ pin an older snapshot under the row locks.
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import Select
@@ -25,6 +26,22 @@ WALLET_OBSERVATION_RETAIN_DAYS = 30
 _BATCH_SIZE = 500
 _MAX_BATCHES_PER_TICK = 30
 _READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+
+
+@dataclass(slots=True)
+class WalletPurgeCursor:
+    """Where the next tick's first batch lookup starts.
+
+    The retention service keeps one cursor for its lifetime, so each tick resumes
+    after the last batch the previous tick handled instead of spending its budget
+    again on a prefix that overlapping runs keep locked. It wraps to the start of
+    the table when a lookup reaches the end.
+
+    Attributes:
+        after_id: The next lookup selects IDs greater than this one.
+    """
+
+    after_id: int = 0
 
 
 class WalletPurgeError(RuntimeError):
@@ -111,29 +128,37 @@ def _begin_batch(session: Session) -> None:
     session.execute(select(LiveWalletReservationFact.wallet_id).limit(0))
 
 
-def _purge_batches(session: Session, cutoff: datetime, deleted: list[int]) -> None:
+def _purge_batches(
+    session: Session, cutoff: datetime, cursor: WalletPurgeCursor, deleted: list[int]
+) -> None:
     """Run the bounded batches of one tick, appending each committed batch's IDs.
 
     Each lookup starts after the last ID of the previous batch, so a batch whose rows
-    are locked by an overlapping run or fail the recheck is not selected again.
+    are locked by an overlapping run or fail the recheck is not selected again in the
+    same tick. An empty lookup or a short batch reaches the end of the table, so the
+    cursor wraps to the start and the tick ends; the next tick begins there. The
+    cursor moves past a batch only after its deletion commits.
     """
-    after_id = 0
     for _ in range(_MAX_BATCHES_PER_TICK):
         with session.begin():
             _begin_batch(session)
-            batch_ids = session.scalars(_expired_ids(cutoff, after_id=after_id)).all()
+            batch_ids = session.scalars(_expired_ids(cutoff, after_id=cursor.after_id)).all()
         if not batch_ids:
+            cursor.after_id = 0
             return
         with session.begin():
             _begin_batch(session)
             removed = session.scalars(_delete_batch(cutoff, batch_ids)).all()
         deleted.extend(removed)
         if len(batch_ids) < _BATCH_SIZE:
+            cursor.after_id = 0
             return
-        after_id = batch_ids[-1]
+        cursor.after_id = batch_ids[-1]
 
 
-def purge_wallet_observations(repo: DatabaseRepository, cutoff: datetime) -> int:
+def purge_wallet_observations(
+    repo: DatabaseRepository, cutoff: datetime, cursor: WalletPurgeCursor | None = None
+) -> int:
     """Delete expired observations in bounded transactions without a wallet fence.
 
     The newest two attempts preserve the current and previous settlement rows,
@@ -142,12 +167,14 @@ def purge_wallet_observations(repo: DatabaseRepository, cutoff: datetime) -> int
     A new send claim uses the latest observation under the wallet writer fence,
     so it cannot make a former account eligible again without newer evidence.
     Find each batch in a read transaction so SQLite holds its writer lock only
-    for the deletion and its ID-scoped recheck. A tick's cursor only moves forward;
-    rows it passed over are reconsidered by the next tick.
+    for the deletion and its ID-scoped recheck. Rows a tick passes over are
+    reconsidered after the cursor wraps.
 
     Args:
         repo: The retention service's synchronous repository.
         cutoff: Keep all observations at or after this UTC timestamp.
+        cursor: Where to resume, advanced in place; ``None`` starts at the beginning
+            of the table and keeps no position.
 
     Returns:
         Number of rows deleted in this tick.
@@ -158,7 +185,7 @@ def purge_wallet_observations(repo: DatabaseRepository, cutoff: datetime) -> int
     deleted: list[int] = []
     try:
         with repo.get_session() as session:
-            _purge_batches(session, cutoff, deleted)
+            _purge_batches(session, cutoff, cursor or WalletPurgeCursor(), deleted)
     except Exception as exc:
         raise WalletPurgeError(len(deleted), exc) from exc
     return len(deleted)

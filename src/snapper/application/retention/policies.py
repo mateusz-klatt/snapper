@@ -9,7 +9,9 @@ a key in :data:`snapper.data.archiver.EVENT_TABLES`. v1 supports event
 tables only; ``StateArchiver`` tables fail this validation, as does
 ``executions`` (the archiver refuses to purge it).
 
-Operator-controlled env vars (read directly via ``os.environ.get``):
+Operator-controlled variables, read through
+:class:`snapper.config.bootstrap.BootstrapSettingsLoader` from the environment
+or, when the environment does not set them, from ``.env``:
 
 * ``RETENTION_INTERVAL_SECONDS`` (default 3600) — scheduler loop period.
 * ``RETENTION_DISABLED`` (default ``false``) — disables the loop + eager

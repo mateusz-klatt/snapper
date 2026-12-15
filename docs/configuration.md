@@ -56,7 +56,7 @@ derived key at the next restart — see the rotation runbook in
 The `Default` column reflects the Pydantic defaults on
 `BootstrapSettingsLoader` (`src/snapper/config/bootstrap.py`) for
 the server / encryption / ZMQ / coordinator / trade-safety rows. The
-observability rows further down (`SYSTEM_METRICS_*`, `RETENTION_*`,
+observability rows further down (`SYSTEM_METRICS_*`,
 `DB_METRICS_*`, `DB_POOL_*`, `TRADE_INTEGRITY_*`,
 `SNAPPER_*_PROBE`), `SNAPPER_LOG_FILE`, and the notify-sidecar
 `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` row are NOT loaded
@@ -65,8 +65,10 @@ through that class.
 `application/db_stats/snapshotter.py` read their env vars directly
 via `os.environ`. The trade-integrity watchdog reads
 `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` directly in
-`application/data_quality/trade_integrity.py`. The retention env vars
-are read in two places:
+`application/data_quality/trade_integrity.py`. The `RETENTION_*` rows are
+loaded through `BootstrapSettingsLoader` as unparsed strings, so a value in
+`.env` applies when the environment does not set it, and the environment wins
+when both do. They are read in two places:
 `application/retention/scheduler.py` (`RETENTION_INTERVAL_SECONDS`,
 `RETENTION_DISABLED`, `RETENTION_OUTPUT_DIR`) and
 `application/retention/service.py` (`RETENTION_DRY_RUN`,
@@ -728,7 +730,10 @@ rechecks every protection for the selected IDs, locks the rows that pass with
 `FOR UPDATE SKIP LOCKED` in a materialized CTE, and deletes only those IDs.
 Rows that an overlapping run holds locked are left to that run, and each batch
 lookup starts after the last ID of the previous batch, so a batch that deletes
-nothing cannot be selected again in the same tick.
+nothing cannot be selected again in the same tick. The position carries over to
+the next tick and wraps to the start of the table when a lookup reaches its end,
+so rows that stay locked for longer than one tick's budget cannot starve the
+rows after them. A server restart starts again from the beginning.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with

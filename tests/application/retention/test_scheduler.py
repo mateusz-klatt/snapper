@@ -384,6 +384,62 @@ class TestSchedulerEnvDefaults:
         run_once.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "env_var",
+        ["RETENTION_DISABLED", "RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"],
+    )
+    async def test_mistyped_switch_in_env_file_starts_no_scheduler(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_var: str
+    ) -> None:
+        """Skip the eager tick when only ``.env`` holds a mistyped switch.
+
+        Given: ``.env`` sets a retention switch to ``tru`` and the environment does not.
+        When: The server lifespan starts the retention scheduler from that directory.
+        Then: Construction fails, no eager tick runs, and no scheduler is attached.
+        """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text(f"{env_var}=tru\n")
+        run_once = AsyncMock()
+        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
+        app = SimpleNamespace(state=SimpleNamespace())
+
+        await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
+
+        assert not hasattr(app.state, "retention_scheduler")
+        run_once.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_env_file_settings_apply_with_environment_precedence(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Read every retention setting from ``.env`` unless the environment sets it.
+
+        Given: ``.env`` disables retention and sets the interval and output directory, and
+            the environment overrides only the interval.
+        When: The scheduler is built from that directory and started.
+        Then: It is disabled with the ``.env`` output directory and the environment's
+            interval, and no eager tick runs.
+        """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text(
+            "RETENTION_DISABLED=true\n"
+            "RETENTION_INTERVAL_SECONDS=60\n"
+            "RETENTION_OUTPUT_DIR=/srv/archive\n"
+        )
+        monkeypatch.setenv("RETENTION_INTERVAL_SECONDS", "120")
+        run_once = AsyncMock()
+        monkeypatch.setattr(scheduler_module.RetentionService, "run_once", run_once)
+
+        scheduler = RetentionScheduler(db_url="sqlite+aiosqlite:///:memory:")
+        await scheduler.start()
+        await scheduler.stop()
+
+        assert scheduler.disabled is True
+        assert scheduler.interval_seconds == 120.0
+        assert scheduler._base_dir == Path("/srv/archive")
+        run_once.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_constructor_reads_env_when_args_none(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

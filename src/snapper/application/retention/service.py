@@ -25,7 +25,6 @@ the underlying repo is sync.
 
 import asyncio
 import logging
-import os
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -33,20 +32,19 @@ from pathlib import Path
 from typing import TypedDict
 
 from snapper.application.retention.policies import RETENTION_POLICIES
-from snapper.application.retention.policies import WALLET_OBSERVATIONS_DISABLED_ENV_VAR
 from snapper.application.retention.policies import RetentionPolicy
 from snapper.application.retention.policies import resolve_dry_run
 from snapper.application.retention.policies import resolve_wallet_observations_disabled
 from snapper.application.retention.window import compute_retention_window
+from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.data.archiver import EventArchiver
 from snapper.data.live_wallet_retention import WALLET_OBSERVATION_RETAIN_DAYS
+from snapper.data.live_wallet_retention import WalletPurgeCursor
 from snapper.data.live_wallet_retention import WalletPurgeError
 from snapper.data.live_wallet_retention import purge_wallet_observations
 from snapper.data.repository import DatabaseRepository
 
 logger = logging.getLogger(__name__)
-
-_DRY_RUN_ENV_VAR = "RETENTION_DRY_RUN"
 
 
 class RetentionPolicyRunResult(TypedDict):
@@ -124,6 +122,7 @@ class RetentionService:
         self._repo = DatabaseRepository(db_url)
         self._archiver = EventArchiver(self._repo, base_dir)
         self._last_run_summary: RetentionRunSummary | None = None
+        self._wallet_cursor = WalletPurgeCursor()
 
     @property
     def last_run_summary(self) -> RetentionRunSummary | None:
@@ -173,7 +172,7 @@ class RetentionService:
             )
             return _failure_result(policy, day_start=None, day_end=None, error=str(exc))
         if dry_run is None:
-            dry_run = resolve_dry_run(os.environ.get(_DRY_RUN_ENV_VAR))
+            dry_run = resolve_dry_run(BootstrapSettingsLoader().retention_dry_run)
         try:
             result = await asyncio.to_thread(
                 self._archiver.export,
@@ -255,11 +254,15 @@ class RetentionService:
         """Run the wallet purge off the event loop and capture its count or error.
 
         A failure after earlier batches committed keeps their count from
-        :class:`WalletPurgeError`; any other failure reports zero rows.
+        :class:`WalletPurgeError`; any other failure reports zero rows. Every
+        tick shares the instance's cursor, so it resumes where the previous
+        tick stopped; ticks never overlap, because the scheduler awaits each.
         """
         cutoff = started_at - timedelta(days=WALLET_OBSERVATION_RETAIN_DAYS)
         try:
-            purged = await asyncio.to_thread(purge_wallet_observations, self._repo, cutoff)
+            purged = await asyncio.to_thread(
+                purge_wallet_observations, self._repo, cutoff, self._wallet_cursor
+            )
         except Exception as exc:
             logger.exception("RetentionService: live wallet observation purge failed")
             committed = exc.purged if isinstance(exc, WalletPurgeError) else 0
@@ -280,12 +283,16 @@ class RetentionService:
 def _read_switches() -> tuple[bool, bool]:
     """Read the dry-run and wallet-cleanup switches, raising on a mistyped value.
 
+    A fresh :class:`BootstrapSettingsLoader` reads each switch from the
+    environment, or from ``.env`` when the environment does not set it.
+
     Returns:
         ``(dry_run, wallet_observations_disabled)``.
     """
+    settings = BootstrapSettingsLoader()
     return (
-        resolve_dry_run(os.environ.get(_DRY_RUN_ENV_VAR)),
-        resolve_wallet_observations_disabled(os.environ.get(WALLET_OBSERVATIONS_DISABLED_ENV_VAR)),
+        resolve_dry_run(settings.retention_dry_run),
+        resolve_wallet_observations_disabled(settings.retention_wallet_observations_disabled),
     )
 
 

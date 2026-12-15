@@ -10,12 +10,18 @@ database, as the other live-PostgreSQL witnesses do. It writes observations and
 reservations dated in 1999 under random wallet IDs and removes them afterwards,
 and its cleanup cutoff of 2000 leaves later observations alone. Never point it at
 production.
+
+The cleanup deletes every eligible row older than the cutoff, not only one test's
+wallets, so random IDs alone cannot keep parallel xdist workers apart. Each test
+therefore holds a session-level advisory lock for its whole run, including the
+removal of its rows, and the tests of this module run one at a time.
 """
 
 import os
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
+from typing import Final
 from uuid import uuid4
 
 import pytest
@@ -23,6 +29,7 @@ from sqlalchemy import Connection
 from sqlalchemy import delete
 from sqlalchemy import event
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.engine.interfaces import ExecutionContext
@@ -32,6 +39,7 @@ from sqlalchemy.orm import sessionmaker
 
 from snapper.core.json_types import JsonObject
 from snapper.data import live_wallet_retention
+from snapper.data.live_wallet_retention import WalletPurgeCursor
 from snapper.data.live_wallet_retention import purge_wallet_observations
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
@@ -40,6 +48,7 @@ from snapper.data.repository import DatabaseRepository
 
 _CUTOFF = datetime(2000, 1, 1, tzinfo=UTC)
 _OLD = datetime(1999, 1, 1, tzinfo=UTC)
+_SERIAL_LOCK: Final = "hashtext('snapper.tests.live_wallet_retention_postgres')"
 
 
 def _configured_backend_name() -> str:
@@ -67,8 +76,26 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def wallets() -> Iterator[list[str]]:
-    """Yield a list that tests fill with random wallet IDs, then remove their rows."""
+def serialized() -> Iterator[None]:
+    """Hold this module's advisory lock on a dedicated connection for one test."""
+    holder = DatabaseRepository(os.environ["DB_URL"])
+    try:
+        with holder.engine.connect() as conn:
+            conn.execute(text(f"SELECT pg_advisory_lock({_SERIAL_LOCK})"))
+            try:
+                yield
+            finally:
+                conn.execute(text(f"SELECT pg_advisory_unlock({_SERIAL_LOCK})"))
+    finally:
+        holder.dispose()
+
+
+@pytest.fixture
+def wallets(serialized: None) -> Iterator[list[str]]:
+    """Yield a list that tests fill with random wallet IDs, then remove their rows.
+
+    Depending on :func:`serialized` makes the removal finish before the lock is released.
+    """
     created: list[str] = []
     try:
         yield created
@@ -87,7 +114,7 @@ def wallets() -> Iterator[list[str]]:
 
 
 @pytest.fixture
-def repo() -> Iterator[DatabaseRepository]:
+def repo(serialized: None) -> Iterator[DatabaseRepository]:
     """Open the scheduler's synchronous repository on the live PostgreSQL database."""
     result = DatabaseRepository(os.environ["DB_URL"])
     try:
@@ -224,3 +251,47 @@ def test_locked_recheck_keeps_every_reader_anchor(
     ids = _seed(repo, wallets[0], ["A", "A", "B", "B", None, None])
     purge_wallet_observations(repo, _CUTOFF)
     assert _remaining(repo, wallets[0]) == [ids[1], ids[3], ids[4], ids[5]]
+
+
+def test_each_test_holds_the_module_lock(repo: DatabaseRepository, wallets: list[str]) -> None:
+    """Keep other workers' tests of this module out while one test runs.
+
+    Given: A test of this module is running.
+    When: Another connection tries to take the module's advisory lock.
+    Then: It cannot, so no other test's cleanup can delete this test's rows.
+    """
+    with repo.engine.connect() as other:
+        taken = other.execute(text(f"SELECT pg_try_advisory_lock({_SERIAL_LOCK})")).scalar_one()
+        assert taken is False
+
+
+def test_locked_prefix_longer_than_a_tick_does_not_starve_later_rows(
+    repo: DatabaseRepository, wallets: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resume the next tick after the rows the previous tick could not delete.
+
+    Given: Seven eligible rows, the first five held by another transaction, and a budget
+        of two batches of two per tick.
+    When: Two ticks share one cursor.
+    Then: The first tick spends its budget on the held rows and the second deletes the
+        rows after them.
+    """
+    wallets.append(str(uuid4()))
+    ids = _seed(repo, wallets[0], [None] * 9)
+    monkeypatch.setattr(live_wallet_retention, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(live_wallet_retention, "_MAX_BATCHES_PER_TICK", 2)
+    cursor = WalletPurgeCursor()
+    holder = repo.get_session()
+    try:
+        holder.begin()
+        holder.scalars(
+            select(LiveWalletObservation.id)
+            .where(LiveWalletObservation.id.in_(ids[:5]))
+            .with_for_update()
+        ).all()
+        assert purge_wallet_observations(repo, _CUTOFF, cursor) == 0
+        assert purge_wallet_observations(repo, _CUTOFF, cursor) == 2
+        assert _remaining(repo, wallets[0]) == [*ids[:5], *ids[7:]]
+    finally:
+        holder.rollback()
+        holder.close()

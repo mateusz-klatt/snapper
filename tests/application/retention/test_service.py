@@ -52,6 +52,7 @@ from snapper.application.retention.policies import resolve_wallet_observations_d
 from snapper.application.retention.service import RetentionService
 from snapper.application.retention.service import _failure_result
 from snapper.data.archiver import ExportResult
+from snapper.data.live_wallet_retention import WalletPurgeCursor
 from snapper.data.live_wallet_retention import WalletPurgeError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Telemetry
@@ -449,9 +450,81 @@ class TestRunOnce:
         assert summary["run_completed_at"] >= summary["run_started_at"]
         assert service.last_run_summary == summary
         purge_wallet.assert_called_once_with(
-            service._repo, summary["run_started_at"] - timedelta(days=30)
+            service._repo, summary["run_started_at"] - timedelta(days=30), service._wallet_cursor
         )
         assert summary["wallet_observations"] == {"ran": True, "purged_rows": 4, "error": None}
+
+    @pytest.mark.asyncio
+    async def test_wallet_cursor_survives_ticks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Hand every tick the same wallet cleanup cursor so each resumes where the last stopped.
+
+        Given: A wallet cleanup that advances its cursor on the first tick.
+        When: The service runs two ticks.
+        Then: The second tick receives the cursor the first one left behind.
+        """
+        monkeypatch.delenv("RETENTION_DRY_RUN", raising=False)
+        seen: list[int] = []
+
+        def advance(_repo: object, _cutoff: datetime, cursor: WalletPurgeCursor) -> int:
+            """Record where the tick starts and move the cursor on."""
+            seen.append(cursor.after_id)
+            cursor.after_id += 500
+            return 0
+
+        monkeypatch.setattr(service_module, "purge_wallet_observations", advance)
+        service = _build_service_with_fake(_FakeArchiver())
+
+        await service.run_once()
+        await service.run_once()
+
+        assert seen == [0, 500]
+
+    @pytest.mark.asyncio
+    async def test_switches_set_only_in_env_file_apply(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Honour retention switches from ``.env`` while the environment wins.
+
+        Given: ``.env`` turns on dry-run and the wallet cleanup switch, and the
+            environment turns dry-run off again.
+        When: The service runs a retention tick from that directory.
+        Then: Archives purge, because the environment wins, and the wallet cleanup is
+            skipped, because only ``.env`` sets its switch.
+        """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text(
+            "RETENTION_DRY_RUN=true\nRETENTION_WALLET_OBSERVATIONS_DISABLED=true\n"
+        )
+        monkeypatch.setenv("RETENTION_DRY_RUN", "false")
+        purge_wallet = MagicMock()
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        fake = _FakeArchiver()
+        service = _build_service_with_fake(fake)
+
+        summary = await service.run_once()
+
+        assert fake.calls
+        assert all(call.purge is True for call in fake.calls)
+        purge_wallet.assert_not_called()
+        assert summary["wallet_observations"] == {"ran": False, "purged_rows": 0, "error": None}
+
+    @pytest.mark.parametrize(
+        "env_var", ["RETENTION_DRY_RUN", "RETENTION_WALLET_OBSERVATIONS_DISABLED"]
+    )
+    def test_mistyped_switch_in_env_file_refuses_construction(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_var: str
+    ) -> None:
+        """Refuse to build the service when only ``.env`` holds a mistyped switch.
+
+        Given: ``.env`` sets a deletion switch to ``tru`` and the environment does not set it.
+        When: The service is built from that directory.
+        Then: Construction raises, so no tick can delete rows.
+        """
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv(env_var, raising=False)
+        (tmp_path / ".env").write_text(f"{env_var}=tru\n")
+        with pytest.raises(ValueError, match=f"^{env_var} must be one of"):
+            _build_service_with_fake(_FakeArchiver())
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("_frozen_now_2026_05_01")

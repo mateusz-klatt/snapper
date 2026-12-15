@@ -19,7 +19,6 @@ Lifecycle:
 import asyncio
 import contextlib
 import logging
-import os
 from pathlib import Path
 
 from snapper.application.retention.policies import resolve_disabled
@@ -27,12 +26,9 @@ from snapper.application.retention.policies import resolve_interval
 from snapper.application.retention.policies import resolve_output_dir
 from snapper.application.retention.service import RetentionRunSummary
 from snapper.application.retention.service import RetentionService
+from snapper.config.bootstrap import BootstrapSettingsLoader
 
 logger = logging.getLogger(__name__)
-
-_INTERVAL_ENV_VAR = "RETENTION_INTERVAL_SECONDS"
-_DISABLED_ENV_VAR = "RETENTION_DISABLED"
-_OUTPUT_DIR_ENV_VAR = "RETENTION_OUTPUT_DIR"
 
 
 class RetentionScheduler:
@@ -52,21 +48,28 @@ class RetentionScheduler:
         Args:
             db_url: SQLAlchemy URL for the underlying sync repository.
             base_dir: Filesystem root for archive output. ``None``
-                reads ``RETENTION_OUTPUT_DIR`` env var (default
-                ``"data"``).
+                reads ``RETENTION_OUTPUT_DIR`` (default ``"data"``).
             service: Override for tests; ``None`` builds a fresh
                 :class:`RetentionService`.
             interval_seconds: Loop period in seconds. ``None`` reads
-                ``RETENTION_INTERVAL_SECONDS`` env var (default 3600).
+                ``RETENTION_INTERVAL_SECONDS`` (default 3600).
             disabled: Disable flag override; ``None`` reads
-                ``RETENTION_DISABLED`` env var.
+                ``RETENTION_DISABLED``.
+
+        Each setting comes from the environment, or from ``.env`` when the
+        environment does not set it, through :class:`BootstrapSettingsLoader`.
+
+        Raises:
+            ValueError: When ``RETENTION_DISABLED``, or a switch the service
+                reads, has an unrecognised value.
         """
+        settings = BootstrapSettingsLoader()
         if base_dir is None:
-            base_dir = Path(resolve_output_dir(os.environ.get(_OUTPUT_DIR_ENV_VAR)))
+            base_dir = Path(resolve_output_dir(settings.retention_output_dir))
         if interval_seconds is None:
-            interval_seconds = resolve_interval(os.environ.get(_INTERVAL_ENV_VAR))
+            interval_seconds = resolve_interval(settings.retention_interval_seconds)
         if disabled is None:
-            disabled = resolve_disabled(os.environ.get(_DISABLED_ENV_VAR))
+            disabled = resolve_disabled(settings.retention_disabled)
         self._db_url = db_url
         self._base_dir = base_dir
         if service is not None:

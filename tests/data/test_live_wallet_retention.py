@@ -26,6 +26,7 @@ from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data import live_wallet_retention
+from snapper.data.live_wallet_retention import WalletPurgeCursor
 from snapper.data.live_wallet_retention import WalletPurgeError
 from snapper.data.live_wallet_retention import purge_wallet_observations
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -392,6 +393,50 @@ def test_wallet_cleanup_advances_past_batches_it_cannot_delete(
     event.remove(repo.engine, "before_cursor_execute", delete_nothing)
     assert purge_wallet_observations(repo, _CUTOFF) == 6
     assert _remaining(repo) == [7, 8]
+
+
+def test_wallet_cleanup_rotates_past_a_locked_prefix_across_ticks(
+    wallet_retention_repo: DatabaseRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resume each tick where the last one stopped, so a long locked prefix cannot starve rows.
+
+    SQLite has no row locks, so deletions of the prefix are made to match nothing.
+
+    Given: Ten expired rows, the first six of them held, and a budget of two batches of two.
+    When: Three ticks share one cursor, then the prefix is released.
+    Then: The second and third ticks delete the rows after the prefix, the cursor wraps at
+        the end of the table, and the next tick deletes the released prefix from the start.
+    """
+    repo = wallet_retention_repo
+    _seed_expired(repo, 12)
+    monkeypatch.setattr(live_wallet_retention, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(live_wallet_retention, "_MAX_BATCHES_PER_TICK", 2)
+
+    @event.listens_for(repo.engine, "before_cursor_execute", retval=True)
+    def hold_prefix(
+        _conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> tuple[str, object]:
+        """Simulate an overlapping run that holds the rows up to ID 6."""
+        if not _is_wallet_delete(statement):
+            return statement, parameters
+        held = " AND live_wallet_observations.id > 6 RETURNING "
+        return statement.replace(" RETURNING ", held), parameters
+
+    cursor = WalletPurgeCursor()
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 0
+    assert cursor.after_id == 4
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 2
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 2
+    assert cursor.after_id == 0
+    assert _remaining(repo) == [1, 2, 3, 4, 5, 6, 11, 12]
+    event.remove(repo.engine, "before_cursor_execute", hold_prefix)
+    assert purge_wallet_observations(repo, _CUTOFF, cursor) == 4
+    assert _remaining(repo) == [5, 6, 11, 12]
 
 
 def _compiled(statement: Executable) -> str:
