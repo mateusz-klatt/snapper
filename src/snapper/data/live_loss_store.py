@@ -104,18 +104,17 @@ class LossPosition:
         Returns:
             The loss, or None without a sample or with incoming funds of unknown value.
         """
-        prices = sample_prices(self.sample)
-        pending_in = pending_incoming_eur(marked_funding(row, prices) for row in self.pending)
-        if (
-            self.disputed
-            or self.sample is None
-            or self.sample.equity_eur is None
-            or pending_in is None
-        ):
+        sample = self.sample
+        if self.disputed or sample is None or sample.equity_eur is None:
             return None
-        return loss_eur(
-            Decimal(self.anchor.equity_eur), Decimal(self.sample.equity_eur), pending_in
+        prices = sample_prices(sample)
+        pending_in = pending_incoming_eur(
+            marked_funding(row, prices if sample.timestamp >= row.detected_at else {})
+            for row in self.pending
         )
+        if pending_in is None:
+            return None
+        return loss_eur(Decimal(self.anchor.equity_eur), Decimal(sample.equity_eur), pending_in)
 
     @property
     def seen_at(self) -> datetime:
@@ -195,7 +194,7 @@ def marked_funding(row: LiveLossFunding, prices: dict[str, Decimal]) -> FundingC
         prices: Sample prices in EUR per unit.
 
     Returns:
-        The claim including its value at detection and at the latest mark.
+        The claim including its stored valuation and the latest mark.
     """
     price = prices.get(row.asset)
     return funding_claim(row, current_eur=None if price is None else Decimal(row.amount) * price)
@@ -490,6 +489,7 @@ class LiveLossStore:
             select(LiveLossFunding.ledger_id).where(
                 LiveLossFunding.account_id == account_id,
                 LiveLossFunding.ledger_id.in_(list(ledger_ids)),
+                where_current_revision(LiveLossFunding.known_to),
             )
         )
         return set(rows)
@@ -601,6 +601,27 @@ class LiveLossStore:
             actor: Admin who confirmed it.
             clock: Event time and provenance.
         """
+        await self._revise_funding(
+            row, clock, {"state": "confirmed", "confirmed_eur": str(confirmed_eur), "actor": actor}
+        )
+
+    async def raise_credit_value(
+        self, row: LiveLossFunding, value: Decimal, clock: StoreClock
+    ) -> None:
+        """Keep the highest fresh credit valuation without restarting the funding deadline.
+
+        Args:
+            row: Open pending credit.
+            value: Fresh EUR valuation in this sample.
+            clock: Sample time and provenance.
+        """
+        if row.detected_eur is None or value > Decimal(row.detected_eur):
+            await self._revise_funding(row, clock, {"state": "pending", "detected_eur": str(value)})
+
+    async def _revise_funding(
+        self, row: LiveLossFunding, clock: StoreClock, changes: dict[str, str]
+    ) -> None:
+        """Version a pending entry while retaining its ledger identity and detection time."""
         kept = {
             column: getattr(row, column)
             for column in (
@@ -628,9 +649,7 @@ class LiveLossStore:
                 bus_time=clock.now,
                 decide=lambda _: {
                     **kept,
-                    "state": "confirmed",
-                    "confirmed_eur": str(confirmed_eur),
-                    "actor": actor,
+                    **changes,
                     "session_id": clock.tracker.session_id,
                     "sequence_id": clock.tracker.next_sequence(_SEQUENCE),
                 },

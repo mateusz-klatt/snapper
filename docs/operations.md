@@ -1762,26 +1762,40 @@ Gross increases above 5 EUR require matching ledger balances for the changed
 assets. Trace every grown balance, including EUR sale proceeds, back to
 the last valid sample. Each trade credit needs a matching debit on the
 payment asset's running balance chain, even if a deposit left that asset
-unchanged. Priced quantities allow up to one cent of EUR rounding.
-Unpriced quantities must match exactly.
+unchanged. Freshly priced quantities allow up to one cent of EUR rounding.
+An increase with a missing or stale mark triggers an immediate ledger read,
+even below the 5 EUR threshold. These quantities must match exactly.
 A ledger position more than three minutes old invalidates a reading.
 
-Kraken collateral conversions and identified Spot/Earn allocations,
-returns and staking migrations move existing holdings. Trace each credit
-to its debit just like a trade. Keep each `.F`, `.S` and `.M` balance separate
-and use its underlying asset's price. A suffix alone never exempts a transfer.
+Trace Kraken collateral conversions like trades. A Spot/Earn allocation,
+return or staking migration counts as internal only when both legs share a
+nonempty reference, move equal units of the same underlying asset and
+reconcile back to the last valid sample in one complete ledger walk.
+Keep each `.F`, `.S`, `.M` and bonded `.B` balance separate and use its
+underlying asset's price. A suffix alone never exempts a transfer.
 Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
 when distinguishing an internal move from a reward or airdrop.
 
+If a valid sample falls between the legs or the debit has left the overlap,
+the credit becomes pending funding. The debit remains in the measured loss.
+Check both postings and confirm the credit by ledger ID. For an unpriced
+credit, use the owner procedure below. Confirmation preserves the loss and
+the latch. If the transfer caused a false breach, reconcile the account,
+wait for a fresh ledger-covered sample and explicitly re-anchor while halted
+before requesting a separate reset. Record the transfer references and the
+reason for the new budget.
+
 Deposits, withdrawals, rewards, other transfers and unfamiliar types require
-review. Trades, fees, margin, rollover and settled entries do not. New funding
+review. A trade or collateral conversion credit without a reference also
+requires review because its payment cannot be traced. Other trades, fees,
+margin, rollover and settled entries are trading results. New funding
 alerts the owner and blocks increased exposure. Pending inflows are subtracted
 and outflows receive no credit. The executor prices newly detected funding
 even if the asset has already been sold. Stale marks cannot value funding
 or authorize a withdrawal adjustment, even below the dust allowance.
 
-If neither the detection price nor the current price is available for a
-pending credit, the executor still subtracts every priced inflow. It applies
+If a pending credit has never had a fresh price since detection, the
+executor still subtracts every priced inflow. It applies
 the usual valuation checks and uses zero for the unknown
 credit only to test for a breach. For example, with a 100 EUR anchor,
 60 EUR of equity and a known 20 EUR deposit, the loss is at least 60 EUR
@@ -1800,9 +1814,10 @@ starting a new funding dispute.
 Check settlement and cancellations before confirming signed EUR values per
 ledger ID. EUR entries have proposed values.
 Supply the valuation for other assets. A deposit requires a positive EUR
-amount at least as large as its highest known value across detection, the
-latest valid sample since detection and the newest reading. A fresh mark
-on an invalid reading can only raise a floor. If no price is available,
+amount at least as large as its highest fresh valuation since detection.
+The executor retains that peak on the funding record, even from an invalid
+sample. A lower, stale or missing price cannot reduce the deduction or
+confirmation minimum. If no price has ever been available since detection,
 wait for a fresh price or follow the owner recovery procedure below.
 A pre-anchor withdrawal cannot earn credit. Confirmation versions the anchor
 and preserves the original budget start. Funding still pending after 15 minutes
@@ -1839,7 +1854,8 @@ usable price feed. Only a human owner with `reset:live_halt` can do this.
     entries and withdrawals separately, refreshing the anchor ID each time.
 3. Establish a conservative positive EUR value for each credit from independent
     records. Include at least the gross proceeds if sold. Understating a credit
-    can hide a loss. If you cannot support a value, keep the halt set.
+    can hide a loss. Each amount must adjust the anchor without rounding.
+    If you cannot support a value, keep the halt set.
 4. Send an authenticated `POST /api/live-loss/confirm-funding` with the header
     `X-Confirm-Unpriced-Episode: EPISODE_UUID` and the usual CSRF token for a
     browser session. Replace the IDs, amount and reason in this example.

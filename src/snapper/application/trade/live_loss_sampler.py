@@ -315,17 +315,18 @@ async def store_observation(
         store.session.add(_sample_row(store, seen, _Judgement(seen.fault), clock))
         return "invalid"
     anchor = await store.anchor(seen.account_id)
-    await _store_funding(store, seen, anchor, clock)
+    previous = await store.last_valid(seen.account_id)
+    await _store_funding(store, seen, anchor, previous, clock)
     through = await store.ledger_through(seen.account_id)
     if seen.ledger is not None and seen.ledger.complete:
         through = seen.ledger.started_at
-    judged = _judge(seen, await store.last_valid(seen.account_id), through)
+    judged = _judge(seen, previous, through)
     row = _sample_row(store, seen, judged, clock)
     row.ledger_through = through
     row.exposure = judged.exposure or await store.may_have_orders_or_margin()
     outcome: SampleOutcome = "valid" if row.valid else "invalid"
     if anchor is not None:
-        outcome = await _measure_loss(store, anchor, seen, row)
+        outcome = await _measure_loss(store, anchor, seen, row, clock)
     store.session.add(row)
     return outcome
 
@@ -359,10 +360,25 @@ def _judge(
 
 
 async def _store_funding(
-    store: LiveLossStore, seen: Observation, anchor: LiveLossAnchor | None, clock: StoreClock
+    store: LiveLossStore,
+    seen: Observation,
+    anchor: LiveLossAnchor | None,
+    previous: LiveLossSample | None,
+    clock: StoreClock,
 ) -> None:
-    """Insert every funding entry that was not stored yet, also from an incomplete walk."""
-    funding = {} if seen.ledger is None else seen.ledger.funding()
+    """Keep the original classification across overlapping walks.
+
+    Record a proven internal credit as baseline so a later walk that lacks
+    its debit cannot charge it again. Incomplete walks cannot prove a move.
+    """
+    if seen.ledger is None:
+        return
+    funding = seen.ledger.funding()
+    internal = set[str]()
+    if previous is not None and seen.reading is not None:
+        internal = seen.ledger.internal_credits(
+            previous.requested_at, sample_balances(previous), seen.reading.balances, seen.marks
+        )
     known = await store.known_ledger_ids(str(seen.account_id), funding)
     for ledger_id, entry in sorted(funding.items()):
         if ledger_id in known:
@@ -382,13 +398,18 @@ async def _store_funding(
                 ledger_time=datetime.fromtimestamp(float(entry.ledger_time), UTC),
                 detected_at=clock.now,
                 detected_eur=None if value is None else str(value),
-                state="baseline" if anchor is None else "pending",
+                state="baseline" if anchor is None or ledger_id in internal else "pending",
                 **clock.columns(),
             )
         )
-        logger.warning(
-            "Live account funding {} {} {} {}", entry.ledger_type, ledger_id, amount, entry.asset
-        )
+        if ledger_id not in internal:
+            logger.warning(
+                "Live account funding {} {} {} {}",
+                entry.ledger_type,
+                ledger_id,
+                amount,
+                entry.asset,
+            )
     await store.session.flush()
 
 
@@ -401,10 +422,18 @@ def _value(asset: str, amount: Decimal, marks: dict[str, AssetMark]) -> Decimal 
 
 
 async def _measure_loss(
-    store: LiveLossStore, anchor: LiveLossAnchor, seen: Observation, row: LiveLossSample
+    store: LiveLossStore,
+    anchor: LiveLossAnchor,
+    seen: Observation,
+    row: LiveLossSample,
+    clock: StoreClock,
 ) -> SampleOutcome:
     """Compare the sample with its anchor and latch on a confirmed breach."""
     position = await store.position(anchor)
+    for item in position.pending:
+        value = _value(item.asset, Decimal(item.amount), seen.marks)
+        if value is not None and value > 0:
+            await store.raise_credit_value(item, value, clock)
     row.anchor_id = anchor.anchor_id
     sealed = Decimal(anchor.equity_eur)
     loss = _funding_adjusted_loss(row, position, sealed)

@@ -471,3 +471,15 @@ def test_payment_chain_follows_intermediate_asset() -> None:
     assert has_unexplained_inflow(before, after, prices, entries)
     entries.append(_posting("EUR", 1, "40", "140"))
     assert not has_unexplained_inflow(before, after, prices, entries)
+
+
+def test_stale_price_cannot_relax_ledger_rounding() -> None:
+    """Treat stale inventory as unpriced when reconciling its balance.
+
+    Given an increase and a ledger off by one unit,
+    When a stale mark makes the discrepancy look smaller than one cent,
+    Then an exact quantity match is still required.
+    """
+    marks = {"NEW": AssetMark(Decimal("0.001"), stale=True)}
+    ledger = [_posting("NEW", 1, "5999", "5999")]
+    assert has_unexplained_inflow({}, _balances(NEW="6000"), marks, ledger)

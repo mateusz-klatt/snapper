@@ -284,8 +284,7 @@ def has_unexplained_inflow(
     Returns:
         True when the sample must not be used.
     """
-    prices = {asset: mark.price_eur for asset, mark in marks.items()}
-    prices[SETTLEMENT_CURRENCY] = Decimal(1)
+    prices = _fresh_prices(marks)
     moved = {
         asset: current.get(asset, Decimal(0)) - previous.get(asset, Decimal(0))
         for asset in {*previous, *current}
@@ -299,7 +298,8 @@ def has_unexplained_inflow(
         return True
     entries = tuple(ledger)
     newest = _newest_balances(entries)
-    if not _trades_reconciled(entries, grown, previous, current, prices):
+    required: dict[str, set[LedgerBalance]] = {asset: set() for asset in grown}
+    if not _trades_reconciled(entries, required, previous, current, prices):
         return True
     return not all(
         _matches_balance(current.get(asset, Decimal(0)), prices.get(asset), newest.get(asset, ()))
@@ -308,9 +308,39 @@ def has_unexplained_inflow(
     )
 
 
+def _fresh_prices(marks: Mapping[str, AssetMark]) -> dict[str, Decimal]:
+    """Only fresh marks can bound inflows or allow priced rounding."""
+    prices = {asset: mark.price_eur for asset, mark in marks.items() if not mark.stale}
+    prices[SETTLEMENT_CURRENCY] = Decimal(1)
+    return prices
+
+
+def move_reconciled(
+    entries: tuple[LedgerBalance, ...],
+    legs: tuple[LedgerBalance, LedgerBalance],
+    previous: Mapping[str, Decimal],
+    current: Mapping[str, Decimal],
+    marks: Mapping[str, AssetMark],
+) -> bool:
+    """Require both postings on continuous balance chains in this sample.
+
+    Args:
+        entries: Complete ledger walk.
+        legs: Matched debit and credit on separate balances.
+        previous: Last valid balances.
+        current: Observed balances.
+        marks: Prices for the rounding tolerance.
+
+    Returns:
+        Whether both legs and any trades funding them reconcile.
+    """
+    required = {leg.asset: {leg} for leg in legs}
+    return _trades_reconciled(entries, required, previous, current, _fresh_prices(marks))
+
+
 def _trades_reconciled(
     entries: tuple[LedgerBalance, ...],
-    grown: set[str],
+    required: dict[str, set[LedgerBalance]],
     previous: Mapping[str, Decimal],
     current: Mapping[str, Decimal],
     prices: Mapping[str, Decimal],
@@ -327,7 +357,6 @@ def _trades_reconciled(
         by_asset.setdefault(entry.asset, []).append(entry)
         if entry.trade_id is not None and entry.change < 0:
             debits.setdefault(entry.trade_id, set()).add(entry)
-    required: dict[str, set[LedgerBalance]] = {asset: set() for asset in grown}
     checked: set[str] = set()
     while required:
         asset, payments = required.popitem()
@@ -402,19 +431,17 @@ def _newest_balances(ledger: Iterable[LedgerBalance]) -> dict[str, tuple[Decimal
     return {asset: tuple(entry.balance for entry in held) for asset, held in newest.items()}
 
 
-def is_internal_move(ledger_type: str, subtype: str) -> bool:
-    """Identify transfers whose credit must trace back to another account balance.
+def is_earn_move(ledger_type: str, subtype: str) -> bool:
+    """Identify candidate Earn and staking transfers by posting type.
 
     Args:
         ledger_type: Kraken's entry type.
         subtype: Kraken's allocation or transfer detail.
 
     Returns:
-        Whether the posting moves existing holdings within the account.
+        Whether the posting needs a matching leg to qualify as internal.
     """
-    return ledger_type == "collateralconversion" or (
-        ledger_type in {"earn", "staking", "transfer"} and subtype in _EARN_MOVES
-    )
+    return ledger_type in {"earn", "staking", "transfer"} and subtype in _EARN_MOVES
 
 
 def is_funding(ledger_type: str, subtype: str = "") -> bool:
@@ -425,9 +452,13 @@ def is_funding(ledger_type: str, subtype: str = "") -> bool:
         subtype: Kraken's allocation or transfer detail.
 
     Returns:
-        True unless this is a trading result or a known internal move.
+        Whether this type always needs review, independent of any matching leg.
     """
-    return ledger_type not in TRADING_LEDGER_TYPES and not is_internal_move(ledger_type, subtype)
+    return (
+        ledger_type not in TRADING_LEDGER_TYPES
+        and ledger_type != "collateralconversion"
+        and not is_earn_move(ledger_type, subtype)
+    )
 
 
 def loss_eur(anchor: Decimal, equity: Decimal, pending_in: Decimal) -> Decimal:
@@ -529,7 +560,7 @@ class FundingClaim:
     Attributes:
         asset: Canonical asset code.
         amount: Signed units of the entry, without its fee. A fee stays a loss.
-        detected_eur: Signed value when the entry was first seen, if known.
+        detected_eur: Highest fresh credit value or initial withdrawal value, if known.
         current_eur: Signed value at the current mark, if known.
         before_anchor: Whether the entry is no newer than the sealed sample.
     """

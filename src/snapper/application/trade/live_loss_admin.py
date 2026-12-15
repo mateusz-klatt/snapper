@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from decimal import Inexact
+from decimal import localcontext
 from uuid import UUID
 
 from sqlalchemy import select
@@ -247,9 +249,9 @@ async def confirm_funding(
         _require_amount(
             pending[ledger_id], amount, floors[ledger_id], manual=unpriced_episode_id is not None
         )
+    equity = _adjusted_anchor(Decimal(anchor.equity_eur), amounts.values())
     for ledger_id, amount in amounts.items():
         await work.store.confirm_funding(pending[ledger_id], amount, request.actor.name, work.clock)
-    equity = Decimal(anchor.equity_eur) + sum(amounts.values())
     return await work.write(
         "funding",
         {
@@ -494,6 +496,20 @@ async def _require_halted(session: AsyncSession) -> None:
         raise LiveHaltRequestError(
             "live_loss_requires_halted_mode", "Set live_trading_mode to halted first"
         )
+
+
+def _adjusted_anchor(equity: Decimal, amounts: Iterable[Decimal]) -> Decimal:
+    """Reject rounding even when a tiny credit is batched with larger amounts."""
+    with localcontext() as context:
+        context.traps[Inexact] = True
+        try:
+            for amount in amounts:
+                equity += amount
+        except Inexact as exc:
+            raise LiveHaltRequestError(
+                "live_loss_amount_refused", "Each amount must adjust the anchor without rounding"
+            ) from exc
+    return equity
 
 
 def _require_amount(row: LiveLossFunding, amount: Decimal, floor: Decimal, *, manual: bool) -> None:

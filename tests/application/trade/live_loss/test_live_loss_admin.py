@@ -27,6 +27,7 @@ from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_halt import reset_live_halt
+from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_admin import LiveLossStatus
 from snapper.application.trade.live_loss_admin import LossAdminRequest
 from snapper.application.trade.live_loss_admin import confirm_funding
@@ -838,7 +839,7 @@ async def test_owner_values_unpriced_credit_under_stop(wallet_case: WalletCase, 
         assert await _record(case.primary, failed, case.credential) == "invalid"
         assert (await client.post("confirm-funding", json=body, headers=headers)).status_code == 409
         assert await _record(case.primary, seen, case.credential) == "uncertain"
-        for amount in ("0", "-1"):
+        for amount in ("0", "-1", "0.00000000000000000000000000000000000001"):
             bad = {**body, "amounts_eur": {"gift": amount}}
             assert (
                 await client.post("confirm-funding", json=bad, headers=headers)
@@ -921,6 +922,8 @@ async def test_manual_recovery_cannot_discount_a_priced_credit(wallet_case: Wall
     episode = (await _latch(case.primary)).state.episode_id
     priced = replace(seen, marks={"NEW": AssetMark(Decimal(60))})
     assert await _record(case.primary, priced, case.credential) == "breach"
+    stale = replace(seen, marks={"NEW": AssetMark(Decimal(200), stale=True)})
+    await _record(case.primary, stale, case.credential)
     status = await _status(case)
     assert status.anchor and episode
     assert {row.ledger_id: row.minimum_eur for row in status.pending_funding} == {
@@ -938,3 +941,82 @@ async def test_manual_recovery_cannot_discount_a_priced_credit(wallet_case: Wall
             response = await client.post("confirm-funding", json=body, headers=headers)
             assert response.status_code == 409
     assert (await _status(case)).anchor == status.anchor
+
+
+async def test_owner_recovers_split_deallocation(wallet_case: WalletCase) -> None:
+    """Keep an audited recovery path for a false stop across samples.
+
+    Given an Earn allocation followed by a debit that breaches the limit,
+    When the returned cash arrives after the debit sample,
+    Then the owner can confirm, reconcile and explicitly start a new budget under the latch.
+    """
+    case = wallet_case
+    request = _request(case)
+    allocation = replace(
+        _seen(
+            "40",
+            replace(_entry("pay", "earn", "-60", "40"), subtype="allocation"),
+            replace(_entry("earn", "earn", "60", "60", "EUR.F"), subtype="allocation"),
+        ),
+        reading=AccountReading(
+            {"EUR": Decimal(40), "EUR.F": Decimal(60)}, Decimal(100), Decimal(0), False
+        ),
+        marks={"EUR.F": AssetMark(Decimal(1))},
+    )
+    assert await _record(case.primary, allocation, case.credential) == "valid"
+    debit = replace(
+        _entry("from", "earn", "-60", "0", "EUR.F"), subtype="deallocation", refid="return"
+    )
+    assert await _record(case.primary, _seen("40", debit), case.credential) == "breach"
+    credit = replace(_entry("to", "earn", "60", "100"), subtype="deallocation", refid="return")
+    assert allocation.ledger
+    returned = _seen("100", *allocation.ledger.entries, debit, credit)
+    assert await _record(case.primary, returned, case.credential) == "latched"
+    status = await _status(case)
+    assert status.anchor and status.loss_eur == "60"
+    await case.set_value("live_trading_mode", "halted")
+    confirmed = await commit_live_halt_write(
+        case.primary,
+        partial(
+            confirm_funding,
+            request=request,
+            anchor_id=status.anchor.anchor_id,
+            amounts={"to": Decimal(60)},
+        ),
+    )
+    assert confirmed.anchor and confirmed.loss_eur == "60" and not confirmed.pending_funding
+    assert await _record(case.primary, _seen("100", credit), case.credential) == "latched"
+    await case.observation("0")
+    renewed = await commit_live_halt_write(
+        case.primary,
+        partial(re_anchor, request=request, anchor_id=confirmed.anchor.anchor_id),
+    )
+    assert renewed.loss_eur == "0" and (await _state(case.primary)).latched
+    async with case.primary.session() as session:
+        actions = await session.scalars(
+            select(Control.message_type)
+            .where(Control.message_type.like("live-loss-%"))
+            .order_by(Control.id)
+        )
+        assert list(actions) == ["live-loss-funding", "live-loss-re-anchor"]
+
+
+async def test_pre_detection_price_cannot_value_new_credit(wallet_case: WalletCase) -> None:
+    """Use only the credit's own price history when reporting loss.
+
+    Given a previous valid price and a new unpriced deposit,
+    When a negative balance invalidates the discovery sample,
+    Then the old price cannot value the new deposit in status.
+    """
+    case = wallet_case
+    before = replace(_seen("100"), marks={"NEW": AssetMark(Decimal(1))})
+    assert await _record(case.primary, before, case.credential) == "valid"
+    seen = replace(
+        _seen("100", _entry("deposit", amount="1", asset="NEW")),
+        reading=AccountReading(
+            {"EUR": Decimal(100), "OTHER": Decimal(-1)}, Decimal(100), Decimal(0), False
+        ),
+    )
+    assert await _record(case.primary, seen, case.credential) == "invalid"
+    status = await _status(case)
+    assert status.loss_eur is None and status.pending_funding[0].minimum_eur == "0"

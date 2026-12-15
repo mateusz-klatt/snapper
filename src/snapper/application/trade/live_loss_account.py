@@ -48,8 +48,9 @@ from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LEDGER_OVERLAP
 from snapper.core.live_loss_risk import AssetMark
 from snapper.core.live_loss_risk import LedgerBalance
+from snapper.core.live_loss_risk import is_earn_move
 from snapper.core.live_loss_risk import is_funding
-from snapper.core.live_loss_risk import is_internal_move
+from snapper.core.live_loss_risk import move_reconciled
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import Repository
@@ -62,6 +63,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 READ_DEADLINE: Final[timedelta] = timedelta(seconds=15)
 """Longest wait for all venue reads of one sample, including the pauses."""
 
+_PAIRED_TYPES: Final = frozenset({"trade", "collateralconversion"})
 _PAUSE_SECONDS: Final[float] = 0.25
 _LEDGER_PAGES_PER_PASS: Final[int] = 3
 """Three pages cost 6 points of Kraken's call counter. A longer walk resumes later."""
@@ -151,16 +153,12 @@ class LedgerPass:
     complete: bool
 
     def funding(self) -> dict[str, KrakenLedgerEntry]:
-        """Select the same postings for price discovery and persistence.
+        """Include Earn credits until their matching debits are proven.
 
         Returns:
-            Funding entries by venue ledger ID, even during an incomplete walk.
+            Candidate entries by venue ledger ID, even during an incomplete walk.
         """
-        return {
-            entry.venue_ledger_id: entry
-            for entry in self.entries
-            if is_funding(entry.ledger_type, entry.subtype)
-        }
+        return {entry.venue_ledger_id: entry for entry in self.entries if _funding_candidate(entry)}
 
     def balances(self) -> list[LedgerBalance]:
         """Project the entries onto the balances they report.
@@ -168,21 +166,84 @@ class LedgerPass:
         Returns:
             One balance per entry.
         """
-        return [
-            LedgerBalance(
-                entry.asset,
-                Decimal(entry.ledger_time),
-                Decimal(entry.balance),
-                Decimal(entry.amount) - Decimal(entry.fee),
-                (
-                    entry.refid
-                    if entry.ledger_type == "trade"
-                    or is_internal_move(entry.ledger_type, entry.subtype)
-                    else None
-                ),
-            )
-            for entry in self.entries
-        ]
+        return [_balance(entry) for entry in self.entries]
+
+    def internal_credits(
+        self,
+        since: datetime,
+        previous: dict[str, Decimal],
+        current: dict[str, Decimal],
+        marks: dict[str, AssetMark],
+    ) -> set[str]:
+        """Exempt only paired Earn legs traced back to the last valid balances.
+
+        An older posting in the overlap could otherwise undo a debit already
+        included in the last valid sample and falsely close its balance chain.
+
+        Args:
+            since: Start of the last valid sample.
+            previous: Last valid balances.
+            current: Balances being sampled.
+            marks: Prices for the rounding tolerance.
+
+        Returns:
+            Credit ledger IDs covered by a matching debit in this walk.
+        """
+        if not self.complete:
+            return set()
+        start = Decimal(str(since.timestamp()))
+        window = [entry for entry in self.entries if Decimal(entry.ledger_time) >= start]
+        groups: dict[str, list[KrakenLedgerEntry]] = {}
+        for entry in window:
+            if entry.refid and is_earn_move(entry.ledger_type, entry.subtype):
+                groups.setdefault(entry.refid, []).append(entry)
+        balances = tuple(_balance(entry) for entry in window)
+        internal = set()
+        for pair in groups.values():
+            if len(pair) != 2:
+                continue
+            debit, credit = sorted(pair, key=lambda entry: Decimal(entry.amount))
+            if _matching_move(debit, credit) and move_reconciled(
+                balances, (_balance(debit), _balance(credit)), previous, current, marks
+            ):
+                internal.add(credit.venue_ledger_id)
+        return internal
+
+
+def _funding_candidate(entry: KrakenLedgerEntry) -> bool:
+    """A missing reference cannot prove that a purchase or conversion paid for a credit."""
+    unlinked = entry.ledger_type in _PAIRED_TYPES and not entry.refid
+    move = is_earn_move(entry.ledger_type, entry.subtype)
+    return is_funding(entry.ledger_type, entry.subtype) or (
+        (unlinked or move) and Decimal(entry.amount) > 0
+    )
+
+
+def _balance(entry: KrakenLedgerEntry) -> LedgerBalance:
+    """Trace trades and collateral conversions directly. Earn credits are checked separately."""
+    linked = entry.ledger_type in _PAIRED_TYPES
+    return LedgerBalance(
+        entry.asset,
+        Decimal(entry.ledger_time),
+        Decimal(entry.balance),
+        Decimal(entry.amount) - Decimal(entry.fee),
+        (entry.refid or None) if linked else None,
+    )
+
+
+def _matching_move(debit: KrakenLedgerEntry, credit: KrakenLedgerEntry) -> bool:
+    """One debit must pay for exactly one credit of the same underlying asset."""
+    return (
+        Decimal(credit.amount) > 0
+        and Decimal(debit.amount) == Decimal(credit.amount).copy_negate()
+        and debit.asset != credit.asset
+        and _spot_asset(debit.asset) == _spot_asset(credit.asset)
+    )
+
+
+def _spot_asset(asset: str) -> str:
+    """Map Kraken Earn balances to their spot price without merging postings."""
+    return asset[:-2] if asset.endswith((".F", ".S", ".M", ".B")) else asset
 
 
 class SplitReadingError(RuntimeError):
@@ -345,10 +406,7 @@ async def read_marks(
     Returns:
         A mark for every asset that has ever been priced.
     """
-    bases = {
-        asset: asset[:-2] if asset.endswith((".F", ".S", ".M")) else asset
-        for asset in assets - {SETTLEMENT_CURRENCY}
-    }
+    bases = {asset: _spot_asset(asset) for asset in assets - {SETTLEMENT_CURRENCY}}
     marks = await _spot_marks(repository, wallet_id, set(bases.values()) - {SETTLEMENT_CURRENCY})
     marks[SETTLEMENT_CURRENCY] = AssetMark(Decimal(1))
     return {asset: marks[base] for asset, base in bases.items() if base in marks}

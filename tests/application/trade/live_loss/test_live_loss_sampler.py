@@ -74,7 +74,7 @@ async def _credentialed_repo(halt_repo: SQLAlchemyRepository) -> SQLAlchemyRepos
                     exchange="kraken",
                     credential_type="api_key_secret",
                     encrypted_payload="fixture",
-                    **clock
+                    **clock,
                 ),
             )
         )
@@ -1095,6 +1095,7 @@ async def test_collateral_conversion_keeps_margin_fee(halt_repo: SQLAlchemyRepos
         ("BTC.F", "earn", "autoallocate", "autoallocate"),
         ("BTC.S", "transfer", "spottostaking", "stakingfromspot"),
         ("BTC.M", "earn", "allocation", "allocation"),
+        ("BTC.B", "earn", "allocation", "allocation"),
     ],
 )
 async def test_earn_moves_keep_separate_balances(
@@ -1120,7 +1121,8 @@ async def test_earn_moves_keep_separate_balances(
         reading=AccountReading({"BTC": D("0.4"), asset: D("0.7")}, D(110), D(0), False),
         marks=marks,
     )
-    assert await _record(case.primary, seen, case.credential) == "valid"
+    for _ in range(2):
+        assert await _record(case.primary, seen, case.credential) == "valid"
     async with case.primary.session() as session:
         pending = await LiveLossStore(session, wallet).pending(ACCOUNT_A)
         assert [row.ledger_id for row in pending] == ["bonus"]
@@ -1189,25 +1191,34 @@ async def test_deposit_sold_before_first_sample(
     assert D(str((await _last(case.primary)).loss_eur)) == 55
 
 
-async def test_earn_deallocation_cannot_hide_missing_deposit(wallet_case: WalletCase) -> None:
+@pytest.mark.parametrize("published", [False, True])
+async def test_earn_deallocation_cannot_hide_missing_deposit(
+    wallet_case: WalletCase, published: bool
+) -> None:
     """Trace the Earn debit even when its balance ends unchanged.
 
-    Given an unreported deposit that funded a deallocation,
-    When the ledger shows only the cash and Earn transfer legs,
-    Then the cash increase still needs the missing deposit to reconcile.
+    Given a deposit that funded a deallocation,
+    When its posting is missing or present in the walk,
+    Then the returned cash or its source deposit is deducted once and blocks exposure.
     """
     case = wallet_case
-    marks = await read_marks(case.primary, case.credential.wallet_public_id, {"EUR.F"})
+    wallet = case.credential.wallet_public_id
+    marks = await read_marks(case.primary, wallet, {"EUR.F"})
     assert marks == {"EUR.F": AssetMark(D(1))}
+    deposit = _entry("deposit", "deposit", "60", "60", "EUR.F")
     debit = replace(_entry("from", "earn", "-60", "0", "EUR.F"), subtype="deallocation")
     credit = replace(_entry("to", "earn", "60", "160"), subtype="deallocation")
-    seen = replace(_seen("160", debit, credit), marks=marks)
-    assert await _record(case.primary, seen, case.credential) == "invalid"
-    assert (await _last(case.primary)).invalid_reason == "unexplained_inflow"
-    deposit = replace(_entry("deposit", "deposit", "60", "60", "EUR.F"), ledger_time="1")
-    covered = replace(_seen("160", deposit, debit, credit), marks=marks)
-    assert await _record(case.primary, covered, case.credential) == "valid"
-    assert (await _last(case.primary)).loss_eur == "0"
+    entries = (deposit, debit, credit) if published else (debit, credit)
+    seen = replace(_seen("160", *entries), marks=marks)
+    assert await _record(case.primary, seen, case.credential) == "valid"
+    async with case.primary.session() as session:
+        store = LiveLossStore(session, wallet)
+        anchor = await store.anchor(ACCOUNT_A)
+        assert anchor
+        position = await store.position(anchor)
+        assert [row.ledger_id for row in position.pending] == ["deposit" if published else "to"]
+        assert position.loss == 0
+        assert exposure_block(position, datetime.now(UTC)) == "live_loss_funding_unconfirmed"
 
 
 async def test_failed_funding_lookup_retains_breach(
@@ -1232,3 +1243,150 @@ async def test_failed_funding_lookup_retains_breach(
     prices.assert_awaited_with(halt_repo, HALT_WALLET, {"NEW"})
     row = await _last(halt_repo)
     assert row.invalid_reason == "funding_unvalued" and row.loss_eur == "60"
+
+
+@pytest.mark.parametrize("gap", [1, 1900])
+async def test_split_earn_credit_is_reviewable(halt_repo: SQLAlchemyRepository, gap: int) -> None:
+    """Keep the incoming leg reviewable across the sample and overlap boundaries.
+
+    Given a valid sample after a debit and before its credit,
+    When the ledger still contains the debit or has aged it out,
+    Then the next sample counts the credit once as pending funding.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=gap + 90)
+    at = datetime.now(UTC) - timedelta(seconds=gap)
+    debit = replace(
+        _entry("out", "earn", "-20", "80"),
+        subtype="allocation",
+        ledger_time=str(at.timestamp()),
+        ledger_second=int(at.timestamp()),
+    )
+    credit = replace(_entry("in", "earn", "20", "20", "EUR.F"), subtype="allocation")
+    assert await _record(halt_repo, _seen("80", debit, age=gap)) == "valid"
+    entries = (debit, credit)
+    if timedelta(seconds=gap) > LEDGER_OVERLAP:
+        assert await _record(halt_repo, _seen("80", debit, age=20)) == "valid"
+        entries = (credit,)
+    seen = replace(
+        _seen("80", *entries),
+        reading=AccountReading({"EUR": D(80), "EUR.F": D(20)}, D(100), D(0), False),
+        marks={"EUR.F": AssetMark(D(1))},
+    )
+    for _ in range(2):
+        assert await _record(halt_repo, seen) == "valid"
+        assert (await _last(halt_repo)).loss_eur == "20"
+    async with halt_repo.session() as session:
+        store = LiveLossStore(session, HALT_WALLET)
+        assert [row.ledger_id for row in await store.pending(ACCOUNT_A)] == ["in"]
+
+
+@pytest.mark.parametrize("refid,amount", [("", "80"), ("move", "20")])
+async def test_unmatched_staking_cannot_cover_loss(
+    halt_repo: SQLAlchemyRepository, refid: str, amount: str
+) -> None:
+    """Require a real reference and matching quantities to discharge a credit.
+
+    Given a debit of at least 50 EUR including trading losses,
+    When a staking credit lacks a reference or exceeds its debit,
+    Then the credit cannot erase a loss and two readings latch the halt.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    cost = _entry("cost", "fee", str(D(amount) - 80), str(20 + D(amount)))
+    debit = replace(
+        _entry("out", "transfer", f"-{amount}", "20"), subtype="spottostaking", refid=refid
+    )
+    credit = replace(
+        _entry("in", "transfer", "80", "80", "EUR.S"), subtype="stakingfromspot", refid=refid
+    )
+    seen = replace(
+        _seen("20", cost, debit, credit),
+        reading=AccountReading({"EUR": D(20), "EUR.S": D(80)}, D(100), D(0), False),
+        marks={"EUR.S": AssetMark(D(1))},
+    )
+    assert await _record(halt_repo, seen) == "breach"
+    assert await _record(halt_repo, seen) == "latched"
+    assert (await _last(halt_repo)).loss_eur == "80"
+
+
+def test_empty_trade_reference_is_absent() -> None:
+    """Do not link unrelated postings through the empty string.
+
+    Given a trade with no reference,
+    When projected into ledger balances,
+    Then it has no trade identifier.
+    """
+    entry = replace(_entry("trade", "trade"), refid="")
+    assert LedgerPass(datetime.now(UTC), (entry,), True).balances()[0].trade_id is None
+
+
+async def test_stale_inflow_forces_ledger(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Start the unpriced deadline without waiting for the periodic ledger read.
+
+    Given a new holding with a low stale price and a recent ledger walk,
+    When the worker sees the increase,
+    Then it immediately obtains the credit and marks the funding unvalued.
+    """
+    case = wallet_case
+    case.venue.balances = {"ZEUR": "100", "XXBT": "1"}
+    trade = KrakenTradeBalance("160", "0", "0", "0", "0", "0", None)
+    monkeypatch.setattr(case.client, "read_eur_trade_balance", AsyncMock(return_value=trade))
+    page = KrakenLedgerPage((_entry("credit", "deposit", "1", "1", "XXBT"),), 1)
+    ledger = AsyncMock(return_value=page)
+    monkeypatch.setattr(case.client, "read_venue_ledger_page", ledger)
+    prices = AsyncMock(return_value={"BTC": AssetMark(D(1), stale=True)})
+    monkeypatch.setattr(sampler, "read_marks", prices)
+    worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
+    assert await worker.sample() == "uncertain"
+    ledger.assert_awaited_once()
+    assert (await _last(case.primary)).invalid_reason == "funding_unvalued"
+
+
+async def test_late_price_peak_survives_retake(halt_repo: SQLAlchemyRepository) -> None:
+    """Remember the highest fresh price even after an unpriced discovery.
+
+    Given a sold credit initially missing a mark and a 55 EUR loss,
+    When its price recovers, rises and falls before the retake without another walk,
+    Then both high readings prove the loss and the pending row retains the peak.
+    """
+    anchor = await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    seen = _seen("105", _entry("coin", amount="1", asset="NEW"))
+    assert await _record(halt_repo, seen) == "uncertain"
+    for price, expected in ((10, "valid"), (60, "breach"), (1, "latched")):
+        retake = replace(_seen("105"), ledger=None, marks={"NEW": AssetMark(D(price))})
+        assert await _record(halt_repo, retake) == expected
+    async with halt_repo.session() as session:
+        position = await LiveLossStore(session, HALT_WALLET).position(anchor)
+        assert position.loss == 55
+        assert position.pending[0].detected_eur == "60"
+        history = (
+            await session.scalars(
+                select(LiveLossFunding)
+                .where(LiveLossFunding.ledger_id == "coin")
+                .order_by(LiveLossFunding.id)
+            )
+        ).all()
+        assert [row.detected_eur for row in history] == [None, "10", "60"]
+        assert len({row.detected_at for row in history}) == 1
+        assert history[0].known_to == history[1].timestamp
+        assert history[1].known_to == history[2].timestamp
+
+
+@pytest.mark.parametrize("kind", ["trade", "collateralconversion"])
+async def test_unlinked_credit_cannot_mask_loss(halt_repo: SQLAlchemyRepository, kind: str) -> None:
+    """Keep a credit without a payment reference under review.
+
+    Given a loss and an equal cash credit with no identifiable payment,
+    When the ledger reports both postings,
+    Then the unexplained payment cannot clear the loss.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    cost = _entry("loss", "margin", "-55", "45")
+    credit = replace(_entry("credit", kind, "55", "100"), refid="")
+    seen = _seen("100", cost, credit)
+    assert await _record(halt_repo, seen) == "breach"
+    assert await _record(halt_repo, seen) == "latched"
+    async with halt_repo.session() as session:
+        pending = await LiveLossStore(session, HALT_WALLET).pending(ACCOUNT_A)
+        assert [row.ledger_id for row in pending] == ["credit"]
