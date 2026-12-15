@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
+from rich.text import Text
 from sqlalchemy import select
 from typer.testing import CliRunner
 
@@ -179,8 +180,12 @@ def test_withdrawal_help_explains_required_review(action: str) -> None:
     When asking for help,
     Then explain the required independent Kraken check.
     """
-    help_text = CliRunner().invoke(app, ["live-loss", action, "--help"], terminal_width=160)
+    help_text = CliRunner().invoke(
+        app,
+        ["live-loss", action, "--help"],
+        env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"},
+    )
     assert help_text.exit_code == 0
-    rendered = " ".join(help_text.output.replace("│", "").split())
+    rendered = " ".join(Text.from_ansi(help_text.output).plain.replace("│", "").split())
     assert "--confirm-no-pending-withdrawals" in rendered
     assert "Required after checking Kraken" in rendered
