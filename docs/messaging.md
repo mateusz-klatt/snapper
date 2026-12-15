@@ -234,6 +234,14 @@ attempts to update that row skip the publish. After a restart that loses the
 in-memory retry map, the still-active `Order` row remains eligible for startup
 recovery.
 
+Before a stream cancellation, an expiry or a venue-confirmed cancel request
+ends tracking, the executor publishes the order's recorded but unpublished
+fills in order. If one still cannot publish, or the order's fill recovery is
+blocked, the terminal is held the same way: the `Order` row stays
+non-terminal, the order stays tracked, and reconciliation replays the fills
+before it projects the terminal. A confirmed cancel request still answers
+with `cancelled`, as it does for held terminal evidence.
+
 After three consecutive venue reconciliation failures, the coordinator
 uses the heartbeat to halt known real shard keys for the matching
 exchange/wallet scope and to drop new cold-path signals for that scope.
@@ -1628,7 +1636,9 @@ the durable recovery and reconciliation backbone. At startup the
 executor recovers open orders from those rows and the `executions` log
 (rows exist only for successfully published fills):
 recorded-but-unpublished fills are republished under their original
-exec ids (every consumer dedupes by exec id), and the remaining
+exec ids (every consumer dedupes by exec id; an order whose published
+fills cannot be proven by exec id is blocked instead, see
+docs/operations.md → Blocked fill recovery), and the remaining
 venue-ahead gap is emitted as corrective fills with deterministic
 synthetic ids — fills that landed while the executor was down are
 projected instead of being silently re-baselined away (see

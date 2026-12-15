@@ -973,7 +973,8 @@ planes per order — the durable `venue_events` fill rows and the
 seeds the committed and durable watermarks from what each plane proves,
 republishes recorded-but-unpublished fills through the normal pipeline
 under their original exec ids (every consumer dedupes by exec id, so
-this is idempotent), and emits the remaining venue-ahead gap as a recon
+this is idempotent; when the published plane cannot be proven by exec id
+the order is blocked instead, see below), and emits the remaining venue-ahead gap as a recon
 corrective with a deterministic id (`recon-{order}-c{cum}`), so repeated
 restarts and publish retries converge instead of double-applying.
 Orders that went terminal during the downtime get their fill gap healed
@@ -983,6 +984,54 @@ loop retries them every cycle instead of dropping them. If the durable
 plane is unreadable for an order, recovery degrades to the legacy
 venue-truth seeding for that order only and logs an ERROR (the downtime
 gap for it stays unhealed — fix the DB and restart).
+
+#### Blocked fill recovery
+
+Republishing a recorded fill is exact only because consumers dedupe it by
+its own exec id. Recovery therefore republishes only when every published
+quantity in `executions` is explained by the `venue_events` fill row with
+the same exec id. At startup recovery and at ghost adoption, the executor
+blocks the order instead when any of these holds:
+
+- the `executions` read failed;
+- an execution row has no exec id (legacy history);
+- an execution published more than its own fill row, or has no fill row at
+    all. A cumulative poll or a reconciliation corrective absorbed an
+    earlier fill's quantity under another id.
+
+A blocked order publishes nothing more: no replay, no corrective, and no
+terminal. Live fills for it are written to `venue_events` but not
+published. Duplicate bookings cannot happen; the cost is a stalled order.
+The executor logs `Fill recovery BLOCKED for <client_order_id>` at
+CRITICAL. While the order stays blocked, its heartbeat is WARNING with the
+reason `fill recovery blocked orders: N`, and each 60 s reconciliation pass
+logs `Fill recovery still BLOCKED` at ERROR. A confirmed cancel or a stream
+terminal is held as well, so the engine's in-flight guard for the order
+stays held.
+
+Each reconciliation pass retries the proof. The block lifts by itself in
+two cases:
+
+- the venue's filled quantity no longer exceeds the proven prefix, so
+    there is nothing left to book;
+- a fresh read of both planes proves the prefix by exec id. A transient
+    `executions` read failure usually clears this way. Recovery then
+    replays the unpublished rows under their own ids, and the gap corrective
+    books only the venue-ahead remainder, once, under its stable
+    `recon-{order}-c{cum}` id.
+
+To clear a block that does not lift by itself:
+
+1. Compare the order's `executions` rows, its `venue_events` fill rows and
+    the venue's own fill history. Work out which fills reached the engine.
+2. Repair the `executions` plane until each published fill has a row with
+    its exec id and the size of its own fill row. Insert the row of a fill
+    that published but lost its insert. Re-attribute an absorbing
+    corrective or poll to the fills it covered. Book any fill that never
+    reached the engine through the usual manual-correction path.
+3. Leave the executor running for the next reconciliation pass, or restart
+    it. Once the proof holds, the block lifts and the log shows
+    `Fill recovery unblocked for <client_order_id>`.
 
 ### Executor task supervision and service restarts
 

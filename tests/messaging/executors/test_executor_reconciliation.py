@@ -1599,8 +1599,20 @@ class TestGhostAdoptionHardening:
         )
         ex.repository.get_fill_venue_events_for_order = AsyncMock(
             return_value=[
-                {"cum_fill_size": 0.4, "fee": 0.01, "exec_id": "e-1", "fee_asset": "EUR"},
-                {"cum_fill_size": 0.6, "fee": 0.02, "exec_id": "e-2", "fee_asset": "EUR"},
+                {
+                    "cum_fill_size": 0.4,
+                    "fill_size": 0.4,
+                    "fee": 0.01,
+                    "exec_id": "e-1",
+                    "fee_asset": "EUR",
+                },
+                {
+                    "cum_fill_size": 0.6,
+                    "fill_size": 0.2,
+                    "fee": 0.02,
+                    "exec_id": "e-2",
+                    "fee_asset": "EUR",
+                },
             ]
         )
         ex.repository.get_executions_for_order = AsyncMock(
