@@ -230,7 +230,9 @@ Kraken charges the traded coin or splits the fee across assets. After a
 publish failure, restart or adoption, the executor retries recorded fills
 in order before publishing a later stream fill or correcting a gap. Each
 retry keeps the recorded execution ID, fee amount and fee currency, even
-when a cumulative fee adjustment is tiny or zero.
+when a cumulative fee adjustment is tiny or zero. If a later trade has no
+execution ID and an earlier fill still cannot publish, the executor leaves
+the gap for reconciliation. It needs an ID to retry the trade in order.
 
 **Known limitation for missing trades.** Both the CCXT and native Kraken
 spot snapshot parsers infer the cumulative commission's currency from

@@ -1576,6 +1576,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Stop at a failed publish so the next row cannot absorb its quantity."""
         for row in fill_rows:
+            if self.pending_orders.get(pending.request.client_order_id) is not pending:
+                return
             row_cum = row["cum_fill_size"]
             if row_cum is None:
                 continue
@@ -1586,7 +1588,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     row, exchange_order_id, pending.request, exchange_name
                 )
                 await self._process_execution(update)
-                if row["exec_id"] in pending.unpublished_fills:
+                if pending.last_seen_cum_qty + 1e-12 < row_cum:
                     return
 
     async def _finish_recovered_order(
@@ -1663,23 +1665,39 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return False
         return True
 
-    @staticmethod
-    def _sum_execution_fees(execs: list[ExecutionRow]) -> dict[str, float]:
-        """Sum the published executions plane's fees per currency.
+    def _published_fee_seed(
+        self, execs: list[ExecutionRow], kraken_rows: list[VenueEventRow]
+    ) -> dict[str, float]:
+        """Count each published fee once, even after a failed execution insert.
+
+        A later insert can succeed after an earlier one failed. Its size can
+        cover the missing row in the quantity seed. Only the execution IDs
+        tell us which commissions the database already includes.
 
         Args:
             execs: Execution rows for one order.
+            kraken_rows: Durable Kraken fills for that order, empty on other venues.
 
         Returns:
             Signed fee totals keyed by fee asset.
         """
         totals: dict[str, float] = {}
+        counted: set[str | None] = set()
         for execution_row in execs:
+            counted.add(execution_row.get("exec_id"))
             fee = execution_row.get("fee") or 0.0
             if not fee:
                 continue
             asset = execution_row.get("fee_asset") or ""
             totals[asset] = totals.get(asset, 0.0) + fee
+        for row in kraken_rows:
+            exec_id = row["exec_id"]
+            if not exec_id or exec_id in counted or exec_id not in self._seen_exec_ids:
+                continue
+            counted.add(exec_id)
+            fee, asset = self._recorded_fee(row)
+            if asset or fee:
+                totals[asset] = totals.get(asset, 0.0) + fee
         return totals
 
     @staticmethod
@@ -1726,11 +1744,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Returns:
             ``(last_seen_seed, durable_max, fill_rows, published_fee_seed)``
-            where ``published_fee_seed`` is the EXECUTIONS plane's
-            per-asset signed fee totals VERBATIM — executions rows are
-            written only after a successful publish, so their sum IS
-            what the engine has been charged. No durable capping or
-            netting: net per-asset comparisons lose signed components
+            where ``published_fee_seed`` includes signed execution fees
+            and any missing Kraken fees proven published by this process.
+            Comparing net totals by asset loses signed components
             (a published ``+0.10`` charge plus an unpublished ``-0.15``
             rebate net to opposite-sign totals, and any netting rule
             then mis-anchors later cumulative correctives): a row recorded before the crash but never
@@ -1763,7 +1779,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             try:
                 execs = await repository.get_executions_for_order(order_public_id, now)
                 exec_sum = sum(e["size"] for e in execs)
-                exec_fees = self._sum_execution_fees(execs)
+                exec_fees = self._published_fee_seed(execs, [])
             except Exception as e:
                 logger.warning(
                     f"[{exchange_name}] Recovery: executions unreadable for {client_order_id}: {e}"
@@ -1786,14 +1802,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             execs = await repository.get_executions_for_order(order_public_id, now)
             exec_sum = sum(e["size"] for e in execs)
-            exec_fees = self._sum_execution_fees(execs)
         except Exception as e:
             logger.warning(
                 f"[{exchange_name}] Recovery: executions unreadable for "
                 f"{client_order_id} - republishing the full durable tail "
                 f"(idempotent via exec-id/fallback dedupe): {e}"
             )
-            return 0.0, durable_max, fill_rows, {}
+            execs = []
+            exec_sum = 0.0
+        exec_fees = self._published_fee_seed(
+            execs, fill_rows if exchange_name == ExchangeEnum.KRAKEN else []
+        )
         return min(exec_sum, durable_max), durable_max, fill_rows, exec_fees
 
     async def _resolve_recovery_snapshot(
@@ -6975,8 +6994,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         would deliver them. So adoption reuses the startup-recovery
         seeding verbatim (``_read_recovery_watermarks``): committed
         quantity = min(executions, durable), durable quantity = durable
-        max, published fees = the executions plane verbatim, recorded
-        fees = deduped durable rows — the next recon cycle's fill-gap
+        max, published fees = executions plus missing Kraken fees proven
+        by the cache, recorded fees = deduped durable rows. The next fill-gap
         corrective then delivers any venue-ahead remainder WITH its fee.
         Requires the repaired ``order_public_id`` (the executions plane
         is keyed by it); FAIL-CLOSED without it or on a failed read —
@@ -8879,6 +8898,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         because routing through _process_execution would acquire it again.
         A stream or orphan trade may arrive only once, so persist it against
         the durable watermarks while its predecessor still awaits publication.
+        Without an execution ID it cannot be queued for ordered replay.
+        Leave that gap for reconciliation without advancing the durable quantity.
         A new correction may have been priced before the prefix was recorded,
         so leave it to the next reconciliation pass to recompute the gap.
         """
@@ -8897,7 +8918,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if self.pending_orders.get(client_order_id) is not pending:
                 return
             if exec_id in pending.unpublished_fills:
-                if execution.exec_id in pending.unpublished_fills or (
+                if not execution.exec_id or execution.exec_id in pending.unpublished_fills:
+                    return
+                if (
                     execution.cum_qty is not None
                     and execution.cum_qty <= pending.last_recorded_cum_qty + 1e-12
                 ):
@@ -8911,12 +8934,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     def _retire_duplicate_replay(
         self, execution: ExecutionUpdate, pending: PendingOrderState | None
     ) -> None:
-        """Retire a queued duplicate and restore any publication proven by the exec-ID cache."""
+        """Restore the published quantity only. Seeding already counted the fee by ID."""
         exec_id = execution.exec_id
         if pending is None or not exec_id or exec_id not in pending.unpublished_fills:
             return
         entry = pending.unpublished_fills.pop(exec_id)
-        fee, asset = pending.unpublished_fees.pop(exec_id)
+        pending.unpublished_fees.pop(exec_id)
         cum = entry["cum_fill_size"] if isinstance(entry, dict) else entry.cum_qty
         if (
             exec_id in self._seen_exec_ids
@@ -8924,8 +8947,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             and cum > pending.last_seen_cum_qty + 1e-12
         ):
             pending.last_seen_cum_qty = cum
-            if asset or fee:
-                pending.last_published_fee[asset] = pending.last_published_fee.get(asset, 0.0) + fee
 
     async def _book_single_fill(
         self,
