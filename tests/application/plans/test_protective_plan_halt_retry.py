@@ -1,12 +1,17 @@
 """Tests for protective plan retries on retryable live halt refusals."""
 
 from asyncio import CancelledError
+from asyncio import Event
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from datetime import tzinfo
 from decimal import Decimal
 from pathlib import Path
+from typing import ClassVar
+from typing import Self
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -17,11 +22,17 @@ from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
+from snapper.application.plans import service as plan_service
 from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.service import PlanExecutorService
 from snapper.application.plans.trailing_stop import TrailingStopEvaluator
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade import live_wallet_admission
+from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.config.credentials import CredentialVersion
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.json_types import JsonObject
@@ -33,6 +44,8 @@ from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import HealthStatusEnum
+from snapper.core.types import TradeCommandStatusEnum
+from snapper.data import live_wallet_store
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
@@ -48,12 +61,24 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import User
 from snapper.data.models import UserTradingCaps
 from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.messaging.executors import base as executor_base
+from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.schemas.data import OrderData
+from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import TickData
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.kraken_account import KrakenAccount
+from tests.helpers.kraken_account import margin_position
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
@@ -63,7 +88,10 @@ from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
+from tests.helpers.live_halt import set_live_mode
 from tests.helpers.live_halt import stop
+from tests.messaging.executors.test_executor_live_halt import _HaltExecutor
+from tests.messaging.executors.test_executor_live_halt import _snapshot
 
 _OWNER_USER_ID = "00000000-0000-7000-8000-000000000250"
 
@@ -260,6 +288,340 @@ def _build_service(repo: SQLAlchemyRepository) -> PlanExecutorService:
         mock_settings.return_value.plan_recovery_auto_settle_enabled = False
         service = PlanExecutorService(caps_enforcer=enforcer)
     return service
+
+
+class _ExitClock(datetime):
+    """Advance the dispatch and wallet clocks without moving market-data marks."""
+
+    elapsed: ClassVar[timedelta] = timedelta()
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        """Return the simulated wall time."""
+        return cls.fromisoformat((datetime.now(tz) + cls.elapsed).isoformat())
+
+
+@dataclass
+class _FiredExit:
+    """A committed protective child and its real executor and wallet gate."""
+
+    repo: SQLAlchemyRepository
+    executor: _HaltExecutor
+    wallet: KrakenWalletAdmission
+    venue: KrakenAccount
+    command: TradeCommandRow
+    frame: OrderRequestData
+    service: PlanExecutorService
+    sibling_client_id: str | None
+
+    @property
+    def plan_id(self) -> str:
+        """Return the originating plan of this committed child."""
+        assert self.command["plan_public_id"] is not None
+        return self.command["plan_public_id"]
+
+    async def has_send_claim(self) -> bool:
+        """Check the permanent wallet send fact for the first attempt."""
+        async with self.repo.session() as session:
+            return await LiveWalletStore(session, HALT_WALLET).has_send_claim(
+                self.frame.client_order_id
+            )
+
+    async def children(self) -> list[TradeCommand]:
+        """Return the create attempts across all current child identities."""
+        return [
+            command
+            for command in await _plan_commands(self.repo, self.plan_id)
+            if command.command_type in ("create", "submit")
+        ]
+
+    async def restart_plans(self) -> None:
+        """Restart plan recovery with auto-settlement and reconnect the order subscriber."""
+        self.service = _build_service(self.repo)
+        self.service.settings.plan_recovery_auto_settle_enabled = True
+        await self.service._recover_plans()
+
+    async def publish(self, topic: str, message: OrderData) -> None:
+        """Deliver the executor's actual status payload to the current plan consumer."""
+        await self.service._handle_order_status(message)
+
+    async def submit_frame(self, frame: OrderRequestData) -> None:
+        """Pass the serialized command through the executor's submit entry point."""
+        await self.executor._handle_submit_command(frame.model_dump_json(), "kraken", HALT_MARKET)
+
+    async def recover_at_market_price(self) -> None:
+        """Deliver a recovered market price and give the plan a clock pass."""
+        now = _ExitClock.now(UTC)
+        await self.service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(100.0, now))
+        await self.service._dispatch_clock_commands(now)
+
+
+@pytest.fixture
+async def fired_exit(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> _FiredExit:
+    """Fire a short-cover stop with a real Kraken adapter backed by a synthetic account."""
+    repo = plan_halt_repo
+    await set_live_mode(repo, "enabled")
+    await seed_cap_reduction_exemption(repo, "true")
+    async with repo.session() as session:
+        stored_credential = (await session.scalars(select(WalletCredential))).one()
+    credential = CredentialVersion(
+        stored_credential.public_id,
+        HALT_WALLET,
+        "kraken",
+        "api_key_secret",
+        stored_credential.timestamp,
+    )
+    venue = KrakenAccount(balances={"ZEUR": "1000"})
+    venue.positions["short"] = {**margin_position("sell", "1"), "pair": HALT_MARKET}
+    client = venue.client(monkeypatch)
+    executor = _HaltExecutor(repo, client)
+    executor._credential_version = credential
+    executor.settings.trade_command_dispatch_ttl_s = 30.0
+    executor.running = True
+    for module in (
+        executor_base,
+        live_wallet_reconciliation,
+        live_wallet_admission,
+        live_wallet_store,
+        plan_service,
+    ):
+        monkeypatch.setattr(module, "datetime", _ExitClock)
+    monkeypatch.setattr(_ExitClock, "elapsed", timedelta())
+    monkeypatch.setattr(executor_base, "_LIVE_HALT_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(client, "find_order_by_client_id", AsyncMock(return_value=None))
+    wallet = KrakenWalletAdmission(repo, client, credential)
+    blocked_plan_type: str | None = getattr(request, "param", None)
+    sibling_id = await _place_sibling(wallet, venue) if blocked_plan_type else None
+    venue.create_order.return_value = _snapshot("protective")
+    plan_id = await _insert_protective_plan(
+        repo, plan_type=blocked_plan_type or "bracket", side="sell"
+    )
+    service = _build_service(repo)
+    await service._recover_plans()
+    await service._handle_tick(
+        f"market.kraken.{HALT_MARKET}.ticks", _tick(106.0, datetime.now(UTC))
+    )
+    [child] = await _plan_commands(repo, plan_id)
+    assert await repo.advance_trade_command_lifecycle(
+        public_id=child.public_id,
+        expected_status=TradeCommandStatusEnum.CREATED,
+        new_status=TradeCommandStatusEnum.DISPATCHED,
+        bus_time=datetime.now(UTC),
+        session_id=child.session_id,
+        sequence_id=child.sequence_id,
+    )
+    command = await repo.get_active_create_command_by_client_order_id(
+        child.client_order_id, "kraken"
+    )
+    assert command is not None
+    fired = _FiredExit(
+        repo,
+        executor,
+        wallet,
+        venue,
+        command,
+        order_request_from_command(command),
+        service,
+        sibling_id,
+    )
+    executor.msg_publisher = MagicMock(send=AsyncMock(side_effect=fired.publish))
+    return fired
+
+
+async def _place_sibling(wallet: KrakenWalletAdmission, venue: KrakenAccount) -> str:
+    """Reserve and place a sibling, then capture its zero-fill terminal report."""
+    sibling = ExchangeOrderRequest(
+        HALT_MARKET,
+        OrderSideEnum.BUY,
+        ExchangeOrderTypeEnum.LIMIT,
+        0.6,
+        str(uuid7()),
+        price=100.0,
+        leverage=2,
+        reduce_only=True,
+        wallet_public_id=HALT_WALLET,
+    )
+    venue.create_order.return_value = _snapshot("sibling")
+    placed = await wallet.submit(sibling, probe=True)
+    txid = venue.accept(venue.sent())
+    venue.open[placed.id] = venue.open.pop(txid)
+    venue.finish(placed.id, "0", "canceled", record=False)
+    await wallet.refresh()
+    venue.create_order.reset_mock()
+    return sibling.client_order_id
+
+
+async def _settle_sibling(fired: _FiredExit) -> None:
+    """Read consecutive agreeing account snapshots past the settlement delay."""
+    assert fired.sibling_client_id is not None
+    _ExitClock.elapsed = timedelta(seconds=120)
+    await fired.wallet.refresh()
+    _ExitClock.elapsed += timedelta(seconds=1)
+    await fired.wallet.refresh()
+    async with fired.repo.session() as session:
+        store = LiveWalletStore(session, HALT_WALLET)
+        assert await store.has_send_claim(fired.sibling_client_id)
+        assert fired.sibling_client_id not in await store.reservations()
+
+
+async def _park_exit(fired: _FiredExit, settled: Event, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pause the executor retry behind a sibling which Kraken has yet to settle."""
+    await stop(fired.repo)
+    owns = fired.executor._owns_sendable_reduction
+
+    async def after_settlement(client_id: str, pending: PendingOrderState) -> bool:
+        """Keep the original retry parked while a fresh plan service starts up."""
+        await settled.wait()
+        return await owns(client_id, pending)
+
+    monkeypatch.setattr(fired.executor, "_owns_sendable_reduction", after_settlement)
+    await fired.submit_frame(fired.frame)
+    fired.venue.create_order.assert_not_awaited()
+    assert fired.frame.client_order_id in fired.executor.pending_orders
+    assert fired.executor.pending_orders[fired.frame.client_order_id].live_halt_deferrals == 1
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket", "trailing_stop"], indirect=True)
+@pytest.mark.parametrize("budget_exhausted", [False, True], ids=["ttl", "retry_budget"])
+async def test_fired_protective_exit_retries_after_restart_and_ttl(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch, budget_exhausted: bool
+) -> None:
+    """Require one fresh exit after a 120-second settlement without another stop breach.
+
+    Given: A fired protective exit held behind a sibling reservation.
+    When: The child expires or exhausts retry, the service restarts, and the sibling settles.
+    Then: The stale child cannot send, and exactly one fresh child places the exit.
+    """
+    if budget_exhausted:
+        monkeypatch.setattr(executor_base, "_LIVE_HALT_MAX_DEFERRALS", 1)
+    settled = Event()
+    await _park_exit(fired_exit, settled, monkeypatch)
+    [retry] = fired_exit.executor._live_halt_retry_tasks
+    try:
+        await fired_exit.submit_frame(fired_exit.frame)
+        if budget_exhausted:
+            with patch.object(fired_exit.executor.msg_publisher, "send", AsyncMock()):
+                settled.set()
+                await retry
+            events = await fired_exit.repo.get_order_lifecycle_events(
+                [fired_exit.frame.client_order_id]
+            )
+            assert [event["event_type"] for event in events] == ["order_interlock_blocked"]
+        _ExitClock.elapsed = timedelta(seconds=120)
+        await fired_exit.restart_plans()
+        await _settle_sibling(fired_exit)
+    finally:
+        settled.set()
+        await retry
+    await fired_exit.submit_frame(fired_exit.frame)
+    fired_exit.venue.create_order.assert_not_awaited()
+    assert not await fired_exit.has_send_claim()
+    await fired_exit.recover_at_market_price()
+    candidates = [
+        command
+        for command in await fired_exit.children()
+        if command.client_order_id != fired_exit.frame.client_order_id
+    ]
+    assert candidates, "No fresh child after sibling settlement and plan restart"
+    [candidate] = candidates
+    assert candidate.created_at > fired_exit.command["created_at"]
+    assert candidate.idempotency_key != fired_exit.command["idempotency_key"]
+    current = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert current is not None
+    assert current["params"]["child_client_order_ids"] == [candidate.client_order_id]
+    request = await fired_exit.repo.get_active_create_command_by_client_order_id(
+        candidate.client_order_id, "kraken"
+    )
+    assert request is not None
+    await fired_exit.submit_frame(order_request_from_command(request))
+    fired_exit.venue.create_order.assert_awaited_once()
+    assert fired_exit.venue.sent().client_order_id == candidate.client_order_id
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "uncertain"])
+async def test_fired_protective_exit_with_send_claim_keeps_its_child(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch, accepted: bool
+) -> None:
+    """Keep accepted and unresolved requests attached to their original child.
+
+    Given: A fired child with an accepted or ambiguous placement and a wallet send claim.
+    When: The plan service restarts and evaluates the position.
+    Then: The original child remains linked and a replacement cannot submit.
+    """
+    if not accepted:
+        fired_exit.venue.create_order.side_effect = AmbiguousOrderSubmitError(
+            client_order_id=fired_exit.frame.client_order_id,
+            instrument=HALT_MARKET,
+            message="Response lost after create",
+        )
+        monkeypatch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0,))
+        monkeypatch.setattr(
+            fired_exit.wallet.client, "find_order_by_client_id", AsyncMock(side_effect=TimeoutError)
+        )
+    await fired_exit.submit_frame(fired_exit.frame)
+    assert await fired_exit.has_send_claim()
+    events = await fired_exit.repo.get_order_lifecycle_events([fired_exit.frame.client_order_id])
+    expected_event = "order_accepted" if accepted else "order_submit_unknown"
+    assert any(event["event_type"] == expected_event for event in events)
+    _ExitClock.elapsed = timedelta(seconds=120)
+    await fired_exit.restart_plans()
+    await fired_exit.recover_at_market_price()
+    fired_exit.executor._forget_pending_order(fired_exit.frame.client_order_id)
+    await fired_exit.submit_frame(fired_exit.frame)
+    fired_exit.venue.create_order.assert_awaited_once()
+    [child] = await fired_exit.children()
+    assert child.client_order_id == fired_exit.frame.client_order_id
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel_requested", "missing_proof"])
+async def test_parked_protective_exit_without_exact_refusal_has_no_replacement(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    """Keep recovery from creating a replacement without durable proof.
+
+    Given: A parked child with a cancellation request or missing pre-submit refusal evidence.
+    When: The plan service restarts and re-evaluates the position.
+    Then: It creates no fresh child and does not send an extra order to the venue.
+    """
+    settled = Event()
+    await _park_exit(fired_exit, settled, monkeypatch)
+    [retry] = fired_exit.executor._live_halt_retry_tasks
+    try:
+        if cancel:
+            now = datetime.now(UTC)
+            claim = await fired_exit.repo.claim_execution_plan_cancel(
+                fired_exit.plan_id, str(uuid7()), now, str(uuid7()), 1, now
+            )
+            assert claim["outcome"] == "claimed"
+    finally:
+        retry.cancel()
+        with pytest.raises(CancelledError):
+            await retry
+    assert not await fired_exit.has_send_claim()
+    assert (
+        await fired_exit.repo.get_order_lifecycle_events([fired_exit.frame.client_order_id]) == []
+    )
+    await _settle_sibling(fired_exit)
+    await fired_exit.restart_plans()
+    await fired_exit.recover_at_market_price()
+    [child] = await fired_exit.children()
+    assert child.client_order_id == fired_exit.frame.client_order_id
+    assert child.status == TradeCommandStatusEnum.DISPATCHED
+    current = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert current is not None
+    expected = (
+        ExecutionPlanStatusEnum.CANCEL_REQUESTED if cancel else ExecutionPlanStatusEnum.ACTIVE
+    )
+    assert current["status"] == expected
+    fired_exit.venue.create_order.assert_not_awaited()
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
