@@ -384,6 +384,8 @@ class TestSchedulerEnvDefaults:
             (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true", True),
             ("yes", None, False),
             (None, 'RETENTION_WALLET_OBSERVATIONS_ENABLED="true",', False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true\nRETENTION_DRY_RUN=true", False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true\nRETENTION_DISABLED=true", False),
         ],
     )
     async def test_eager_tick_obeys_wallet_opt_in(
@@ -398,7 +400,9 @@ class TestSchedulerEnvDefaults:
         Given: ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` absent, valid or malformed, in
             the environment or in ``.env``.
         When: The server lifespan starts the retention scheduler.
-        Then: The eager tick deletes wallet observations only for ``true``.
+        Then: The eager tick deletes wallet observations only for ``true``, and a
+            ``.env`` dry-run or disabled veto stops it even though the scheduler itself
+            reads those two only from the environment.
         """
         if environment is not None:
             monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", environment)

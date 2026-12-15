@@ -199,10 +199,16 @@ class BootstrapSettingsLoader(BaseSettings):
             absolute quantity is below the venue minimum order size.
         retention_wallet_observations_enabled: Raw
             ``RETENTION_WALLET_OBSERVATIONS_ENABLED``, or ``None`` when neither
-            the environment nor ``.env`` sets it. It stays an unparsed string
-            so that :func:`snapper.application.retention.policies.resolve_wallet_observations_enabled`
-            decides, and a malformed value turns the opt-in cleanup off instead
-            of failing the whole loader.
+            the environment nor ``.env`` sets it.
+        retention_dry_run: Raw ``RETENTION_DRY_RUN``, read here only as a veto
+            on the wallet observation cleanup.
+        retention_disabled: Raw ``RETENTION_DISABLED``, read here only as a veto
+            on the wallet observation cleanup.
+
+    The three retention fields stay unparsed strings, so the retention
+    resolvers decide and a malformed value cannot fail the whole loader. The
+    archive policies and the scheduler still read ``RETENTION_DRY_RUN`` and
+    ``RETENTION_DISABLED`` from the environment only.
     """
 
     model_config = SettingsConfigDict(
@@ -309,6 +315,8 @@ class BootstrapSettingsLoader(BaseSettings):
     retention_wallet_observations_enabled: str | None = Field(
         default=None, alias="RETENTION_WALLET_OBSERVATIONS_ENABLED"
     )
+    retention_dry_run: str | None = Field(default=None, alias="RETENTION_DRY_RUN")
+    retention_disabled: str | None = Field(default=None, alias="RETENTION_DISABLED")
     position_dust_notional_threshold: Decimal = Field(
         default=DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD,
         alias="POSITION_DUST_NOTIONAL_THRESHOLD",

@@ -74,7 +74,9 @@ fallback resolvers defined in `application/retention/policies.py`.
 The defaults shown for those rows reflect the per-module fallbacks.
 `RETENTION_WALLET_OBSERVATIONS_ENABLED` is the exception: the retention service
 reads it through `BootstrapSettingsLoader` once per tick, so it applies from the
-environment or, when the environment does not set it, from `.env`.
+environment or, when the environment does not set it, from `.env`. For that
+decision only, the same snapshot also reads `RETENTION_DRY_RUN` and
+`RETENTION_DISABLED` as vetoes.
 
 The repo-root `.env.example` intentionally ships with Docker-friendly
 overrides for two server values: `SERVER_HOST=0.0.0.0` (so the dev
@@ -721,11 +723,18 @@ already committed.
 
 The cleanup is opt-in and off by default. It runs only when
 `RETENTION_WALLET_OBSERVATIONS_ENABLED` is `true`, ignoring case and surrounding
-whitespace. An absent value, any other value such as `1`, `yes` or `on`, and a
-`.env` line that python-dotenv cannot parse, such as
-`RETENTION_WALLET_OBSERVATIONS_ENABLED="true",`, all leave it off. The
-environment wins over `.env`. Each tick reads the setting once. The cleanup also
-stays off while `RETENTION_DISABLED` or `RETENTION_DRY_RUN` is enabled.
+whitespace. Ordinary dotenv quoting is decoded first, so
+`RETENTION_WALLET_OBSERVATIONS_ENABLED="true"` in `.env` enables it and a quoted
+`"false"` does not. An absent value, any other value such as `1`, `yes` or `on`,
+and a `.env` line that python-dotenv cannot parse, such as
+`RETENTION_WALLET_OBSERVATIONS_ENABLED="true",`, all leave it off.
+
+A truthy `RETENTION_DRY_RUN` or `RETENTION_DISABLED` (`1`, `true` or `yes`)
+vetoes the cleanup. Each tick reads the opt-in and both vetoes together from
+one settings snapshot, before any archive work, and keeps that decision for the
+whole tick. The environment wins over `.env` for all three, and a veto set only
+in `.env` still stops the cleanup. The archive policies and the scheduler keep
+reading `RETENTION_DRY_RUN` and `RETENTION_DISABLED` from the environment only.
 
 To enable it in the production compose deployment, add
 `RETENTION_WALLET_OBSERVATIONS_ENABLED=true` to the host's `.env`, which the

@@ -173,7 +173,9 @@ def resolve_wallet_observations_enabled(env_value: str | None) -> bool:
     Wallet observation deletion is opt-in. Only ``"true"`` enables it,
     ignoring case and surrounding whitespace. Every other value, including
     ``None``, an empty string, ``"1"``, ``"yes"`` and a misspelling, leaves it
-    off, so a missing or mistyped value can never turn deletion on.
+    off, so a missing or mistyped value can never turn deletion on. In
+    ``.env``, python-dotenv removes ordinary quoting first, so
+    ``RETENTION_WALLET_OBSERVATIONS_ENABLED="true"`` arrives here as ``true``.
 
     Args:
         env_value: Raw value, or ``None`` when unset.

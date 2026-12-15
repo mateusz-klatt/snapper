@@ -35,6 +35,7 @@ from typing import TypedDict
 
 from snapper.application.retention.policies import RETENTION_POLICIES
 from snapper.application.retention.policies import RetentionPolicy
+from snapper.application.retention.policies import resolve_disabled
 from snapper.application.retention.policies import resolve_dry_run
 from snapper.application.retention.policies import resolve_wallet_observations_enabled
 from snapper.application.retention.window import compute_retention_window
@@ -230,11 +231,12 @@ class RetentionService:
         """
         run_started_at = datetime.now(UTC)
         dry_run = resolve_dry_run(os.environ.get(_DRY_RUN_ENV_VAR))
+        wallet_enabled = not dry_run and _wallet_purge_enabled()
         results: list[RetentionPolicyRunResult] = []
         for policy in RETENTION_POLICIES:
             results.append(await self.evaluate_policy(policy, dry_run=dry_run))
         wallet_observations = _SKIPPED_WALLET_PURGE
-        if not dry_run and _wallet_purge_enabled():
+        if wallet_enabled:
             wallet_observations = await self._purge_wallet_observations(run_started_at)
         run_completed_at = datetime.now(UTC)
         summary = RetentionRunSummary(
@@ -282,17 +284,23 @@ class RetentionService:
 def _wallet_purge_enabled() -> bool:
     """Decide from one settings snapshot whether this tick may delete wallet observations.
 
-    A fresh :class:`BootstrapSettingsLoader` reads
-    ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` once, from the environment or,
-    when the environment does not set it, from ``.env``. Only the value
-    ``true`` enables the cleanup; an absent, malformed or any other value
-    leaves it off.
+    A fresh :class:`BootstrapSettingsLoader` reads the opt-in and both vetoes
+    together, each from the environment or, when the environment does not set
+    it, from ``.env``. Only ``true`` opts in; an absent, malformed or any other
+    value leaves the cleanup off. A truthy ``RETENTION_DRY_RUN`` or
+    ``RETENTION_DISABLED``, parsed as the archive policies parse them, vetoes
+    it. :meth:`RetentionService.run_once` calls this once, before any archive
+    work, and keeps the answer for the whole tick.
 
     Returns:
         ``True`` iff the wallet observation cleanup may run.
     """
     settings = BootstrapSettingsLoader()
-    return resolve_wallet_observations_enabled(settings.retention_wallet_observations_enabled)
+    return (
+        resolve_wallet_observations_enabled(settings.retention_wallet_observations_enabled)
+        and not resolve_dry_run(settings.retention_dry_run)
+        and not resolve_disabled(settings.retention_disabled)
+    )
 
 
 def _failure_result(

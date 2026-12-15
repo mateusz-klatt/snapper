@@ -589,7 +589,7 @@ The shipped default policy:
 | `RETENTION_INTERVAL_SECONDS` | `3600` | Scheduler loop period. Parsed as a positive `float`; empty / unparseable / non-positive values silently fall back to the default. |
 | `RETENTION_DISABLED`         | `false` | Truthy (`"1"/"true"/"yes"`, case-insensitive) parks the scheduler entirely. |
 | `RETENTION_DRY_RUN`          | `false` | Truthy forces `purge=False` on every archiver call regardless of policy. Operators flip to `true` for one cycle when adding a NEW high-volume policy to verify the window before any DB row is deleted. |
-| `RETENTION_WALLET_OBSERVATIONS_ENABLED` | unset | Opt-in for the live wallet observation cleanup that runs after the archive policies. Only `true` (any case) enables it; any other or malformed value leaves it off. Read once per tick from the environment or `.env`. |
+| `RETENTION_WALLET_OBSERVATIONS_ENABLED` | unset | Opt-in for the live wallet observation cleanup that runs after the archive policies. Only `true` (any case, dotenv quoting allowed) enables it; any other or malformed value leaves it off. A truthy `RETENTION_DRY_RUN` or `RETENTION_DISABLED` vetoes it. All three are read together once per tick, before archiving, from the environment or `.env`. |
 | `RETENTION_OUTPUT_DIR`       | `data`  | Filesystem root passed to `EventArchiver`; matches the `snapper archive` CLI default. |
 
 ## Roll-out checklist for a new high-volume policy
