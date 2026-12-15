@@ -25,6 +25,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
+from typing import ClassVar
 from typing import Literal
 from typing import cast
 from uuid import uuid7
@@ -642,6 +643,9 @@ apply_fill LRU). At one fill per second this covers ~3 hours of
 lookback — far beyond any venue replay window — while capping memory.
 """
 
+_RETIRED_PENDING_MAX = 256
+"""Most closed live terminals kept for a REST cancel result that arrives late."""
+
 _ORPHAN_MAX_FRAMES_PER_ORDER = 256
 """Most execution frames buffered for one venue order id before its ack.
 
@@ -719,6 +723,10 @@ class ExecutorTaskDeadError(RuntimeError):
     """
 
 
+class _TerminalRecoveryReviewError(ValueError):
+    """A durable row that recovery cannot rebuild without inventing order data."""
+
+
 def _terminal_recovery_types(order: OrderRow) -> tuple[OrderRow, ExchangeOrderTypeEnum]:
     """Normalize legacy rows for a recovery-only request and its venue update.
 
@@ -726,20 +734,20 @@ def _terminal_recovery_types(order: OrderRow) -> tuple[OrderRow, ExchangeOrderTy
         order: Active row carrying a core or legacy venue order type.
 
     Returns:
-        The row in core vocabulary and the original venue type. A terminal
-        request never goes to the venue, so wire-only types can use a
-        logged market placeholder in that request without changing the order.
+        The row in core vocabulary and the original venue type.
+
+    Raises:
+        _TerminalRecoveryReviewError: The venue type has no core equivalent.
+            Recovery fails closed for operator review instead of rebuilding
+            the request as a different order type.
     """
     stored = order["order_type"]
     wire = CORE_TO_EXCHANGE_ORDER_TYPE.get(stored) or ExchangeOrderTypeEnum(stored)
     core = EXCHANGE_TO_CORE_ORDER_TYPE.get(wire.value)
     if core is None:
-        logger.warning(
-            "Terminal recovery for {} uses a market request placeholder for venue type {}",
-            order["client_order_id"],
-            wire.value,
+        raise _TerminalRecoveryReviewError(
+            f"venue order type {wire.value} has no core equivalent for terminal recovery"
         )
-        core = "market"
     return {**order, "order_type": core}, wire
 
 
@@ -875,18 +883,22 @@ class PendingOrderState:
     terminal_published: bool = False
     oneshot: bool | None = None
 
-    def remember_terminal(self, execution: ExecutionUpdate) -> ExecutionUpdate:
+    def remember_terminal(
+        self, execution: ExecutionUpdate, *, private_stream: bool = True
+    ) -> ExecutionUpdate:
         """Keep the original terminal status independently of later quantities.
 
         Args:
             execution: Cancellation or expiry received on the execution path.
+            private_stream: Whether the executor's execution path is a private
+                venue stream. A polling venue emits REST reads on that path.
 
         Returns:
             The first terminal frame, with the requested cancellation status
             if REST confirmed it first. Only private stream frames count as
             independent confirmation of the requested cancel.
         """
-        if not isinstance(execution, _SyntheticTerminal):
+        if private_stream and not isinstance(execution, _SyntheticTerminal):
             self.stream_terminal_seen = True
         if self.stream_terminal_pending is None:
             if self.confirmed_requested_cancel is not None and execution.exec_type == "expired":
@@ -996,7 +1008,16 @@ def _fee_breakdown_payload(execution: ExecutionUpdate) -> str:
 
 
 class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
-    """Base service for executing orders on exchanges via ZMQ messaging."""
+    """Base service for executing orders on exchanges via ZMQ messaging.
+
+    Attributes:
+        PRIVATE_TERMINAL_STREAM: Whether terminal frames on the execution path
+            come from a private venue stream. A polling venue derives them
+            from the same REST reads that confirm a cancel, so they cannot
+            replace the review interval.
+    """
+
+    PRIVATE_TERMINAL_STREAM: ClassVar[bool] = True
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -1077,7 +1098,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._initialize_account_reconciliation_state()
 
     def _initialize_terminal_retry_state(self) -> None:
-        """Initialize the terminal evidence retry map and episode diagnostics."""
+        """Initialize the terminal evidence retry map and episode diagnostics.
+
+        Startup recovery retries a failed spot row by public id until its row
+        is no longer active. A row that cannot be rebuilt without invented data
+        is kept for operator review instead. A recently retired live holder can
+        resume tracking when a stronger REST confirmation arrives after cleanup.
+        """
+        self._spot_restore_ids: set[str] = set()
+        self._terminal_recovery_review: dict[str, str] = {}
+        self._retired_pending: OrderedDict[str, PendingOrderState] = OrderedDict()
         self._unrecorded_order_terminals: dict[str, RecordVenueEventParams] = {}
         self.unrecorded_order_terminal_drop_count: int = 0
         self._unrecorded_order_terminal_dropped_cids: set[str] = set()
@@ -1412,20 +1442,103 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             db_active = []
         recovered = 0
         for db_order in db_active:
-            try:
-                result = await self._recover_single_order(db_order, exchange_by_id, exchange_name)
-            except Exception:
-                logger.exception(
-                    f"[{exchange_name}] Recovery failed for order "
-                    f"{db_order.get('client_order_id')} - continuing sweep"
-                )
-                continue
-            if result:
+            if await self._recover_or_schedule(
+                db_order, exchange_by_id, exchange_name, repeated=False
+            ):
                 recovered += 1
         logger.info(
             f"[{exchange_name}] Recovery complete: {recovered} pending orders restored "
             f"from {len(db_active)} DB active / {len(exchange_open)} exchange open"
         )
+
+    async def _recover_or_schedule(
+        self,
+        db_order: OrderRow,
+        exchange_by_id: dict[str, ExchangeOrderSnapshot],
+        exchange_name: OrderExchange,
+        *,
+        repeated: bool,
+    ) -> bool:
+        """Recover one spot row, or keep a failed untracked row for reconciliation.
+
+        A rolled-back terminal restore leaves the row active without a route.
+        The trader hold would then expire while the fill is still unbooked,
+        so the next reconciliation cycle retries the row.
+
+        Returns:
+            Whether the order is tracked after this attempt.
+        """
+        try:
+            return await self._recover_single_order(db_order, exchange_by_id, exchange_name)
+        except Exception as exc:
+            if (
+                self._restore_failed(db_order, exchange_name, exc, repeated=repeated)
+                and db_order.get("client_order_id") not in self.pending_orders
+            ):
+                self._spot_restore_ids.add(db_order["public_id"])
+            return False
+
+    async def _retry_failed_spot_recoveries(self, exchange_name: OrderExchange) -> None:
+        """Retry failed startup rows against the current active snapshot.
+
+        A row that is no longer active was settled elsewhere and leaves the
+        retry set. A failed read keeps the whole set for the next cycle.
+        """
+        if not self._spot_restore_ids or self.repository is None:
+            return
+        try:
+            rows = await self.repository.get_active_orders_for_recovery(
+                exchange=exchange_name,
+                as_of=datetime.now(UTC),
+                wallet_public_id=self.wallet_public_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[{}] Recovery retry could not read active orders: {}", exchange_name, exc
+            )
+            return
+        retry, self._spot_restore_ids = self._spot_restore_ids, set()
+        for row in rows:
+            if row["public_id"] in retry and row["client_order_id"] not in self.pending_orders:
+                await self._recover_or_schedule(row, {}, exchange_name, repeated=True)
+
+    def _restore_failed(
+        self, order: OrderRow, exchange: OrderExchange, exc: Exception, *, repeated: bool
+    ) -> bool:
+        """Classify a failed restore and report whether to retry it.
+
+        A ValueError is deterministic for the stored row, such as an unknown
+        order type or side or a failed validation. Retrying it would rearm the
+        trader hold and repeat the traceback on every cycle. The order is
+        logged once at CRITICAL and kept for operator review, which the
+        heartbeat reports. Other errors are retried. The first failure logs
+        its traceback and later ones log a single warning.
+
+        Returns:
+            Whether a later cycle should retry this order.
+        """
+        identity = order["public_id"]
+        client_id = order.get("client_order_id") or ""
+        if isinstance(exc, ValueError):
+            if identity not in self._terminal_recovery_review:
+                self._terminal_recovery_review[identity] = client_id
+                logger.critical(
+                    "[{}] Recovery for order {} needs operator review and is not retried: {}. "
+                    "Reconcile its fills and position manually.",
+                    exchange,
+                    client_id,
+                    exc,
+                )
+            return False
+        if repeated:
+            logger.warning("[{}] Recovery retry for order {} failed: {}", exchange, client_id, exc)
+        else:
+            logger.opt(exception=exc).error(
+                "[{}] Recovery failed for order {}, retrying on reconciliation",
+                exchange,
+                client_id,
+            )
+        return True
 
     async def _current_native_inventory(
         self, client: KrakenFuturesExchangeClient, purpose: InventoryReadPurpose
@@ -1502,9 +1615,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         None denotes a startup snapshot that has never been read successfully.
         A successful scan replaces the retry set, dropping vanished identities.
+        A deterministic failure stays parked for operator review.
         """
         parked: list[OrderRow] = []
         failed: set[str] = set()
+        repeated = self._native_restore_ids is not None
         for order in orders:
             identity = order["public_id"]
             if self._native_restore_ids is not None and identity not in self._native_restore_ids:
@@ -1513,13 +1628,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             try:
                 if await self._restore_confirmed_terminal(order, exchange):
                     continue
-            except Exception:
-                failed.add(identity)
-                logger.exception(
-                    "[{}] Terminal recovery failed for order {}, continuing sweep",
-                    exchange,
-                    order.get("client_order_id"),
-                )
+            except Exception as exc:
+                if self._restore_failed(order, exchange, exc, repeated=repeated):
+                    failed.add(identity)
             parked.append(order)
         self._native_restore_ids = failed
         return parked
@@ -1575,6 +1686,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending, fills = self._register_recovered_pending(
             order, client_id, venue_id, snapshot, seeds, exchange
         )
+        replayed = {
+            row["exec_id"]
+            for row in fills
+            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
+        }
         async with pending.fill_lock:
             try:
                 last_seen = self._absorb_idless_recovery_fills(client_id, pending, fills, exchange)
@@ -1585,12 +1701,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     await self._handle_cancellation(update, venue_id, client_id, exchange)
             except BaseException:
                 if self.pending_orders.get(client_id) is pending:
-                    pending.recovery_failed = True
-                    self.pending_orders.pop(client_id)
-                    self.client_by_exchange.pop(venue_id, None)
+                    self._roll_back_restore(pending, venue_id, replayed)
                 raise
         await self._flush_orphaned_inline(venue_id)
         return True
+
+    def _roll_back_restore(
+        self, pending: PendingOrderState, venue_id: str, replayed: set[str]
+    ) -> None:
+        """Return a failed restore to the state its retry starts from.
+
+        Both routes go, and so do exec ids this attempt marked as seen. A
+        retry republishes those rows under their original ids, which every
+        consumer dedupes. A stale seen id would drop that replay without
+        advancing the cumulative, so a later corrective could book the same
+        quantity again under a synthetic id. Durable terminal evidence and
+        a published terminal stay: the retry reads and repeats them.
+        """
+        pending.recovery_failed = True
+        self.pending_orders.pop(pending.request.client_order_id, None)
+        self.client_by_exchange.pop(venue_id, None)
+        for exec_id in replayed:
+            self._seen_exec_ids.pop(exec_id, None)
 
     async def _recover_single_order(
         self,
@@ -2092,7 +2224,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"{row['exec_id']} (cum={row['cum_fill_size']})"
         )
         client_id = db_order["client_order_id"]
-        holder = self.pending_orders[client_id]
+        holder = self.pending_orders.get(client_id)
+        if holder is None:
+            logger.info(
+                f"[{exchange_name}] Recovery: {client_id} completed before row "
+                f"{row['exec_id']}; the remaining recorded rows are already covered"
+            )
+            return
         await self._apply_correlated_execution(
             update, exchange_order_id, client_id, holder.request, exchange_name
         )
@@ -3930,18 +4068,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 cancel.exchange_order_id, cancel.client_order_id
             )
             holder = self.pending_orders.get(client_id)
+            retired = holder is None and client_id in self._retired_pending
+            if retired:
+                holder = self._retired_pending[client_id]
             async with holder.fill_lock if holder is not None else nullcontext():
                 reported = getattr(result, "filled", None)
-                current = self.pending_orders.get(client_id)
-                if current is not None and current is not holder:
-                    return
-                if (
-                    holder is not None
-                    and current is None
-                    and not self._resume_terminal_increase(
-                        holder, cancel.exchange_order_id, reported
-                    )
-                ):
+                proceed, holder = self._confirmed_cancel_holder(
+                    holder, client_id, cancel.exchange_order_id, reported, retired=retired
+                )
+                if not proceed:
                     return
                 await self._apply_confirmed_cancel(cancel, holder, exchange_name, reported)
             logger.info(
@@ -3976,10 +4111,45 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._finalize_successful_cancel(cancel, exchange_name, holder, quantity)
         await self._publish_confirmed_cancel(cancel, holder, quantity)
 
+    def _confirmed_cancel_holder(
+        self,
+        holder: PendingOrderState | None,
+        client_id: str,
+        venue_id: str,
+        reported: float | None,
+        *,
+        retired: bool,
+    ) -> tuple[bool, PendingOrderState | None]:
+        """Choose the tracked state for a confirmed cancel once its lock is held.
+
+        A successor keeps its own route. A failed recovery registration is
+        recorded and published without tracking: the recovery retry reads
+        that durable terminal and rebuilds the route. A stronger quantity
+        restores the original holder, including one retired before the REST
+        result arrived, so its trailing fill is booked. A covered result for
+        a retired holder keeps the untracked confirmation path.
+
+        Returns:
+            Whether to apply the confirmation, and the holder to apply it to.
+        """
+        current = self.pending_orders.get(client_id)
+        if current is not None and current is not holder:
+            return False, None
+        if holder is None or current is holder:
+            return True, holder
+        if holder.recovery_failed:
+            return True, None
+        if self._resume_terminal_increase(holder, venue_id, reported):
+            return True, holder
+        return retired, None
+
     def _resume_terminal_increase(
         self, holder: PendingOrderState, venue_id: str, reported: float | None
     ) -> bool:
         """Restore the locked route for a stronger terminal queued before cleanup.
+
+        A holder whose recovery registration failed is never restored. Its
+        partial replay is not a state a retry can continue from.
 
         Returns:
             Whether the original confirmation handler should process this increase.
@@ -3988,7 +4158,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if holder.stream_terminal_pending is None and holder.confirmed_requested_cancel is None:
             known = holder.last_seen_cum_qty
         if (
-            holder.request.mode != ExecutionModeEnum.LIVE
+            holder.recovery_failed
+            or holder.request.mode != ExecutionModeEnum.LIVE
             or holder.oneshot
             or not is_positive_finite(reported)
             or covers_fill_quantity(known, reported)
@@ -3996,6 +4167,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return False
         client_id = holder.request.client_order_id
         venue_id = holder.exchange_order_id or venue_id
+        self._retired_pending.pop(client_id, None)
         self.pending_orders[client_id] = holder
         self.client_by_exchange[venue_id] = client_id
         holder.terminal_recheck = (
@@ -4009,7 +4181,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _reopen_terminal_gap(
         self, pending: PendingOrderState, exchange: OrderExchange
     ) -> None:
-        """Restore durable recovery for a projected order with a newly discovered gap."""
+        """Restore durable recovery for a projected order with a newly discovered gap.
+
+        The row goes back to OPEN rather than to a new non-OPEN state. OPEN
+        is the state a row holds through every first terminal gap until its
+        fill is booked, so this adds no state that readers do not already
+        handle. Startup recovery here and in the trader selects active rows
+        and restores the hold from the durable terminal. One-shot evidence
+        never sees this row because one-shot orders do not retain a gap.
+        Order caps are per-order quantity limits and do not count open rows.
+        Wallet inventory checks see a working order, which holds them back.
+        The API and UI show an order whose fills are still being booked. A
+        cancel sent for it is confirmed by the venue and merged as a REST
+        result. A separate status would need a migration and would also have
+        to be added to every active-row reader to keep recovery working.
+        """
         if not isinstance(pending.terminal_row_projection, ExchangeOrderStatusEnum):
             return
         await self._project_terminal_order_row(
@@ -4316,7 +4502,26 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
         self._unrecorded_order_terminal_dropped_cids.discard(client_order_id)
         self._requested_cancel_terminal_held_cids.discard(client_order_id)
+        if pending is not None:
+            self._retire_pending(pending)
         return pending
+
+    def _retire_pending(self, pending: PendingOrderState) -> None:
+        """Remember a closed live terminal so a stronger REST result can resume it.
+
+        A cancel request can still be waiting on the venue when the stream
+        terminal and its fill close the order. Only the most recent holders
+        are kept, which bounds memory to ``_RETIRED_PENDING_MAX`` entries.
+        """
+        if pending.request.mode != ExecutionModeEnum.LIVE or (
+            pending.stream_terminal_pending is None and pending.confirmed_requested_cancel is None
+        ):
+            return
+        client_id = pending.request.client_order_id
+        self._retired_pending.pop(client_id, None)
+        self._retired_pending[client_id] = pending
+        while len(self._retired_pending) > _RETIRED_PENDING_MAX:
+            self._retired_pending.popitem(last=False)
 
     def _record_unrecorded_order_terminal_drop(
         self,
@@ -6868,6 +7073,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self, client: ExchangeClientBase, exchange_name: OrderExchange
     ) -> None:
         """Reconcile open and disappeared orders independently of wallet evidence."""
+        await self._retry_failed_spot_recoveries(exchange_name)
         await self._retry_pending_reconciliation_work()
 
         pending_at_snapshot = set(self.pending_orders)
@@ -8765,7 +8971,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             fallback_instrument = pending.request.instrument or ""
         quantity = await self._terminal_reported_fill(pending, exchange_name, execution.cum_qty)
         if pending is not None:
-            execution = pending.remember_terminal(execution)
+            execution = pending.remember_terminal(
+                execution, private_stream=self.PRIVATE_TERMINAL_STREAM
+            )
         params: RecordVenueEventParams = {
             "event_type": "order_terminal",
             "exchange_name": exchange_name,
@@ -9917,6 +10125,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         parked = self._parked_ambiguous_order_count()
         if parked:
             reasons.append(f"parked ambiguous orders: {parked}")
+        reasons.extend(self._recovery_warning_reasons())
+        return reasons
+
+    def _recovery_warning_reasons(self) -> list[str]:
+        """Report startup recovery that is still retrying or needs operator review."""
+        reasons: list[str] = []
+        retrying = len(self._spot_restore_ids) + len(self._native_restore_ids or ())
+        if retrying:
+            reasons.append(f"order recovery retries pending: {retrying}")
+        if self._terminal_recovery_review:
+            reasons.append(f"order recovery needs review: {len(self._terminal_recovery_review)}")
         return reasons
 
     def _parked_ambiguous_order_count(self) -> int:

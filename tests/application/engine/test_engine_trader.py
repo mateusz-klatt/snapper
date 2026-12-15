@@ -7380,3 +7380,36 @@ def test_review_release_preserves_budget_for_late_report(
     now = 520.0
     engine._check_in_flight_timeout()
     assert not engine.order_in_flight
+
+
+@pytest.mark.parametrize("reported", [0.25, 0.5])
+def test_trader_restart_after_release_rearms_one_bounded_window(
+    monkeypatch: pytest.MonkeyPatch, reported: float
+) -> None:
+    """Re-arm a released terminal only for what a restart cannot prove booked.
+
+    Given: A quarter unit that booked and was released before a trader restart,
+    When: The restarted engine restores the booked quantity and the durable terminal,
+    Then: A covered report gets one review and a larger one waits at most one full window.
+    """
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    before = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    assert before.hold_terminal_fill("order-123", 0.25)
+    assert before.apply_fill(_make_fill(last_size=0.25, size=0.25, status="partial"))
+    now = 160.0
+    before._check_in_flight_timeout()
+    assert not before.order_in_flight
+    restarted = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    restarted.booked_by_order["order-123"] = before.booked_by_order["order-123"]
+    now = 1000.0
+    assert restarted.hold_terminal_fill("order-123", reported)
+    gap = reported > 0.25
+    assert restarted.pending_intents["order-123"].review_until == (None if gap else 1060.0)
+    now = 1419.0
+    restarted._check_in_flight_timeout()
+    assert restarted.order_in_flight is gap
+    now = 1420.0
+    restarted._check_in_flight_timeout()
+    assert not restarted.order_in_flight
+    assert not restarted.hold_terminal_fill("order-123", 0.75)

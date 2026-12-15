@@ -1505,17 +1505,24 @@ reconciliation retries locally retained cancel confirmations and stream
 terminals whose evidence was recorded. On startup, before the private
 stream starts, it restores confirmed terminals from durable events.
 Recovery accepts both core stop types (`stop`, `stop_limit`) and their
-legacy venue spellings (`stop-loss`, `stop-loss-limit`). For a recognized
-venue type without a core equivalent, the executor preserves the venue
-type on the terminal and logs a warning. Only the internal request uses a
-`market` placeholder. Recovery never submits this request to the venue.
-A malformed terminal is logged separately so the remaining orders can recover.
-If the startup query fails, Futures retries it on the next inventory cycle.
-After a successful query, only failed startup identities still present in
-the latest active rows qualify for another attempt. The executor holds the
-order's fill lock across replay and terminal handling. A failed replay
-removes its own registration. A settled order leaves the retry set.
-Inventory absence alone cannot establish terminal status.
+legacy venue spellings (`stop-loss`, `stop-loss-limit`). A venue type
+without a core equivalent, or an unknown side, fails closed: the order is
+not rebuilt, the executor logs one CRITICAL naming it, and the heartbeat
+reports `order recovery needs review` until the executor restarts. Such an
+order is never retried, so reconcile its fills and position manually.
+Other failures are retried on the next reconciliation or inventory cycle,
+on spot and Futures alike. The first failure logs a traceback and later
+ones a single warning, and the heartbeat reports
+`order recovery retries pending`. If the startup query fails, Futures
+retries it on the next inventory cycle. After a successful query, only
+failed startup identities still present in the latest active rows qualify
+for another attempt. The executor holds the order's fill lock across replay
+and terminal handling. A failed replay removes its own registration and
+forgets the exec ids it marked as seen, so the retry republishes them under
+their original ids. A cancel result waiting on that lock is recorded and
+published without tracking, and the retry reads it back. A settled order
+leaves the retry set. Inventory absence alone cannot establish terminal
+status.
 The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
@@ -1553,7 +1560,8 @@ Unless a requested cancel and a private stream terminal have both arrived,
 the executor keeps the order active for review for 60 seconds after the
 reported amount is booked. For a zero, missing or already booked quantity
 the review starts at confirmation. Neither a REST poll nor a durable replay
-counts as private stream confirmation. Polls still try to recover missing
+counts as private stream confirmation, and neither does a cancellation
+frame from a polling venue such as Walutomat. Polls still try to recover missing
 trades, but only a higher cumulative warrants another terminal report.
 Reconciliation reads the venue order during review and checks it before
 closing the row, even if its first poll comes after the interval. This
@@ -1576,7 +1584,12 @@ missing delta. The updated row keeps its terminal status. A higher
 terminal quantity waiting on the same lock restores the route, reopens
 the row for any missing fill and publishes the new target. If the budget
 has expired, the executor makes one final venue read on reconciliation
-without restarting the trader's guard.
+without restarting the trader's guard. The executor also keeps the 256
+most recently closed live terminals. A REST cancel result that arrives
+after cleanup and reports a higher quantity restores that route the same
+way, so its trailing fill is booked instead of being dropped as an orphan.
+The reopened row is `OPEN`, the same state it holds through any first
+terminal gap, so recovery in both processes picks it up again.
 Both handlers discard stale work if another order has taken the client ID.
 
 An untracked cancel or an id-less fill discarded as a duplicate can leave
