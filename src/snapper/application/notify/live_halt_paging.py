@@ -28,7 +28,9 @@ from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import BlockedLiveOrder
 from snapper.data.live_halt_store import LatchedEpisode
+from snapper.data.live_halt_store import blocked_live_orders
 from snapper.data.live_halt_store import latched_episodes
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -117,6 +119,54 @@ def build_live_halt_alert_row(
             **details,
         },
         dedup_key=_dedup_key(episode, follow_up=follow_up),
+        thread_key=f"snapper.live_halt.{episode.episode_id}",
+        source_topic=None,
+    )
+
+
+def build_blocked_order_alert_row(
+    episode: LatchedEpisode,
+    order: BlockedLiveOrder,
+    user_public_id: str,
+    operator_public_id: str | None,
+) -> AlertEventInsertRow:
+    """Build the safety-critical page for an ended order that holds back exits.
+
+    Args:
+        episode: The active latched episode.
+        order: The blocked order.
+        user_public_id: Recipient.
+        operator_public_id: Owning operator of the recipient, when known.
+
+    Returns:
+        The alert row for the normal persistence and delivery path.
+    """
+    market = f"{order.exchange} {order.instrument}"
+    return AlertEventInsertRow(
+        user_public_id=user_public_id,
+        operator_public_id=operator_public_id,
+        wallet_public_id=None,
+        alert_type=LIVE_HALT_ALERT_TYPE,
+        priority="high",
+        is_safety_critical=True,
+        title="Live halt exits held back",
+        body=(
+            f"Order {order.client_order_id} on {market} still claims {order.claim} of the "
+            f"position: {order.reason}. Exits on {market} larger than the rest are refused "
+            "until its evidence is reconciled."
+        ),
+        payload={
+            "episode_id": episode.episode_id,
+            "latched_at": episode.latched_at.isoformat(),
+            "exchange": order.exchange,
+            "instrument": order.instrument,
+            "client_order_id": order.client_order_id,
+            "live_wallet_public_id": order.wallet_public_id,
+            "blocked_reason": order.reason,
+            "claim": str(order.claim),
+            "body_suppressed": False,
+        },
+        dedup_key=f"live_halt.{episode.episode_id}.blocked.{order.client_order_id}",
         thread_key=f"snapper.live_halt.{episode.episode_id}",
         source_topic=None,
     )
@@ -272,6 +322,19 @@ class LiveHaltPagingScanner:
         if recipients:
             for episode in episodes:
                 await self._page_protection(episode, recipients, reference)
+            active = [episode for episode in episodes if episode.active]
+            if active:
+                await self._page_blocked(active[-1], recipients, reference)
+
+    async def _page_blocked(
+        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
+    ) -> None:
+        """Page once per ended order whose missing evidence holds back exits under the latch."""
+        async with self._repo.session() as session:
+            blocked = await blocked_live_orders(session)
+        for order in blocked:
+            for user, operator in sorted(recipients.items()):
+                await self._page(build_blocked_order_alert_row(episode, order, user, operator), now)
 
     async def _page_protection(
         self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime

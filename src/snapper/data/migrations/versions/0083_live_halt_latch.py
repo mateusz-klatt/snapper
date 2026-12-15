@@ -124,8 +124,14 @@ def _create_scan_indexes() -> None:
         return
     with op.get_context().autocommit_block(), _bounded_ddl():
         for name, table, columns, where in _scan_indexes(postgres=True):
-            if _index_state(name) == "invalid":
-                op.drop_index(name, table_name=table, postgresql_concurrently=True, if_exists=True)
+            if _index_state(name, table) == "invalid":
+                op.drop_index(
+                    name,
+                    table_name=table,
+                    schema=_table_schema(table),
+                    postgresql_concurrently=True,
+                    if_exists=True,
+                )
             op.create_index(
                 name,
                 table,
@@ -134,20 +140,43 @@ def _create_scan_indexes() -> None:
                 postgresql_concurrently=True,
                 if_not_exists=True,
             )
-            if _index_state(name) != "valid":
+            if _index_state(name, table) != "valid":
                 raise RuntimeError(f"Index {name} is not valid after its concurrent build")
 
 
-def _index_state(name: str) -> str:
-    """Tell whether a PostgreSQL index is missing, valid, or left INVALID by a failed build."""
+def _index_state(name: str, table: str) -> str:
+    """Tell whether a PostgreSQL index is missing, usable, or left broken by a failed build.
+
+    The index is found through the table it belongs to, in that table's
+    schema, so an index of the same name elsewhere on the search path never
+    answers. It is usable only when it is valid, ready and live.
+    """
     state = op.get_bind().scalar(
         sa.text(
-            "SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END "
-            "FROM pg_index WHERE indexrelid = to_regclass(:name)"
+            "SELECT CASE WHEN i.indisvalid AND i.indisready AND i.indislive "
+            "THEN 'valid' ELSE 'invalid' END "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_class t ON t.oid = i.indrelid "
+            "WHERE i.indrelid = to_regclass(:table) "
+            "AND c.relname = :name AND c.relnamespace = t.relnamespace"
         ),
-        {"name": name},
+        {"name": name, "table": table},
     )
     return "missing" if state is None else str(state)
+
+
+def _table_schema(table: str) -> str | None:
+    """Name the schema of the table the search path resolves, where its indexes live."""
+    schema = op.get_bind().scalar(
+        sa.text(
+            "SELECT n.nspname FROM pg_class t "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE t.oid = to_regclass(:table)"
+        ),
+        {"table": table},
+    )
+    return None if schema is None else str(schema)
 
 
 def _drop_scan_indexes() -> None:
@@ -164,7 +193,13 @@ def _drop_scan_indexes() -> None:
         return
     with op.get_context().autocommit_block(), _bounded_ddl():
         for name, table, _, _ in _scan_indexes(postgres):
-            op.drop_index(name, table_name=table, postgresql_concurrently=True, if_exists=True)
+            op.drop_index(
+                name,
+                table_name=table,
+                schema=_table_schema(table),
+                postgresql_concurrently=True,
+                if_exists=True,
+            )
 
 
 @contextmanager

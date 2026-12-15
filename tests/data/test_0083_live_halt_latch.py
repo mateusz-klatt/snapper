@@ -134,6 +134,8 @@ def _postgres_migration(
         """Answer the validity probe from the scripted states, else a present setting."""
         if parameters is None:
             return 1
+        if "name" not in parameters:
+            return "public"
         name = parameters["name"]
         queue = answers.setdefault(name, ["missing", "valid"])
         state = queue.pop(0) if len(queue) > 1 else queue[0]
@@ -169,7 +171,7 @@ _BOUNDS = ["SET lock_timeout = '5s'", "SET statement_timeout = '15min'"]
 _RESETS = ["RESET statement_timeout", "RESET lock_timeout"]
 _SCAN_INDEXES = (("ix_control_client_message", "control"), (_SIBLING_INDEX, _SIBLING_TABLE))
 _CREATE = "['if_not_exists', 'postgresql_concurrently', 'postgresql_where']"
-_DROP = "['if_exists', 'postgresql_concurrently', 'table_name']"
+_DROP = "['if_exists', 'postgresql_concurrently', 'schema', 'table_name']"
 _LATCH_LOCK = [
     "SET LOCAL lock_timeout = '5s'",
     "LOCK TABLE live_halt_latches IN ACCESS EXCLUSIVE MODE",
@@ -505,6 +507,68 @@ async def test_postgres_upgrade_replaces_an_invalid_index() -> None:
     finally:
         async with engine.begin() as cleanup:
             await cleanup.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not os.environ.get("PNL_TEST_POSTGRES_URL"), reason="requires scratch PostgreSQL"
+)
+async def test_postgres_upgrade_ignores_a_same_named_index_of_another_schema() -> None:
+    """Probe and rebuild only the index that belongs to the migrated table.
+
+    Given: A schema first on the search path whose unrelated table has an
+        INVALID index named like the control scan index, and the migrated
+        tables in the next schema.
+    When: The upgrade builds the scan indexes.
+    Then: Both scan indexes are valid on the migrated tables, and the other
+        schema's index is left as it was.
+    """
+    engine = create_async_engine(os.environ["PNL_TEST_POSTGRES_URL"])
+    app, shadow = f"halt_{uuid7().hex}", f"shadow_{uuid7().hex}"
+    decoy = "ix_control_client_message"
+    owner = (
+        "SELECT n.nspname, i.indisvalid FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relname = :name AND n.nspname IN (:app, :shadow)"
+    )
+    try:
+        async with engine.begin() as setup:
+            for schema in (app, shadow):
+                await setup.execute(text(f"CREATE SCHEMA {schema}"))
+            for table in ("control", _SIBLING_TABLE):
+                await setup.execute(
+                    text(f"CREATE TABLE {app}.{table} (LIKE public.{table} INCLUDING DEFAULTS)")
+                )
+            await setup.execute(text(f"CREATE TABLE {shadow}.decoy (id integer)"))
+            await setup.execute(text(f"CREATE INDEX {decoy} ON {shadow}.decoy (id)"))
+            await setup.execute(
+                text(
+                    "UPDATE pg_index SET indisvalid = false "
+                    f"WHERE indexrelid = '{shadow}.{decoy}'::regclass"
+                )
+            )
+        async with engine.connect() as migrator:
+            await migrator.execute(text(f"SET search_path TO {shadow}, {app}"))
+            await migrator.commit()
+            await migrator.run_sync(_create_in_migration_transaction)
+            await migrator.commit()
+            found = {
+                name: sorted(
+                    (str(schema), bool(valid))
+                    for schema, valid in await migrator.execute(
+                        text(owner), {"name": name, "app": app, "shadow": shadow}
+                    )
+                )
+                for name, _ in _SCAN_INDEXES
+            }
+        assert found[decoy] == sorted([(app, True), (shadow, False)])
+        assert found[_SIBLING_INDEX] == [(app, True)]
+    finally:
+        async with engine.begin() as cleanup:
+            for schema in (app, shadow):
+                await cleanup.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await engine.dispose()
 
 

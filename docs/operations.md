@@ -1773,15 +1773,36 @@ credited nor reserved. With a long of 1.0 and a sale of 0.6 that has filled
 An ended sibling claims nothing once a durable `order_terminal` event or a
 filled `fill_observed` event states its cumulative executed quantity and the
 booked fills reach it. Without that total it may still have executed its whole
-quantity, so it keeps the rest of its claim for as long as no event states
-one. It never expires: once the order is older than the 15 minute settlement
-window, every check logs an error until an event states the total.
+quantity, so it keeps the rest of its claim. Two kinds of settled evidence end
+it without a stated total:
+
+- its wallet reservation settled or closed against agreeing account snapshots,
+    and the identified fills match the executed quantity Kraken reported for it
+- it was refused after a submit with an unknown outcome, the executor then
+    recorded `order_rejected` because Kraken twice did not know the order, and
+    no other venue event exists for it
+
+A fill row that shows more than the stated total, with or without an id,
+contradicts it. The total is then ignored and the sibling keeps its whole
+quantity. Kraken states a cancel that executed nothing with a zero
+cumulative, and that zero is kept as a stated total.
 
 Only a fill with an execution or trade id reduces a claim, and a redelivered
 row with an id already seen counts once. A fill without an id cannot be told
-apart from a redelivery: it never reduces a claim and is logged as a warning.
-A position that such a fill helps explain proves no reduction, so exits on it
-wait as `live_halt_reduction_unproven`.
+apart from a redelivery, so it never reduces a claim. In the position, only
+the part such a fill may have overstated stays unproven: an id-less fill that
+grew the position, or an id-less fill that shrank it but that the trader
+merged as a repeat of an earlier one. With a long of 1.5, built from an identified buy of 1 and an
+id-less buy of 0.5, a stop of 1.0 passes and one of 1.01 waits as
+`live_halt_reduction_unproven`. No such fill blocks the whole market.
+
+Every check logs an error for each ended order whose claim cannot shrink, with
+the reason: `fill without an id`, `fill above the stated total` or `no stated
+executed total`. While the latch is set, the notification scan also pages
+every recipient at once, as a safety-critical `live_halt_latched` alert that
+names the venue, the market, the client order id, the reason and the claimed
+quantity. Each order is paged once per episode. See
+[Exits held back by missing evidence](#exits-held-back-by-missing-evidence).
 
 A future fee ends at the venue. Kraken cannot sell more cash than the account
 holds, and it clamps a `reduce_only` order to the open position. Only gross
@@ -1795,7 +1816,7 @@ Trading mode still applies, and so do the caps as described under
 | ----------- | ------- | ----------------- |
 | `live_halt_unfenced_venue` | The venue cannot check the latch while claiming the send | refused |
 | `live_halt_latched` | The order does not only reduce a position | refused |
-| `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late | retried |
+| `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late, or an unsettled sibling still claims what the wallet holds | retried |
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
 
 An empty latch table reads as unavailable, never as released. Migration 0083
@@ -1810,13 +1831,39 @@ index on `control`. On PostgreSQL both are built `CONCURRENTLY` after the
 latch table change commits, with a 5 second lock timeout and a 15 minute
 statement timeout. An interrupted concurrent build can leave an INVALID index.
 Rerunning the upgrade drops such an index concurrently and builds it again,
-and the upgrade fails unless both indexes are valid afterwards.
+and the upgrade fails unless both indexes are valid afterwards. The check finds
+each index through its table, in that table's schema, and requires it to be
+valid, ready and live. An index of the same name in another schema on the
+search path is never probed or dropped.
 
 Downgrade first checks the release without a lock, then drops both indexes the
 same way, and only then locks the latch table, waiting at most 5 seconds,
 checks again and drops it. A timed out index drop leaves the latch and the revision in place, so the
 downgrade can simply be rerun. If a stop is set between the two checks, the
 downgrade is refused with the latch intact and only the two indexes gone.
+
+### Exits held back by missing evidence
+
+An ended order whose claim cannot shrink holds back only exits larger than the
+held position minus every remaining claim. Smaller exits still pass. The page
+and the error log name the order. Snapper has no command that repairs or
+overrides venue evidence, so the owner uses the existing tools:
+
+1. Compare the order at Kraken with the reason in the page.
+2. If Kraken reports an executed quantity that the order's identified fills
+    match, wait for wallet reconciliation. Once its reservation settles, two
+    agreeing snapshots after the settlement delay close it, and the claim ends
+    on its own. A reservation whose fills disagree with Kraken never closes
+    this way, and each pass logs `stays reserved` as an error.
+3. If the evidence stays contradictory or incomplete, close the rest of the
+    position by hand at Kraken. The latch keeps every new entry out meanwhile.
+4. Once the wallet is flat, follow [Releasing the latch](#releasing-the-latch).
+    An unresolved order there needs the documented
+    `"override_unresolved": true`, which the reset audit records.
+
+[`live-wallet-release`](cli.md#live-wallet-release) frees only the wallet
+reservation of an order Kraken cannot settle. It never ends a halt claim
+unless Kraken's reported execution matches the identified fills.
 
 ### Releasing the latch
 

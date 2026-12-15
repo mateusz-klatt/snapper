@@ -22,7 +22,13 @@ from sqlalchemy.exc import ArgumentError
 
 from snapper.data import live_halt_store
 from snapper.data.live_halt_store import SiblingScope
+from snapper.data.live_halt_store import blocked_live_orders
 from snapper.data.live_halt_store import committed_same_side_quantity
+from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
@@ -48,9 +54,21 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+_CLONED = (
+    TradeCommand.__tablename__,
+    VenueEvent.__tablename__,
+    Symbol.__tablename__,
+    Instrument.__tablename__,
+    InstrumentSpec.__tablename__,
+    LiveWalletReservation.__tablename__,
+    LiveWalletReservationFact.__tablename__,
+)
+"""The scanned tables, and the catalog and wallet facts the fold compares with."""
+
+
 @pytest.fixture
 async def postgres_repo() -> AsyncIterator[SQLAlchemyRepository]:
-    """Clone the migrated command and venue event tables into a private schema."""
+    """Clone the migrated tables the sibling scan reads into a private schema."""
     schema = f"halt_scan_{uuid4().hex}"
     url = make_url(_POSTGRES_URL).set(drivername="postgresql+asyncpg")
     repository = SQLAlchemyRepository(url.render_as_string(hide_password=False))
@@ -58,7 +76,7 @@ async def postgres_repo() -> AsyncIterator[SQLAlchemyRepository]:
     try:
         async with repository.engine.begin() as connection:
             await connection.execute(text(f"CREATE SCHEMA {schema}"))
-            for name in (TradeCommand.__tablename__, VenueEvent.__tablename__):
+            for name in _CLONED:
                 await connection.execute(
                     text(f"CREATE TABLE {schema}.{name} (LIKE public.{name} INCLUDING ALL)")
                 )
@@ -102,10 +120,12 @@ async def test_postgres_filters_settled_history_in_sql(
     folded: list[str] = []
     original = live_halt_store._unsettled_quantity
 
-    def spy(command: TradeCommand, events: Sequence[VenueEvent]) -> Decimal:
+    def spy(
+        command: TradeCommand, events: Sequence[VenueEvent], known: live_halt_store._KnownTotals
+    ) -> Decimal:
         """Record which command reached the Python fold."""
         folded.append(str(command.client_order_id))
-        return original(command, events)
+        return original(command, events, known)
 
     monkeypatch.setattr(live_halt_store, "_unsettled_quantity", spy)
     scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, consumed)
@@ -113,6 +133,63 @@ async def test_postgres_filters_settled_history_in_sql(
         claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
     assert sorted(set(folded)) == ["cancelled", "idless", "missing", "unknown"]
     assert claim == Decimal("1.65")
+
+
+@pytest.mark.parametrize(
+    ("facts", "claim"), [(("terminal", "settled", "closed"), "0"), ((), "0.7")]
+)
+async def test_postgres_closed_reservation_ends_a_cancel_without_a_total(
+    postgres_repo: SQLAlchemyRepository, facts: tuple[str, ...], claim: str
+) -> None:
+    """Let an exit pass beside a cancel that never stated its executed total.
+
+    Given: Production-like history on PostgreSQL: settled sales, a refused
+        submit, and a cancelled sale of one whose identified fill of 0.3 was
+        followed by a terminal event without a cumulative, as a disappeared
+        order leaves it, with or without its closed wallet reservation that
+        Kraken reported at 0.3.
+    When: The sibling scan and the blocked-order scan run.
+    Then: With the closed reservation the cancel claims nothing and is not
+        reported, so a stop for the whole position is not held back.
+        Without it, the unshown 0.7 stays claimed and is reported.
+    """
+    rows: list[TradeCommand | VenueEvent] = []
+    for index in range(5):
+        client_id = f"settled-{index}"
+        rows.append(halt_order(client_id, status="filled", quantity=0.25))
+        rows.append(halt_event(client_id, side="sell", size=0.25))
+        rows.append(halt_event(client_id, side="sell", event_type="order_terminal", total=0.25))
+    rows.append(halt_order("refused", status="rejected", quantity=0.5))
+    rows.append(halt_order("disappeared", status="cancelled", quantity=1))
+    rows.append(halt_event("disappeared", side="sell", size=0.3))
+    rows.append(halt_event("disappeared", side="sell", event_type="order_terminal"))
+    now = datetime.now(UTC)
+    async with postgres_repo.session() as session:
+        for row in rows:
+            session.add(row)
+            await session.flush()
+        session.add(
+            LiveWalletReservation(
+                wallet_id=HALT_WALLET, client_id="disappeared", intent={}, upper_eur="100"
+            )
+        )
+        for fact in facts:
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id="disappeared",
+                    fact=fact,
+                    recorded_at=now,
+                    detail={"filled": "0.3"} if fact == "terminal" else None,
+                )
+            )
+        consumed = max(row.id for row in rows if isinstance(row, VenueEvent))
+        await session.commit()
+    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, consumed)
+    async with postgres_repo.session() as session:
+        assert await committed_same_side_quantity(session, scope, now) == Decimal(claim)
+        blocked = await blocked_live_orders(session)
+    assert [order.client_order_id for order in blocked] == ([] if facts else ["disappeared"])
 
 
 def _literal(value: object) -> str:

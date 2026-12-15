@@ -7,6 +7,7 @@ from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 import ccxt
@@ -21,6 +22,7 @@ from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.application.trade.live_wallet_admission import wallet_limit_price
 from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderReport
@@ -28,6 +30,8 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.core.live_wallet_risk import ended_evidence
+from snapper.data.live_halt_store import ended_executions
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.repository import SQLAlchemyRepository
@@ -286,7 +290,7 @@ class KrakenWalletAdmission:
                                 store,
                                 send.client_id,
                                 send.terms,
-                                snapshot.evidence,
+                                snapshot,
                             )
                             await session.flush()
                         deadline = await self._claim_observed(store, send, snapshot)
@@ -353,7 +357,9 @@ class KrakenWalletAdmission:
 
         At most one filled reservation closes, the one Kraken reported first
         among those whose positions agree. The others need further pairs. An
-        order without a fill needs no pair and is not limited.
+        order without a fill needs no pair and is not limited. No reservation
+        closes while its durable fill events do not account for Kraken's
+        report, see :func:`_close_withheld`.
 
         Returns:
             Whether the snapshot closed a filled reservation and is spent.
@@ -371,6 +377,8 @@ class KrakenWalletAdmission:
             fact = reservation.next_fact(previous, snapshot, delay)
             closes_fill = fact == "closed" and reservation.settled
             if fact is None or (closes_fill and spent):
+                continue
+            if fact == "closed" and await _close_withheld(store, client_id, reservation):
                 continue
             spent = spent or closes_fill
             store.record_fact(client_id, fact, {"basis": "snapshot"})
@@ -453,6 +461,35 @@ class KrakenWalletAdmission:
                 await session.commit()
         except Exception as exc:
             logger.warning("Cannot close rejected live wallet order: {}", exc)
+
+
+async def _close_withheld(
+    store: LiveWalletStore, client_id: str, reservation: WalletReservation
+) -> bool:
+    """Keep a reservation open while its durable executions do not match Kraken's report.
+
+    Agreeing balances only show that the account stopped moving. A closed
+    reservation no longer claims anything, so it may close only once its
+    identified fills and any stated cumulative account for the executed
+    quantity Kraken reported.
+    """
+    terminal = reservation.terminal
+    assert terminal is not None, "only a reported reservation reaches its close"
+    ended = await ended_executions(store.session, store.wallet_id, [client_id])
+    execution = ended.get(client_id, OrderExecution(Decimal(0), None))
+    verdict = ended_evidence(terminal, execution)
+    if verdict == "accounted":
+        return False
+    logger.error(
+        "Live order {} stays reserved: Kraken reported {} executed, its events state {} "
+        "and its identified fills show {} ({})",
+        client_id,
+        terminal.filled,
+        execution.cumulative,
+        execution.executed,
+        verdict,
+    )
+    return True
 
 
 def _oldest_report_first(

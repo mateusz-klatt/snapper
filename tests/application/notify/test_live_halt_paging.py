@@ -28,8 +28,12 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
+from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
+from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_event
+from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import set_live_mode
 
 _USERS = {"user-a": "operator-a", "user-b": None}
@@ -385,3 +389,48 @@ async def test_loop_survives_a_failed_scan(
     await scanner.stop()
     await scanner.stop()
     assert scanner._loop_task is None
+
+
+async def test_ended_order_without_evidence_is_paged_at_once(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Page each order whose missing evidence holds back exits, as soon as the stop applies.
+
+    Given: A set latch, an ended sale whose only fill has no id, an ended
+        sale whose identified fill matches its stated total, and one whose
+        stated fill has not arrived yet.
+    When: The scanner runs twice.
+    Then: Every recipient gets one safety-critical page for the blocked sale,
+        naming its market, client id and reason. The settled sale is not
+        paged, and neither is the one whose evidence can still complete.
+    """
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    episode = await _latch(halt_repo)
+    await add_rows(
+        halt_repo,
+        halt_order("blocked", quantity=0.5, status="cancelled"),
+        halt_event("blocked", side="sell", size=0.5, exec_id=None),
+        halt_event("blocked", side="sell", event_type="order_terminal", total=0.5),
+        halt_order("settled", quantity=0.5, status="filled"),
+        halt_event("settled", side="sell", size=0.5, total=0.5),
+        halt_order("owed", quantity=0.5, status="cancelled"),
+        halt_event("owed", side="sell", event_type="order_terminal", total=0.5),
+    )
+    await scanner.run_once()
+    await scanner.run_once()
+    rows = [call.args[0] for call in emit.await_args_list]
+    blocked = [row for row in rows if row["dedup_key"] != f"live_halt.{episode}"]
+    assert [(r["user_public_id"], r["dedup_key"]) for r in blocked] == [
+        ("user-a", f"live_halt.{episode}.blocked.blocked"),
+        ("user-b", f"live_halt.{episode}.blocked.blocked"),
+    ]
+    payload = blocked[0]["payload"]
+    assert (payload["instrument"], payload["client_order_id"], payload["blocked_reason"]) == (
+        HALT_MARKET,
+        "blocked",
+        "fill without an id",
+    )
+    assert payload["claim"] == "0.5"
+    assert all(r["is_safety_critical"] is True and r["priority"] == "high" for r in blocked)
+    assert "kraken BTC-USD" in blocked[0]["body"]

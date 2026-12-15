@@ -24,6 +24,7 @@ refused.
 """
 
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN
 from decimal import Decimal
 from math import ulp
 from typing import Final
@@ -178,17 +179,60 @@ class OrderExecution:
         cumulative: The venue's cumulative executed quantity from a durable
             ``order_terminal`` event or a filled ``fill_observed`` event, or
             None when no such event states one.
+        floor: The least the venue must have executed by any fill row,
+            identified or not, including a cumulative it called partial. It
+            never reduces a claim. It only exposes a stated total that is
+            too low.
+        step: The venue's quantity step of the instrument, or None when the
+            catalog does not know it. Totals that float rows carry are
+            compared on this step, see :func:`on_step`.
     """
 
     executed: Decimal
     cumulative: Decimal | None
+    floor: Decimal = Decimal(0)
+    step: Decimal | None = None
+
+    @property
+    def contradicted(self) -> bool:
+        """Tell whether a fill row shows more than the stated cumulative.
+
+        Returns:
+            True when the stated cumulative is lower than the identified
+            executions or any fill row, on the instrument's step.
+        """
+        if self.cumulative is None:
+            return False
+        seen = on_step(max(self.executed, self.floor), self.step)
+        return bool(remaining_claim(seen, on_step(self.cumulative, self.step)))
+
+
+def on_step(quantity: Decimal, step: Decimal | None) -> Decimal:
+    """Round a quantity to the venue's quantity step, so float rows compare exactly.
+
+    A venue never executes a fraction of its step, so a total read from a
+    float column and the venue's own text agree once both sit on the step.
+    Without a known step the quantity stays exact, and a float error then
+    reads as a disagreement, which keeps the claim.
+
+    Args:
+        quantity: Exact or float-derived quantity.
+        step: The instrument's quantity step, or None.
+
+    Returns:
+        The quantity on the nearest step, or unchanged without one.
+    """
+    if step is None:
+        return quantity
+    return quantity.quantize(step, rounding=ROUND_HALF_EVEN)
 
 
 def ended_remainder(quantity: Decimal, execution: OrderExecution) -> Decimal:
     """Return what an ended order may still take from a position.
 
-    The venue's cumulative replaces the ordered quantity once it is durable.
-    Without it the whole ordered quantity may still have executed. Both the
+    The venue's cumulative replaces the ordered quantity once it is durable
+    and no fill row contradicts it. Otherwise the whole ordered quantity may
+    still have executed. Both the
     admission proof and the send boundary release an ended order only when
     this is zero with a stated cumulative.
 
@@ -199,7 +243,8 @@ def ended_remainder(quantity: Decimal, execution: OrderExecution) -> Decimal:
     Returns:
         The remaining claim, see :func:`remaining_claim`.
     """
-    total = quantity if execution.cumulative is None else execution.cumulative
+    stated = None if execution.contradicted else execution.cumulative
+    total = quantity if stated is None else stated
     return remaining_claim(total, execution.executed)
 
 

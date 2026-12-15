@@ -26,6 +26,7 @@ from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import marked_kraken_notional
 from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
@@ -127,7 +128,7 @@ def wallet_command_admission(
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
                 await reserve_wallet_order(
-                    repository, store, row["client_order_id"], terms, snapshot.evidence
+                    repository, store, row["client_order_id"], terms, snapshot
                 )
         except LiveSubmitRefusalError:
             raise
@@ -158,7 +159,7 @@ async def reserve_wallet_order(
     store: LiveWalletStore,
     client_id: str,
     terms: WalletOrderTerms,
-    evidence: WalletEvidence,
+    snapshot: WalletSnapshot,
 ) -> None:
     """Check and reserve an order without leaving the caller's wallet transaction.
 
@@ -173,7 +174,8 @@ async def reserve_wallet_order(
         store: Fenced wallet transaction.
         client_id: Client order ID that identifies the reservation.
         terms: Exact material to reserve.
-        evidence: Account quantities to check against.
+        snapshot: Account snapshot to check against. Its request time tells
+            which reported siblings it already includes.
     """
     reservations = await store.reservations()
     request = WalletSendRequest(client_id, terms)
@@ -181,7 +183,7 @@ async def reserve_wallet_order(
     intent = terms.document()
     if episode is not None:
         intent["halt_episode_id"] = episode
-    upper_eur = await _require_exposure(repository, store, request, evidence, reservations.values())
+    upper_eur = await _require_exposure(repository, store, request, snapshot, reservations.values())
     store.session.add(
         LiveWalletReservation(
             wallet_id=store.wallet_id,
@@ -206,7 +208,10 @@ async def claim_wallet_send(
     The claim stores the quantity that goes on the wire, so the reservation
     counts exactly what Kraken receives. A higher mark than at insert is fine
     while the recomputed total fits the cap. A cash sell and a reduce-only order
-    can only close something, so they must be covered in full.
+    can only close something, so they must be covered in full. Under the
+    latch, an exit that the held quantity covers but an unsettled sibling
+    still claims is deferred as an unproven reduction, which a protective
+    caller retries, instead of being refused.
 
     Args:
         repository: Market and instrument evidence for EUR valuation.
@@ -224,10 +229,15 @@ async def claim_wallet_send(
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
     others = reservations.values()
     closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
+    episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
     claims = await _exit_claims(store, snapshot, others)
     if closing and uncovered_quantity(snapshot.evidence, terms, claims):
-        raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
-    await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
+        held = not uncovered_quantity(snapshot.evidence, terms, [])
+        raise LiveSubmitRefusalError(
+            LIVE_HALT_REDUCTION_UNPROVEN
+            if episode is not None and held
+            else LIVE_WALLET_EXIT_NOT_COVERED
+        )
     await _require_exposure(repository, store, request, snapshot, others)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
@@ -244,7 +254,7 @@ async def claim_wallet_send(
 
 async def _exit_claims(
     store: LiveWalletStore,
-    account: WalletSnapshot | WalletEvidence,
+    snapshot: WalletSnapshot,
     reservations: Iterable[WalletReservation],
 ) -> list[WalletOrderTerms]:
     """Load the durable evidence of reported orders and build the coverage view.
@@ -255,11 +265,8 @@ async def _exit_claims(
     Fills still owed are a warning at first, because the terminal report often
     arrives before its fills. They become an error once the report is older
     than the settlement window, because the account snapshot may then reflect
-    fills that Snapper cannot attribute. Without a snapshot time, as at
-    reservation, an order that executed is never released.
+    fills that Snapper cannot attribute.
     """
-    snapshot = account if isinstance(account, WalletSnapshot) else None
-    evidence = account.evidence if isinstance(account, WalletSnapshot) else account
     others = list(reservations)
     reported = {item.client_id: item.terminal for item in others if item.terminal is not None}
     ended = await ended_executions(store.session, store.wallet_id, list(reported))
@@ -278,14 +285,14 @@ async def _exit_claims(
             execution.cumulative,
             execution.executed,
         )
-    return exit_claims(evidence, others, ended, None if snapshot is None else snapshot.requested_at)
+    return exit_claims(snapshot.evidence, others, ended, snapshot.requested_at)
 
 
 async def _require_exposure(
     repository: Repository,
     store: LiveWalletStore,
     request: WalletSendRequest,
-    account: WalletSnapshot | WalletEvidence,
+    snapshot: WalletSnapshot,
     reservations: Iterable[WalletReservation],
 ) -> Decimal:
     """Admit an exit covered by held inventory, or an order whose total fits the cap.
@@ -304,10 +311,10 @@ async def _require_exposure(
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
-    evidence = account.evidence if isinstance(account, WalletSnapshot) else account
+    evidence = snapshot.evidence
     others = list(reservations)
     counted = pending_quantities(evidence, others)
-    claims = await _exit_claims(store, account, others)
+    claims = await _exit_claims(store, snapshot, others)
     covered = not uncovered_quantity(evidence, terms, claims)
     upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
     if covered:

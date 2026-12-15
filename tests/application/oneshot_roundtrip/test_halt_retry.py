@@ -35,6 +35,8 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
@@ -158,6 +160,32 @@ async def _seed_sibling_sell(repo: SQLAlchemyRepository, client_id: str) -> None
         await session.commit()
 
 
+async def _cancel_sibling(repo: SQLAlchemyRepository, client_id: str) -> None:
+    """End the sibling sell as Kraken reports a cancel that executed nothing.
+
+    Its wallet reservation records the report of nothing executed and closes,
+    which proves the cancel's total although no venue event states it.
+    """
+    now = datetime.now(UTC)
+    async with repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.client_order_id == client_id)
+            .values(status="cancelled", timestamp=now - timedelta(hours=1))
+        )
+        session.add(
+            LiveWalletReservation(wallet_id=WALLET, client_id=client_id, intent={}, upper_eur="1")
+        )
+        await session.flush()
+        for fact, detail in (("terminal", {"filled": "0"}), ("closed", {"basis": "snapshot"})):
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=WALLET, client_id=client_id, fact=fact, recorded_at=now, detail=detail
+                )
+            )
+        await session.commit()
+
+
 @pytest.mark.asyncio
 async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforcer(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
@@ -167,7 +195,9 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
     Given: A proven one-shot long, a latched halt, and a working sibling sell
         that causes TradingCapsEnforcer to refuse with LIVE_HALT_REDUCTION_UNPROVEN.
     When: TradingEngineService executes the claimed sell, then retries when the
-        halt latch is unreadable, and finally executes after both clear.
+        halt latch is unreadable, and finally executes once the sibling's closed
+        wallet reservation proves its cancel executed nothing and the latch is
+        readable again.
     Then: Neither retryable refusal records an incident; each returns the journal
         to buy_filled so the next poll re-claims and submits the sell command.
     """
@@ -198,13 +228,7 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
     assert after_unproven.sell_signal_public_id is None
     assert after_unproven.outcome is None
 
-    async with repo.session() as session:
-        await session.execute(
-            update(TradeCommand)
-            .where(TradeCommand.client_order_id == "sibling-sell-1")
-            .values(status="cancelled", timestamp=datetime.now(UTC) - timedelta(hours=1))
-        )
-        await session.commit()
+    await _cancel_sibling(repo, "sibling-sell-1")
 
     sell_time_two = NOW + timedelta(seconds=7)
     monkeypatch.setattr(

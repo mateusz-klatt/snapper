@@ -34,6 +34,7 @@ from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import OrderExecution
+from snapper.core.live_halt_risk import on_step
 from snapper.core.live_halt_risk import remaining_claim
 
 LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
@@ -530,9 +531,10 @@ def exit_claims(
     remainder, see :func:`snapper.core.live_halt_risk.remaining_claim`, as the
     admission proof does. Open orders are read before positions, so the listed
     execution is already in the held quantity. A reservation that Kraken
-    reported ended claims nothing once :func:`ended_evidence` accounts for it.
-    Its executed part has then left the held quantity, so it is not counted
-    twice. Exposure still counts the whole reservation.
+    reported ended claims at most its reported execution once
+    :func:`ended_evidence` accounts for it, and nothing once that execution
+    has left the held quantity, so it is not counted twice. Exposure still
+    counts the whole reservation.
 
     Args:
         evidence: Current account snapshot.
@@ -544,9 +546,14 @@ def exit_claims(
         Terms resized to the quantity each order may still execute.
     """
     claims: list[WalletOrderTerms] = []
-    for terms, reservation in pending_quantities(evidence, reservations):
-        if reservation is not None and _released(reservation, ended, observed_at):
-            continue
+    for counted, reservation in pending_quantities(evidence, reservations):
+        terms = counted
+        if reservation is not None:
+            reported = _reported_claim(reservation, ended, observed_at)
+            if reported is not None and not reported:
+                continue
+            if reported is not None:
+                terms = replace(counted, quantity=min(counted.quantity, reported))
         listed = [
             order.filled for order in evidence.orders if reservation and reservation.holds(order)
         ]
@@ -560,7 +567,10 @@ def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
     """Compare Kraken's report of an ended order with its durable fill events.
 
     The expected total is the larger of the executed quantity Kraken reported
-    and any cumulative a durable event states. Only identified fills count.
+    and any cumulative a durable event states. Only identified fills account
+    for it, but any fill row that shows more than Kraken reported disagrees.
+    Every total is compared on the instrument's quantity step, see
+    :func:`snapper.core.live_halt_risk.on_step`.
 
     Args:
         terminal: Kraken's terminal report of the order.
@@ -568,37 +578,45 @@ def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
 
     Returns:
         ``accounted`` when both totals agree and the fills reach them,
-        ``disagrees`` when the stated cumulative or the fills exceed Kraken's
-        report, else ``missing``, while fills are still owed.
+        ``disagrees`` when the stated cumulative or any fill row exceeds
+        Kraken's report, else ``missing``, while fills are still owed.
     """
-    stated = terminal.filled if execution.cumulative is None else execution.cumulative
-    expected = max(terminal.filled, stated)
-    if stated != terminal.filled or remaining_claim(execution.executed, expected):
+    step = execution.step
+    reported = on_step(terminal.filled, step)
+    stated = reported if execution.cumulative is None else on_step(execution.cumulative, step)
+    expected = max(reported, stated)
+    seen = on_step(max(execution.executed, execution.floor), step)
+    if stated != reported or remaining_claim(seen, expected):
         return "disagrees"
-    return "missing" if remaining_claim(expected, execution.executed) else "accounted"
+    return (
+        "missing" if remaining_claim(expected, on_step(execution.executed, step)) else "accounted"
+    )
 
 
-def _released(
+def _reported_claim(
     reservation: WalletReservation,
     ended: Mapping[str, OrderExecution],
     observed_at: datetime | None,
-) -> bool:
-    """Return whether a reported order is proven to take nothing more from the snapshot.
+) -> Decimal | None:
+    """Return what a reported order may still take from the snapshot, once its events agree.
 
-    Its durable events must account for Kraken's report. An order that
-    executed nothing then takes nothing. Kraken's balances can trail its
-    executions, so an order that executed is released only once its
-    reservation is settled and the snapshot was requested after the report.
+    Its durable events must account for Kraken's report, otherwise the whole
+    reservation keeps its claim and this returns None. An order that executed
+    nothing then takes nothing. Kraken's balances can trail its executions,
+    so an order that executed claims what Kraken reported executed, and
+    nothing only once its reservation is settled and the snapshot was
+    requested after the report. It can never execute more than that.
     """
     terminal = reservation.terminal
     if terminal is None:
-        return False
+        return None
     execution = ended.get(reservation.client_id, OrderExecution(Decimal(0), None))
     if ended_evidence(terminal, execution) != "accounted":
-        return False
-    if not terminal.filled:
-        return True
-    return reservation.settled and observed_at is not None and observed_at > terminal.received_at
+        return None
+    trails = not (
+        reservation.settled and observed_at is not None and observed_at > terminal.received_at
+    )
+    return terminal.filled if terminal.filled and trails else Decimal(0)
 
 
 def uncovered_quantity(

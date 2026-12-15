@@ -699,10 +699,12 @@ async def test_settled_history_is_filtered_before_it_leaves_the_database(
     folded: list[str] = []
     original = live_halt_store._unsettled_quantity
 
-    def spy(command: TradeCommand, events: Sequence[VenueEvent]) -> Decimal:
+    def spy(
+        command: TradeCommand, events: Sequence[VenueEvent], known: live_halt_store._KnownTotals
+    ) -> Decimal:
         """Record which command reached the Python fold."""
         folded.append(str(command.client_order_id))
-        return original(command, events)
+        return original(command, events, known)
 
     monkeypatch.setattr(live_halt_store, "_unsettled_quantity", spy)
     assert await _refusal(halt_repo, replace(_SELL, quantity=0.85)) is None
@@ -786,13 +788,14 @@ async def test_id_less_fills_never_reduce_a_claim(
         fills of 0.5 that carry no id.
     When: The sibling scan runs.
     Then: Neither fill is merged with the other or subtracted, so the sale
-        claims all of its quantity, and the fills are reported.
+        claims all of its quantity. An ended sale is reported as an error at
+        once, a working one resolves itself.
     """
     first, second = (halt_event("sibling", side="sell", size=0.5, exec_id=None) for _ in "ab")
     await add_rows(halt_repo, halt_order("sibling", status=status), first, second)
-    claim, levels = await _claim_and_levels(halt_repo, second.id, "without an id")
+    claim, levels = await _claim_and_levels(halt_repo, second.id, "fill without an id")
     assert claim == Decimal(1)
-    assert levels == {"WARNING"}
+    assert levels == ({"ERROR"} if status == "filled" else set())
 
 
 async def test_id_less_fills_cannot_certify_an_oversell(halt_repo: SQLAlchemyRepository) -> None:
@@ -802,7 +805,8 @@ async def test_id_less_fills_cannot_certify_an_oversell(halt_repo: SQLAlchemyRep
         two genuine fills of 0.25 without an id, each paying 0.001 BTC. The
         trader merges them and projects 0.749, while 0.498 is held.
     When: A sale of 0.499 asks for admission and for the cap proof.
-    Then: Both refuse, because an id-less fill helps explain the position.
+    Then: Both refuse: the merged id-less fill may have been genuine, so its
+        0.251 is doubt on top of the sibling's open claim of 0.5.
     """
     await seed_position(halt_repo, 1)
     fills = [halt_event("sibling", side="sell", size=0.25, exec_id=None) for _ in "ab"]
@@ -832,8 +836,65 @@ async def test_unknown_terminal_total_never_expires(halt_repo: SQLAlchemyReposit
     sibling = halt_order("sibling", status="cancelled", age=timedelta(days=2))
     await add_rows(halt_repo, sibling, terminal)
     consumed = terminal.id
-    claim, levels = await _claim_and_levels(halt_repo, consumed, "without a stated executed total")
+    claim, levels = await _claim_and_levels(halt_repo, consumed, "no stated executed total")
     assert (claim, levels) == (Decimal(1), {"ERROR"})
     await stop(halt_repo)
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.0)) is None
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+async def test_id_less_fill_holds_back_only_its_own_part(
+    halt_repo: SQLAlchemyRepository, side: str
+) -> None:
+    """Refuse only the part of an exit that rests on an id-less fill.
+
+    Given: A long of 1.5 built from an identified buy of two, and either an
+        id-less buy of 0.5 on top of an identified buy of one, or an ended
+        sale of 0.5 whose only fill has no id.
+    When: Stops of the covered 1.0 and just above it arrive under the latch.
+    Then: The covered stop passes and only the larger one waits, so the
+        market is not blocked as a whole.
+    """
+    if side == "buy":
+        await seed_position(halt_repo, 1)
+        opening = halt_order("topup", side="buy", quantity=0.5, status="filled")
+        fill = halt_event("topup", side="buy", size=0.5, exec_id=None)
+    else:
+        await seed_position(halt_repo, 2)
+        opening = halt_order("ended", quantity=0.5, status="filled")
+        fill = halt_event("ended", side="sell", size=0.5, exec_id=None)
+    await add_rows(halt_repo, opening, fill)
+    await _project(halt_repo, 1.5, fill.id)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.0)) is None
+    assert await _proven(halt_repo, replace(_SELL, quantity=1.0))
+    assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+@pytest.mark.parametrize(
+    ("exec_id", "claim", "reason"),
+    [
+        (None, Decimal(1), "fill without an id"),
+        ("E1", Decimal("0.7"), "fill above the stated total"),
+    ],
+)
+async def test_fill_above_the_stated_total_keeps_the_whole_claim(
+    halt_repo: SQLAlchemyRepository, exec_id: str | None, claim: Decimal, reason: str
+) -> None:
+    """Distrust a stated total that a fill row contradicts.
+
+    Given: A long of two and a sale of one that Kraken reported cancelled with
+        nothing executed, while a partial fill row, with or without an id,
+        shows 0.3.
+    When: The sibling scan runs.
+    Then: The zero total is ignored, so the sale claims all of its quantity
+        that no identified fill shows, and the reason is reported as an error.
+    """
+    await seed_position(halt_repo, 2)
+    fill = halt_event("ended", side="sell", size=0.3, exec_id=exec_id, total=0.3)
+    fill.status = "partially_filled"
+    terminal = halt_event("ended", side="sell", event_type="order_terminal", total=0.0)
+    await add_rows(halt_repo, halt_order("ended", status="cancelled"), fill, terminal)
+    found = await _claim_and_levels(halt_repo, terminal.id, reason)
+    assert found == (claim, {"ERROR"})
