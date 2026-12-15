@@ -24,11 +24,11 @@ from snapper.data.models import OrderResolutionFact
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.order_resolution_admission import guard_row_for_command
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import VenueEvidence
 from snapper.data.order_resolution_store import assess_evidence
 from snapper.data.order_resolution_store import begin_guard_transaction
-from snapper.data.order_resolution_store import guard_row_for_command
 from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.order_resolution_store import quantities_match
@@ -297,9 +297,9 @@ async def test_never_dispatched_command_releases(repository: SQLAlchemyRepositor
     Then: only the never-dispatched command releases.
     """
     store = OrderResolutionStore(repository)
-    await repository.insert_trade_command(command_row("cid-1", "expired"))
-    await repository.insert_trade_command(command_row("cid-2", "expired"))
     async with repository.session() as session:
+        session.add_all([TradeCommand(**command_row(cid, "expired")) for cid in ("cid-1", "cid-2")])
+        await session.flush()
         await session.execute(
             update(TradeCommand)
             .where(TradeCommand.client_order_id == "cid-2")
@@ -317,18 +317,18 @@ async def test_never_dispatched_command_releases(repository: SQLAlchemyRepositor
 async def test_guard_commits_with_its_command(repository: SQLAlchemyRepository) -> None:
     """The guard row commits in the command's transaction, or neither does.
 
-    Given: a command inserted with a guard row, and a second insert of a
-        guard for the same order,
+    Given: a live command inserted through central admission, its guard
+        released by the owner, and a second insert of the same order,
     When: both inserts run,
-    Then: the first commits both rows and the failing second commits neither.
+    Then: the first commits both rows and the second, whose guard collides,
+        commits neither.
     """
-    await repository.insert_trade_command(
-        command_row("cid-1", "created"), resolution_guard=guard_row()
-    )
+    await repository.insert_trade_command(command_row("cid-1", "created"))
+    async with repository.session() as session:
+        await release_by_owner(session, await list_open_guards(session), ("op", "test"), NOW)
+        await session.commit()
     with pytest.raises(IntegrityError):
-        await repository.insert_trade_command(
-            command_row("cid-1", "created"), resolution_guard=guard_row()
-        )
+        await repository.insert_trade_command(command_row("cid-1", "created"))
     async with repository.session() as session:
         assert await session.scalar(select(func.count()).select_from(OrderResolutionGuard)) == 1
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 1

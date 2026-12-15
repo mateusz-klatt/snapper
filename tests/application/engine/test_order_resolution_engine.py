@@ -23,8 +23,10 @@ import pytest
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _command_insert_options
-from snapper.application.trade.order_resolution import REFUSAL_CODE
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.data.order_resolution_admission import REFUSAL_CODE
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -35,6 +37,7 @@ from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
+from tests.helpers.order_resolution import command_row
 from tests.helpers.order_resolution import guard_row
 
 
@@ -167,11 +170,12 @@ async def test_cancelled_alone_does_not_release_unresolved_order(
 async def test_exit_allowed_while_guarded_and_guards_itself(
     guard: OrderResolutionGuard,
 ) -> None:
-    """An exit is admitted while guarded, and its command commits with its own guard.
+    """An exit is admitted while guarded, and its command is mirrored as unresolved.
 
     Given: a booked long of 1.0 with an unresolved buy and a released gate,
     When: the strategy flattens,
-    Then: the sell is inserted with a guard row and is mirrored as unresolved.
+    Then: the sell is inserted through the repository, whose central admission
+        commits its guard row, and is mirrored as unresolved.
     """
     engine = live_engine(guard)
     engine.clear_pending_intent("cid-1")
@@ -181,9 +185,9 @@ async def test_exit_allowed_while_guarded_and_guards_itself(
     assert result == "cmd-live"
     call = inserts(engine).await_args
     assert call is not None
-    guard_insert = call.kwargs["resolution_guard"]
-    assert (guard_insert["side"], guard_insert["quantity"]) == ("sell", 1.0)
-    assert guard.is_unresolved(guard_insert["client_order_id"])
+    inserted = call.args[0]
+    assert (inserted["side"], inserted["quantity"]) == ("sell", 1.0)
+    assert guard.is_unresolved(inserted["client_order_id"])
 
 
 async def test_unguarded_engine_inserts_without_guard_row() -> None:
@@ -219,11 +223,12 @@ def test_oneshot_guard_is_mirrored(guard: OrderResolutionGuard) -> None:
 
 
 async def test_unguarded_live_engine_inserts_without_guard_row() -> None:
-    """A live engine without a coordinator guard admits and inserts as before.
+    """A live engine without a coordinator guard inserts and mirrors nothing.
 
     Given: a live engine with no guard attached,
     When: it adds exposure,
-    Then: the command is inserted without a guard row.
+    Then: the command is inserted with only its ownership and wallet admission;
+        the repository's central admission still applies.
     """
     socket = MagicMock()
     socket.tracker = SequenceTracker()
@@ -238,17 +243,17 @@ async def test_unguarded_live_engine_inserts_without_guard_row() -> None:
     wire_live_order_backend(engine)
     assert await engine.execute_desired_units(1.0, 100.0, policy=live_order_policy()) == "cmd-live"
     call = inserts(engine).await_args
-    assert call is not None and "resolution_guard" not in call.kwargs
+    assert call is not None and set(call.kwargs) == {"ownership", "wallet_admission"}
 
 
 def test_insert_options_pass_only_what_applies() -> None:
     """Optional insert arguments are passed only when present.
 
-    Given: no admission and no guard row,
+    Given: no wallet admission,
     When: the options are built,
     Then: they are empty.
     """
-    assert _command_insert_options(None, None) == {}
+    assert _command_insert_options(None) == {}
 
 
 async def test_oneshot_dispatch_guards_before_notifying_outbox(
@@ -305,3 +310,21 @@ async def test_terminal_fill_hold_expiry_with_unbooked_fill_keeps_refusing(
     assert engine.prepare_desired_units(1.5, 100.0, live_order_policy()) is None
     assert engine.last_sizing_refusal_reason == REFUSAL_CODE
     assert engine.prepare_desired_units(0.0, 100.0, live_order_policy()) is not None
+
+
+async def test_durable_refusal_maps_to_caps_violation(guard: OrderResolutionGuard) -> None:
+    """A refusal by the central admission surfaces as the order-resolution cap.
+
+    Given: a live engine whose repository refuses the command in its transaction,
+    When: the engine inserts the command,
+    Then: a caps violation with the order-resolution code is raised and the
+        refused order is not mirrored.
+    """
+    engine = live_engine(guard)
+    repository = engine._repository
+    assert repository is not None
+    inserts(engine).side_effect = OrderResolutionRefusalError("would add exposure")
+    with pytest.raises(CapsViolationError) as refused:
+        await engine._insert_owned_wallet_command(repository, command_row("cid-refused", "created"))
+    assert refused.value.cap_type == REFUSAL_CODE
+    assert not guard.is_unresolved("cid-refused")

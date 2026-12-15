@@ -27,6 +27,7 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
+from tests.helpers.order_resolution import skip_resolution_admission
 
 _ROW_SEQUENCE = count(1)
 
@@ -2563,7 +2564,7 @@ class TestOutboxFairScanCursor:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("with_foreign_cancel", [False, True])
     async def test_hydrated_older_cancel_is_reconsidered_during_resume(
-        self, tmp_path: Path, with_foreign_cancel: bool
+        self, tmp_path: Path, with_foreign_cancel: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A SQLite CAS can make an older cancel eligible behind a capped sweep.
 
@@ -2571,7 +2572,11 @@ class TestOutboxFairScanCursor:
         When: A normal poll advances, the cancels hydrate and wake the outbox,
         Then: The owned cancel gets a turn, foreign rows cannot hide it, and
             the ordinary cursor still advances. A restarted outbox reads the live head.
+
+        The seeded submits share one live scope, so the order-resolution
+        admission is turned off; it is covered by its own tests.
         """
+        skip_resolution_admission(monkeypatch)
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_late_cancel.db'}")
         await repo.create_all()
         try:
@@ -3113,6 +3118,7 @@ class TestOutboxFairScanCursor:
             SQLite, all 55 BTC submits remain created behind the failing head,
             and the BTC head retries once its backoff expires.
         """
+        skip_resolution_admission(monkeypatch)
         clock = _install_clock(monkeypatch, initial=0.0)
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_fair_scan.db'}")
         await repo.create_all()

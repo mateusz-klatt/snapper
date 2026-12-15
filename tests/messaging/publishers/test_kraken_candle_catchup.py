@@ -32,9 +32,9 @@ from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.models import ProcessRun
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository import where_current_revision
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder

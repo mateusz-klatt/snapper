@@ -318,7 +318,6 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Operator
 from snapper.data.models import Order
 from snapper.data.models import OrderBookedFill
-from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
@@ -361,7 +360,10 @@ from snapper.data.models import WalletCredential
 from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.models import WalletUserReadGrant
 from snapper.data.models import is_open_ended_version
+from snapper.data.models import where_current_revision
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
+from snapper.data.order_resolution_admission import admit_live_create
+from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
 from snapper.data.pnl_correction_state import IdAggregate
 from snapper.data.pnl_correction_state import PnlCorrectionChunk
@@ -497,7 +499,6 @@ from snapper.data.repository_types import NotificationDeviceRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
 from snapper.data.repository_types import OperatorRow
 from snapper.data.repository_types import OrderInsertRow
-from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionGroupFieldUpdate
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
@@ -1874,18 +1875,6 @@ def where_active(model: type[Any], at: datetime) -> tuple[Any, Any]:
         Tuple of two filter clauses: (timestamp <= t, known_to > t).
     """
     return model.timestamp <= at, model.known_to > at
-
-
-def where_current_revision(known_to: InstrumentedAttribute[datetime]) -> ColumnElement[bool]:
-    """Select the latest committed version regardless of wall-clock skew.
-
-    Args:
-        known_to: Temporal model column holding the exclusive version end.
-
-    Returns:
-        The sentinel predicate for the current version of a temporal row.
-    """
-    return known_to == KNOWN_TO_MAX
 
 
 _PNL_FX_MINUTE_BATCH: Final[int] = 400
@@ -8871,7 +8860,6 @@ class Repository(ABC):
         *,
         ownership: ShardOwnership | None = None,
         wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
-        resolution_guard: OrderResolutionGuardInsertRow | None = None,
     ) -> tuple[int, str]:
         """Insert a new trade command row.
 
@@ -8886,8 +8874,6 @@ class Repository(ABC):
                 filtering (outbox + coordinator) to route commands
                 to the owning coordinator.
             wallet_admission: Optional live reservation staged under the wallet fence.
-            resolution_guard: Optional order-resolution guard committed with the
-                command, so a live order never exists without its guard.
 
         Returns:
             Tuple of (id, public_id) for the new command.
@@ -8896,6 +8882,8 @@ class Repository(ABC):
             ShardOwnershipError: If ``ownership`` is not None and
                 ``row["shard_key"]`` is not owned by it.
             ValueError: If the wallet is absent, not a string, or blank.
+            OrderResolutionRefusalError: A live CREATE could add exposure while
+                its wallet and instrument have an unresolved order.
         """
         ...
 
@@ -27829,7 +27817,6 @@ class SQLAlchemyRepository(Repository):
         *,
         ownership: ShardOwnership | None = None,
         wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
-        resolution_guard: OrderResolutionGuardInsertRow | None = None,
     ) -> tuple[int, str]:
         """Insert a new trade command row and return (id, public_id).
 
@@ -27839,8 +27826,13 @@ class SQLAlchemyRepository(Repository):
         When ``ownership``
         is non-None, the row's ``shard_key`` MUST be owned by it or
         class:`ShardOwnershipError` is raised before the DB write.
-        A ``resolution_guard`` row commits in the same transaction as the
-        command, or neither commits.
+        A live CREATE passes the central order-resolution admission under the
+        wallet fence, and its guard row commits with the command or neither
+        commits (:func:`admit_live_create`).
+
+        Raises:
+            OrderResolutionRefusalError: A live CREATE could add exposure while
+                the wallet and instrument have an unresolved order.
         """
         if ownership is not None and not ownership.owns(row["shard_key"]):
             raise ShardOwnershipError(
@@ -27850,17 +27842,33 @@ class SQLAlchemyRepository(Repository):
             )
         _require_command_wallet(row)
         async with self.session() as s:
+            await self._begin_fenced_command_transaction(s, row, wallet_admission)
             if wallet_admission is not None:
-                await self._begin_execution_insert_transaction(s)
-                await self._acquire_execution_fence_lock(s, row["wallet_public_id"])
                 await wallet_admission(s)
+            await admit_live_create(s, row)
             cmd = TradeCommand(**row)
             s.add(cmd)
-            if resolution_guard is not None:
-                s.add(OrderResolutionGuard(**resolution_guard))
             await s.commit()
             await s.refresh(cmd)
             return (cmd.id, cmd.public_id)
+
+    async def _begin_fenced_command_transaction(
+        self,
+        s: AsyncSession,
+        row: TradeCommandInsertRow,
+        wallet_admission: Callable[[AsyncSession], Awaitable[None]] | None,
+    ) -> None:
+        """Open a command insert under the wallet fence when admission needs it.
+
+        A live CREATE and a wallet-admitted command take the execution
+        transaction discipline and the wallet's execution fence as their first
+        statements, so central admission reads guards that no concurrent
+        admission of the same wallet can change before this commit.
+        """
+        if wallet_admission is None and not is_live_create(row):
+            return
+        await self._begin_execution_insert_transaction(s)
+        await self._acquire_execution_fence_lock(s, row["wallet_public_id"])
 
     async def insert_paired_compensation_command(self, row: TradeCommandInsertRow) -> str | None:
         """Insert a paired-execution compensation command, idempotent on idempotency_key.
@@ -27892,6 +27900,8 @@ class SQLAlchemyRepository(Repository):
             )
         _require_command_wallet(row)
         async with self.session() as s:
+            await self._begin_fenced_command_transaction(s, row, None)
+            await admit_live_create(s, row)
             cmd = TradeCommand(**row)
             s.add(cmd)
             try:
@@ -27951,9 +27961,7 @@ class SQLAlchemyRepository(Repository):
             )
         _require_command_wallet(command_row)
         async with self.session() as s:
-            if wallet_admission is not None:
-                await self._begin_execution_insert_transaction(s)
-                await self._acquire_execution_fence_lock(s, command_row["wallet_public_id"])
+            await self._begin_fenced_command_transaction(s, command_row, wallet_admission)
             leg = (
                 (
                     await s.execute(
@@ -27991,6 +27999,7 @@ class SQLAlchemyRepository(Repository):
                     compensation_seq=new_compensation_seq,
                 )
             )
+            await admit_live_create(s, command_row)
             cmd = TradeCommand(**command_row)
             s.add(cmd)
             try:

@@ -114,6 +114,7 @@ from tests.helpers.kraken_account import KrakenAccount
 from tests.helpers.kraken_account import margin_position
 from tests.helpers.kraken_account import raw_order
 from tests.helpers.live_admission import admitting_caps_enforcer
+from tests.helpers.order_resolution import skip_resolution_admission
 
 _PAIR = "BTC-EUR"
 
@@ -258,10 +259,15 @@ class WalletCase:
 
 @pytest.fixture(autouse=True)
 def wallet_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the wallet modules one movable clock, reset for every test."""
+    """Give the wallet modules one movable clock, reset for every test.
+
+    The suite places several live orders on one wallet and instrument to cover
+    the wallet reservation, so the order-resolution admission is turned off.
+    """
     monkeypatch.setattr(_Clock, "offset", timedelta(0))
     for module in (live_wallet_admission, live_wallet_reconciliation, live_wallet_store):
         monkeypatch.setattr(module, "datetime", _Clock)
+    skip_resolution_admission(monkeypatch)
 
 
 @pytest.fixture

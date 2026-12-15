@@ -42,6 +42,7 @@ from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.repository import Repository
 from snapper.data.repository_types import TradeCommandInsertRow
 
@@ -78,14 +79,16 @@ async def insert_wallet_admitted_command(
         Physical and public command identities for the committed order.
     """
     admission = wallet_command_admission(repository, row)
-    if admission is None:
-        return await repository.insert_trade_command(row, ownership=None)
     try:
+        if admission is None:
+            return await repository.insert_trade_command(row, ownership=None)
         return await repository.insert_trade_command(
             row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
         raise CapsViolationError(exc.refusal_reason) from exc
+    except OrderResolutionRefusalError as exc:
+        raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
 
 
 def wallet_command_admission(

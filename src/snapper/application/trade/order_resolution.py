@@ -38,7 +38,7 @@ from loguru import logger
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import HealthStatusEnum
-from snapper.core.types import TradeSideEnum
+from snapper.data.order_resolution_admission import exposure_refusal
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -48,8 +48,6 @@ from snapper.data.repository_types import OrderResolutionGuardInsertRow
 WARNING_AFTER: Final = timedelta(minutes=2)
 ERROR_AFTER: Final = timedelta(minutes=15)
 SWEEP_SECONDS: Final = 15.0
-REFUSAL_CODE: Final = "order-resolution-pending"
-_REDUCTION_TOLERANCE: Final = 1e-9
 _MAX_HEALTH_IDS: Final = 10
 
 GuardScope = tuple[str, str, str]
@@ -209,19 +207,10 @@ class OrderResolutionGuard:
         Returns:
             None when the order is admitted, otherwise a refusal detail.
         """
-        guarded = [order for order in self._orders.values() if order.scope == scope]
-        if not guarded or reduce_only:
-            return None
-        direction = 1.0 if side == TradeSideEnum.BUY else -1.0
-        if position_qty * direction >= 0.0:
-            return f"{len(guarded)} unresolved order(s); the order would add exposure"
-        pending = sum(order.unbooked for order in guarded if order.side == side)
-        if quantity + pending <= abs(position_qty) * (1.0 + _REDUCTION_TOLERANCE):
-            return None
-        return (
-            f"{len(guarded)} unresolved order(s); size {quantity} plus unbooked {pending} "
-            f"exceeds the booked position {abs(position_qty)}"
-        )
+        pending = [
+            (order.side, order.unbooked) for order in self._orders.values() if order.scope == scope
+        ]
+        return exposure_refusal(pending, side, quantity, position_qty, reduce_only=reduce_only)
 
     def track(self, row: OrderResolutionGuardInsertRow) -> None:
         """Mirror a guard whose row committed with the order's command.

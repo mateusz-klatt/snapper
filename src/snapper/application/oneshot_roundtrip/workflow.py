@@ -82,13 +82,13 @@ from snapper.core.types import OrderCommandEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import OneshotRoundtripJournal
-from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
-from snapper.data.order_resolution_store import guard_row_for_command
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import oneshot_leg_fill_events
@@ -1361,12 +1361,15 @@ async def _insert_admitted_command(
         await repository._acquire_execution_fence_lock(session, row.wallet_public_id)
         async with session.begin_nested():
             await admission(session)
-    except LiveSubmitRefusalError as exc:
+            await admit_live_create(session, command)
+    except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
         await _commit_incident(session, row, utc_now(), exc.refusal_reason)
         return _HANDLED
+    except IntegrityError as exc:
+        await session.rollback()
+        logger.error("One-shot round trip store failed: {}", type(exc).__name__)
+        raise RoundtripStoreError(type(exc).__name__) from exc
     session.add(TradeCommand(**command, public_id=identity.command_public_id))
-    if request.resolution_guard:
-        session.add(OrderResolutionGuard(**guard_row_for_command(command)))
     if side == "buy":
         row.buy_command_public_id = identity.command_public_id
     else:

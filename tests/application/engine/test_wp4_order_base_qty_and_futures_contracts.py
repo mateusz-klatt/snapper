@@ -50,6 +50,8 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
+from snapper.data.order_resolution_store import list_open_guards
+from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.interface.websocket.schemas import TradeSide
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -64,6 +66,7 @@ from snapper.strategies.process_wrapper import create_strategy_process
 from snapper.strategies.rsi import RSIReversion
 from tests.helpers.live_admission import admitting_caps_enforcer
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
+from tests.helpers.order_resolution import checkpoint_row
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -740,6 +743,21 @@ async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
 
 
+async def _settle_position(
+    repo: SQLAlchemyRepository, engine: TradingEngineService, position: float, sequence: int
+) -> None:
+    """Book a simulated fill: release the open guards and checkpoint the new position."""
+    async with repo.session() as session:
+        guards = await list_open_guards(session)
+        await release_by_owner(session, guards, ("test", "simulated fill"), datetime.now(UTC))
+        await session.commit()
+    row = checkpoint_row(sequence, position)
+    row["shard_key"] = engine._shard_key
+    row["wallet_public_id"] = engine.wallet_public_id
+    await repo.upsert_checkpoint(row)
+    engine.position_qty = position
+
+
 @pytest.mark.parametrize("order_qty", [None, 0.002])
 async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     wp4_db: _LiveFixture,
@@ -751,6 +769,9 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     When: An open long (+0.008) and an open short (-0.008) receive partial-reduce and full-close signals.
     Then: Each exit is admitted, sized strictly from the current position (never exceeding it),
         and refuses if the exit itself exceeds max_order_base_qty.
+
+    Each simulated position is also booked durably, with the previous exit's
+    guard released, because the central live admission reads the checkpoint.
     """
     await wp4_db.writer.create_process_config(
         name="wp4_exit_without_order_qty",
@@ -797,7 +818,7 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
         price=flat.price,
         side=flat.side,
     )
-    engine.position_qty = 0.008
+    await _settle_position(wp4_db.repo, engine, 0.008, 1)
     await trader._on_signal(
         _live_signal(
             exchange=ExchangeEnum.KRAKEN,
@@ -808,12 +829,12 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     )
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
-    engine.position_qty = 0.003
+    await _settle_position(wp4_db.repo, engine, 0.003, 2)
     await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
-    engine.position_qty = -0.008
+    await _settle_position(wp4_db.repo, engine, -0.008, 3)
     await trader._on_signal(
         _live_signal(
             exchange=ExchangeEnum.KRAKEN,
@@ -824,12 +845,12 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     )
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
-    engine.position_qty = -0.003
+    await _settle_position(wp4_db.repo, engine, -0.003, 4)
     await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
-    engine.position_qty = 0.015
+    await _settle_position(wp4_db.repo, engine, 0.015, 5)
     await trader._on_signal(
         _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.0)
     )

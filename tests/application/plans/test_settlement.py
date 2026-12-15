@@ -37,6 +37,7 @@ from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
+from tests.helpers.order_resolution import seed_trade_command
 
 _T0 = datetime(2026, 11, 15, 11, 0, 0, tzinfo=UTC)
 _WALLET_ID = "01960000-0000-7000-8000-000000000001"
@@ -332,7 +333,7 @@ async def _seed_plan_with_child(
         "wallet_public_id": _WALLET_ID,
         "plan_public_id": plan_public_id,
     }
-    _cmd_id, cmd_public_id = await repo.insert_trade_command(cmd_insert)
+    _cmd_id, cmd_public_id = await seed_trade_command(repo, cmd_insert)
     last_error: str | None = None
     if child_status == "expired":
         last_error = "expired by outbox dispatch TTL (age 90.0s > 60.0s)"

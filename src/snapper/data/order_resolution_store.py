@@ -21,9 +21,11 @@ order for recovery review (held until an owner reset).
 """
 
 from collections.abc import Iterable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
+from typing import Protocol
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -41,11 +43,9 @@ from snapper.data.models import OrderResolutionFact
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
-from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository import where_current_revision
+from snapper.data.models import where_current_revision
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
-from snapper.data.repository_types import TradeCommandInsertRow
 
 RELEASED: Final = "released"
 HOLD: Final = "hold"
@@ -70,6 +70,19 @@ _CONTRADICTION_TERMS: Final = (
     "rejected order also has an accepted fact, a terminal report or a fill",
 )
 _ACCEPTED_TERMS: Final = ("engine", "ACCEPTED published after the order's rejection")
+
+
+class GuardRepository(Protocol):
+    """The repository surface the store needs: sessions and the dialect name."""
+
+    def session(self) -> AbstractAsyncContextManager[AsyncSession]:
+        """Open a session."""
+        ...
+
+    @property
+    def dialect_name(self) -> str:
+        """Return the database dialect name."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,26 +525,6 @@ async def _hold_open_generation(
     return held
 
 
-def guard_row_for_command(row: TradeCommandInsertRow) -> OrderResolutionGuardInsertRow:
-    """Build the guard row that commits in the same transaction as a live command.
-
-    Args:
-        row: The command insert row.
-
-    Returns:
-        The guard row.
-    """
-    return {
-        "wallet_public_id": row["wallet_public_id"],
-        "exchange": str(row["exchange"]),
-        "client_order_id": row["client_order_id"],
-        "instrument": row["instrument"],
-        "side": str(row["side"]),
-        "quantity": float(row["quantity"]),
-        "opened_at": row["created_at"],
-    }
-
-
 def guard_row_for_order(order: OrderRow) -> OrderResolutionGuardInsertRow | None:
     """Build a guard row for a live order row, or None for paper and wallet-less rows.
 
@@ -581,7 +574,7 @@ async def release_by_owner(
 class OrderResolutionStore:
     """Session-owning access to guards and booked fills for the coordinator."""
 
-    def __init__(self, repository: SQLAlchemyRepository) -> None:
+    def __init__(self, repository: GuardRepository) -> None:
         """Bind the store to the coordinator's repository.
 
         Args:

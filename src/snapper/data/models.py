@@ -13,6 +13,7 @@ from sqlalchemy import JSON
 from sqlalchemy import BigInteger
 from sqlalchemy import Boolean
 from sqlalchemy import CheckConstraint
+from sqlalchemy import ColumnElement
 from sqlalchemy import DateTime
 from sqlalchemy import Float
 from sqlalchemy import ForeignKeyConstraint
@@ -29,6 +30,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -92,6 +94,18 @@ def is_open_ended_version(known_to: datetime) -> bool:
 
     Returns:
         True only when the version is still open-ended.
+    """
+    return known_to == KNOWN_TO_MAX
+
+
+def where_current_revision(known_to: InstrumentedAttribute[datetime]) -> ColumnElement[bool]:
+    """Select the latest committed version regardless of wall-clock skew.
+
+    Args:
+        known_to: Temporal model column holding the exclusive version end.
+
+    Returns:
+        The sentinel predicate for the current version of a temporal row.
     """
     return known_to == KNOWN_TO_MAX
 

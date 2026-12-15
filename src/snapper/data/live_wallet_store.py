@@ -41,7 +41,7 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
-from snapper.data.repository import where_current_revision
+from snapper.data.models import where_current_revision
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _SNAPSHOT_MAX_AGE = timedelta(seconds=90)

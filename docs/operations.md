@@ -922,16 +922,22 @@ lands.
 
 The in-flight guard above is in memory and has release valves: the 60s
 working-order timer, `cancelled`, `expired`, and rejections. The
-order-resolution guard is durable and has none of them. Every live strategy
-command commits a row in `order_resolution_guards` in the same transaction as
-the command. A journaled one-shot order commits its guard row in the journal
-transaction that inserts its command, so neither the command nor an outbox
-notify exists without the guard. While a wallet and instrument have an unresolved order, the engine
-refuses every new order there that could increase exposure. It logs
-`order-resolution-pending` as the sizing refusal. An order passes only when
-it is flagged reduce-only, or when it opposes the booked position and fits
-inside it after the unbooked quantity of other unresolved orders on the same
-side. Exits therefore keep working. Paper engines are not guarded.
+order-resolution guard is durable and has none of them. Every live CREATE
+passes one admission in the transaction that inserts it, under the wallet's
+execution fence, and commits a row in `order_resolution_guards` with the
+command. This covers strategy orders, manual REST and MCP orders,
+execution-plan children, guard-scanner compensations and journaled one-shot
+orders, so no command, and no outbox notify or poll, exists without its
+guard. While a wallet and instrument have an unresolved order, the admission
+refuses every new order there that could increase exposure: manual, MCP and
+plan submits fail with the `order-resolution-pending` cap, a one-shot leg
+becomes an incident with that reason, and the engine also logs it as the
+sizing refusal. An order passes only when it is flagged reduce-only, or when
+it opposes the booked position (the scope's current trade projection
+checkpoint) and fits inside it after the unbooked quantity of other
+unresolved orders on the same side. Exits therefore keep working, but a
+second order that adds exposure, such as another resting buy, waits until
+the first is resolved. Paper orders are not guarded.
 
 An order is resolved, and its guard released, only on proof. Proof runs in
 one transaction under the order's lock: a PostgreSQL advisory lock, or

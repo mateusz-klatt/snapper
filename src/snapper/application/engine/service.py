@@ -47,7 +47,6 @@ from snapper.application.trade.execution_modifiers import venue_supports_reduce_
 from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
-from snapper.application.trade.order_resolution import REFUSAL_CODE as RESOLUTION_REFUSAL_CODE
 from snapper.application.trade.order_resolution import GuardScope
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.outbox import OutboxDispatcher
@@ -69,9 +68,11 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
-from snapper.data.order_resolution_store import guard_row_for_command
+from snapper.data.order_resolution_admission import REFUSAL_CODE as RESOLUTION_REFUSAL_CODE
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_admission import guard_row_for_command
+from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.interface.websocket.schemas import ExecutionMode
 from snapper.interface.websocket.schemas import TradeSide
@@ -301,19 +302,15 @@ class _CommandInsertOptions(TypedDict, total=False):
     """Optional keyword arguments of ``insert_trade_command`` used by strategy emits."""
 
     wallet_admission: Callable[[AsyncSession], Awaitable[None]]
-    resolution_guard: OrderResolutionGuardInsertRow
 
 
 def _command_insert_options(
     admission: Callable[[AsyncSession], Awaitable[None]] | None,
-    guard_row: OrderResolutionGuardInsertRow | None,
 ) -> _CommandInsertOptions:
     """Pass only the optional insert arguments that apply to this command."""
     options: _CommandInsertOptions = {}
     if admission is not None:
         options["wallet_admission"] = admission
-    if guard_row is not None:
-        options["resolution_guard"] = guard_row
     return options
 
 
@@ -851,24 +848,24 @@ class TradingEngineService:
     async def _insert_owned_wallet_command(
         self, repository: SQLAlchemyRepository, row: TradeCommandInsertRow
     ) -> str:
-        """Insert a strategy command with its ownership, wallet admission and resolution guard.
+        """Insert a strategy command with its ownership and wallet admission.
 
-        A live order's guard row commits in the command's transaction and is
-        mirrored once the insert returns, so no live command exists unguarded.
+        The repository's central admission commits a live order's guard row in
+        the command's transaction, or refuses the order; the guard is mirrored
+        once the insert returns, so no live command exists unguarded.
         """
         admission = wallet_command_admission(repository, row)
-        guard_row = self._resolution_guard_row(row)
         try:
             _, public_id = await repository.insert_trade_command(
-                row,
-                ownership=self._ownership,
-                **_command_insert_options(admission, guard_row),
+                row, ownership=self._ownership, **_command_insert_options(admission)
             )
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
+        except OrderResolutionRefusalError as exc:
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
         guard = self.order_resolution
-        if guard is not None and guard_row is not None:
-            guard.track(guard_row)
+        if guard is not None and is_live_create(row):
+            guard.track(guard_row_for_command(row))
         return public_id
 
     @property
@@ -898,14 +895,6 @@ class TradingEngineService:
             guard: The coordinator's guard, or None to detach it.
         """
         self._order_resolution = guard
-
-    def _resolution_guard_row(
-        self, row: TradeCommandInsertRow
-    ) -> OrderResolutionGuardInsertRow | None:
-        """Build the guard row that commits with a live command, when a guard is attached."""
-        if self.order_resolution is None:
-            return None
-        return guard_row_for_command(row)
 
     def _refuse_unresolved_exposure(
         self, prepared: PreparedStrategyOrder, policy: LiveStrategyOrderPolicy | None
@@ -1432,7 +1421,6 @@ class TradingEngineService:
             submitted_notional_usd=notional,
             ownership=self._ownership,
             identity_factory=self._oneshot_command_identity,
-            resolution_guard=self.order_resolution is not None,
         )
         try:
             return await workflow.admit_oneshot(self._repository, request)

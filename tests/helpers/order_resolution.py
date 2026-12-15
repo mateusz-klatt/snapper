@@ -5,7 +5,12 @@ from datetime import datetime
 from datetime import timedelta
 from uuid import uuid7
 
+from pytest import MonkeyPatch
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.data import repository as repository_module
+from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -135,3 +140,37 @@ async def open_tracked(
     """Commit a guard row as a command insert would, then mirror it."""
     await OrderResolutionStore(repository).open_guard(row)
     guard.track(row)
+
+
+async def seed_trade_command(
+    repository: SQLAlchemyRepository, row: TradeCommandInsertRow
+) -> tuple[int, str]:
+    """Seed an existing command row as fixture state, without a new-order admission.
+
+    A fixture that models several commands already in the store describes
+    state, not new orders, so it does not pass the live CREATE admission.
+
+    Returns:
+        The seeded row's id and public id, as ``insert_trade_command`` returns them.
+    """
+    async with repository.session() as session:
+        command = TradeCommand(**row)
+        session.add(command)
+        await session.commit()
+        await session.refresh(command)
+        return command.id, command.public_id
+
+
+def skip_resolution_admission(monkeypatch: MonkeyPatch) -> None:
+    """Turn off the repository's order-resolution admission for one test.
+
+    For suites that cover another layer, such as the wallet reservation, with
+    several live orders on one scope; the admission itself is covered by
+    ``tests/data/test_order_resolution_admission.py``.
+    """
+
+    async def admit(session: AsyncSession, row: TradeCommandInsertRow) -> None:
+        """Admit every command without staging a guard."""
+        del session, row
+
+    monkeypatch.setattr(repository_module, "admit_live_create", admit)
