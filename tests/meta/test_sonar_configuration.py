@@ -217,6 +217,38 @@ _SUBMODULE_SCAN_ENV = {
     "SONAR_TOKEN": _SECRET_SONAR_TOKEN,
     "SONAR_HOST_URL": "https://sonarcloud.io",
 }
+_ENV_FILE_PATTERN = re.compile(r"GITHUB_(?:ENV|PATH)\b")
+"""Any spelling that names an environment file: ``$GITHUB_ENV``, ``${GITHUB_ENV}``,
+``"$GITHUB_ENV"``, ``${{ env.GITHUB_ENV }}`` and the same for ``GITHUB_PATH``."""
+_PINNED_PRE_SCAN_ENV_WRITES: dict[Path, frozenset[str]] = {
+    Path("integrations/snapper-delegate/.github/workflows/ci.yml"): frozenset(
+        {
+            (
+                'echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/snapper-delegate-venv-'
+                '$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"'
+            )
+        }
+    ),
+    Path("ios/.github/workflows/sonarcloud.yml"): frozenset(
+        {
+            (
+                "xcodebuild -version\n"
+                "destination=$(bash scripts/select-simulator.sh --install-runtime)\n"
+                'echo "DESTINATION=$destination" >> "$GITHUB_ENV"\n'
+            )
+        }
+    ),
+}
+"""Exact decoded ``run`` scripts that may write an environment file before a scan.
+
+A step before the scan can append ``SONAR_SCANNER_JSON_PARAMS`` or any other scanner
+override to ``$GITHUB_ENV`` and the scan step inherits it while staying byte-identical, so
+every other pre-scan write to ``GITHUB_ENV`` or ``GITHUB_PATH`` fails."""
+_PINNED_PRE_SCAN_ENV_NAMES = frozenset({"UV_PROJECT_ENVIRONMENT", "DESTINATION"})
+_ENV_FILE_WRITE_LINE = re.compile(r'echo "(?P<name>[A-Z_]+)=[^"\n]*" >> "\$GITHUB_ENV"')
+_PINNED_PRE_SCAN_LOCAL_ACTIONS: dict[Path, frozenset[str]] = {}
+"""Local or composite actions (``uses: ./...``) that may run before a scan. None may today:
+such an action can write environment files that this test cannot see."""
 _SCAN_STEP_CONTRACTS: dict[Path, tuple[dict[str, str], dict[str, str]]] = {
     Path(".github/workflows/ci.yml"): (
         {},
@@ -415,6 +447,27 @@ def _scan_steps(job: dict[str, object]) -> list[dict[str, object]]:
     ]
 
 
+def _pre_scan_violations(relative_path: Path, job_name: str, job: dict[str, object]) -> list[str]:
+    """List unpinned environment-file writes and local actions that run before the scan."""
+    steps = job.get("steps", [])
+    assert isinstance(steps, list)
+    scan_steps = _scan_steps(job)
+    first_scan = next(index for index, step in enumerate(steps) if step is scan_steps[0])
+    allowed_writes = _PINNED_PRE_SCAN_ENV_WRITES.get(relative_path, frozenset())
+    allowed_actions = _PINNED_PRE_SCAN_LOCAL_ACTIONS.get(relative_path, frozenset())
+    violations: list[str] = []
+    for index, step in enumerate(steps[:first_scan]):
+        assert isinstance(step, dict)
+        command = step.get("run")
+        action = step.get("uses")
+        if isinstance(command, str) and _ENV_FILE_PATTERN.search(command):
+            if command not in allowed_writes:
+                violations.append(f"{job_name}[{index}]: unpinned environment-file write")
+        if isinstance(action, str) and action.startswith("./") and action not in allowed_actions:
+            violations.append(f"{job_name}[{index}]: unpinned local action {action}")
+    return violations
+
+
 def _scan_job_violations(
     relative_path: Path,
     document: dict[str, object],
@@ -436,6 +489,7 @@ def _scan_job_violations(
             violations.append(f"{job_name}: scan inputs differ from the pinned contract")
         if step.get("env", {}) != expected_env:
             violations.append(f"{job_name}: scan env differs from the pinned contract")
+    violations.extend(_pre_scan_violations(relative_path, job_name, job))
     return violations
 
 
@@ -821,6 +875,7 @@ def test_every_scan_contract_names_a_checked_workflow() -> None:
 _FRONTEND_SCAN_WORKFLOW = Path("frontend/.github/workflows/sonarcloud.yml")
 _FRONTEND_SCAN_ENV_ANCHOR = "        env:\n          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
 _FRONTEND_SCAN_ENV_TAIL = "          SONAR_HOST_URL: https://sonarcloud.io\n"
+_FRONTEND_SCAN_STEP_HEAD = "      - name: SonarQube scan\n"
 _JSON_PARAMS = """'{"sonar.cpd.exclusions":"**/*"}'"""
 
 
@@ -872,6 +927,75 @@ def test_scan_contract_rejects_input_and_env_overrides(scope: str, line: str) ->
     mutated = _mutate_frontend_scan(original, scope, line)
     assert mutated != original
     assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) != []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param('cat ci/sonar.env >> "$GITHUB_ENV"', id="cat-env-file"),
+        pytest.param(
+            """echo 'SONAR_SCANNER_JSON_PARAMS={"sonar.cpd.exclusions":"**/*"}' >> $GITHUB_ENV""",
+            id="echo-json-params",
+        ),
+        pytest.param("echo SONAR_SCANNER_OPTS=-Dsonar.verbose=true >> ${GITHUB_ENV}", id="braced"),
+        pytest.param("echo SONAR_X=1 >> ${{ env.GITHUB_ENV }}", id="expression"),
+        pytest.param('echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"', id="path-file"),
+        pytest.param('echo "DESTINATION=x" >> "$GITHUB_ENV"', id="pinned-line-elsewhere"),
+    ],
+)
+def test_scan_contract_rejects_pre_scan_env_file_writes(command: str) -> None:
+    """Refuse environment-file writes that the scan step would silently inherit.
+
+    Given: the frontend scan workflow with one ``run`` step inserted before the scan,
+    When: the decoded scan contract is checked,
+    Then: any write to ``GITHUB_ENV`` or ``GITHUB_PATH``, in any spelling, is reported.
+    """
+    original = (_REPO_ROOT / _FRONTEND_SCAN_WORKFLOW).read_text(encoding="utf-8")
+    block = "\n".join(f"          {line}" for line in command.splitlines())
+    mutated = original.replace(
+        _FRONTEND_SCAN_STEP_HEAD, f"      - run: |\n{block}\n\n{_FRONTEND_SCAN_STEP_HEAD}"
+    )
+    assert mutated != original
+    assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) != []
+
+
+def test_scan_contract_rejects_a_local_action_before_the_scan() -> None:
+    """Refuse a local or composite action that could write environment files unseen.
+
+    Given: the frontend scan workflow with ``uses: ./.github/actions/setup`` before the scan,
+    When: the decoded scan contract is checked,
+    Then: the unpinned local action is reported.
+    """
+    original = (_REPO_ROOT / _FRONTEND_SCAN_WORKFLOW).read_text(encoding="utf-8")
+    mutated = original.replace(
+        _FRONTEND_SCAN_STEP_HEAD,
+        f"      - uses: ./.github/actions/setup\n\n{_FRONTEND_SCAN_STEP_HEAD}",
+    )
+    assert mutated != original
+    assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) == [
+        "scan[5]: unpinned local action ./.github/actions/setup"
+    ]
+
+
+def test_pinned_pre_scan_env_writes_set_no_scanner_keys() -> None:
+    """Prove the pinned pre-scan writes only set their documented non-scanner variables.
+
+    Given: every pinned pre-scan ``run`` script that writes an environment file,
+    When: each line naming an environment file is parsed,
+    Then: it is a single quoted ``echo NAME=...`` into ``$GITHUB_ENV`` for a pinned name
+        that is not a Sonar or JVM scanner setting.
+    """
+    names: set[str] = set()
+    for scripts in _PINNED_PRE_SCAN_ENV_WRITES.values():
+        for script in scripts:
+            for line in script.splitlines():
+                if not _ENV_FILE_PATTERN.search(line):
+                    continue
+                match = _ENV_FILE_WRITE_LINE.fullmatch(line)
+                assert match is not None, line
+                names.add(match["name"])
+    assert names == _PINNED_PRE_SCAN_ENV_NAMES
+    assert not any(name.startswith(("SONAR", "JAVA", "JDK")) for name in names)
 
 
 def test_yaml_escaped_override_evades_the_raw_text_scan() -> None:
