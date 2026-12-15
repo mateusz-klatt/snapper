@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
+from snapper.data import order_locks
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderBookedFill
@@ -211,6 +212,31 @@ async def test_acceptance_after_released_rejection_reopens_guard(
     assert await store.open_guard(guard_row()) is False
 
 
+async def test_recovery_and_contradiction_take_the_wallet_fence_before_the_order_lock(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every path that adds a guard serializes with the final wallet claim.
+
+    Given: a recovered order that is released and subsequently contradicted,
+    When: recovery opens generation zero and an acceptance opens generation one,
+    Then: each writer takes the wallet fence followed by the order lock.
+    """
+    locks = MagicMock()
+    locks.attach_mock(AsyncMock(wraps=order_locks.lock_wallet_fence), "wallet")
+    locks.attach_mock(AsyncMock(wraps=order_locks.lock_orders), "orders")
+    monkeypatch.setattr(order_locks, "lock_wallet_fence", locks.wallet)
+    monkeypatch.setattr(order_locks, "lock_orders", locks.orders)
+    store = OrderResolutionStore(repository)
+    assert await store.open_guard(guard_row())
+    await add_event(repository, "order_rejected")
+    async with repository.session() as session:
+        await release_by_owner(session, await list_open_guards(session), ("op", "reviewed"), NOW)
+        await session.commit()
+    assert await store.contradict_if_rejected(key(), NOW) == key(generation=1)
+    assert [call[0] for call in locks.mock_calls] == ["wallet", "orders", "wallet", "orders"]
+    assert all(call.args[2] == WALLET for call in locks.mock_calls)
+
+
 async def test_acceptance_without_rejection_changes_nothing(
     repository: SQLAlchemyRepository,
 ) -> None:
@@ -384,13 +410,37 @@ def test_assess_and_compare_helpers() -> None:
     """
     assert assess_evidence(VenueEvidence(frozenset(), 0.0, False, True)) is None
     terminal = frozenset({"order_terminal"})
-    assert assess_evidence(VenueEvidence(terminal, 0.0, False, False, 0.0)) is None
+    assert assess_evidence(VenueEvidence(terminal, 0.0, False, False, (0.0,))) is None
     assert (
         assess_evidence(VenueEvidence(terminal, 0.0, False, False)) == "terminal_without_cumulative"
     )
     assert assess_evidence(VenueEvidence(frozenset(), 0.0, False, False)) == "not_terminal"
     assert quantities_match(0.30000000000000004, 0.3)
     assert not quantities_match(0.3, 0.4)
+
+
+@pytest.mark.parametrize("quantity", [float("inf"), float("-inf"), float("nan"), -1e-12, -1.0])
+def test_invalid_quantities_never_match(quantity: float) -> None:
+    """Invalid quantities cannot establish a match on either side.
+
+    Given: a negative or nonfinite fill quantity,
+    When: it is compared with zero or itself,
+    Then: proof rejects it even when the ordinary tolerance could include it.
+    """
+    assert not quantities_match(0.0, quantity)
+    assert not quantities_match(quantity, 0.0)
+    assert not quantities_match(quantity, quantity)
+
+
+def test_zero_does_not_match_a_small_positive_fill() -> None:
+    """An explicit zero cumulative excludes even the smallest positive fills.
+
+    Given: zero and a positive quantity below the old absolute tolerance,
+    When: the booked and venue quantities are compared in either direction,
+    Then: the positive fill stays distinguishable from no fill.
+    """
+    assert not quantities_match(0.0, 1e-12)
+    assert not quantities_match(1e-12, 0.0)
 
 
 async def test_guard_transaction_dialects() -> None:
@@ -451,14 +501,14 @@ async def test_refusal_before_send_releases_only_without_dispatch_marker(
     assert len(refusals) == 3
 
 
-async def test_late_fill_reopens_released_guard_until_proven_again(
+async def test_late_fill_with_a_conflicting_final_keeps_reopened_guard(
     repository: SQLAlchemyRepository,
 ) -> None:
-    """A fill after the release reopens the guard without a hold, and proof releases it again.
+    """A larger final cannot supersede the evidence that released the first generation.
 
     Given: a guard released after a 1.0 fill was booked,
     When: a 0.2 fill arrives later and is booked,
-    Then: generation 1 opens, holds until the venue cumulative matches, then releases.
+    Then: generation 1 stays open even when bookings match the larger final.
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
@@ -476,7 +526,33 @@ async def test_late_fill_reopens_released_guard_until_proven_again(
     late = await store.prove_and_release(key(generation=1), NOW)
     assert (late.outcome, late.booked) == ("booked_mismatch", 1.2)
     await add_event(repository, "fill_observed", status="filled", fill_size=0.2, cum_fill_size=1.2)
-    assert (await store.prove_and_release(key(generation=1), NOW)).released
+    assert (await store.prove_and_release(key(generation=1), NOW)).outcome == "ambiguous_evidence"
+    assert [guard.key for guard in await store.list_open()] == [key(generation=1)]
+    assert await facts(repository) == [("cid-1", 0, "released", "proof")]
+
+
+async def test_late_fill_after_owner_reset_releases_with_consistent_final(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A reopened generation can release on a consistent final.
+
+    Given: a guard released by its owner before any final report,
+    When: a late fill reopens the guard and is then booked,
+    Then: proof releases the new generation once all quantities agree.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    async with repository.session() as session:
+        await release_by_owner(session, await list_open_guards(session), ("op", "reviewed"), NOW)
+        await session.commit()
+    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    reopened = await store.reopen_after_late_fill(key(), NOW)
+    assert reopened is not None and reopened == key(generation=1)
+    assert (await store.prove_and_release(reopened, NOW)).outcome == "booked_mismatch"
+    await repository.upsert_checkpoint(
+        checkpoint_row(1), booked_fills=[booked_row("cid-1", "e1", 1.0)]
+    )
+    assert (await store.prove_and_release(reopened, NOW)).released
 
 
 async def test_recovery_review_parks_and_holds(repository: SQLAlchemyRepository) -> None:

@@ -18,17 +18,12 @@ from unittest.mock import call
 import loguru
 import pytest
 from loguru import logger
-from sqlalchemy.ext.asyncio import AsyncSession
 
 import snapper.application.trade.outbox as outbox_module
 from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data import repository as repository_module
-from snapper.data.models import OrderResolutionGuard
-from snapper.data.order_resolution_admission import guard_row_for_command
-from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_dispatch import require_dispatch_guard
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
@@ -51,17 +46,6 @@ def _queue_admission(monkeypatch: pytest.MonkeyPatch) -> None:
             await require_dispatch_guard(repository, key, instrument, side, quantity)
 
     monkeypatch.setattr(outbox_module, "require_dispatch_guard", verify)
-
-
-def _seed_guarded_queue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Seed many queued entries on one scope to exercise pagination independently."""
-
-    async def stage(session: AsyncSession, row: TradeCommandInsertRow) -> None:
-        """Commit the matching original guard with each live CREATE."""
-        if is_live_create(row):
-            session.add(OrderResolutionGuard(**guard_row_for_command(row)))
-
-    monkeypatch.setattr(repository_module, "admit_live_create", stage)
 
 
 def _make_cmd_row(public_id: str = "cmd-1") -> TradeCommandRow:
@@ -1932,7 +1916,8 @@ class TestOutboxRetryBackoff:
             created_at=datetime.now(UTC) - timedelta(seconds=5),
         )
 
-        async def _evidence(client_order_id: str) -> bool:
+        async def _evidence(identity: GuardKey) -> bool:
+            client_order_id = identity.client_order_id
             return client_order_id == stale_with_evidence["client_order_id"]
 
         repo.has_order_submit_evidence = AsyncMock(side_effect=_evidence)
@@ -2189,7 +2174,8 @@ class TestOutboxRetryBackoff:
             events.append("bulk_dispatch")
             return len(updates)
 
-        async def _evidence(client_order_id: str) -> bool:
+        async def _evidence(identity: GuardKey) -> bool:
+            client_order_id = identity.client_order_id
             events.append(f"evidence:{client_order_id}")
             return False
 
@@ -2344,6 +2330,9 @@ class TestOutboxRetryBackoff:
         )
         queue = [[head]]
         repo = _make_queue_repo(queue)
+        identity = GuardKey(
+            stale["wallet_public_id"] or "", stale["exchange"], stale["client_order_id"]
+        )
         repo.has_order_submit_evidence = AsyncMock(side_effect=[True, evidence_remains])
         publish_fn = AsyncMock(
             side_effect=[RuntimeError("ZMQ down"), RuntimeError("ZMQ down"), None, None]
@@ -2358,13 +2347,13 @@ class TestOutboxRetryBackoff:
         queue[0] = [head, stale, fresh]
         await dispatcher._dispatch_batch()
         publish_fn.assert_awaited_once_with(head)
-        repo.has_order_submit_evidence.assert_awaited_once_with(stale["client_order_id"])
+        repo.has_order_submit_evidence.assert_awaited_once_with(identity)
         expire_fn.assert_not_awaited()
 
         clock.advance(0.20)
         await dispatcher._dispatch_batch()
         assert [attempt.args[0] for attempt in publish_fn.await_args_list] == [head, head]
-        repo.has_order_submit_evidence.assert_awaited_once_with(stale["client_order_id"])
+        repo.has_order_submit_evidence.assert_awaited_once_with(identity)
         expire_fn.assert_not_awaited()
 
         clock.advance(0.01)
@@ -2375,10 +2364,7 @@ class TestOutboxRetryBackoff:
         effects.attach_mock(expire_fn, "expire")
         await dispatcher._dispatch_batch()
 
-        assert [attempt.args[0] for attempt in repo.has_order_submit_evidence.await_args_list] == [
-            stale["client_order_id"],
-            stale["client_order_id"],
-        ]
+        assert repo.has_order_submit_evidence.await_args_list == [call(identity)] * 2
         if evidence_remains:
             assert effects.mock_calls == [call.publish(stale), call.publish(fresh)]
             repo.cas_trade_command_status.assert_not_awaited()
@@ -2526,9 +2512,10 @@ class TestOutboxRetryBackoff:
             call(stale),
             call(head),
         ]
-        assert (
-            repo.has_order_submit_evidence.await_args_list == [call(stale["client_order_id"])] * 3
+        identity = GuardKey(
+            stale["wallet_public_id"] or "", stale["exchange"], stale["client_order_id"]
         )
+        assert repo.has_order_submit_evidence.await_args_list == [call(identity)] * 3
         probe = dispatcher._retry[stale["public_id"]]
         assert probe.kind is outbox_module._RetryKind.EXPIRY_PROBE
         assert probe.failures == 1
@@ -2567,7 +2554,7 @@ def _make_fair_scan_insert(
     instrument: str,
     offset_seconds: int,
 ) -> TradeCommandInsertRow:
-    """Build a CREATED TradeCommandInsertRow on a specific shard for SQLite fair-scan tests.
+    """Give independently admitted wallets the same legacy shard for SQLite fair-scan tests.
 
     Args:
         client_order_id: Client order ID for the command row.
@@ -2587,6 +2574,7 @@ def _make_fair_scan_insert(
     )
     row["shard_key"] = shard_key
     row["instrument"] = instrument
+    row["wallet_public_id"] = f"01975a8b-3c7d-7000-8000-{offset_seconds:012d}"
     return row
 
 
@@ -2596,7 +2584,7 @@ class TestOutboxFairScanCursor:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("with_foreign_cancel", [False, True])
     async def test_hydrated_older_cancel_is_reconsidered_during_resume(
-        self, tmp_path: Path, with_foreign_cancel: bool, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, with_foreign_cancel: bool
     ) -> None:
         """A SQLite CAS can make an older cancel eligible behind a capped sweep.
 
@@ -2608,7 +2596,6 @@ class TestOutboxFairScanCursor:
         The seeded submits share one live scope, so the order-resolution
         guards are seeded directly. Admission is covered by its own tests.
         """
-        _seed_guarded_queue(monkeypatch)
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_late_cancel.db'}")
         await repo.create_all()
         try:
@@ -2629,7 +2616,9 @@ class TestOutboxFairScanCursor:
             )
             for i in range(1, 4):
                 await repo.insert_trade_command(
-                    _make_insert_row(f"submit-{i}", "submit", "created", 2 + i)
+                    _make_fair_scan_insert(
+                        f"submit-{i}", "submit", "kraken.BTC-USD.live", "BTC-USD", 2 + i
+                    )
                 )
             ownership = MagicMock()
             ownership.owns.side_effect = lambda key: key != "kraken.FOREIGN.live"
@@ -3150,7 +3139,6 @@ class TestOutboxFairScanCursor:
             SQLite, all 55 BTC submits remain created behind the failing head,
             and the BTC head retries once its backoff expires.
         """
-        _seed_guarded_queue(monkeypatch)
         clock = _install_clock(monkeypatch, initial=0.0)
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_fair_scan.db'}")
         await repo.create_all()

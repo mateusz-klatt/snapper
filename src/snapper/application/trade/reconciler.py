@@ -32,6 +32,7 @@ Stale reporting policy:
 
 import asyncio
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -44,6 +45,7 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.application.trade.cancel_target import CancelHydrationStamp
+from snapper.application.trade.cancel_target import matches_lifecycle_event
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.command_request import parse_shard_key
@@ -116,6 +118,25 @@ class LifecycleAdvance:
     exchange_order_id: str | None
     terminal_at: datetime | None
     last_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetEvents:
+    """Bind cancel retirement evidence to the selected create command."""
+
+    repository: SQLAlchemyRepository
+    target: TradeCommandRow
+
+    async def get_latest_venue_event_received_at(
+        self,
+        client_order_id: str,
+        event_types: Sequence[str],
+        statuses: Sequence[str] | None = None,
+    ) -> datetime | None:
+        """Find the newest qualifying observation within the target's scope."""
+        return await self.repository.get_latest_venue_event_received_at(
+            client_order_id, event_types, statuses, scope=self.target
+        )
 
 
 class _HeartbeatSequenceTracker(Protocol):
@@ -287,6 +308,8 @@ def fold_lifecycle_advance(
 ) -> LifecycleAdvance | None:
     """Fold a command's venue events into its target durable status.
 
+    Client order IDs can repeat across wallets and venues. Check each
+    observation against the original command before it affects the fold.
     Walks the events in observation order (``id`` ascending). The FIRST
     ``order_accepted`` supplies ``acked_at``; the LAST terminal-class
     event wins (most recent venue truth); the MAX cumulative fill
@@ -313,7 +336,8 @@ def fold_lifecycle_advance(
     """
     state = _LifecycleFoldState()
     for event in events:
-        state.ingest(event)
+        if matches_lifecycle_event(cmd, event):
+            state.ingest(event)
     return state.to_advance(cmd)
 
 
@@ -525,7 +549,7 @@ class ReconciliationLoop:
 
     @staticmethod
     def _group_events_by_cid(events: list[VenueEventRow]) -> dict[str, list[VenueEventRow]]:
-        """Group lifecycle events by non-empty client order id."""
+        """Index candidates by client ID for a subsequent command scope check."""
         events_by_cid: dict[str, list[VenueEventRow]] = {}
         for event in events:
             cid = event["client_order_id"]
@@ -539,9 +563,8 @@ class ReconciliationLoop:
         """Load and group lifecycle events for foldable commands."""
         if not fold_commands:
             return {}
-        events = await self._repo.get_order_lifecycle_events(
-            [cmd["client_order_id"] for cmd in fold_commands]
-        )
+        ids = list(dict.fromkeys(cmd["client_order_id"] for cmd in fold_commands))
+        events = await self._repo.get_order_lifecycle_events(ids)
         return self._group_events_by_cid(events)
 
     @staticmethod
@@ -551,7 +574,11 @@ class ReconciliationLoop:
         """Return fold-visible events for a command."""
         if cmd["command_type"] not in _FOLD_COMMAND_TYPES:
             return []
-        return events_by_cid.get(cmd["client_order_id"], [])
+        return [
+            event
+            for event in events_by_cid.get(cmd["client_order_id"], [])
+            if matches_lifecycle_event(cmd, event)
+        ]
 
     @staticmethod
     def _command_advance(
@@ -577,7 +604,7 @@ class ReconciliationLoop:
         return advanced
 
     async def _resurrect_falsely_rejected(self, now: datetime) -> int:
-        """Restore REJECTED commands whose cid shows later live evidence.
+        """Restore REJECTED commands with later live evidence in their own scope.
 
         Restart-proof backstop for the false-absence-rejection heal: the
         executor's in-memory restore queue dies with its process, but a
@@ -589,7 +616,8 @@ class ReconciliationLoop:
         would keep projecting a false terminal. Resurrection CAS-es the
         row to ACCEPTED with the stale terminal stamp cleared; the NEXT
         cycle's fold re-derives the true state from the full event
-        history. Bounded per cycle; CAS misses skip.
+        history. The repository scopes both rejection and live evidence
+        before limiting candidates so a foreign match cannot starve this pass.
 
         Args:
             now: Cycle bus time.
@@ -669,12 +697,14 @@ class ReconciliationLoop:
         client_order_id = cmd["client_order_id"]
         try:
             target = await self._repo.get_active_create_command_by_client_order_id(
-                client_order_id, self._exchange
+                client_order_id, self._exchange, scope=cmd
             )
             ended_at = (
                 None
                 if target is None
-                else await target_end_time(self._repo, target["status"], client_order_id)
+                else await target_end_time(
+                    _TargetEvents(self._repo, target), target["status"], client_order_id
+                )
             )
         except Exception:
             logger.exception(

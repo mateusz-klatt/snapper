@@ -8325,6 +8325,59 @@ class TestDuplicateSubmitGuard:
         monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: True)
         return ex
 
+    @pytest.mark.parametrize(
+        ("wallet", "venue", "mode"),
+        [
+            ("other", "kraken", "live"),
+            (_INTENT_WALLET, "other", "live"),
+            (_INTENT_WALLET, "kraken", "paper"),
+        ],
+    )
+    async def test_duplicate_probe_requires_own_live_delivery(
+        self, monkeypatch: pytest.MonkeyPatch, wallet: str, venue: str, mode: str
+    ) -> None:
+        """A valid CREATE must survive an unrelated legacy client ID collision.
+
+        Given: A foreign event with the same client ID persisted before a restart.
+        When: A fresh executor probes for prior delivery, then a matching event arrives.
+        Then: Only the matching live event stops the request as a replay.
+        """
+        repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+        await repo.create_all()
+        try:
+            ex = self._executor(monkeypatch)
+            ex.wallet_public_id = _INTENT_WALLET
+            ex.repository = repo
+            order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
+            now = datetime.now(UTC)
+            event: VenueEventInsertRow = {
+                "event_type": "order_accepted",
+                "wallet_public_id": wallet,
+                "shard_key": "kraken.BTC-USD.live",
+                "exchange": venue,
+                "mode": mode,
+                "client_order_id": order.client_order_id,
+                "instrument": order.instrument,
+                "session_id": "session",
+                "sequence_id": 1,
+                "received_at": now,
+                "timestamp": now,
+            }
+            await repo.insert_venue_event(event)
+            assert not await ex._is_duplicate_submit(order)
+            event.update(
+                {
+                    "wallet_public_id": _INTENT_WALLET,
+                    "mode": "live",
+                    "exchange": "kraken",
+                    "sequence_id": 2,
+                }
+            )
+            await repo.insert_venue_event(event)
+            assert await ex._is_duplicate_submit(order)
+        finally:
+            await repo.engine.dispose()
+
     @pytest.mark.parametrize("event", ["order_breaker_open", "order_interlock_blocked", None])
     async def test_paper_duplicate_keeps_legacy_evidence_lookup(self, event: str | None) -> None:
         """Paper duplicates retain their existing non-live evidence path.
@@ -8403,7 +8456,9 @@ class TestDuplicateSubmitGuard:
         ex.repository = repo
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        repo.has_order_submit_evidence.assert_awaited_once_with(order.client_order_id)
+        repo.has_order_submit_evidence.assert_awaited_once_with(
+            GuardKey(ex.wallet_public_id, "kraken", order.client_order_id)
+        )
         ex._publish_order_status.assert_not_awaited()
         ex._execute_live_order.assert_not_awaited()
 
@@ -14192,9 +14247,9 @@ class TestConfirmedCancelTerminal:
         for cid in ("cid-a", "cid-b"):
             ex._unrecorded_order_terminals[cid] = held(cid)
 
-        async def probe(client_order_id: str, _event_type: str) -> bool:
+        async def probe(identity: GuardKey, _event_type: str) -> bool:
             """Hold two more terminals, as concurrent confirmed cancels would."""
-            if client_order_id == "cid-a":
+            if identity.client_order_id == "cid-a":
                 for cid in ("cid-c", "cid-d"):
                     ex._hold_unrecorded_order_terminal(cid, held(cid), "kraken")
             return False
@@ -14203,7 +14258,9 @@ class TestConfirmedCancelTerminal:
 
         await ex._retry_unrecorded_order_terminals()
 
-        assert [call.args[0] for call in repo.has_venue_event.await_args_list] == ["cid-a"]
+        assert [call.args[0] for call in repo.has_venue_event.await_args_list] == [
+            GuardKey(ex.wallet_public_id, "kraken", "cid-a")
+        ]
         repo.insert_order_terminal_once.assert_awaited_once()
         assert list(ex._unrecorded_order_terminals) == ["cid-c", "cid-d"]
 
@@ -14411,6 +14468,8 @@ class TestConfirmedCancelTerminal:
             observation time.
         """
         ex, _ = _cancel_executor(tracked=True, exchange="paper")
+        ex.wallet_public_id = _INTENT_WALLET
+        ex.pending_orders[_CANCEL_CID].request.wallet_public_id = _INTENT_WALLET
         repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'g1_replay.db'}")
         await repository.create_all()
         ex.repository = repository
@@ -14428,9 +14487,13 @@ class TestConfirmedCancelTerminal:
             assert accepted is not None
             shard_key = accepted["shard_key"]
             await repository.insert_venue_event(accepted)
-            await repository.insert_trade_command(_paper_create_command(shard_key))
+            command = _paper_create_command(shard_key)
+            command["wallet_public_id"] = _INTENT_WALLET
+            await repository.insert_trade_command(command)
 
-            await ex._process_cancel(_cancel_request())
+            cancel = _cancel_request(exchange="paper")
+            cancel.wallet_public_id = _INTENT_WALLET
+            await ex._process_cancel(cancel)
 
             events = await repository.get_venue_events_after(shard_key, 0)
             service = TradeService()
@@ -14450,6 +14513,7 @@ class TestConfirmedCancelTerminal:
 
         terminals = [event for event in events if event["event_type"] == "order_terminal"]
         assert [(row["status"], row["shard_key"]) for row in terminals] == [("canceled", shard_key)]
+        assert terminals[0].get("wallet_public_id") == _INTENT_WALLET
         state = service.get_command_state(shard_key)
         assert (state.status, state.in_flight) == ("canceled", False)
         assert create is not None

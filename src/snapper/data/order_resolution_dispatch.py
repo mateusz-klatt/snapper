@@ -14,18 +14,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.types import ExchangeEnum
 from snapper.data.live_wallet_inventory import command_wallet_terms
 from snapper.data.models import OrderResolutionFact
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.order_locks import lock_orders
-from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import begin_guard_transaction
 from snapper.data.order_resolution_store import conflicting_disposition
 from snapper.data.order_resolution_store import conflicts_with_command
 from snapper.data.order_resolution_store import current_creates
+from snapper.data.order_resolution_store import has_other_open_guard
 from snapper.data.order_resolution_store import scoped_events
 from snapper.data.order_resolution_store import send_started
 from snapper.data.order_resolution_store import unresolved_send
@@ -33,6 +34,7 @@ from snapper.data.order_resolution_store import unresolved_send
 _VENUE_ACTIVITY: Final = frozenset({"order_accepted", "order_terminal", "fill_observed"})
 _REFUSALS: Final = frozenset({"order_rejected", "order_breaker_open", "order_interlock_blocked"})
 _PRIOR_DELIVERY: Final = _VENUE_ACTIVITY | _REFUSALS | {"order_submit_unknown"}
+_UNRESOLVED_PEER: Final = "another order is unresolved and no covered exit is proven"
 
 
 class DispatchGuardUnavailableError(Exception):
@@ -122,7 +124,7 @@ async def _check_venue_evidence(
         raise DispatchGuardUnavailableError("inactive live CREATE")
     started = (
         await unresolved_send(session, key)
-        if kinds & LOCAL_REFUSALS
+        if kinds & _REFUSALS
         else await send_started(session, key)
     )
     if conflicting_disposition(events, kinds, started=started, venue_id=command.exchange_order_id):
@@ -137,10 +139,29 @@ async def _check_venue_evidence(
         raise DispatchGuardUnavailableError("order already has an exchange id")
 
 
+def _wallet_terms(command: TradeCommand) -> WalletOrderTerms:
+    """Keep the original reservation material for both stages of dispatch."""
+    return command_wallet_terms(
+        {
+            "instrument": command.instrument,
+            "side": command.side,
+            "order_type": command.order_type,
+            "quantity": command.quantity,
+            "price": command.price,
+            "leverage": command.leverage,
+            "reduce_only": command.reduce_only,
+        }
+    )
+
+
 async def require_dispatch_guard(
     repository: GuardRepository, key: GuardKey, instrument: str, side: str, quantity: float
 ) -> None:
-    """Verify an outbox command or queued executor frame under the order lock.
+    """Verify an outbox command or queued executor frame under the wallet and order locks.
+
+    Only Kraken has a later wallet claim that can prove an exit. A candidate
+    there must at least consume a holding. The final claim checks rounded
+    terms, including any added reduce-only constraint, against fresh inventory.
 
     Args:
         repository: Repository for the execution scope.
@@ -151,16 +172,24 @@ async def require_dispatch_guard(
     """
     with _guard_read():
         async with repository.session() as session:
-            await begin_guard_transaction(session, repository.dialect_name, key)
+            await begin_guard_transaction(session, repository.dialect_name, key, fence=True)
             command = await _admitted_command(session, key)
             expected = (command.instrument, command.side, command.quantity)
             if not isfinite(quantity) or quantity <= 0 or (instrument, side, quantity) != expected:
                 raise DispatchGuardUnavailableError("guard does not cover the requested order")
             await _require_unsent(session, key, command)
+            if await has_other_open_guard(session, key, instrument):
+                if key.exchange != ExchangeEnum.KRAKEN or _wallet_terms(command).consumes is None:
+                    raise DispatchGuardUnavailableError(_UNRESOLVED_PEER)
 
 
 async def require_wallet_dispatch_guard(
-    session: AsyncSession, dialect: str, key: GuardKey, terms: WalletOrderTerms
+    session: AsyncSession,
+    dialect: str,
+    key: GuardKey,
+    terms: WalletOrderTerms,
+    *,
+    covered_exit: bool = False,
 ) -> None:
     """Recheck under the wallet fence, retaining the order lock until the claim commits.
 
@@ -169,21 +198,16 @@ async def require_wallet_dispatch_guard(
         dialect: Database dialect for order locking.
         key: Identity of the original live CREATE.
         terms: Wire terms after rounding, also checked by the wallet reservation.
+        covered_exit: The claim verified full coverage of these wire terms on
+            its fresh snapshot after deducting all other outstanding claims.
     """
     with _guard_read():
         await lock_orders(session, dialect, key.wallet_public_id, [key.client_order_id])
         command = await _admitted_command(session, key)
-        admitted = command_wallet_terms(
-            {
-                "instrument": command.instrument,
-                "side": command.side,
-                "order_type": command.order_type,
-                "quantity": command.quantity,
-                "price": command.price,
-                "leverage": command.leverage,
-                "reduce_only": command.reduce_only,
-            }
-        )
+        admitted = _wallet_terms(command)
         if terms.quantity <= 0 or not admitted.covers(terms):
             raise DispatchGuardUnavailableError("guard does not cover the wire terms")
         await _require_unsent(session, key, command)
+        if await has_other_open_guard(session, key, terms.instrument):
+            if key.exchange != ExchangeEnum.KRAKEN or not covered_exit or terms.reduces is None:
+                raise DispatchGuardUnavailableError(_UNRESOLVED_PEER)

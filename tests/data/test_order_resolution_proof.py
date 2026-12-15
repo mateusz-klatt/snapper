@@ -157,6 +157,160 @@ async def test_terminal_cumulative_above_booked_holds(repository: SQLAlchemyRepo
     assert (await store.prove_and_release(key(), NOW)).released is True
 
 
+@pytest.mark.parametrize(
+    ("kind", "status", "first", "second"),
+    [
+        ("order_terminal", "canceled", 0.4, 1.0),
+        ("order_terminal", "canceled", 1.0, 0.4),
+        ("fill_observed", "filled", 0.0, 1.0),
+        ("fill_observed", "FILLED", 1.0, 0.0),
+        ("fill_observed", "filled", 0.0, 1e-12),
+        ("fill_observed", "partial", 0.4, 1.0),
+    ],
+)
+async def test_booking_the_larger_report_cannot_override_a_conflicting_final(
+    repository: SQLAlchemyRepository, kind: str, status: str, first: float, second: float
+) -> None:
+    """A competing cumulative cannot override a terminal report.
+
+    Given: two venue observations and bookings matching the higher cumulative,
+    When: a terminal cumulative disagrees with that quantity,
+    Then: proof keeps the guard open regardless of which report came first.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=first)
+    await add_event(repository, kind, status=status, cum_fill_size=second)
+    await repository.upsert_checkpoint(
+        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", max(first, second))]
+    )
+
+    proof = await store.prove_and_release(key(), NOW)
+
+    assert (proof.outcome, proof.released) == ("ambiguous_evidence", False)
+    assert [guard.key for guard in await store.list_open()] == [key()]
+
+
+async def test_deltas_above_a_terminal_cumulative_keep_the_guard_open(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A terminal cumulative must cover every observed fill.
+
+    Given: two deltas without cumulatives and a final covering only one of them,
+    When: the booked quantity matches the sum of the deltas,
+    Then: that sum cannot replace the final as proof.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for execution in ("E1", "E2"):
+        await add_event(
+            repository, "fill_observed", status="partial", exec_id=execution, fill_size=0.5
+        )
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.5)
+    await repository.upsert_checkpoint(
+        checkpoint_row(),
+        booked_fills=[booked_row("cid-1", execution, 0.5) for execution in ("E1", "E2")],
+    )
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+
+
+async def test_matching_finals_allow_earlier_partials_and_float_noise(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Consistent final evidence can follow a smaller partial cumulative.
+
+    Given: two fills and a final report with ordinary floating point noise,
+    When: the consumer books both executions,
+    Then: the matching final reports permit release.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "fill_observed", status="partial", fill_size=0.1, cum_fill_size=0.1)
+    await add_event(repository, "fill_observed", status="filled", fill_size=0.2, cum_fill_size=0.3)
+    await add_event(repository, "order_terminal", status="filled", cum_fill_size=0.1 + 0.2)
+    await repository.upsert_checkpoint(
+        checkpoint_row(),
+        booked_fills=[booked_row("cid-1", "E1", 0.1), booked_row("cid-1", "E2", 0.2)],
+    )
+    assert (await store.prove_and_release(key(), NOW)).released
+
+
+async def test_bookings_must_match_each_final_directly(repository: SQLAlchemyRepository) -> None:
+    """The tolerance between two reports cannot extend the tolerance on bookings.
+
+    Given: two close finals and a booking close only to the larger one,
+    When: proof compares the three quantities,
+    Then: the booking still disagrees with the smaller final.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for cumulative in (1.0 - 1.6e-9, 1.0 - 0.8e-9):
+        await add_event(repository, "order_terminal", status="canceled", cum_fill_size=cumulative)
+    await repository.upsert_checkpoint(
+        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+    )
+    assert (await store.prove_and_release(key(), NOW)).outcome == "booked_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("delta", "cumulative"),
+    [(-0.2, 0.0), (0.0, -0.2), (float("inf"), None), (0.0, float("-inf"))],
+)
+async def test_invalid_fill_cannot_be_hidden_by_a_matching_final(
+    repository: SQLAlchemyRepository, delta: float, cumulative: float | None
+) -> None:
+    """Invalid venue inputs invalidate proof before reduction.
+
+    Given: a malformed fill followed by a zero terminal cumulative,
+    When: proof runs with nothing booked,
+    Then: the malformed quantity keeps the guard open.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(
+        repository, "fill_observed", status="partial", fill_size=delta, cum_fill_size=cumulative
+    )
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+
+
+@pytest.mark.parametrize("quantity", [float("inf"), -0.5])
+async def test_invalid_terminal_cumulative_never_releases(
+    repository: SQLAlchemyRepository, quantity: float
+) -> None:
+    """A malformed terminal quantity cannot establish proof against zero bookings.
+
+    Given: a negative or infinite final cumulative,
+    When: proof runs with nothing booked,
+    Then: the guard stays open.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=quantity)
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+    assert [guard.key for guard in await store.list_open()] == [key()]
+
+
+@pytest.mark.parametrize("quantity", [float("inf"), -0.5])
+async def test_invalid_booking_cannot_be_offset_by_other_fills(
+    repository: SQLAlchemyRepository, quantity: float
+) -> None:
+    """A negative booking cannot cancel a valid one and an infinite booking fails proof.
+
+    Given: a valid booking and a malformed one against a final of zero,
+    When: proof runs,
+    Then: the bookings cannot prove release even if they sum to zero.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(),
+        booked_fills=[booked_row("cid-1", "E1", 0.5), booked_row("cid-1", "E2", quantity)],
+    )
+    assert (await store.prove_and_release(key(), NOW)).outcome == "booked_mismatch"
+
+
 async def test_filled_fill_without_cumulative_is_not_terminal(
     repository: SQLAlchemyRepository,
 ) -> None:

@@ -12085,6 +12085,7 @@ def _phase_e_event(cid: str, event_type: str, sequence_id: int) -> VenueEventIns
     """Build a venue-event insert row for Phase E sweep tests."""
     now = datetime.now(UTC)
     return {
+        "wallet_public_id": "wallet-1",
         "event_type": event_type,
         "shard_key": "kraken.BTC-USD.live",
         "exchange": "kraken",

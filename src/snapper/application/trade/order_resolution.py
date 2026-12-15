@@ -121,7 +121,6 @@ class OrderResolutionGuard:
         self._clock = clock
         self._orders: dict[str, _Tracked] = {}
         self._unbookable_scopes: set[GuardScope] = set()
-        self._unbookable_orders: set[GuardKey] = set()
         self._refresh_started = 0
         self._refresh_applied = 0
 
@@ -129,7 +128,6 @@ class OrderResolutionGuard:
         """Forget the mirror, for a discarded recovery pass. Durable rows stay."""
         self._orders.clear()
         self._unbookable_scopes.clear()
-        self._unbookable_orders.clear()
         self._refresh_applied = self._refresh_started
 
     def is_unresolved(self, client_order_id: str) -> bool:
@@ -304,6 +302,7 @@ class OrderResolutionGuard:
 
         A terminal order may be absent from active orders or already released
         by proof. Only an audited reset covering the observation ends review.
+        Replay still requires a durable execution or trade ID on the fill.
 
         Args:
             repository: Source of execution observations and owner resets.
@@ -357,25 +356,24 @@ class OrderResolutionGuard:
             )
         await self.refresh()
 
-    def blocks_replay(self, event: VenueEventRow) -> bool:
-        """Keep a held fill out of replay even when legacy dedupe offers a fallback.
+    @staticmethod
+    def blocks_replay(event: VenueEventRow) -> bool:
+        """Exclude unidentified live fills independently of the order's review state.
+
+        An owner reset permits new entries after reconciliation. It supplies
+        no execution identity for an earlier observation. Replaying that row
+        under a fallback key could count it again when a native ID arrives.
 
         Args:
             event: Durable venue observation or execution replay row.
 
         Returns:
-            True for an unidentified live fill of a held order.
+            True for a live fill lacking both native identifiers.
         """
         return (
             event["event_type"] == "fill_observed"
             and event["mode"] == "live"
             and not (event.get("exec_id") or event.get("trade_id"))
-            and GuardKey(
-                event.get("wallet_public_id") or "",
-                event["exchange"],
-                event["client_order_id"] or "",
-            )
-            in self._unbookable_orders
         )
 
     def has_unbookable_fill(self, scope: GuardScope) -> bool:
@@ -446,11 +444,6 @@ class OrderResolutionGuard:
         if sequence <= self._refresh_applied:
             return
         self._refresh_applied = sequence
-        self._unbookable_orders = {
-            GuardKey(guard.key.wallet_public_id, guard.key.exchange, guard.key.client_order_id)
-            for guard in durable
-            if guard.hold_kind == FILL_WITHOUT_EXEC_ID
-        }
         self._unbookable_scopes = {
             (guard.key.wallet_public_id, guard.key.exchange, guard.instrument)
             for guard in durable

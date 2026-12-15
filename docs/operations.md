@@ -940,7 +940,11 @@ Paper commands and cancels do not require a live CREATE guard.
 The outbox and executor both check the original admission. A legacy command
 without a matching guard remains blocked. Never create a replacement guard
 to authorize a replay. Kraken checks again in the wallet transaction before
-the send claim commits. Recovery holds, owner resets and reopened generations
+the send claim commits. If another guard has reopened since admission, the
+fresh wallet check must still prove a covered exit. Rotating a Kraken
+trading credential invalidates cached inventory in the same transaction.
+The new credential must supply fresh evidence before admission can resume.
+Recovery holds, owner resets and reopened generations
 cannot authorize a new send. Missing evidence and read failures hold the
 order for verification. A durable rejection prevents resubmission even
 before the coordinator sweeps the order.
@@ -948,8 +952,12 @@ before the coordinator sweeps the order.
 The coordinator checks for release after fills, rejections, cancels and
 expiry, and sweeps open guards every 15 seconds. The wallet fence precedes
 the per-order locks. Terminal fills and cancels require a venue cumulative
-quantity that agrees with durable bookings. An uncontradicted rejection can
-also end the order. The absence of venue events is sufficient only for a
+quantity that agrees with durable bookings. Every terminal total must be
+finite and nonnegative. Conflicting totals, including zero and a positive
+quantity, keep the guard open. An uncontradicted rejection can
+also end the order. A Kraken send claim requires the wallet's definitive
+rejection record as well. Conflicting wallet activity requires review.
+The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
 has since expired. Elapsed time alone never releases a guard.
@@ -960,7 +968,11 @@ has a unique key on wallet, exchange, client order id and venue execution id.
 A fill already booked before a restart is dropped before it reaches the
 engine. When a live fill lacks a unique venue execution identifier and
 no durable alias can establish it, the coordinator logs an ERROR and holds
-the order (`fill_without_exec_id`) until an audited owner reset. It withholds
+the order (`fill_without_exec_id`) until an audited owner reset. A reset
+cannot authorize replay of an unidentified fill. A terminal update with
+zero size delta and no fee can still settle the order status without a new
+booking. During recovery the event must identify one matching engine shard
+before the coordinator can adopt a booking. It withholds
 the affected position projection. Proven reductions and unrelated wallets
 remain available. If the hold cannot be persisted, recovery fails closed.
 If a checkpoint still meets a duplicate, the database refuses the whole

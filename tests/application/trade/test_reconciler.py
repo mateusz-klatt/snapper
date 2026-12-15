@@ -58,7 +58,7 @@ def _make_cmd(**overrides: Any) -> TradeCommandRow:
         "status": "dispatched",
         "attempt_count": 1,
         "last_error": None,
-        "created_at": now,
+        "created_at": now - timedelta(seconds=1),
         "dispatched_at": now,
         "acked_at": None,
         "terminal_at": None,
@@ -81,6 +81,7 @@ def _make_event(**overrides: Any) -> VenueEventRow:
     row: dict[str, Any] = {
         "id": 1,
         "public_id": "ve-1",
+        "wallet_public_id": "wallet-1",
         "timestamp": now,
         "session_id": "s1",
         "sequence_id": 1,
@@ -141,6 +142,47 @@ def _make_loop(repo: Any, interval_seconds: float = 60.0) -> tuple[Reconciliatio
 
 class TestFoldLifecycleAdvance:
     """Pure fold of venue events into a command status advance."""
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"wallet_public_id": None},
+            {"wallet_public_id": "wallet-2"},
+            {"mode": "paper"},
+            {"instrument": "ETH-USD"},
+            {"exchange": "other"},
+            {"client_order_id": "cid-2"},
+            {"command_public_id": "another-command"},
+            {"side": "sell"},
+            {"received_at": datetime(2020, 1, 1, tzinfo=UTC)},
+        ],
+    )
+    def test_fold_rejects_mismatched_evidence(
+        self, changes: dict[str, str | datetime | None]
+    ) -> None:
+        """Only evidence attributable to the command advances it.
+
+        Given: an acceptance with missing or contradictory identity or timing,
+        When: the command's lifecycle is folded,
+        Then: the evidence leaves the command untouched.
+        """
+        assert fold_lifecycle_advance(_make_cmd(), [_make_event(**changes)]) is None
+
+    def test_fold_recognizes_equivalent_wallet_ids(self) -> None:
+        """Equivalent UUID spellings keep legitimate evidence visible.
+
+        Given: an acceptance stored with a compact uppercase wallet UUID,
+        When: a command carrying the canonical form is folded,
+        Then: the command advances on its own acceptance.
+        """
+        wallet = "00000000-0000-7000-8000-0000000000ab"
+        cmd = _make_cmd(wallet_public_id=wallet)
+        event = _make_event(
+            wallet_public_id=wallet.replace("-", "").upper(), command_public_id=cmd["public_id"]
+        )
+        advance = fold_lifecycle_advance(cmd, [event])
+        assert advance is not None
+        assert advance.status == TradeCommandStatusEnum.ACCEPTED
 
     def test_no_events_is_noop(self) -> None:
         """No evidence folds to no advance.
@@ -553,14 +595,15 @@ class TestReconcileCycleFold:
         Then: no lifecycle events are read, the retirement pass looks the
             target up only, and no advance happens.
         """
-        repo = _make_repo(cmds=[_make_cmd(command_type="cancel")])
+        cancel = _make_cmd(command_type="cancel")
+        repo = _make_repo(cmds=[cancel])
         repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
         repo.get_latest_venue_event_received_at = AsyncMock(return_value=None)
         recon, _ = _make_loop(repo)
         await recon._reconcile_cycle()
         repo.get_order_lifecycle_events.assert_not_awaited()
         repo.get_active_create_command_by_client_order_id.assert_awaited_once_with(
-            "cid-1", "kraken"
+            "cid-1", "kraken", scope=cancel
         )
         repo.get_latest_venue_event_received_at.assert_not_awaited()
         repo.advance_trade_command_lifecycle.assert_not_awaited()
@@ -1066,8 +1109,11 @@ def _retirement_repo(
         client_order_id: str,
         event_types: tuple[str, ...],
         statuses: tuple[str, ...] | None = None,
+        *,
+        scope: TradeCommandRow,
     ) -> datetime | None:
         """Return the configured evidence time for one query shape."""
+        assert scope == target
         return evidence.get((tuple(event_types), statuses))
 
     repo.get_latest_venue_event_received_at = AsyncMock(side_effect=latest)
@@ -1292,7 +1338,7 @@ class TestCancelRetirement:
         """
         received = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
         advance = fold_lifecycle_advance(
-            _make_cmd(status="accepted"),
+            _make_cmd(status="accepted", created_at=received),
             [
                 _make_event(id=1, event_type="order_accepted", received_at=received),
                 _make_event(

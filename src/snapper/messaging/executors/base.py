@@ -2308,6 +2308,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if self._validate_command_invariants(replace_msg, exchange_name, topic_instrument):
             await self._process_replace(replace_msg)
 
+    def _delivery_identity(self, client_order_id: str) -> GuardKey | str:
+        """Scope live delivery checks to the executor's own venue and wallet."""
+        venue = self._get_exchange_name()
+        if venue == ExchangeEnum.PAPER:
+            return client_order_id
+        return GuardKey(self.wallet_public_id, venue, client_order_id)
+
     async def _is_duplicate_submit(self, order: OrderRequestData) -> bool:
         """Detect a replayed submit command before it can touch the venue.
 
@@ -2369,7 +2376,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return True
         if isinstance(self.repository, SQLAlchemyRepository):
             try:
-                if await self.repository.has_order_submit_evidence(cid):
+                identity = self._delivery_identity(cid)
+                if await self.repository.has_order_submit_evidence(identity):
                     evidence = await self._replayed_submit_evidence(order, self.repository)
                     if evidence == {"order_breaker_open"}:
                         logger.warning(
@@ -2411,8 +2419,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> frozenset[str]:
         """Only matching live intent and scoped evidence may resume a terminal disposition.
 
-        A client ID alone can stop a replay, but it may belong to another
-        wallet. Never infer a live refusal from the unscoped duplicate check.
+        The first probe uses the wallet and venue. Recheck the command,
+        request terms and disposition under lock before replaying a refusal.
         """
         if self._get_exchange_name() == ExchangeEnum.PAPER:
             for kind in ("order_breaker_open", _INTERLOCK_BLOCKED_EVENT_TYPE):
@@ -2853,7 +2861,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             already_recorded = isinstance(
                 self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(cid, "order_breaker_open")
+            ) and await self.repository.has_venue_event(
+                self._delivery_identity(cid), "order_breaker_open"
+            )
             if not already_recorded:
                 await self._record_venue_event(
                     {
@@ -3126,7 +3136,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             already_recorded = isinstance(
                 self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(cid, _INTERLOCK_BLOCKED_EVENT_TYPE)
+            ) and await self.repository.has_venue_event(
+                self._delivery_identity(cid), _INTERLOCK_BLOCKED_EVENT_TYPE
+            )
             if not already_recorded:
                 await self._record_venue_event(
                     {
@@ -4193,7 +4205,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 continue
             try:
                 if isinstance(self.repository, SQLAlchemyRepository) and (
-                    await self.repository.has_venue_event(client_order_id, "order_terminal")
+                    await self.repository.has_venue_event(
+                        self._delivery_identity(client_order_id), "order_terminal"
+                    )
                 ):
                     self._clear_recorded_order_terminal(client_order_id)
                     continue
@@ -7479,7 +7493,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             already_durable = isinstance(
                 self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(client_order_id, "order_accepted")
+            ) and await self.repository.has_venue_event(
+                self._delivery_identity(client_order_id), "order_accepted"
+            )
             if not already_durable:
                 await self._record_venue_event(accept_event)
         except Exception:

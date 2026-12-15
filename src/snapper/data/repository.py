@@ -309,6 +309,7 @@ from snapper.data.models import InstrumentFeedHealth
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveWalletObservation
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import MarketView
 from snapper.data.models import MarketViewSource
@@ -363,12 +364,14 @@ from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
 from snapper.data.order_locks import begin_order_transaction
+from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import scoped_events
 from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
 from snapper.data.pnl_correction_state import IdAggregate
@@ -1880,6 +1883,97 @@ def where_active(model: type[Any], at: datetime) -> tuple[Any, Any]:
         Tuple of two filter clauses: (timestamp <= t, known_to > t).
     """
     return model.timestamp <= at, model.known_to > at
+
+
+def _scope_identity(value: ColumnElement[str], dialect: str) -> ColumnElement[str]:
+    """Compare native UUIDs directly and canonicalize SQLite UUID spellings."""
+    if dialect == "postgresql":
+        return value
+    return func.coalesce(_canonical_uuid_text_sql(value), value)
+
+
+def _scope_value(value: str | None) -> str | None:
+    """Preserve legacy opaque IDs while normalizing wallet UUIDs for SQLite."""
+    return canonical_wallet(value) if value else value
+
+
+def _cancel_order_scope(
+    scope: TradeCommandRow | None, as_of: datetime, dialect: str
+) -> tuple[ColumnElement[bool], ...]:
+    """Verify the wallet, mode and active market before adopting a venue order ID."""
+    if scope is None:
+        return ()
+    instrument = (
+        select(Instrument.id)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .where(
+            Instrument.public_id == Order.instrument_public_id,
+            Instrument.exchange == scope["exchange"],
+            Symbol.native_symbol == scope["instrument"],
+            *where_active(Instrument, as_of),
+            *where_active(Symbol, as_of),
+        )
+        .exists()
+    )
+    return (
+        Order.client_order_id == scope["client_order_id"],
+        Order.mode == scope["mode"],
+        _scope_identity(Order.wallet_public_id.expression, dialect)
+        == _scope_value(scope["wallet_public_id"]),
+        instrument,
+    )
+
+
+def _create_scope(scope: TradeCommandRow | None, dialect: str) -> tuple[ColumnElement[bool], ...]:
+    """Exclude commands of a different mode, venue, instrument or wallet."""
+    if scope is None:
+        return ()
+    return (
+        TradeCommand.client_order_id == scope["client_order_id"],
+        TradeCommand.exchange == scope["exchange"],
+        TradeCommand.mode == scope["mode"],
+        TradeCommand.instrument == scope["instrument"],
+        _scope_identity(TradeCommand.wallet_public_id.expression, dialect)
+        == _scope_value(scope["wallet_public_id"]),
+    )
+
+
+def _event_scope(scope: TradeCommandRow | None, dialect: str) -> tuple[ColumnElement[bool], ...]:
+    """Require lifecycle events attributable to this CREATE before taking a maximum."""
+    if scope is None:
+        return ()
+    return (
+        VenueEvent.client_order_id == scope["client_order_id"],
+        VenueEvent.exchange == scope["exchange"],
+        VenueEvent.mode == scope["mode"],
+        VenueEvent.instrument == scope["instrument"],
+        _scope_identity(VenueEvent.wallet_public_id.expression, dialect)
+        == _scope_value(scope["wallet_public_id"]),
+        VenueEvent.received_at >= scope["created_at"],
+        or_(
+            VenueEvent.command_public_id.is_(None),
+            VenueEvent.command_public_id == scope["public_id"],
+        ),
+        or_(VenueEvent.side.is_(None), VenueEvent.side == scope["side"]),
+    )
+
+
+def _event_matches_create(dialect: str) -> tuple[ColumnElement[bool], ...]:
+    """Scope both sides of the rejection backstop before applying its per-cycle limit."""
+    return (
+        VenueEvent.client_order_id == TradeCommand.client_order_id,
+        VenueEvent.exchange == TradeCommand.exchange,
+        VenueEvent.mode == TradeCommand.mode,
+        VenueEvent.instrument == TradeCommand.instrument,
+        _scope_identity(VenueEvent.wallet_public_id.expression, dialect)
+        == _scope_identity(TradeCommand.wallet_public_id.expression, dialect),
+        VenueEvent.received_at >= TradeCommand.created_at,
+        or_(
+            VenueEvent.command_public_id.is_(None),
+            VenueEvent.command_public_id == TradeCommand.public_id,
+        ),
+        or_(VenueEvent.side.is_(None), VenueEvent.side == TradeCommand.side),
+    )
 
 
 _PNL_FX_MINUTE_BATCH: Final[int] = 400
@@ -8893,11 +8987,16 @@ class Repository(ABC):
         ...
 
     async def get_active_create_command_by_client_order_id(
-        self, client_order_id: str, exchange: str
+        self,
+        client_order_id: str,
+        exchange: str,
+        *,
+        scope: TradeCommandRow | None = None,
     ) -> TradeCommandRow | None:
         """Resolve durable CREATE lineage or fail closed for unsupported storage.
 
         Args:
+            scope: Optional command whose wallet, mode and market must match.
             client_order_id: Actual execution client identifier.
             exchange: Actual executor venue.
 
@@ -9278,6 +9377,8 @@ class Repository(ABC):
         self,
         client_order_id: str,
         as_of: datetime,
+        *,
+        scope: TradeCommandRow | None = None,
     ) -> str | None:
         """Fetch the active exchange_order_id for a given client_order_id.
 
@@ -9289,6 +9390,7 @@ class Repository(ABC):
         been assigned an ``exchange_order_id`` yet.
 
         Args:
+            scope: Optional command whose wallet, mode and market must match.
             client_order_id: Client-side order id.
             as_of: Temporal point for SCD2 active-version selection.
 
@@ -28467,6 +28569,8 @@ class SQLAlchemyRepository(Repository):
         self,
         client_order_id: str,
         as_of: datetime,
+        *,
+        scope: TradeCommandRow | None = None,
     ) -> str | None:
         """Return the venue-assigned order id for a client_order_id, if any.
 
@@ -28475,6 +28579,7 @@ class SQLAlchemyRepository(Repository):
         desc as a deterministic tie-breaker.
 
         Args:
+            scope: Optional command whose wallet, mode and market must match.
             client_order_id: Client-side order id.
             as_of: Temporal point for active-version selection.
 
@@ -28486,6 +28591,7 @@ class SQLAlchemyRepository(Repository):
             result = await s.execute(
                 select(Order.exchange_order_id)
                 .where(
+                    *_cancel_order_scope(scope, as_of, self.dialect_name),
                     Order.client_order_id == client_order_id,
                     Order.exchange_order_id.is_not(None),
                     *where_active(Order, as_of),
@@ -29218,7 +29324,11 @@ class SQLAlchemyRepository(Repository):
         }
 
     async def get_active_create_command_by_client_order_id(
-        self, client_order_id: str, exchange: str
+        self,
+        client_order_id: str,
+        exchange: str,
+        *,
+        scope: TradeCommandRow | None = None,
     ) -> TradeCommandRow | None:
         """Strict create/submit command lookup for executor adoption sweeps.
 
@@ -29232,6 +29342,7 @@ class SQLAlchemyRepository(Repository):
         guessing.
 
         Args:
+            scope: Optional command whose wallet, mode and market must match.
             client_order_id: The venue client id observed on the order.
             exchange: The executor's exchange name.
 
@@ -29245,6 +29356,7 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as s:
             result = await s.execute(
                 select(TradeCommand).where(
+                    *_create_scope(scope, self.dialect_name),
                     TradeCommand.client_order_id == client_order_id,
                     TradeCommand.exchange == exchange,
                     TradeCommand.command_type.in_(_LIFECYCLE_FOLD_COMMAND_TYPES),
@@ -29471,7 +29583,7 @@ class SQLAlchemyRepository(Repository):
         latest_rejection = (
             select(func.coalesce(func.max(VenueEvent.id), 0))
             .where(
-                VenueEvent.client_order_id == TradeCommand.client_order_id,
+                *_event_matches_create(self.dialect_name),
                 VenueEvent.event_type == "order_rejected",
             )
             .correlate(TradeCommand)
@@ -29480,7 +29592,7 @@ class SQLAlchemyRepository(Repository):
         live_after_rejection = (
             select(VenueEvent.id)
             .where(
-                VenueEvent.client_order_id == TradeCommand.client_order_id,
+                *_event_matches_create(self.dialect_name),
                 VenueEvent.event_type.in_(("order_accepted", "fill_observed")),
                 VenueEvent.id > latest_rejection,
             )
@@ -32374,7 +32486,7 @@ class SQLAlchemyRepository(Repository):
             await session.commit()
             return closed
 
-    async def has_order_submit_evidence(self, client_order_id: str) -> bool:
+    async def has_order_submit_evidence(self, client_order_id: str | GuardKey) -> bool:
         """Return True when durable evidence shows the submit may have reached the venue.
 
         Probes the append-only ``venue_events`` for any
@@ -32391,12 +32503,17 @@ class SQLAlchemyRepository(Repository):
         — only a venue lookup by client id could close that window.
 
         Args:
-            client_order_id: Client order id of the replayed command.
+            client_order_id: Scoped key for live dispatch or a legacy client ID.
 
         Returns:
             True when at least one evidence event exists.
         """
         async with self.session() as s:
+            if isinstance(client_order_id, GuardKey):
+                return any(
+                    event.event_type in _ORDER_SUBMIT_EVIDENCE_EVENT_TYPES
+                    for event in await scoped_events(s, client_order_id)
+                )
             result = await s.execute(
                 select(VenueEvent.id)
                 .where(
@@ -32407,7 +32524,7 @@ class SQLAlchemyRepository(Repository):
             )
             return result.first() is not None
 
-    async def has_venue_event(self, client_order_id: str, event_type: str) -> bool:
+    async def has_venue_event(self, client_order_id: str | GuardKey, event_type: str) -> bool:
         """Return True when a venue event of the given type exists for the order.
 
         Targeted single-type probe (vs the multi-type
@@ -32420,13 +32537,18 @@ class SQLAlchemyRepository(Repository):
         closed.
 
         Args:
-            client_order_id: Client order id to probe.
+            client_order_id: Live wallet key or a legacy client ID.
             event_type: Exact venue event type to look for.
 
         Returns:
             True when at least one matching event exists.
         """
         async with self.session() as s:
+            if isinstance(client_order_id, GuardKey):
+                return any(
+                    event.event_type == event_type
+                    for event in await scoped_events(s, client_order_id)
+                )
             result = await s.execute(
                 select(VenueEvent.id)
                 .where(
@@ -32476,6 +32598,10 @@ class SQLAlchemyRepository(Repository):
                 .where(
                     VenueEvent.client_order_id == client_order_id,
                     VenueEvent.event_type == "order_terminal",
+                    VenueEvent.mode == row["mode"],
+                    VenueEvent.exchange == row["exchange"],
+                    _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
+                    == _scope_value(row.get("wallet_public_id") or ""),
                 )
                 .limit(1)
             )
@@ -32518,6 +32644,8 @@ class SQLAlchemyRepository(Repository):
         client_order_id: str,
         event_types: Sequence[str],
         statuses: Sequence[str] | None = None,
+        *,
+        scope: TradeCommandRow | None = None,
     ) -> datetime | None:
         """Return the newest ``received_at`` of an order's venue events of the given types.
 
@@ -32528,6 +32656,7 @@ class SQLAlchemyRepository(Repository):
         time. Served by ``ix_venue_events_cid_event_type``.
 
         Args:
+            scope: Optional command whose wallet, mode and market must match.
             client_order_id: Order whose venue events are read.
             event_types: Venue event types that count.
             statuses: Optional statuses that count, compared case-insensitively.
@@ -32537,6 +32666,7 @@ class SQLAlchemyRepository(Repository):
             event qualifies.
         """
         conditions: list[ColumnElement[bool]] = [
+            *_event_scope(scope, self.dialect_name),
             VenueEvent.client_order_id == client_order_id,
             VenueEvent.event_type.in_(list(event_types)),
         ]
@@ -40297,8 +40427,9 @@ class SQLAlchemyRepository(Repository):
         sequence_id: int,
         timestamp: datetime,
     ) -> WalletCredentialRow:
-        """SCD2 close + insert rotation of a wallet credential."""
+        """Rotate a credential and invalidate cached Kraken inventory under the wallet fence."""
         async with self.session() as s:
+            await self._begin_execution_insert_transaction(s)
             existing = (
                 (
                     await s.execute(
@@ -40314,6 +40445,18 @@ class SQLAlchemyRepository(Repository):
             if existing is None:
                 raise CredentialNotFoundError(
                     f"active credential {credential_public_id} not found at {timestamp.isoformat()}"
+                )
+            if existing.exchange == "kraken" and existing.credential_type == "api_key_secret":
+                wallet = canonical_wallet(existing.wallet_public_id)
+                await lock_wallet_fence(s, self.dialect_name, wallet)
+                s.add(
+                    LiveWalletObservation(
+                        wallet_id=wallet,
+                        observed_at=timestamp,
+                        account_id=None,
+                        evidence=None,
+                        spent=False,
+                    )
                 )
             await s.execute(
                 update(WalletCredential)

@@ -19,6 +19,7 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.contracts import AccountBalance
@@ -851,7 +852,9 @@ class TestAmbiguousReconResolution:
         ex._record_venue_event = AsyncMock()
         await ex._retry_accept_event("cid-1")
         ex._record_venue_event.assert_not_awaited()
-        ex.repository.has_venue_event.assert_awaited_once_with("cid-1", "order_accepted")
+        ex.repository.has_venue_event.assert_awaited_once_with(
+            GuardKey(ex.wallet_public_id, "kraken", "cid-1"), "order_accepted"
+        )
         assert "cid-1" not in ex._unhealed_accept_events
         assert pending.accept_event_pending is False
 

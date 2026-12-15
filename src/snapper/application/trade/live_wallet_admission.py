@@ -196,7 +196,9 @@ async def claim_wallet_send(
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
     await _require_exposure(repository, store, terms, snapshot.evidence, others)
     key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)
-    await require_wallet_dispatch_guard(store.session, repository.dialect_name, key, terms)
+    await require_wallet_dispatch_guard(
+        store.session, repository.dialect_name, key, terms, covered_exit=closing
+    )
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
         client_id,

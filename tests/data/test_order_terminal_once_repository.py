@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventInsertRow
 
@@ -273,3 +274,24 @@ async def test_latest_received_at_filters_types_and_statuses(
     assert await read("cid-1", ("order_terminal",)) == times[4]
     assert await read("cid-1", ("order_terminal",), ("filled", "closed")) is None
     assert await read("cid-missing", ("order_terminal",)) is None
+
+
+@pytest.mark.asyncio
+async def test_same_client_id_does_not_hide_another_wallet_terminal(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Track retry evidence separately for each live wallet.
+
+    Given: A different wallet recorded a terminal for the same client order ID.
+    When: The local executor retries its own terminal after a restart.
+    Then: The foreign event cannot suppress it and the retry remains idempotent.
+    """
+    foreign = _event()
+    foreign["wallet_public_id"] = "01976e5a-7123-4555-8000-bbbbbbbbbbbb"
+    assert await repository.insert_order_terminal_once(foreign)
+    identity = GuardKey(_WALLET, "kraken", "cid-1")
+    assert not await repository.has_venue_event(identity, "order_terminal")
+    assert await repository.insert_order_terminal_once(_event(sequence_id=2))
+    assert await repository.has_venue_event(identity, "order_terminal")
+    assert not await repository.insert_order_terminal_once(_event(sequence_id=3))
+    assert await _terminal_count(repository, "cid-1") == 2

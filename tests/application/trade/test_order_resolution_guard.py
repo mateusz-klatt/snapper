@@ -11,7 +11,9 @@ import pytest
 from loguru import logger
 
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import HealthStatusEnum
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -19,10 +21,12 @@ from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from tests.helpers.order_resolution import NOW
+from tests.helpers.order_resolution import SHARD
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
+from tests.helpers.order_resolution import command_row
 from tests.helpers.order_resolution import guard_row
 from tests.helpers.order_resolution import open_tracked
 
@@ -207,14 +211,79 @@ async def test_restart_skips_foreign_and_owner_reviewed_fills(
     assert guard.unresolved_orders() == []
     await guard.restore_unbookable_fills(repository, lambda _shard: True)
     assert guard.has_unbookable_fill(SCOPE)
+    [observation] = await repository.get_venue_events_after(SHARD, 0)
+    assert guard.blocks_replay(observation)
+    with pytest.raises(OrderResolutionRefusalError):
+        await repository.insert_trade_command(command_row("cid-next", "created"))
     rows = await guard._store.list_open()
     async with repository.session() as session:
         await release_by_owner(session, rows, ("owner", "verified"), NOW)
         await session.commit()
+    await guard.refresh()
+    assert not guard.has_unbookable_fill(SCOPE)
+    assert guard.blocks_replay(observation)
     guard.reset()
     await guard.restore_unbookable_fills(repository, lambda _shard: True)
     assert guard.unresolved_orders() == []
     assert not guard.has_unbookable_fill(SCOPE)
+    assert guard.blocks_replay(observation)
+    await repository.insert_trade_command(command_row("cid-next", "created"))
+    await guard.refresh()
+    assert guard.unresolved(SCOPE) == ["cid-next"]
+
+
+@pytest.mark.parametrize("identifier", ["exec_id", "trade_id"])
+async def test_replay_books_only_the_identified_copy_after_owner_reset(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, identifier: str
+) -> None:
+    """Keep the original observation out of the position after durable attribution.
+
+    Given: an owner reviewed an unidentified fill and the venue later supplied its ID.
+    When: a fresh coordinator replays both durable observations.
+    Then: the position and turnover reflect one fill with only its native ID.
+    """
+    await add_event(repository, "fill_observed", side="buy", fill_size=1.0, fill_price=100.0)
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    rows = await guard._store.list_open()
+    async with repository.session() as session:
+        await release_by_owner(session, rows, ("owner", "verified"), NOW)
+        await session.commit()
+    await add_event(
+        repository,
+        "fill_observed",
+        side="buy",
+        fill_size=1.0,
+        fill_price=100.0,
+        **{identifier: "native-id"},
+    )
+    recovered = OrderResolutionGuard(OrderResolutionStore(repository))
+    await recovered.restore_unbookable_fills(repository, lambda _shard: True)
+    events = await repository.get_venue_events_after(SHARD, 0)
+    projection = TradeService().project_fill_state_from_events(
+        [event for event in events if not recovered.blocks_replay(event)]
+    )
+    assert projection["position_qty"] == 1.0
+    assert projection["turnover"] == 100.0
+    assert list(projection["seen_exec_ids"]) == ["native-id"]
+
+
+async def test_replay_exclusion_only_applies_to_unidentified_live_fills(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """Keep lifecycle events and paper fills eligible for replay.
+
+    Given: an empty mirror, a live fill with blank IDs and a cancellation.
+    When: recovery checks the events and a paper copy of the fill.
+    Then: only the unidentified live fill is excluded.
+    """
+    await add_event(repository, "fill_observed", exec_id="", trade_id="", fill_size=1.0)
+    await add_event(repository, "order_terminal", status="canceled")
+    live, terminal = await repository.get_venue_events_after(SHARD, 0)
+    paper = live.copy()
+    paper["mode"] = "paper"
+    assert guard.blocks_replay(live)
+    assert not guard.blocks_replay(terminal)
+    assert not guard.blocks_replay(paper)
 
 
 async def test_hold_and_contradiction(

@@ -940,7 +940,14 @@ class OutboxDispatcher:
         if age_s <= ttl:
             return _ExpiryOutcome.INELIGIBLE
         try:
-            if await self._repo.has_order_submit_evidence(cmd["client_order_id"]):
+            identity = (
+                cmd["client_order_id"]
+                if cmd["mode"] == "paper"
+                else GuardKey(
+                    cmd["wallet_public_id"] or "", cmd["exchange"], cmd["client_order_id"]
+                )
+            )
+            if await self._repo.has_order_submit_evidence(identity):
                 if publish_on_evidence:
                     logger.warning(
                         f"OutboxDispatcher: command {cmd['public_id']} is stale "

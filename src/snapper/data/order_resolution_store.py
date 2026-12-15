@@ -25,6 +25,8 @@ from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
+from math import isclose
+from math import isfinite
 from typing import Final
 from typing import Protocol
 
@@ -127,8 +129,19 @@ class VenueEvidence:
     venue_cum: float
     filled_terminal: bool
     never_dispatched: bool
-    terminal_cum: float | None = None
+    terminal_cums: tuple[float, ...] = ()
     conflicting: bool = False
+
+    def matches_finals(self, quantity: float) -> bool:
+        """Check the quantity directly against every reported final cumulative.
+
+        Args:
+            quantity: Total booked or observed for this order.
+
+        Returns:
+            True when no authoritative final disagrees with the quantity.
+        """
+        return all(quantities_match(quantity, final) for final in self.terminal_cums)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +150,7 @@ class ResolutionProof:
 
     ``outcome`` is ``released``, ``already_released``, ``unknown_guard``,
     ``held``, ``rejection_contradicted``, ``not_terminal``,
-    ``terminal_without_cumulative`` or ``booked_mismatch``.
+    ``terminal_without_cumulative``, ``ambiguous_evidence`` or ``booked_mismatch``.
     """
 
     outcome: str
@@ -150,6 +163,11 @@ class ResolutionProof:
         return self.outcome in {RELEASED, "already_released"}
 
 
+def _valid_quantity(quantity: float) -> bool:
+    """Only finite, nonnegative fills and cumulative quantities can support proof."""
+    return isfinite(quantity) and quantity >= 0.0
+
+
 def quantities_match(booked: float, venue_cum: float) -> bool:
     """Compare booked and venue quantities within float noise only.
 
@@ -158,9 +176,14 @@ def quantities_match(booked: float, venue_cum: float) -> bool:
         venue_cum: Venue cumulative fill.
 
     Returns:
-        True when the two agree to nine significant digits.
+        True when both quantities are valid and agree to nine significant
+        digits. An explicit zero must match zero exactly.
     """
-    return abs(booked - venue_cum) <= _QUANTITY_TOLERANCE * max(1.0, abs(venue_cum))
+    return (
+        _valid_quantity(booked)
+        and _valid_quantity(venue_cum)
+        and isclose(booked, venue_cum, rel_tol=_QUANTITY_TOLERANCE)
+    )
 
 
 def assess_evidence(evidence: VenueEvidence) -> str | None:
@@ -174,23 +197,24 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
     A terminal report or a ``filled`` fill is terminal only with the venue's
     cumulative fill on the same row: without it, a cancel that overtook a
     fill would compare zero booked with zero reported and release an order
-    that filled.
+    that filled. Each final must also agree with the highest observed
+    cumulative and cover the sum of all observed fill deltas.
 
     Args:
         evidence: Durable venue evidence for the order.
 
     Returns:
         None when the order is terminal, otherwise ``rejection_contradicted``,
-        ``terminal_without_cumulative`` or ``not_terminal``.
+        ``ambiguous_evidence``, ``terminal_without_cumulative`` or ``not_terminal``.
     """
     types = evidence.event_types
-    if evidence.conflicting:
+    if evidence.conflicting or not evidence.matches_finals(evidence.venue_cum):
         return REJECTION_CONTRADICTED if types & _REJECTION_TYPES else "ambiguous_evidence"
     if types & _REJECTION_TYPES:
         return REJECTION_CONTRADICTED if types & _CONTRADICTING_TYPES else None
     if evidence.never_dispatched:
         return None
-    if evidence.terminal_cum is not None:
+    if evidence.terminal_cums:
         return None
     if evidence.filled_terminal or "order_terminal" in types:
         return TERMINAL_WITHOUT_CUMULATIVE
@@ -254,14 +278,21 @@ async def booked_quantity(session: AsyncSession, key: GuardKey) -> float:
     Returns:
         The booked quantity, 0.0 when nothing is booked.
     """
-    total = await session.scalar(
-        select(func.coalesce(func.sum(OrderBookedFill.quantity), 0.0)).where(
+    total, _ = await _booked_summary(session, key)
+    return total
+
+
+async def _booked_summary(session: AsyncSession, key: GuardKey) -> tuple[float, bool]:
+    """Check the minimum as well as the sum so negative bookings cannot net out."""
+    result = await session.execute(
+        select(func.sum(OrderBookedFill.quantity), func.min(OrderBookedFill.quantity)).where(
             OrderBookedFill.wallet_public_id == key.wallet_public_id,
             OrderBookedFill.exchange == key.exchange,
             OrderBookedFill.client_order_id == key.client_order_id,
         )
     )
-    return float(total or 0.0)
+    total, minimum = result.one()
+    return float(total or 0.0), _valid_quantity(float(minimum or 0.0))
 
 
 async def current_creates(session: AsyncSession, key: GuardKey) -> list[TradeCommand]:
@@ -355,10 +386,10 @@ def conflicting_disposition(
     refusals = kinds & _REJECTION_TYPES
     if not refusals:
         return False
-    if len(refusals) > 1 or kinds & _CONTRADICTING_TYPES or venue_id:
+    if started or len(refusals) > 1 or kinds & _CONTRADICTING_TYPES or venue_id:
         return True
     if refusals & LOCAL_REFUSALS:
-        return started or "order_submit_unknown" in kinds
+        return "order_submit_unknown" in kinds
     if "order_submit_unknown" not in kinds:
         return False
     unknown = [row for row in events if row.event_type == "order_submit_unknown"]
@@ -382,7 +413,7 @@ async def _conflicting_history(
     return conflicting_disposition(
         rows,
         types,
-        started=bool(types & LOCAL_REFUSALS) and await unresolved_send(session, key),
+        started=bool(types & _REJECTION_TYPES) and await unresolved_send(session, key),
         venue_id=command.exchange_order_id if command else None,
     )
 
@@ -394,8 +425,8 @@ async def read_venue_evidence(
 
     The cumulative fill is the larger of the highest reported cumulative and
     the sum of fill deltas, so a missing cumulative never lowers it. The
-    terminal cumulative is the highest cumulative carried by a terminal row:
-    an ``order_terminal`` or a ``filled`` fill. With no
+    final cumulatives on every ``order_terminal`` and ``filled`` fill are kept
+    separately, including zero, so a higher total cannot hide a conflict. With no
     venue event at all, the order never reached the venue when its command
     ended before dispatch, or when the executor recorded a refusal before
     any send and no dispatch marker exists.
@@ -415,17 +446,23 @@ async def read_venue_evidence(
     summed = sum(float(row.fill_size or 0.0) for row in fills)
     filled_rows = [row for row in fills if str(row.status or "").lower() == "filled"]
     terminal_rows = [row for row in rows if row.event_type == "order_terminal"] + filled_rows
-    terminal_cums = [
+    terminal_cums = tuple(
         float(row.cum_fill_size) for row in terminal_rows if row.cum_fill_size is not None
-    ]
+    )
+    invalid = any(
+        not _valid_quantity(quantity)
+        for row in rows
+        for quantity in (row.fill_size, row.cum_fill_size)
+        if quantity is not None
+    )
     never_dispatched = not rows and await _never_reached_venue(session, key, refused_before_send)
     return VenueEvidence(
         types,
         max(highest, summed),
         bool(filled_rows),
         never_dispatched,
-        max(terminal_cums) if terminal_cums else None,
-        bool(rows) and await _conflicting_history(session, key, rows, types),
+        terminal_cums,
+        invalid or (bool(rows) and await _conflicting_history(session, key, rows, types)),
     )
 
 
@@ -473,7 +510,7 @@ async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
         key: Guarded order.
 
     Returns:
-        True if a local refusal must not be used to settle the send.
+        True if a refusal cannot settle the wallet's outstanding send evidence.
     """
     facts = {
         row.fact: row
@@ -484,6 +521,8 @@ async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
             )
         )
     }
+    if facts.keys() & {"accepted", "terminal", "settled", "unusable_report"}:
+        return True
     started = facts.get("started")
     closed = facts.get("closed")
     return started is not None and not (
@@ -546,6 +585,34 @@ def _fact(
         reason=reason[:512],
         detail=detail,
     )
+
+
+async def has_other_open_guard(session: AsyncSession, key: GuardKey, instrument: str) -> bool:
+    """Look for another unresolved order while the sender holds the wallet fence.
+
+    Only the original candidate generation is exempt. The fence serialises
+    guard creation, so the sender need not lock any peer orders.
+
+    Args:
+        session: Sender's fenced session.
+        key: Guard that admitted this command.
+        instrument: Native instrument of the admitted command.
+
+    Returns:
+        True when another guard in the same scope has no release fact.
+    """
+    peer = await session.scalar(
+        select(OrderResolutionGuard.client_order_id)
+        .where(
+            OrderResolutionGuard.wallet_public_id == key.wallet_public_id,
+            OrderResolutionGuard.exchange == key.exchange,
+            OrderResolutionGuard.instrument == instrument,
+            ~_guard_filter(key),
+            ~_fact_exists(RELEASED),
+        )
+        .limit(1)
+    )
+    return peer is not None
 
 
 async def list_open_guards(
@@ -786,7 +853,7 @@ class OrderResolutionStore:
         """
         key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
         async with self._repository.session() as session:
-            await begin_guard_transaction(session, self._repository.dialect_name, key)
+            await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
             if await _latest_guard(
                 session, key.wallet_public_id, key.exchange, key.client_order_id
             ):
@@ -998,7 +1065,7 @@ class OrderResolutionStore:
             rejection or never had a guard.
         """
         async with self._repository.session() as session:
-            await begin_guard_transaction(session, self._repository.dialect_name, key)
+            await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
             evidence = await read_venue_evidence(session, key)
             held = None
             if evidence.event_types & _REJECTION_TYPES:
@@ -1019,12 +1086,16 @@ class OrderResolutionStore:
         if RELEASED in facts:
             return ResolutionProof("already_released")
         evidence = await read_venue_evidence(session, key, refused_before_send=REFUSED in facts)
-        booked = await booked_quantity(session, key)
+        booked, valid = await _booked_summary(session, key)
         if HOLD in facts:
             return ResolutionProof("held", evidence.venue_cum, booked)
         refusal = assess_evidence(evidence)
         if refusal is not None:
             return ResolutionProof(refusal, evidence.venue_cum, booked)
-        if not quantities_match(booked, evidence.venue_cum):
+        if (
+            not valid
+            or not quantities_match(booked, evidence.venue_cum)
+            or not evidence.matches_finals(booked)
+        ):
             return ResolutionProof("booked_mismatch", evidence.venue_cum, booked)
         return ResolutionProof(RELEASED, evidence.venue_cum, booked)

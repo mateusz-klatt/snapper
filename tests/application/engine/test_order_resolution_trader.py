@@ -42,8 +42,10 @@ from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
+from tests.helpers.order_resolution import command_row
 from tests.helpers.order_resolution import guard_row
 from tests.helpers.order_resolution import open_tracked
+from tests.helpers.order_resolution import seed_trade_command
 
 
 @pytest.fixture
@@ -145,6 +147,31 @@ def test_guard_built_only_for_sql_repository(
     assert live.order_resolution is guard_of(coord)
 
 
+async def _record_recovery_fill(repository: SQLAlchemyRepository, shard_key: str) -> None:
+    """Persist a terminal execution observed on the given exact shard."""
+    await repository.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": shard_key,
+            "wallet_public_id": WALLET,
+            "exchange": "kraken",
+            "mode": "live",
+            "instrument": "BTC-USD",
+            "client_order_id": "cid-1",
+            "exec_id": "E1",
+            "side": "buy",
+            "status": "filled",
+            "fill_size": 1.0,
+            "cum_fill_size": 1.0,
+            "fill_price": 100.0,
+            "timestamp": NOW,
+            "received_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 1,
+        }
+    )
+
+
 async def test_restart_rebuilds_guards_and_adopts_recovered_bookings(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
@@ -158,17 +185,9 @@ async def test_restart_rebuilds_guards_and_adopts_recovered_bookings(
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row("cid-1"))
-    await add_event(
-        repository,
-        "fill_observed",
-        status="filled",
-        fill_size=1.0,
-        cum_fill_size=1.0,
-        exec_id="E1",
-        fill_price=100.0,
-    )
     coord = coordinator(monkeypatch, repository)
     live = engine()
+    await _record_recovery_fill(repository, live._shard_key)
     coord.engines["k"] = live
     coord.trade_service.restore_from_checkpoint(
         shard_key=live._shard_key,
@@ -192,6 +211,79 @@ async def test_restart_rebuilds_guards_and_adopts_recovered_bookings(
     assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
 
 
+@pytest.mark.parametrize("with_command", [True, False])
+async def test_recovery_books_only_on_the_proven_shard(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, with_command: bool
+) -> None:
+    """Registration order cannot choose the destination of a recovered booking.
+
+    Given: two live shards for a wallet and pair, with the older shard indexed first.
+    When: only the second shard owns the durable fill and has consumed it.
+    Then: its checkpoint and booking commit together and proof releases the guard.
+    """
+    coord = coordinator(monkeypatch, repository)
+    sibling = engine()
+    sibling._shard_key = "kraken.BTC-USD.live"
+    coord.engines["older"] = sibling
+    coord.trade_service._get_or_create_shard(sibling._shard_key)
+    owner = engine()
+    coord.engines["owner"] = owner
+    await OrderResolutionStore(repository).open_guard(guard_row())
+    if with_command:
+        command = command_row("cid-1", "filled")
+        command["shard_key"] = owner._shard_key
+        await seed_trade_command(repository, command)
+    await _record_recovery_fill(repository, owner._shard_key)
+    [event] = await repository.get_venue_events_after(owner._shard_key, 0)
+    coord.trade_service.apply_venue_event(event)
+    await coord._rebuild_order_resolution()
+    assert not guard_of(coord).is_unresolved("cid-1")
+    async with repository.session() as session:
+        [booking] = await session.scalars(select(OrderBookedFill))
+        assert (booking.shard_key, booking.exec_key) == (owner._shard_key, "E1")
+    assert await repository.get_checkpoint(sibling._shard_key, datetime.now(UTC)) is None
+    checkpoint = await repository.get_checkpoint(owner._shard_key, datetime.now(UTC))
+    assert checkpoint is not None and checkpoint["position_qty"] == 1.0
+
+
+@pytest.mark.parametrize("conflict", ["missing", "no-engine", "unseen", "command", "events"])
+async def test_recovery_cannot_borrow_a_siblings_execution_id(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, conflict: str
+) -> None:
+    """A consumed id on a sibling cannot prove a guarded order was booked.
+
+    Given: a sibling engine has seen the id and the true owner lacks a complete proof.
+    When: recovery checks the durable command, observations and recovered shard.
+    Then: no checkpoint or booking is written and the guard remains open.
+    """
+    coord = coordinator(monkeypatch, repository)
+    sibling = engine()
+    sibling._shard_key = "kraken.BTC-USD.live"
+    coord.engines["older"] = sibling
+    coord.trade_service._get_or_create_shard(sibling._shard_key).seen_exec_ids["E1"] = None
+    owner = engine()
+    if conflict != "no-engine":
+        coord.engines["owner"] = owner
+    await OrderResolutionStore(repository).open_guard(guard_row())
+    await _record_recovery_fill(repository, owner._shard_key)
+    if conflict != "missing":
+        state = coord.trade_service._get_or_create_shard(owner._shard_key)
+        if conflict != "unseen":
+            state.seen_exec_ids["E1"] = None
+    if conflict == "command":
+        command = command_row("cid-1", "filled")
+        command["shard_key"] = sibling._shard_key
+        await seed_trade_command(repository, command)
+    if conflict == "events":
+        await _record_recovery_fill(repository, sibling._shard_key)
+    await coord._rebuild_order_resolution()
+    guard = guard_of(coord)
+    assert guard.is_unresolved("cid-1")
+    assert await guard.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == set()
+    assert await repository.get_checkpoint(sibling._shard_key, datetime.now(UTC)) is None
+    assert await repository.get_checkpoint(owner._shard_key, datetime.now(UTC)) is None
+
+
 async def test_rebuild_without_engine_or_projection_keeps_guard(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
@@ -207,6 +299,7 @@ async def test_rebuild_without_engine_or_projection_keeps_guard(
     coord.engines["k"] = engine()
     await coord._rebuild_order_resolution()
     assert guard_of(coord).unresolved_orders() == ["cid-1"]
+    await coord._adopt_recovered_bookings(guard_of(coord), "missing")
     coord.order_resolution = None
     await coord._rebuild_order_resolution()
 
@@ -513,6 +606,97 @@ def _wire_fill_path(
         await coord._commit_checkpoint(eng._shard_key)
 
     monkeypatch.setattr(coord, "_sync_fill_to_trade_service", sync)
+
+
+@pytest.mark.parametrize("trade_id", [None, "terminal-t"])
+async def test_status_only_execution_completes_intent_without_booking(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, trade_id: str | None
+) -> None:
+    """A terminal upgrade carries the prior cumulative quantity and no economics.
+
+    Given: a pending order with one previously consumed fill and an unresolved guard.
+    When: the executor sends a zero-delta terminal twice without a new durable fill.
+    Then: only the matching lifecycle completes and proof still requires durable evidence.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    coord.engines["live"] = live
+    live.rearm_pending_intent("cid-1")
+    live.mark_pending_unknown("cid-1")
+    live.position_qty = 1.0
+    state = coord.trade_service._get_or_create_shard(live._shard_key)
+    state.position.position_qty = 1.0
+    state.command.in_flight = True
+    state.command.client_order_id = "cid-1"
+    state.command.command_public_id = SESSION
+    coord._consumed_venue_event_watermarks[live._shard_key] = 17
+    guard = guard_of(coord)
+    await open_tracked(repository, guard, guard_row())
+    frame = fill(trade_id).model_copy(update={"last_size": 0.0, "last_price": 0.0})
+    for _ in range(2):
+        await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", frame)
+    assert not live.order_in_flight and live.pending_client_order_id is None
+    assert not live._pending_unknown and "cid-1" in coord._rearm_retired_cids
+    assert not state.command.in_flight and state.command.status == "filled"
+    assert live.position_qty == state.position.position_qty == 1.0
+    assert not live.seen_exec_ids and not state.seen_exec_ids
+    checkpoint = await repository.get_checkpoint(live._shard_key, datetime.now(UTC))
+    assert checkpoint is not None and checkpoint["last_venue_event_id"] == 17
+    assert await guard.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == set()
+    assert [row.hold_kind for row in await OrderResolutionStore(repository).list_open()] == [None]
+    assert not guard.has_unbookable_fill(live.resolution_scope)
+
+
+async def test_zero_delta_cannot_reopen_or_retire_another_order(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """An old status update has no effect on a newer order's intent.
+
+    Given: a released guard and another pending order on the same live engine.
+    When: a status-only partial and a terminal arrive for the released order.
+    Then: neither opens a new generation or clears the pending order.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    coord.engines["live"] = live
+    live.rearm_pending_intent("cid-new")
+    guard = guard_of(coord)
+    await open_tracked(repository, guard, guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    await guard.resolve("cid-1")
+    assert not guard.is_unresolved("cid-1")
+    for status in ("partial", "filled"):
+        frame = fill(None, status).model_copy(update={"last_size": 0.0, "size": 0.0})
+        await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", frame)
+    crossed = fill(None).model_copy(
+        update={"client_order_id": "cid-new", "instrument": "ETH-USD", "last_size": 0.0}
+    )
+    await coord._handle_execution_fill("orders.events.kraken.ETH-USD.executed", crossed)
+    assert "cid-new" not in coord._rearm_retired_cids
+    assert live.order_in_flight and live.pending_client_order_id == "cid-new"
+    assert not coord._unbooked_fills
+    assert await OrderResolutionStore(repository).list_open() == []
+    assert not guard.has_unbookable_fill(live.resolution_scope)
+    assert await repository.get_checkpoint(live._shard_key, datetime.now(UTC)) is None
+
+
+async def test_zero_delta_with_an_unidentified_fee_still_requires_review(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A nonzero fee cannot pass through the status-only path.
+
+    Given: a pending live order and an unidentified fee.
+    When: the executor publishes a terminal with no quantity delta.
+    Then: the unbookable fill remains held without clearing the pending order.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    coord.engines["live"] = live
+    live.rearm_pending_intent("cid-1")
+    frame = fill(None).model_copy(update={"last_size": 0.0, "fee": 0.25})
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", frame)
+    assert live.order_in_flight
+    assert guard_of(coord).has_unbookable_fill(live.resolution_scope)
 
 
 async def test_fill_without_exec_id_is_refused_held_and_alerted(

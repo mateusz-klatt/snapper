@@ -11,9 +11,20 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade import live_wallet_admission
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_admission import WalletSendRequest
+from snapper.application.trade.live_wallet_admission import claim_wallet_send
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
+from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.data import order_resolution_dispatch as dispatch
+from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
@@ -177,6 +188,143 @@ async def test_wallet_claim_rechecks_after_successful_publish(
     await store.reopen_after_late_fill(key(), NOW)
     with pytest.raises(DispatchGuardUnavailableError):
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
+
+
+async def _queue_before_reopen(repository: SQLAlchemyRepository, terms: WalletOrderTerms) -> None:
+    """Admit and publish the candidate while the preceding guard is still released."""
+    guards = OrderResolutionStore(repository)
+    await guards.open_guard(guard_row("older"))
+    await add_event(repository, "order_terminal", cid="older", cum_fill_size=0.0)
+    assert (await guards.prove_and_release(key("older"), NOW)).released
+    row = command_row("cid-1", "created")
+    row.update({"side": terms.side, "leverage": terms.leverage, "reduce_only": terms.reduce_only})
+    await repository.insert_trade_command(row)
+    async with repository.session() as session:
+        session.add(
+            LiveWalletReservation(
+                wallet_id=WALLET, client_id="cid-1", intent=terms.document(), upper_eur="1"
+            )
+        )
+        await session.commit()
+    await require_dispatch_guard(repository, key(), terms.instrument, terms.side, 1.0)
+    assert await guards.reopen_after_late_fill(key("older"), NOW) == key("older", 1)
+
+
+@pytest.mark.parametrize(("side", "leverage"), [("buy", None), ("sell", 2)])
+async def test_reopened_guard_blocks_a_queued_increase_at_the_final_claim(
+    repository: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    leverage: int | None,
+) -> None:
+    """A released predecessor can reopen after a command passes publication.
+
+    Given: a queued buy or unrestricted margin sale with enough cap and inventory,
+    When: a late fill reopens another order before the wallet claim,
+    Then: the fresh guard check prevents the send and records no claim.
+    """
+    terms = WalletOrderTerms("BTC-USD", side, "market", Decimal(1), None, leverage)
+    await _queue_before_reopen(repository, terms)
+    monkeypatch.setattr(
+        live_wallet_admission, "_require_exposure", AsyncMock(return_value=Decimal(1))
+    )
+    evidence = WalletEvidence({"BTC": Decimal(1)}, {"BTC-USD": WalletMarginSize(long=Decimal(1))})
+    async with repository.live_wallet_writer(WALLET) as session:
+        store = LiveWalletStore(session, WALLET)
+        with pytest.raises(DispatchGuardUnavailableError, match="unresolved"):
+            await require_wallet_dispatch_guard(
+                session, repository.dialect_name, key(), terms, covered_exit=True
+            )
+        with pytest.raises(DispatchGuardUnavailableError, match="unresolved"):
+            await claim_wallet_send(
+                repository,
+                store,
+                WalletSendRequest("cid-1", terms),
+                WalletSnapshot(NOW, "account", evidence),
+            )
+        await session.flush()
+        assert not await store.has_send_claim("cid-1")
+
+
+async def test_reopened_guard_allows_only_the_freshly_covered_wire_exit(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use the current claim snapshot after all competing sales are deducted.
+
+    Given: a queued sale of one BTC, rounded down to 0.9, and a reopened guard,
+    When: another pair reserves 0.3 BTC and a venue order still needs 0.1 BTC,
+    Then: a fresh 1.29 BTC is insufficient and 1.3 BTC covers the exact wire sale.
+    """
+    terms = WalletOrderTerms("BTC-USD", "sell", "market", Decimal(1), None, None)
+    await _queue_before_reopen(repository, terms)
+    await require_dispatch_guard(repository, key(), "BTC-USD", "sell", 1.0)
+    monkeypatch.setattr(
+        live_wallet_admission, "_require_exposure", AsyncMock(return_value=Decimal(1))
+    )
+    pending = replace(terms, instrument="BTC-EUR", quantity=Decimal("0.3"))
+    working = WalletVenueOrder(None, pending, Decimal("0.2"), "external")
+    request = WalletSendRequest("cid-1", replace(terms, quantity=Decimal("0.9")))
+    async with repository.live_wallet_writer(WALLET) as session:
+        store = LiveWalletStore(session, WALLET)
+        session.add(
+            LiveWalletReservation(
+                wallet_id=WALLET, client_id="other-pair", intent=pending.document(), upper_eur="1"
+            )
+        )
+        await session.flush()
+        with pytest.raises(DispatchGuardUnavailableError, match="unresolved"):
+            await require_wallet_dispatch_guard(
+                session, repository.dialect_name, key(), request.terms
+            )
+        short = WalletEvidence({"BTC": Decimal("1.29")}, {}, (working,))
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+            await claim_wallet_send(
+                repository, store, request, WalletSnapshot(NOW, "account", short)
+            )
+        enough = replace(short, inventory={"BTC": Decimal("1.3")})
+        await claim_wallet_send(repository, store, request, WalletSnapshot(NOW, "account", enough))
+        await session.commit()
+    async with repository.session() as session:
+        assert await LiveWalletStore(session, WALLET).has_send_claim("cid-1")
+
+
+async def test_unrelated_open_guards_do_not_block_the_wallet_claim(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """The final check only considers another open guard in the same scope.
+
+    Given: unrelated guards of a different wallet, venue or instrument,
+    When: an admitted buy reaches its final guard check,
+    Then: those guards and the candidate's own guard do not prevent dispatch.
+    """
+    await repository.insert_trade_command(command_row("cid-1", "created"))
+    guards = OrderResolutionStore(repository)
+    await guards.open_guard({**guard_row("peer"), "wallet_public_id": SESSION})
+    await guards.open_guard({**guard_row("peer"), "exchange": "kraken_futures"})
+    await guards.open_guard({**guard_row("peer"), "instrument": "ETH-USD"})
+    terms = WalletOrderTerms("BTC-USD", "buy", "market", Decimal(1), None, None)
+    async with repository.live_wallet_writer(WALLET) as session:
+        await require_wallet_dispatch_guard(session, repository.dialect_name, key(), terms)
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_queued_buy_waits_for_an_unresolved_peer_before_dispatch(
+    repository: SQLAlchemyRepository, exchange: str
+) -> None:
+    """The executor must also guard a venue without a separate wallet claim.
+
+    Given: an admitted buy and an older order discovered during recovery,
+    When: the executor checks the buy before its first send,
+    Then: no unverified increase can proceed on either venue.
+    """
+    row = command_row("cid-1", "created")
+    row["exchange"] = exchange
+    await repository.insert_trade_command(row)
+    candidate = replace(key(), exchange=exchange)
+    await require_dispatch_guard(repository, candidate, "BTC-USD", "buy", 1.0)
+    await OrderResolutionStore(repository).open_guard({**guard_row("older"), "exchange": exchange})
+    with pytest.raises(DispatchGuardUnavailableError, match="unresolved"):
+        await require_dispatch_guard(repository, candidate, "BTC-USD", "buy", 1.0)
 
 
 async def test_wire_guard_checks_limit_leverage_and_reduce_only(
@@ -452,19 +600,67 @@ async def test_started_send_overrides_local_refusal(
     assert not (await OrderResolutionStore(repository).prove_and_release(key(), NOW)).released
 
 
+@pytest.mark.parametrize("fact", ["started", "accepted", "terminal", "settled", "unusable_report"])
+async def test_rejection_cannot_override_wallet_activity(
+    repository: SQLAlchemyRepository, fact: str
+) -> None:
+    """Retain contradictory wallet evidence even after a rejection.
+
+    Given: A send is still open or the wallet has evidence of venue activity.
+    When: A venue rejection is observed for the same order.
+    Then: Dispatch and proof both hold the order for reconciliation.
+    """
+    await repository.insert_trade_command(command_row("cid-1", "created"))
+    await _started(repository, "cid-1")
+    if fact != "started":
+        async with repository.session() as session:
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=WALLET, client_id="cid-1", fact=fact, recorded_at=NOW
+                )
+            )
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=WALLET,
+                    client_id="cid-1",
+                    fact="closed",
+                    recorded_at=NOW,
+                    detail={"basis": "rejected"},
+                )
+            )
+            await session.commit()
+    await add_event(repository, "order_rejected")
+    with pytest.raises(DispatchGuardUnavailableError, match="conflicting"):
+        await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
+    assert not (await OrderResolutionStore(repository).prove_and_release(key(), NOW)).released
+
+
 async def test_verified_rejection_may_resolve_an_earlier_unknown(
     repository: SQLAlchemyRepository,
 ) -> None:
     """Verification is directional.
 
     Given: an uncertain submission and a subsequent verified venue rejection.
-    When: the outbox and the proof loop inspect their shared history.
-    Then: both honor that resolution.
+    When: the outbox and proof loop inspect the order before and after wallet closure.
+    Then: both require the definitive rejection to be recorded by the wallet as well.
     """
     await repository.insert_trade_command(command_row("cid-1", "created"))
     await _started(repository, "cid-1")
     await add_event(repository, "order_submit_unknown")
     await add_event(repository, "order_rejected")
+    with pytest.raises(DispatchGuardUnavailableError, match="conflicting"):
+        await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
+    async with repository.session() as session:
+        session.add(
+            LiveWalletReservationFact(
+                wallet_id=WALLET,
+                client_id="cid-1",
+                fact="closed",
+                recorded_at=NOW,
+                detail={"basis": "rejected"},
+            )
+        )
+        await session.commit()
     with pytest.raises(DispatchRejectedError):
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
     assert (await OrderResolutionStore(repository).prove_and_release(key(), NOW)).released

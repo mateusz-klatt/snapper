@@ -2131,7 +2131,18 @@ async def test_outbox_publish_cancel_rehydrates_missing_exchange_order_id(id_sou
     )
     mock_repo.get_order_lifecycle_events = AsyncMock(
         return_value=(
-            [{"event_type": "order_accepted", "exchange_order_id": "ex-late"}]
+            [
+                {
+                    "event_type": "order_accepted",
+                    "exchange_order_id": "ex-late",
+                    "client_order_id": "cid-cancel",
+                    "wallet_public_id": "wallet-1",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "command_public_id": None,
+                }
+            ]
             if id_source == "event"
             else []
         )
@@ -2161,6 +2172,7 @@ async def test_outbox_publish_cancel_rehydrates_missing_exchange_order_id(id_sou
     }
     await coord._outbox_publish(cmd)
     mock_repo.get_exchange_order_id_for_client_order_id.assert_awaited_once()
+    assert mock_repo.get_exchange_order_id_for_client_order_id.await_args.kwargs["scope"] == cmd
     sent = coord.msg_publisher.send.call_args[0][1]
     assert sent.exchange_order_id == "ex-late"
 
