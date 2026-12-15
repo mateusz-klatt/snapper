@@ -25,7 +25,7 @@ from snapper.data.models import Instrument
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
-from snapper.data.repository import where_open_version
+from snapper.data.repository import where_current_revision
 
 _DETAILS_TIMEOUT_SECONDS: Final = 0.25
 _PROTECTIVE_TYPES: Final = frozenset(
@@ -163,14 +163,21 @@ async def _open_positions(session: AsyncSession) -> tuple[HaltOpenPosition, ...]
             Instrument,
             and_(
                 Instrument.public_id == Position.instrument_public_id,
-                where_open_version(Instrument),
+                where_current_revision(Instrument.known_to),
             ),
         )
         .outerjoin(
             Symbol,
-            and_(Symbol.public_id == Instrument.symbol_public_id, where_open_version(Symbol)),
+            and_(
+                Symbol.public_id == Instrument.symbol_public_id,
+                where_current_revision(Symbol.known_to),
+            ),
         )
-        .where(Position.mode == "live", Position.quantity != 0, where_open_version(Position))
+        .where(
+            Position.mode == "live",
+            Position.quantity != 0,
+            where_current_revision(Position.known_to),
+        )
         .order_by(Position.wallet_public_id, Position.instrument_public_id)
     )
     positions = []
@@ -214,11 +221,11 @@ async def _command_cancels(
     targets = await session.scalars(
         select(TradeCommand).where(
             TradeCommand.public_id.in_([cancel.supersedes_command_id for cancel in cancels]),
-            where_open_version(TradeCommand),
+            where_current_revision(TradeCommand.known_to),
         )
     )
     by_id = {target.public_id: target for target in targets}
-    working = await working_live_orders(session, latched_at)
+    working = await working_live_orders(session, episode_id)
     wallets = set(
         await session.scalars(
             select(Position.wallet_public_id)
@@ -300,7 +307,7 @@ async def unresolved_halt_orders(
     Returns:
         Command and venue identities, including orders without a Snapper command.
     """
-    targets = [row.public_id for row in await working_live_orders(session, latched_at)]
+    targets = [row.public_id for row in await working_live_orders(session, episode_id)]
     latest, unknown = await _latest_venue_orders(session, episode_id)
     targets.extend(
         f"{row.wallet_public_id}:{row.exchange}:{row.exchange_order_id}"

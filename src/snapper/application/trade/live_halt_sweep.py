@@ -271,8 +271,8 @@ class _EpisodeOrder:
 
 async def _episode_orders(session: AsyncSession, state: LiveHaltState) -> list[_EpisodeOrder]:
     """Pair every working pre-stop order with its latest cancel in this episode."""
-    episode_id, latched_at = _episode(state)
-    targets = await working_live_orders(session, latched_at)
+    episode_id, _ = _episode(state)
+    targets = await working_live_orders(session, episode_id)
     latest: dict[str | None, _EpisodeOrder] = {}
     by_target = {target.public_id: target for target in targets}
     for cancel in await latch_cancel_commands(session, episode_id):

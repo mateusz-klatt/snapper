@@ -25,6 +25,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Setting
+from snapper.data.repository import where_current_revision
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0083_live_halt_latch")
 
@@ -96,13 +97,13 @@ def test_postgres_downgrade_checks_the_open_timestamp(monkeypatch: pytest.Monkey
     Then: It includes the PostgreSQL sentinel and refuses to drop the table.
     """
     bind = MagicMock(dialect=SimpleNamespace(name="postgresql"))
-    bind.scalar.return_value = 1
+    bind.scalars.return_value.all.return_value = ["latched"]
     monkeypatch.setattr(_MIGRATION, "op", SimpleNamespace(get_bind=lambda: bind))
     with pytest.raises(RuntimeError, match="Cannot downgrade"):
         _MIGRATION.downgrade()
-    assert [call[0] for call in bind.method_calls] == ["execute", "scalar"]
+    assert [call[0] for call in bind.method_calls] == ["execute", "scalars"]
     assert "ACCESS EXCLUSIVE" in str(bind.execute.call_args.args[0])
-    assert "9999-12-31T23:59:59+00:00" in str(bind.scalar.call_args.args[0])
+    assert "9999-12-31T23:59:59+00:00" in str(bind.scalars.call_args.args[0])
 
 
 @pytest.mark.asyncio
@@ -180,3 +181,46 @@ async def test_postgres_downgrade_waits_for_uncommitted_stop() -> None:
         async with engine.begin() as cleanup:
             await cleanup.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
         await engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_migration_preserves_damaged_history(operation: str, empty: bool) -> None:
+    """Never infer release from a missing current row.
+
+    Given: A previously installed latch with no open version.
+    When: An upgrade is replayed or a downgrade is attempted.
+    Then: The fault cannot silently become a release or a dropped table.
+    """
+    engine = create_engine("sqlite://")
+    table = LiveHaltLatch.__table__
+    try:
+        with engine.begin() as connection, Operations.context(
+            MigrationContext.configure(connection)
+        ):
+            Setting.__table__.create(connection)
+            Control.__table__.create(connection)
+            _MIGRATION.upgrade()
+            if empty:
+                connection.execute(table.delete())
+            else:
+                now = datetime.now(UTC)
+                connection.execute(
+                    table.update().values(
+                        state="latched", episode_id=str(uuid7()), latched_at=now, known_to=now
+                    )
+                )
+            if operation == "upgrade":
+                _MIGRATION.upgrade()
+            else:
+                with pytest.raises(RuntimeError, match="Cannot downgrade"):
+                    _MIGRATION.downgrade()
+            assert (
+                connection.scalar(
+                    table.select().where(where_current_revision(LiveHaltLatch.known_to))
+                )
+                is None
+            )
+            assert len(connection.execute(table.select()).all()) == int(not empty)
+    finally:
+        engine.dispose()

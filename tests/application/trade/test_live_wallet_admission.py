@@ -50,9 +50,11 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt import reset_live_halt
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_halt_sweep import sweep_live_halt
+from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
@@ -114,6 +116,7 @@ from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
@@ -136,11 +139,13 @@ from tests.helpers.kraken_account import margin_position
 from tests.helpers.kraken_account import raw_order
 from tests.helpers.live_admission import admitting_caps_enforcer
 from tests.helpers.live_admission import live_halt_row
+from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_loss import seed_loss_anchor
+from tests.strategies import test_heartbeat_consult_live as heartbeat
 
 _PAIR = "BTC-EUR"
 
@@ -3462,3 +3467,94 @@ async def _store_opening(wallet_case: WalletCase, opening: TradeCommand, fill: V
             )
         )
         await session.commit()
+
+
+async def test_episode_reduction_survives_sweep(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the EUR 26 exit admitted by this episode even during the first sweep.
+
+    Given: A latched wallet with a covered EUR 26 lot and the default EUR 25 cap.
+    When: A strategy exits immediately after the stop.
+    Then: Opt-in allows the close through both gates and no sweep cancels it.
+    """
+    monkeypatch.setattr(heartbeat, "_OPEN_AT", datetime.now(UTC) - timedelta(hours=1))
+    harness = heartbeat._Harness(monkeypatch, heartbeat._approved_outcome())
+    await harness.enter()
+    harness.age_entry(timedelta(hours=3))
+    harness.wallet.price = 65000.0
+    await wallet_case.observation("0.0004")
+    await _store_cash_position(wallet_case, 0.0004)
+    await _stop(wallet_case.rival)
+    await harness.check()
+    assert harness.emit.await_args is not None
+    signal = harness.emit.await_args.args[0]
+    assert signal.strength == 0 and signal.max_close_base_qty == Decimal("0.0004")
+    request = replace(
+        wallet_case.request(float(signal.max_close_base_qty), OrderSideEnum.SELL),
+        price=signal.price,
+    )
+    assert request.price is not None and request.amount * request.price == 26
+    with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await wallet_case.command(request)
+    await seed_cap_reduction_exemption(wallet_case.primary, "true")
+    await harness.check()
+    assert harness.strengths() == [0.0004, 0.0, 0.0]
+    await wallet_case.command(request)
+    actor = LiveHaltActor("system", "test", "system")
+    assert not (await sweep_live_halt(wallet_case.rival, actor)).results
+    await wallet_case.gate().submit(request)
+    wallet_case.venue.create_order.assert_awaited_once()
+    assert not (await sweep_live_halt(wallet_case.rival, actor)).results
+    await wallet_case.set_value("live_trading_mode", "halted")
+    state = (await sweep_live_halt(wallet_case.rival, actor)).state
+    assert state.episode_id
+    async with wallet_case.primary.session() as session:
+        await reset_live_halt(session, "review", OWNER_ACTOR, episode_id=state.episode_id)
+        await session.commit()
+    await _stop(wallet_case.rival)
+    report = await sweep_live_halt(wallet_case.rival, actor)
+    assert [row.client_order_id for row in report.results] == [request.client_order_id]
+
+
+async def test_inventory_identity_from_wallet_acceptance(wallet_case: WalletCase) -> None:
+    """Protect an admitted reduction when the venue omits its client id.
+
+    Given: The wallet recorded acceptance before the create command was updated.
+    When: The open inventory omits client ids for this order and an unknown one.
+    Then: Only the unknown order is cancelled.
+    """
+    await wallet_case.observation("0.1")
+    await _store_cash_position(wallet_case, 0.1)
+    await _stop(wallet_case.rival)
+    request = wallet_case.request(0.1, OrderSideEnum.SELL)
+    await wallet_case.command(request)
+    answer = await wallet_case.gate().submit(request)
+    assert await wallet_case.venue_id(request.client_order_id) == answer.id
+    order = ExchangeOrderSnapshot(
+        id=answer.id,
+        client_order_id=None,
+        symbol=_PAIR,
+        side=request.side,
+        type=request.type,
+        amount=request.amount,
+        price=request.price,
+        status=ExchangeOrderStatusEnum.OPEN,
+        filled=0.0,
+        remaining=request.amount,
+        timestamp=0.0,
+    )
+    client = MagicMock()
+    client.get_orders = AsyncMock(return_value=[order, replace(order, id="unknown")])
+    client.cancel_order = AsyncMock(
+        return_value=replace(order, id="unknown", status=ExchangeOrderStatusEnum.CANCELED)
+    )
+    guard = LiveHaltVenueGuard(
+        wallet_case.rival,
+        client,
+        "kraken",
+        wallet_case.credential.wallet_public_id,
+        SequenceTracker(),
+    )
+    await guard.enforce()
+    client.cancel_order.assert_awaited_once_with("unknown", _PAIR)

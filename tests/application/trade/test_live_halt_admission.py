@@ -81,7 +81,7 @@ async def test_latch_admits_only_the_unclaimed_part_of_a_cash_position(
 ) -> None:
     """Allow cash sells that fit the position net of other working sells.
 
-    Given: A cash long of two, a resting sell of one, and a set latch.
+    Given: A cash long of two, a resting sell of half a unit, and a set latch.
     When: Buys, sells of several sizes and malformed orders ask for admission.
     Then: Only a sell that fits the unclaimed part passes.
     """
@@ -89,7 +89,7 @@ async def test_latch_admits_only_the_unclaimed_part_of_a_cash_position(
     assert await _refusal(halt_repo, replace(_SELL, side="buy")) is None
     await require_live_halt_released(halt_repo)
     await stop(halt_repo)
-    await add_rows(halt_repo, halt_order("sibling"))
+    await add_rows(halt_repo, halt_order("sibling", quantity=0.5))
     assert await _refusal(halt_repo, _SELL) is None
     assert await _refusal(halt_repo, replace(_SELL, quantity=2, client_order_id="sibling")) is None
     by_symbol = replace(_SELL, instrument_public_id=None, native_instrument=HALT_MARKET)
@@ -251,7 +251,8 @@ async def test_base_fee_cannot_settle_a_missing_venue_fill(
         await _refusal(halt_repo, replace(_SELL, quantity=quantity)) == LIVE_HALT_REDUCTION_UNPROVEN
     )
     close = replace(_SELL, quantity=1.47)
-    assert await _refusal(halt_repo, close) is None
+    assert await _refusal(halt_repo, close) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _refusal(halt_repo, replace(close, quantity=1.46)) is None
     await add_rows(halt_repo, halt_event("partial", side="sell", size=0.01))
     assert await _refusal(halt_repo, close) == LIVE_HALT_REDUCTION_UNPROVEN
     assert await _book_fills(halt_repo, first.shard_key) == pytest.approx(1.47)
@@ -469,3 +470,70 @@ async def test_unfenced_venue_is_refused_even_when_released(
     Then: Both refuse it with the unfenced venue code.
     """
     assert await _refusal(halt_repo, replace(_SELL, exchange=venue)) == "live_halt_unfenced_venue"
+
+
+@pytest.mark.parametrize("status", ["accepted", "cancelled"])
+async def test_pending_sale_cannot_spend_its_base_fee_twice(
+    halt_repo: SQLAlchemyRepository, status: str
+) -> None:
+    """Leave room for unsettled sell fees at both halt gates and the cap proof.
+
+    Given: A sale with a pending half unit and no proven fee currency.
+    When: A second sale claims all remaining gross inventory.
+    Then: It stays unproven until the sibling fee is known and booked.
+    """
+    await seed_position(halt_repo, 2)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await stop(halt_repo)
+    await add_rows(halt_repo, halt_order("pending", status=status, quantity=0.5))
+    if status == "cancelled":
+        await add_rows(
+            halt_repo, halt_event("pending", side="sell", event_type="order_terminal", total=0.5)
+        )
+    close = replace(_SELL, quantity=1.5)
+    assert await _refusal(halt_repo, close) == LIVE_HALT_REDUCTION_UNPROVEN
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await commit_exemption(
+            halt_repo, close, LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+        )
+    assert await _refusal(halt_repo, _SELL) is None
+
+
+async def test_filled_sibling_crossed_watermark(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep the missing fill claimed across projection advances.
+
+    Given: A filled sell whose final execution has not arrived.
+    When: Another fill advances the projection past the terminal event.
+    Then: The missing execution still blocks a full close.
+    """
+    await seed_position(halt_repo, 1)
+    later = halt_event("later", size=1)
+    await add_rows(
+        halt_repo,
+        halt_order("missing", status="filled"),
+        halt_event("missing", side="sell", event_type="order_terminal", total=1),
+        halt_order("later", status="filled", side="buy"),
+        later,
+    )
+    assert await _book_fills(halt_repo, later.shard_key) == 2
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=2)) == LIVE_HALT_REDUCTION_UNPROVEN
+
+
+async def test_pending_sale_reserves_only_unbooked_debits(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Avoid counting a booked partial fill and fee again as pending.
+
+    Given: A sale of one with a 0.6 execution and a 0.02 BTC fee already booked.
+    When: Another order uses the free part of the 1.38 BTC remaining.
+    Then: The proof reserves 0.4 plus its maximum base fee for the sibling.
+    """
+    await seed_position(halt_repo, 2)
+    partial = halt_event("pending", side="sell", size=0.6)
+    partial.fee, partial.fee_asset = 0.02, "BTC"
+    await add_rows(halt_repo, halt_order("pending", status="partially_filled"), partial)
+    assert await _book_fills(halt_repo, partial.shard_key) == pytest.approx(1.38)
+    await stop(halt_repo)
+    assert await _refusal(halt_repo, replace(_SELL, quantity=0.58)) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=0.59)) == LIVE_HALT_REDUCTION_UNPROVEN

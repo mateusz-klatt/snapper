@@ -134,23 +134,28 @@ async def require_live_halt_admission(repository: Repository, order: LiveHaltOrd
     return state.latched
 
 
-async def require_fenced_live_halt_admission(session: AsyncSession, order: LiveHaltOrder) -> None:
-    """Order a durable send claim against every stop, inside the claim's transaction.
+async def require_fenced_live_halt_admission(
+    session: AsyncSession, order: LiveHaltOrder
+) -> str | None:
+    """Order a durable reservation or send claim against every stop.
 
-    Takes the shared side of the latch lock. Either the claim commits first,
-    and the sweep finds its order, or the stop commits first, and this check
-    sees it and repeats the reduction proof.
+    The shared latch lock serializes both stages with a stop. A reservation
+    proven under a stop records its episode. The send claim must still
+    prove the reduction independently.
 
     Args:
-        session: Transaction that holds the send claim. It must commit before
+        session: Transaction that holds the reservation or claim. It must commit before
             the order is sent.
         order: Exact order about to be sent.
+
+    Returns:
+        The episode that proved the reduction, or None when no halt applies.
 
     Raises:
         LiveSubmitRefusalError: With the codes of :func:`require_live_halt_admission`.
     """
     if order.exchange == ExchangeEnum.PAPER:
-        return
+        return None
     require_fenced_venue(order.exchange)
     try:
         state = await read_fenced_live_halt(session)
@@ -158,6 +163,7 @@ async def require_fenced_live_halt_admission(session: AsyncSession, order: LiveH
     except Exception as exc:
         raise LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE) from exc
     _require_reduction(order, verdict)
+    return state.episode_id if state.latched else None
 
 
 def _require_reduction(order: LiveHaltOrder, verdict: ReductionVerdict | None) -> None:

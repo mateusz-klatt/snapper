@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.trade import live_halt_venue
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import audit_live_halt
@@ -28,6 +29,7 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import where_current_revision
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
@@ -361,3 +363,103 @@ async def _failed(repository: SQLAlchemyRepository) -> dict[str, str | None]:
     async with repository.session() as session:
         report = await live_halt_status(session)
     return {row.client_order_id: row.cancel_error for row in report.failed}
+
+
+async def test_stale_inventory_cannot_cancel_after_reset(halt_repo: SQLAlchemyRepository) -> None:
+    """Invalidate a slow venue scan when the reviewed episode ends.
+
+    Given: An executor waiting for the open orders response.
+    When: An owner releases the halt and a new order appears before the response.
+    Then: No cancel is authorized by the old episode.
+    """
+    await set_live_mode(halt_repo, "halted")
+    episode = (await stop(halt_repo)).state.episode_id
+    assert episode
+    guard, client = _venue(halt_repo)
+
+    async def inventory(*, status: ExchangeOrderStatusEnum) -> list[ExchangeOrderSnapshot]:
+        async with halt_repo.session() as session:
+            await reset_live_halt(session, "review", OWNER_ACTOR, episode_id=episode)
+            await session.commit()
+        return [_snapshot("new", status)]
+
+    client.get_orders.side_effect = inventory
+    await guard.enforce()
+    client.cancel_order.assert_not_awaited()
+
+
+async def test_inventory_identity_survives_missing_or_reused_client_id(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Prefer the actual venue order identity over an optional client id.
+
+    Given: A working order with no client id on the venue and a second order reusing it.
+    When: The inventory is checked.
+    Then: The sweep owns the known order and the unexplained venue order is cancelled.
+    """
+    await add_rows(halt_repo, halt_order("known"))
+    await stop(halt_repo)
+    guard, client = _venue(halt_repo)
+    original = _snapshot("known", ExchangeOrderStatusEnum.OPEN)
+    client.get_orders.return_value = [
+        replace(original, client_order_id=None),
+        replace(original, id="other"),
+    ]
+    await guard.enforce()
+    client.cancel_order.assert_awaited_once_with("other", HALT_MARKET)
+
+
+async def test_inventory_recovers_lost_ack(halt_repo: SQLAlchemyRepository) -> None:
+    """Use the venue inventory to resolve an in-flight cancel.
+
+    Given: A created order with no durable acknowledgement.
+    When: The venue reports its actual order id.
+    Then: The held cancel becomes dispatchable without waiting for another ack.
+    """
+    await add_rows(halt_repo, halt_order("lost", status="created"))
+    await stop(halt_repo)
+    guard, _ = _venue(halt_repo, "lost")
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        cancel = await session.scalar(
+            select(TradeCommand).where(
+                TradeCommand.command_type == "cancel", where_current_revision(TradeCommand.known_to)
+            )
+        )
+        assert cancel and (cancel.status, cancel.exchange_order_id) == ("created", "venue-lost")
+
+
+async def test_ambiguous_inventory_client_id_does_not_hide_orders(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep sweeping when multiple wallets used the same client id.
+
+    Given: Two unrelated venue orders with the same client id on different wallets.
+    When: One inventory includes a local order and an order placed by hand.
+    Then: The known order remains with the command sweep and the manual order is reached.
+    """
+    foreign = halt_order("shared")
+    foreign.wallet_public_id = str(uuid7())
+    foreign.exchange_order_id = "foreign"
+    await add_rows(halt_repo, foreign, halt_order("shared"))
+    await stop(halt_repo)
+    guard, client = _venue(halt_repo, "shared", "manual")
+    await guard.enforce()
+    client.cancel_order.assert_awaited_once_with("venue-manual", HALT_MARKET)
+
+
+async def test_stale_inventory_cannot_bypass_unavailable_episode(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not confuse an authorization failure with an optional audit failure.
+
+    Given: The latch is visible before a slow open-order read.
+    When: The episode cannot be verified after the response.
+    Then: The guard fails without sending any cancellation.
+    """
+    state = (await stop(halt_repo)).state
+    guard, client = _venue(halt_repo, "manual")
+    monkeypatch.setattr(live_halt_venue, "read_live_halt", AsyncMock(side_effect=[state, OSError]))
+    with pytest.raises(OSError):
+        await guard.enforce()
+    client.cancel_order.assert_not_awaited()
