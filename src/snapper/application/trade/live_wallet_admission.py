@@ -369,7 +369,7 @@ async def _cash_value(
         if asset == _CASH_QUOTE:
             return await marked_usd_cash_eur(repository, quantity)
         return await marked_kraken_notional(repository, _cash_mark_id(asset, catalog), quantity)
-    except ValueError as exc:
+    except LiveMarkUnavailableError as exc:
         raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{asset}: {exc}") from exc
 
 

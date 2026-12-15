@@ -1813,6 +1813,99 @@ class TestSweepTtlGating:
         assert (datetime.now(UTC) - cutoff).total_seconds() >= 239.0
 
 
+class TestUnrecordedOrderRecovery:
+    """Accepted commands whose orders row is missing are adopted, never rejected."""
+
+    @pytest.mark.asyncio
+    async def test_found_order_is_adopted_and_absence_only_warns(self) -> None:
+        """A found order is adopted and an absent one is left to the operator.
+
+        Given: two accepted commands without orders rows, one found by client ID,
+        When: the recovery pass runs,
+        Then: the found order is adopted and marked, and the absent one gets no rejection.
+        """
+        ex = _make_sweep_executor()
+        found, absent = _make_cmd_row("cid-1"), _make_cmd_row("cid-2", public_id="cmd-2")
+        ex.repository.get_accepted_commands_without_order_rows = AsyncMock(
+            return_value=[found, absent]
+        )
+        snapshot = _make_order_snapshot(order_id="ex-1")
+        ex.exchange_client.find_order_by_client_id = AsyncMock(side_effect=[snapshot, None])
+        adopted: set[str] = set()
+        await ex._recover_unrecorded_orders(adopted)
+        assert adopted == {"cid-1"}
+        assert set(ex.pending_orders) == {"cid-1"}
+        ex._adopt_found_order.assert_awaited_once()
+        ex._publish_order_status.assert_not_awaited()
+        ex._record_venue_event.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_skips_tracked_failed_and_unbuildable_commands(self) -> None:
+        """Nothing is looked up for tracked commands, and failures change nothing.
+
+        Given: a pending, an adopted, an unbuildable and an unreadable command,
+        When: the recovery pass runs, and again while the query fails,
+        Then: only the last two are looked up and no order is adopted.
+        """
+        ex = _make_sweep_executor()
+        commands = [_make_cmd_row(f"cid-{n}", public_id=f"cmd-{n}") for n in range(4)]
+        ex.repository.get_accepted_commands_without_order_rows = AsyncMock(return_value=commands)
+        ex.pending_orders["cid-0"] = MagicMock()
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            side_effect=[_make_order_snapshot(order_id="ex-2"), TimeoutError()]
+        )
+        ex._reconstruct_dispatched_order = MagicMock(return_value=None)
+        await ex._recover_unrecorded_orders({"cid-1"})
+        looked_up = [
+            call.args[0] for call in ex.exchange_client.find_order_by_client_id.await_args_list
+        ]
+        assert looked_up == ["cid-2", "cid-3"]
+        ex._adopt_found_order.assert_not_awaited()
+        ex.repository.get_accepted_commands_without_order_rows.side_effect = OSError
+        await ex._recover_unrecorded_orders(set())
+        assert ex.exchange_client.find_order_by_client_id.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_rotates_a_capped_batch(self) -> None:
+        """Each pass looks up a capped, rotating slice of the candidates.
+
+        Given: four absent accepted commands and a cap of three per pass,
+        When: the recovery pass runs twice,
+        Then: the second pass starts with the command the first one deferred.
+        """
+        ex = _make_sweep_executor()
+        commands = [_make_cmd_row(f"cid-{n}", public_id=f"cmd-{n}") for n in range(4)]
+        ex.repository.get_accepted_commands_without_order_rows = AsyncMock(return_value=commands)
+        ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+        await ex._recover_unrecorded_orders(set())
+        await ex._recover_unrecorded_orders(set())
+        looked_up = [
+            call.args[0] for call in ex.exchange_client.find_order_by_client_id.await_args_list
+        ]
+        assert looked_up == ["cid-0", "cid-1", "cid-2", "cid-3", "cid-0", "cid-1"]
+
+    @pytest.mark.asyncio
+    async def test_needs_sql_repository_client_and_candidates(self) -> None:
+        """The pass is a no-op without its prerequisites or candidates.
+
+        Given: no SQL repository, then no client, then an empty queue,
+        When: the recovery pass runs,
+        Then: no venue lookup happens.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_accepted_commands_without_order_rows = AsyncMock(return_value=[])
+        lookup = AsyncMock()
+        ex.exchange_client.find_order_by_client_id = lookup
+        await ex._recover_unrecorded_orders(set())
+        client = ex.exchange_client
+        ex.exchange_client = None
+        await ex._recover_unrecorded_orders(set())
+        ex.exchange_client = client
+        ex.repository = MagicMock()
+        await ex._recover_unrecorded_orders(set())
+        lookup.assert_not_awaited()
+
+
 class TestAdoptedOrderRowRepair:
     """Adoption repairs the durable orders row when it is missing."""
 

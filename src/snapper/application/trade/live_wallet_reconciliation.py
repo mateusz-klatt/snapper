@@ -98,6 +98,21 @@ CCXT maps invalid key and session to AuthenticationError, and user lockout
 to its AccountSuspended subclass. Both rule out placement and may also
 prevent authenticated verification. Transport failures, deadline expiry
 and unreadable responses provide no such proof.
+
+``ccxt.DDoSProtection`` is deliberately absent. The pinned CCXT raises it for
+Kraken's ``EAPI:Rate limit exceeded``, ``EOrder:Rate limit exceeded``,
+``EGeneral:Temporary lockout`` and ``EGeneral:Too many requests``, but also for
+HTTP 429 and proxy or DDoS pages that carry no Kraken answer at all. It is a
+``NetworkError``, so ``_submit_ccxt_order`` sends it to the ambiguous path, and
+that client classifies by type, never by venue text. Nothing on this path can
+prove which of the two produced it, so it stays ambiguous: the order parks as
+UNKNOWN and is verified by client ID before its reservation can close.
+"""
+_UNPROVEN_SUBMIT_REFUSALS = (ccxt.DuplicateOrderId, ccxt.OrderNotFound)
+"""Typed ``InvalidOrder`` refusals that do not rule out a live order.
+
+A duplicate client ID can collide with an order that is resting on Kraken, and
+an order lookup error says nothing about the order just sent.
 """
 _PROBE_SETTLEMENT_WAIT_S = 90
 
@@ -213,7 +228,9 @@ class KrakenWalletAdmission:
             placed = await self.client.create_order(
                 replace(request, amount=float(quantity), venue_deadline=deadline)
             )
-        except _DEFINITIVE_SUBMIT_REFUSALS:
+        except _DEFINITIVE_SUBMIT_REFUSALS as exc:
+            if isinstance(exc, _UNPROVEN_SUBMIT_REFUSALS):
+                raise
             await self._close_rejected(request.client_order_id)
             if on_definitive_refusal is not None:
                 on_definitive_refusal()
@@ -315,12 +332,13 @@ class KrakenWalletAdmission:
 
     @asynccontextmanager
     async def guard_absence(self, client_id: str) -> AsyncIterator[AsyncSession | None]:
-        """Fence the negative lookup through publication and the rejection commit.
+        """Fence the negative lookup through the rejection commit.
 
         The client caches its immutable account. Resolve it before entering the
         writer so no venue read can stall acceptance. The caller must complete
-        material proof before entry and commit a confirmed rejection in this
-        session so a waiting adopter receives a later venue event ID.
+        material proof before entry and commit the rejection in this session so
+        a waiting adopter receives a later venue event ID. REJECTED is published
+        only after this writer is released, so no broker I/O holds the fence.
 
         Args:
             client_id: Previously eligible claim whose lookup returned no order.

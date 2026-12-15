@@ -986,6 +986,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._order_inflight_started: float | None = None
         self._ambiguous_rotation_offset: int = 0
         self._dispatched_rotation_offset: int = 0
+        self._unrecorded_rotation_offset: int = 0
         self._dispatched_absence_counts: dict[str, int] = {}
         self._ghost_foreign_warned: OrderedDict[str, None] = OrderedDict()
         self._pending_rejected_restores: dict[str, TradeCommandRow] = {}
@@ -1013,6 +1014,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._pending_kraken_order_ids: dict[str, str] = {}
         self._unreserved_commands_reported: set[str] = set()
         self._unsent_material_conflicts: set[str] = set()
+        self._unpublished_rejections: dict[str, OrderRequestData] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1345,6 +1347,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Recovery complete: {recovered} pending orders restored "
             f"from {len(db_active)} DB active / {len(exchange_open)} exchange open"
         )
+        await self._recover_unrecorded_orders(set())
 
     async def _current_native_inventory(
         self, client: KrakenFuturesExchangeClient, purpose: InventoryReadPurpose
@@ -3500,8 +3503,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if not self._uses_kraken_wallet():
                 raise
             logger.warning(
-                "[{}] Rejection write failed for {} after a confirmed REJECTED publish. "
-                "Keeping the entry pending for reconciliation.",
+                "[{}] Rejection write failed for {}. Keeping the entry pending for "
+                "reconciliation.",
                 exchange_name,
                 order.client_order_id,
             )
@@ -6637,6 +6640,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         adopted_this_cycle: set[str] = set()
         await self._adopt_ghost_orders(exchange_orders, adopted_this_cycle, pending_at_snapshot)
         await self._verify_unresolved_dispatched(adopted_this_cycle)
+        await self._recover_unrecorded_orders(adopted_this_cycle)
 
     async def _retry_native_confirmed_terminals(self, exchange_name: OrderExchange) -> None:
         """Retry confirmed terminals before observing native Futures inventory.
@@ -6655,6 +6659,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     async def _retry_pending_reconciliation_work(self) -> None:
         """Retry durable work that previous order/recon paths left pending."""
+        await self._retry_unpublished_rejections()
         for client_order_id in tuple(self._unhealed_accept_events):
             await self._retry_accept_event(client_order_id)
 
@@ -6672,6 +6677,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for adopted_cid, adopted_entry in tuple(self.pending_orders.items()):
             if adopted_entry.adopted_accept_publish_pending:
                 await self._retry_adopted_accept_publish(adopted_cid)
+
+    async def _retry_unpublished_rejections(self) -> None:
+        """Publish committed rejections that a venue defers until its fence is released."""
 
     async def _retry_adopted_accept_publish(self, client_order_id: str) -> None:
         """Retry a parked adoption-shaped ACCEPTED publish (#155).
@@ -7243,6 +7251,67 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Recon: {len(rotated) - budget} unresolved dispatched "
                 f"commands deferred to later cycles (fairness cap {budget}/cycle)"
             )
+
+    async def _recover_unrecorded_orders(self, adopted: set[str]) -> None:
+        """Adopt accepted commands that no ``orders`` row lets start-up recover.
+
+        A failed ``orders`` row write leaves an accepted order with acceptance
+        evidence that exempts it from the dispatched sweep, and with nothing
+        for start-up recovery to read. Such an order may also have closed, so
+        the open-order ghost sweep cannot find it either. Each one gets a
+        bounded lookup by client ID. A found order is adopted, which repairs its
+        row, books its fills and releases the engine's guard. Absence never
+        rejects: the venue already acknowledged the order, so an operator must
+        reconcile it. Venues without lookup by client ID skip this pass.
+
+        Args:
+            adopted: Cids already adopted this cycle.
+        """
+        if not isinstance(self.repository, SQLAlchemyRepository) or self.exchange_client is None:
+            return
+        exchange_name = self._get_exchange_name()
+        cutoff = datetime.now(UTC) - timedelta(seconds=_DISPATCHED_VERIFY_MIN_AGE_S)
+        try:
+            commands = await self.repository.get_accepted_commands_without_order_rows(
+                exchange_name, self.wallet_public_id, cutoff
+            )
+        except Exception as exc:
+            logger.warning(f"[{exchange_name}] Recon: unrecorded-order query failed: {exc}")
+            return
+        candidates = [
+            cmd
+            for cmd in commands
+            if cmd["client_order_id"] not in self.pending_orders
+            and cmd["client_order_id"] not in adopted
+        ]
+        if not candidates:
+            return
+        start = self._unrecorded_rotation_offset % len(candidates)
+        rotated = candidates[start:] + candidates[:start]
+        self._unrecorded_rotation_offset = start + _DISPATCHED_VERIFY_PER_CYCLE_MAX
+        for cmd in rotated[:_DISPATCHED_VERIFY_PER_CYCLE_MAX]:
+            await self._recover_unrecorded_order(cmd, adopted, exchange_name)
+
+    async def _recover_unrecorded_order(
+        self, cmd: TradeCommandRow, adopted: set[str], exchange_name: OrderExchange
+    ) -> None:
+        """Adopt one accepted command found by client ID, or report its absence."""
+        cid = cmd["client_order_id"]
+        snapshot, lookup_finished = await self._lookup_dispatched_snapshot(cmd, cid, exchange_name)
+        if lookup_finished:
+            return
+        order = self._reconstruct_dispatched_order(cmd, cid, exchange_name)
+        if order is None:
+            return
+        if snapshot is None:
+            logger.warning(
+                f"[{exchange_name}] Recon: accepted command {cmd['public_id']} ({cid}) has no "
+                f"orders row and the venue no longer lists it; never auto-rejecting an "
+                f"acknowledged order, operator attention required"
+            )
+            return
+        await self._adopt_dispatched_snapshot(cmd, order, snapshot, cid, exchange_name)
+        adopted.add(cid)
 
     async def _verify_one_dispatched_command(
         self, cmd: TradeCommandRow, *, allow_reject: bool = True, venue_available: bool = True

@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
@@ -49,7 +50,11 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
+from snapper.infrastructure.exchanges.implementations import kraken as kraken_adapter
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors import kraken as kraken_executor
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -121,6 +126,7 @@ async def test_local_rejection_requires_unsent_proof(
         sdk.KrakenOrderLimitsExceededError,
         sdk.KrakenMarketInOnlyCancelModeError,
         sdk.KrakenApiLimitExceededError,
+        OrderLimitPriceUnconfirmedError,
     ],
 )
 async def test_definitive_refusal_of_own_claim_still_rejects(
@@ -153,12 +159,178 @@ async def test_definitive_refusal_of_own_claim_still_rejects(
         OrderEventEnum.REJECTED,
     ]
     events = await wallet_case.primary.get_order_lifecycle_events([cid])
-    expected = (
-        "order_interlock_blocked" if failure is OrderNotionalWireBoundError else "order_rejected"
-    )
+    blocked = (OrderNotionalWireBoundError, OrderLimitPriceUnconfirmedError)
+    expected = "order_interlock_blocked" if failure in blocked else "order_rejected"
     assert [entry["event_type"] for entry in events] == [expected]
     if expected == "order_rejected":
         assert events[0]["error"] == str(refusal)[:512]
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised", "closes"),
+    [
+        (ccxt.DuplicateOrderId("kraken order exists"), ccxt.DuplicateOrderId, False),
+        (ccxt.OrderNotFound("kraken unknown order"), ccxt.OrderNotFound, False),
+        (
+            ccxt.DDoSProtection('kraken {"error":["EOrder:Rate limit exceeded"]}'),
+            AmbiguousOrderSubmitError,
+            False,
+        ),
+        (ccxt.DDoSProtection("kraken 429 Too Many Requests"), AmbiguousOrderSubmitError, False),
+        (ccxt.RateLimitExceeded("kraken rate limit"), ccxt.RateLimitExceeded, True),
+        (ccxt.InvalidOrder("kraken volume minimum"), ccxt.InvalidOrder, True),
+    ],
+)
+async def test_claimed_ccxt_refusal_closes_only_when_placement_is_ruled_out(
+    wallet_case: WalletCase,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    raised: type[Exception],
+    closes: bool,
+) -> None:
+    """Classify AddOrder failures through the real Kraken CCXT submit path.
+
+    Given: A claimed wallet send whose CCXT AddOrder call fails with a typed error.
+    When: The real adapter's create_order and _submit_ccxt_order handle the failure.
+    Then: Only a refusal that rules out a live order closes the reservation.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.1)
+    await wallet_case.command(request)
+    client = wallet_case.client
+    venue_send = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(client, "create_order", partial(KrakenExchangeClient.create_order, client))
+    monkeypatch.setattr(client._ccxt_client, "create_order", venue_send)
+    monkeypatch.setattr(kraken_adapter, "_retry_sleep", AsyncMock())
+    with pytest.raises(raised):
+        await wallet_case.gate().submit(request)
+    venue_send.assert_awaited()
+    expected = {"started", "closed"} if closes else {"started"}
+    assert await wallet_case.facts(request.client_order_id) == expected
+
+
+@pytest.mark.parametrize("variant", ["uppercase", "retry"])
+async def test_acceptance_canonicalizes_wallet_id(wallet_case: WalletCase, variant: str) -> None:
+    """Record acceptance under the canonical wallet even for an uppercase identifier.
+
+    Given: An expired claim and an acceptance row naming the wallet in upper case.
+    When: The acceptance is recorded, alone or as a retry of a committed one.
+    Then: The claim stores the venue ID and exactly one canonical event exists.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    executor = wallet_tests._wallet_executor(wallet_case)
+    row = executor._venue_event_row(
+        {
+            "event_type": "order_accepted",
+            "exchange_name": "kraken",
+            "instrument": order.instrument,
+            "client_order_id": cid,
+            "exchange_order_id": "OLATE",
+        }
+    )
+    assert row is not None
+    upper: VenueEventInsertRow = {**row, "wallet_public_id": row["wallet_public_id"].upper()}
+    if variant == "retry":
+        await LiveWalletStore.record_acceptance(wallet_case.primary, row)
+    await LiveWalletStore.record_acceptance(wallet_case.primary, upper)
+    assert await wallet_case.venue_id(cid) == "OLATE"
+    async with wallet_case.primary.session() as session:
+        wallets = list(
+            await session.scalars(
+                select(VenueEvent.wallet_public_id).where(VenueEvent.client_order_id == cid)
+            )
+        )
+    assert [str(wallet) for wallet in wallets] == [order.wallet_public_id]
+
+
+@pytest.mark.parametrize("event_type", ["fill_observed", "order_terminal"])
+async def test_fill_or_terminal_venue_id_protects_claim(
+    wallet_case: WalletCase, event_type: str
+) -> None:
+    """Treat a fill or terminal event that names a venue order as acceptance.
+
+    Given: An expired claim with no accepted fact, only a fill or terminal event.
+    When: Absence verification and wallet settlement run.
+    Then: An event without a venue ID does not count, one with a venue ID protects the claim.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    executor = wallet_tests._wallet_executor(wallet_case)
+    row = executor._venue_event_row(
+        {
+            "event_type": "order_accepted",
+            "exchange_name": "kraken",
+            "instrument": order.instrument,
+            "client_order_id": cid,
+            "exchange_order_id": "OFILLED",
+        }
+    )
+    assert row is not None
+    gate = wallet_case.gate(wallet_case.rival)
+    await wallet_case.primary.insert_venue_event(
+        {**row, "event_type": event_type, "exchange_order_id": None}
+    )
+    assert await gate.claim_allows_absence(cid)
+    await wallet_case.primary.insert_venue_event({**row, "event_type": event_type})
+    async with gate.guard_absence(cid) as eligible:
+        assert not eligible
+    await gate.refresh()
+    assert await wallet_case.facts(cid) == {"started"}
+    async with wallet_case.primary.session() as session:
+        store = LiveWalletStore(session, order.wallet_public_id)
+        assert await store.venue_order_id(cid) == "OFILLED"
+
+
+async def test_venue_order_id_reads_fact_then_executor_records(wallet_case: WalletCase) -> None:
+    """Find the venue ID of an acceptance in the fact or in the executor's own rows.
+
+    Given: An expired claim without any venue ID, then a command venue ID, then a fact.
+    When: The venue order ID is read after each step.
+    Then: It is None, then the command's ID, then the fact's ID.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+
+    async def read() -> str | None:
+        """Read the venue ID in a fresh session."""
+        async with wallet_case.primary.session() as session:
+            return await LiveWalletStore(session, order.wallet_public_id).venue_order_id(cid)
+
+    assert await read() is None
+    async with wallet_case.primary.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.client_order_id == cid)
+            .values(exchange_order_id="OCOMMAND")
+        )
+        await session.commit()
+    assert await read() == "OCOMMAND"
+    await wallet_case.gate()._remember_order(cid, "OFACT")
+    assert await read() == "OFACT"
+
+
+async def test_expired_claim_absence_rejects_with_dispatch_ttl_disabled(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Let a spent send claim end an absent order even when frames never expire.
+
+    Given: The dispatch TTL is disabled and an expired, unaccepted claim.
+    When: Kraken twice reports no order for the client ID.
+    Then: The order is rejected, because its only send can no longer be claimed.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=0.0)
+    lookup.side_effect = None
+    lookup.return_value = None
+    await executor._verify_unresolved_dispatched(set())
+    await executor._verify_unresolved_dispatched(set())
+    publish.assert_awaited_once()
+    assert publish.await_args is not None
+    assert publish.await_args.args[1:] == (OrderEventEnum.REJECTED,)
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
 
 
 @pytest.mark.parametrize(
@@ -169,6 +341,8 @@ async def test_definitive_refusal_of_own_claim_still_rejects(
         ccxt.ExchangeError,
         ccxt.RestrictedLocation,
         ccxt.NotSupported,
+        ccxt.DuplicateOrderId,
+        ccxt.OrderNotFound,
         sdk.KrakenServiceUnavailableError,
         sdk.KrakenDeadlineElapsedError,
         RuntimeError,
@@ -307,6 +481,69 @@ async def _adopt_live_order(executor: KrakenOrderExecutor, order: OrderRequestDa
     pending = PendingOrderState(request=order, submit_ambiguous=True, unknown_published=True)
     executor.pending_orders[order.client_order_id] = pending
     await executor._adopt_found_order(order, pending, _live_snapshot(order))
+
+
+def _filled_snapshot(order: OrderRequestData) -> ExchangeOrderSnapshot:
+    """Return the order as Kraken lists it after it filled while the executor was down."""
+    return replace(
+        _live_snapshot(order),
+        status=ExchangeOrderStatusEnum.CLOSED,
+        filled=0.1,
+        remaining=0.0,
+        timestamp=datetime.now(UTC).timestamp(),
+    )
+
+
+@pytest.mark.parametrize("entry", ["startup", "reconciliation"])
+async def test_unrecorded_acceptance_is_adopted_after_restart(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """Recover an accepted order that left no orders row before the executor restarted.
+
+    Given: A committed Kraken acceptance whose orders row was never written and an order
+        that filled while the executor was down.
+    When: A restarted executor runs start-up recovery or reconciliation.
+    Then: It finds the order by client ID, repairs its row, re-arms the engine and stops.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    previous = wallet_tests._wallet_executor(wallet_case)
+    row = previous._venue_event_row(
+        {
+            "event_type": "order_accepted",
+            "exchange_name": "kraken",
+            "instrument": order.instrument,
+            "client_order_id": cid,
+            "exchange_order_id": "OLATE",
+        }
+    )
+    assert row is not None
+    assert not await LiveWalletStore.record_acceptance(wallet_case.primary, row)
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    monkeypatch.setattr(wallet_case.client, "repository", wallet_case.primary)
+    monkeypatch.setattr(wallet_case.client, "_tracker", SequenceTracker())
+    monkeypatch.setattr(wallet_case.client, "get_orders", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        wallet_case.client, "get_order", AsyncMock(return_value=_filled_snapshot(order))
+    )
+    lookup.side_effect = None
+    lookup.return_value = _filled_snapshot(order)
+    await executor._verify_unresolved_dispatched(set())
+    lookup.assert_not_awaited()
+    for _ in range(2):
+        if entry == "startup":
+            await executor._recover_pending_orders("kraken")
+        else:
+            await executor._recover_unrecorded_orders(set())
+    lookup.assert_awaited_once()
+    assert any(
+        call.args[1:] == (OrderEventEnum.ACCEPTED, "OLATE") for call in publish.await_args_list
+    )
+    assert cid in executor.pending_orders
+    assert await wallet_case.primary.get_order_identity_for_client_order_id(cid, datetime.now(UTC))
+    restarted, restarted_lookup, _ = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    await restarted._recover_unrecorded_orders(set())
+    restarted_lookup.assert_not_awaited()
 
 
 @pytest.mark.parametrize("retire_wallet", [False, True])
@@ -657,14 +894,14 @@ async def test_ineligible_guard_releases_wallet_before_yield(
 
 
 @pytest.mark.parametrize("path", ["ambiguous", "dispatched"])
-async def test_stalled_absence_publication_releases_fence_and_retries(
+async def test_stalled_absence_publication_keeps_commit_and_rearms_late_acceptance(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """Bound broker backpressure while holding the execution wallet fence.
+    """Bound broker backpressure without holding the wallet fence or undoing the rejection.
 
     Given: Two authoritative absences and a broker that stalls on REJECTED.
-    When: The fenced send times out and another executor records acceptance.
-    Then: The writer is released and the next verification cannot reject.
+    When: The publish times out and another executor then records acceptance.
+    Then: The rejection stays committed, and reconciliation re-arms the order instead.
     """
     order = await _expired_order(wallet_case)
     cid = order.client_order_id
@@ -673,6 +910,7 @@ async def test_stalled_absence_publication_releases_fence_and_retries(
     lookup.return_value = None
     pending = PendingOrderState(request=order, submit_ambiguous=True)
     monkeypatch.setattr(executor, "_ambiguous_verify_delays", lambda _: (0, 0))
+    monkeypatch.setattr(kraken_executor, "_ABSENCE_PUBLISH_TIMEOUT_S", 0.05)
 
     async def stalled(frame: OrderRequestData, event: OrderEventEnum) -> bool:
         """Wait for cancellation as a stalled socket would."""
@@ -684,21 +922,92 @@ async def test_stalled_absence_publication_releases_fence_and_retries(
     async with asyncio.timeout(3):
         if path == "ambiguous":
             executor.pending_orders[cid] = pending
-            assert not await executor._verify_ambiguous_submit(order, pending, None)
-            assert executor.pending_orders[cid] is pending
+            assert await executor._verify_ambiguous_submit(order, pending, None)
+            assert cid not in executor.pending_orders
         else:
             await executor._verify_unresolved_dispatched(set())
             await executor._verify_unresolved_dispatched(set())
-        assert await wallet_case.primary.get_order_lifecycle_events([cid]) == []
+            assert cid not in executor._dispatched_absence_counts
         await wallet_case.gate(wallet_case.rival)._remember_order(cid, "OLATE")
-    assert await wallet_case.venue_id(cid) == "OLATE"
-    publish.side_effect = None
-    if path == "ambiguous":
-        assert not await executor._verify_ambiguous_submit(order, pending, None)
-    else:
-        await executor._verify_unresolved_dispatched(set())
-        assert cid not in executor._dispatched_absence_counts
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+    assert set(executor._unpublished_rejections) == {cid}
+    publish.reset_mock(side_effect=True)
+    publish.return_value = True
+    await executor._retry_pending_reconciliation_work()
+    await executor._retry_pending_reconciliation_work()
     publish.assert_awaited_once()
+    assert publish.await_args is not None
+    assert publish.await_args.args[1:] == (OrderEventEnum.ACCEPTED, "OLATE")
+    assert publish.await_args.kwargs == {"reason": "adopted"}
+    assert executor._unpublished_rejections == {}
+
+
+@pytest.mark.parametrize(
+    "outcome", ["published", "broker_down", "accepted_meanwhile", "rearm_down", "read_error"]
+)
+async def test_committed_rejection_publication_retries_until_confirmed(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Publish a committed rejection once confirmed, and follow a racing acceptance.
+
+    Given: A committed rejection whose publication runs after the fence is released.
+    When: The broker confirms, refuses, an adopter commits acceptance meanwhile, or reads fail.
+    Then: The queue drains only after the engine's last message matches venue truth.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    executor, lookup, publish = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    lookup.side_effect = None
+    lookup.return_value = None
+    sent: list[OrderEventEnum] = []
+
+    async def broker(
+        frame: OrderRequestData, event: OrderEventEnum, *args: object, **kw: str | None
+    ) -> bool:
+        """Record each status and let an adopter commit while REJECTED is in flight."""
+        del frame, args, kw
+        sent.append(event)
+        late = outcome in ("accepted_meanwhile", "rearm_down")
+        if late and event == OrderEventEnum.REJECTED:
+            await wallet_case.gate(wallet_case.rival)._remember_order(cid, "OLATE")
+        if outcome == "rearm_down":
+            return event == OrderEventEnum.REJECTED
+        return outcome != "broker_down"
+
+    publish.side_effect = broker
+    with monkeypatch.context() as patch:
+        if outcome == "read_error":
+            patch.setattr(LiveWalletStore, "venue_order_id", AsyncMock(side_effect=OSError))
+        await executor._verify_unresolved_dispatched(set())
+        await executor._verify_unresolved_dispatched(set())
+    events = await wallet_case.primary.get_order_lifecycle_events([cid])
+    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+    expected = {
+        "published": [OrderEventEnum.REJECTED],
+        "broker_down": [OrderEventEnum.REJECTED],
+        "accepted_meanwhile": [OrderEventEnum.REJECTED, OrderEventEnum.ACCEPTED],
+        "rearm_down": [OrderEventEnum.REJECTED, OrderEventEnum.ACCEPTED],
+        "read_error": [],
+    }[outcome]
+    assert sent == expected
+    queued = outcome in ("broker_down", "rearm_down", "read_error")
+    assert set(executor._unpublished_rejections) == ({cid} if queued else set())
+    retry = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_order_status", retry)
+    await executor._retry_unpublished_rejections()
+    if outcome == "rearm_down":
+        retry.assert_awaited_once()
+        assert retry.await_args is not None
+        assert retry.await_args.args[1:] == (OrderEventEnum.ACCEPTED, "OLATE")
+    elif queued:
+        retry.assert_awaited_once()
+        assert retry.await_args is not None
+        assert retry.await_args.args[0].client_order_id == cid
+        assert retry.await_args.args[1:] == (OrderEventEnum.REJECTED,)
+    else:
+        retry.assert_not_awaited()
+    assert executor._unpublished_rejections == {}
 
 
 @pytest.mark.parametrize("change", ["unbound", "rotated", "ledger"])
@@ -740,14 +1049,14 @@ async def test_dispatched_absence_loses_authority_during_lookup(
 
 
 @pytest.mark.parametrize("path", ["ambiguous", "dispatched"])
-async def test_absence_rejection_holds_fence_through_publication(
+async def test_absence_rejection_commits_before_unfenced_publication(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """Check the lifetime of the transaction that ruled out recorded acceptance.
+    """Commit the rejection under the fence and publish it with no lock held.
 
     Given: An expired claim with two negative venue answers.
     When: The executor announces the rejection.
-    Then: The acceptance check's transaction is open at publish and released afterwards.
+    Then: At publication the rejection is visible to other writers and the fence is released.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.1)
@@ -761,6 +1070,7 @@ async def test_absence_rejection_holds_fence_through_publication(
     command = await wallet_case.primary.get_active_create_command_by_client_order_id(cid, "kraken")
     assert command is not None
     checks: list[AsyncSession] = []
+    seen: list[tuple[bool, list[str]]] = []
     original = LiveWalletStore.has_acceptance
 
     async def track_check(store: LiveWalletStore, client_id: str) -> bool:
@@ -769,9 +1079,10 @@ async def test_absence_rejection_holds_fence_through_publication(
         return await original(store, client_id)
 
     async def publish_rejection(order: OrderRequestData, event: OrderEventEnum) -> bool:
-        """Require that the last acceptance check still holds its lock."""
+        """Observe the fence and the durable rejection from another connection."""
         assert order.client_order_id == cid and event == OrderEventEnum.REJECTED
-        assert checks[-1].in_transaction()
+        events = await wallet_case.rival.get_order_lifecycle_events([cid])
+        seen.append((checks[-1].in_transaction(), [entry["event_type"] for entry in events]))
         return True
 
     monkeypatch.setattr(LiveWalletStore, "has_acceptance", track_check)
@@ -787,9 +1098,8 @@ async def test_absence_rejection_holds_fence_through_publication(
         await executor._verify_unresolved_dispatched(set())
         await executor._verify_unresolved_dispatched(set())
     publish.assert_awaited_once()
-    assert not checks[-1].in_transaction()
-    events = await wallet_case.primary.get_order_lifecycle_events([cid])
-    assert [entry["event_type"] for entry in events] == ["order_rejected"]
+    assert seen == [(False, ["order_rejected"])]
+    assert executor._unpublished_rejections == {}
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -823,11 +1133,12 @@ async def test_ambiguous_rejection_heals_failed_commit_under_wallet_fence(
         patch.setattr(wallet_case.primary, "insert_venue_event_in_transaction", lose_commit)
         assert not await executor._verify_ambiguous_submit(order, pending, None)
     assert executor.pending_orders[cid] is pending
-    publish.assert_awaited_once_with(order, OrderEventEnum.REJECTED)
+    publish.assert_not_awaited()
     events = await wallet_case.primary.get_order_lifecycle_events([cid])
     assert len(events) == int(committed)
     assert await executor._verify_ambiguous_submit(order, pending, None)
     assert cid not in executor.pending_orders
+    publish.assert_awaited_once_with(order, OrderEventEnum.REJECTED)
     events = await wallet_case.primary.get_order_lifecycle_events([cid])
     assert [entry["event_type"] for entry in events] == ["order_rejected"]
 
@@ -1382,7 +1693,8 @@ async def test_mock_client_kraken_executor_delegates_process_and_stale_to_super(
     Given: A KrakenOrderExecutor wired with a mock exchange client instead of
         KrakenExchangeClient.
     When: It processes a stale order frame.
-    Then: Both ``_process_order`` and ``_reject_if_stale`` delegate to the base executor.
+    Then: ``_process_order``, ``_reject_if_stale`` and the absence publish delegate to the
+        base executor.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.1)
@@ -1398,6 +1710,8 @@ async def test_mock_client_kraken_executor_delegates_process_and_stale_to_super(
     await executor._process_order(order)
     mock_client.find_order_by_client_id.assert_awaited_once()
     assert [call.args[1] for call in publish.await_args_list] == [OrderEventEnum.REJECTED]
+    assert await executor._publish_absence_rejection(order)
+    publish.assert_awaited_with(order, OrderEventEnum.REJECTED)
 
 
 async def test_ambiguous_submit_holds_kraken_absence_until_claim_expires(
@@ -1661,6 +1975,35 @@ async def test_late_acceptance_pages_and_blocks_new_wallet_submits(
     with pytest.raises(LiveSubmitRefusalError, match="late acceptance"):
         await wallet_case.gate(wallet_case.rival).submit(queued)
     wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_late_acceptance_keeps_every_admission_closed_until_release(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an uncounted late fill from admitting any exposure, even a covered exit.
+
+    Given: A reservation closed as never accepted whose order Kraken later accepts,
+        and held inventory that would cover a sell.
+    When: A new buy and a covered sell ask for admission, and an operator tries a release.
+    Then: Both are refused and release waits for Kraken, so the floor cannot be exceeded.
+    """
+    order = await _expired_order(wallet_case)
+    cid = order.client_order_id
+    await wallet_case.observation("0.5")
+    assert await wallet_case.facts(cid) == {"started", "closed"}
+    executor, _, _ = _sweep_executor(wallet_case, monkeypatch, ttl=30.0)
+    await _adopt_live_order(executor, order)
+    async with wallet_case.primary.session() as session:
+        store = LiveWalletStore(session, order.wallet_public_id)
+        assert cid not in await store.reservations()
+        assert cid in await store.reservations(include_late=True)
+    for request in (wallet_case.request(0.01), wallet_case.request(0.1, OrderSideEnum.SELL)):
+        with pytest.raises(CapsViolationError, match="late acceptance"):
+            await wallet_case.command(request)
+    wallet_case.venue.accept(wallet_case.venue.sent())
+    async with wallet_case.primary.live_wallet_writer(order.wallet_public_id) as session:
+        with pytest.raises(WalletReleaseRefusedError, match="still shows the order open"):
+            await wallet_case.gate().release(session, cid)
 
 
 async def test_observed_late_acceptance_pages_until_operator_release(

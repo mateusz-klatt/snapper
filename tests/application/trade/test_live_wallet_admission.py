@@ -50,6 +50,7 @@ from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_notional import LiveMarkUnavailableError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
@@ -2864,6 +2865,27 @@ async def test_usd_cash_counts_with_fresh_eur_fx(
         await wallet_case.command(wallet_case.request(0.21))
     if not stale:
         assert await wallet_case.command(wallet_case.request(0.2))
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+async def test_cash_value_refuses_only_an_unavailable_mark(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, unavailable: bool
+) -> None:
+    """Show only mark failures to the caller as an unverifiable exposure.
+
+    Given: A spot balance whose valuation fails with a missing mark or an internal error.
+    When: The balance is valued for admission.
+    Then: A missing mark refuses with its reason and any other error propagates unchanged.
+    """
+    failure = LiveMarkUnavailableError("stale") if unavailable else ValueError("internal")
+    monkeypatch.setattr(
+        live_wallet_admission, "marked_kraken_notional", AsyncMock(side_effect=failure)
+    )
+    catalog = {_PAIR: (wallet_case.instrument_id, "BTC", "EUR")}
+    expected: type[Exception] = LiveSubmitRefusalError if unavailable else ValueError
+    with pytest.raises(expected) as raised:
+        await live_wallet_admission._cash_value(wallet_case.primary, "BTC", Decimal("0.1"), catalog)
+    assert (raised.value is failure) is not unavailable
 
 
 async def test_order_cap_excess_has_no_mark_failure_detail(wallet_case: WalletCase) -> None:

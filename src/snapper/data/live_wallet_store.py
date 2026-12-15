@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from uuid import UUID
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -50,6 +51,7 @@ from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _SNAPSHOT_MAX_AGE = timedelta(seconds=90)
 _VENUE = ExchangeEnum.KRAKEN
+_VENUE_ORDER_EVENT_TYPES = ("order_accepted", "fill_observed", "order_terminal")
 
 
 class WalletAccountSharedError(ValueError):
@@ -423,11 +425,15 @@ class LiveWalletStore:
 
     def _accepted_event(self, client_id: str) -> ColumnElement[bool]:
         """Include event-only adoptions that predate fenced wallet acceptance."""
+        return self._venue_order_event(client_id, ("order_accepted",))
+
+    def _venue_order_event(self, client_id: str, event_types: Sequence[str]) -> ColumnElement[bool]:
+        """Match this wallet's Kraken events of these types that name a venue order."""
         return and_(
             VenueEvent.wallet_public_id == self.wallet_id,
             VenueEvent.client_order_id == client_id,
             VenueEvent.exchange == _VENUE,
-            VenueEvent.event_type == "order_accepted",
+            VenueEvent.event_type.in_(event_types),
             VenueEvent.exchange_order_id.is_not(None),
         )
 
@@ -449,11 +455,12 @@ class LiveWalletStore:
         Returns:
             Whether an operator must resolve a premature closure.
         """
-        wallet_id = row["wallet_public_id"]
+        wallet_id = str(UUID(row["wallet_public_id"]))
         client_id = row["client_order_id"]
         exchange_id = row["exchange_order_id"]
         if not client_id or not exchange_id:
             raise ValueError("Kraken acceptance requires client and venue order IDs")
+        row = {**row, "wallet_public_id": wallet_id}
         async with repository.live_wallet_writer(f"kraken-acceptance:{wallet_id}") as session:
             store = cls(session, wallet_id)
             live = await session.scalar(select(_live_kraken_wallet(wallet_id)))
@@ -498,19 +505,23 @@ class LiveWalletStore:
     async def has_venue_order(self, client_id: str) -> bool:
         """Check whether the executor ever stored a venue order ID for this client ID.
 
-        This backs up the ``accepted`` fact with the executor's own records.
+        This backs up the ``accepted`` fact with the executor's own records. A
+        fill or terminal event that names a venue order proves acceptance as
+        well, so it protects a filled order from a negative closure.
 
         Args:
             client_id: Client order ID.
 
         Returns:
-            Whether an order, command or historical acceptance carries a venue ID.
+            Whether an order, command or venue event carries a venue ID.
         """
         return bool(
             await self.session.scalar(
                 select(
                     or_(
-                        exists().where(self._accepted_event(client_id)),
+                        exists().where(
+                            self._venue_order_event(client_id, _VENUE_ORDER_EVENT_TYPES)
+                        ),
                         *(
                             exists().where(
                                 model.wallet_public_id == self.wallet_id,
@@ -523,6 +534,39 @@ class LiveWalletStore:
                 )
             )
         )
+
+    async def venue_order_id(self, client_id: str) -> str | None:
+        """Return a venue order ID from any record that proves acceptance.
+
+        Args:
+            client_id: Client order ID.
+
+        Returns:
+            The ID from the ``accepted`` fact or the executor's own records, or None.
+        """
+        accepted = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "accepted")
+        )
+        if accepted is not None:
+            return str((accepted.detail or {})["exchange_id"])
+        named = (
+            select(VenueEvent.exchange_order_id).where(
+                self._venue_order_event(client_id, _VENUE_ORDER_EVENT_TYPES)
+            ),
+            *(
+                select(model.exchange_order_id).where(
+                    model.wallet_public_id == self.wallet_id,
+                    model.client_order_id == client_id,
+                    model.exchange_order_id.is_not(None),
+                )
+                for model in (Order, TradeCommand)
+            ),
+        )
+        for query in named:
+            exchange_id = await self.session.scalar(query.limit(1))
+            if exchange_id is not None:
+                return exchange_id
+        return None
 
     async def command_failed_before_send(self, client_id: str) -> bool:
         """Check for a command that ended without reaching the send claim.

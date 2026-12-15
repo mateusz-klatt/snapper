@@ -665,7 +665,11 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   fence. If that fails, reconciliation decides the outcome. The wallet recognizes
   the CCXT exception families `BadRequest`, `InvalidOrder`, `InsufficientFunds`,
   `AuthenticationError` (including `PermissionDenied`) and `RateLimitExceeded`
-  as definitive. A bare `ccxt.ExchangeError` still requires verification.
+  as definitive. A bare `ccxt.ExchangeError` still requires verification, and
+  so do `DuplicateOrderId` and `OrderNotFound`, because a duplicate client ID
+  can collide with a resting order. `DDoSProtection` also requires
+  verification: CCXT raises it for Kraken's rate-limit and lockout answers, but
+  also for HTTP 429 and proxy pages, and the adapter never matches error text.
   A breaker-open refusal additionally lands a durable terminal
   disposition before its REJECTED — a venue event recording the
   refusal plus the command row moved to FAILED — and publishes the
@@ -892,7 +896,8 @@ engine intent. Absence never auto-rejects when
 the dispatch TTL is disabled (nothing expires frames, so one may
 legitimately still be in flight at any age) or past the hour bound
 (venue closed-order lookback makes absence non-authoritative) — those
-cases WARN for operator attention instead. A live Kraken Spot command whose
+cases WARN for operator attention instead, apart from an expired Kraken Spot
+send claim described below. A live Kraken Spot command whose
 wallet reservation holds no send claim is the exception. The claim commits
 before anything is sent, so the order provably never left. Once the command is
 older than 120 s and twice the TTL, counted from its dispatch, the executor
@@ -924,11 +929,19 @@ deadline plus the configured settlement delay, and only without evidence of
 acceptance. After a negative lookup, the executor rechecks the claim under
 the wallet fence and discards the absence count if eligibility changed.
 A young dispatch or unavailable ledger cannot contribute an absence.
-The executor allows one second for a rejection publish while holding
-the fence. A timeout leaves the order unresolved for verification.
-After a confirmed publish, the executor commits `order_rejected` in the
-same transaction that checked for acceptance. A waiting adopter therefore
-records a later event ID, preserving the publication order during replay.
+The executor commits `order_rejected` in the same transaction that checked
+for acceptance, so a waiting adopter records a later event ID. It publishes
+REJECTED only after releasing the fence and the credential lock, allowing one
+second per attempt. A failed or timed-out publish never undoes the committed
+rejection; reconciliation retries it every cycle until confirmed. Before each
+attempt, and after a confirmed one, the executor reads the wallet for a venue
+ID recorded since the rejection. If one exists, it publishes the adopted
+ACCEPTED re-arm instead of, or after, REJECTED, so the engine's last message
+matches Kraken. The retry queue lives in memory: if the executor restarts
+between the commit and a confirmed publish, the engine keeps its UNKNOWN guard
+and an operator must clear it. An expired, unaccepted send claim on the current
+account counts absence even when the dispatch TTL is disabled, because its only
+send is spent and no late frame can place it.
 
 For a discovered Kraken order, the executor commits the acceptance event
 and the claimed order's venue ID under the same wallet fence before
@@ -938,7 +951,20 @@ unless it already did so. This holds the engine guard through the usual
 UNKNOWN. Once the write commits, it retries delivery of the deferred
 ACCEPTED until confirmed. Both absence
 verification and settlement honor an earlier release's `order_accepted`
-event even if it is the only evidence of acceptance.
+event even if it is the only evidence of acceptance. A `fill_observed` or
+`order_terminal` event that names a venue order counts as acceptance too.
+
+An accepted order can also lose its `orders` row, for example when that write
+failed while the acceptance event committed. Start-up recovery reads only
+`orders` rows, and the dispatched sweep skips commands with acceptance
+evidence, so after a restart such an order would have no owner. Both start-up
+and every reconciliation cycle therefore look up, by client ID, each open
+create or submit command older than 120 s with `order_accepted` or
+`fill_observed` evidence (or `order_submit_unknown` once the command is
+accepted), no terminal event and no `orders` row. A found order, open or
+closed, is adopted: its row is repaired, its fills are booked and the engine
+guard resolves. Venue absence never rejects such an acknowledged order. It is
+logged every cycle for an operator to reconcile.
 
 If the current account differs from the one that claimed the order, check the
 reservation status and verify the original account before releasing any

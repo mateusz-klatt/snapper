@@ -27,13 +27,16 @@ client is created.
 
 import asyncio
 from collections.abc import AsyncIterator
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from functools import partial
+from uuid import UUID
 
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
@@ -47,10 +50,13 @@ from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
+from snapper.data.repository_types import RecordVenueEventParams
 from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors.base import _ADOPTED_REARM_REASON
 from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
 from snapper.messaging.executors.base import AbsenceRecorder
 from snapper.messaging.executors.base import ExchangeExecutorService
@@ -59,7 +65,7 @@ from snapper.messaging.schemas.data import OrderRequestData
 _NEVER_SENT_ERROR = "dispatched command was never sent to the venue"
 _MATERIAL_PAGE_AFTER = timedelta(minutes=10)
 _ABSENCE_PUBLISH_TIMEOUT_S = 1.0
-"""Limit how long the broker can hold up writers on the wallet fence."""
+"""Limit how long a stalled broker can hold up one reconciliation pass."""
 
 
 @register_process(
@@ -214,7 +220,13 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
     async def _absence_guard(
         self, order: OrderRequestData
     ) -> AsyncIterator[AbsenceRecorder | None]:
-        """Bind the rejection writer to the transaction that ruled out acceptance."""
+        """Commit a wallet rejection under the fence and publish it after the fence is released.
+
+        The writer that ruled out acceptance commits ``order_rejected`` first,
+        so an adopter waiting on the fence sees it and gets a later event ID.
+        REJECTED then goes out with no lock held. A failed publish keeps the
+        committed rejection queued for reconciliation, and nothing rolls back.
+        """
         if not self._uses_kraken_wallet():
             yield self._record_venue_event
             return
@@ -223,18 +235,73 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             yield None
             return
         async with admission.guard_absence(order.client_order_id) as session:
-            if session is None:
-                yield None
-            else:
-                yield partial(self._record_venue_event, rejection_session=session)
+            yield None if session is None else partial(self._commit_rejection, order, session)
+        await self._publish_committed_rejection(order.client_order_id)
+
+    async def _commit_rejection(
+        self, order: OrderRequestData, session: AsyncSession, params: RecordVenueEventParams
+    ) -> None:
+        """Commit the fenced rejection and queue its publication."""
+        await self._record_venue_event(params, rejection_session=session)
+        self._unpublished_rejections[order.client_order_id] = order
 
     async def _publish_absence_rejection(self, order: OrderRequestData) -> bool:
-        """Treat a stalled broker as an unconfirmed publish and release the fence."""
+        """Leave a wallet rejection's publication until after its fenced commit."""
+        if self._uses_kraken_wallet():
+            return True
+        return await super()._publish_absence_rejection(order)
+
+    async def _retry_unpublished_rejections(self) -> None:
+        """Retry each committed rejection whose publication has not been confirmed."""
+        for client_id in tuple(self._unpublished_rejections):
+            await self._publish_committed_rejection(client_id)
+
+    async def _publish_committed_rejection(self, client_id: str) -> None:
+        """Publish a committed rejection unless acceptance has been recorded since.
+
+        The fenced rejection found no acceptance. Any venue ID read now arrived
+        later, so the order is live: the engine then gets the adopted ACCEPTED
+        re-arm, after any REJECTED this executor sent, instead of a rejection.
+        Duplicate REJECTED and ACCEPTED publishes are idempotent for the engine.
+
+        Args:
+            client_id: Client order ID with a committed ``order_rejected`` event.
+        """
+        order = self._unpublished_rejections.get(client_id)
+        if order is None:
+            return
+        try:
+            venue_id = await self._venue_id_since_rejection(client_id)
+            if venue_id is None:
+                rejected = self._publish_order_status(order, OrderEventEnum.REJECTED)
+                if not await self._publish_bounded(client_id, rejected):
+                    return
+                venue_id = await self._venue_id_since_rejection(client_id)
+        except Exception as exc:
+            logger.warning("Cannot read Kraken acceptance for rejected {}: {}", client_id, exc)
+            return
+        if venue_id is not None:
+            accepted = self._publish_order_status(
+                order, OrderEventEnum.ACCEPTED, venue_id, reason=_ADOPTED_REARM_REASON
+            )
+            if not await self._publish_bounded(client_id, accepted):
+                return
+        self._unpublished_rejections.pop(client_id, None)
+
+    async def _venue_id_since_rejection(self, client_id: str) -> str | None:
+        """Read a venue ID recorded for an order after its fenced rejection."""
+        repository = self._require_sqlalchemy_repository()
+        async with repository.session() as session:
+            store = LiveWalletStore(session, str(UUID(self.wallet_public_id)))
+            return await store.venue_order_id(client_id)
+
+    async def _publish_bounded(self, client_id: str, publication: Awaitable[bool]) -> bool:
+        """Treat a stalled broker as an unconfirmed publish so reconciliation moves on."""
         try:
             async with asyncio.timeout(_ABSENCE_PUBLISH_TIMEOUT_S):
-                return await super()._publish_absence_rejection(order)
+                return await publication
         except TimeoutError:
-            logger.warning("Timed out publishing Kraken rejection for {}", order.client_order_id)
+            logger.warning("Timed out publishing Kraken order status for {}", client_id)
             return False
 
     async def _can_count_ambiguous_absence(self, order: OrderRequestData) -> bool:
@@ -261,7 +328,10 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
 
         A command without a wallet send claim needs no venue lookup. Its
         reservation closes first, which stops any late frame, and it is then
-        rejected at any age and with the dispatch TTL disabled.
+        rejected at any age and with the dispatch TTL disabled. An expired,
+        unaccepted claim on the current account is just as final: its only
+        send is spent, so no late frame can place it, and its absence may
+        reject it with the dispatch TTL disabled as well.
 
         Args:
             cmd: The unresolved dispatched command row.
@@ -283,7 +353,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             self._report_unreserved_command(client_id)
         await self._verify_dispatched_at_venue(
             cmd,
-            allow_reject=allow_reject,
+            allow_reject=allow_reject or count_absence,
             count_absence=count_absence,
             venue_available=venue_available,
         )
