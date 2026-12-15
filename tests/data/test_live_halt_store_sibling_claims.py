@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -68,20 +69,22 @@ class _Facts:
 
     entries: tuple[tuple[str, JsonObject | None], ...]
     age: timedelta = timedelta(minutes=5)
+    started: bool = True
 
 
 async def _reserve(
     repository: SQLAlchemyRepository, client_id: str, terms: WalletOrderTerms, facts: _Facts
 ) -> None:
-    """Store a wallet reservation of a sent order with its later facts."""
+    """Store a wallet reservation with its durable facts."""
     at = datetime.now(UTC) - facts.age
-    entries = (
-        (
-            "started",
-            {"account_id": "acct", "quantity": str(terms.quantity), "deadline": at.isoformat()},
-        ),
-        *facts.entries,
-    )
+    entries = facts.entries
+    if facts.started:
+        started: JsonObject = {
+            "account_id": "acct",
+            "quantity": str(terms.quantity),
+            "deadline": at.isoformat(),
+        }
+        entries = (("started", started), *entries)
     async with repository.session() as session:
         session.add(
             LiveWalletReservation(
@@ -342,6 +345,25 @@ async def test_operator_close_keeps_an_unusable_terminal_total(
     assert await _claim(halt_repo) == Decimal("0.2")
 
 
+@pytest.mark.parametrize("report", [{"filled": "bad total"}, {}])
+async def test_malformed_terminal_total_keeps_the_claim_and_is_reported(
+    halt_repo: SQLAlchemyRepository, report: JsonObject
+) -> None:
+    """Surface an unparseable durable terminal total without releasing capacity."""
+    await _reserve(
+        halt_repo,
+        "malformed",
+        _sell(HALT_MARKET, "0.2"),
+        _Facts((("terminal", report),)),
+    )
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    assert len(orders) == 1
+    assert orders[0].client_order_id == "malformed"
+    assert orders[0].reported.is_nan()
+    assert await _claim(halt_repo) == Decimal("0.2")
+
+
 @pytest.mark.parametrize("low_first", [False, True])
 async def test_every_final_total_must_agree_with_the_venue_report(
     halt_repo: SQLAlchemyRepository, low_first: bool
@@ -516,3 +538,23 @@ async def test_durable_execution_does_not_round_away_a_split_fill_shortfall(
     assert execution.executed == Decimal("140000000.00000002")
     assert execution.cumulative == terminal.filled
     assert ended_evidence(terminal, execution) == "missing"
+
+
+async def test_probe_and_legacy_siblings_compete_only_for_their_product(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Include standalone probes and distinguish cash custody from pair-specific margin."""
+    legacy_margin = _order("margin-legacy", "BTC-EUR", "accepted", 0.1)
+    legacy_margin.leverage = 2
+    await add_rows(halt_repo, legacy_margin, _order("cash-legacy", "BTC-EUR", "accepted", 0.2))
+    await _reserve(halt_repo, "cash-probe", _sell("BTC-USD", "0.3"), _Facts((), started=False))
+    await _reserve(
+        halt_repo, "margin-probe", replace(_sell("BTC-EUR", "0.4"), leverage=2), _Facts(())
+    )
+    await _reserve(
+        halt_repo, "other-margin-pair", replace(_sell("BTC-USD", "0.8"), leverage=2), _Facts(())
+    )
+    assert await _claim(halt_repo) == Decimal("0.5")
+    scope = SiblingScope(HALT_WALLET, ("kraken", "BTC-EUR"), "sell", None, product="margin")
+    async with halt_repo.session() as session:
+        assert await committed_same_side_quantity(session, scope) == Decimal("0.5")

@@ -129,13 +129,13 @@ class WalletOrderTerms:
 
     @property
     def consumes(self) -> tuple[str, str] | None:
-        """Name the holding this order can use up.
+        """Name the holding used for exit eligibility and exposure accounting.
 
         Cash and margin are different products. A cash sell uses the held base
         asset, and a margin order uses the opposite margin side of its own pair.
         A cash limit buy of the settlement currency pays with the quote asset,
         so it uses that balance. A market buy of it has no price and names
-        nothing. Every other cash buy uses nothing that counts as an exit.
+        nothing. Other cash buys still claim quote custody for coverage checks.
 
         Returns:
             The holding key, or None.
@@ -606,19 +606,37 @@ def uncovered_quantity(
         evidence: Current account snapshot.
         terms: Order asking to reduce a holding.
         pending: Every other counted order. Those that can use up the same
-            holding are subtracted from it first.
+            holding are subtracted from it first. An unpriced buy sharing
+            the quote custody makes the entire candidate quantity unproven.
 
     Returns:
         Zero for an exit covered in full, otherwise the uncovered part in units
         of the holding.
     """
-    if terms.reduces is None:
+    holding = terms.reduces
+    if holding is None:
         return terms.consumed
-    promised = sum(
-        (order.consumed for order in pending if order.consumes == terms.reduces), Decimal(0)
-    )
-    available = max(Decimal(0), evidence.held(terms.reduces) - promised)
+    available = evidence.held(holding)
+    for order in pending:
+        claim = _holding_claim(order, holding)
+        if claim is None:
+            return terms.consumed
+        available -= claim
+    available = max(Decimal(0), available)
     return max(Decimal(0), terms.consumed - available)
+
+
+def _holding_claim(order: WalletOrderTerms, holding: tuple[str, str]) -> Decimal | None:
+    """Measure an order's custody claim, with None for an unpriced cash buy.
+
+    A buy can spend its quote asset even when it opens exposure in its base.
+    """
+    if order.leverage is None and order.side == "buy":
+        _, _, quote = order.instrument.partition("-")
+        if (quote, "spot") != holding:
+            return Decimal(0)
+        return None if order.price is None or order.price <= 0 else order.quantity * order.price
+    return order.consumed if order.consumes == holding else Decimal(0)
 
 
 def wallet_exposure_eur(

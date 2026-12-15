@@ -16,6 +16,7 @@ from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import exit_claims
+from snapper.core.live_wallet_risk import uncovered_quantity
 
 _SELL = WalletOrderTerms("BTC-EUR", "sell", "limit", Decimal("0.6"), Decimal(100), None)
 
@@ -106,3 +107,17 @@ def test_durable_totals_are_compared_on_the_lot_step(
     terminal = WalletTerminal(_REPORTED_AT, Decimal(filled))
     execution = OrderExecution(Decimal(executed), Decimal(cumulative), step=step)
     assert ended_evidence(terminal, execution) == verdict
+
+
+@pytest.mark.parametrize("price", [Decimal(100), None], ids=["known-cost", "unknown-cost"])
+def test_cash_buy_claims_quote_even_if_it_opens_exposure(price: Decimal | None) -> None:
+    """A pending BTC buy competes for the USD used to buy EUR."""
+    evidence = WalletEvidence({"USD": Decimal(30)}, {})
+    sibling = WalletOrderTerms(
+        "BTC-USD", "buy", "market" if price is None else "limit", Decimal("0.2"), price, None
+    )
+    candidate = WalletOrderTerms("EUR-USD", "buy", "limit", Decimal(20), Decimal(1), None)
+
+    assert sibling.reduces is None
+    assert uncovered_quantity(evidence, candidate, []) == 0
+    assert uncovered_quantity(evidence, candidate, [sibling]) == (20 if price is None else 10)

@@ -40,6 +40,8 @@ LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode is history and no longer worth a page."""
+_ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+"""Use the order's lifetime for evidence that can reappear after any latch."""
 
 type AlertRowEmitter = Callable[[AlertEventInsertRow, datetime], Awaitable[None]]
 
@@ -105,15 +107,12 @@ def build_live_halt_alert_row(
             _protection_body(protection)
             if protection is not None
             else (
-                f"The live halt was latched: {episode.reason}. Working live orders are being "
-                "cancelled. Protective cancel outcomes are pending. Open positions are unknown."
+                "The live halt was latched. Working live orders are being cancelled. "
+                "Protective cancel outcomes are pending. Open positions are unknown."
             )
         ),
         payload={
             "episode_id": episode.episode_id,
-            "reason": episode.reason,
-            "actor_kind": episode.actor_kind,
-            "actor": episode.actor,
             "latched_at": episode.latched_at.isoformat(),
             "body_suppressed": False,
             **details,
@@ -125,7 +124,6 @@ def build_live_halt_alert_row(
 
 
 def build_contradicted_order_alert_row(
-    episode: LatchedEpisode,
     order: ContradictedOrder,
     user_public_id: str,
     operator_public_id: str | None,
@@ -133,7 +131,6 @@ def build_contradicted_order_alert_row(
     """Build the safety-critical page for an order whose fills contradict Kraken.
 
     Args:
-        episode: The active latched episode.
         order: The contradicted order.
         user_public_id: Recipient, an owner of the order's wallet or a resetter.
         operator_public_id: Owning operator of the recipient, when known.
@@ -142,6 +139,12 @@ def build_contradicted_order_alert_row(
         The alert row for the normal persistence and delivery path.
     """
     cumulative = "" if order.stated is None else f" The recorded cumulative is {order.stated}."
+    report = (
+        f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
+        f"but its fill events show {order.shown}.{cumulative}"
+        if order.reported.is_finite()
+        else f"Order {order.client_order_id} has an unusable terminal execution total."
+    )
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -149,16 +152,12 @@ def build_contradicted_order_alert_row(
         alert_type=LIVE_HALT_ALERT_TYPE,
         priority="high",
         is_safety_critical=True,
-        title="Live halt exits held back",
+        title="Live wallet exits held back",
         body=(
-            f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
-            f"but its fill events show {order.shown}.{cumulative} "
-            "It keeps its full claim, and exits "
+            f"{report} It keeps its full claim, and exits "
             "of its asset larger than the rest wait until the record is reconciled."
         ),
         payload={
-            "episode_id": episode.episode_id,
-            "latched_at": episode.latched_at.isoformat(),
             "client_order_id": order.client_order_id,
             "live_wallet_public_id": order.wallet_public_id,
             "reported": str(order.reported),
@@ -167,8 +166,8 @@ def build_contradicted_order_alert_row(
             "severity": "ERROR",
             "body_suppressed": False,
         },
-        dedup_key=f"live_halt.{episode.episode_id}.contradicted.{order.client_order_id}",
-        thread_key=f"snapper.live_halt.{episode.episode_id}",
+        dedup_key=f"live_halt.contradicted.{order.wallet_public_id}.{order.client_order_id}",
+        thread_key=f"snapper.order.{order.client_order_id}",
         source_topic=None,
     )
 
@@ -317,38 +316,39 @@ class LiveHaltPagingScanner:
         reference = now if now is not None else datetime.now(UTC)
         async with self._repo.session() as session:
             episodes = await latched_episodes(session, reference - _PAGING_HORIZON)
-        if not episodes:
-            return
-        recipients = await resolve_live_halt_recipients(self._repo, reference)
-        if not recipients:
+        recipients = await resolve_live_halt_recipients(self._repo, reference) if episodes else {}
+        if episodes and not recipients:
             logger.critical("live_halt_paging: nobody to page for the latched live halt")
         for episode in episodes:
             for user, operator in sorted(recipients.items()):
-                await self._page(build_live_halt_alert_row(episode, user, operator), reference)
+                await self._page(
+                    build_live_halt_alert_row(episode, user, operator),
+                    reference,
+                    episode.latched_at,
+                )
+        await self._page_contradicted(reference)
         if recipients:
-            active = [episode for episode in episodes if episode.active]
-            if active:
-                await self._page_contradicted(active[-1], recipients, reference)
             for episode in episodes:
                 await self._page_protection(episode, recipients, reference)
 
-    async def _page_contradicted(
-        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
-    ) -> None:
+    async def _page_contradicted(self, now: datetime) -> None:
         """Page once per contradicted order, only to its wallet's owners and to resetters."""
         async with self._repo.session() as session:
             contradicted = await contradicted_orders(session)
         if not contradicted:
             return
-        owners = await _wallet_recipients(
-            self._repo, {order.wallet_public_id for order in contradicted}, now
-        )
-        resetters = await self._resetters()
+        wallets = sorted({order.wallet_public_id for order in contradicted})
+        owners = {
+            wallet: await resolve_portfolio_drift_recipient_operators(
+                repo=self._repo, wallet_public_id=wallet, now=now
+            )
+            for wallet in wallets
+        }
+        resetters: dict[str, str | None] = dict.fromkeys(await self._resetters())
         for order in contradicted:
-            for user, operator in sorted(recipients.items()):
-                if user in resetters or user in owners[order.wallet_public_id]:
-                    row = build_contradicted_order_alert_row(episode, order, user, operator)
-                    await self._page(row, now)
+            for user, operator in sorted((resetters | owners[order.wallet_public_id]).items()):
+                row = build_contradicted_order_alert_row(order, user, operator)
+                await self._page(row, now, _ORDER_DEDUP_SINCE)
 
     async def _resetters(self) -> set[str]:
         """List the users who may reset the latch and therefore see every wallet."""
@@ -380,17 +380,20 @@ class LiveHaltPagingScanner:
                 )
             )
             if incomplete or visible.cancelled_protective_orders or visible.open_positions:
-                await self._page(build_live_halt_alert_row(episode, user, operator, visible), now)
+                await self._page(
+                    build_live_halt_alert_row(episode, user, operator, visible),
+                    now,
+                    episode.latched_at,
+                )
 
-    async def _page(self, row: AlertEventInsertRow, now: datetime) -> None:
+    async def _page(self, row: AlertEventInsertRow, now: datetime, since: datetime) -> None:
         """Emit one page unless it exists, keeping other recipients independent."""
         try:
-            latched_at = datetime.fromisoformat(str((row["payload"] or {})["latched_at"]))
             if not await check_dedup_since(
                 repo=self._repo,
                 user_public_id=row["user_public_id"],
                 dedup_key=str(row["dedup_key"]),
-                since=latched_at,
+                since=since,
             ):
                 await self._emit_alert_row(row, now)
         except Exception:

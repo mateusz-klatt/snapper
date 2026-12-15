@@ -20,6 +20,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
+from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.data.live_halt_store import SiblingScope
 from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.models import Instrument
@@ -89,13 +90,14 @@ async def postgres_repo() -> AsyncIterator[SQLAlchemyRepository]:
 async def test_postgres_claims_full_quantity_across_pairs_until_closed(
     postgres_repo: SQLAlchemyRepository, closed: bool
 ) -> None:
-    """Join UUID commands to wallet facts and respect the full sent amount across pairs.
+    """Read wallet reservations and respect the full sent amount across cash pairs.
 
     Given: A sale on a sibling pair with a rounded send quantity and a reservation.
     When: The sibling scan runs on PostgreSQL.
     Then: The full sent quantity counts until the reservation closes.
     """
     now = datetime.now(UTC)
+    terms = WalletOrderTerms("BTC-EUR", "sell", "limit", Decimal(1), Decimal(100), None)
     async with postgres_repo.session() as session:
         for index in range(5):
             session.add(halt_order(f"legacy-{index}", status="filled", quantity=0.25))
@@ -106,7 +108,10 @@ async def test_postgres_claims_full_quantity_across_pairs_until_closed(
         session.add(halt_event("sibling", side="sell", size=0.3))
         session.add(
             LiveWalletReservation(
-                wallet_id=HALT_WALLET, client_id="sibling", intent={}, upper_eur="100"
+                wallet_id=HALT_WALLET,
+                client_id="sibling",
+                intent=terms.document(),
+                upper_eur="100",
             )
         )
         await session.flush()
@@ -116,7 +121,7 @@ async def test_postgres_claims_full_quantity_across_pairs_until_closed(
                 client_id="sibling",
                 fact="started",
                 recorded_at=now,
-                detail={"quantity": "0.9"},
+                detail={"account_id": "acct", "quantity": "0.9", "deadline": now.isoformat()},
             )
         )
         if closed:
@@ -200,7 +205,7 @@ async def test_postgres_sibling_scan_reads_the_partial_index(
         _executemany: bool,
     ) -> None:
         """Keep the sibling statement and its parameters."""
-        if "trade_commands" in statement and "live_wallet_reservation_facts" in statement:
+        if "trade_commands" in statement and "live_wallet_reservations" in statement:
             captured.append((statement, parameters))
 
     event.listen(postgres_repo.engine.sync_engine, "before_cursor_execute", capture)

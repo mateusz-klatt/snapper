@@ -203,6 +203,8 @@ async def reserve_wallet_order(
     if episode is not None:
         intent["halt_episode_id"] = episode
     claims = await _reservation_claims(store, reservations, client_id)
+    if episode is not None:
+        _require_covered_exit(terms, evidence, claims, latched=True, contested_only=True)
     upper_eur = await _require_exposure(repository, store, request, evidence, claims)
     store.session.add(
         LiveWalletReservation(
@@ -249,16 +251,9 @@ async def claim_wallet_send(
     reservation = reservations.pop(client_id, None)
     if reservation is None or not reservation.terms.covers(terms):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
-    closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
     episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
     claims = await _reservation_claims(store, reservations, client_id)
-    if closing and uncovered_quantity(snapshot.evidence, terms, claims.exits(snapshot.evidence)):
-        held = not uncovered_quantity(snapshot.evidence, terms, [])
-        raise LiveSubmitRefusalError(
-            LIVE_HALT_REDUCTION_UNPROVEN
-            if episode is not None and held
-            else LIVE_WALLET_EXIT_NOT_COVERED
-        )
+    _require_covered_exit(terms, snapshot.evidence, claims, latched=episode is not None)
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
@@ -271,6 +266,24 @@ async def claim_wallet_send(
         },
     )
     return deadline
+
+
+def _require_covered_exit(
+    terms: WalletOrderTerms,
+    evidence: WalletEvidence,
+    claims: _ReservationClaims,
+    *,
+    latched: bool,
+    contested_only: bool = False,
+) -> None:
+    """Defer a fully held latched exit when competing orders claim its inventory."""
+    closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
+    if not closing or not uncovered_quantity(evidence, terms, claims.exits(evidence)):
+        return
+    if latched and not uncovered_quantity(evidence, terms, []):
+        raise LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN)
+    if not contested_only:
+        raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
 
 
 async def _require_exposure(

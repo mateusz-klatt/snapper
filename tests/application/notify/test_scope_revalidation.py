@@ -13,6 +13,7 @@ import pytest
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.auth.domain.permissions import Permission
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.admin import MembershipRevokedData
@@ -441,3 +442,40 @@ class TestShouldSkipSend:
 
         assert skip is True
         assert repo.is_operator_membership_active.await_args.kwargs["as_of"] == fresh_as_of
+
+
+@pytest.mark.parametrize("kind", ["contradiction", "consolidated", "stalled", "credential"])
+async def test_live_halt_detail_rechecks_current_wallets_and_reset_authority(
+    kind: str,
+) -> None:
+    """Apply wallet access or explicit reset permission on every delayed delivery."""
+    repo = AsyncMock(spec=Repository)
+    alert = _alert(operator=None, wallet=None, safety_critical=True)
+    alert["alert_type"] = "live_halt_latched"
+    if kind == "stalled":
+        alert["alert_type"] = "order_unknown"
+        alert["dedup_key"] = "live_wallet_fill.order-a"
+    if kind == "credential":
+        alert["alert_type"] = "critical_system_error"
+        alert["dedup_key"] = "live_wallet_credential.wallet-a.revision"
+    alert["payload"] = (
+        {"open_positions": [{"wallet_public_id": "wallet-a"}, {"wallet_public_id": "wallet-b"}]}
+        if kind == "consolidated"
+        else {"live_wallet_public_id": "wallet-a"}
+    )
+    rev = ScopeRevalidator(tracker=SequenceTracker())
+    repo.list_users_with_permission.return_value = ["user-1"]
+    assert not await rev.should_skip_send(alert, repo, _now())
+    repo.list_users_with_permission.assert_awaited_once_with("reset:live_halt")
+
+    repo.list_users_with_permission.return_value = []
+    repo.list_active_scope_grants_for_wallet.return_value = [{"operator_public_id": "desk"}]
+    repo.list_users_with_operator_membership.return_value = ["user-1"]
+    assert not await rev.should_skip_send(alert, repo, _now())
+
+    async def current_grants(wallet_public_id: str, as_of: datetime) -> list[dict[str, str]]:
+        """Simulate loss of one wallet grant while the recipient keeps their desk membership."""
+        return [{"operator_public_id": "desk"}] if wallet_public_id == "wallet-b" else []
+
+    repo.list_active_scope_grants_for_wallet.side_effect = current_grants
+    assert await rev.should_skip_send(alert, repo, _now())

@@ -3939,6 +3939,25 @@ async def test_exit_reservation_waits_for_a_settled_sibling_to_close(
     assert await wallet_case.command(exit_order)
 
 
+async def test_latched_reservation_defers_a_contested_exit_in_a_full_wallet(
+    wallet_case: WalletCase,
+) -> None:
+    """Return a retryable refusal when an external sale holds some of the inventory."""
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await wallet_case.observation("1")
+    await _store_cash_position(wallet_case, 1.0)
+    sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
+    wallet_case.venue.open["MANUAL"] = raw_order(sibling) | {"cl_ord_id": None}
+    await wallet_case.refresh_after(1)
+    await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "50")
+    await _stop(wallet_case.rival)
+    exit_order = wallet_case.request(0.7, OrderSideEnum.SELL)
+
+    with pytest.raises(CapsViolationError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+        await wallet_case.command(exit_order)
+    assert await wallet_case.facts(exit_order.client_order_id) == set()
+
+
 @pytest.mark.parametrize("reported", ["0.1", "0.6"], ids=["contradiction", "agreement"])
 async def test_cross_pair_exit_defers_then_retries_on_settlement(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, reported: str

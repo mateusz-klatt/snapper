@@ -247,7 +247,7 @@ async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reducti
                 else await position_product(session, wallet, market, position.quantity)
             ),
             committed_same_side=await committed_same_side_quantity(
-                session, SiblingScope(wallet, market, side, order.client_order_id)
+                session, SiblingScope(wallet, market, side, order.client_order_id, product=product)
             ),
         )
     except Exception as exc:

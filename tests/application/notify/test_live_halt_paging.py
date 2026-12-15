@@ -117,7 +117,10 @@ async def test_every_episode_is_paged_once_per_recipient(
     assert all(r["alert_type"] == "live_halt_latched" for r in rows)
     assert all(r["is_safety_critical"] is True and r["priority"] == "high" for r in rows)
     assert [r["operator_public_id"] for r in rows[:2]] == ["operator-a", None]
-    assert "Drawdown over 50 EUR" in rows[0]["body"]
+    assert "Drawdown over 50 EUR" not in rows[0]["body"]
+    payload = rows[0]["payload"]
+    assert payload is not None
+    assert "reason" not in payload
 
 
 async def test_old_released_episodes_are_history(
@@ -403,12 +406,15 @@ async def test_loop_survives_a_failed_scan(
         ("0.6", "0.6", (0.0, 0.6), False),
         ("0.6", "0.6", (0.6, 0.0), False),
         ("0", "0.6", (), True),
+        (None, "0.6", (), False),
     ],
 )
+@pytest.mark.parametrize("latch_active", [True, False])
 async def test_contradiction_pages_only_wallet_owners_and_resetters(
     halt_repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
-    case: tuple[str, str, tuple[float, ...], bool],
+    case: tuple[str | None, str, tuple[float, ...], bool],
+    latch_active: bool,
 ) -> None:
     """Page contradictory evidence immediately and keep it within its wallet scope.
 
@@ -429,7 +435,7 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
         AsyncMock(return_value={"user-a": "operator-a"}),
     )
     monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
-    episode = await _latch(halt_repo)
+    episode = await _latch(halt_repo) if latch_active else None
     await add_rows(
         halt_repo,
         halt_order("contradicted", quantity=0.6, status="cancelled"),
@@ -449,9 +455,9 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
                 LiveWalletReservationFact(
                     wallet_id=HALT_WALLET,
                     client_id=client,
-                    fact="terminal",
+                    fact="unusable_report" if filled is None else "terminal",
                     recorded_at=now,
-                    detail={"filled": filled},
+                    detail=None if filled is None else {"filled": filled},
                 )
             )
         if closed:
@@ -475,18 +481,16 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
     rows: list[AlertEventInsertRow] = [call.args[0] for call in emit.await_args_list]
     assert {
         row["user_public_id"] for row in rows if row["dedup_key"] == f"live_halt.{episode}"
-    } == (recipients.keys())
+    } == (recipients.keys() if latch_active else set())
     pages = [row for row in rows if row["dedup_key"] != f"live_halt.{episode}"]
-    assert [(row["user_public_id"], row["dedup_key"]) for row in pages] == [
-        ("user-a", f"live_halt.{episode}.contradicted.contradicted"),
-        ("user-b", f"live_halt.{episode}.contradicted.contradicted"),
-    ]
+    assert [row["user_public_id"] for row in pages] == ["user-a", "user-b"]
+    assert len({row["dedup_key"] for row in pages}) == 1
     for row in pages:
         payload = row["payload"]
         assert payload is not None
         assert payload["live_wallet_public_id"] == HALT_WALLET
         assert payload["client_order_id"] == "contradicted"
-        assert payload["reported"] == reported
+        assert payload["reported"] == ("NaN" if reported is None else reported)
         assert payload["shown"] == shown
         if finals:
             assert float(str(payload["stated"])) == 0

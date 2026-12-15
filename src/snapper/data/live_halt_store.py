@@ -5,6 +5,7 @@ whose clock runs ahead of this process can never hide a latch, a position or a
 working order. Callers own the session and its transaction.
 """
 
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
@@ -104,12 +105,14 @@ class SiblingScope:
             pair of its base asset compete.
         side: Order side.
         exclude_client_order_id: The order's own client id, when already stored.
+        product: Cash custody or a margin position on the exact pair.
     """
 
     wallet_public_id: str
     market: tuple[str, str]
     side: str
     exclude_client_order_id: str | None
+    product: PositionProduct = "cash"
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,18 +386,12 @@ def _order_commands(
 
 
 async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScope) -> Decimal:
-    """Sum the full quantity of every other order on the same side and base asset.
+    """Sum the full quantity of competing reservations and working legacy orders.
 
-    Every pair of the base asset draws on the same holding, so an order on
-    any of them competes. An order claims its whole quantity until its wallet
-    reservation closes through two agreeing account snapshots. Neither a fill,
-    nor Kraken's terminal report, nor a stated cumulative shrinks the claim,
-    because the position may not show them yet. An exit larger than the rest
-    is deferred until the reservation closes. An operator close counts only
-    once two complete snapshots after it agree, see
-    :func:`wallet_reservation_claims`. An order
-    stored without a wallet reservation predates the wallet and claims while
-    it works.
+    Cash sales share base custody across pairs. Margin positions are pair
+    specific. Until a reservation closes, its full sent or reserved quantity
+    counts. Contradictions and unconfirmed operator releases can retain that
+    claim after close. An order without a reservation claims while it works.
 
     Args:
         session: Caller-owned session.
@@ -404,55 +401,60 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
         The quantity claimed by the sibling orders.
     """
     wallet = str(UUID(scope.wallet_public_id))
-    base = native_base_asset(scope.market[1])
-    owned = (
-        LiveWalletReservation.wallet_id == cast(TradeCommand.wallet_public_id, String),
-        LiveWalletReservation.client_id == TradeCommand.client_order_id,
-    )
-    closed = (
-        LiveWalletReservationFact.wallet_id == cast(TradeCommand.wallet_public_id, String),
-        LiveWalletReservationFact.client_id == TradeCommand.client_order_id,
-        LiveWalletReservationFact.fact == "closed",
-    )
-    reserved = select(LiveWalletReservation.client_id).where(*owned).exists()
-    started = aliased(LiveWalletReservationFact)
-    query = select(
-        TradeCommand.client_order_id, TradeCommand.instrument, TradeCommand.quantity, started.detail
-    ).outerjoin(
-        started,
-        and_(
-            started.wallet_id == cast(TradeCommand.wallet_public_id, String),
-            started.client_id == TradeCommand.client_order_id,
-            started.fact == "started",
-        ),
-    )
-    query = query.where(
+    total = await _legacy_sibling_quantity(session, scope, wallet)
+    if scope.market[0] != ExchangeEnum.KRAKEN:
+        return total
+    reservations = await LiveWalletStore(session, wallet).reservations()
+    contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
+    reservations.update(contradicted)
+    reservations.update({item.client_id: item for item in unconfirmed})
+    for client_id, reservation in reservations.items():
+        terms = reservation.terms
+        if (
+            client_id != scope.exclude_client_order_id
+            and terms.side == scope.side
+            and _matches_sibling_product(scope, terms.instrument, terms.leverage)
+        ):
+            total += terms.quantity if reservation.send is None else reservation.send.quantity
+    return total
+
+
+async def _legacy_sibling_quantity(
+    session: AsyncSession, scope: SiblingScope, wallet_id: str
+) -> Decimal:
+    """Sum current working commands that have no wallet reservation."""
+    query = select(TradeCommand.instrument, TradeCommand.leverage, TradeCommand.quantity).where(
         *_open_intents(scope, session.get_bind().dialect.name),
-        or_(
-            and_(reserved, ~select(LiveWalletReservationFact.fact).where(*closed).exists()),
-            and_(~reserved, TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES)),
+        TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
+        ~exists().where(
+            LiveWalletReservation.wallet_id == wallet_id,
+            LiveWalletReservation.client_id == TradeCommand.client_order_id,
         ),
     )
     if scope.exclude_client_order_id:
         query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
-    claims = {
-        str(client_id): (
-            Decimal(str(quantity)) if detail is None else wallet_decimal(detail["quantity"])
-        )
-        for client_id, instrument, quantity, detail in await session.execute(query)
-        if native_base_asset(instrument) == base
-    }
-    contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
-    for reservation in (*contradicted.values(), *unconfirmed):
-        terms = reservation.terms
-        if (
-            terms.side == scope.side
-            and native_base_asset(terms.instrument) == base
-            and reservation.client_id != scope.exclude_client_order_id
-        ):
-            sent = terms.quantity if reservation.send is None else reservation.send.quantity
-            claims[reservation.client_id] = sent
-    return sum(claims.values(), Decimal(0))
+    if scope.product == "margin":
+        query = query.where(TradeCommand.instrument == scope.market[1])
+    else:
+        base = native_base_asset(scope.market[1])
+        query = query.where(TradeCommand.instrument.startswith(f"{base}-", autoescape=True))
+    return sum(
+        (
+            Decimal(str(quantity))
+            for instrument, leverage, quantity in await session.execute(query)
+            if _matches_sibling_product(scope, instrument, leverage)
+        ),
+        Decimal(0),
+    )
+
+
+def _matches_sibling_product(scope: SiblingScope, instrument: str, leverage: int | None) -> bool:
+    """Match cash by base custody and margin by exact native pair."""
+    if scope.market[0] == ExchangeEnum.KRAKEN and (leverage is None) != (scope.product == "cash"):
+        return False
+    if scope.product == "margin":
+        return instrument == scope.market[1]
+    return native_base_asset(instrument) == native_base_asset(scope.market[1])
 
 
 async def wallet_reservation_claims(
@@ -504,14 +506,16 @@ async def contradicted_orders(
 ) -> list[ContradictedOrder]:
     """Find contradictory execution evidence even after the reservation closed.
 
-    The pager reads every wallet. Admission uses a wallet-scoped read and
-    honors that wallet's explicit account-lost overrides.
+    The pager reads every wallet. Both paging and admission honor explicit
+    account-lost overrides.
     """
     rows = await _terminal_reports(session, wallet_id)
+    clients_by_wallet: dict[str, set[str]] = defaultdict(set)
+    for fact, _ in rows:
+        clients_by_wallet[fact.wallet_id].add(fact.client_id)
     ended: dict[tuple[str, str], OrderExecution] = {}
-    for wallet in {fact.wallet_id for fact, _ in rows}:
-        clients = [fact.client_id for fact, _ in rows if fact.wallet_id == wallet]
-        found = await ended_executions(session, wallet, clients)
+    for wallet, clients in clients_by_wallet.items():
+        found = await ended_executions(session, wallet, sorted(clients))
         ended |= {(wallet, client): execution for client, execution in found.items()}
     contradicted: dict[tuple[str, str], ContradictedOrder] = {}
     for fact, sent in rows:
@@ -528,7 +532,15 @@ async def _terminal_reports(
 ) -> list[tuple[LiveWalletReservationFact, str | None]]:
     """Read usable and unusable terminal reports, including old operator close evidence."""
     fact = LiveWalletReservationFact
-    closed, started = aliased(fact), aliased(fact)
+    closed, started, later_report = aliased(fact), aliased(fact), aliased(fact)
+    unresolved_unusable = and_(
+        fact.fact == "unusable_report",
+        ~exists().where(
+            later_report.wallet_id == fact.wallet_id,
+            later_report.client_id == fact.client_id,
+            later_report.fact.in_(("terminal", "closed")),
+        ),
+    )
     query = (
         select(fact, started.detail["quantity"].as_string())
         .outerjoin(
@@ -542,6 +554,7 @@ async def _terminal_reports(
         .where(
             or_(
                 fact.fact == "terminal",
+                unresolved_unusable,
                 and_(
                     fact.detail["filled"].as_string().is_not(None),
                     or_(
@@ -551,19 +564,19 @@ async def _terminal_reports(
                 ),
             )
         )
-        .order_by(fact.recorded_at)
-    )
-    if wallet_id is not None:
-        query = query.where(
-            fact.wallet_id == wallet_id,
+        .where(
             ~exists().where(
                 closed.wallet_id == fact.wallet_id,
                 closed.client_id == fact.client_id,
                 closed.fact == "closed",
                 closed.detail["basis"].as_string() == "operator",
                 closed.detail["venue"].as_string() == "account_unreachable",
-            ),
+            )
         )
+        .order_by(fact.recorded_at)
+    )
+    if wallet_id is not None:
+        query = query.where(fact.wallet_id == wallet_id)
     return [(fact, sent) for fact, sent in await session.execute(query)]
 
 

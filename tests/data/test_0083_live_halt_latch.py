@@ -701,7 +701,7 @@ async def test_0083_sibling_scan_reads_the_index(migrated_db_path: Path) -> None
         _executemany: bool,
     ) -> None:
         """Keep the sibling statement and its parameters."""
-        if "trade_commands" in statement and "live_wallet_reservation_facts" in statement:
+        if "trade_commands" in statement and "live_wallet_reservations" in statement:
             captured.append((statement, parameters))
 
     event.listen(repository.engine.sync_engine, "before_cursor_execute", capture)

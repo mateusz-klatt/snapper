@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import InvalidOperation
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -565,8 +566,13 @@ def _reservation(
             datetime.fromisoformat(str(detail["deadline"])),
         )
     if terminal is not None:
-        filled = wallet_decimal((terminal.detail or {})["filled"])
-        report = WalletTerminal(terminal.recorded_at, filled)
+        try:
+            filled = wallet_decimal((terminal.detail or {}).get("filled"))
+        except (InvalidOperation, ValueError):
+            if unusable is None or terminal.recorded_at > unusable.recorded_at:
+                unusable = terminal
+        else:
+            report = WalletTerminal(terminal.recorded_at, filled)
     return WalletReservation(
         row.client_id,
         WalletOrderTerms.from_document(row.intent),
@@ -574,6 +580,6 @@ def _reservation(
         send,
         report,
         "settled" in facts,
-        "accepted" in facts,
+        "accepted" in facts or terminal is not None or unusable is not None,
         None if unusable is None else unusable.recorded_at,
     )
