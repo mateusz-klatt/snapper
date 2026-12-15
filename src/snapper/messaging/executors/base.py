@@ -160,6 +160,7 @@ from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import CORE_TO_EXCHANGE_ORDER_TYPE
+from snapper.infrastructure.exchanges.contracts import EXCHANGE_TO_CORE_ORDER_TYPE
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -718,6 +719,34 @@ class ExecutorTaskDeadError(RuntimeError):
     """
 
 
+def _terminal_recovery_types(order: OrderRow) -> tuple[OrderRow, ExchangeOrderTypeEnum]:
+    """Normalize legacy rows for a recovery-only request and its venue update.
+
+    Args:
+        order: Active row carrying a core or legacy venue order type.
+
+    Returns:
+        The row in core vocabulary and the original venue type. A terminal
+        request never goes to the venue, so wire-only types can use a
+        logged market placeholder in that request without changing the order.
+    """
+    stored = order["order_type"]
+    wire = CORE_TO_EXCHANGE_ORDER_TYPE.get(stored) or ExchangeOrderTypeEnum(stored)
+    core = EXCHANGE_TO_CORE_ORDER_TYPE.get(wire.value)
+    if core is None:
+        logger.warning(
+            "Terminal recovery for {} uses a market request placeholder for venue type {}",
+            order["client_order_id"],
+            wire.value,
+        )
+        core = "market"
+    return {**order, "order_type": core}, wire
+
+
+class _SyntheticTerminal(ExecutionUpdate):
+    """A poll or durable replay that cannot confirm a private stream report."""
+
+
 @dataclass
 class PendingOrderState:
     """Per-order executor state for tracking orders through their lifecycle.
@@ -807,8 +836,9 @@ class PendingOrderState:
             which carries no strategy tag.
         terminal_row_projection: Result of projecting durable terminal evidence
             onto the Order row. Missing persistence configuration blocks retries.
-        stream_terminal_pending: Latest venue cancellation or expiry to retry.
-            Native Futures reconciliation replays it while tracking remains.
+        stream_terminal_pending: First cancellation or expiry on the execution path.
+            Keep its status for retries while merging cumulative quantities separately.
+        stream_terminal_seen: A private stream terminal arrived independently of REST.
         terminal_published: Whether the stream or REST notification covered the current target.
         oneshot: Whether the order belongs to a one-shot journal. An unresolved
             Kraken lookup leaves this as None and uses exact fill deltas until
@@ -841,8 +871,30 @@ class PendingOrderState:
     recovered: bool = field(default=False)
     terminal_row_projection: Literal["pending", "blocked"] | ExchangeOrderStatusEnum = "pending"
     stream_terminal_pending: ExecutionUpdate | None = None
+    stream_terminal_seen: bool = False
     terminal_published: bool = False
     oneshot: bool | None = None
+
+    def remember_terminal(self, execution: ExecutionUpdate) -> ExecutionUpdate:
+        """Keep the original terminal status independently of later quantities.
+
+        Args:
+            execution: Cancellation or expiry received on the execution path.
+
+        Returns:
+            The first terminal frame, with the requested cancellation status
+            if REST confirmed it first. Only private stream frames count as
+            independent confirmation of the requested cancel.
+        """
+        if not isinstance(execution, _SyntheticTerminal):
+            self.stream_terminal_seen = True
+        if self.stream_terminal_pending is None:
+            if self.confirmed_requested_cancel is not None and execution.exec_type == "expired":
+                execution = replace(
+                    execution, exec_type="canceled", order_status=ExchangeOrderStatusEnum.CANCELED
+                )
+            self.stream_terminal_pending = execution
+        return self.stream_terminal_pending
 
     def awaiting_terminal_review(self) -> bool:
         """Check the review interval without consuming a due retry.
@@ -1506,8 +1558,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return True
         if seeds is None and exchange == ExchangeEnum.KRAKEN_FUTURES:
             raise RuntimeError("Cannot restore confirmed terminal without durable fill history")
+        order, wire_type = _terminal_recovery_types(order)
         expired = terminal["status"] == "expired"
-        update = ExecutionUpdate(
+        update = _SyntheticTerminal(
             order_id=venue_id,
             exec_type="expired" if expired else "canceled",
             order_status=(
@@ -1515,7 +1568,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ),
             symbol=order["instrument"],
             side=OrderSideEnum(order["side"]),
-            order_type=CORE_TO_EXCHANGE_ORDER_TYPE[order["order_type"]],
+            order_type=wire_type,
             timestamp=datetime.now(UTC),
             cum_qty=max(terminal["cum_fill_size"] or 0.0, snapshot.filled if snapshot else 0.0),
         )
@@ -3869,7 +3922,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Once the venue has confirmed the cancel, no error leads to a
         ``REJECTED`` event: the confirmed terminal is recorded, or held
-        for the reconciliation retry, and ``CANCELLED`` is published.
+        for the reconciliation retry. A previously confirmed expiry
+        retains its status when the REST acknowledgement arrives later.
         """
         if result and result.status == ExchangeOrderStatusEnum.CANCELED:
             client_id = self.client_by_exchange.get(
@@ -3889,15 +3943,38 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     )
                 ):
                     return
-                quantity = await self._terminal_reported_fill(holder, exchange_name, reported)
-                await self._finalize_successful_cancel(cancel, exchange_name, holder, quantity)
-                await self._publish_confirmed_cancel(cancel, holder, quantity)
+                await self._apply_confirmed_cancel(cancel, holder, exchange_name, reported)
             logger.info(
                 f"[{exchange_name}] Order {cancel.exchange_order_id} cancelled successfully"
             )
             return
         await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
         logger.warning(f"[{exchange_name}] Cancel request for {cancel.exchange_order_id} failed")
+
+    async def _apply_confirmed_cancel(
+        self,
+        cancel: OrderCancelData,
+        holder: PendingOrderState | None,
+        exchange_name: OrderExchange,
+        reported: float | None,
+    ) -> None:
+        """Merge REST evidence under the fill lock without reversing a prior expiry."""
+        if (
+            holder is not None
+            and (first := holder.stream_terminal_pending) is not None
+            and first.exec_type == "expired"
+        ):
+            holder.confirmed_requested_cancel = cancel
+            await self._handle_cancellation(
+                replace(first, cum_qty=reported),
+                first.order_id,
+                holder.request.client_order_id,
+                exchange_name,
+            )
+            return
+        quantity = await self._terminal_reported_fill(holder, exchange_name, reported)
+        await self._finalize_successful_cancel(cancel, exchange_name, holder, quantity)
+        await self._publish_confirmed_cancel(cancel, holder, quantity)
 
     def _resume_terminal_increase(
         self, holder: PendingOrderState, venue_id: str, reported: float | None
@@ -6866,9 +6943,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.terminal_fill_deadline is not None
             and pending.terminal_review_at is None
             and covers_fill_quantity(pending.last_seen_cum_qty, pending.terminal_filled_quantity)
-            and (
-                pending.stream_terminal_pending is None
-                or pending.confirmed_requested_cancel is None
+            and not (
+                pending.stream_terminal_seen and pending.confirmed_requested_cancel is not None
             )
         ):
             pending.terminal_review_at = min(
@@ -7726,8 +7802,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Handle an order absent from the open-orders snapshot.
 
-        Calls get_order() to determine actual status. Emits any
-        remaining fill gap before the terminal event.
+        Attempt the missing fill even for an already confirmed quantity.
+        A covered snapshot adds no terminal evidence and cannot substitute
+        for a private stream confirmation.
         """
         exchange_client = self._require_exchange_client()
         try:
@@ -7749,10 +7826,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
 
-        if pending.terminal_review_at is not None and covers_fill_quantity(
-            pending.terminal_filled_quantity, snapshot.filled
-        ):
-            return
         if not self._corrective_committed(pending, snapshot):
             gap_result = await self._reconcile_fill_gap(
                 exchange_name, exchange_oid, pending, snapshot
@@ -7767,6 +7840,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 return
 
+        if (
+            pending.terminal_review_at is not None or pending.terminal_fill_deadline is not None
+        ) and covers_fill_quantity(pending.terminal_filled_quantity, snapshot.filled):
+            return
         if self.pending_orders.get(pending.request.client_order_id) is pending:
             await self._emit_disappeared_terminal(exchange_name, exchange_oid, pending, snapshot)
 
@@ -7810,7 +7887,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"disappeared (status={snapshot.status}), "
                 f"emitting terminal={terminal_type}"
             )
-        corrective = ExecutionUpdate(
+        corrective = _SyntheticTerminal(
             order_id=exchange_oid,
             exec_type=terminal_type,
             symbol=pending.request.instrument,
@@ -8686,6 +8763,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         fallback_instrument = getattr(execution, "symbol", "") or ""
         if not fallback_instrument and pending is not None:
             fallback_instrument = pending.request.instrument or ""
+        quantity = await self._terminal_reported_fill(pending, exchange_name, execution.cum_qty)
+        if pending is not None:
+            execution = pending.remember_terminal(execution)
         params: RecordVenueEventParams = {
             "event_type": "order_terminal",
             "exchange_name": exchange_name,
@@ -8693,12 +8773,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             "exchange_order_id": exchange_order_id,
             "client_order_id": client_order_id,
             "status": execution.exec_type,
-            "cum_fill_size": await self._terminal_reported_fill(
-                pending, exchange_name, execution.cum_qty
-            ),
+            "cum_fill_size": quantity,
         }
-        if pending is not None:
-            pending.stream_terminal_pending = execution
         instrument = await self._record_or_hold_order_terminal(
             client_order_id, params, pending, exchange_name
         )

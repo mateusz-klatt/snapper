@@ -16843,6 +16843,10 @@ async def test_native_tick_racing_stream_fill_never_replays_startup() -> None:
         return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=0.5)
     )
     await ex._process_cancel(cancel)
+    confirmation = _stream_execution_update("expired")
+    confirmation.order_id = "ex-1"
+    confirmation.cum_qty = 0.5
+    await ex._process_execution(confirmation)
     repo = cast(AsyncMock, ex.repository)
     stale = repo.get_active_orders_for_recovery.return_value
     entered = asyncio.Event()
@@ -17010,17 +17014,12 @@ async def test_terminal_invalid_row_does_not_strand_its_neighbor(exchange: Order
     ex = _retained_restart_executor(exchange, "unavailable")
     repo = cast(AsyncMock, ex.repository)
     bad = _make_db_order("bad", "ex-bad", exchange=exchange)
+    bad["order_type"] = "unsupported"
     repo.get_active_orders_for_recovery.return_value.insert(0, bad)
     events = repo.get_order_lifecycle_events.return_value
     events.append({**events[0], "client_order_id": "bad", "exchange_order_id": "ex-bad"})
 
-    valid = _stream_execution_update("expired")
-    valid.order_id = "ex-1"
-    valid.cum_qty = 0.5
-    with patch.object(
-        base_module, "ExecutionUpdate", side_effect=[ValueError("invalid terminal"), valid]
-    ):
-        await ex._recover_pending_orders(exchange)
+    await ex._recover_pending_orders(exchange)
     assert set(ex.pending_orders) == {"c1"}
     assert ex.client_by_exchange == {"ex-1": "c1"}
     assert ex.pending_orders["c1"].terminal_fill_deadline is not None
@@ -17401,3 +17400,218 @@ async def test_failed_native_startup_rollback_preserves_successor() -> None:
     assert ex.pending_orders.get("c1") is successor
     assert ex.client_by_exchange == {"ex-1": "c1"}
     assert read.await_count == 2
+
+
+def _terminal_poll_client(client: MagicMock, filled: float, price: float | None) -> None:
+    """Supply a cancelled snapshot and fail the separate fee and VWAP lookup."""
+    client.get_order = AsyncMock(
+        return_value=ExchangeOrderSnapshot(
+            id="ex-cancel",
+            client_order_id=_CANCEL_CID,
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.MARKET if price is None else ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=price,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            filled=filled,
+            remaining=1.0 - filled,
+            timestamp=1.0,
+        )
+    )
+    client.get_order_fill_summary = AsyncMock(side_effect=OSError("fee lookup unavailable"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+@pytest.mark.parametrize("scenario", ["stale", "deferred", "skipped", "increase"])
+async def test_poll_before_first_fill_preserves_real_stream_review(
+    exchange: OrderExchange, scenario: str
+) -> None:
+    """Keep the original route through a poll between the REST cancel and its trade.
+
+    Given: REST confirms an unbooked partial and the stream has not yet reported,
+    When: A reconciliation poll cannot book a corrective before the first trade,
+    Then: Review survives and the real stream increase and final trade reach the trader.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True, exchange=exchange)
+    holder = ex.pending_orders[_CANCEL_CID]
+    client = ex.exchange_client
+    initial = 0.125 if scenario == "increase" else 0.25
+    client.cancel_order.return_value.filled = initial
+    _terminal_poll_client(
+        client, 0.0 if scenario == "stale" else 0.25, None if scenario == "skipped" else 100.0
+    )
+    await ex._process_cancel(_cancel_request(exchange=exchange))
+    deadline = holder.terminal_fill_deadline
+    if exchange == "kraken_futures":
+        await ex._retry_native_confirmed_terminals(exchange)
+    else:
+        await ex._reconcile_tracked_orders(exchange, {})
+    client.get_order.assert_awaited_once_with("ex-cancel", "BTC-USD")
+    assert client.get_order_fill_summary.await_count == int(scenario != "stale")
+    assert ex._gap_fee_deferrals.get("ex-cancel", 0) == int(scenario in {"deferred", "increase"})
+    assert holder.terminal_filled_quantity == 0.25
+    assert holder.last_seen_cum_qty == 0.0
+    writes = repo.insert_order_terminal_once.await_count
+    await ex._process_execution(_review_trade(0.25))
+    assert ex.pending_orders.get(_CANCEL_CID) is holder
+    assert holder.terminal_review_at is not None
+    assert writes == (2 if scenario == "increase" else 1)
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.5
+    await ex._process_execution(stream)
+    assert holder.terminal_fill_deadline == deadline
+    assert holder.terminal_filled_quantity == 0.5
+    await ex._process_execution(_review_trade(0.5))
+    assert not ex.orphaned_executions and not ex.pending_orders
+    events = [entry.args[1] for entry in ex.msg_publisher.send.await_args_list]
+    assert [event.last_size for event in events if isinstance(event, ExecutionData)] == [0.25, 0.25]
+    targets = [
+        event.cumulative_filled_quantity for event in events if isinstance(event, OrderEventData)
+    ]
+    assert targets == ([initial, 0.25, 0.5] if scenario == "increase" else [initial, 0.5])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("polled", [0.25, 0.5])
+async def test_poll_keeps_first_terminal_expiry(polled: float) -> None:
+    """A cancellation snapshot can raise the quantity while preserving an expiry.
+
+    Given: The private stream reports a quarter-unit expiry,
+    When: A cancellation poll reports the same or a higher cumulative,
+    Then: Every publication and the final row keep the first venue status.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    expiry = _stream_execution_update("expired")
+    expiry.cum_qty = 0.25
+    await ex._process_execution(expiry)
+    _terminal_poll_client(ex.exchange_client, polled, None)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert holder.stream_terminal_pending is expiry
+    assert holder.terminal_filled_quantity == polled
+    assert repo.insert_order_terminal_once.await_args.args[0]["status"] == "expired"
+    assert ex.msg_publisher.send.await_args.args[1].event == "expired"
+    assert ex.msg_publisher.send.await_args.args[1].cumulative_filled_quantity == polled
+    await ex._process_execution(_review_trade(0.25))
+    if polled > 0.25:
+        await ex._process_execution(_review_trade(0.5))
+    assert holder.terminal_review_at is not None
+    holder.terminal_review_at = time_module.monotonic() - 1
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders
+    ex.exchange_client._log_order_update_to_db.assert_awaited_with(
+        db_order_id=6, status=ExchangeOrderStatusEnum.EXPIRED
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures", "walutomat"])
+@pytest.mark.parametrize(
+    ("wire", "core"),
+    [
+        (ExchangeOrderTypeEnum.STOP_LOSS, "stop"),
+        (ExchangeOrderTypeEnum.STOP_LOSS_LIMIT, "stop_limit"),
+    ],
+)
+async def test_legacy_stop_terminal_restores_both_vocabularies(
+    exchange: OrderExchange, wire: ExchangeOrderTypeEnum, core: str
+) -> None:
+    """Recover a legacy stop using each vocabulary at its own boundary.
+
+    Given: A stored venue type and a confirmed partial expiry,
+    When: Startup reconstructs the request and its terminal,
+    Then: The request uses the core type and the execution uses the original venue type.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_active_orders_for_recovery.return_value[0]["order_type"] = wire.value
+    await ex._recover_pending_orders(exchange)
+    assert "c1" in ex.pending_orders
+    pending = ex.pending_orders["c1"]
+    assert pending.request.order_type == core
+    assert pending.stream_terminal_pending is not None
+    assert pending.stream_terminal_pending.order_type == wire
+    assert pending.terminal_fill_deadline is not None
+    pending.terminal_fill_deadline = time_module.monotonic() - 1
+    await ex._settle_retained_terminal(pending, exchange)
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_recovered_terminal_is_not_stream_confirmation() -> None:
+    """Replaying the durable terminal cannot stand in for a live stream update.
+
+    Given: A restored half-unit terminal with no post-restart stream confirmation,
+    When: A REST cancellation repeats the quantity and the trades book,
+    Then: The executor retains correlation for review.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    await ex._recover_pending_orders("kraken_futures")
+    client = cast(MagicMock, ex.exchange_client)
+    client._log_execution_to_db = AsyncMock()
+    client.cancel_order = AsyncMock(
+        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=0.5)
+    )
+    cancel = _cancel_request(exchange="kraken_futures").model_copy(
+        update={"client_order_id": "c1", "exchange_order_id": "ex-1"}
+    )
+    await ex._process_cancel(cancel)
+    await ex._process_execution(_review_trade(0.25, "ex-1"))
+    await ex._process_execution(_review_trade(0.5, "ex-1"))
+    assert "c1" in ex.pending_orders
+    assert ex.pending_orders["c1"].terminal_review_at is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["expiry", "cancel"])
+async def test_first_terminal_across_requested_cancel(first: str) -> None:
+    """Preserve the first terminal when the other source raises the target.
+
+    Given: A stream expiry or a requested cancel for a quarter unit,
+    When: The other source confirms half a unit with a different status,
+    Then: The stronger quantity is published and projected under the original status.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    expiry = _stream_execution_update("expired")
+    expiry.cum_qty = 0.25 if first == "expiry" else 0.5
+    ex.exchange_client.cancel_order.return_value.filled = 0.5 if first == "expiry" else 0.25
+    if first == "expiry":
+        await ex._process_execution(expiry)
+        await ex._process_cancel(_cancel_request())
+        expected = ExchangeOrderStatusEnum.EXPIRED
+    else:
+        await ex._process_cancel(_cancel_request())
+        await ex._process_execution(expiry)
+        expected = ExchangeOrderStatusEnum.CANCELED
+    assert repo.insert_order_terminal_once.await_args.args[0]["status"] == expected.value
+    event = ex.msg_publisher.send.await_args.args[1]
+    assert event.cumulative_filled_quantity == 0.5
+    assert event.event == ("expired" if first == "expiry" else "cancelled")
+    await ex._process_execution(_review_trade(0.25))
+    await ex._process_execution(_review_trade(0.5))
+    assert not ex.pending_orders
+    ex.exchange_client._log_order_update_to_db.assert_awaited_with(db_order_id=6, status=expected)
+
+
+@pytest.mark.asyncio
+async def test_legacy_stop_terminal_wire_only_type_warns() -> None:
+    """Keep an exchange-only type on the terminal without submitting a new order.
+
+    Given: A historical trailing stop without an equivalent core order type,
+    When: Startup reconstructs the terminal for fill recovery,
+    Then: The update keeps its wire type and the request placeholder is logged.
+    """
+    ex = _retained_restart_executor("kraken", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_active_orders_for_recovery.return_value[0]["order_type"] = "trailing-stop"
+    with patch.object(base_module.logger, "warning") as warn:
+        await ex._recover_pending_orders("kraken")
+    assert "c1" in ex.pending_orders
+    pending = ex.pending_orders["c1"]
+    assert pending.request.order_type == "market"
+    assert pending.stream_terminal_pending is not None
+    assert pending.stream_terminal_pending.order_type == ExchangeOrderTypeEnum.TRAILING_STOP
+    assert any("trailing-stop" in str(entry) for entry in warn.call_args_list)
+    cast(AsyncMock, ex.exchange_client).create_order.assert_not_awaited()

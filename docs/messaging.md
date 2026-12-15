@@ -1494,7 +1494,9 @@ Executor:
 
 For a tracked, venue-confirmed requested cancel, the executor keeps the
 order tracked until it has recorded `order_terminal` and updated the `Order`
-row to `CANCELED`. A hold leaves the row active for startup recovery, which
+row to `CANCELED` unless the venue already confirmed an expiry. The first
+terminal status remains authoritative when later reports increase the
+filled quantity. A hold leaves the row active for startup recovery, which
 uses the durable command's shard when recording a recovered terminal.
 Reconciliation retries held evidence. For exchanges that recheck disappeared
 orders, this also retries the row update, including when terminal evidence
@@ -1502,9 +1504,12 @@ was already recorded. Before observing native inventory, Kraken Futures
 reconciliation retries locally retained cancel confirmations and stream
 terminals whose evidence was recorded. On startup, before the private
 stream starts, it restores confirmed terminals from durable events.
-Recovery converts stored order types, including `stop` and `stop_limit`,
-to their venue equivalents before registering the order. A malformed
-terminal is logged separately so the remaining orders can recover.
+Recovery accepts both core stop types (`stop`, `stop_limit`) and their
+legacy venue spellings (`stop-loss`, `stop-loss-limit`). For a recognized
+venue type without a core equivalent, the executor preserves the venue
+type on the terminal and logs a warning. Only the internal request uses a
+`market` placeholder. Recovery never submits this request to the venue.
+A malformed terminal is logged separately so the remaining orders can recover.
 If the startup query fails, Futures retries it on the next inventory cycle.
 After a successful query, only failed startup identities still present in
 the latest active rows qualify for another attempt. The executor holds the
@@ -1544,9 +1549,12 @@ the shard, wallet and reported quantity for up to 420 seconds in its bounded
 retired-order index. Late fills still reach the owner. A higher cumulative
 can block sizing again only for the time left in the original budget.
 
-When only one source has reported, the executor keeps the order active
-for review for 60 seconds after the reported amount is booked. For a
-zero, missing or already booked quantity the review starts at confirmation.
+Unless a requested cancel and a private stream terminal have both arrived,
+the executor keeps the order active for review for 60 seconds after the
+reported amount is booked. For a zero, missing or already booked quantity
+the review starts at confirmation. Neither a REST poll nor a durable replay
+counts as private stream confirmation. Polls still try to recover missing
+trades, but only a higher cumulative warrants another terminal report.
 Reconciliation reads the venue order during review and checks it before
 closing the row, even if its first poll comes after the interval. This
 preserves the original fill watermarks for a higher report or missed trade.
