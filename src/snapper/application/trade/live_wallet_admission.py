@@ -38,6 +38,7 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletPendingOrder
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import pending_quantities
 from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_decimal
@@ -219,8 +220,8 @@ async def claim_wallet_send(
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
     others = reservations.values()
     closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
-    counted = [order for order, _ in pending_quantities(snapshot.evidence, others)]
-    if closing and uncovered_quantity(snapshot.evidence, terms, counted):
+    claims = exit_claims(snapshot.evidence, others)
+    if closing and uncovered_quantity(snapshot.evidence, terms, claims):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
     await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
     await _require_exposure(repository, store, request, snapshot.evidence, others)
@@ -260,8 +261,9 @@ async def _require_exposure(
         native: (instrument_id, base, quote)
         for instrument_id, native, base, quote in await store.instruments()
     }
-    counted = pending_quantities(evidence, reservations)
-    covered = not uncovered_quantity(evidence, terms, [order for order, _ in counted])
+    others = list(reservations)
+    counted = pending_quantities(evidence, others)
+    covered = not uncovered_quantity(evidence, terms, exit_claims(evidence, others))
     upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
     if covered:
         return upper_eur

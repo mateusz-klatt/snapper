@@ -1389,6 +1389,38 @@ async def test_second_exit_cannot_sell_more_than_is_held(
     assert create.await_count == sent + 1
 
 
+@pytest.mark.parametrize("leverage", [None, 2])
+async def test_partly_filled_exit_claims_only_its_remaining_quantity(
+    wallet_case: WalletCase, leverage: int | None
+) -> None:
+    """Cover a stop by the held quantity minus what a working exit may still sell.
+
+    Given: A long of one and a resting exit of 0.6 that Kraken lists with 0.3
+        executed, while the next snapshot holds 0.7.
+    When: A stop of 0.4 and then a further exit of 0.01 reach the send boundary.
+    Then: The stop is sent. The further exit is uncovered, so it counts as new
+        exposure in a full wallet and is refused before any send.
+    """
+    create = wallet_case.venue.create_order
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "100")
+    await wallet_case.observation("0" if leverage else "1", long="1" if leverage else "0")
+    sibling = _margin(wallet_case.request(0.6, OrderSideEnum.SELL), leverage)
+    txid = await wallet_case.place(sibling)
+    wallet_case.venue.open[txid]["vol_exec"] = "0.3"
+    await wallet_case.observation("0" if leverage else "0.7", long="0.7" if leverage else "0")
+    stop_exit = _margin(wallet_case.request(0.4, OrderSideEnum.SELL), leverage)
+    await wallet_case.command(stop_exit)
+    await wallet_case.gate().submit(stop_exit)
+    assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
+    wallet_case.venue.accept(wallet_case.venue.sent())
+    sent = create.await_count
+    await wallet_case.observation("0" if leverage else "0.7", long="0.7" if leverage else "0")
+    oversell = _margin(wallet_case.request(0.01, OrderSideEnum.SELL), leverage)
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(oversell)
+    assert create.await_count == sent
+
+
 async def test_short_cover_uses_each_unit_once(wallet_case: WalletCase) -> None:
     """Apply the exit rule to buys that close a margin short.
 

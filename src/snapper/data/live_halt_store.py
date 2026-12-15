@@ -29,9 +29,8 @@ from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
-from snapper.core.live_halt_risk import SALE_BASE_FEE_CEILING
 from snapper.core.live_halt_risk import PositionProduct
-from snapper.core.live_halt_risk import within_close_noise
+from snapper.core.live_halt_risk import remaining_claim
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Instrument
@@ -111,20 +110,6 @@ class SiblingScope:
     side: str
     exclude_client_order_id: str | None
     consumed_event_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class SiblingClaim:
-    """What the other orders on one side may still take from a position.
-
-    Attributes:
-        quantity: Gross size the sibling orders may still execute.
-        booked_base_fees: Base fees that the unsettled sibling sales already
-            debited from the position, each capped at the venue fee ceiling.
-    """
-
-    quantity: Decimal
-    booked_base_fees: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,19 +364,20 @@ def _order_commands(
 
 async def committed_same_side_quantity(
     session: AsyncSession, scope: SiblingScope, now: datetime
-) -> SiblingClaim:
+) -> Decimal:
     """Sum what every other order on the same side may still take from the position.
 
-    A working order claims its unbooked gross size. Positive terminal totals
-    remain outstanding until matched by gross executions, even when an
-    unrelated fill advances the watermark. A sale that still claims quantity
-    also reports the base fees its booked fills debited, see
-    :func:`snapper.core.live_halt_risk.reduction_verdict`.
+    A working order claims its unbooked gross size, see
+    :func:`snapper.core.live_halt_risk.remaining_claim`. Positive terminal
+    totals remain outstanding until matched by gross executions, even when an
+    unrelated fill advances the watermark.
 
-    An ended order outside the settlement window is read only while the
-    database finds it unsettled: its final or ordered total exceeds the sum of
-    its booked gross executions. A settled history therefore never leaves the
-    database. The remaining rows go through the same decimal fold as before.
+    An ended order outside the settlement window is dropped in the database
+    only when its one booked execution reaches its final or ordered total. One
+    float comparison orders exactly like the decimal fold, so that drop is
+    exact. An order with several executions stays a candidate, because a float
+    sum can round a real remainder away. The decimal fold decides every row
+    that leaves the database.
 
     Args:
         session: Caller-owned session.
@@ -399,7 +385,7 @@ async def committed_same_side_quantity(
         now: Current time.
 
     Returns:
-        The gross quantity claimed by the sibling orders and their booked base fees.
+        The gross quantity claimed by the sibling orders.
     """
     same_order = (
         VenueEvent.client_order_id == TradeCommand.client_order_id,
@@ -436,15 +422,12 @@ async def committed_same_side_quantity(
     )
     if scope.exclude_client_order_id:
         query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
-    quantity, fees = Decimal(0), Decimal(0)
+    total = Decimal(0)
     rows = await session.execute(query)
     for command, group in groupby(rows, key=lambda row: row[0]):
         events = [event for _, event in group if event is not None]
-        missing = _unsettled_quantity(command, events)
-        quantity += missing
-        if missing > 0 and scope.side == "sell":
-            fees += _booked_base_fees(events, scope.market)
-    return SiblingClaim(quantity, fees)
+        total += _unsettled_quantity(command, events)
+    return total
 
 
 def _unsettled_history(
@@ -454,9 +437,10 @@ def _unsettled_history(
 
     The order is filled, or the venue reported a positive final total. Its
     expected total is the largest reported one, else the ordered quantity. It
-    stays a candidate while that total exceeds its booked gross executions.
-    Every row the decimal fold would count passes, because a dropped row has
-    booked at least its expected total.
+    is dropped only when exactly one booked execution has a size and that size
+    reaches the expected total. Comparing two floats orders them exactly as
+    their decimal forms, so the decimal fold would count nothing for such a
+    row. No float is summed: an order with several executions always passes.
     """
     terminal = (*same_order, VenueEvent.event_type == _TERMINAL_EVENT)
     reported_filled = (
@@ -471,36 +455,23 @@ def _unsettled_history(
         .correlate(TradeCommand)
         .scalar_subquery()
     )
-    booked_gross = (
-        select(func.coalesce(func.sum(VenueEvent.fill_size), 0.0))
-        .where(*same_order, *booked_fill)
+    booked = (*same_order, *booked_fill, VenueEvent.fill_size.is_not(None))
+    booked_count = (
+        select(func.count(VenueEvent.id)).where(*booked).correlate(TradeCommand).scalar_subquery()
+    )
+    booked_size = (
+        select(func.max(VenueEvent.fill_size))
+        .where(*booked)
         .correlate(TradeCommand)
         .scalar_subquery()
     )
     return and_(
         or_(TradeCommand.status == TradeCommandStatusEnum.FILLED.value, reported_filled),
-        func.coalesce(reported_total, TradeCommand.quantity) > booked_gross,
+        or_(
+            booked_count != 1,
+            booked_size < func.coalesce(reported_total, TradeCommand.quantity),
+        ),
     )
-
-
-def _booked_base_fees(events: Sequence[VenueEvent], market: tuple[str, str]) -> Decimal:
-    """Return the base fees the projection debited for one sale's booked fills.
-
-    Only a fee the accounting fold books against base inventory counts, so a
-    quote fee, an unknown fee currency or a contract-count venue adds nothing.
-    Each fee is credited up to :data:`SALE_BASE_FEE_CEILING` of its fill.
-    """
-    base = native_base_asset(market[1])
-    unit = resolve_position_quantity_unit(market[0])
-    total = Decimal(0)
-    for event in events:
-        size, fee = event.fill_size or 0.0, event.fee or 0.0
-        if event.event_type != _FILL_EVENT:
-            continue
-        if booked_signed_quantity("sell", size, fee, event.fee_asset, base, unit) == -size:
-            continue
-        total += min(Decimal(str(fee)), Decimal(str(size)) * SALE_BASE_FEE_CEILING)
-    return total
 
 
 def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> Decimal:
@@ -523,10 +494,7 @@ def _unsettled_quantity(command: TradeCommand, events: Sequence[VenueEvent]) -> 
     expected = Decimal(str(command.quantity))
     if reported and command.status in TERMINAL_COMMAND_STATUSES:
         expected = max(reported)
-    missing = expected - recorded_gross
-    return (
-        missing if missing > 0 and not within_close_noise(recorded_gross, expected) else Decimal(0)
-    )
+    return remaining_claim(expected, recorded_gross)
 
 
 def _live_order_filters() -> tuple[ColumnElement[bool], ...]:

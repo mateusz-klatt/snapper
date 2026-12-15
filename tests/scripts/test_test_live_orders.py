@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 from unittest.mock import call as mock_call
 from unittest.mock import patch
 
+import ccxt
 import pytest
 
 from scripts.test_live_orders import EXCHANGE_RUNNERS
@@ -1455,6 +1456,38 @@ async def test_probe_is_cancelled_when_a_stop_lands_during_its_send(
 
     async def place(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
         """Commit the stop while the request is on the wire."""
+        scalars.return_value.all.return_value = [live_halt_row(latched=True)]
+        return placed
+
+    client.create_order.side_effect = place
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await policy.submit("kraken", client, _probe_request(), credential=credential)
+    client.cancel_order.assert_awaited_once_with("venue-1", "BTC-EUR")
+
+
+async def test_probe_reports_the_stop_when_it_filled_before_the_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a stop honestly when the probe filled before its cancel landed.
+
+    Given: An aggressive probe that fills at once while live trading stops.
+    When: The best-effort cancel finds no open order.
+    Then: The probe still reports the stop, not the cancel failure.
+    """
+    policy, repository, _ = _probe_policy()
+    scalars = repository.session.return_value.__aenter__.return_value.scalars
+    placed = MagicMock(id="venue-1", symbol="BTC-EUR")
+    client = AsyncMock(spec=KrakenExchangeClient)
+    client.cancel_order.side_effect = ccxt.OrderNotFound("already filled")
+    credential = CredentialVersion(
+        "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+    )
+    monkeypatch.setattr(
+        KrakenWalletAdmission, "submit", AsyncMock(side_effect=_probe_transport(client))
+    )
+
+    async def place(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Fill the order while the stop commits."""
         scalars.return_value.all.return_value = [live_halt_row(latched=True)]
         return placed
 

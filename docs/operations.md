@@ -1758,18 +1758,22 @@ A Kraken spot order passes a set latch only when durable evidence proves all of 
     side, fits inside the position
 - the position already contains every stored fill
 
-Sibling orders count at their gross outstanding size. Fee uncertainty never
-refuses a reduction: with a long of 1.0 and a working sale of 0.6, a stop of
-0.4 passes, and a sale of 0.5 is refused. When a sibling sale has already
-partly filled and paid a base-asset fee, that booked fee is given back to the
-room for its outstanding size, up to 1% of each fill. That ceiling is above
-Kraken's highest spot taker fee. A fee charged in the quote asset, for example
-with `oflags=fciq`, and any Kraken Futures fill book nothing in base and give
-nothing back. Future fees reserve nothing. A cash sale cannot sell more than
-the account holds, and the venue clamps a `reduce_only` order to the open
-position. A shortfall from fees therefore ends at the venue. It does not open
-exposure. Only gross executions settle a reported venue fill. A later
-unrelated fill does not release that claim.
+A cash or margin exit fits when it is no larger than the position actually
+held minus the remaining quantity of every other unsettled order on the same
+side. A partial fill reduces a sibling's remaining claim. The proof and the
+wallet's send check use the same rule, in exact decimals. Fees are neither
+credited nor reserved. With a long of 1.0 and a sale of 0.6 that has filled
+0.3:
+
+- if the fee was charged in base, the position is 0.6976, so a stop of 0.3976
+    passes and one of 0.4 waits
+- if the fee was charged in quote, for example with `oflags=fciq`, the position
+    is 0.7, and a stop of 0.4 passes
+
+A future fee ends at the venue. Kraken cannot sell more cash than the account
+holds, and it clamps a `reduce_only` order to the open position. Only gross
+executions settle a reported venue fill. A later unrelated fill does not
+release that claim.
 
 Trading mode still applies, and so do the caps as described under
 [Live caps and closing orders](#live-caps-and-closing-orders).

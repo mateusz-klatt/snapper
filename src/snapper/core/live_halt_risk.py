@@ -7,9 +7,9 @@ the existing position on its instrument and product:
 - a margin or futures position is reduced only by an opposing order that
   carries the venue's ``reduce_only`` flag
 - cash inventory is reduced only by an unlevered sell
-- the quantity plus every other working or not yet settled order on the same
-  side fits inside the position, widened only by the base fees those unsettled
-  sales already took from it
+- the quantity plus the remaining quantity of every other working or not yet
+  settled order on the same side fits inside the position, see
+  :func:`remaining_claim`
 
 Refusal codes separate what can change from what cannot:
 
@@ -101,15 +101,6 @@ PositionProduct = Literal["cash", "margin"]
 """Product that holds a position: owned inventory, or a borrowed or derivative one."""
 
 
-SALE_BASE_FEE_CEILING: Final[Decimal] = Decimal("0.01")
-"""Largest base fee per unit sold that a sibling sale may be credited with, one percent.
-
-It is above Kraken Spot's highest taker fee of 0.80 percent at the entry tier.
-A booked fee above it is credited only up to it, so a corrupt fee row cannot
-turn an over-sale into a reduction.
-"""
-
-
 @dataclass(frozen=True, slots=True)
 class ReductionEvidence:
     """Durable facts about the position an order claims to reduce.
@@ -118,16 +109,13 @@ class ReductionEvidence:
         position: Signed position in base units.
         product: Product that holds the whole position, or None when its
             fills are mixed or cannot be attributed.
-        committed_same_side: Gross quantity of every other order on the same
-            side that is working, or that ended with fills not yet in the position.
-        booked_sibling_fees: Base fees that those unsettled sibling sales already
-            debited from the position, each capped at :data:`SALE_BASE_FEE_CEILING`.
+        committed_same_side: Quantity of every other order on the same side
+            that is working, or that ended with fills not yet in the position.
     """
 
     position: Decimal
     product: PositionProduct | None
     committed_same_side: Decimal
-    booked_sibling_fees: Decimal = Decimal(0)
 
 
 _FLOAT_NOISE_MAX_ULPS = 8
@@ -158,6 +146,29 @@ def within_close_noise(projected: Decimal, target: Decimal) -> bool:
     return abs(projected - target) <= noise
 
 
+def remaining_claim(quantity: Decimal, executed: Decimal) -> Decimal:
+    """Return what an order may still take from a position after its known executions.
+
+    The admission proof and the send boundary both size an exit by the held
+    position minus this remainder of every other unsettled order on the same
+    side. Fees are neither credited nor reserved: a booked fee already left
+    the position, and a future fee ends at the venue, which cannot sell more
+    cash than the account holds and clamps a ``reduce_only`` order to its
+    position. A remainder within float projection noise is zero.
+
+    Args:
+        quantity: Exact total the order may execute.
+        executed: Exact gross executions already reflected in the position.
+
+    Returns:
+        The nonnegative remaining quantity.
+    """
+    missing = quantity - executed
+    if missing <= 0 or within_close_noise(executed, quantity):
+        return Decimal(0)
+    return missing
+
+
 def _exceeds(quantity: Decimal, available: Decimal) -> bool:
     """Ignore only the float projection error tolerated by live close sizing."""
     return quantity > available and not within_close_noise(available, quantity)
@@ -167,15 +178,6 @@ def reduction_verdict(
     side: str, quantity: Decimal, product: PositionProduct, evidence: ReductionEvidence
 ) -> ReductionVerdict:
     """Decide whether an order can only shrink the existing position.
-
-    Sibling orders count at their gross size. Fee uncertainty never refuses a
-    reduction. The base fees that unsettled sibling sales already took from the
-    position give back room for their gross claim, because the orders were
-    sized before those fees reached it. Future fees reserve nothing, the
-    candidate's own fee included: a cash sale cannot sell more than the account
-    holds, and the venue clamps a ``reduce_only`` order to the open position, so
-    a fee shortfall ends at the venue instead of opening exposure. Quantities
-    that over-sell the position beyond those booked fees stay unproven.
 
     Args:
         side: ``buy`` or ``sell``.
@@ -188,8 +190,9 @@ def reduction_verdict(
         cannot be a pure reduction, and ``unproven`` when the order would fit
         the position but a fact is missing or a sibling still claims it.
     """
-    facts = (evidence.position, quantity, evidence.committed_same_side)
-    if not all(value.is_finite() for value in (*facts, evidence.booked_sibling_fees)):
+    if not all(
+        value.is_finite() for value in (evidence.position, quantity, evidence.committed_same_side)
+    ):
         return "unproven"
     if quantity <= 0 or side not in ("buy", "sell"):
         return "increases"
@@ -200,8 +203,8 @@ def reduction_verdict(
         return "unproven"
     if evidence.product != product:
         return "increases"
-    if min(evidence.committed_same_side, evidence.booked_sibling_fees) < 0 or _exceeds(
-        quantity + evidence.committed_same_side, available + evidence.booked_sibling_fees
+    if evidence.committed_same_side < 0 or _exceeds(
+        quantity + evidence.committed_same_side, available
     ):
         return "unproven"
     return "reduces"

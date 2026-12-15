@@ -722,7 +722,9 @@ An exit is an order that can only reduce a holding: a cash sell, a margin order
 with `reduce_only` against the opposite side of the same pair, or a limit buy of
 `EUR-USD`, which pays with held USD. It is admitted without the wallet total when
 the held quantity covers it, after every other working or unsettled order that
-can use up the same holding is subtracted. Cash and margin do not cover each
+can use up the same holding is subtracted. An order that Kraken lists as partly
+executed is subtracted only by its remainder, because its executed part already
+left the held quantity. Cash and margin do not cover each
 other. A margin order without `reduce_only` could open the opposite side, so it
 counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
 in full too. At the send boundary a cash sell or reduce-only order that is not
@@ -793,7 +795,10 @@ The standalone `scripts/test_live_orders.py` probe requires
 live halt latch, and a proven EUR notional bound for each submit. It rejects
 orders whose instrument or price evidence cannot support the shared valuation.
 Kraken spot probes use the same wallet reservation and require a unique
-configured Kraken credential.
+configured Kraken credential. The latch is checked in the transaction that
+claims the send. When a stop commits while a probe is on the wire, the probe
+tries to cancel it and reports the stop. That cancel is best effort, so an
+aggressive probe can still fill.
 Kraken spot verifies CCXT volume and limit-price formatting before AddOrder.
 Walutomat and Kraken Futures lack a transactional halt check at send time.
 Live submissions and probes return `live_halt_unfenced_venue` even with

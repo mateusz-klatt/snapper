@@ -131,11 +131,13 @@ class LiveOrderProbe:
         """Use fresh EUR notional, mode and halt latch evidence before submitting this request.
 
         The released-latch read here is an early refusal only and takes no
-        fence. A stop that commits after it cannot let the probe through: the
-        Kraken gate reserves and claims the send in one wallet transaction,
-        and both steps prove the order against the latch under the shared
-        latch lock, exactly as for an executor order. A probe sent in the gap
-        is cancelled by :meth:`_cancel_if_stopped`.
+        fence. The fence protects admission, not execution: the Kraken gate
+        reserves and claims the send in one wallet transaction, and both steps
+        prove the order against the latch under the shared latch lock, as for
+        an executor order. A stop that commits after the claim does not stop
+        the order on the wire. :meth:`_cancel_if_stopped` then cancels it on a
+        best-effort basis. An aggressive probe can fill before that cancel
+        lands, so a probe sent across a stop may trade.
 
         Args:
             exchange: Venue selected by the scenario runner.
@@ -179,15 +181,24 @@ class LiveOrderProbe:
     async def _cancel_if_stopped(
         self, client: ExchangeClientBase, placed: ExchangeOrderSnapshot
     ) -> None:
-        """Cancel a probe order when a stop landed while it was being sent.
+        """Try to cancel a probe order when a stop landed while it was being sent.
 
         A probe has no order command, so the halt sweep cannot see it. The
-        executor's venue check is the second line when this cancel fails.
+        cancel is best effort. An order that already filled, or a cancel that
+        fails, is logged, and the stop is still reported. The executor's venue
+        check is the second line for a resting order.
         """
         try:
             await require_live_halt_released(self.repository)
         except LiveSubmitRefusalError:
-            await client.cancel_order(placed.id, placed.symbol)
+            try:
+                await client.cancel_order(placed.id, placed.symbol)
+            except Exception as exc:
+                logger.critical(
+                    "Probe order {} may have traded across a stop: cancel failed ({})",
+                    placed.id,
+                    type(exc).__name__,
+                )
             raise
 
     async def _submit_kraken(

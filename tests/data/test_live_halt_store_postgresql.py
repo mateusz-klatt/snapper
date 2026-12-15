@@ -105,4 +105,4 @@ async def test_postgres_filters_settled_history_in_sql(
     async with postgres_repo.session() as session:
         claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
     assert sorted(set(folded)) == ["cancelled", "missing"]
-    assert claim.quantity == Decimal("1.0")
+    assert claim == Decimal("1.0")

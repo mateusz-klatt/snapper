@@ -321,7 +321,7 @@ async def test_0083_sibling_scan_reads_the_index(migrated_db_path: Path) -> None
         async with repository.session() as session:
             scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, 0)
             claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
-            assert claim.quantity == 0
+            assert claim == 0
             statement, parameters = captured[-1]
             connection = await session.connection()
             plan = await connection.exec_driver_sql(

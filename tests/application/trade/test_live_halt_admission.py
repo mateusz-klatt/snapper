@@ -3,6 +3,8 @@
 from collections.abc import AsyncIterator
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +34,8 @@ from snapper.core.live_halt_risk import reduction_verdict
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.data import live_halt_store
 from snapper.data.live_halt_store import LiveHaltEvidenceError
+from snapper.data.live_halt_store import SiblingScope
+from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.live_halt_store import live_position_quantity
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
@@ -238,8 +242,8 @@ async def test_base_fee_cannot_settle_a_missing_venue_fill(
 
     Given: A cancelled sale reports 0.51 but only 0.50 plus a 0.02 BTC fee is booked.
     When: The final 0.01 execution arrives and is subsequently projected.
-    Then: The missing execution stays claimed until that projection. The fee
-        widens the room only by the venue fee ceiling on the booked 0.50.
+    Then: The missing execution stays claimed until that projection, and the
+        booked fee gives nothing back.
     """
     await seed_position(halt_repo, 2)
     first = halt_event("partial", side="sell", size=0.5)
@@ -258,9 +262,9 @@ async def test_base_fee_cannot_settle_a_missing_venue_fill(
     )
     close = replace(_SELL, quantity=1.47)
     assert await _refusal(halt_repo, close) is None
-    assert await _refusal(halt_repo, replace(close, quantity=1.476)) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _refusal(halt_repo, replace(close, quantity=1.471)) == LIVE_HALT_REDUCTION_UNPROVEN
     await add_rows(halt_repo, halt_event("partial", side="sell", size=0.01))
-    assert await _refusal(halt_repo, replace(close, quantity=1.476)) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _refusal(halt_repo, replace(close, quantity=1.471)) == LIVE_HALT_REDUCTION_UNPROVEN
     assert await _book_fills(halt_repo, first.shard_key) == pytest.approx(1.47)
     assert await _refusal(halt_repo, close) is None
     assert await _refusal(halt_repo, replace(close, quantity=1.471)) == LIVE_HALT_LATCHED
@@ -419,10 +423,10 @@ async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyR
 
 
 def _evidence(
-    position: str, product: PositionProduct | None = "cash", committed: str = "0", fees: str = "0"
+    position: str, product: PositionProduct | None = "cash", committed: str = "0"
 ) -> ReductionEvidence:
     """Build position evidence from decimal text."""
-    return ReductionEvidence(Decimal(position), product, Decimal(committed), Decimal(fees))
+    return ReductionEvidence(Decimal(position), product, Decimal(committed))
 
 
 @pytest.mark.parametrize(
@@ -437,10 +441,8 @@ def _evidence(
         ("sell", "1", _evidence("3", None), "unproven"),
         ("sell", "1", _evidence("3", "margin"), "increases"),
         ("sell", "1", _evidence("1.5", committed="0.6"), "unproven"),
-        ("sell", "0.4", _evidence("0.9976", committed="0.6", fees="0.0024"), "reduces"),
-        ("sell", "0.41", _evidence("0.9976", committed="0.6", fees="0.0024"), "unproven"),
-        ("sell", "0.4", _evidence("1", committed="0.6", fees="-0.1"), "unproven"),
-        ("sell", "0.4", _evidence("1", committed="0.6", fees="NaN"), "unproven"),
+        ("sell", "0.4", _evidence("0.6976", committed="0.3"), "unproven"),
+        ("sell", "0.3976", _evidence("0.6976", committed="0.3"), "reduces"),
     ],
 )
 def test_reduction_verdict(
@@ -539,8 +541,7 @@ async def test_pending_sale_reserves_only_unbooked_debits(
 
     Given: A sale of one with a 0.6 execution and a 0.02 BTC fee already booked.
     When: Another order uses the free part of the 1.38 BTC remaining.
-    Then: The proof claims the open 0.4 and credits the booked fee only up to
-        the venue fee ceiling of the 0.6 execution.
+    Then: The proof claims the open 0.4 and gives no fee back.
     """
     await seed_position(halt_repo, 2)
     partial = halt_event("pending", side="sell", size=0.6)
@@ -548,8 +549,8 @@ async def test_pending_sale_reserves_only_unbooked_debits(
     await add_rows(halt_repo, halt_order("pending", status="partially_filled"), partial)
     assert await _book_fills(halt_repo, partial.shard_key) == pytest.approx(1.38)
     await stop(halt_repo)
-    assert await _refusal(halt_repo, replace(_SELL, quantity=0.986)) is None
-    assert await _refusal(halt_repo, replace(_SELL, quantity=0.987)) == LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _refusal(halt_repo, replace(_SELL, quantity=0.98)) is None
+    assert await _refusal(halt_repo, replace(_SELL, quantity=0.981)) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
 async def _proven(repository: SQLAlchemyRepository, order: LiveHaltOrder) -> bool:
@@ -602,16 +603,21 @@ async def test_futures_sibling_leaves_the_rest_of_the_position_to_a_stop(
     assert not await _proven(halt_repo, replace(stop_sell, quantity=0.41))
 
 
-@pytest.mark.parametrize(("asset", "leverage"), [("BTC", None), ("BTC", 2), ("USD", None)])
-async def test_booked_sibling_fee_never_refuses_the_remaining_stop(
-    halt_repo: SQLAlchemyRepository, asset: str, leverage: int | None
+@pytest.mark.parametrize(
+    ("asset", "leverage", "fits"),
+    [("BTC", None, "0.3976"), ("BTC", 2, "0.3976"), ("USD", None, "0.4"), ("USD", 2, "0.4")],
+)
+async def test_partly_filled_sibling_claims_only_its_remaining_quantity(
+    halt_repo: SQLAlchemyRepository, asset: str, leverage: int | None, fits: str
 ) -> None:
-    """Credit the base fee a partly filled sibling already took from the position.
+    """Size an exit to the held position minus what the sibling may still sell.
 
     Given: A long of one and a sale of 0.6 that filled 0.3 with a 0.8 percent fee,
         charged in base or, as with ``oflags=fciq``, in quote.
-    When: The stop sized for the remaining 0.4 and a slightly larger sale arrive.
-    Then: The stop passes at both gates and the cap proof. The larger sale does not.
+    When: Sales of the exact free quantity, of 0.4 and just above the free
+        quantity arrive at both gates and the cap proof.
+    Then: Only sales that fit the held position minus the open 0.3 pass. A
+        booked fee is never given back, so unrelated coins cannot fund it.
     """
     await seed_position(halt_repo, 1, leverage=leverage)
     partial = halt_event("sibling", side="sell", size=0.3)
@@ -621,12 +627,33 @@ async def test_booked_sibling_fee_never_refuses_the_remaining_stop(
     booked = await _book_fills(halt_repo, partial.shard_key)
     assert booked == pytest.approx(0.6976 if asset == "BTC" else 0.7)
     await stop(halt_repo)
-    stop_sell = replace(_SELL, quantity=0.4, leverage=leverage, reduce_only=leverage is not None)
-    assert await _refusal(halt_repo, stop_sell) is None
-    assert await _proven(halt_repo, stop_sell)
-    over_sale = replace(stop_sell, quantity=0.401)
+    exit_sell = replace(_SELL, quantity=float(fits), leverage=leverage, reduce_only=bool(leverage))
+    assert await _refusal(halt_repo, exit_sell) is None
+    assert await _proven(halt_repo, exit_sell)
+    stop_sell = replace(exit_sell, quantity=0.4)
+    expected = None if asset == "USD" else LIVE_HALT_REDUCTION_UNPROVEN
+    assert await _refusal(halt_repo, stop_sell) == expected
+    over_sale = replace(exit_sell, quantity=float(fits) + 0.001)
     assert await _refusal(halt_repo, over_sale) == LIVE_HALT_REDUCTION_UNPROVEN
     assert not await _proven(halt_repo, over_sale)
+
+
+async def test_float_sum_cannot_settle_a_split_fill(halt_repo: SQLAlchemyRepository) -> None:
+    """Keep a claim that a binary floating-point sum would round away.
+
+    Given: An old filled sale of 140000000.00000003 with two booked fills of
+        70000000.00000001, which binary64 sums to exactly the ordered size.
+    When: The sibling scan runs.
+    Then: The decimal remainder of 0.00000001 still claims the position.
+    """
+    first = halt_event("split", side="sell", size=70000000.00000001)
+    second = halt_event("split", side="sell", size=70000000.00000001)
+    split = halt_order("split", status="filled", quantity=140000000.00000003)
+    await add_rows(halt_repo, split, first, second)
+    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, second.id)
+    async with halt_repo.session() as session:
+        claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
+    assert claim == Decimal("0.00000001")
 
 
 async def test_settled_history_is_filtered_before_it_leaves_the_database(

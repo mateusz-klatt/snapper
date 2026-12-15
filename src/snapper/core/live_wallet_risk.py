@@ -32,6 +32,7 @@ from decimal import Decimal
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import remaining_claim
 
 LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
 LIVE_WALLET_SETTLEMENT_DELAY_SECONDS = "live_wallet_settlement_delay_seconds"
@@ -512,6 +513,36 @@ def pending_quantities(
         if remainder > 0 and not any(item.holds(order) for item in held):
             pending.append((replace(order.terms, quantity=remainder), None))
     return pending
+
+
+def exit_claims(
+    evidence: WalletEvidence, reservations: Iterable[WalletReservation]
+) -> list[WalletOrderTerms]:
+    """List what every other counted order may still take from the held quantities.
+
+    This is the coverage view of :func:`pending_quantities`. A reservation whose
+    open venue order Kraken lists with an executed part claims only its
+    remainder, see :func:`snapper.core.live_halt_risk.remaining_claim`, as the
+    admission proof does. Open orders are read before positions, so the listed
+    execution is already in the held quantity. Exposure still counts the whole
+    reservation.
+
+    Args:
+        evidence: Current account snapshot.
+        reservations: Reservations that are not closed, without the candidate.
+
+    Returns:
+        Terms resized to the quantity each order may still execute.
+    """
+    claims: list[WalletOrderTerms] = []
+    for terms, reservation in pending_quantities(evidence, reservations):
+        listed = [
+            order.filled for order in evidence.orders if reservation and reservation.holds(order)
+        ]
+        remaining = remaining_claim(terms.quantity, max(listed, default=Decimal(0)))
+        if remaining:
+            claims.append(replace(terms, quantity=remaining))
+    return claims
 
 
 def uncovered_quantity(
