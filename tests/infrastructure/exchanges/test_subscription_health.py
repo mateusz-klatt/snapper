@@ -1194,6 +1194,22 @@ class TestDarkRecovery:
         assert "BTC/EUR" not in _due_symbols(tracker, 3789.0)
         assert "BTC/EUR" in _due_symbols(tracker, 3790.0)
 
+    def test_a_stream_awaiting_its_replay_is_left_to_the_replay_until_the_long_threshold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Early recovery does not claim a stream whose reconnect replay is still on its way.
+
+        Given: A dense listed stream last seen at t=3540 whose connection broke,
+            so it awaits its replay,
+        When: Recovery is queried at one stale threshold of silence and at the long one,
+        Then: It is not claimed early, and the long threshold still recovers it
+            if the replay never arrives.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        assert tracker.await_replay("trade", ["BTC/EUR"]) == 1
+        assert "BTC/EUR" not in _due_symbols(tracker, 3640.0)
+        assert "BTC/EUR" in _due_symbols(tracker, 3840.0)
+
     def test_clearing_fast_symbols_restores_the_long_threshold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
