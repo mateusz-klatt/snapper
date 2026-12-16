@@ -22,6 +22,7 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_fill
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
@@ -3085,3 +3086,515 @@ async def test_kraken_futures_conflicting_remaining_and_quantity_never_proves_ze
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
     assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_rest_and_ws_same_fill_id_never_double_books() -> None:
+    """Deduplicate a concurrent WS fill against REST native recovery via shared venue fill_id.
+
+    Given: A KRAKEN_FUTURES order with a proven 0.75 held cancel where REST get_fills returns
+        fill-shared (0.75 @ 100.0, fee=0.08 USD),
+    When: Native _reconcile_with_exchange books fill-shared and a real parse_kraken_futures_fill
+        WebSocket frame for fill-shared arrives while _publish_execution holds pending.fill_lock,
+    Then: fill-shared is booked exactly once (cum=0.75, fee=0.08), order_terminal records
+        cum_fill_size=0.75, tracking clears, and no unresolved frames remain.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={
+            "cancelStatus": {
+                "status": "cancelled",
+                "orderEvents": [
+                    {
+                        "type": "CANCEL",
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 1.0,
+                            "filled": 0.75,
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-shared",
+                    "order_id": "ex-1",
+                    "price": 100.0,
+                    "size": 0.75,
+                    "fee_paid": 0.08,
+                    "fee_currency": "USD",
+                    "fillTime": "2026-12-16T17:00:00Z",
+                }
+            ]
+        }
+    )
+    ws_frame = parse_kraken_futures_fill(
+        {
+            "instrument": "PF_XBTUSD",
+            "time": 1797440400000,
+            "price": 100.0,
+            "qty": 0.75,
+            "order_id": "ex-1",
+            "cli_ord_id": order.client_order_id,
+            "fill_id": "fill-shared",
+            "buy": True,
+            "fee_paid": 0.08,
+            "fee_currency": "USD",
+        },
+        lambda _: "BTC-USD-PERP",
+    )
+    ws_task_holder: list[asyncio.Task[None]] = []
+    orig_publish = executor._publish_execution
+
+    async def _publish_with_ws_race(
+        topic: str,
+        exec_data: ExecutionData,
+    ) -> bool:
+        if not ws_task_holder:
+            ws_task_holder.append(asyncio.create_task(executor._process_execution(ws_frame)))
+            await asyncio.sleep(0)
+        return await orig_publish(topic, exec_data)
+
+    executor._publish_execution = _publish_with_ws_race
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    cancel = OrderCancelData(
+        public_id="cancel-fut-ws-rest-race",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=19,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        await executor._reconcile_with_exchange()
+
+    assert len(ws_task_holder) == 1
+    await ws_task_holder[0]
+    assert len(ledger) == 1
+    assert ledger[0].trade_id == "fill-shared"
+    assert ledger[0].size == pytest.approx(0.75)
+    assert ledger[0].last_size == pytest.approx(0.75)
+    assert ledger[0].fee == pytest.approx(0.08)
+    assert ledger[0].fee_asset == "USD"
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.75)
+    assert order.client_order_id not in executor.pending_orders
+    assert not executor._has_unresolved_fill_frames("ex-1")
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_partial_booked_mixed_price_uses_exact_missing_fill_price() -> None:
+    """Book only the unmatched mixed-price fill at its real execution price, not order VWAP.
+
+    Given: A size-1.0 KRAKEN_FUTURES order with WS fill-1 (0.5 @ 100.0, fee=0.05 USD) already
+        booked and fill-2 (0.5 @ 200.0, fee=0.10 USD) missed before a proven filled=1.0 cancel,
+    When: Native _reconcile_with_exchange queries REST get_fills returning both fill-1 and fill-2,
+    Then: fill-1 is skipped by venue fill_id and fill-2 is booked at exact price 200.0 (not 150.0
+        VWAP), yielding venue-true total notional 150.0, total fee 0.15 USD, and cum_fill_size=1.0.
+    """
+    executor, futures_client, order, _, ledger = _setup_native_futures_reconcile_executor(
+        quantity=2.0
+    )
+    ws_fill_1 = parse_kraken_futures_fill(
+        {
+            "instrument": "PF_XBTUSD",
+            "time": 1797440400000,
+            "price": 100.0,
+            "qty": 0.5,
+            "order_id": "ex-1",
+            "cli_ord_id": order.client_order_id,
+            "fill_id": "fill-1",
+            "buy": True,
+            "fee_paid": 0.05,
+            "fee_currency": "USD",
+        },
+        lambda _: "BTC-USD-PERP",
+    )
+    await executor._process_execution(ws_fill_1)
+    assert len(ledger) == 1
+    assert ledger[0].last_price == pytest.approx(100.0)
+
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={
+            "cancelStatus": {
+                "status": "cancelled",
+                "orderEvents": [
+                    {
+                        "type": "CANCEL",
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 2.0,
+                            "filled": 1.0,
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-1",
+                    "order_id": "ex-1",
+                    "price": 100.0,
+                    "size": 0.5,
+                    "fee_paid": 0.05,
+                    "fee_currency": "USD",
+                    "fillTime": "2026-12-16T17:00:00Z",
+                },
+                {
+                    "fill_id": "fill-2",
+                    "order_id": "ex-1",
+                    "price": 200.0,
+                    "size": 0.5,
+                    "fee_paid": 0.10,
+                    "fee_currency": "USD",
+                    "fillTime": "2026-12-16T17:00:01Z",
+                },
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    cancel = OrderCancelData(
+        public_id="cancel-fut-mixed-price",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=20,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        await executor._reconcile_with_exchange()
+
+    assert len(ledger) == 2
+    assert ledger[1].trade_id == "fill-2"
+    assert ledger[1].last_size == pytest.approx(0.5)
+    assert ledger[1].last_price == pytest.approx(200.0)
+    assert ledger[1].fee == pytest.approx(0.10)
+    booked_notional = sum(item.last_size * item.last_price for item in ledger)
+    assert booked_notional == pytest.approx(150.0)
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(1.0)
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_normal_cancel_notfound_corroborates_inline_before_status_expiry() -> (
+    None
+):
+    """Forward tracked expected_amount on normal _process_cancel notFound read-back.
+
+    Given: A tracked size-1.0 KRAKEN_FUTURES order where normal _process_cancel receives
+        notFound followed immediately by CANCELLED (quantity=0.25 remaining, filled=0.75),
+        and get_orders_status subsequently expires before _reconcile_with_exchange runs,
+    When: _process_cancel and then _reconcile_with_exchange execute with get_fills retaining
+        a non-USD-fee maker fill for 0.75,
+    Then: Inline corroboration proves cancel_proven_filled=0.75 before status expiry, and
+        native reconciliation recovers the exact fill from get_fills without re-querying status.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={"cancelStatus": {"status": "notFound"}}
+    )
+    futures_client._trade_client.get_orders_status = MagicMock(
+        side_effect=[
+            {
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 0.25,
+                            "filled": 0.75,
+                        },
+                        "status": "CANCELLED",
+                    }
+                ]
+            },
+            {"orders": []},
+        ]
+    )
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-nf-maker",
+                    "order_id": "ex-1",
+                    "price": 104.0,
+                    "size": 0.75,
+                    "fee_paid": 0.001,
+                    "fee_currency": "BTC",
+                    "fillType": "maker",
+                    "fillTime": "2026-12-16T17:00:00Z",
+                }
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    cancel = OrderCancelData(
+        public_id="cancel-fut-nf-inline",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=21,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        assert pending.cancel_proven_filled == pytest.approx(0.75)
+        assert pending.cancel_event_held is True
+        await executor._reconcile_with_exchange()
+
+    assert futures_client._trade_client.get_orders_status.call_count == 1
+    assert len(ledger) == 1
+    assert ledger[0].trade_id == "fill-nf-maker"
+    assert ledger[0].fee == pytest.approx(0.001)
+    assert ledger[0].fee_asset == "BTC"
+    assert ledger[0].liquidity_role == "maker"
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.75)
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_feeless_rest_fill_defers_then_books_without_guessing_fee() -> None:
+    """Preserve the no-guessed-fee deferral policy for fee-less Kraken Futures REST fills.
+
+    Given: A held proven 0.5 fill on KRAKEN_FUTURES whose REST get_fills entry omits fee_paid
+        and fee_currency,
+    When: Native _reconcile_with_exchange runs across _GAP_FEE_DEFERRAL_MAX + 1 cycles,
+    Then: The first three cycles defer booking without fabricating a fee, and the fourth cycle
+        books the fill fee-less (fee=0.0, fee_asset='') and finalizes cum_fill_size=0.5.
+    """
+    executor, futures_client, order, _, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={
+            "cancelStatus": {
+                "status": "cancelled",
+                "orderEvents": [
+                    {
+                        "type": "CANCEL",
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 1.0,
+                            "filled": 0.5,
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-feeless-1",
+                    "order_id": "ex-1",
+                    "price": 100.0,
+                    "size": 0.5,
+                }
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    cancel = OrderCancelData(
+        public_id="cancel-fut-feeless",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=22,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        for _ in range(base_module._GAP_FEE_DEFERRAL_MAX):
+            await executor._reconcile_with_exchange()
+            assert ledger == []
+            assert order.client_order_id in executor.pending_orders
+        await executor._reconcile_with_exchange()
+
+    assert len(ledger) == 1
+    assert ledger[0].trade_id == "fill-feeless-1"
+    assert ledger[0].fee == pytest.approx(0.0)
+    assert ledger[0].fee_asset == ""
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.5)
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_native_fill_recovery_fail_closed_guards() -> None:
+    """Exercise every fail-closed guard on native Kraken Futures per-fill recovery.
+
+    Given: A held proven KRAKEN_FUTURES cancel under blocked recovery, queued unpublished fills,
+        failed get_fills lookup, partial fills page, and unmatched-gap mismatch (synthetic prior
+        booking),
+    When: _recover_native_held_cancel_fills and _cancel_order_for_expected_amount run,
+    Then: Every ambiguous or partial condition refuses replay and keeps the cancel safely held.
+    """
+    executor, futures_client, _, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    pending.cancel_proven_filled = 1.0
+    pending.cancel_reported_filled = 1.0
+
+    pending.recovery_blocked = "durable_prefix_unproven"
+    await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert ledger == []
+    pending.recovery_blocked = None
+
+    pending.unpublished_fills["queued-1"] = ExecutionUpdate(
+        order_id="ex-1",
+        exec_type="trade",
+        symbol="BTC-USD-PERP",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.OPEN,
+        timestamp=datetime.now(UTC),
+        last_qty=1.0,
+        last_price=100.0,
+        exec_id="queued-1",
+    )
+    with patch.object(executor, "_replay_before_correction", AsyncMock(return_value=False)):
+        await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert ledger == []
+
+    async def _drain_completes(_pending: PendingOrderState, _oid: str) -> bool:
+        _pending.unpublished_fills.clear()
+        _pending.last_seen_cum_qty = 1.0
+        return True
+
+    with patch.object(executor, "_replay_before_correction", side_effect=_drain_completes):
+        await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    pending.last_seen_cum_qty = 0.0
+
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.get_fills = MagicMock(side_effect=RuntimeError("fills down"))
+    await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert ledger == []
+
+    futures_client._trade_client.get_fills = MagicMock(return_value={"fills": []})
+    await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert ledger == []
+
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-partial-only",
+                    "order_id": "ex-1",
+                    "price": 100.0,
+                    "size": 0.4,
+                    "fee_paid": 0.04,
+                    "fee_currency": "USD",
+                }
+            ]
+        }
+    )
+    await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert ledger == []
+
+    pending.last_seen_cum_qty = 0.5
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-unmatched-a",
+                    "order_id": "ex-1",
+                    "price": 100.0,
+                    "size": 0.5,
+                    "fee_paid": 0.05,
+                    "fee_currency": "USD",
+                },
+                {
+                    "fill_id": "fill-unmatched-b",
+                    "order_id": "ex-1",
+                    "price": 200.0,
+                    "size": 0.5,
+                    "fee_paid": 0.10,
+                    "fee_currency": "USD",
+                },
+            ]
+        }
+    )
+    await executor._recover_native_held_cancel_fills(pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert ledger == []
+
+    futures_client.cancel_order = AsyncMock(
+        return_value=ExchangeOrderSnapshot(
+            id="ex-untracked",
+            client_order_id=None,
+            symbol="BTC-USD-PERP",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=0.0,
+            price=None,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            filled=0.0,
+            remaining=0.0,
+            timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=False,
+        )
+    )
+    await executor._cancel_order_for_expected_amount("ex-untracked", "BTC-USD-PERP", None)
+    futures_client.cancel_order.assert_awaited_once_with("ex-untracked", "BTC-USD-PERP")

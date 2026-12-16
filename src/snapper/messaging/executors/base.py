@@ -190,6 +190,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFill
 from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_pool import initialize_executor_egress
@@ -4232,6 +4233,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return None
         return float(holder.request.quantity)
 
+    async def _cancel_order_for_expected_amount(
+        self,
+        exchange_oid: str,
+        instrument: str,
+        expected_amount: float | None,
+    ) -> ExchangeOrderSnapshot:
+        """Cancel an order, forwarding ``expected_amount`` to Kraken Futures."""
+        client = self._require_exchange_client()
+        if isinstance(client, KrakenFuturesExchangeClient) and expected_amount is not None:
+            return await client.cancel_order(
+                exchange_oid,
+                instrument,
+                expected_amount=expected_amount,
+            )
+        return await client.cancel_order(exchange_oid, instrument)
+
     async def _get_order_for_expected_amount(
         self,
         exchange_oid: str,
@@ -4282,8 +4299,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         exchange_name = self._get_exchange_name()
         try:
-            exchange_client = self._require_exchange_client()
-            result = await exchange_client.cancel_order(cancel.exchange_order_id, cancel.instrument)
+            result = await self._cancel_order_for_expected_amount(
+                cancel.exchange_order_id,
+                cancel.instrument,
+                self._expected_amount_for_exchange_order(cancel.exchange_order_id),
+            )
         except AmbiguousOrderCancelError as exc:
             await self._resolve_ambiguous_cancel(cancel, exchange_name, exc)
             return
@@ -7353,46 +7373,150 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     )
 
     @staticmethod
-    def _native_held_cancel_fill_snapshot(
+    def _build_native_recovered_fill_update(
         exchange_oid: str,
         pending: PendingOrderState,
-        target_filled: float,
-    ) -> ExchangeOrderSnapshot:
-        """Build a venue-proven fill-gap snapshot priced strictly from the fills endpoint."""
-        ordered = float(pending.request.quantity)
-        return ExchangeOrderSnapshot(
-            id=exchange_oid,
-            client_order_id=pending.request.client_order_id,
+        fill: KrakenFuturesOrderFill,
+    ) -> ExecutionUpdate:
+        """Build one per-fill ExecutionUpdate carrying the venue's own fill_id, price, and fee."""
+        fee_usd: float | None = fill.fee_paid if fill.fee_currency == "USD" else None
+        fees: list[ExecutionFeeBreakdown] | None = None
+        if fill.fee_paid is not None and fill.fee_currency and fill.fee_currency != "USD":
+            fees = [
+                ExecutionFeeBreakdown(
+                    asset=fill.fee_currency,
+                    quantity=fill.fee_paid,
+                    quantity_decimal=fill.fee_decimal,
+                )
+            ]
+        return ExecutionUpdate(
+            order_id=exchange_oid,
+            exec_type="trade",
             symbol=pending.request.instrument,
             side=OrderSideEnum(pending.request.side),
-            type=ExchangeOrderTypeEnum(pending.request.order_type),
-            amount=ordered,
-            price=None,
-            status=ExchangeOrderStatusEnum.CANCELED,
-            filled=target_filled,
-            remaining=max(0.0, ordered - target_filled),
-            timestamp=datetime.now(UTC).timestamp(),
-            filled_reported=True,
+            order_type=ExchangeOrderTypeEnum(pending.request.order_type),
+            order_status=ExchangeOrderStatusEnum.OPEN,
+            timestamp=fill.timestamp,
+            last_qty=fill.size,
+            last_price=fill.price,
+            exec_id=fill.fill_id,
+            cl_ord_id=pending.request.client_order_id,
+            liquidity_ind=fill.liquidity_ind,
+            fee_usd_equiv=fee_usd,
+            last_qty_decimal=fill.size_decimal,
+            last_price_decimal=fill.price_decimal,
+            fee_usd_equiv_decimal=fill.fee_decimal if fill.fee_currency == "USD" else None,
+            fees=fees,
         )
+
+    async def _fetch_native_order_fills(
+        self,
+        client: KrakenFuturesExchangeClient,
+        exchange_oid: str,
+        exchange_name: OrderExchange,
+    ) -> list[KrakenFuturesOrderFill] | None:
+        """Fetch per-fill venue records for a held Kraken Futures cancel, failing closed on error."""
+        try:
+            return await client.get_order_fills(exchange_oid)
+        except Exception as exc:
+            logger.warning(
+                f"[{exchange_name}] Native held-cancel fills lookup failed for "
+                f"{exchange_oid}: {exc}"
+            )
+            return None
+
+    def _select_native_unmatched_fills(
+        self,
+        exchange_name: OrderExchange,
+        exchange_oid: str,
+        pending: PendingOrderState,
+        venue_fills: list[KrakenFuturesOrderFill],
+        target_filled: float,
+    ) -> list[KrakenFuturesOrderFill] | None:
+        """Return exact unmatched venue fills only when whole-order and gap coverage are proven."""
+        covered_qty = math.fsum(fill.size for fill in venue_fills)
+        if not math.isclose(covered_qty, target_filled, rel_tol=1e-6, abs_tol=1e-12):
+            logger.warning(
+                f"[{exchange_name}] Native held-cancel fills page for {exchange_oid} covers "
+                f"{covered_qty} vs proven terminal total {target_filled}; keeping cancel held"
+            )
+            return None
+        unmatched = [
+            fill for fill in venue_fills if not self._has_published_exec_id(fill.fill_id, pending)
+        ]
+        needed_gap = target_filled - pending.last_seen_cum_qty
+        unmatched_qty = math.fsum(fill.size for fill in unmatched)
+        if not unmatched or not math.isclose(
+            unmatched_qty, needed_gap, rel_tol=1e-6, abs_tol=1e-12
+        ):
+            logger.warning(
+                f"[{exchange_name}] Native held-cancel unmatched fills for {exchange_oid} sum to "
+                f"{unmatched_qty} vs missing gap {needed_gap}; refusing ambiguous fill replay"
+            )
+            return None
+        return unmatched
+
+    async def _prepare_native_held_cancel_target(
+        self,
+        pending: PendingOrderState,
+        exchange_oid: str,
+        exchange_name: OrderExchange,
+    ) -> float | None:
+        """Refresh unproven cancel status, drain local queues, and return target filled qty."""
+        if pending.cancel_proven_filled is None:
+            await self._refresh_native_held_cancel_status(pending, exchange_oid, exchange_name)
+        target_filled = pending.cancel_proven_filled
+        if target_filled is None or target_filled <= pending.last_seen_cum_qty + 1e-12:
+            return None
+        if pending.recovery_blocked is not None:
+            return None
+        if (
+            pending.unpublished_fills or self._has_unresolved_fill_frames(exchange_oid)
+        ) and not await self._replay_before_correction(pending, exchange_oid):
+            return None
+        if target_filled <= pending.last_seen_cum_qty + 1e-12:
+            return None
+        return target_filled
 
     async def _recover_native_held_cancel_fills(
         self,
         pending: PendingOrderState,
         exchange_name: OrderExchange,
     ) -> None:
-        """Recover missed fills for a held Kraken Futures cancel via status + fills endpoints."""
+        """Recover missed fills for a held Kraken Futures cancel via exact venue fill records."""
         if not isinstance(self.exchange_client, KrakenFuturesExchangeClient):
             return
         exchange_oid = self._held_cancel_exchange_order_id(pending)
         if not exchange_oid:
             return
-        if pending.cancel_proven_filled is None:
-            await self._refresh_native_held_cancel_status(pending, exchange_oid, exchange_name)
-        target_filled = pending.cancel_proven_filled
-        if target_filled is None or target_filled <= pending.last_seen_cum_qty + 1e-12:
+        target_filled = await self._prepare_native_held_cancel_target(
+            pending, exchange_oid, exchange_name
+        )
+        if target_filled is None:
             return
-        fill_snapshot = self._native_held_cancel_fill_snapshot(exchange_oid, pending, target_filled)
-        await self._reconcile_fill_gap(exchange_name, exchange_oid, pending, fill_snapshot)
+        venue_fills = await self._fetch_native_order_fills(
+            self.exchange_client, exchange_oid, exchange_name
+        )
+        if not venue_fills:
+            return
+        unmatched = self._select_native_unmatched_fills(
+            exchange_name, exchange_oid, pending, venue_fills, target_filled
+        )
+        if unmatched is None:
+            return
+        missing_fee = any(fill.fee_paid is None or not fill.fee_currency for fill in unmatched)
+        if (
+            missing_fee
+            and self._maybe_defer_fee_source(
+                exchange_name, exchange_oid, snapshot_has_fee=False, summary_unusable=True
+            )
+            == "deferred"
+        ):
+            return
+        self._gap_fee_deferrals.pop(exchange_oid, None)
+        for fill in unmatched:
+            fill_update = self._build_native_recovered_fill_update(exchange_oid, pending, fill)
+            await self._process_execution(fill_update)
 
     def _escalate_unbookable_cancel_fill(
         self, pending: PendingOrderState, exchange_name: OrderExchange

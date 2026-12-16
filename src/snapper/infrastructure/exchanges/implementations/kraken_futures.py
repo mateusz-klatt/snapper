@@ -54,6 +54,7 @@ from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_dr
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _ORDER_TYPE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _SIDE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _STATUS_MAP
+from snapper.infrastructure.exchanges.adapters.kraken_futures import _raw_fill_decimal
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_fill
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_instrument
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_ticker
@@ -72,6 +73,7 @@ from snapper.infrastructure.exchanges.contracts import ExecutionObservationConte
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import FundingRateSnapshot
 from snapper.infrastructure.exchanges.contracts import InstrumentPairDescriptor
+from snapper.infrastructure.exchanges.contracts import LiquidityIndicator
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import NativeBalanceObservation
 from snapper.infrastructure.exchanges.contracts import OhlcvSnapshot
@@ -417,6 +419,43 @@ def _parse_nonneg_finite_float(raw: object) -> float | None:
 
 _SDK_EXPLICIT_TOTAL_KEYS: tuple[str, ...] = ("size", "qty")
 _SDK_TOTAL_SIZE_KEYS: tuple[str, ...] = ("size", "quantity", "qty")
+
+
+@dataclass(frozen=True, slots=True)
+class KrakenFuturesOrderFill:
+    """One validated venue execution row from Kraken Futures ``get_fills()``."""
+
+    fill_id: str
+    order_id: str
+    price: float
+    size: float
+    timestamp: datetime
+    fee_paid: float | None = None
+    fee_currency: str | None = None
+    liquidity_ind: LiquidityIndicator | None = None
+    price_decimal: str | None = None
+    size_decimal: str | None = None
+    fee_decimal: str | None = None
+
+
+def _parse_futures_fill_time(raw: object) -> datetime:
+    """Parse an ISO-8601 Kraken Futures REST ``fillTime``, falling back to current UTC."""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return datetime.now(UTC)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return datetime.now(UTC)
+
+
+def _parse_futures_liquidity_ind(raw: object) -> LiquidityIndicator | None:
+    """Map Kraken Futures REST ``fillType`` to a canonical liquidity indicator."""
+    if raw == "maker":
+        return "m"
+    if raw == "taker":
+        return "t"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1937,6 +1976,87 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         return self._convert_status_entry(orders[0], expected_amount=expected_amount)
 
     supports_fill_summary: bool = True
+
+    async def get_order_fills(self, order_id: str) -> list[KrakenFuturesOrderFill] | None:
+        """Return validated per-fill execution records for ``order_id`` from ``get_fills()``.
+
+        Unlike :meth:`get_order_fill_summary`, this preserves each fill's venue
+        ``fill_id``, individual execution price, individual fee, and timestamp so
+        native held-cancel recovery books only unmatched fills under their real
+        venue execution IDs (deduplicating cleanly against WebSocket deliveries
+        and never smearing whole-order VWAP across a partial fill gap).
+
+        Fails closed (returns ``None``) when the fills envelope is malformed, no
+        fills exist for ``order_id``, or any row belonging to ``order_id`` lacks
+        a valid ``fill_id`` or valid positive price/size. Fee-less items keep
+        ``fee_paid=None`` and ``fee_currency=None`` without guessing.
+
+        Args:
+            order_id: Exchange order ID whose fills should be returned.
+
+        Returns:
+            Chronologically ordered list of :class:`KrakenFuturesOrderFill`, or
+            ``None`` when unusable or absent.
+        """
+        self._require_authenticated()
+        self._record_rest_call()
+        trade_client = cast(Trade, self._trade_client)
+        result = await self._dispatch_routed_rest(
+            operation="get_fills",
+            kind="private_idempotent_read",
+            target=futures_sdk_proxy_target(trade_client),
+            sync_call=trade_client.get_fills,
+        )
+        raw_fills = result.get("fills")
+        if not isinstance(raw_fills, list):
+            return None
+        parsed_rows: list[tuple[datetime, int, KrakenFuturesOrderFill]] = []
+        seen_fill_ids: set[str] = set()
+        for idx, entry in enumerate(raw_fills):
+            if not isinstance(entry, dict) or entry.get("order_id") != order_id:
+                continue
+            record = self._parse_order_fill_record(entry, order_id)
+            if record is None:
+                return None
+            if record.fill_id in seen_fill_ids:
+                continue
+            seen_fill_ids.add(record.fill_id)
+            parsed_rows.append((record.timestamp, idx, record))
+        if not parsed_rows:
+            return None
+        parsed_rows.sort(key=lambda item: (item[0], item[1]))
+        return [record for _, _, record in parsed_rows]
+
+    @classmethod
+    def _parse_order_fill_record(
+        cls,
+        fill: dict[str, Any],
+        order_id: str,
+    ) -> KrakenFuturesOrderFill | None:
+        """Validate one raw ``get_fills()`` row for ``order_id`` into a typed fill record."""
+        raw_fill_id = fill.get("fill_id")
+        if not isinstance(raw_fill_id, str) or not raw_fill_id.strip():
+            return None
+        price_size = cls._parse_fill_price_size(fill)
+        if price_size is None:
+            return None
+        price, size = price_size
+        fee_result = cls._extract_order_fill_fee(fill, None)
+        fee_paid = fee_result[0] if fee_result is not None else None
+        fee_currency = fee_result[1] if fee_result is not None else None
+        return KrakenFuturesOrderFill(
+            fill_id=raw_fill_id,
+            order_id=order_id,
+            price=price,
+            size=size,
+            timestamp=_parse_futures_fill_time(fill.get("fillTime")),
+            fee_paid=fee_paid,
+            fee_currency=fee_currency,
+            liquidity_ind=_parse_futures_liquidity_ind(fill.get("fillType")),
+            price_decimal=_raw_fill_decimal(fill.get("price")),
+            size_decimal=_raw_fill_decimal(fill.get("size", fill.get("qty"))),
+            fee_decimal=_raw_fill_decimal(fill.get("fee_paid")) if fee_result is not None else None,
+        )
 
     async def get_order_fill_summary(self, order_id: str) -> OrderFillSummary | None:
         """Return the venue-true price/fee aggregate of an order's recent fills.

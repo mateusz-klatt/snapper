@@ -8053,6 +8053,93 @@ class TestConvertSdkOrderFillProvenance:
         assert get_missing.status == ExchangeOrderStatusEnum.CANCELED
         assert get_missing.filled_reported is False
 
+    @pytest.mark.asyncio
+    async def test_get_order_fills_parses_dedupes_sorts_and_fails_closed(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Validate get_order_fills parsing, deduplication, sorting, fee preservation, and fail-closed errors.
+
+        Given: Kraken Futures get_fills() responses with mixed valid, duplicate, fee-less,
+            out-of-order, malformed, and empty payloads,
+        When: auth_client.get_order_fills("ord-1") is called,
+        Then: valid fills are deduplicated, chronologically sorted, preserve fee-less items as
+            None without guessing, and any malformed matching row or envelope returns None.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.get_fills = MagicMock(
+            return_value={
+                "fills": [
+                    "not-a-dict",
+                    {"order_id": "other-order", "fill_id": "other-1", "price": 50.0, "size": 1.0},
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-2",
+                        "price": "200.5",
+                        "qty": "0.5",
+                        "fillTime": "2026-12-16T17:02:00Z",
+                        "fillType": "taker",
+                        "fee_paid": "0.10",
+                        "fee_currency": "USD",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-1",
+                        "price": 100.0,
+                        "size": 0.25,
+                        "fillTime": "2026-12-16T17:01:00",
+                        "fillType": "maker",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-1",
+                        "price": 999.0,
+                        "size": 9.0,
+                        "fillTime": "2026-12-16T17:01:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-3",
+                        "price": 210.0,
+                        "size": 0.25,
+                        "fillTime": "not-an-iso-timestamp",
+                        "fillType": "liquidation",
+                        "fee_paid": 0.001,
+                        "fee_currency": "BTC",
+                    },
+                ]
+            }
+        )
+        fills = await auth_client.get_order_fills("ord-1")
+        assert fills is not None
+        assert [f.fill_id for f in fills] == ["fill-1", "fill-2", "fill-3"]
+        assert fills[0].fee_paid is None
+        assert fills[0].fee_currency is None
+        assert fills[0].fee_decimal is None
+        assert fills[0].liquidity_ind == "m"
+        assert fills[0].timestamp.tzinfo is UTC
+        assert fills[1].price == pytest.approx(200.5)
+        assert fills[1].size == pytest.approx(0.5)
+        assert fills[1].price_decimal == "200.5"
+        assert fills[1].size_decimal == "0.5"
+        assert fills[1].fee_paid == pytest.approx(0.10)
+        assert fills[1].fee_currency == "USD"
+        assert fills[1].fee_decimal == "0.10"
+        assert fills[1].liquidity_ind == "t"
+        assert fills[2].fee_paid == pytest.approx(0.001)
+        assert fills[2].fee_currency == "BTC"
+        assert fills[2].liquidity_ind is None
+
+        bad_payloads: tuple[dict[str, object], ...] = (
+            {"fills": "not-a-list"},
+            {"fills": []},
+            {"fills": [{"order_id": "ord-1", "price": 100.0, "size": 0.5}]},
+            {"fills": [{"order_id": "ord-1", "fill_id": "  ", "price": 100.0, "size": 0.5}]},
+            {"fills": [{"order_id": "ord-1", "fill_id": "f-bad", "price": "nan", "size": 0.5}]},
+        )
+        for bad_payload in bad_payloads:
+            auth_client._trade_client.get_fills = MagicMock(return_value=bad_payload)
+            assert await auth_client.get_order_fills("ord-1") is None
+
 
 @pytest.fixture(autouse=True)
 def _stub_public_vpn_for_mocked_kraken_rest(monkeypatch: pytest.MonkeyPatch) -> None:
