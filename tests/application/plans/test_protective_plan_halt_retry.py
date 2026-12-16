@@ -32,6 +32,7 @@ from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade import outbox as outbox_module
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.credentials import CredentialVersion
@@ -41,6 +42,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletMarginSize
@@ -713,6 +715,166 @@ async def test_protective_rejection_preserves_a_concurrent_terminal_plan(
     stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert stored is not None and stored["status"] == ExecutionPlanStatusEnum.CANCELLED
     assert fired_exit.plan_id not in fired_exit.service.plans
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+async def test_protective_replacement_rejection_refreshes_pending_cancel(
+    fired_exit: _FiredExit,
+) -> None:
+    """Keep the plan's cancel request when the executor refuses a queued replacement.
+
+    Given: A replacement close has been prepared but has no wallet send claim.
+    When: Cancellation reaches the database before the replacement reaches the executor.
+    Then: The real status event refreshes the pending cancel and the replacement cannot send.
+    """
+    await _settle_sibling(fired_exit)
+    await fired_exit.submit_frame(fired_exit.frame)
+    await fired_exit.recover_at_market_price()
+    [child] = [row for row in await fired_exit.children() if row.supersedes_command_id is not None]
+    now = _ExitClock.now(UTC)
+    assert await fired_exit.repo.advance_trade_command_lifecycle(
+        public_id=child.public_id,
+        expected_status=TradeCommandStatusEnum.CREATED,
+        new_status=TradeCommandStatusEnum.DISPATCHED,
+        bus_time=now,
+        session_id=child.session_id,
+        sequence_id=child.sequence_id,
+    )
+    replacement = await fired_exit.repo.get_active_create_command_by_client_order_id(
+        child.client_order_id, "kraken"
+    )
+    assert replacement is not None
+    assert await fired_exit.repo.update_execution_plan_status(
+        fired_exit.plan_id, ExecutionPlanStatusEnum.CANCEL_REQUESTED, now, str(uuid7()), 1
+    )
+    assert fired_exit.service.plans[fired_exit.plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+
+    await fired_exit.submit_frame(order_request_from_command(replacement))
+
+    fired_exit.venue.create_order.assert_not_awaited()
+    events = await fired_exit.repo.get_order_lifecycle_events([child.client_order_id])
+    [refusal] = events
+    assert refusal["error"] == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+    stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert stored is not None and stored["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED
+    assert fired_exit.service.plans[fired_exit.plan_id] == stored
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+@pytest.mark.parametrize("late_refusal", [False, True], ids=["unavailable", "refused_under_fence"])
+async def test_protective_replacement_waits_for_wallet_admission(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch, late_refusal: bool
+) -> None:
+    """Keep the original intent when the fresh replacement cannot be reserved.
+
+    Given: The old protected close has expired without reaching the venue.
+    When: Replacement lacks a reservation writer or that writer refuses under the wallet fence.
+    Then: The original child remains linked and a fenced refusal schedules another attempt.
+    """
+    await _settle_sibling(fired_exit)
+    await fired_exit.submit_frame(fired_exit.frame)
+    reserve = AsyncMock(side_effect=LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE))
+    unavailable = MagicMock(return_value=None)
+    if late_refusal:
+        monkeypatch.setattr(live_wallet_admission, "reserve_wallet_order", reserve)
+    else:
+        monkeypatch.setattr(plan_service, "wallet_command_admission", unavailable)
+
+    await fired_exit.recover_at_market_price()
+
+    if late_refusal:
+        reserve.assert_awaited_once()
+        retry = fired_exit.service._halt_retry_state[fired_exit.plan_id]
+        assert retry.last_code == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+        assert retry.next_attempt_at > retry.first_blocked_at
+    else:
+        unavailable.assert_called_once()
+        assert fired_exit.plan_id not in fired_exit.service._halt_retry_state
+    plan = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert plan is not None and plan["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert plan["params"]["child_client_order_ids"] == [fired_exit.frame.client_order_id]
+    [old] = await fired_exit.children()
+    assert old.client_order_id == fired_exit.frame.client_order_id
+    fired_exit.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+@pytest.mark.parametrize(
+    ("blocker", "expected_status"),
+    [
+        ("unlinked", ExecutionPlanStatusEnum.ACTIVE),
+        ("capability_revoked", ExecutionPlanStatusEnum.FAILED),
+        ("cycle_closed", ExecutionPlanStatusEnum.CANCELLED),
+    ],
+)
+async def test_fired_protection_rechecks_dispatch_guards(
+    fired_exit: _FiredExit,
+    monkeypatch: pytest.MonkeyPatch,
+    blocker: str,
+    expected_status: ExecutionPlanStatusEnum,
+) -> None:
+    """Revalidate the plan and its close prerequisites before replacing the child.
+
+    Given: A fired protective close with an expired child.
+    When: The cached link disappears, reduce-only support is revoked, or the cycle closes.
+    Then: The clock creates no new close and preserves or terminates the plan as appropriate.
+    """
+    await _settle_sibling(fired_exit)
+    await fired_exit.submit_frame(fired_exit.frame)
+    plan = fired_exit.service.plans[fired_exit.plan_id]
+    if blocker == "unlinked":
+        plan["params"]["child_client_order_ids"] = []
+    elif blocker == "capability_revoked":
+        monkeypatch.setattr(
+            fired_exit.repo, "get_instrument_capabilities", AsyncMock(return_value=[])
+        )
+    else:
+        plan["position_cycle_public_id"] = str(uuid7())
+        monkeypatch.setattr(
+            fired_exit.repo,
+            "get_position_cycle_by_public_id",
+            AsyncMock(return_value={"status": "closed"}),
+        )
+
+    await fired_exit.service._retry_fired_protection(fired_exit.plan_id, _ExitClock.now(UTC))
+
+    stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert stored is not None and stored["status"] == expected_status
+    assert (fired_exit.plan_id in fired_exit.service.plans) == (blocker == "unlinked")
+    [old] = await fired_exit.children()
+    assert old.client_order_id == fired_exit.frame.client_order_id
+    fired_exit.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+async def test_failed_protective_retry_lookup_keeps_other_plans_on_clock(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continue the clock pass when the protective replacement lookup fails.
+
+    Given: A fired bracket and a second armed bracket.
+    When: Reading the fired bracket's old command raises during its retry.
+    Then: The armed bracket still receives its clock tick and the fired child remains linked.
+    """
+    next_id = await _insert_protective_plan(fired_exit.repo, plan_type="bracket")
+    await fired_exit.service._recover_plans()
+    next_clock = AsyncMock(return_value=None)
+    monkeypatch.setattr(fired_exit.service.evaluators[next_id], "on_clock", next_clock)
+    lookup = AsyncMock(side_effect=RuntimeError("protective command lookup unavailable"))
+    monkeypatch.setattr(plan_service, "load_protective_retry_source", lookup)
+    now = _ExitClock.now(UTC)
+
+    await fired_exit.service._dispatch_clock_commands(now)
+
+    lookup.assert_awaited_once()
+    next_clock.assert_awaited_once_with(fired_exit.service.plans[next_id], now)
+    [old] = await fired_exit.children()
+    assert old.client_order_id == fired_exit.frame.client_order_id
+    assert fired_exit.service.plans[fired_exit.plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+    fired_exit.venue.create_order.assert_not_awaited()
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)

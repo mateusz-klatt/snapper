@@ -69,6 +69,9 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueFeeSchedule
 from snapper.data.models import Wallet
+from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
+from snapper.data.protective_plan_recovery import load_protective_retry_source
+from snapper.data.protective_plan_recovery import release_refused_protective_reservation
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
 from snapper.data.repository import Repository
@@ -9002,16 +9005,26 @@ async def test_claim_execution_plan_cancel_claims_when_actionable(tmp_path: Path
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "send_evidence",
-    ["unsent", "closed", "failed", "started", "unreserved", "unlinked", "initial", "venue_id"],
+    [
+        "unsent",
+        "closed",
+        "failed",
+        "started",
+        "unreserved",
+        "unlinked",
+        "initial",
+        "venue_id",
+        "acked",
+    ],
 )
 async def test_protective_cancel_claim_reads_current_replacement(
     tmp_path: Path, send_evidence: str
 ) -> None:
     """Claim the latest protective plan revision under the wallet fence.
 
-    Given a replacement revision newer than the caller's cancel timestamp,
-    When the cancel transaction claims the plan and checks durable evidence,
-    Then only the proven unsent replacement releases its reservation and cannot dispatch.
+    Given: A replacement revision newer than the caller's cancel timestamp.
+    When: The cancel transaction claims the plan and checks durable evidence.
+    Then: Only the proven unsent replacement releases its reservation and cannot dispatch.
     """
     db_path = tmp_path / "protective_cancel.db"
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
@@ -9061,6 +9074,10 @@ async def test_protective_cancel_claim_reads_current_replacement(
             "exchange_order_id": "known-order-id" if send_evidence == "venue_id" else None,
         }
     )
+    if send_evidence == "acked":
+        await repo.update_trade_command_status(
+            replacement_id, "accepted", datetime.now(UTC), "s2", 3, acked_at=replacement_at
+        )
     async with repo.live_wallet_writer(_TEST_WALLET_A) as session:
         if send_evidence != "unreserved":
             session.add(
@@ -9125,7 +9142,9 @@ async def _assert_protective_cancel_command(
         started = await session.get(LiveWalletReservationFact, (*key, "started"))
         assert (started is not None) == (send_evidence == "started")
     if plan["status"] != "cancelled":
-        assert command["status"] == "dispatched"
+        assert command["status"] == ("accepted" if send_evidence == "acked" else "dispatched")
+        if send_evidence == "acked":
+            assert command["acked_at"] is not None and command["exchange_order_id"] is None
         assert closed is None
         assert not events
         return
@@ -9153,6 +9172,165 @@ async def _assert_protective_cancel_command(
     assert replay["outcome"] == "replay"
     assert replay["plan"] == plan
     assert await repo.get_order_lifecycle_events(["replacement"]) == events
+
+
+@pytest.mark.asyncio
+async def test_protective_cancel_requires_plan_to_still_exist_under_wallet_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archived plan must not be recreated by a pending cancellation.
+
+    Given: The cancellation request scoped a live protective plan to its wallet.
+    When: The plan stops being current before cancellation acquires the wallet fence.
+    Then: There is no cancel transition and the previous revision remains historical.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'archived-plan.db'}")
+    await repo.create_all()
+    now = datetime.now(UTC)
+    created_at = now - timedelta(seconds=1)
+    payload = _claim_cancel_plan_payload(created_at)
+    payload["plan_type"] = "bracket"
+    payload["wallet_public_id"] = _TEST_WALLET_A
+    _, plan_id = await repo.insert_execution_plan(payload)
+    find_wallet = repo._live_protective_cancel_wallet
+
+    async def archive_after_wallet_read(public_id: str) -> str | None:
+        """Retire the plan after its scope is read, through a competing transaction.
+
+        Args:
+            public_id: Protective plan scoping the pending cancel request.
+
+        Returns:
+            The wallet observed before the plan was archived.
+        """
+        wallet_id = await find_wallet(public_id)
+        assert wallet_id == _TEST_WALLET_A
+        async with repo.live_wallet_writer(wallet_id) as session:
+            await session.execute(
+                sqlalchemy_update(ExecutionPlan)
+                .where(ExecutionPlan.public_id == public_id, ExecutionPlan.known_to == KNOWN_TO_MAX)
+                .values(known_to=now)
+            )
+            await session.commit()
+        return wallet_id
+
+    monkeypatch.setattr(repo, "_live_protective_cancel_wallet", archive_after_wallet_read)
+    result = await repo.claim_execution_plan_cancel(plan_id, "key", now, "s2", 2, now)
+
+    assert result == {"outcome": "not_found", "plan": None}
+    assert await repo.get_execution_plan(plan_id, as_of=None) is None
+    historic = await repo.get_execution_plan(plan_id, as_of=created_at)
+    assert historic is not None and historic["status"] == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_child", [False, True], ids=["conflicting-evidence", "stale-child"])
+async def test_protective_retry_keeps_reservation_without_current_refusal_proof(
+    tmp_path: Path, stale_child: bool
+) -> None:
+    """Refuse to release a protective reservation on stale or conflicting evidence.
+
+    Given: A fired protective child has a retryable failure and a retained reservation.
+    When: Its command stops being current or conflicting lifecycle evidence arrives.
+    Then: The fenced retry check preserves the reservation and the plan's child link.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'protective-retry.db'}")
+    await repo.create_all()
+    happened_at = datetime.now(UTC) - timedelta(seconds=2)
+    payload = _claim_cancel_plan_payload(happened_at)
+    payload["plan_type"] = "bracket"
+    payload["wallet_public_id"] = _TEST_WALLET_A
+    payload["params"] = {"child_client_order_ids": ["previous"], "native_instrument": "BTC-USD"}
+    _, plan_id = await repo.insert_execution_plan(payload)
+    _, command_id = await repo.insert_trade_command(
+        {
+            "command_type": "create",
+            "shard_key": "kraken:BTC-USD:live",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "strategy_id": "bracket",
+            "client_order_id": "previous",
+            "venue_client_id": "previous",
+            "side": "sell",
+            "order_type": "market",
+            "quantity": 1,
+            "reduce_only": True,
+            "status": "dispatched",
+            "created_at": happened_at,
+            "timestamp": happened_at,
+            "session_id": "first-send",
+            "sequence_id": 1,
+            "plan_public_id": plan_id,
+            "wallet_public_id": _TEST_WALLET_A,
+        }
+    )
+    await repo.update_trade_command_status(
+        command_id,
+        "failed",
+        happened_at + timedelta(seconds=1),
+        "retire",
+        2,
+        last_error=PROTECTIVE_DISPATCH_EXPIRED,
+    )
+    plan = await repo.get_execution_plan(plan_id, as_of=None)
+    assert plan is not None
+    previous = await load_protective_retry_source(repo, plan, "previous")
+    assert previous is not None and previous["public_id"] == command_id
+    await _invalidate_protective_retry(repo, command_id, stale_child)
+
+    assert not await release_refused_protective_reservation(repo, plan, previous)
+
+    async with repo.session() as session:
+        key = (_TEST_WALLET_A, "previous")
+        assert await session.get(LiveWalletReservation, key) is not None
+        assert await session.get(LiveWalletReservationFact, (*key, "closed")) is None
+    assert await repo.get_execution_plan(plan_id, as_of=None) == plan
+
+
+async def _invalidate_protective_retry(
+    repo: SQLAlchemyRepository, command_id: str, stale_child: bool
+) -> None:
+    """Insert the retained reservation and change the observed retry evidence.
+
+    Args:
+        repo: Repository for the fired protective child.
+        command_id: Durable identity read by the preliminary retry lookup.
+        stale_child: Whether the command was retired before the fenced read.
+    """
+    now = datetime.now(UTC)
+    async with repo.live_wallet_writer(_TEST_WALLET_A) as session:
+        session.add(
+            LiveWalletReservation(
+                wallet_id=_TEST_WALLET_A, client_id="previous", intent={}, upper_eur="1"
+            )
+        )
+        if stale_child:
+            await session.execute(
+                sqlalchemy_update(TradeCommand)
+                .where(TradeCommand.public_id == command_id, TradeCommand.known_to == KNOWN_TO_MAX)
+                .values(known_to=now)
+            )
+        else:
+            await repo.insert_venue_event_in_transaction(
+                session,
+                {
+                    "event_type": "order_rejected",
+                    "wallet_public_id": _TEST_WALLET_A,
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "shard_key": "kraken:BTC-USD:live",
+                    "client_order_id": "previous",
+                    "command_public_id": command_id,
+                    "side": "sell",
+                    "session_id": "late-refusal",
+                    "sequence_id": 3,
+                    "received_at": now,
+                    "timestamp": now,
+                },
+            )
+        await session.commit()
 
 
 @pytest.mark.parametrize(

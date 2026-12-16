@@ -2844,8 +2844,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "strategy_tag": order.strategy_tag,
             }
         )
-        if event is None:
-            return True
+        assert event is not None
         try:
             async with asyncio.timeout(_LIVE_TRADING_MODE_READ_TIMEOUT_S):
                 retired = await retire_expired_protective_child(repository, command, event)

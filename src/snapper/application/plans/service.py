@@ -2169,7 +2169,14 @@ class PlanExecutorService(RegisterableProcess):
         if transition is None:
             return
         new_status, last_error = transition
-        if last_error == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT and self._is_protective_plan(plan):
+        if self._is_protective_plan(plan) and (
+            last_error == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+            or (
+                isinstance(order, OrderData)
+                and order.status == OrderEventEnum.REJECTED
+                and order.reason == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+            )
+        ):
             await self._refresh_dispatch_state(plan_public_id)
             return
         if new_status in (

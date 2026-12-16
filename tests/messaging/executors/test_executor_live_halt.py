@@ -15,6 +15,7 @@ from uuid import uuid7
 import pytest
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade import live_halt_admission
 from snapper.application.trade.command_request import order_request_from_command
@@ -33,6 +34,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
 from snapper.data.protective_plan_recovery import retire_expired_protective_child
+from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventInsertRow
@@ -638,6 +640,208 @@ async def test_protective_retry_preserves_adoption_during_stale_lookup(
     assert executor.client_by_exchange[snapshot.id] == client_id
     assert (await _command(halt_repo, command.public_id)).status == "dispatched"
     assert not await halt_repo.get_order_lifecycle_events([client_id])
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["new_tracking", "existing_tracking"])
+async def test_protective_retirement_rechecks_tracking_after_durable_lookup(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+    tracked: bool,
+) -> None:
+    """Keep venue adoption that wins after absence but before durable retirement.
+
+    Given: The venue reports a stale protective child absent.
+    When: Another path adopts it while the retirement's command lookup yields.
+    Then: The adopted order survives and the executor makes no retirement or send.
+    """
+    command, order = stale_protective_order
+    client_id = order.client_order_id
+    adopted = PendingOrderState(request=order)
+    if tracked:
+        executor.pending_orders[client_id] = adopted
+    read_command = halt_repo.get_active_create_command_by_client_order_id
+    venue.find_order_by_client_id = AsyncMock(return_value=None)
+
+    async def lookup(client: str, exchange: str) -> TradeCommandRow | None:
+        """Track an adopted order during the post-absence durable lookup."""
+        row = await read_command(client, exchange)
+        if venue.find_order_by_client_id.await_count:
+            adopted.exchange_order_id = "venue-protective"
+            executor.pending_orders[client] = adopted
+            executor.client_by_exchange["venue-protective"] = client
+        return row
+
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    with patch.object(halt_repo, "get_active_create_command_by_client_order_id", new=lookup):
+        if tracked:
+            assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+            await _drain(executor)
+        else:
+            await executor._process_order(order)
+
+    venue.find_order_by_client_id.assert_awaited_once_with(client_id, HALT_MARKET)
+    venue.create_order.assert_not_awaited()
+    assert executor.pending_orders[client_id] is adopted
+    assert executor.client_by_exchange["venue-protective"] == client_id
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+
+
+@pytest.mark.parametrize("disposition", ["removed", "acknowledged"])
+async def test_stale_protective_frame_respects_concurrent_command_disposition(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+    disposition: str,
+) -> None:
+    """Leave a command to its durable owner when it no longer awaits a first send.
+
+    Given: A delayed frame whose command is current at preflight.
+    When: The active revision disappears or records a venue ID during a stale lookup.
+    Then: This executor drops the old frame without publishing or storing a refusal.
+    """
+    command, order = stale_protective_order
+    publish = executor._publish_order_status
+    assert isinstance(publish, AsyncMock)
+
+    async def lookup(_: str, __: str) -> None:
+        """Commit the concurrent lifecycle change before returning venue absence."""
+        async with halt_repo.session() as session:
+            statement = update(TradeCommand).where(TradeCommand.public_id == command.public_id)
+            if disposition == "removed":
+                statement = statement.values(known_to=datetime.now(UTC))
+            else:
+                statement = statement.values(
+                    status="accepted", exchange_order_id="venue-protective"
+                )
+            await session.execute(statement)
+            await session.commit()
+
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    venue.find_order_by_client_id = AsyncMock(side_effect=lookup)
+    await executor._process_order(order)
+
+    client_id = order.client_order_id
+    row = await halt_repo.get_active_create_command_by_client_order_id(client_id, "kraken")
+    if disposition == "removed":
+        assert row is None
+    else:
+        assert row is not None
+        assert (row["status"], row["exchange_order_id"]) == ("accepted", "venue-protective")
+    venue.find_order_by_client_id.assert_awaited_once_with(client_id, HALT_MARKET)
+    venue.create_order.assert_not_awaited()
+    publish.assert_not_awaited()
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+
+
+async def test_stale_protective_retirement_requires_fenced_repository(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+) -> None:
+    """Defer retirement if the repository cannot take the wallet send fence.
+
+    Given: A repository can prove the material of a stale protective child.
+    When: The venue confirms absence but the repository lacks fenced retirement.
+    Then: The executor drops the frame without announcing a terminal rejection.
+    """
+    command, order = stale_protective_order
+    client_id = order.client_order_id
+    row = await halt_repo.get_active_create_command_by_client_order_id(client_id, "kraken")
+    assert row is not None
+    repository = MagicMock(spec=Repository)
+    repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=row)
+    repository.require_consistent_trade_command_material = AsyncMock(return_value=row)
+    executor.repository = repository
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    venue.find_order_by_client_id = AsyncMock(return_value=None)
+
+    await executor._process_order(order)
+
+    publish = executor._publish_order_status
+    assert isinstance(publish, AsyncMock)
+    publish.assert_not_awaited()
+    venue.find_order_by_client_id.assert_awaited_once_with(client_id, HALT_MARKET)
+    venue.create_order.assert_not_awaited()
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+
+
+async def test_unlinked_stale_protective_frame_uses_ordinary_rejection(
+    halt_repo: SQLAlchemyRepository, executor: _HaltExecutor, venue: MagicMock
+) -> None:
+    """Use regular staleness disposition for a frame without a durable parent.
+
+    Given: A queued reduce-only bracket frame created without an execution plan.
+    When: Its dispatch expires and the venue verifies absence.
+    Then: Normal rejection wins and the executor creates no protective retirement marker.
+    """
+    command = halt_order("unlinked", status="dispatched", leverage=2)
+    command.strategy_id = "bracket"
+    command.reduce_only = True
+    order = await _queued(halt_repo, command)
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    venue.find_order_by_client_id = AsyncMock(return_value=None)
+
+    await executor._process_order(order)
+
+    publish = executor._publish_order_status
+    assert isinstance(publish, AsyncMock)
+    publish.assert_awaited_once_with(order, OrderEventEnum.REJECTED)
+    venue.create_order.assert_not_awaited()
+    events = await halt_repo.get_order_lifecycle_events([order.client_order_id])
+    assert [event["event_type"] for event in events] == ["order_rejected"]
+
+
+async def test_protective_retirement_write_failure_leaves_retryable_dispatch(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry an expired protective frame after its retirement transaction rolls back.
+
+    Given: A stale protective child and authoritative absence from the venue.
+    When: The retirement event flush succeeds but the transaction fails before commit.
+    Then: The initial failure publishes nothing and a later check retires it safely.
+    """
+    command, order = stale_protective_order
+    client_id = order.client_order_id
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    venue.find_order_by_client_id = AsyncMock(return_value=None)
+    write = halt_repo.insert_venue_event_in_transaction
+
+    async def interrupted(session: AsyncSession, row: VenueEventInsertRow) -> VenueEvent:
+        """Lose the transaction after the refusal has been flushed."""
+        await write(session, row)
+        raise OSError("retirement transaction interrupted")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(halt_repo, "insert_venue_event_in_transaction", interrupted)
+        await executor._process_order(order)
+
+    publish = executor._publish_order_status
+    assert isinstance(publish, AsyncMock)
+    publish.assert_not_awaited()
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+    async with halt_repo.session() as session:
+        assert client_id in await LiveWalletStore(session, HALT_WALLET).reservations()
+
+    await executor._process_order(order)
+
+    venue.create_order.assert_not_awaited()
+    assert venue.find_order_by_client_id.await_count == 2
+    assert (await _command(halt_repo, command.public_id)).status == "failed"
+    events = await halt_repo.get_order_lifecycle_events([client_id])
+    assert [(event["event_type"], event["error"]) for event in events] == [
+        ("order_interlock_blocked", PROTECTIVE_DISPATCH_EXPIRED)
+    ]
 
 
 @pytest.mark.parametrize("blocker", ["send_claim", "changed_plan_child"])
