@@ -4739,3 +4739,68 @@ async def test_kraken_futures_49_fill_empty_unmatched_page_carries_proof_without
         cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
             cancel, OrderEventEnum.CANCELLED
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held_cum", "stream_cum", "expected_cum"),
+    [
+        pytest.param(0.6, 0.4, 0.6, id="held-exceeds-stream"),
+        pytest.param(0.4, 0.6, 0.6, id="stream-exceeds-held"),
+        pytest.param(None, 0.125, 0.125, id="no-holder-stream-cum"),
+        pytest.param(None, None, None, id="no-holder-none-control"),
+    ],
+)
+async def test_stream_cancellation_records_highest_proven_cum_fill(
+    held_cum: float | None,
+    stream_cum: float | None,
+    expected_cum: float | None,
+) -> None:
+    """Persist the highest venue-proven cumulative fill across held REST and stream cancels.
+
+    Given: A KRAKEN_FUTURES cancellation arriving either while a held REST cancel retains
+        cancel_proven_filled (with all fills already booked) or after tracking was removed,
+    When: _handle_cancellation processes the canceled execution update,
+    Then: The durable order_terminal records max(stream_cum, held_cum) when both exist,
+        stream_cum when no holder remains, and leaves cum_fill_size as None when neither
+        proves a total.
+    """
+    executor, _, order, pending, _ = _setup_native_futures_reconcile_executor(quantity=1.0)
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._project_terminal_order_row = AsyncMock(return_value=True)
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+
+    if held_cum is None:
+        executor.pending_orders.clear()
+    else:
+        pending.cancel_proven_filled = held_cum
+        pending.cancel_reported_filled = held_cum
+        pending.last_seen_cum_qty = max(held_cum, stream_cum or 0.0)
+
+    execution = ExecutionUpdate(
+        order_id="ex-1",
+        exec_type="canceled",
+        symbol="BTC-USD-PERP",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CANCELED,
+        cum_qty=stream_cum,
+        timestamp=datetime(2026, 12, 16, 19, 45, tzinfo=UTC),
+    )
+
+    handled = await executor._handle_cancellation(
+        execution,
+        "ex-1",
+        order.client_order_id,
+        ExchangeEnum.KRAKEN_FUTURES,
+    )
+
+    assert handled is True
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    payload = record_terminal.await_args.args[1]
+    if expected_cum is None:
+        assert payload["cum_fill_size"] is None
+    else:
+        assert payload["cum_fill_size"] == pytest.approx(expected_cum)
