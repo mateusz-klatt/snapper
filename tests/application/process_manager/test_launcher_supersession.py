@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import subprocess
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +38,7 @@ from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.run_recorder import ProcessRunRecorder
 from snapper.application.process_manager.spawner import ProcessSpawnerService
 from snapper.config.app import AppSettings
+from snapper.core.types import ProcessAutostartProfileEnum
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
@@ -1789,6 +1791,7 @@ async def test_sole_failed_terminal_write_cannot_be_adopted_by_cancelled_next_la
     assert emitted_events == [("run-A", ProcessRunStatusEnum.FAILED, started_at_a, "A boom")]
     assert not factory._pending_run_finalizations
     assert not factory._detached_run_started_at
+    await asyncio.sleep(0)
 
 
 async def _failing_coro(message: str) -> None:
@@ -1912,3 +1915,134 @@ async def test_same_generation_cancel_inside_try_create_run_record_still_finaliz
         result=None,
         error="start cancelled before spawn",
     )
+
+
+async def _wait_until(predicate: Any) -> None:
+    """Poll a fast in-memory test condition until satisfied."""
+    for _ in range(100):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Condition was not satisfied before timeout")
+
+
+@pytest.mark.asyncio
+async def test_stalled_pending_finalization_never_blocks_reconcile_and_recovers_after_timeout() -> (
+    None
+):
+    """Keep reconcile_desired_state unblocked during stalled retries and drain via launcher loop.
+
+    Given: A pending exact-run finalization whose first retry stalls on a blocked DB write
+        while the launcher has no coordinator loop driving retries,
+    When: reconcile_desired_state runs to disable a live process while the retry is stalled,
+        the stalled attempt times out, and the DB subsequently recovers,
+    Then: reconcile_desired_state converges immediately, the timed-out run stays queued for
+        exact-ID retry, and the launcher-owned retry loop closes it once without reconcile.
+    """
+    factory = _make_factory()
+    factory._pending_finalization_retry_delay_s = 0.01
+    factory._pending_finalization_attempt_timeout_s = 0.05
+    factory._pending_finalization_sweep_timeout_s = 0.2
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    stall_entered = asyncio.Event()
+    allow_commit = False
+    attempts = 0
+    committed: list[tuple[str, ProcessRunStatusEnum, str | None]] = []
+
+    async def _stalling_update(
+        public_id: str,
+        status: ProcessRunStatusEnum,
+        *,
+        result: Any = None,
+        error: str | None = None,
+    ) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if not allow_commit:
+            stall_entered.set()
+            await asyncio.Event().wait()
+        committed.append((public_id, status, error))
+        return True
+
+    recorder.update_run_record = _stalling_update
+    started_at = datetime(2026, 12, 16, 19, 15, tzinfo=UTC)
+    factory.active_runs["job_a"] = "run-stalled"
+    factory.active_run_started_at["job_a"] = started_at
+    factory._record_failed_finalization(
+        "run-stalled",
+        _RunFinalization(
+            name="job_a",
+            public_id="run-stalled",
+            status=ProcessRunStatusEnum.FAILED,
+            error="initial boom",
+        ),
+    )
+
+    await stall_entered.wait()
+    cast(Any, factory.settings).process_autostart_profile = ProcessAutostartProfileEnum.ALL
+    disabled_cfg = replace(_make_config("live_proc"), enabled=False)
+    reconcile_calls: list[str] = []
+
+    async def _fetch_configs() -> list[ProcessConfigModel]:
+        return [disabled_cfg]
+
+    async def _spy_reconcile_one(cfg: ProcessConfigModel) -> None:
+        reconcile_calls.append(cfg.name)
+
+    cast(Any, factory).get_process_configs = _fetch_configs
+    cast(Any, factory)._reconcile_one = _spy_reconcile_one
+    await asyncio.wait_for(factory.reconcile_desired_state(), timeout=0.5)
+    assert reconcile_calls == ["live_proc"]
+
+    await _wait_until(lambda: attempts >= 1 and not factory._run_finalization_locks)
+    assert "run-stalled" in factory._pending_run_finalizations
+
+    allow_commit = True
+    await _wait_until(lambda: "run-stalled" not in factory._pending_run_finalizations)
+    await _wait_until(lambda: factory._pending_finalization_retry_task is None)
+    assert committed == [("run-stalled", ProcessRunStatusEnum.FAILED, "initial boom")]
+    assert not factory._detached_run_started_at
+
+
+@pytest.mark.asyncio
+async def test_pending_finalization_sweep_budget_bounds_work_and_shutdown_cancels_loop() -> None:
+    """Enforce the per-sweep timeout budget across queued runs and cancel the loop on shutdown.
+
+    Given: Two stalled pending exact-run finalizations under a tight sweep timeout budget
+        and an active launcher-owned retry task,
+    When: _retry_pending_run_finalizations runs once and stop_all_processes shuts down,
+    Then: The sweep breaks once its budget expires (leaving the second run untouched until
+        the next sweep) and stop_all_processes cancels and clears the retry task.
+    """
+    factory = _make_factory()
+    factory._pending_finalization_retry_delay_s = 10.0
+    factory._pending_finalization_attempt_timeout_s = 0.03
+    factory._pending_finalization_sweep_timeout_s = 0.025
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    attempted: list[str] = []
+
+    async def _always_hang(public_id: str, *_args: Any, **_kwargs: Any) -> bool:
+        attempted.append(public_id)
+        await asyncio.Event().wait()
+        return True
+
+    recorder.update_run_record = _always_hang
+    for run_id in ("run-s1", "run-s2"):
+        factory._record_failed_finalization(
+            run_id,
+            _RunFinalization(
+                name="job_s",
+                public_id=run_id,
+                status=ProcessRunStatusEnum.FAILED,
+                error="boom",
+            ),
+        )
+
+    assert factory._pending_finalization_retry_task is not None
+    await asyncio.sleep(0)
+    await factory._retry_pending_run_finalizations()
+    assert attempted == ["run-s1"]
+    assert set(factory._pending_run_finalizations) == {"run-s1", "run-s2"}
+
+    await factory.stop_all_processes()
+    assert factory._pending_finalization_retry_task is None
