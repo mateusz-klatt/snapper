@@ -3387,7 +3387,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     self._candle_write_queue, row, exchange_label
                 )
                 if evicted is not None:
-                    self._forget_candle_write_sequence(evicted)
+                    self._evict_candle_write(evicted)
                 enqueued.append(_EnqueuedCandleWrite(native_symbol, row, sequence))
         self._bind_enqueued_corrections_to_late_drops(enqueued)
         return enqueued
@@ -3490,6 +3490,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return False
         self._candle_timeout_retries += 1
         return True
+
+    def _evict_candle_write(self, row: CandleUpsertRow) -> None:
+        """Drop the oldest queued row that a full write queue pushed out, and count it.
+
+        Args:
+            row: Candle row evicted before the writer reached it.
+        """
+        self._candle_rows_lost += 1
+        self._forget_candle_write_sequence(row)
 
     def _lose_candle_writes(self, rows: list[CandleUpsertRow], exc: Exception) -> None:
         """Drop rows that will not be retried, and count them for the heartbeat.
@@ -4946,7 +4955,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 self._candle_write_queue, row, self._get_exchange_name()
             )
             if evicted is not None:
-                self._forget_candle_write_sequence(evicted)
+                self._evict_candle_write(evicted)
             return sequence
         return None
 

@@ -1393,7 +1393,8 @@ writes the same rows again. A statement cancelled by `statement_timeout`
 (`57014`) is kept the same way for up to five consecutive attempts, so a
 statement that is always too slow cannot hold the writer forever. Rows the
 writer gives up on, after those attempts, on any other error, or as an
-integrity skip, are counted in the heartbeat's `meta.candle_rows_lost` and
+integrity skip, and rows a full write queue evicts before the writer reaches
+them, are counted in the heartbeat's `meta.candle_rows_lost` and
 logged with their SQLSTATE.
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat

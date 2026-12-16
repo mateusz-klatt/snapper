@@ -10167,7 +10167,8 @@ def test_enqueue_finalized_candles_forgets_evicted_write_sequence() -> None:
 
     Given: a full candle writer queue containing one tracked row,
     When: another finalized row is enqueued,
-    Then: sequence tracking for the evicted row is removed.
+    Then: sequence tracking for the evicted row is removed and the row
+        counts as lost in the heartbeat.
     """
     pub = DummyPublisher(symbols=["BTC-USD", "ETH-USD"])
     pub._candle_write_queue = asyncio.Queue(maxsize=1)
@@ -10184,8 +10185,10 @@ def test_enqueue_finalized_candles_forgets_evicted_write_sequence() -> None:
     first_tracking = pub._candle_write_sequence_by_row_id[id(first)]
     assert first_tracking.row is first
     assert first_tracking.sequence == 1
+    assert pub._candle_rows_lost == 0
     pub._enqueue_finalized_candles([("ETH-USD", second)], ExchangeEnum.KRAKEN, "kraken")
     assert id(first) not in pub._candle_write_sequence_by_row_id
+    assert pub._candle_rows_lost == 1
     second_tracking = pub._candle_write_sequence_by_row_id[id(second)]
     assert second_tracking.row is second
     assert second_tracking.sequence == 2
@@ -11278,7 +11281,8 @@ async def test_publish_synthesized_candle_forgets_evicted_write_sequence() -> No
 
     Given: a full candle writer queue containing a tracked native correction,
     When: a synthesized candle publish enqueues another row,
-    Then: the evicted correction row's sequence tracking is removed.
+    Then: the evicted correction row's sequence tracking is removed and the
+        row counts as lost.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     pub.running = True
@@ -11292,6 +11296,40 @@ async def test_publish_synthesized_candle_forgets_evicted_write_sequence() -> No
     await pub._publish_synthesized_candle(synth, ExchangeEnum.KRAKEN, "5m")
     assert id(tracked) not in pub._candle_write_sequence_by_row_id
     assert pub._candle_write_queue.qsize() == 1
+    assert pub._candle_rows_lost == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_evicted_while_the_writer_holds_a_locked_batch_count_as_lost() -> None:
+    """A writer stuck on lock timeouts loses rows through the full queue, and they are counted.
+
+    Given: a writer holding its batch after a lock timeout and a full write queue,
+    When: two more finalized rows arrive,
+    Then: the held batch is intact, two queued rows were evicted, and the
+        heartbeat meta reports two lost rows.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_write_queue = asyncio.Queue(maxsize=1)
+    pub._should_persist_row = lambda _kind, _exchange, _symbol: True
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("55P03"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    held = _finalized_row(open_at=_candle_minute(10, 0), complete=True)
+    pub._enqueue_finalized_candles([("BTC-USD", held)], ExchangeEnum.KRAKEN, "kraken")
+    batch = [pub._candle_write_queue.get_nowait()]
+    with pytest.raises(_WriterSessionLostError):
+        await pub._flush_candle_writer_batch(batch)
+    for minute in (1, 2, 3):
+        row = _finalized_row(open_at=_candle_minute(10, minute), complete=True)
+        pub._enqueue_finalized_candles([("BTC-USD", row)], ExchangeEnum.KRAKEN, "kraken")
+    published: list[HeartbeatData] = []
+
+    async def capture(_topic: str, message: HeartbeatData) -> None:
+        published.append(message)
+
+    pub._publish_heartbeat = capture
+    await pub._heartbeat_tick("feed.kraken")
+    assert batch == [held]
+    assert published[0].meta["candle_rows_lost"] == 2
 
 
 @pytest.mark.asyncio
