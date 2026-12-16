@@ -213,15 +213,6 @@ stall spanning hundreds of terminal transitions, and the worst case is
 one duplicate terminal run event on an already-closed row, never a
 tracking corruption."""
 
-_PENDING_FINALIZATION_RETRY_DELAY_S: Final[float] = 1.0
-"""Delay between launcher-owned pending exact-run finalization sweeps."""
-
-_PENDING_FINALIZATION_ATTEMPT_TIMEOUT_S: Final[float] = 5.0
-"""Per-run timeout for one pending exact-run finalization retry attempt."""
-
-_PENDING_FINALIZATION_SWEEP_TIMEOUT_S: Final[float] = 15.0
-"""Total wall-clock budget for one pending exact-run finalization sweep."""
-
 _PARK_HEARTBEAT_SPACING_S: Final[float] = 2.0
 """Spacing between synthetic park-heartbeat frames.
 
@@ -545,13 +536,6 @@ class ProcessLauncherService:
         self._run_finalization_waiters: dict[str, int] = {}
         self._active_run_generation: dict[str, int] = {}
         self._detached_run_started_at: dict[str, datetime] = {}
-        self._pending_run_finalizations: dict[str, _RunFinalization] = {}
-        self._pending_finalization_retry_task: asyncio.Task[None] | None = None
-        self._pending_finalization_retry_delay_s: float = _PENDING_FINALIZATION_RETRY_DELAY_S
-        self._pending_finalization_attempt_timeout_s: float = (
-            _PENDING_FINALIZATION_ATTEMPT_TIMEOUT_S
-        )
-        self._pending_finalization_sweep_timeout_s: float = _PENDING_FINALIZATION_SWEEP_TIMEOUT_S
         self._launch_generation: dict[str, int] = {}
         self.last_summary_ok: bool | None = None
 
@@ -929,13 +913,19 @@ class ProcessLauncherService:
             return self.active_run_started_at.pop(request.name, None)
         return None
 
+    def _remember_detached_started_at(self, public_id: str, started_at: datetime) -> None:
+        """Retain a detached run's start time with bounded insertion-order eviction."""
+        self._detached_run_started_at[public_id] = started_at
+        while len(self._detached_run_started_at) > _FINALIZED_RUN_IDS_CAP:
+            self._detached_run_started_at.pop(next(iter(self._detached_run_started_at)))
+
     def _detach_stale_active_run(self, name: str) -> None:
         """Detach any prior launch's run slot when a new generation starts."""
         stale_run_id = self.active_runs.pop(name, None)
         stale_started_at = self.active_run_started_at.pop(name, None)
         self._active_run_generation.pop(name, None)
         if stale_run_id is not None and stale_started_at is not None:
-            self._detached_run_started_at[stale_run_id] = stale_started_at
+            self._remember_detached_started_at(stale_run_id, stale_started_at)
 
     def _active_run_for_current_generation(self, name: str) -> str | None:
         """Return ``active_runs[name]`` only when it does not belong to an older generation."""
@@ -946,81 +936,11 @@ class ProcessLauncherService:
             return None
         return run_id
 
-    def _discard_pending_finalization_retry_task(self, done: asyncio.Task[None]) -> None:
-        """Drop a finished pending-finalization retry task if it still owns the slot."""
-        if self._pending_finalization_retry_task is done:
-            self._pending_finalization_retry_task = None
-
-    def _ensure_pending_finalization_retry_task(self) -> None:
-        """Start the launcher-owned background retry loop while pending runs exist."""
-        task = self._pending_finalization_retry_task
-        if task is not None and not task.done():
-            return
-        task = asyncio.create_task(self._run_pending_finalization_retry_loop())
-        task.add_done_callback(self._discard_pending_finalization_retry_task)
-        self._pending_finalization_retry_task = task
-
-    def _cancel_idle_pending_finalization_retry_task(self) -> None:
-        """Cancel the sleeping retry loop as soon as all pending runs drain externally."""
-        task = self._pending_finalization_retry_task
-        if (
-            not self._pending_run_finalizations
-            and task is not None
-            and not task.done()
-            and task is not asyncio.current_task()
-        ):
-            self._pending_finalization_retry_task = None
-            task.cancel()
-
-    async def _run_pending_finalization_retry_loop(self) -> None:
-        """Drain pending exact-run finalizations independently of coordinator reconcile."""
-        while self._pending_run_finalizations:
-            await asyncio.sleep(self._pending_finalization_retry_delay_s)
-            await self._retry_pending_run_finalizations()
-
-    def _record_failed_finalization(self, public_id: str, request: _RunFinalization) -> None:
-        """Retain an exact-run terminal request for retry and detach its name slot."""
-        self._pending_run_finalizations[public_id] = request
+    def _detach_failed_finalization(self, public_id: str, request: _RunFinalization) -> None:
+        """Detach any matching name slot on pre-commit failure while preserving ``started_at``."""
         started_at = self._clear_active_run_if_matching(request)
         if started_at is not None:
-            self._detached_run_started_at[public_id] = started_at
-        self._ensure_pending_finalization_retry_task()
-
-    async def _retry_pending_run_finalizations(self) -> None:
-        """Retry pending exact-run finalizations with per-attempt and per-sweep bounds."""
-        deadline = _monotonic() + self._pending_finalization_sweep_timeout_s
-        for public_id, request in tuple(self._pending_run_finalizations.items()):
-            remaining = deadline - _monotonic()
-            if remaining <= 0:
-                break
-            attempt_timeout = min(self._pending_finalization_attempt_timeout_s, remaining)
-            try:
-                await asyncio.wait_for(
-                    self._finalize_run_record(
-                        _RunFinalization(
-                            name=request.name,
-                            public_id=public_id,
-                            status=request.status,
-                            result=request.result,
-                            error=request.error,
-                            exit_code=request.exit_code,
-                            clear_active_if_matching=False,
-                        )
-                    ),
-                    timeout=attempt_timeout,
-                )
-            except TimeoutError:
-                logger.warning(
-                    "Retry of pending run finalization '{}' timed out after {:.2f}s",
-                    public_id,
-                    attempt_timeout,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Retry of pending run finalization '{}' failed: {}",
-                    public_id,
-                    exc,
-                )
+            self._remember_detached_started_at(public_id, started_at)
 
     async def _finalize_run_record(self, request: _RunFinalization) -> None:
         """Finalize one exact process run ID at most once without touching superseding runs.
@@ -1029,11 +949,11 @@ class ProcessLauncherService:
         handlers per ``request.public_id`` so an overlapping writer waits until
         the first write either commits or fails before commit. Only marks
         ``request.public_id`` finalized after the database update returns; on
-        pre-commit failure it retains the exact request in
-        ``_pending_run_finalizations`` and detaches any matching name slot so a
-        subsequent launch cannot adopt the failed run's ID while waiting
-        handlers or the launcher-owned bounded retry loop can still close the
-        exact run.
+        pre-commit failure it detaches any matching name slot so a subsequent
+        launch cannot adopt the failed run's ID while a waiting exact-ID
+        handler or startup cleanup fallback can still retry the exact run. If
+        the sole terminal write fails with no remaining handler, the residual
+        stale ``RUNNING`` row is left for startup stale-run cleanup (#557).
 
         Args:
             request: Run finalization parameters identifying the exact run ID.
@@ -1056,10 +976,8 @@ class ProcessLauncherService:
                     error=request.error,
                 )
             except BaseException:
-                self._record_failed_finalization(public_id, request)
+                self._detach_failed_finalization(public_id, request)
                 raise
-            self._pending_run_finalizations.pop(public_id, None)
-            self._cancel_idle_pending_finalization_retry_task()
             self._mark_run_finalized(public_id)
             detached_started_at = self._detached_run_started_at.pop(public_id, None)
             started_at = self._clear_active_run_if_matching(request) or detached_started_at
@@ -2701,19 +2619,9 @@ class ProcessLauncherService:
         await self._cancel_restart_tasks_for_shutdown()
         await self._cancel_tracked_tasks_for_shutdown(registry)
         await self._stop_started_instances_for_shutdown(registry)
-        await self._cancel_pending_finalization_retry_task()
         self._clear_process_tracking_state()
         logger.info("All processes stopped")
         await self._emit_summary_snapshot()
-
-    async def _cancel_pending_finalization_retry_task(self) -> None:
-        """Cancel and await the launcher-owned pending-finalization retry task."""
-        task = self._pending_finalization_retry_task
-        self._pending_finalization_retry_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
 
     async def _cancel_restart_tasks_for_shutdown(self) -> None:
         """Cancel every pending watchdog restart task during full shutdown.
