@@ -1291,10 +1291,13 @@ Key properties:
     the symbol's history, so the first minute that streams again, which may lack
     earlier trades, is withheld exactly as after a cold start and left for the
     native catchup to insert; the minute that was open when the stream broke is
-    dropped as well, because it lacks the trades that followed. A trade frame
-    that fails to parse is handled the same way: its streams stop counting as
+    dropped as well, because it lacks the trades that followed. A trade row
+    that fails to parse is handled the same way: its stream stop counting as
     live until their next frame and their open minutes are dropped, so no flat
     and no real bar is published for a minute that may lack the lost trades.
+    The rule is per row: each trade row is decoded on its own, one row that
+    fails ends its symbol's stretch even beside valid rows of the same symbol,
+    and a failed row that names no symbol ends every trade stream's stretch.
     Grid mode also needs the flat-bar emitter to be running, so switching minute
     completion on after startup does not turn it on. Without minute completion, and on Kraken futures, the older
     rule stays: a window that opened after the live epoch is trusted and a

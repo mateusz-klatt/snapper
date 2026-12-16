@@ -4422,33 +4422,42 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _handle_trade_data(self, data: Any) -> None:
         """Parse and enqueue trade data.
 
-        A frame counts as evidence that its symbols' streams are live before it
-        is parsed. When the parse fails, its trades are lost, so those streams
-        stop counting as live until their next frame, and the trade builder
-        forgets their history: no flat bar and no real bar is published for a
-        minute that may lack the lost trades.
+        Each row counts as evidence that its symbol's stream is live, and is
+        parsed on its own. A row that fails to parse is a lost trade, so after
+        the frame its symbol's stream stops counting as live until its next
+        frame, and the trade builder forgets its history: no flat bar and no
+        real bar is published for a minute that may lack the lost trade. A row
+        that names no symbol could belong to any stream, so it ends them all.
 
         Args:
             data: Raw trade data from WebSocket.
         """
-        wire_symbols: list[str] = []
-        try:
-            if isinstance(data, list):
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    wire_symbol = item.get("symbol")
-                    if isinstance(wire_symbol, str):
-                        self._health_tracker.mark_data_seen("trade", wire_symbol)
-                        wire_symbols.append(wire_symbol)
-            trade_list = parse_kraken_trade_list(data)
-            for trade_data in trade_list:
+        lost: list[str] = []
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            wire_symbol = item.get("symbol")
+            if isinstance(wire_symbol, str):
+                self._health_tracker.mark_data_seen("trade", wire_symbol)
+            trades = parse_kraken_trade_list([item])
+            if not trades:
+                lost.extend(
+                    [wire_symbol] if isinstance(wire_symbol, str) else self._trade_stream_symbols()
+                )
+            for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:
                     self._fold_observed_trade_candle(trade_data)
-        except ValueError as e:
-            logger.warning(f"Failed to parse trade data: {e}")
-            self.await_trade_replay(wire_symbols)
+        if lost:
+            self.await_trade_replay(list(dict.fromkeys(lost)))
+
+    def _trade_stream_symbols(self) -> list[str]:
+        """Return every trade stream the tracker knows, for a lost row without a symbol.
+
+        Returns:
+            Wire-format symbols of all tracked trade streams.
+        """
+        return [symbol for channel, symbol in self._health_tracker.snapshot() if channel == "trade"]
 
     async def _handle_executions_data(self, message: dict[str, Any]) -> None:
         """Persist full private message selectors before parsing and await execution backpressure.

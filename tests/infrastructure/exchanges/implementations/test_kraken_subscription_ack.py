@@ -574,11 +574,11 @@ class TestKrakenSpotSubscribeHealthMarks:
         client._health_tracker.mark_data_seen.assert_not_called()
 
     def test_trade_data_with_non_list_and_malformed_items_still_parses(self) -> None:
-        """Trade data health marker tolerates non-symbol payloads.
+        """Trade data without a trade row is ignored.
 
         Given: Non-list trade data and a list with a malformed item,
         When: _handle_trade_data processes them,
-        Then: Parsing runs without marking data seen.
+        Then: Nothing is parsed and no data is marked seen.
         """
         client = KrakenExchangeClient(api_key="k", api_secret="s")
         client._health_tracker = MagicMock()
@@ -588,7 +588,7 @@ class TestKrakenSpotSubscribeHealthMarks:
         ) as parse_trades:
             client._handle_trade_data({"symbol": "BTC/USD"})
             client._handle_trade_data(["malformed"])
-        assert parse_trades.call_count == 2
+        parse_trades.assert_not_called()
         client._health_tracker.mark_data_seen.assert_not_called()
 
     @pytest.mark.asyncio
@@ -728,28 +728,91 @@ def test_await_trade_replay_forgets_each_symbols_trade_history() -> None:
 
 
 def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
-    """A frame whose trades are lost cannot certify its minute as tradeless.
+    """A row whose trade is lost cannot certify its minute as tradeless.
 
-    Given: A Spot client with a live ETH/EUR trade stream.
-    When: A trade frame for ETH/EUR fails to parse.
-    Then: The stream awaits its next frame, and its trade history is forgotten.
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: A frame holds a valid BTC/EUR trade and an ETH/EUR row the real
+        adapter cannot parse.
+    Then: Only ETH/EUR awaits its next frame and has its history forgotten,
+        and the BTC/EUR trade is still delivered.
     """
     client = KrakenExchangeClient(api_key="k", api_secret="s")
     client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
     forget = MagicMock()
+    valid = {
+        "symbol": "BTC/EUR",
+        "side": "buy",
+        "price": 90000.0,
+        "qty": 0.01,
+        "ord_type": "market",
+        "trade_id": 7,
+        "timestamp": "2026-12-16T11:48:30.000000Z",
+    }
     with (
         patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
-        patch(
-            "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_trade_list",
-            side_effect=ValueError("bad row"),
-        ),
         patch(
             "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
             lambda symbol: symbol.replace("/", "-"),
         ),
     ):
-        client._handle_trade_data([{"symbol": "ETH/EUR"}, "noise"])
-    entry = client._health_tracker.snapshot()[("trade", "ETH/EUR")]
-    assert entry.awaiting_replay
-    assert client._health_tracker.live_since("trade", "ETH/EUR") is None
+        client._handle_trade_data([valid, {"symbol": "ETH/EUR", "side": "sideways"}, "noise"])
+    snapshot = client._health_tracker.snapshot()
+    assert snapshot[("trade", "ETH/EUR")].awaiting_replay
+    assert not snapshot[("trade", "BTC/EUR")].awaiting_replay
     forget.assert_called_once_with("ETH-EUR")
+    assert client._trade_queue.qsize() == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "affected"),
+    [
+        pytest.param(["eth_bad", "eth_good"], ["ETH-EUR"], id="eth-bad-with-eth-good"),
+        pytest.param(["eth_bad"], ["ETH-EUR"], id="only-bad-rows"),
+        pytest.param(["btc_good"], [], id="only-good-rows"),
+        pytest.param(["no_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="row-without-symbol"),
+    ],
+)
+def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
+    rows: list[str], affected: list[str]
+) -> None:
+    """One undecodable row ends its symbol's live stretch, even beside valid rows.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: A frame of the given rows is handled by the real adapter.
+    Then: Exactly the affected symbols await their next frame and lose their history.
+    """
+    good = {
+        "side": "buy",
+        "price": 100.0,
+        "qty": 0.5,
+        "ord_type": "market",
+        "trade_id": 9,
+        "timestamp": "2026-12-16T11:48:30.000000Z",
+    }
+    frames = {
+        "eth_bad": {"symbol": "ETH/EUR", "side": "sideways"},
+        "eth_good": {**good, "symbol": "ETH/EUR"},
+        "btc_good": {**good, "symbol": "BTC/EUR", "trade_id": 10},
+        "no_symbol": {"side": "buy"},
+    }
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    forget = MagicMock()
+    with (
+        patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+            lambda symbol: symbol.replace("/", "-"),
+        ),
+    ):
+        client._handle_trade_data([frames[row] for row in rows])
+    snapshot = client._health_tracker.snapshot()
+    waiting = sorted(
+        symbol.replace("/", "-")
+        for (_ch, symbol), entry in snapshot.items()
+        if entry.awaiting_replay
+    )
+    assert waiting == affected
+    assert sorted(call.args[0] for call in forget.call_args_list) == affected
