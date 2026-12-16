@@ -670,3 +670,23 @@ async def test_margin_after_the_paid_buy_stops_the_run(repo: SQLAlchemyRepositor
     assert result.outcome == "incident"
     row = await journal(repo)
     assert row is not None and row.incident_reason == "margin"
+
+
+async def test_unclassifiable_account_read_after_the_paid_buy_stops_the_run(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """An account read the connector rejects never keeps an earlier READY.
+
+    Given: A filled buy with a READY exit observation.
+    When: Both account reads then reject an order, for example one with an
+        attached close.
+    Then: The leg latches ``margin`` instead of keeping its READY.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    assert await _read(repo, leg, earlier) == "ready"
+    client.read_wallet_open_orders.side_effect = ValueError("attached order unsupported")
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "margin"
