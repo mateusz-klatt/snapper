@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from math import ceil
 from math import log
+from typing import Final
 from typing import Literal
 
 SubscriptionStatus = Literal["pending", "confirmed", "failed"]
@@ -29,6 +30,15 @@ _INTERVAL_TO_LABEL: dict[int, str] = {
 _LABEL_TO_INTERVAL: dict[str, int] = {
     label: interval for interval, label in _INTERVAL_TO_LABEL.items()
 }
+
+_CADENCE_WINDOW_MINUTES: Final = 60
+"""Minutes of history behind an entry's active-minute mask."""
+
+_CADENCE_WINDOW_MASK: Final = (1 << _CADENCE_WINDOW_MINUTES) - 1
+"""Bit mask that keeps the active-minute history to its window."""
+
+_FAST_DARK_MIN_ACTIVE_MINUTES: Final = 48
+"""Minutes of the window a stream must have delivered in to be recovered early."""
 
 
 @dataclass(slots=True)
@@ -116,6 +126,13 @@ class _SymbolEntry:
             that proved it exists once is never later mistaken for a
             never-confirmed subscription because an outage happened before a
             periodic health snapshot observed it.
+        active_minute_mask: Bit ``k`` is set when data arrived in the
+            minute ``k`` minutes before ``active_minute``, over the last
+            :data:`_CADENCE_WINDOW_MINUTES` minutes. It shows how many recent
+            minutes the stream delivered in, so a burst counts as one minute.
+            A replayed subscription keeps it.
+        active_minute: Monotonic minute of the newest data frame, or None
+            before the first frame.
     """
 
     channel: str
@@ -134,6 +151,8 @@ class _SymbolEntry:
     quarantined: bool = False
     ever_seen_data: bool = False
     ever_confirmed: bool = False
+    active_minute_mask: int = 0
+    active_minute: int | None = None
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -297,6 +316,7 @@ class SubscriptionHealthTracker:
         self.slow_retry_cap_s = slow_retry_cap_s
         self.slow_retry_jitter = slow_retry_jitter
         self.dark_recovery_threshold_multiplier = dark_recovery_threshold_multiplier
+        self._fast_dark_symbols: dict[str, frozenset[str]] = {}
         self.retry_subscribe_spacing_s = retry_subscribe_spacing_s
         self.dark_recovery_channels = dark_recovery_channels
         self.never_data_quarantine_after = never_data_quarantine_after
@@ -352,6 +372,8 @@ class SubscriptionHealthTracker:
         key = self._validate_key(channel, symbol)
         existing = self._entries.get(key)
         ever_confirmed = False
+        active_minute_mask = 0
+        active_minute = None
         if existing is not None:
             ever_confirmed = existing.ever_confirmed
         if existing is not None and preserve_retry_count:
@@ -361,6 +383,8 @@ class SubscriptionHealthTracker:
             slow_retry_count = existing.slow_retry_count
             dark_recovery_count = existing.dark_recovery_count
             ever_seen_data = existing.ever_seen_data
+            active_minute_mask = existing.active_minute_mask
+            active_minute = existing.active_minute
         else:
             retry_count = 0
             slow_retry_count = 0
@@ -376,6 +400,8 @@ class SubscriptionHealthTracker:
             dark_recovery_count=dark_recovery_count,
             ever_seen_data=ever_seen_data,
             ever_confirmed=ever_confirmed,
+            active_minute_mask=active_minute_mask,
+            active_minute=active_minute,
         )
 
     def mark_confirmed(
@@ -527,8 +553,21 @@ class SubscriptionHealthTracker:
                 last_seen_data_at=now,
                 ever_seen_data=True,
                 ever_confirmed=True,
+                active_minute_mask=1,
+                active_minute=int(now // 60),
             )
             return
+        minute = int(now // 60)
+        latest = entry.active_minute
+        if latest is None:
+            entry.active_minute_mask = 1
+            entry.active_minute = minute
+        elif minute > latest:
+            shift = min(minute - latest, _CADENCE_WINDOW_MINUTES)
+            entry.active_minute_mask = ((entry.active_minute_mask << shift) | 1) & (
+                _CADENCE_WINDOW_MASK
+            )
+            entry.active_minute = minute
         entry.last_seen_data_at = now
         entry.stale_logged = False
         entry.ever_confirmed = True
@@ -958,6 +997,42 @@ class SubscriptionHealthTracker:
             f"{entry.channel}|{entry.symbol}|{entry.slow_retry_count}",
         )
 
+    def set_fast_dark_recovery(self, channel: str, symbols: frozenset[str]) -> None:
+        """Replace the symbols of one channel that are dark-recovered early.
+
+        A listed symbol of ``channel`` is due for dark recovery after
+        ``data_stale_threshold_s`` instead of that threshold times
+        ``dark_recovery_threshold_multiplier``, but only while it delivered
+        data in at least :data:`_FAST_DARK_MIN_ACTIVE_MINUTES` of the last
+        :data:`_CADENCE_WINDOW_MINUTES` minutes before its silence. Counting
+        minutes rather than frames means a burst of trades counts once, a new
+        stream needs most of an hour of history, and a listed stream that is
+        normally quiet keeps the long threshold, so silence counts as dark
+        only for a stream that usually trades every minute. The usual backoff still paces repeated recoveries.
+
+        Args:
+            channel: Tracker channel key, such as ``trade``.
+            symbols: Wire-format symbols to recover early; empty clears them.
+        """
+        self._fast_dark_symbols[channel] = symbols
+
+    def _dark_threshold(self, entry: _SymbolEntry) -> float:
+        """Return the silence after which an entry counts as dark.
+
+        Args:
+            entry: Confirmed entry to evaluate.
+
+        Returns:
+            The stale threshold for early-recovered symbols, else the
+            stale threshold times the dark-recovery multiplier.
+        """
+        if (
+            entry.active_minute_mask.bit_count() >= _FAST_DARK_MIN_ACTIVE_MINUTES
+            and entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset())
+        ):
+            return self.data_stale_threshold_s
+        return self.data_stale_threshold_s * self.dark_recovery_threshold_multiplier
+
     def _dark_backoff_delay(self, entry: _SymbolEntry) -> float:
         """Return the extra backoff before a confirmed-dark re-subscribe.
 
@@ -1036,7 +1111,7 @@ class SubscriptionHealthTracker:
         Raises:
             None.
         """
-        threshold = self.data_stale_threshold_s * self.dark_recovery_threshold_multiplier
+        threshold = self._dark_threshold(entry)
         return now - entry.stale_reference() >= threshold + self._dark_backoff_delay(entry)
 
     @staticmethod
