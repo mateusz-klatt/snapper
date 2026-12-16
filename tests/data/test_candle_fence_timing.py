@@ -5,18 +5,25 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 from loguru import logger
-from sqlalchemy.engine import Connection
-from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy import create_engine
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from snapper.data import candle_fence_timing
+from snapper.data import daily_partitions
 from snapper.data.candle_fence_timing import FenceHold
 from snapper.data.candle_fence_timing import install_candle_fence_timing
 from snapper.data.candle_fence_timing import record_fence_granted
+from snapper.data.candle_fence_timing import report_fence_released
+from snapper.data.candle_fence_timing import report_fence_request_failed
+from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleUpsertRow
 
@@ -32,117 +39,21 @@ def warnings() -> Iterator[list[str]]:
         logger.remove(sink)
 
 
-def _connection(info: dict[object, object]) -> Connection:
-    """Wrap an info dictionary as the connection the commit hook receives."""
-    return cast(Connection, SimpleNamespace(info=info, invalidated=False))
-
-
-def test_a_slow_hold_is_logged_with_its_path(warnings: list[str]) -> None:
-    """A lock held past the writer's wait names the path that held it.
-
-    Given: A connection whose transaction got the fence 1.5 s ago without waiting.
-    When: The transaction ends.
-    Then: One warning names the path, table, mode and hold, and the hold is forgotten.
-    """
-    now = time.monotonic()
-    info: dict[object, object] = {}
-    record_fence_granted(
-        info, FenceHold("catchup", "candles", "SHARE ROW EXCLUSIVE", now - 1.5, now - 1.5)
-    )
-    candle_fence_timing._report_fence_hold(_connection(info))
-    assert len(warnings) == 1
-    assert "path=catchup table=candles mode=SHARE ROW EXCLUSIVE held_s=1.5" in warnings[0]
-    assert info == {}
-
-
-def test_a_slow_wait_is_logged_even_when_the_hold_is_short(warnings: list[str]) -> None:
-    """A path that waited past the writer's bound for the lock is reported too.
-
-    Given: A fence granted just now after a 2 s wait.
-    When: The transaction ends.
-    Then: One warning reports the wait.
-    """
-    now = time.monotonic()
-    info: dict[object, object] = {}
-    record_fence_granted(
-        info, FenceHold("rebuild", "candles", "SHARE ROW EXCLUSIVE", now - 2.0, now)
-    )
-    candle_fence_timing._report_fence_hold(_connection(info))
-    assert len(warnings) == 1
-    assert "path=rebuild" in warnings[0]
-    assert "wait_s=2.0" in warnings[0]
-
-
-def test_a_short_fence_and_a_plain_transaction_log_nothing(warnings: list[str]) -> None:
-    """Fast fences and transactions that took none stay quiet.
-
-    Given: One connection with a fence granted just now and one with none.
-    When: Both transactions end.
-    Then: Nothing is logged.
-    """
-    now = time.monotonic()
-    info: dict[object, object] = {}
-    record_fence_granted(info, FenceHold("repair", "candles", "IMMEDIATE", now, now))
-    candle_fence_timing._report_fence_hold(_connection(info))
-    candle_fence_timing._report_fence_hold(_connection({}))
-    assert warnings == []
-
-
-def test_an_invalidated_connection_is_skipped_without_reading_its_info() -> None:
-    """The rollback of an invalidated connection must not raise from the hook.
-
-    Given: An invalidated connection whose info cannot be read.
-    When: Its rollback reports.
-    Then: The hook returns without touching info.
-    """
-    connection = cast(Connection, SimpleNamespace(invalidated=True))
-    candle_fence_timing._report_fence_hold(connection)
-
-
-def test_a_hold_reset_by_the_pool_is_forgotten() -> None:
-    """A connection returned to the pool without commit or rollback drops its hold.
-
-    Given: A recorded hold on a pooled connection's info.
-    When: The pool checks the connection in.
-    Then: The hold is gone, so a later transaction cannot report it.
-    """
-    now = time.monotonic()
-    info: dict[object, object] = {}
-    record_fence_granted(info, FenceHold("restore", "candles", "IMMEDIATE", now, now))
-    candle_fence_timing._forget_on_checkin(
-        object(), cast(ConnectionPoolEntry, SimpleNamespace(info=info))
-    )
-    assert info == {}
-
-
-def test_the_hooks_are_installed_once() -> None:
-    """Installing twice registers each hook only once.
-
-    Given: The hooks already installed by an earlier record.
-    When: They are installed again.
-    Then: The commit hook is still registered and nothing raises.
-    """
-    install_candle_fence_timing()
-    install_candle_fence_timing()
-    assert candle_fence_timing.event.contains(
-        candle_fence_timing.Engine, "commit", candle_fence_timing._report_fence_hold
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_real_historical_write_reports_its_fence_by_method_name(
-    tmp_path: Path, warnings: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The repository names the method that took the fence when its transaction commits.
-
-    Given: A SQLite repository and a reporting threshold of zero.
-    When: A historical synthesized candle is written.
-    Then: The commit reports the fence under the writing method's name.
-    """
+@pytest.fixture
+def always_slow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report every fence, whatever its wait and hold."""
     monkeypatch.setattr(candle_fence_timing, "SLOW_FENCE_SECONDS", 0.0)
-    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'fence.db'}")
-    await repo.create_all()
-    row: CandleUpsertRow = {
+
+
+def _hold(path: str, wait_s: float, held_s: float) -> FenceHold:
+    """Build a hold granted ``held_s`` ago after waiting ``wait_s``."""
+    granted_at = time.monotonic() - held_s
+    return FenceHold(path, "candles", "SHARE ROW EXCLUSIVE", granted_at - wait_s, granted_at)
+
+
+def _row() -> CandleUpsertRow:
+    """Build one complete historical synthesized candle."""
+    return {
         "instrument_public_id": "00000000-0000-4000-8000-000000000501",
         "open_at": datetime(2026, 1, 10, 12, tzinfo=UTC),
         "timestamp": datetime(2026, 7, 1, tzinfo=UTC),
@@ -159,11 +70,215 @@ async def test_a_real_historical_write_reports_its_fence_by_method_name(
         "session_id": "00000000-0000-4000-8000-000000000502",
         "sequence_id": 1,
     }
+
+
+def test_a_slow_hold_is_logged_with_its_path_and_outcome(warnings: list[str]) -> None:
+    """A lock held past the writer's wait names the path that held it.
+
+    Given: A fence granted 1.5 s ago without waiting.
+    When: Its transaction commits.
+    Then: One warning names the path, table, mode, outcome and hold, and the hold is forgotten.
+    """
+    info: dict[object, object] = {}
+    record_fence_granted(info, _hold("catchup", 0.0, 1.5))
+    report_fence_released(info, "commit")
+    assert len(warnings) == 1
+    assert (
+        "path=catchup table=candles mode=SHARE ROW EXCLUSIVE outcome=commit held_s=1.5"
+        in warnings[0]
+    )
+    assert info == {}
+
+
+def test_a_slow_wait_is_logged_even_when_the_hold_is_short(warnings: list[str]) -> None:
+    """A path that waited past the writer's bound for the lock is reported too.
+
+    Given: A fence granted just now after a 2 s wait.
+    When: Its transaction rolls back.
+    Then: One warning reports the wait and the rollback.
+    """
+    info: dict[object, object] = {}
+    record_fence_granted(info, _hold("rebuild", 2.0, 0.0))
+    report_fence_released(info, "rollback")
+    assert len(warnings) == 1
+    assert "path=rebuild" in warnings[0]
+    assert "outcome=rollback" in warnings[0]
+    assert "wait_s=2.0" in warnings[0]
+
+
+def test_a_short_fence_and_a_plain_transaction_log_nothing(warnings: list[str]) -> None:
+    """Fast fences and transactions that took none stay quiet.
+
+    Given: One transaction with a fence granted just now and one with none.
+    When: Both end.
+    Then: Nothing is logged.
+    """
+    info: dict[object, object] = {}
+    record_fence_granted(info, _hold("repair", 0.0, 0.0))
+    report_fence_released(info, "commit")
+    report_fence_released({}, "commit")
+    assert warnings == []
+
+
+def test_a_lock_request_that_failed_after_a_long_wait_is_reported(warnings: list[str]) -> None:
+    """A fence that waited and never got its lock still queued the writer behind it.
+
+    Given: One failed request that waited 1.2 s and one that failed at once.
+    When: Both failures are reported.
+    Then: Only the long one is logged, as lock_failed with its wait.
+    """
+    report_fence_request_failed("catchup", "candles", "SHARE ROW EXCLUSIVE", time.monotonic() - 1.2)
+    report_fence_request_failed("catchup", "candles", "SHARE ROW EXCLUSIVE", time.monotonic())
+    assert len(warnings) == 1
+    assert "outcome=lock_failed held_s=0.000 wait_s=1.2" in warnings[0]
+
+
+def test_the_hooks_are_installed_once() -> None:
+    """Installing twice registers each hook only once.
+
+    Given: The hooks already installed by an earlier record.
+    When: They are installed again.
+    Then: The after-commit hook is still registered and nothing raises.
+    """
+    install_candle_fence_timing()
+    install_candle_fence_timing()
+    assert candle_fence_timing.event.contains(
+        Session, "after_commit", candle_fence_timing._report_session_commit
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("always_slow")
+async def test_a_real_historical_write_reports_its_fence_after_the_commit(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """The repository names the method that took the fence once the commit is acknowledged.
+
+    Given: A SQLite repository and a reporting threshold of zero.
+    When: A historical synthesized candle is written.
+    Then: The fence is reported under the writing method's name with outcome commit.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'fence.db'}")
+    await repo.create_all()
     try:
-        await repo.upsert_historical_synthesized_candles([row])
+        await repo.upsert_historical_synthesized_candles([_row()])
     finally:
         await repo.engine.dispose()
     assert any(
-        "path=upsert_historical_synthesized_candles table=candles mode=IMMEDIATE" in message
+        "path=upsert_historical_synthesized_candles table=candles mode=IMMEDIATE outcome=commit"
+        in message
         for message in warnings
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("always_slow")
+async def test_a_fenced_session_that_rolls_back_reports_the_rollback(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """A fence whose transaction is abandoned is reported when the rollback ends it.
+
+    Given: A SQLite repository session that took the fence.
+    When: It rolls back instead of committing.
+    Then: The fence is reported with outcome rollback.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'fence.db'}")
+    await repo.create_all()
+    try:
+        async with repo.session() as session:
+            await repo._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await session.rollback()
+    finally:
+        await repo.engine.dispose()
+    assert any("outcome=rollback" in message for message in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("always_slow")
+async def test_a_failed_fence_request_is_reported_and_raised(warnings: list[str]) -> None:
+    """The repository reports a fence request the database refused.
+
+    Given: A session whose locking statement fails.
+    When: The fence is taken.
+    Then: The error propagates and the request is reported as lock_failed.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.execute.side_effect = OperationalError("LOCK", {}, Exception("lock timeout"))
+    with pytest.raises(OperationalError):
+        await SQLAlchemyRepository._take_candle_fence(
+            session, "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", "SHARE", "catchup"
+        )
+    assert any("path=catchup" in m and "outcome=lock_failed" in m for m in warnings)
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_the_restore_fence_is_reported_after_commit_and_on_a_failed_request(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """The synchronous restore fence is reported both when it commits and when it is refused.
+
+    Given: A synchronous SQLite repository.
+    When: A restore session takes the fence and commits, and another's request fails.
+    Then: The first is reported as a committed candle_restore, the second as lock_failed.
+    """
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'restore.db'}")
+    try:
+        with repo.session_factory() as session:
+            repo._begin_sync_candle_fence(session)
+            session.commit()
+        failing = MagicMock(spec=Session)
+        failing.execute.side_effect = OperationalError("BEGIN", {}, Exception("locked"))
+        with pytest.raises(OperationalError):
+            repo._begin_sync_candle_fence(failing)
+    finally:
+        repo.engine.dispose()
+    assert any("path=candle_restore" in m and "outcome=commit" in m for m in warnings)
+    assert any("path=candle_restore" in m and "outcome=lock_failed" in m for m in warnings)
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_a_partition_step_reports_its_lock_after_its_transaction(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """A partition step's lock is reported once its transaction committed or rolled back.
+
+    Given: A Core connection and a step that records a granted lock.
+    When: One step commits and another raises inside its transaction.
+    Then: The first is reported with outcome commit, the second with rollback.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'partitions.db'}")
+    try:
+        with engine.connect() as connection:
+            with daily_partitions._partition_step_transaction(connection):
+                connection.execute(text("SELECT 1"))
+                record_fence_granted(connection.info, _hold("daily_partition_ensure", 0.0, 0.0))
+            with (
+                pytest.raises(RuntimeError),
+                daily_partitions._partition_step_transaction(connection),
+            ):
+                record_fence_granted(connection.info, _hold("daily_partition_detach", 0.0, 0.0))
+                raise RuntimeError("step failed")
+    finally:
+        engine.dispose()
+    assert any("path=daily_partition_ensure" in m and "outcome=commit" in m for m in warnings)
+    assert any("path=daily_partition_detach" in m and "outcome=rollback" in m for m in warnings)
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_a_partition_lock_is_recorded_or_reported_as_failed(warnings: list[str]) -> None:
+    """A partition step's lock request records its grant, or reports its refusal.
+
+    Given: One connection that grants the lock and one that refuses it.
+    When: Each asks for the step's ACCESS EXCLUSIVE lock.
+    Then: The first holds a recorded fence, the second raises and is reported.
+    """
+    granted = MagicMock()
+    granted.info = {}
+    daily_partitions._lock_for_partition_step(granted, "candles", "daily_partition_cutover")
+    report_fence_released(granted.info, "commit")
+    refused = MagicMock()
+    refused.execute.side_effect = OperationalError("LOCK", {}, Exception("lock timeout"))
+    with pytest.raises(OperationalError):
+        daily_partitions._lock_for_partition_step(refused, "candles", "daily_partition_cutover")
+    assert any("mode=ACCESS EXCLUSIVE outcome=commit" in m for m in warnings)
+    assert any("outcome=lock_failed" in m for m in warnings)

@@ -14,6 +14,8 @@ Mutation defaults are dry-run. Callers must pass ``dry_run=False`` explicitly.
 import logging
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import date
@@ -32,6 +34,8 @@ from sqlalchemy.exc import DBAPIError
 
 from snapper.data.candle_fence_timing import FenceHold
 from snapper.data.candle_fence_timing import record_fence_granted
+from snapper.data.candle_fence_timing import report_fence_released
+from snapper.data.candle_fence_timing import report_fence_request_failed
 
 MarketDataTable = Literal["ticks", "candles", "trades"]
 
@@ -2460,6 +2464,50 @@ def _execute_transaction(
             connection.execute(text(statement))
 
 
+@contextmanager
+def _partition_step_transaction(connection: Connection) -> Iterator[None]:
+    """Run one partition step's transaction and report its table lock once it has ended.
+
+    The report comes after the transaction block has committed or rolled
+    back, so the commit itself counts as part of the hold.
+
+    Args:
+        connection: Connection running the step.
+
+    Yields:
+        Inside the step's transaction.
+    """
+    try:
+        with connection.begin():
+            yield
+    except BaseException:
+        report_fence_released(connection.info, "rollback")
+        raise
+    report_fence_released(connection.info, "commit")
+
+
+def _lock_for_partition_step(connection: Connection, table: str, path: str) -> None:
+    """Take a partition step's ``ACCESS EXCLUSIVE`` lock and record its wait.
+
+    A request that fails is reported with its wait before the error propagates.
+
+    Args:
+        connection: Connection inside the step's transaction.
+        table: Partitioned table to lock.
+        path: Name of the partition step.
+    """
+    requested_at = time.monotonic()
+    try:
+        connection.execute(text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+    except Exception:
+        report_fence_request_failed(path, table, "ACCESS EXCLUSIVE", requested_at)
+        raise
+    record_fence_granted(
+        connection.info,
+        FenceHold(path, table, "ACCESS EXCLUSIVE", requested_at, time.monotonic()),
+    )
+
+
 def _execute_cutover(
     connection: Connection,
     spec: TableSpec,
@@ -2477,22 +2525,11 @@ def _execute_cutover(
     Returns:
         Verified partitioned topology observed inside the cutover transaction.
     """
-    with connection.begin():
+    with _partition_step_transaction(connection):
         connection.execute(text(_SET_LOCAL_TIME_ZONE_UTC))
         connection.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         connection.execute(text(f"SET LOCAL statement_timeout = '{CUTOVER_STATEMENT_TIMEOUT}'"))
-        requested_at = time.monotonic()
-        connection.execute(text(f"LOCK TABLE {spec.table} IN ACCESS EXCLUSIVE MODE"))
-        record_fence_granted(
-            connection.info,
-            FenceHold(
-                "daily_partition_cutover",
-                spec.table,
-                "ACCESS EXCLUSIVE",
-                requested_at,
-                time.monotonic(),
-            ),
-        )
+        _lock_for_partition_step(connection, spec.table, "daily_partition_cutover")
         _verify_prepared_ordinary_schema(connection, spec, anchor)
         for statement in statements:
             connection.execute(text(statement))
@@ -2531,22 +2568,11 @@ def _execute_ensure(
     Raises:
         DailyPartitionError: If DEFAULT detached or gained a row before the lock.
     """
-    with connection.begin():
+    with _partition_step_transaction(connection):
         connection.execute(text(_SET_LOCAL_TIME_ZONE_UTC))
         connection.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         connection.execute(text(f"SET LOCAL statement_timeout = '{CUTOVER_STATEMENT_TIMEOUT}'"))
-        requested_at = time.monotonic()
-        connection.execute(text(f"LOCK TABLE {spec.table} IN ACCESS EXCLUSIVE MODE"))
-        record_fence_granted(
-            connection.info,
-            FenceHold(
-                "daily_partition_ensure",
-                spec.table,
-                "ACCESS EXCLUSIVE",
-                requested_at,
-                time.monotonic(),
-            ),
-        )
+        _lock_for_partition_step(connection, spec.table, "daily_partition_ensure")
         default_name = f"{spec.table}_default"
         default_ref = next(
             (
@@ -2591,22 +2617,11 @@ def _execute_detach_attempt(
     Raises:
         DailyPartitionError: If the locked attachment or bound has changed.
     """
-    with connection.begin():
+    with _partition_step_transaction(connection):
         connection.execute(text(_SET_LOCAL_TIME_ZONE_UTC))
         connection.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         connection.execute(text(f"SET LOCAL statement_timeout = '{CUTOVER_STATEMENT_TIMEOUT}'"))
-        requested_at = time.monotonic()
-        connection.execute(text(f"LOCK TABLE {spec.table} IN ACCESS EXCLUSIVE MODE"))
-        record_fence_granted(
-            connection.info,
-            FenceHold(
-                "daily_partition_detach",
-                spec.table,
-                "ACCESS EXCLUSIVE",
-                requested_at,
-                time.monotonic(),
-            ),
-        )
+        _lock_for_partition_step(connection, spec.table, "daily_partition_detach")
         observed = next(
             (
                 partition

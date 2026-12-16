@@ -264,6 +264,7 @@ from snapper.data.android_devices import registration_revision
 from snapper.data.archive_symbols import resolve_archive_symbols
 from snapper.data.candle_fence_timing import FenceHold
 from snapper.data.candle_fence_timing import record_fence_granted
+from snapper.data.candle_fence_timing import report_fence_request_failed
 from snapper.data.candle_void_types import CandleRestoreCounts
 from snapper.data.candle_void_types import CandleVersionKey
 from snapper.data.candle_void_types import CandleVersionReading
@@ -15080,21 +15081,25 @@ class SQLAlchemyRepository(Repository):
         )
 
     @staticmethod
-    async def _record_candle_fence(session: AsyncSession, mode: str, requested_at: float) -> None:
-        """Record a granted candle fence so its transaction reports a slow wait or hold.
-
-        The path is the name of the method that took the fence, two frames up:
-        ``_begin_candle_reconciliation_write``'s caller.
+    async def _take_candle_fence(
+        session: AsyncSession, statement: str, mode: str, path: str
+    ) -> None:
+        """Take the candle fence and record its wait, also when the request fails.
 
         Args:
-            session: Session whose transaction holds the fence.
-            mode: Lock mode taken.
-            requested_at: Monotonic time just before the lock was requested.
+            session: Session whose transaction takes the fence.
+            statement: The locking statement.
+            mode: Lock mode it takes.
+            path: Name of the repository method that asked for the fence.
         """
-        path = sys._getframe(2).f_code.co_name
-        connection = await session.connection()
+        requested_at = time.monotonic()
+        try:
+            await session.execute(text(statement))
+        except Exception:
+            report_fence_request_failed(path, "candles", mode, requested_at)
+            raise
         record_fence_granted(
-            connection.info,
+            session.info,
             FenceHold(path, "candles", mode, requested_at, time.monotonic()),
         )
 
@@ -15105,20 +15110,23 @@ class SQLAlchemyRepository(Repository):
         sqlite_write_lock: bool,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> None:
-        """Fence all concurrent candle writers after configuring local lock and planner bounds."""
+        """Fence all concurrent candle writers after configuring local lock and planner bounds.
+
+        The fence's wait and hold are measured under the name of the calling
+        repository method, see :mod:`snapper.data.candle_fence_timing`.
+        """
+        path = sys._getframe(1).f_code.co_name
         if self.dialect_name == "postgresql":
             isolation = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
             if isolation != "read committed":
                 raise ValueError("missing candle insertion requires PostgreSQL READ COMMITTED")
             await session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            requested_at = time.monotonic()
-            await session.execute(text(f"LOCK TABLE public.candles IN {lock_mode} MODE"))
-            await self._record_candle_fence(session, lock_mode, requested_at)
+            await self._take_candle_fence(
+                session, f"LOCK TABLE public.candles IN {lock_mode} MODE", lock_mode, path
+            )
         elif self.dialect_name == "sqlite":
             if sqlite_write_lock:
-                requested_at = time.monotonic()
-                await session.execute(text("BEGIN IMMEDIATE"))
-                await self._record_candle_fence(session, "IMMEDIATE", requested_at)
+                await self._take_candle_fence(session, "BEGIN IMMEDIATE", "IMMEDIATE", path)
         else:
             raise NotImplementedError(
                 "missing candle insertion supports only SQLite and PostgreSQL"
@@ -46093,17 +46101,21 @@ class DatabaseRepository:
             if isolation != "read committed":
                 raise ValueError("the candle restore requires PostgreSQL READ COMMITTED")
             session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            requested_at = time.monotonic()
-            session.execute(text("LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE"))
-            mode = "SHARE ROW EXCLUSIVE"
+            statement, mode = "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", (
+                "SHARE ROW EXCLUSIVE"
+            )
         elif dialect == "sqlite":
-            requested_at = time.monotonic()
-            session.execute(text("BEGIN IMMEDIATE"))
-            mode = "IMMEDIATE"
+            statement, mode = "BEGIN IMMEDIATE", "IMMEDIATE"
         else:
             raise NotImplementedError("the candle restore supports only SQLite and PostgreSQL")
+        requested_at = time.monotonic()
+        try:
+            session.execute(text(statement))
+        except Exception:
+            report_fence_request_failed("candle_restore", "candles", mode, requested_at)
+            raise
         record_fence_granted(
-            session.connection().info,
+            session.info,
             FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
         )
 
