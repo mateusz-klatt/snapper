@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from time import monotonic
 from typing import Any
 from typing import Literal
@@ -438,29 +439,98 @@ class KrakenFuturesOrderFill:
     fee_decimal: str | None = None
 
 
-def _order_fills_materially_equal(
+def _canonical_fill_decimal(value: Decimal) -> str:
+    """Return an order-independent canonical plain decimal string for ``value``."""
+    if value == 0:
+        return "0"
+    plain = format(value, "f")
+    return plain.rstrip("0").rstrip(".") if "." in plain else plain
+
+
+def _merge_fill_number(
+    left_val: float,
+    left_dec: str | None,
+    right_val: float,
+    right_dec: str | None,
+) -> tuple[bool, str | None]:
+    """Compare and merge one numeric fill field across duplicate ``fill_id`` rows.
+
+    When both rows supply exact decimal operands, compare normalized exact
+    ``Decimal`` values so float-alias conflicts fail closed while numerically
+    equivalent representations deduplicate identically in either row order.
+    When only one row supplies exact decimal evidence, retain it if compatible
+    with the other row's float representation.
+    """
+    if left_dec is not None and right_dec is not None:
+        left_d = Decimal(left_dec)
+        right_d = Decimal(right_dec)
+        if left_d != right_d:
+            return False, None
+        merged = left_dec if left_dec == right_dec else _canonical_fill_decimal(left_d)
+        return True, merged
+    if left_val != right_val:
+        return False, None
+    return True, left_dec if left_dec is not None else right_dec
+
+
+def _merge_fill_fee(
     left: KrakenFuturesOrderFill,
     right: KrakenFuturesOrderFill,
-) -> bool:
-    """Return whether two parsed REST fill rows sharing one ``fill_id`` agree on economics."""
-    return (
-        left.price == right.price
-        and left.size == right.size
-        and left.fee_paid == right.fee_paid
-        and left.fee_currency == right.fee_currency
-        and left.liquidity_ind == right.liquidity_ind
+) -> tuple[bool, str | None]:
+    """Compare and merge optional fee evidence across duplicate ``fill_id`` rows."""
+    if left.fee_paid is None and right.fee_paid is None and left.fee_currency == right.fee_currency:
+        return True, None
+    if left.fee_paid is None or right.fee_paid is None or left.fee_currency != right.fee_currency:
+        return False, None
+    return _merge_fill_number(left.fee_paid, left.fee_decimal, right.fee_paid, right.fee_decimal)
+
+
+def _merge_duplicate_order_fill(
+    left: KrakenFuturesOrderFill,
+    right: KrakenFuturesOrderFill,
+) -> KrakenFuturesOrderFill | None:
+    """Merge two REST fill rows sharing one ``fill_id``, or return ``None`` on conflict."""
+    if left.timestamp != right.timestamp or left.liquidity_ind != right.liquidity_ind:
+        return None
+    price_ok, price_decimal = _merge_fill_number(
+        left.price, left.price_decimal, right.price, right.price_decimal
+    )
+    size_ok, size_decimal = _merge_fill_number(
+        left.size, left.size_decimal, right.size, right.size_decimal
+    )
+    fee_ok, fee_decimal = _merge_fill_fee(left, right)
+    if not (price_ok and size_ok and fee_ok):
+        return None
+    return KrakenFuturesOrderFill(
+        fill_id=left.fill_id,
+        order_id=left.order_id,
+        price=left.price,
+        size=left.size,
+        timestamp=left.timestamp,
+        fee_paid=left.fee_paid,
+        fee_currency=left.fee_currency,
+        liquidity_ind=left.liquidity_ind,
+        price_decimal=price_decimal,
+        size_decimal=size_decimal,
+        fee_decimal=fee_decimal,
     )
 
 
-def _parse_futures_fill_time(raw: object) -> datetime:
-    """Parse an ISO-8601 Kraken Futures REST ``fillTime``, falling back to current UTC."""
-    if isinstance(raw, str) and raw.strip():
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            return datetime.now(UTC)
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-    return datetime.now(UTC)
+def _parse_futures_fill_time(raw: object) -> datetime | None:
+    """Parse a timezone-aware ISO-8601 Kraken Futures REST ``fillTime`` into UTC."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or not any(sep in text for sep in ("T", "t", " ")):
+        return None
+    iso_value = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso_value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
 
 
 def _parse_futures_liquidity_ind(raw: object) -> LiquidityIndicator | None:
@@ -2001,9 +2071,11 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         and never smearing whole-order VWAP across a partial fill gap).
 
         Fails closed (returns ``None``) when the fills envelope is malformed, no
-        fills exist for ``order_id``, or any row belonging to ``order_id`` lacks
-        a valid ``fill_id`` or valid positive price/size. Fee-less items keep
-        ``fee_paid=None`` and ``fee_currency=None`` without guessing.
+        fills exist for ``order_id``, any row belonging to ``order_id`` lacks a
+        valid ``fill_id``, valid timezone-aware ``fillTime``, or valid positive
+        price/size, or duplicate ``fill_id`` rows disagree on normalized venue
+        evidence. Fee-less items keep ``fee_paid=None`` and ``fee_currency=None``
+        without guessing.
 
         Args:
             order_id: Exchange order ID whose fills should be returned.
@@ -2033,7 +2105,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         order_id: str,
     ) -> list[KrakenFuturesOrderFill] | None:
         """Validate, deduplicate equivalent copies, fail closed on conflicts, and sort fills."""
-        parsed_rows: list[tuple[datetime, int, KrakenFuturesOrderFill]] = []
+        row_order: list[tuple[datetime, int, str]] = []
         seen_by_id: dict[str, KrakenFuturesOrderFill] = {}
         for idx, entry in enumerate(raw_fills):
             if not isinstance(entry, dict) or entry.get("order_id") != order_id:
@@ -2043,15 +2115,17 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
                 return None
             prior = seen_by_id.get(record.fill_id)
             if prior is not None:
-                if not _order_fills_materially_equal(prior, record):
+                merged = _merge_duplicate_order_fill(prior, record)
+                if merged is None:
                     return None
+                seen_by_id[record.fill_id] = merged
                 continue
             seen_by_id[record.fill_id] = record
-            parsed_rows.append((record.timestamp, idx, record))
-        if not parsed_rows:
+            row_order.append((record.timestamp, idx, record.fill_id))
+        if not row_order:
             return None
-        parsed_rows.sort(key=lambda item: (item[0], item[1]))
-        return [record for _, _, record in parsed_rows]
+        row_order.sort(key=lambda item: (item[0], item[1]))
+        return [seen_by_id[fill_id] for _, _, fill_id in row_order]
 
     @classmethod
     def _parse_order_fill_record(
@@ -2062,6 +2136,9 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         """Validate one raw ``get_fills()`` row for ``order_id`` into a typed fill record."""
         raw_fill_id = fill.get("fill_id")
         if not isinstance(raw_fill_id, str) or not raw_fill_id.strip():
+            return None
+        fill_time = _parse_futures_fill_time(fill.get("fillTime"))
+        if fill_time is None:
             return None
         price_size = cls._parse_fill_price_size(fill)
         if price_size is None:
@@ -2075,7 +2152,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             order_id=order_id,
             price=price,
             size=size,
-            timestamp=_parse_futures_fill_time(fill.get("fillTime")),
+            timestamp=fill_time,
             fee_paid=fee_paid,
             fee_currency=fee_currency,
             liquidity_ind=_parse_futures_liquidity_ind(fill.get("fillType")),

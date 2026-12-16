@@ -9,6 +9,7 @@ import base64
 import json
 import math
 import random
+import sys
 import time
 from abc import ABC
 from abc import abstractmethod
@@ -7425,6 +7426,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return None
 
+    @staticmethod
+    def _native_fills_match_total(
+        fills: list[KrakenFuturesOrderFill],
+        target_total: float,
+        *,
+        prior_booked: float = 0.0,
+    ) -> bool:
+        """Return whether ``prior_booked + sum(fills)`` matches ``target_total``.
+
+        When every fill supplies exact ``size_decimal`` evidence and
+        ``prior_booked == 0.0``, require the exact ``Decimal`` sum to convert to
+        ``target_total`` directly. Otherwise allow only IEEE-754 representational
+        error (``16 * sys.float_info.epsilon`` relative, ``1e-12`` absolute) so a
+        real unit mismatch cannot pass.
+        """
+        exact_sizes = [fill.size_decimal for fill in fills if fill.size_decimal is not None]
+        if prior_booked == 0.0 and len(exact_sizes) == len(fills):
+            exact_sum = sum((Decimal(size) for size in exact_sizes), Decimal(0))
+            return float(exact_sum) == target_total
+        actual = math.fsum((prior_booked, *(fill.size for fill in fills)))
+        return math.isclose(
+            actual,
+            target_total,
+            rel_tol=16 * sys.float_info.epsilon,
+            abs_tol=1e-12,
+        )
+
     def _select_native_unmatched_fills(
         self,
         exchange_name: OrderExchange,
@@ -7434,8 +7462,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         target_filled: float,
     ) -> list[KrakenFuturesOrderFill] | None:
         """Return exact unmatched venue fills only when whole-order and gap coverage are proven."""
-        covered_qty = math.fsum(fill.size for fill in venue_fills)
-        if not math.isclose(covered_qty, target_filled, rel_tol=1e-6, abs_tol=1e-12):
+        if not self._native_fills_match_total(venue_fills, target_filled):
+            covered_qty = math.fsum(fill.size for fill in venue_fills)
             logger.warning(
                 f"[{exchange_name}] Native held-cancel fills page for {exchange_oid} covers "
                 f"{covered_qty} vs proven terminal total {target_filled}; keeping cancel held"
@@ -7444,11 +7472,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         unmatched = [
             fill for fill in venue_fills if not self._has_published_exec_id(fill.fill_id, pending)
         ]
-        needed_gap = target_filled - pending.last_seen_cum_qty
-        unmatched_qty = math.fsum(fill.size for fill in unmatched)
-        if not unmatched or not math.isclose(
-            unmatched_qty, needed_gap, rel_tol=1e-6, abs_tol=1e-12
+        if not unmatched or not self._native_fills_match_total(
+            unmatched,
+            target_filled,
+            prior_booked=pending.last_seen_cum_qty,
         ):
+            needed_gap = target_filled - pending.last_seen_cum_qty
+            unmatched_qty = math.fsum(fill.size for fill in unmatched)
             logger.warning(
                 f"[{exchange_name}] Native held-cancel unmatched fills for {exchange_oid} sum to "
                 f"{unmatched_qty} vs missing gap {needed_gap}; refusing ambiguous fill replay"

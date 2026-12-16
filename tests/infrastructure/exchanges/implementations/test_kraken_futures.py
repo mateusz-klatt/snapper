@@ -8086,7 +8086,7 @@ class TestConvertSdkOrderFillProvenance:
                         "fill_id": "fill-1",
                         "price": 100.0,
                         "size": 0.25,
-                        "fillTime": "2026-12-16T17:01:00",
+                        "fillTime": "2026-12-16T18:01:00+01:00",
                         "fillType": "maker",
                     },
                     {
@@ -8094,7 +8094,7 @@ class TestConvertSdkOrderFillProvenance:
                         "fill_id": "fill-1",
                         "price": "100.0",
                         "size": "0.25",
-                        "fillTime": "2026-12-16T17:01:00Z",
+                        "fillTime": "2026-12-16T17:01:00.000Z",
                         "fillType": "maker",
                     },
                     {
@@ -8102,7 +8102,7 @@ class TestConvertSdkOrderFillProvenance:
                         "fill_id": "fill-3",
                         "price": 210.0,
                         "size": 0.25,
-                        "fillTime": "not-an-iso-timestamp",
+                        "fillTime": "2026-12-16T17:03:00Z",
                         "fillType": "liquidation",
                         "fee_paid": 0.001,
                         "fee_currency": "BTC",
@@ -8116,8 +8116,10 @@ class TestConvertSdkOrderFillProvenance:
         assert fills[0].fee_paid is None
         assert fills[0].fee_currency is None
         assert fills[0].fee_decimal is None
+        assert fills[0].price_decimal == "100.0"
+        assert fills[0].size_decimal == "0.25"
         assert fills[0].liquidity_ind == "m"
-        assert fills[0].timestamp.tzinfo is UTC
+        assert fills[0].timestamp == datetime(2026, 12, 16, 17, 1, 0, tzinfo=UTC)
         assert fills[1].price == pytest.approx(200.5)
         assert fills[1].size == pytest.approx(0.5)
         assert fills[1].price_decimal == "200.5"
@@ -8133,9 +8135,83 @@ class TestConvertSdkOrderFillProvenance:
         bad_payloads: tuple[dict[str, object], ...] = (
             {"fills": "not-a-list"},
             {"fills": []},
-            {"fills": [{"order_id": "ord-1", "price": 100.0, "size": 0.5}]},
-            {"fills": [{"order_id": "ord-1", "fill_id": "  ", "price": 100.0, "size": 0.5}]},
-            {"fills": [{"order_id": "ord-1", "fill_id": "f-bad", "price": "nan", "size": 0.5}]},
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "  ",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-bad",
+                        "price": "nan",
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    }
+                ]
+            },
+            {"fills": [{"order_id": "ord-1", "fill_id": "f-no-time", "price": 100.0, "size": 0.5}]},
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-int-time",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": 1797440400000,
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-date-only",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-bad-iso",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "not-a-timestamp T",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-naive-time",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:01:00",
+                    }
+                ]
+            },
             {
                 "fills": [
                     {
@@ -8145,6 +8221,7 @@ class TestConvertSdkOrderFillProvenance:
                         "size": 0.5,
                         "fee_paid": 0.1,
                         "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
                     },
                     {
                         "order_id": "ord-1",
@@ -8153,6 +8230,7 @@ class TestConvertSdkOrderFillProvenance:
                         "size": 0.5,
                         "fee_paid": 0.001,
                         "fee_currency": "BTC",
+                        "fillTime": "2026-12-16T17:00:00Z",
                     },
                 ]
             },
@@ -8165,6 +8243,7 @@ class TestConvertSdkOrderFillProvenance:
                         "size": 0.5,
                         "fee_paid": 0.001,
                         "fee_currency": "BTC",
+                        "fillTime": "2026-12-16T17:00:00Z",
                     },
                     {
                         "order_id": "ord-1",
@@ -8173,6 +8252,159 @@ class TestConvertSdkOrderFillProvenance:
                         "size": 0.5,
                         "fee_paid": 0.1,
                         "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000001",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000002",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000002",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000001",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-time-diff",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.10",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-time-diff",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.10",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:01Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-float-conflict",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-float-conflict",
+                        "price": 101.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-present-vs-none",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-present-vs-none",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": None,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-conflict-float",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": "0.1",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-conflict-float",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.2,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-one-sided-fee",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-one-sided-fee",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
                     },
                 ]
             },
@@ -8180,6 +8412,75 @@ class TestConvertSdkOrderFillProvenance:
         for bad_payload in bad_payloads:
             auth_client._trade_client.get_fills = MagicMock(return_value=bad_payload)
             assert await auth_client.get_order_fills("ord-1") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reversed_order", [False, True], ids=["forward", "reversed"])
+    async def test_get_order_fills_merges_equivalent_decimals_and_timestamps_order_independently(
+        self, auth_client: KrakenFuturesExchangeClient, reversed_order: bool
+    ) -> None:
+        """Merge compatible duplicate fill_id rows identically regardless of row order.
+
+        Given: Two duplicate fill_id rows with numerically equivalent Decimal strings (trailing
+            zeros and zero forms), one exact/float compatible field pair, and timezone-equivalent
+            fillTime values,
+        When: auth_client.get_order_fills("ord-1") parses both row orders,
+        Then: Both row orders yield identical canonical exact decimal strings and UTC timestamps.
+        """
+        assert auth_client._trade_client is not None
+        row_a = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-1",
+            "price": "100.00",
+            "size": "0.50",
+            "fee_paid": "0.10",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T17:01:00Z",
+            "fillType": "maker",
+        }
+        row_b = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-1",
+            "price": "100",
+            "size": 0.5,
+            "fee_paid": "0.1",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T18:01:00+01:00",
+            "fillType": "maker",
+        }
+        zero_a = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-zero",
+            "price": 200,
+            "size": "1",
+            "fee_paid": "0.00",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T17:02:00Z",
+        }
+        zero_b = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-zero",
+            "price": "200",
+            "size": "1",
+            "fee_paid": "0",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T17:02:00.000z",
+        }
+        rows = [row_b, row_a, zero_b, zero_a] if reversed_order else [row_a, row_b, zero_a, zero_b]
+        auth_client._trade_client.get_fills = MagicMock(return_value={"fills": rows})
+
+        fills = await auth_client.get_order_fills("ord-1")
+        assert fills is not None
+        assert len(fills) == 2
+        assert fills[0].fill_id == "fill-eq-1"
+        assert fills[0].price_decimal == "100"
+        assert fills[0].size_decimal == "0.50"
+        assert fills[0].fee_decimal == "0.1"
+        assert fills[0].timestamp == datetime(2026, 12, 16, 17, 1, 0, tzinfo=UTC)
+        assert fills[1].fill_id == "fill-eq-zero"
+        assert fills[1].price_decimal == "200"
+        assert fills[1].size_decimal == "1"
+        assert fills[1].fee_decimal == "0"
+        assert fills[1].timestamp == datetime(2026, 12, 16, 17, 2, 0, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
