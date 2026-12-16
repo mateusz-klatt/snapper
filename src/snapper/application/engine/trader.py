@@ -7215,6 +7215,67 @@ class TraderCoordinator(RegisterableProcess):
             policy = await resolve_live_signal_policy(self.repository, signal)
         await self._execute_routed_signal(signal, context, policy)
 
+    async def _paper_order_still_open(self, client_order_id: str, wallet_public_id: str) -> bool:
+        """Return whether stored evidence shows a paper order still working.
+
+        The order row decides when there is one. The paper venue logs that row on
+        a best-effort basis, so an accepted order can lack it. Such an order counts
+        as open until a fill or a terminal event is stored. An order with neither a
+        row nor an acceptance never reached the venue.
+
+        Args:
+            client_order_id: The pending order's client id.
+            wallet_public_id: The engine's wallet, or an empty string for none.
+
+        Returns:
+            True when the order is open, partially filled or accepted without an outcome.
+        """
+        repository = cast(SQLAlchemyRepository, self.repository)
+        now = datetime.now(UTC)
+        active = await repository.get_active_orders_for_recovery(
+            exchange=None, as_of=now, wallet_public_id=wallet_public_id
+        )
+        if any(order["client_order_id"] == client_order_id for order in active):
+            return True
+        if await repository.get_order_identity_for_client_order_id(client_order_id, now):
+            return False
+        events = await repository.get_order_lifecycle_events([client_order_id])
+        observed = {event["event_type"] for event in events}
+        return "order_accepted" in observed and observed.isdisjoint(
+            {"fill_observed", "order_terminal"}
+        )
+
+    async def _hold_guard_of_open_paper_order(self, engine: TradingEngineService) -> None:
+        """Keep the in-flight guard of a paper order for as long as the order is open.
+
+        The engine clears a guard after ``IN_FLIGHT_TIMEOUT`` without asking
+        whether the order still works, so the next target would repeat an accepted
+        order whose fill is late or lost. An order that is still open gets a fresh
+        timeout window instead, and the engine refuses the signal. Any other order
+        lets the guard expire as before. A failed read raises, and the caller
+        refuses the signal with the guard in place.
+
+        The read does not wait for the timeout, because the timeout could
+        otherwise elapse between this check and the engine's own. The pending
+        order is compared again after the read, because a fill or a cancellation
+        that arrives meanwhile has already released the engine.
+
+        Args:
+            engine: The paper engine that is about to size a signal.
+        """
+        client_order_id = engine.pending_client_order_id
+        if client_order_id is None:
+            return
+        if not await self._paper_order_still_open(client_order_id, engine.wallet_public_id or ""):
+            return
+        if engine.pending_client_order_id != client_order_id:
+            return
+        engine.rearm_pending_intent(client_order_id)
+        logger.warning(
+            f"ZMQTrader: paper order {client_order_id} for {engine.instrument} is still open, "
+            f"refusing new orders until it is filled or cancelled"
+        )
+
     async def _execute_routed_signal(
         self,
         signal: SignalData,
@@ -7253,6 +7314,8 @@ class TraderCoordinator(RegisterableProcess):
                 return
             options["policy"] = policy
             options["prepared"] = prepared
+        else:
+            await self._hold_guard_of_open_paper_order(engine)
         self.last_signal_time[context.engine_key] = time.time()
         strategy_name = signal.strategy_name or "unknown"
         logger.info(
