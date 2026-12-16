@@ -83,6 +83,7 @@ def _build_summary() -> RetentionRunSummary:
                 error="synthetic boom",
             ),
         ],
+        wallet_observations={"ran": True, "purged_rows": 7, "error": None},
     )
 
 
