@@ -104,6 +104,9 @@ _DEFAULT_POLYGON_CACHE_ROOT = "data/polygon/cache"
 _MARKET_TOPIC_PREFIX = "market."
 """Prefix for market data topics consumed by strategies."""
 
+_FEED_HEARTBEAT_PREFIX = "system.heartbeats.feed."
+"""Prefix for feed heartbeats that require exact subscription validation."""
+
 
 def _native_to_polygon_crypto_ticker(native_symbol: str) -> str | None:
     """Derive the Polygon REST crypto ticker for a native ``BASE-QUOTE`` symbol.
@@ -757,13 +760,19 @@ class BaseStrategy(ABC):
         await asyncio.sleep(0)
 
     def _handle_system_heartbeat(self, topic_str: str, payload_str: str) -> None:
-        """Handle feed heartbeat system message.
+        """Credit subscriber activity and continuity after accepting a feed heartbeat.
 
         Args:
             topic_str: The ZMQ topic string.
             payload_str: The JSON payload string.
         """
-        self._system_router.handle_system_heartbeat(topic_str, payload_str)
+        heartbeat = self._system_router.handle_system_heartbeat(topic_str, payload_str)
+        if heartbeat is None:
+            return
+        self.last_data_timestamp = time.time()
+        self._gap_detector.check(
+            topic_str, heartbeat.session_id, heartbeat.sequence_id, wallet_public_id=""
+        )
 
     def _handle_symbol_aliases_update(self) -> None:
         """Handle symbol_aliases system message by refreshing cache."""
@@ -797,7 +806,7 @@ class BaseStrategy(ABC):
         elif topic_str == "system.settings":
             envelope = SettingChangedData.from_json(payload_str)
             self._handle_settings_update(envelope)
-        elif topic_str.startswith("system.heartbeats.feed."):
+        elif topic_str.startswith(_FEED_HEARTBEAT_PREFIX):
             self._handle_system_heartbeat(topic_str, payload_str)
         elif topic_str == "system.replay.start":
             await self._handle_replay_start(payload_str)
@@ -863,7 +872,8 @@ class BaseStrategy(ABC):
                     continue
                 topic_str, payload = frame
                 payload_str = payload.decode()
-                self.last_data_timestamp = time.time()
+                if not topic_str.startswith(_FEED_HEARTBEAT_PREFIX):
+                    self.last_data_timestamp = time.time()
                 await self._handle_bus_frame(topic_str, payload_str)
         except asyncio.CancelledError:
             logger.info(f"Strategy {self.name}: Listen loop cancelled")
@@ -892,6 +902,9 @@ class BaseStrategy(ABC):
         restores the pre-frame value so a replay frame never sticks to
         the long-lived listener task (detached tasks keep their copy).
 
+        Feed heartbeats go through exact topic and component validation before
+        they count as subscriber activity or reach the gap detector.
+
         Args:
             topic_str: The decoded frame topic.
             payload_str: The decoded frame payload JSON.
@@ -900,7 +913,8 @@ class BaseStrategy(ABC):
         provenance_token = snapshot_frame_provenance()
         try:
             try:
-                self._check_gap_parsed(topic_str, payload_str)
+                if not topic_str.startswith(_FEED_HEARTBEAT_PREFIX):
+                    self._check_gap_parsed(topic_str, payload_str)
                 if topic_str.startswith("system."):
                     await self._handle_system_message(topic_str, payload_str)
                     return

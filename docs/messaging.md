@@ -154,7 +154,9 @@ Heartbeat `component` values use dot notation matching the topic path after
 `strategy.rsi_btc_1h`, `feed.kraken`, `feed.paper.kraken`, `marketdata.kraken`,
 `ai_delegate.global`, `host.disk`.
 
-A strategy heartbeat's `lag_ms` measures time since its last subscriber frame.
+A strategy heartbeat's `lag_ms` measures time since its last subscriber activity.
+Feed heartbeats count toward this age and sequence tracking only when
+their full topic and component match a configured feed.
 `meta.expected_feeds` lists the publisher keys derived from the strategy's inputs,
 such as `kraken` and `paper.kraken`. Each matches one exact feed heartbeat
 topic. A key absent from `meta.feed_health` has not been observed during the

@@ -1324,6 +1324,56 @@ def _feed_heartbeat(component: str, *, lag_ms: int = 0) -> HeartbeatData:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publisher", "component", "accepted"),
+    [
+        ("kraken_equities", "feed.kraken_equities", False),
+        ("kraken_futures", "feed.kraken_futures", False),
+        ("kraken", "feed.kraken_equities", False),
+        ("kraken", "feed.kraken", True),
+    ],
+)
+async def test_listen_loop_credits_only_accepted_feed_heartbeats(
+    publisher: str, component: str, accepted: bool
+) -> None:
+    """Keep strategy bus age and sequence tracking scoped to accepted feeds.
+
+    Given: A strategy with an old bus activity timestamp and one Kraken input,
+    When: The subscriber delivers a feed heartbeat,
+    Then: Only the exact configured feed advances the clock and gap tracker.
+    """
+    strategy = FakeStrategy(_strategy_config())
+    strategy._running = True
+    strategy.last_data_timestamp = 980.0
+    topic = f"system.heartbeats.feed.{publisher}"
+    frame = _feed_heartbeat(component)
+
+    async def receive() -> tuple[str, bytes]:
+        """Deliver the only frame and let the listener finish."""
+        strategy._running = False
+        return topic, frame.publish_to(topic)
+
+    strategy.subscriber = MagicMock(
+        spec=ValidatedSubscriber, recv_multipart=AsyncMock(side_effect=receive)
+    )
+
+    with (
+        patch("snapper.strategies.base.time.time", return_value=1000.0),
+        patch.object(strategy._gap_detector, "check") as check,
+    ):
+        await strategy._listen_loop()
+
+    if accepted:
+        assert strategy.last_data_timestamp == 1000.0
+        check.assert_called_once_with(
+            topic, frame.session_id, frame.sequence_id, wallet_public_id=""
+        )
+    else:
+        assert strategy.last_data_timestamp == 980.0
+        check.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_strategy_health_tracks_expected_publishers_by_exact_topic() -> None:
     """Keep prefix collisions out and identify a configured publisher with no receipt."""
     first = "market.kraken.BTC-USD.candles.1h"
