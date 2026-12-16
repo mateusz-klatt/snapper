@@ -1108,12 +1108,18 @@ class SubscriptionHealthTracker:
         Args:
             entry: Confirmed entry to evaluate.
 
+        An entry awaiting its reconnect replay keeps the long threshold. The
+        replay owns its re-subscribe, and early recovery would send a second
+        one and start an ACK clock beside it; the long threshold still
+        recovers a stream whose replay was lost.
+
         Returns:
             The stale threshold for early-recovered symbols, else the
             stale threshold times the dark-recovery multiplier.
         """
         if (
-            entry.active_minute_mask.bit_count() >= _FAST_DARK_MIN_ACTIVE_MINUTES
+            not entry.awaiting_replay
+            and entry.active_minute_mask.bit_count() >= _FAST_DARK_MIN_ACTIVE_MINUTES
             and entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset())
         ):
             return self.data_stale_threshold_s
