@@ -76,6 +76,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Collection
+from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -544,6 +545,7 @@ from snapper.data.repository_types import PositionCycleScopeRow
 from snapper.data.repository_types import PositionDisplayFactRow
 from snapper.data.repository_types import PositionProjectionUpsertRow
 from snapper.data.repository_types import PositionRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ScopeGrantRow
 from snapper.data.repository_types import SettingRow
 from snapper.data.repository_types import ShadowCandleUpsertRow
@@ -1770,6 +1772,35 @@ def synthesis_inputs_sha256(versions: Sequence[CandleVersionRow]) -> str:
             document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def repair_source_versions(
+    rows: Iterable[Mapping[str, object]],
+) -> frozenset[RepairSourceVersion]:
+    """Return the identity and payload of each 1m version a repair reads or rechecks.
+
+    Accepts both reader rows and stored versions, which share these fields.
+
+    Args:
+        rows: Current 1m versions of one window.
+
+    Returns:
+        One comparable entry per version.
+    """
+    return frozenset(
+        RepairSourceVersion(
+            open_at=cast(datetime, row["open_at"]),
+            public_id=str(row["public_id"]),
+            timestamp=cast(datetime, row["timestamp"]),
+            source=str(row["source"]),
+            complete=bool(row["complete"]),
+            payload=tuple(
+                cast(float | int | None, row[name])
+                for name in ("open", "high", "low", "close", "volume", "vwap", "trades")
+            ),
+        )
+        for row in rows
+    )
 
 
 def synthesized_observation_loss(current: CandleVersionRow, row: CandleUpsertRow) -> str | None:
@@ -5688,6 +5719,17 @@ class Repository(ABC):
         closed-only anomalies and identical business values are left unchanged.
         The owned commit is the durable acknowledgement; failures and uncertain
         acknowledgements propagate and never publish historical market events.
+        """
+        ...
+
+    @abstractmethod
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Commit one repaired bar only if its 1m sources are unchanged under the writer fence.
+
+        Returns False, writing nothing, when a source minute was added, removed
+        or revised after the repair read it.
         """
         ...
 
@@ -15334,6 +15376,38 @@ class SQLAlchemyRepository(Repository):
                 changed += await self._upsert_historical_synthesized_row(session, row)
             await session.commit()
             return changed
+
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Commit one repaired bar only if its source minutes are still the ones it was built from.
+
+        The current 1m versions of the window are read again under the same
+        writer fence as the write. If a minute was added, removed or revised
+        after the repair read them, nothing is written, so an older derivation
+        can never replace a bar rebuilt from the newer grid.
+
+        Args:
+            row: One complete synthesized higher-timeframe candidate.
+            sources: The 1m versions the candidate was derived from.
+
+        Returns:
+            False when the sources changed and nothing was written; True after
+            an acknowledged commit, including a guarded no-op.
+        """
+        (normalized,) = self._normalize_reconciled_candle_rows(
+            [row], "synthesized", allow_unknown_statistics=True
+        )
+        key = self._candle_natural_key(normalized)
+        async with self.session() as session:
+            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            inputs = await self._synthesized_rebuild_inputs(session, [key])
+            if repair_source_versions(inputs[key]) != sources:
+                await session.rollback()
+                return False
+            await self._upsert_historical_synthesized_row(session, normalized)
+            await session.commit()
+            return True
 
     @staticmethod
     async def _upsert_historical_synthesized_row(

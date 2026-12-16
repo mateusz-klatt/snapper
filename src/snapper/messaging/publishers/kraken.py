@@ -60,6 +60,7 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
@@ -83,6 +84,7 @@ from snapper.messaging.publishers.base import _WRITER_RECONNECT_INITIAL_BACKOFF_
 from snapper.messaging.publishers.base import MarketDataPublisherService
 from snapper.messaging.publishers.base import VenueFeedHealth
 from snapper.messaging.publishers.base import _CandleRepairKey
+from snapper.messaging.publishers.base import _commit_historical_rows
 from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
@@ -1237,17 +1239,24 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 f"backoff_s={self._candle_writer_backoff_s}"
             )
 
-    async def _persist_historical_candle_rows(self, rows: list[CandleUpsertRow]) -> None:
+    async def _persist_historical_candle_rows(
+        self, rows: list[CandleUpsertRow], *, sources: frozenset[RepairSourceVersion] | None = None
+    ) -> bool:
         """Serialize quiet synthesized commits without touching current-window identity.
 
         Args:
             rows: Full historically derived synthesized candidate rows.
+            sources: For one repaired row, the 1m versions it was derived from.
+
+        Returns:
+            False only when a repaired row's sources changed and nothing was written.
         """
         async with self._candle_identity_gate:
             self._drop_identity_snapshots(rows)
             prepared = self._bind_pending_candle_identities(rows)
-            await self._require_repository().upsert_historical_synthesized_candles(prepared)
+            committed = await _commit_historical_rows(self._require_repository(), prepared, sources)
             await self._retire_acknowledged_candle_identities(prepared)
+            return committed
 
     async def _retire_acknowledged_candle_identities(self, rows: list[CandleUpsertRow]) -> None:
         """Retire only affected reservations whose acknowledged stored UUID is proven.

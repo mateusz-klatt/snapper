@@ -1,6 +1,8 @@
 """Bounded startup/outage reconciliation preserves data and live-event boundaries."""
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC
@@ -34,9 +36,11 @@ from snapper.data.models import Candle
 from snapper.data.models import ProcessRun
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import repair_source_versions
 from snapper.data.repository import where_current_revision
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
@@ -94,6 +98,29 @@ def _row(minute: int) -> CandleRow:
         "session_id": "fixture",
         "sequence_id": minute,
     }
+
+
+def _sourced(derive: AsyncMock) -> AsyncMock:
+    """Wrap a candle-only derivation mock so it also reports no source versions."""
+
+    async def _with_sources(
+        *args: object,
+    ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
+        """Forward to the candle mock and pair its result with empty sources."""
+        return await derive(*args), frozenset()
+
+    return AsyncMock(side_effect=_with_sources)
+
+
+def _committing(write: Callable[[list[CandleUpsertRow]], Awaitable[int]]) -> AsyncMock:
+    """Adapt a row-list write double to the source-checked single-row commit."""
+
+    async def _commit(row: CandleUpsertRow, _sources: frozenset[RepairSourceVersion]) -> bool:
+        """Run the write double on the one row and report unchanged sources."""
+        await write([row])
+        return True
+
+    return AsyncMock(side_effect=_commit)
 
 
 class _Fixture:
@@ -831,7 +858,7 @@ async def test_attempt_that_read_a_corrected_minute_cannot_clear_its_revised_rep
     key = _CandleRepairKey("BTC-USD", "5m", START)
     minutes = frozenset(START.replace(minute=i) for i in range(25, 30))
     publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
-    publisher._derive_repaired_synthesized_candle = AsyncMock(return_value=_candle())
+    publisher._derive_repair_with_sources = _sourced(AsyncMock(return_value=_candle()))
     repository = MagicMock(spec=Repository)
     original = publisher._pending_candle_repairs[key]
 
@@ -841,7 +868,7 @@ async def test_attempt_that_read_a_corrected_minute_cannot_clear_its_revised_rep
         )
         return len(rows)
 
-    repository.upsert_historical_synthesized_candles = AsyncMock(side_effect=commit)
+    repository.commit_repaired_synthesized_candle = _committing(commit)
     publisher.repository = repository
     await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     if revised:
@@ -868,7 +895,7 @@ async def test_historical_repair_commits_without_publishing_and_waits_for_ack() 
     minutes = frozenset(START.replace(minute=i) for i in range(25, 30))
     publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
     publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes)
-    publisher._derive_repaired_synthesized_candle = AsyncMock(return_value=_candle())
+    publisher._derive_repair_with_sources = _sourced(AsyncMock(return_value=_candle()))
     repository = MagicMock(spec=Repository)
     entered, acknowledged = asyncio.Event(), asyncio.Event()
 
@@ -877,7 +904,7 @@ async def test_historical_repair_commits_without_publishing_and_waits_for_ack() 
         await acknowledged.wait()
         return len(rows)
 
-    repository.upsert_historical_synthesized_candles = AsyncMock(side_effect=commit)
+    repository.commit_repaired_synthesized_candle = _committing(commit)
     publisher.repository = repository
     task = asyncio.create_task(publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN))
     await entered.wait()
@@ -888,7 +915,7 @@ async def test_historical_repair_commits_without_publishing_and_waits_for_ack() 
     acknowledged.set()
     await task
     assert key not in publisher._pending_candle_repairs
-    row = repository.upsert_historical_synthesized_candles.call_args.args[0][0]
+    row = repository.commit_repaired_synthesized_candle.call_args.args[0]
     assert row["source"] == "synthesized"
     assert row["complete"] is True
     assert row["session_id"] == publisher._tracker.session_id
@@ -911,7 +938,7 @@ async def test_historical_commit_keeps_pending_on_uncertainty_or_new_generation(
     key = _CandleRepairKey("BTC-USD", "5m", START)
     minutes = frozenset(START.replace(minute=i) for i in range(25, 30))
     publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
-    publisher._derive_repaired_synthesized_candle = AsyncMock(return_value=_candle())
+    publisher._derive_repair_with_sources = _sourced(AsyncMock(return_value=_candle()))
     repository = MagicMock(spec=Repository)
 
     async def commit(rows: list[CandleUpsertRow]) -> int:
@@ -928,7 +955,7 @@ async def test_historical_commit_keeps_pending_on_uncertainty_or_new_generation(
             publisher._pending_candle_repairs[key].required_sequence = 123
         return 0
 
-    repository.upsert_historical_synthesized_candles = AsyncMock(side_effect=commit)
+    repository.commit_repaired_synthesized_candle = _committing(commit)
     publisher.repository = repository
     if fault == "cancel":
         with pytest.raises(asyncio.CancelledError):
@@ -956,9 +983,9 @@ async def test_historical_commit_refuses_excluded_or_unresolved_identity(
     publisher.repository = MagicMock(spec=Repository)
     with patch.object(publisher, "_should_persist_row", return_value=policy_allowed):
         assert not await publisher._commit_historical_candle_repair(
-            _candle(), ExchangeEnum.KRAKEN, "5m"
+            _candle(), ExchangeEnum.KRAKEN, "5m", frozenset()
         )
-    publisher.repository.upsert_historical_synthesized_candles.assert_not_called()
+    publisher.repository.commit_repaired_synthesized_candle.assert_not_called()
 
 
 def test_default_acquisition_clock_is_actual_aware_utc() -> None:
@@ -1259,16 +1286,18 @@ async def test_historical_commit_does_not_consume_live_topic_sequences(
     topic = publisher._build_data_topic("BTC-USD", "candles", timeframe="5m")
     assert publisher._tracker.next_sequence(topic) == 1
     if outcome == "failed":
-        repository.upsert_historical_synthesized_candles = AsyncMock(
+        repository.commit_repaired_synthesized_candle = AsyncMock(
             side_effect=ConnectionError("historical transaction failed")
         )
         with pytest.raises(ConnectionError):
-            await publisher._commit_historical_candle_repair(_candle(), ExchangeEnum.KRAKEN, "5m")
+            await publisher._commit_historical_candle_repair(
+                _candle(), ExchangeEnum.KRAKEN, "5m", frozenset()
+            )
     else:
-        repository.upsert_historical_synthesized_candles = AsyncMock(return_value=outcome)
+        repository.commit_repaired_synthesized_candle = AsyncMock(return_value=bool(outcome))
         assert await publisher._commit_historical_candle_repair(
-            _candle(), ExchangeEnum.KRAKEN, "5m"
-        )
+            _candle(), ExchangeEnum.KRAKEN, "5m", frozenset()
+        ) is bool(outcome)
     assert publisher._tracker.next_sequence(topic) == 2
 
 
@@ -1298,21 +1327,19 @@ async def test_historical_commit_preserves_live_identity_and_event_sequence(
             native.pop("public_id")
             await repository.upsert_candles([cast(CandleUpsertRow, native)])
         cache_before = dict(publisher._candle_id_cache)
-        guarded = repository.upsert_historical_synthesized_candles
-        with patch.object(
-            repository, "upsert_historical_synthesized_candles", wraps=guarded
-        ) as write:
+        guarded = repository.commit_repaired_synthesized_candle
+        with patch.object(repository, "commit_repaired_synthesized_candle", wraps=guarded) as write:
             if outcome == "failed":
                 write.side_effect = ConnectionError("historical transaction failed")
                 with pytest.raises(ConnectionError):
                     await publisher._commit_historical_candle_repair(
-                        _candle(), ExchangeEnum.KRAKEN, "5m"
+                        _candle(), ExchangeEnum.KRAKEN, "5m", frozenset()
                     )
             else:
                 assert await publisher._commit_historical_candle_repair(
-                    _candle(), ExchangeEnum.KRAKEN, "5m"
+                    _candle(), ExchangeEnum.KRAKEN, "5m", frozenset()
                 )
-            historical_row = write.call_args.args[0][0]
+            historical_row = write.call_args.args[0]
         assert publisher._candle_id_cache == cache_before
         assert "public_id" not in historical_row
         assert historical_row["session_id"] == publisher._tracker.session_id
@@ -1381,7 +1408,7 @@ async def test_historical_reread_refuses_changed_business_fields_and_keeps_pendi
     publisher._publish_message = AsyncMock()
     await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert key in publisher._pending_candle_repairs
-    repository.upsert_historical_synthesized_candles.assert_not_awaited()
+    repository.commit_repaired_synthesized_candle.assert_not_awaited()
     publisher._publish_message.assert_not_awaited()
     assert publisher._candle_write_queue.empty()
 
@@ -2260,7 +2287,7 @@ async def test_reconciliation_writes_drop_their_window_snapshot_first(
     repository.correct_false_zero_candles = AsyncMock(side_effect=_correct)
     repository.upsert_historical_synthesized_candles = AsyncMock(side_effect=_write)
     repository.get_canonical_candle_public_id = AsyncMock(return_value=None)
-    call = {
+    call: Callable[[list[CandleUpsertRow]], Awaitable[object]] = {
         "insert": publisher._insert_catchup_candle_rows,
         "correct": publisher._correct_catchup_candle_rows,
         "historical": publisher._persist_historical_candle_rows,
@@ -3991,7 +4018,7 @@ def _live_hour_publisher(
         ]
 
     repository = MagicMock(spec=Repository)
-    repository.upsert_historical_synthesized_candles = AsyncMock(return_value=1)
+    repository.commit_repaired_synthesized_candle = AsyncMock(return_value=True)
     repository.get_candles = AsyncMock(side_effect=read)
     publisher.repository = repository
     return publisher, send
@@ -4064,7 +4091,7 @@ def _mock_mixed_hour(publisher: KrakenMarketDataPublisher, failure: str) -> None
     async def read(_symbol: str, timeframe: str, *_args: object, **_kw: object) -> list[CandleRow]:
         if timeframe == "1m":
             return [grid[i] for i in sorted(grid)]
-        written = repository.upsert_historical_synthesized_candles.await_args.args[0][0]
+        written = repository.commit_repaired_synthesized_candle.await_args.args[0]
         hour = _stored_hour()
         hour.update({"close": written["close"], "trades": written["trades"]})
         return [hour]
@@ -4565,7 +4592,7 @@ async def test_recoveries_try_all_ready_windows_before_recycling_failed_ones(
                 return None
             return replace(_hour_minute(0), symbol=key.symbol, interval=3600)
 
-        publisher._derive_repaired_synthesized_candle = AsyncMock(side_effect=derive)
+        publisher._derive_repair_with_sources = _sourced(AsyncMock(side_effect=derive))
         publisher._schedule_voided_candle_recoveries(keys)
         publisher._schedule_seeded_incomplete_candle_repair_key(
             ordinary,
@@ -4774,7 +4801,7 @@ async def test_hour_voided_by_reconnects_is_announced_once_after_it_settles() ->
     )
     assert (message.vwap, message.trades) == (None, 3)
     repository = cast(MagicMock, publisher.repository)
-    written = repository.upsert_historical_synthesized_candles.await_args_list[0].args[0][0]
+    written = repository.commit_repaired_synthesized_candle.await_args_list[0].args[0]
     assert (written["open"], written["high"], written["low"]) == (100.0, 160.0, 99.0)
     assert (written["close"], written["volume"], written["trades"]) == (159.5, 60.0, 180)
     assert publisher._candle_write_queue.empty()
@@ -4802,6 +4829,60 @@ async def test_failed_send_keeps_the_recovery_pending_until_it_succeeds() -> Non
     assert send.await_count == 2
     assert HOUR_KEY not in publisher._pending_candle_repairs
     assert HOUR_KEY not in publisher._voided_candle_windows
+
+
+@pytest.mark.asyncio
+async def test_repair_built_from_a_superseded_grid_rederives_before_it_is_announced() -> None:
+    """A commit that finds a changed source minute writes nothing and announces nothing.
+
+    Given: A voided hour whose repair derives from its 60 stored minutes.
+    When: The last minute is revised before the first commit, so the commit
+        reports changed sources, and the next round runs.
+    Then: The first round sends nothing and keeps the repair pending; the next
+        round derives from the revised grid, commits once and announces once.
+    """
+    publisher, send = _live_hour_publisher()
+    repository = cast(MagicMock, publisher.repository)
+    grid = [_hour_row(i) for i in range(60)]
+    revised = dict(grid[59]) | {"close": 158.0, "timestamp": NOW + timedelta(minutes=1)}
+    original_sources = repair_source_versions(grid)
+
+    async def read(_symbol: str, timeframe: str, *_args: object, **_kw: object) -> list[CandleRow]:
+        """Serve the current grid, or the hour as last committed."""
+        if timeframe == "1m":
+            return list(grid)
+        hour = _stored_hour()
+        hour["close"] = repository.commit_repaired_synthesized_candle.await_args.args[0]["close"]
+        return [hour]
+
+    async def commit(row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]) -> bool:
+        """Report a change once, when the grid moves under the first attempt."""
+        if sources == original_sources:
+            grid[59] = cast(CandleRow, revised)
+            return False
+        return True
+
+    repository.get_candles = AsyncMock(side_effect=read)
+    repository.commit_repaired_synthesized_candle = AsyncMock(side_effect=commit)
+    with freeze_time(HOUR + timedelta(minutes=31)) as clock:
+        publisher._schedule_voided_candle_recoveries([HOUR_KEY])
+        clock.move_to(_settled())
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        send.assert_not_awaited()
+        assert HOUR_KEY in publisher._pending_candle_repairs
+        assert HOUR_KEY in publisher._voided_candle_windows
+        assert publisher._pending_candle_repairs[HOUR_KEY].attempts == 0
+        clock.move_to(_settled() + timedelta(seconds=16))
+        await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    first, second = repository.commit_repaired_synthesized_candle.await_args_list
+    assert first.args[1] == original_sources
+    assert second.args[1] == repair_source_versions(grid) != original_sources
+    assert (first.args[0]["close"], second.args[0]["close"]) == (159.5, 158.0)
+    send.assert_awaited_once()
+    assert send.await_args is not None
+    assert send.await_args.args[1].close == 158.0
+    assert HOUR_KEY not in publisher._pending_candle_repairs
+    assert publisher._candle_write_queue.empty()
 
 
 @pytest.mark.parametrize(
@@ -5079,7 +5160,7 @@ async def test_hour_published_live_is_not_repeated_after_a_reconnect_and_repair(
         await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert HOUR_KEY not in publisher._pending_candle_repairs
     repository = cast(MagicMock, publisher.repository)
-    repository.upsert_historical_synthesized_candles.assert_awaited_once()
+    repository.commit_repaired_synthesized_candle.assert_awaited_once()
     send.assert_awaited_once()
 
 
