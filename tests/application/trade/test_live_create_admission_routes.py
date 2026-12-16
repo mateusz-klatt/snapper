@@ -46,6 +46,7 @@ from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
+from tests.helpers.live_loss import seed_loss_anchor
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import SHARD
@@ -142,6 +143,7 @@ async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     try:
         await repo.create_all()
         await _seed_wallet(repo)
+        await seed_loss_anchor(repo, WALLET, account_id="account")
         await insert_wallet_admitted_command(repo, command_row("cid-open", "created"))
         yield repo
     finally:
