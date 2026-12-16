@@ -1288,8 +1288,7 @@ class TraderCoordinator(RegisterableProcess):
         await self._validate_checkpoint_delta(context, checkpoint, delta_events)
         if not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
             self._checkpoint_recovered_shard_keys.add(shard_key)
-            if context.wallet_public_id:
-                self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
+            self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
             await self._record_recovery_shard_failure(
                 shard_key,
                 durable_wallet_public_id=context.wallet_public_id,

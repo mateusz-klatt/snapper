@@ -1238,6 +1238,22 @@ async def test_restart_retries_transient_delta_alias_lookup(
     shard = original["shard_key"]
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row("cid-2"))
+    await repository.insert_venue_event(
+        {
+            "event_type": "order_accepted",
+            "shard_key": shard,
+            "wallet_public_id": WALLET,
+            "exchange": "kraken",
+            "mode": "live",
+            "instrument": "BTC-USD",
+            "client_order_id": "cid-2",
+            "exchange_order_id": "native-order-2",
+            "timestamp": NOW,
+            "received_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 2,
+        }
+    )
     await _record_restart_alias(repository, shard, 2, "T2")
     durable_lookup = repository.get_live_fill_venue_events_touching_aliases
     ready = AsyncMock()
@@ -1264,15 +1280,15 @@ async def test_restart_retries_transient_delta_alias_lookup(
     assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
     assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-2")) == {"E2"}
     delta = await repository.get_venue_events_after(shard, original["last_venue_event_id"] or 0)
-    assert len(delta) == 1
+    assert [event["event_type"] for event in delta] == ["order_accepted", "fill_observed"]
     checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
     assert checkpoint is not None and checkpoint["position_qty"] == 2.0
-    assert checkpoint["last_venue_event_id"] == delta[0]["id"]
+    assert checkpoint["last_venue_event_id"] == delta[1]["id"]
     async with repository.session() as session:
         position = (
             await session.execute(select(Position.quantity, Position.source_venue_event_id))
         ).one()
-    assert position == (2.0, delta[0]["id"])
+    assert position == (2.0, delta[1]["id"])
 
 
 async def test_restart_parks_unpublished_fill_before_replay(
