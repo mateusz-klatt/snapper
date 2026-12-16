@@ -13,27 +13,40 @@ and a superseded completion may only finalize its OWN run row.
 
 import asyncio
 import contextlib
+import subprocess
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from typing import cast
 from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import select
 
 from snapper.application.process_manager import launcher as launcher_module
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.launcher import _DesiredState
+from snapper.application.process_manager.launcher import _RunFinalization
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.run_recorder import ProcessRunRecorder
+from snapper.application.process_manager.spawner import ProcessSpawnerService
 from snapper.config.app import AppSettings
 from snapper.core.types import ProcessLifecycleEnum
+from snapper.core.types import ProcessModeEnum
+from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.core.types import StopProcessStatusEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import ProcessRun
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import get_repository
 
 
 class _StubSettings(SimpleNamespace):
@@ -186,7 +199,7 @@ async def test_finalize_superseded_run_is_idempotent_and_skips_none() -> None:
         "p", "run-y", ProcessRunStatusEnum.CANCELLED, error="late"
     )
     recorder.update_run_record.assert_awaited_once_with(
-        "run-y", ProcessRunStatusEnum.CANCELLED, error="late"
+        "run-y", ProcessRunStatusEnum.CANCELLED, result=None, error="late"
     )
     assert "run-y" in factory._finalized_run_ids
 
@@ -1064,3 +1077,351 @@ async def test_rapid_bounce_keeps_exactly_one_reachable_instance() -> None:
     assert "e" not in factory.started_processes
     assert "e" not in factory.process_tasks
     await asyncio.sleep(0.05)
+
+
+class _FastFailingAsyncProcess:
+    """Async process stub that raises immediately inside the startup grace window."""
+
+    def __init__(self, **_kwargs: Any) -> None:
+        """Accept validated process parameters like registered updater services."""
+
+    async def start(self) -> None:
+        """Fail fast before the launcher grace sleep finishes."""
+        raise RuntimeError("no VPN route")
+
+
+@dataclass(frozen=True, slots=True)
+class _OverlapOutcome:
+    """Captured DB updates, events, restart decisions, and ProcessRun rows for an overlap run."""
+
+    update_calls: int
+    failed_events: int
+    restart_decisions: list[tuple[str, ProcessRunStatusEnum]]
+    has_restart_task: bool
+    active_run_cleared: bool
+    rows: list[tuple[str, bool]]
+
+
+@dataclass
+class _OverlapSpyState:
+    """Mutable barrier and capture handles shared across overlap test helpers."""
+
+    run_events: list[ProcessRunStatusEnum]
+    restart_decisions: list[tuple[str, ProcessRunStatusEnum]]
+    first_entered: asyncio.Event
+    release_update: asyncio.Event
+    allow_completion: asyncio.Event
+    update_calls: int = 0
+
+
+def _install_overlap_spies(
+    factory: ProcessLauncherService,
+    overlap_order: str,
+) -> _OverlapSpyState:
+    """Attach controlled DB barrier and completion-delay hooks onto ``factory``."""
+    state = _OverlapSpyState(
+        run_events=[],
+        restart_decisions=[],
+        first_entered=asyncio.Event(),
+        release_update=asyncio.Event(),
+        allow_completion=asyncio.Event(),
+    )
+    real_restart = factory._maybe_schedule_restart
+    real_update = factory._run_recorder.update_run_record
+    real_handle_completion = factory._handle_task_completion
+
+    async def _capture_event(**kwargs: Any) -> None:
+        state.run_events.append(kwargs["status"])
+
+    async def _spy_restart(name: str, run_status: ProcessRunStatusEnum, **kwargs: Any) -> None:
+        state.restart_decisions.append((name, run_status))
+        await real_restart(name, run_status, **kwargs)
+
+    async def _barrier_update(public_id: str, status: ProcessRunStatusEnum, **kwargs: Any) -> bool:
+        state.update_calls += 1
+        state.first_entered.set()
+        await state.release_update.wait()
+        return await real_update(public_id, status, **kwargs)
+
+    async def _delayed_completion(*args: Any, **kwargs: Any) -> None:
+        await state.allow_completion.wait()
+        await real_handle_completion(*args, **kwargs)
+
+    cast(Any, factory)._emit_run_event = _capture_event
+    cast(Any, factory)._maybe_schedule_restart = _spy_restart
+    cast(Any, factory._run_recorder).update_run_record = _barrier_update
+    if overlap_order == "start-failure-first":
+        cast(Any, factory)._handle_task_completion = _delayed_completion
+        state.release_update.set()
+    return state
+
+
+async def _run_fast_failing_overlap(
+    db_url: str,
+    config: ProcessConfigModel,
+    overlap_order: str,
+) -> _OverlapOutcome:
+    """Run one fast-failing async start with controlled completion/start-failure overlap."""
+    repository = get_repository(db_url)
+    assert isinstance(repository, SQLAlchemyRepository)
+    await repository.create_all()
+    try:
+        factory = ProcessLauncherService(settings=cast(AppSettings, _StubSettings(db_url=db_url)))
+        factory.import_class = lambda path, name=None, template=None: _FastFailingAsyncProcess
+        state = _install_overlap_spies(factory, overlap_order)
+        factory._arm_desired_running(config.name)
+
+        async def _release_after_grace() -> None:
+            await state.first_entered.wait()
+            await asyncio.sleep(0.15)
+            state.release_update.set()
+
+        releaser = (
+            asyncio.create_task(_release_after_grace())
+            if overlap_order == "completion-first-barrier"
+            else None
+        )
+        with pytest.raises(RuntimeError, match="no VPN route"):
+            await factory.start_process(config)
+        if releaser is not None:
+            await releaser
+        state.allow_completion.set()
+        await asyncio.sleep(0.05)
+        restart_task = factory._restart_tasks.pop(config.name, None)
+        if restart_task is not None:
+            restart_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await restart_task
+        async with repository.session() as session:
+            db_rows = (
+                await session.scalars(
+                    select(ProcessRun)
+                    .where(ProcessRun.process_name == config.name)
+                    .order_by(ProcessRun.id)
+                )
+            ).all()
+        return _OverlapOutcome(
+            update_calls=state.update_calls,
+            failed_events=state.run_events.count(ProcessRunStatusEnum.FAILED),
+            restart_decisions=state.restart_decisions,
+            has_restart_task=restart_task is not None,
+            active_run_cleared=config.name not in factory.active_runs,
+            rows=[(row.status, row.known_to == KNOWN_TO_MAX) for row in db_rows],
+        )
+    finally:
+        await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overlap_order",
+    ["completion-first-barrier", "start-failure-first"],
+)
+async def test_fast_failing_async_one_shot_controlled_overlap_finalizes_once(
+    tmp_path: Path,
+    overlap_order: str,
+) -> None:
+    """Finalize a fast-failing async ONE_SHOT once across overlapping completion and start failure.
+
+    Given: A real ProcessLauncherService and ProcessRunRecorder on an isolated
+        SQLite database launching an async ONE_SHOT process that fails inside
+        the startup grace window, with controlled overlap forcing either
+        _handle_task_completion or _handle_start_failure to reach finalization
+        first while the other overlaps,
+    When: start_process executes and the task completion callback settles,
+    Then: Exactly one terminal DB row, one FAILED run event, and one restart
+        decision (no restart scheduled for ONE_SHOT) are recorded.
+    """
+    config = ProcessConfigModel(
+        name="kraken_symbol_updater",
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="tests.dummy.FastFailOneShot",
+        method="start",
+        parameters={},
+        note=None,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        role=ProcessRoleEnum.TASK,
+        tags=("maintenance",),
+        parameters_schema=None,
+    )
+    outcome = await _run_fast_failing_overlap(
+        f"sqlite+aiosqlite:///{tmp_path / f'one_shot_{overlap_order}.db'}",
+        config,
+        overlap_order,
+    )
+    assert outcome.update_calls == 1
+    assert outcome.failed_events == 1
+    assert outcome.restart_decisions == [("kraken_symbol_updater", ProcessRunStatusEnum.FAILED)]
+    assert outcome.has_restart_task is False
+    assert outcome.active_run_cleared is True
+    assert outcome.rows == [
+        (ProcessRunStatusEnum.RUNNING.value, False),
+        (ProcessRunStatusEnum.FAILED.value, True),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overlap_order",
+    ["completion-first-barrier", "start-failure-first"],
+)
+async def test_fast_failing_async_long_running_overlap_schedules_one_restart(
+    tmp_path: Path,
+    overlap_order: str,
+) -> None:
+    """Finalize a fast-failing async LONG_RUNNING process once and schedule one restart.
+
+    Given: A real ProcessLauncherService launching a LONG_RUNNING ON_FAILURE
+        async task that fails inside the grace window with controlled overlap
+        in either completion-first or start-failure-first order,
+    When: Both completion and start-failure unwind,
+    Then: Exactly one terminal row, one FAILED event, and one scheduled restart
+        decision occur.
+    """
+    config = ProcessConfigModel(
+        name="executor_paper_wtest",
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path="tests.dummy.FastFailExec",
+        method="start",
+        parameters={},
+        note=None,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=(),
+        parameters_schema=None,
+        restart_policy=ProcessRestartPolicyEnum.ON_FAILURE,
+    )
+    outcome = await _run_fast_failing_overlap(
+        f"sqlite+aiosqlite:///{tmp_path / f'long_running_{overlap_order}.db'}",
+        config,
+        overlap_order,
+    )
+    assert outcome.update_calls == 1
+    assert outcome.failed_events == 1
+    assert outcome.restart_decisions == [("executor_paper_wtest", ProcessRunStatusEnum.FAILED)]
+    assert outcome.has_restart_task is True
+    assert outcome.active_run_cleared is True
+    assert outcome.rows == [
+        (ProcessRunStatusEnum.RUNNING.value, False),
+        (ProcessRunStatusEnum.FAILED.value, True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stale_start_failure_and_cancelled_start_leave_superseding_run_untouched() -> None:
+    """Keep superseding tracking and active runs intact when stale start cleanup runs.
+
+    Given: A process name now owned by launch generation 2 (run-2, live task,
+        live instance, active_run_started_at),
+    When: Stale generation 1 calls _handle_start_failure and
+        _cleanup_cancelled_start (with both a known run ID and None), and a
+        current-generation cancel cleans up its own known run ID,
+    Then: Generation 2 tracking and run-2 stay completely untouched while the
+        stale/cancelled run IDs finalize cleanly once each.
+    """
+    factory = _make_factory()
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    live_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(60))
+    await asyncio.sleep(0)
+    try:
+        live_instance = _LongRunningProcess()
+        started_at = datetime(2026, 12, 16, 18, 0, tzinfo=UTC)
+        factory._launch_generation["p"] = 2
+        factory.active_runs["p"] = "run-2"
+        factory.active_run_started_at["p"] = started_at
+        factory.process_tasks["p"] = cast(asyncio.Task[object], live_task)
+        factory.started_processes["p"] = live_instance
+        factory.process_lifecycles["p"] = ProcessLifecycleEnum.LONG_RUNNING
+        factory.process_roles["p"] = ProcessRoleEnum.CORE
+
+        await factory._handle_start_failure(
+            "p", "run-1", RuntimeError("stale boom"), launch_generation=1
+        )
+        await factory._cleanup_cancelled_start("p", "run-1", 1)
+        await factory._cleanup_cancelled_start("p", None, 1)
+
+        assert factory.active_runs["p"] == "run-2"
+        assert factory.active_run_started_at["p"] == started_at
+        assert factory.process_tasks["p"] is live_task
+        assert factory.started_processes["p"] is live_instance
+        assert factory.process_lifecycles["p"] is ProcessLifecycleEnum.LONG_RUNNING
+        assert factory.process_roles["p"] is ProcessRoleEnum.CORE
+        recorder.update_run_record.assert_awaited_once_with(
+            "run-1", ProcessRunStatusEnum.FAILED, result=None, error="stale boom"
+        )
+
+        factory.active_runs["q"] = "run-q"
+        factory._launch_generation["q"] = 1
+        factory.process_lifecycles["q"] = ProcessLifecycleEnum.ONE_SHOT
+        await factory._cleanup_cancelled_start("q", "run-q", 1)
+        assert "q" not in factory.active_runs
+        assert "q" not in factory.process_lifecycles
+        assert "run-q" in factory._finalized_run_ids
+    finally:
+        live_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await live_task
+
+
+@pytest.mark.asyncio
+async def test_finalize_run_record_skips_event_when_db_update_returns_false() -> None:
+    """Suppress terminal event emission when the DB reports the run was already terminal.
+
+    Given: A run recorder whose update_run_record returns False,
+    When: _finalize_run_record executes for an unfinalized run ID,
+    Then: No terminal run event is emitted.
+    """
+    factory = _make_factory()
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    recorder.update_run_record = AsyncMock(return_value=False)
+    emit_mock = AsyncMock()
+    cast(Any, factory)._emit_run_event = emit_mock
+    factory.active_runs["p"] = "run-already-done"
+
+    await factory._finalize_run_record(
+        _RunFinalization(
+            name="p",
+            public_id="run-already-done",
+            status=ProcessRunStatusEnum.FAILED,
+            error="duplicate",
+        )
+    )
+
+    assert "p" not in factory.active_runs
+    emit_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_handle_process_completion_with_run_public_id_uses_exact_run_id() -> None:
+    """Finalize native completion by captured run_public_id without touching a newer active run.
+
+    Given: A native ProcessInstanceInfo with run_public_id='run-native-1' whose
+        process exited with code 0,
+    When: _handle_process_completion runs,
+    Then: It finalizes 'run-native-1' through the exact run-ID finalizer.
+    """
+    factory = _make_factory()
+    spawner_mock = mock.create_autospec(ProcessSpawnerService, instance=True)
+    factory.spawner = cast(ProcessSpawnerService, spawner_mock)
+    proc_info = ProcessInstanceInfo(
+        name="native_job",
+        pid=999,
+        started_at=datetime.now(UTC),
+        config={},
+        process=cast(subprocess.Popen[bytes], SimpleNamespace(returncode=0)),
+        run_public_id="run-native-1",
+        launch_generation=1,
+    )
+    factory.started_processes["native_job"] = proc_info
+    factory.process_lifecycles["native_job"] = ProcessLifecycleEnum.ONE_SHOT
+    factory.active_runs["native_job"] = "run-native-1"
+
+    await factory._handle_process_completion("native_job", proc_info)
+
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    recorder.update_run_record.assert_awaited_once_with(
+        "run-native-1", ProcessRunStatusEnum.SUCCEEDED, result=None, error=None
+    )
+    assert "native_job" not in factory.active_runs

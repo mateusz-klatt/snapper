@@ -434,6 +434,19 @@ class _PerWalletStartTarget:
     entry: ProcessRegistryEntry
 
 
+@dataclass(frozen=True, slots=True)
+class _RunFinalization:
+    """Parameters for finalizing one exact process run ID."""
+
+    name: str
+    public_id: str | None
+    status: ProcessRunStatusEnum
+    result: JsonObject | None = None
+    error: str | None = None
+    exit_code: int | None = None
+    clear_active_if_matching: bool = True
+
+
 class ProcessLauncherService:
     """Service for launching and managing application processes.
 
@@ -856,9 +869,73 @@ class ProcessLauncherService:
         *,
         result: JsonObject | None = None,
         error: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Delegate to run_recorder.update_run_record."""
-        await self._run_recorder.update_run_record(public_id, status, result=result, error=error)
+        return await self._run_recorder.update_run_record(
+            public_id, status, result=result, error=error
+        )
+
+    async def _finalize_run_record(self, request: _RunFinalization) -> None:
+        """Finalize one exact process run ID at most once without touching superseding runs.
+
+        Claims ``request.public_id`` synchronously in ``_finalized_run_ids``
+        before any await so overlapping startup-failure, cancellation, and
+        completion handlers cannot double-update the database or emit duplicate
+        terminal run events. Clears ``active_runs[name]`` and
+        ``active_run_started_at[name]`` only when
+        ``request.clear_active_if_matching`` is True and ``active_runs[name]``
+        still matches ``request.public_id``.
+
+        Args:
+            request: Run finalization parameters identifying the exact run ID.
+        """
+        public_id = request.public_id
+        if public_id is None:
+            return
+        started_at: datetime | None = None
+        if request.clear_active_if_matching and self.active_runs.get(request.name) == public_id:
+            self.active_runs.pop(request.name, None)
+            started_at = self.active_run_started_at.pop(request.name, None)
+        if public_id in self._finalized_run_ids:
+            return
+        self._mark_run_finalized(public_id)
+        try:
+            updated = await self._update_process_run_record(
+                public_id,
+                request.status,
+                result=request.result,
+                error=request.error,
+            )
+        except BaseException:
+            self._finalized_run_ids.pop(public_id, None)
+            raise
+        if updated is False:
+            return
+        completed_at = datetime.now(UTC)
+        await self._emit_run_event(
+            process_name=request.name,
+            run_id=public_id,
+            status=request.status,
+            started_at=started_at if started_at is not None else completed_at,
+            completed_at=completed_at,
+            error=request.error,
+            exit_code=request.exit_code,
+        )
+
+    async def _finalize_lineage_run(self, request: _RunFinalization) -> None:
+        """Finalize a lineage by exact run ID when known, else by active name."""
+        if isinstance(request.public_id, str):
+            await self._finalize_run_record(request)
+            return
+        if request.exit_code is not None:
+            await self._finalize_process_run(
+                request.name,
+                request.status,
+                error=request.error,
+                exit_code=request.exit_code,
+            )
+            return
+        await self._finalize_process_run(request.name, request.status, error=request.error)
 
     async def _finalize_process_run(
         self,
@@ -885,39 +962,24 @@ class ProcessLauncherService:
                 can reconstruct termination details without joining the
                 stringified ``error`` field.
         """
-        public_id = self.active_runs.pop(name, None)
-        started_at = self.active_run_started_at.pop(name, None)
-        if public_id is None:
-            return
-        if public_id in self._finalized_run_ids:
-            return
-        self._mark_run_finalized(public_id)
-        try:
-            await self._run_recorder.update_run_record(
-                public_id, status, result=result, error=error
+        await self._finalize_run_record(
+            _RunFinalization(
+                name=name,
+                public_id=self.active_runs.get(name),
+                status=status,
+                result=result,
+                error=error,
+                exit_code=exit_code,
             )
-        except BaseException:
-            self._finalized_run_ids.pop(public_id, None)
-            raise
-        completed_at = datetime.now(UTC)
-        await self._emit_run_event(
-            process_name=name,
-            run_id=public_id,
-            status=status,
-            started_at=started_at if started_at is not None else completed_at,
-            completed_at=completed_at,
-            error=error,
-            exit_code=exit_code,
         )
 
     def _mark_run_finalized(self, public_id: str) -> None:
         """Remember a run id as finalized, evicting the oldest past the cap.
 
-        Shared bookkeeping between :meth:`_finalize_process_run` (the
-        by-name pop) and :meth:`_finalize_superseded_run` (the per-run
-        stale path) so whichever finalizer runs FIRST wins and the other
-        becomes a no-op — a superseded instance's late completion
-        callback can never re-close a row or duplicate a terminal run
+        Shared bookkeeping across every run finalization path so whichever
+        finalizer runs FIRST wins and overlapping paths become a no-op —
+        neither startup-failure cleanup nor a superseded instance's late
+        completion callback can re-close a row or duplicate a terminal run
         event. A plain insertion-ordered dict bounded by
         ``_FINALIZED_RUN_IDS_CAP`` keeps the memory constant.
 
@@ -955,22 +1017,14 @@ class ProcessLauncherService:
             status: Terminal status resolved from the dead task/child.
             error: Optional error detail.
         """
-        if run_public_id is None or run_public_id in self._finalized_run_ids:
-            return
-        self._mark_run_finalized(run_public_id)
-        try:
-            await self._run_recorder.update_run_record(run_public_id, status, error=error)
-        except BaseException:
-            self._finalized_run_ids.pop(run_public_id, None)
-            raise
-        completed_at = datetime.now(UTC)
-        await self._emit_run_event(
-            process_name=name,
-            run_id=run_public_id,
-            status=status,
-            started_at=completed_at,
-            completed_at=completed_at,
-            error=error,
+        await self._finalize_run_record(
+            _RunFinalization(
+                name=name,
+                public_id=run_public_id,
+                status=status,
+                error=error,
+                clear_active_if_matching=False,
+            )
         )
 
     async def _stop_superseded_predecessor_instance(
@@ -1337,36 +1391,70 @@ class ProcessLauncherService:
             return None
 
     async def _handle_start_failure(
-        self, config_name: str, public_id: str | None, exc: Exception
+        self,
+        config_name: str,
+        public_id: str | None,
+        exc: Exception,
+        *,
+        launch_generation: int | None = None,
     ) -> None:
-        """Handle process startup failure by cleaning up and recording.
+        """Handle process startup failure by cleaning up and recording once.
 
-        Emits a terminal ``processes.events.runs`` frame so consumers
-        see the failed run alongside the started frame published by
-        :meth:`_try_create_run_record`.
+        Cleans start tracking only while ``launch_generation`` still owns
+        ``config_name``, then routes persistence and terminal
+        ``processes.events.runs`` emission through :meth:`_finalize_run_record`
+        so overlapping task completion cannot double-finalize the same run or
+        disturb a superseding run.
 
         Args:
             config_name: Name of the failed process.
             public_id: Database run record public ID, or None if not persisted.
             exc: The exception that caused the failure.
+            launch_generation: Launch attempt counter for this start, or None.
         """
-        self._cleanup_failed_start(config_name)
-        started_at = self.active_run_started_at.pop(config_name, None)
-        if public_id is not None:
-            await self._update_process_run_record(
-                public_id,
-                ProcessRunStatusEnum.FAILED,
+        if (
+            launch_generation is None
+            or self._launch_generation.get(config_name) == launch_generation
+        ):
+            self._cleanup_failed_start(config_name)
+        await self._finalize_run_record(
+            _RunFinalization(
+                name=config_name,
+                public_id=public_id,
+                status=ProcessRunStatusEnum.FAILED,
                 error=str(exc),
             )
-            self.active_runs.pop(config_name, None)
-            completed_at = datetime.now(UTC)
-            await self._emit_run_event(
-                process_name=config_name,
-                run_id=public_id,
-                status=ProcessRunStatusEnum.FAILED,
-                started_at=started_at if started_at is not None else completed_at,
-                completed_at=completed_at,
-                error=str(exc),
+        )
+
+    async def _cleanup_cancelled_start(
+        self,
+        name: str,
+        public_id: str | None,
+        launch_generation: int,
+    ) -> None:
+        """Finalize and clean an interrupted start without touching a superseding run."""
+        same_generation = self._launch_generation.get(name) == launch_generation
+        if (
+            same_generation
+            and name in self.active_runs
+            and (public_id is None or self.active_runs.get(name) == public_id)
+        ):
+            self._cleanup_failed_start(name)
+            await self._finalize_process_run(
+                name,
+                ProcessRunStatusEnum.FAILED,
+                error="start cancelled before spawn",
+            )
+            return
+        if public_id is not None:
+            await self._finalize_run_record(
+                _RunFinalization(
+                    name=name,
+                    public_id=public_id,
+                    status=ProcessRunStatusEnum.FAILED,
+                    error="start cancelled before spawn",
+                    clear_active_if_matching=False,
+                )
             )
 
     async def _finalize_one_shot(self, config: ProcessConfigModel) -> None:
@@ -1451,12 +1539,14 @@ class ProcessLauncherService:
         if is_delegate_process(config.tags) and config.mode != ProcessModeEnum.PROCESS:
             raise ValueError(f"Delegate process '{config.name}' requires process mode")
         await self._reap_superseded_instance(config.name)
-        self._launch_generation[config.name] = self._launch_generation.get(config.name, 0) + 1
+        launch_generation = self._launch_generation.get(config.name, 0) + 1
+        self._launch_generation[config.name] = launch_generation
         self.process_lifecycles[config.name] = config.lifecycle
         self.process_roles[config.name] = config.role
         self._restart_configs[config.name] = config
         self._restart_uptime_start[config.name] = _monotonic()
         started = False
+        failure_handled = False
         public_id: str | None = None
         try:
             await self._check_live_config_before_spawn(config)
@@ -1479,16 +1569,17 @@ class ProcessLauncherService:
             started = True
             self._unpark(config.name)
         except Exception as exc:
-            await self._handle_start_failure(config.name, public_id, exc)
+            failure_handled = True
+            await self._handle_start_failure(
+                config.name,
+                public_id,
+                exc,
+                launch_generation=launch_generation,
+            )
             raise
         finally:
-            if not started and config.name in self.active_runs:
-                self._cleanup_failed_start(config.name)
-                await self._finalize_process_run(
-                    config.name,
-                    ProcessRunStatusEnum.FAILED,
-                    error="start cancelled before spawn",
-                )
+            if not started and not failure_handled:
+                await self._cleanup_cancelled_start(config.name, public_id, launch_generation)
         await self._finalize_one_shot(config)
         await self._emit_summary_snapshot()
         if config.role is ProcessRoleEnum.STRATEGY:
@@ -3591,8 +3682,14 @@ class ProcessLauncherService:
                 self.spawner.cleanup(name)
             except Exception as cleanup_error:
                 logger.warning(f"Failed to cleanup process '{name}': {cleanup_error}")
-            await self._finalize_process_run(
-                name, run_status, error=error_message, exit_code=exit_code
+            await self._finalize_lineage_run(
+                _RunFinalization(
+                    name=name,
+                    public_id=proc_info.run_public_id,
+                    status=run_status,
+                    error=error_message,
+                    exit_code=exit_code,
+                )
             )
             await self._maybe_schedule_restart(
                 name,
@@ -3818,7 +3915,14 @@ class ProcessLauncherService:
             owned_instance = self.started_processes.get(name)
             try:
                 if should_finalize:
-                    await self._finalize_process_run(name, run_status, error=error_message)
+                    await self._finalize_lineage_run(
+                        _RunFinalization(
+                            name=name,
+                            public_id=run_public_id,
+                            status=run_status,
+                            error=error_message,
+                        )
+                    )
             finally:
                 await self._maybe_schedule_restart(
                     name,
