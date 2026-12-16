@@ -299,3 +299,103 @@ class TestTradeCommandDispatchTtl:
         monkeypatch.setenv("TRADE_COMMAND_DISPATCH_TTL_S", value)
         loader = BootstrapSettingsLoader()
         assert loader.trade_command_dispatch_ttl_s == pytest.approx(float(value))
+
+
+class TestBootstrapValidationErrorRedaction:
+    """``BootstrapSettingsLoader`` validation errors never expose input values or secrets."""
+
+    def test_unknown_env_key_hides_input_values_and_secret_fragments(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep .env secrets out of ValidationError str() and repr() on unknown keys.
+
+        Given: A .env file containing synthetic MASTER_PASSWORD and DB_URL credentials
+            alongside an unrecognized key,
+        When: BootstrapSettingsLoader loads the .env file and fails validation,
+        Then: str(exc) and repr(exc) retain the unknown-key diagnostic while containing
+            no input_value field and no fragment of either secret.
+        """
+        master_secret = "synthetic-master-secret-94821"
+        db_secret = "synthetic-db-password-77319"
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"MASTER_PASSWORD={master_secret}\n"
+            f"DB_URL=postgresql+asyncpg://snapper:{db_secret}@db.internal:5432/snapper\n"
+            "UNKNOWN_SETTINGS_KEY_636=bad-value\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MASTER_PASSWORD", raising=False)
+        monkeypatch.delenv("DB_URL", raising=False)
+        with pytest.raises(ValidationError) as exc_info:
+            BootstrapSettingsLoader()
+        rendered = f"{exc_info.value}\n{exc_info.value!r}"
+        assert "UNKNOWN_SETTINGS_KEY_636" in rendered
+        assert "input_value" not in rendered
+        for fragment in (
+            master_secret,
+            "master-secret",
+            "94821",
+            db_secret,
+            "db-password",
+            "77319",
+        ):
+            assert fragment not in rendered
+
+    def test_invalid_field_and_model_validator_hide_input_values(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep field and model-level ValidationErrors free of input_value and secrets.
+
+        Given: .env files triggering a field parsing error (SERVER_PORT) and an after
+            model-validator error (MCP_OAUTH_DCR_ENABLED=true) while holding synthetic
+            MASTER_PASSWORD and DB_URL secrets,
+        When: BootstrapSettingsLoader validates each file,
+        Then: Field/error diagnostics stay intact while str(exc) and repr(exc) leak
+            neither input_value nor any secret fragment.
+        """
+        master_secret = "synthetic-prod-master-61234"
+        db_secret = "synthetic-prod-dbpass-51987"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MASTER_PASSWORD", raising=False)
+        monkeypatch.delenv("DB_URL", raising=False)
+        monkeypatch.delenv("SERVER_PORT", raising=False)
+        monkeypatch.delenv("SNAPPER_ENV", raising=False)
+        monkeypatch.delenv("MCP_OAUTH_DCR_ENABLED", raising=False)
+
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"MASTER_PASSWORD={master_secret}\n"
+            f"DB_URL=postgresql+asyncpg://snapper:{db_secret}@db.internal:5432/snapper\n"
+            "SERVER_PORT=not-a-valid-port\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as field_exc:
+            BootstrapSettingsLoader()
+        field_rendered = f"{field_exc.value}\n{field_exc.value!r}"
+        assert "SERVER_PORT" in field_rendered
+        assert "int_parsing" in field_rendered
+        assert "input_value" not in field_rendered
+        for fragment in (
+            master_secret,
+            "prod-master",
+            db_secret,
+            "prod-dbpass",
+            "not-a-valid-port",
+        ):
+            assert fragment not in field_rendered
+
+        env_file.write_text(
+            "SNAPPER_ENV=production\n"
+            f"MASTER_PASSWORD={master_secret}\n"
+            f"DB_URL=postgresql+asyncpg://snapper:{db_secret}@db.internal:5432/snapper\n"
+            "MCP_OAUTH_DCR_ENABLED=true\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as model_exc:
+            BootstrapSettingsLoader()
+        model_rendered = f"{model_exc.value}\n{model_exc.value!r}"
+        assert "MCP_OAUTH_DCR_ENABLED" in model_rendered
+        assert "input_value" not in model_rendered
+        for fragment in (master_secret, "prod-master", db_secret, "prod-dbpass"):
+            assert fragment not in model_rendered
