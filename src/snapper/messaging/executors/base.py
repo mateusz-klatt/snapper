@@ -9688,6 +9688,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution, exchange_order_id, client_order_id, original_order, exchange_name
         )
 
+    def _should_gate_on_unresolved(
+        self,
+        execution: ExecutionUpdate,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+    ) -> bool:
+        """Return True when an incoming frame must wait behind retained unresolved frames.
+
+        Replaying an entry already queued in ``pending.unpublished_fills`` runs
+        ahead of retained live frames because it was durably recorded earlier.
+        """
+        if not self._has_unresolved_fill_frames(exchange_order_id):
+            return False
+        return not (execution.exec_id and execution.exec_id in pending.unpublished_fills)
+
     async def _book_correlated_fill(
         self,
         execution: ExecutionUpdate,
@@ -9714,7 +9729,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 execution, pending, exchange_order_id, original_order, exchange_name
             )
             return
-        if pending is not None and self._has_unresolved_fill_frames(exchange_order_id):
+        if pending is not None and self._should_gate_on_unresolved(
+            execution, pending, exchange_order_id
+        ):
             if not await self._drain_unresolved_fill_frames_locked(
                 pending, exchange_order_id, exchange_name
             ):
@@ -9787,15 +9804,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Record a fill for a blocked order without booking it, when that is safe.
 
-        A fill whose exec id already has a durable row is not recorded again:
-        a second row could inflate the recovered cumulative. An id-less fill
-        cannot be deduped or queued for ordered replay, so it is kept as an
-        unresolved frame instead of recorded. When the durable rows were
-        unread, the recorded cumulative is unknown, so the fill is kept as an
-        unresolved frame as well. A delta-only fill gets an additive
-        cumulative, which a recorded recon corrective or id-less row may
-        already cover, so it is kept too.
+        A quantity-less status frame carries no fill to record or retain and is
+        ignored while recovery is blocked. A fill whose exec id already has a
+        durable row is not recorded again: a second row could inflate the
+        recovered cumulative. An id-less fill cannot be deduped or queued for
+        ordered replay, so it is kept as an unresolved frame instead of
+        recorded. When the durable rows were unread, the recorded cumulative is
+        unknown, so the fill is kept as an unresolved frame as well. A
+        delta-only fill gets an additive cumulative, which a recorded recon
+        corrective or id-less row may already cover, so it is kept too.
         """
+        if execution.last_qty is None and execution.cum_qty is None:
+            return
         exec_id = execution.exec_id
         client_order_id = original_order.client_order_id
         if exec_id and exec_id in pending.recorded_exec_ids:

@@ -1106,10 +1106,27 @@ database or publish failure never loses its original exec id or fee. While any
 unresolved fill frame remains for an order, live fills are retained behind it
 instead of overtaking it, fill-gap reconciliation defers without emitting a
 synthetic `recon-*` corrective, and cancel or disappeared-order terminals stay
-held so the retained frame is never overwritten or orphaned. Kept delta-only
-frames (`cum_qty is None`) cannot prove whether a corrective already covered
-them, so they wait for operator reconciliation against the venue's fill
-history.
+held so the retained frame is never overwritten or orphaned. A retained
+delta-only head (`cum_qty is None`) retires automatically once its exact
+`exec_id` is proven published (draining `unpublished_fills` first when that
+same `exec_id` is queued). Any remaining unproven delta-only head — for
+example behind a `recon-*` corrective that does not carry the venue trade's
+`exec_id` — stays fail-closed so the executor can neither double-book nor
+silently drop a distinct fill of the same size.
+
+To release an order held by an unproven delta-only frame:
+
+1. Inspect the CRITICAL `kept as an unresolved fill` log lines for the order
+    and compare them with `executions`, `venue_events`, and the venue's own
+    fill history.
+2. Confirm whether an existing `recon-*` corrective already covers each
+    retained frame, and book any genuinely missing fill through the manual
+    reconciliation path.
+3. Once every retained frame for the executor's tracked orders is accounted
+    for, restart the executor. Startup recovery re-seeds tracking from
+    durable database rows and live venue state with a clean in-memory
+    `_unresolved_fill_frames` map, allowing reconciliation and terminal
+    projection to resume.
 
 ### Executor task supervision and service restarts
 

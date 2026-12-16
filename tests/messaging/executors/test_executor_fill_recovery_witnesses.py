@@ -1043,3 +1043,114 @@ async def test_delta_head_waits_for_unpublished_queue_and_keeps_unproven_heads_f
                 is False
             )
         assert executor._unresolved_fill_frames == {"ex-1": [unproven]}
+
+
+@pytest.mark.asyncio
+async def test_quantityless_status_frame_while_blocked_does_not_wedge_order() -> None:
+    """Ignore quantity-less status frames while recovery is blocked instead of retaining them.
+
+    Given: A recovery-blocked Kraken order after F0 (0.4),
+    When: A quantity-less exec_type='filled' status frame (exec_id=None, last_qty=None,
+        cum_qty=None) arrives while blocked, and recovery later lifts with venue filled=1.0,
+    Then: The status frame is NOT retained in _unresolved_fill_frames, the recon corrective
+        books the remaining 0.6 gap cleanly, and heartbeat unresolved count stays 0.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "executions unreadable"
+    pending.last_seen_cum_qty = 0.4
+    pending.last_recorded_cum_qty = 0.4
+    pending.published_exec_ids.add("F0")
+    pending.recorded_exec_ids.add("F0")
+    repo = cast(AsyncMock, executor.repository)
+    repo.get_fill_venue_events_for_order.return_value = [
+        {
+            "id": 1,
+            "event_type": "fill_observed",
+            "exec_id": "F0",
+            "fill_size": 0.4,
+            "cum_fill_size": 0.4,
+            "fill_price": 100.0,
+            "fee": 0.04,
+            "fee_asset": "EUR",
+            "side": "buy",
+            "status": "open",
+            "payload_json": None,
+            "venue_timestamp": datetime.now(UTC),
+            "timestamp": datetime.now(UTC),
+            "liquidity_role": "taker",
+        }
+    ]
+    repo.get_executions_for_order.return_value = [
+        {"exec_id": "F0", "size": 0.4, "fee": 0.04, "fee_asset": "EUR"}
+    ]
+    status_only = ExecutionUpdate(
+        order_id="ex-1",
+        exec_type="filled",
+        symbol=order.instrument,
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CLOSED,
+        timestamp=datetime.now(UTC),
+    )
+
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._process_execution(status_only)
+
+    critical.assert_not_called()
+    assert executor._unresolved_fill_frames == {}
+    assert inserted == []
+
+    gap_result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 1.0)
+    )
+
+    assert gap_result == "emitted"
+    assert pending.recovery_blocked is None
+    assert executor._unresolved_fill_frames == {}
+    assert len(ledger) == 1
+    assert ledger[0].last_size == pytest.approx(0.6)
+    assert pending.last_seen_cum_qty == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_replay_before_correction_publishes_queued_fill_without_copying_into_unresolved() -> (
+    None
+):
+    """Publish durable unpublished_fills ahead of blocked unresolved frames without copying them.
+
+    Given: An unblocked order with durable F0 (0.4, fee 0.04) queued in pending.unpublished_fills
+        and a retained cumulative K1 (0.7, fee 0.03) in _unresolved_fill_frames whose first
+        durable insert fails before healing,
+    When: _reconcile_fill_gap runs while K1's insert fails, then runs again after DB heals,
+    Then: F0 publishes on pass 1 without being copied into _unresolved_fill_frames or logging a
+        CRITICAL alert, K1 stays alone in _unresolved_fill_frames until DB heals, and pass 2
+        books K1 once with exact ID and fee.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor(insert_failures=1)
+    f0 = _witness_fill("F0", 0.4, 0.4, fee=0.04)
+    pending.recorded_exec_ids.add("F0")
+    pending.last_recorded_cum_qty = 0.4
+    pending.unpublished_fills["F0"] = f0
+    pending.unpublished_fees["F0"] = (0.04, "EUR")
+    k1 = _witness_fill("K1", 0.3, 0.7, fee=0.03)
+    executor._unresolved_fill_frames["ex-1"] = [k1]
+    snapshot = _witness_snapshot(order, 0.7)
+
+    with patch.object(base_module.logger, "critical") as critical:
+        first = await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, snapshot)
+
+    critical.assert_not_called()
+    assert first == "deferred"
+    assert pending.unpublished_fills == {}
+    assert executor._unresolved_fill_frames == {"ex-1": [k1]}
+    assert [fill.trade_id for fill in ledger] == ["F0"]
+    assert ledger[0].fee == pytest.approx(0.04)
+
+    second = await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, snapshot)
+
+    assert second == "emitted"
+    assert executor._unresolved_fill_frames == {}
+    assert [row["exec_id"] for row in inserted] == ["K1"]
+    assert [fill.trade_id for fill in ledger] == ["F0", "K1"]
+    assert sum(fill.last_size for fill in ledger) == pytest.approx(0.7)
+    assert sum(fill.fee for fill in ledger) == pytest.approx(0.07)
