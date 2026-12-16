@@ -679,8 +679,10 @@ async def test_finished_leverage_explains_only_earlier_borrowing(
 
     Given: A closed leveraged order with a fill and a borrow accrual.
     When: The fill has no venue time, then a venue time after the accrual, then
-        a later accrual arrives and the order row is updated after it.
-    Then: Only the accrual before the venue fill time is explained.
+        a second filled leveraged order without a venue time joins, then a later
+        accrual arrives and the order row is updated after it.
+    Then: Only the accrual before the venue fill time is explained, and one
+        filled order without a venue time makes the cutoff unknown again.
     """
     _, instrument_id = await _claim_sell(repo)
     order = _leveraged_order(instrument_id, "closed", float(QUANTITY))
@@ -692,6 +694,13 @@ async def test_finished_leverage_explains_only_earlier_borrowing(
     async with repo.session() as session:
         assert await _margin_count(session) == 1
     await persist(repo, _venue_fill(order, NOW + timedelta(minutes=1), 102))
+    async with repo.session() as session:
+        assert await _margin_count(session) == 0
+    untimed = _leveraged_order(instrument_id, "filled", float(QUANTITY))
+    await persist(repo, untimed)
+    async with repo.session() as session:
+        assert await _margin_count(session) == 1
+    await persist(repo, _venue_fill(untimed, NOW + timedelta(seconds=30), 103))
     async with repo.session() as session:
         assert await _margin_count(session) == 0
     await persist(repo, _borrow(instrument_id, NOW + timedelta(minutes=2)))
