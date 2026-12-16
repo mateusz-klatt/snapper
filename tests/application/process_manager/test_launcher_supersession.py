@@ -1707,3 +1707,208 @@ async def test_start_process_retries_finalization_in_finally_when_start_failure_
         ]
     finally:
         await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sole_failed_terminal_write_cannot_be_adopted_by_cancelled_next_launch() -> None:
+    """Keep a failed run A retryable by exact ID without letting cancelled launch B finalize A.
+
+    Given: Run A whose sole completion finalizer raises transiently before commit,
+    When: Launch B starts and is cancelled before publishing its own run ID, and later
+        _retry_pending_run_finalizations runs once while DB is still down and once after
+        DB recovers,
+    Then: Launch B never writes FAILED/'start cancelled before spawn' to run A, and run A
+        recovers with its original error and preserved started_at once DB is healthy.
+    """
+    factory = _make_factory()
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    db_down = True
+    recorded_updates: list[tuple[str, ProcessRunStatusEnum, str | None]] = []
+    emitted_events: list[tuple[str, ProcessRunStatusEnum, datetime, str | None]] = []
+
+    async def _update_stub(
+        public_id: str,
+        status: ProcessRunStatusEnum,
+        *,
+        result: Any = None,
+        error: str | None = None,
+    ) -> bool:
+        if db_down:
+            raise RuntimeError("db offline")
+        recorded_updates.append((public_id, status, error))
+        return True
+
+    async def _capture_event(**kwargs: Any) -> None:
+        emitted_events.append(
+            (kwargs["run_id"], kwargs["status"], kwargs["started_at"], kwargs["error"])
+        )
+
+    recorder.update_run_record = _update_stub
+    cast(Any, factory)._emit_run_event = _capture_event
+    started_at_a = datetime(2026, 12, 16, 19, 0, tzinfo=UTC)
+    factory._launch_generation["p"] = 1
+    factory.active_runs["p"] = "run-A"
+    factory.active_run_started_at["p"] = started_at_a
+    factory._active_run_generation["p"] = 1
+    failed_task_a: asyncio.Task[None] = asyncio.create_task(_failing_coro("A boom"))
+    with contextlib.suppress(RuntimeError):
+        await failed_task_a
+    factory.process_tasks["p"] = cast(asyncio.Task[object], failed_task_a)
+    factory.process_lifecycles["p"] = ProcessLifecycleEnum.ONE_SHOT
+
+    await factory._handle_task_completion(
+        "p", cast(asyncio.Task[object], failed_task_a), "run-A", 1
+    )
+    assert "p" not in factory.active_runs
+    assert "run-A" in factory._pending_run_finalizations
+    assert factory._detached_run_started_at["run-A"] == started_at_a
+
+    cancel_gate = asyncio.Event()
+
+    async def _block_before_record(_cfg: ProcessConfigModel) -> None:
+        cancel_gate.set()
+        await asyncio.Event().wait()
+
+    cast(Any, factory)._check_live_config_before_spawn = _block_before_record
+    launch_b = asyncio.create_task(factory.start_process(_make_config("p")))
+    await cancel_gate.wait()
+    launch_b.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await launch_b
+
+    assert recorded_updates == []
+    assert "run-A" in factory._pending_run_finalizations
+
+    await factory._retry_pending_run_finalizations()
+    assert recorded_updates == []
+    assert "run-A" in factory._pending_run_finalizations
+
+    db_down = False
+    await factory._retry_pending_run_finalizations()
+    assert recorded_updates == [("run-A", ProcessRunStatusEnum.FAILED, "A boom")]
+    assert emitted_events == [("run-A", ProcessRunStatusEnum.FAILED, started_at_a, "A boom")]
+    assert not factory._pending_run_finalizations
+    assert not factory._detached_run_started_at
+
+
+async def _failing_coro(message: str) -> None:
+    """Raise RuntimeError immediately for synthetic failed task fixtures."""
+    raise RuntimeError(message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [ProcessModeEnum.THREAD, ProcessModeEnum.PROCESS])
+async def test_failed_record_creation_for_next_launch_never_adopts_previous_run_id(
+    mode: ProcessModeEnum,
+) -> None:
+    """Prevent launch B from adopting run A's leftover ID when B's record creation fails.
+
+    Given: A leftover generation-1 active run 'run-A' and a failing _create_process_run_record
+        for launch B in either thread (async) or process (native) mode,
+    When: Launch B runs start_process,
+    Then: Launch B detaches 'run-A' (preserving its started_at), captures run_public_id=None
+        for B's task or native child, and never mutates 'run-A'.
+    """
+    factory = _make_factory()
+    started_at_a = datetime(2026, 12, 16, 19, 1, tzinfo=UTC)
+    factory._launch_generation["p"] = 1
+    factory.active_runs["p"] = "run-A"
+    factory.active_run_started_at["p"] = started_at_a
+    factory._active_run_generation["p"] = 1
+    factory._launch_generation["q"] = 2
+    factory.active_runs["q"] = "stale-q"
+    factory._active_run_generation["q"] = 1
+    assert factory._active_run_for_current_generation("q") is None
+
+    factory._create_process_run_record = AsyncMock(side_effect=RuntimeError("db insert down"))
+    captured_task_runs: list[str | None] = []
+    real_register = factory._register_task_completion
+
+    def _spy_register(
+        name: str,
+        task: asyncio.Task[Any],
+        run_public_id: str | None = None,
+        launch_generation: int | None = None,
+    ) -> None:
+        captured_task_runs.append(run_public_id)
+        real_register(name, task, run_public_id, launch_generation)
+
+    cast(Any, factory)._register_task_completion = _spy_register
+    factory.import_class = lambda path, name=None, template=None: _LongRunningProcess
+    spawner_mock = mock.create_autospec(ProcessSpawnerService, instance=True)
+    proc_info = ProcessInstanceInfo(
+        name="p",
+        pid=1234,
+        started_at=datetime.now(UTC),
+        config={},
+        process=cast(subprocess.Popen[bytes], SimpleNamespace(returncode=None)),
+    )
+    spawner_mock.spawn.return_value = proc_info
+    factory.spawner = cast(ProcessSpawnerService, spawner_mock)
+
+    config = ProcessConfigModel(
+        name="p",
+        enabled=True,
+        mode=mode,
+        class_path="tests.dummy.Long",
+        method="start",
+        parameters={},
+        note=None,
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+        tags=(),
+        parameters_schema=None,
+    )
+    await factory.start_process(config)
+
+    assert factory._detached_run_started_at["run-A"] == started_at_a
+    assert "p" not in factory.active_runs
+    if mode is ProcessModeEnum.THREAD:
+        assert captured_task_runs == [None]
+        task = factory.process_tasks.pop("p")
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    else:
+        assert proc_info.run_public_id is None
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    recorder.update_run_record.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_generation_cancel_inside_try_create_run_record_still_finalizes_new_run() -> (
+    None
+):
+    """Finalize a newly created same-generation run cancelled before returning to start_process.
+
+    Given: A launch whose _try_create_run_record stores 'run-B' in active_runs for the current
+        generation and is cancelled while emitting the RUNNING event before returning public_id,
+    When: start_process unwinds through finally with local public_id=None,
+    Then: _cleanup_cancelled_start still finalizes 'run-B' and clears active_runs.
+    """
+    factory = _make_factory()
+    recorder = cast(SimpleNamespace, factory._run_recorder)
+    factory._create_process_run_record = AsyncMock(return_value="run-B")
+    emit_entered = asyncio.Event()
+
+    async def _blocking_emit(**kwargs: Any) -> None:
+        if kwargs["status"] is ProcessRunStatusEnum.RUNNING:
+            emit_entered.set()
+            await asyncio.Event().wait()
+
+    cast(Any, factory)._emit_run_event = _blocking_emit
+    task = asyncio.create_task(factory.start_process(_make_config("p")))
+    await emit_entered.wait()
+    assert factory.active_runs["p"] == "run-B"
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert "p" not in factory.active_runs
+    assert "run-B" in factory._finalized_run_ids
+    recorder.update_run_record.assert_awaited_once_with(
+        "run-B",
+        ProcessRunStatusEnum.FAILED,
+        result=None,
+        error="start cancelled before spawn",
+    )
