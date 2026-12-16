@@ -266,6 +266,7 @@ class CandleAggregator:
         self._forward_fill = forward_fill
         self._flush_grace_s = flush_grace_seconds
         self._buckets: dict[tuple[str, str, int], _HtfBucket] = {}
+        self._earliest_ended: dict[tuple[str, str], int] = {}
         self._open_minutes: dict[str, dict[int, CandleUpdate]] = {}
         self._folded_minute: dict[str, int] = {}
         self._watermark: dict[str, datetime] = {}
@@ -519,10 +520,39 @@ class CandleAggregator:
                 self._finalize_minute(open_minutes.pop(minute))
             if to_finalize:
                 out += self._emit_closed(sym)
+        self._earliest_ended = self._index_earliest_ended(effective)
         for sym in self._symbols_with_state():
             for tf, tf_seconds in self._tf_seconds.items():
                 out += self._flush_timeframe(sym, tf, tf_seconds, effective, fill_at)
         return out
+
+    def _index_earliest_ended(self, effective: datetime) -> dict[tuple[str, str], int]:
+        """Index the earliest live-region, fully-ended bucket of every lane in one pass.
+
+        A lane without a frontier starts its walk there. Building the index once
+        per seal keeps a seal linear in the number of buckets, however many
+        symbols and timeframes have no frontier yet, as after a restart.
+
+        Args:
+            effective: Boundary up to which windows have ended.
+
+        Returns:
+            The earliest qualifying window start per ``(symbol, timeframe)``.
+        """
+        current = {
+            tf: int(self._floor(effective, tf_seconds).timestamp())
+            for tf, tf_seconds in self._tf_seconds.items()
+        }
+        earliest: dict[tuple[str, str], int] = {}
+        for sym, tf, begin_ts in self._buckets:
+            tf_seconds = self._tf_seconds.get(tf)
+            if tf_seconds is None or begin_ts < self._live_epoch_ts:
+                continue
+            if begin_ts + tf_seconds > current[tf]:
+                continue
+            lane = (sym, tf)
+            earliest[lane] = min(begin_ts, earliest.get(lane, begin_ts))
+        return earliest
 
     def window_start(self, timeframe: str, now: datetime) -> datetime | None:
         """Return the canonical UTC window start for a timeframe at ``now``.
@@ -1092,35 +1122,6 @@ class CandleAggregator:
         symbols.update(sym for sym, _tf in self._last_close)
         return symbols
 
-    def _earliest_ended_live_bucket(
-        self, sym: str, tf: str, tf_seconds: int, current_begin_ts: int
-    ) -> int | None:
-        """Return the earliest live-region, fully-ended real bucket window start.
-
-        Seeds the first forward-fill walk when no frontier exists yet. Only
-        buckets that opened at or after the live epoch and whose window ended
-        before the current open window count; an incomplete pre-epoch bucket is
-        excluded — the data path owns that region.
-
-        Args:
-            sym: Symbol.
-            tf: Timeframe label.
-            tf_seconds: Timeframe width in seconds.
-            current_begin_ts: Start of the current open window (UNIX seconds).
-
-        Returns:
-            The earliest qualifying window-start UNIX timestamp, or ``None``.
-        """
-        candidates = [
-            begin_ts
-            for (bucket_sym, bucket_tf, begin_ts) in self._buckets
-            if bucket_sym == sym
-            and bucket_tf == tf
-            and begin_ts >= self._live_epoch_ts
-            and begin_ts + tf_seconds <= current_begin_ts
-        ]
-        return min(candidates, default=None)
-
     def _flush_timeframe(
         self, sym: str, tf: str, tf_seconds: int, now: datetime, fill_at: datetime | None
     ) -> list[tuple[str, CandleUpdate]]:
@@ -1154,7 +1155,7 @@ class CandleAggregator:
         if frontier is not None:
             w = frontier + tf_seconds
         else:
-            earliest = self._earliest_ended_live_bucket(sym, tf, tf_seconds, current_begin_ts)
+            earliest = self._earliest_ended.get((sym, tf))
             if earliest is None:
                 return []
             w = earliest

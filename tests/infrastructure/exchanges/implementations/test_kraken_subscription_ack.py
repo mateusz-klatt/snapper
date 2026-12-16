@@ -771,6 +771,7 @@ def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
         pytest.param(["eth_bad"], ["ETH-EUR"], id="only-bad-rows"),
         pytest.param(["btc_good"], [], id="only-good-rows"),
         pytest.param(["no_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="row-without-symbol"),
+        pytest.param(["blank_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="blank-symbol"),
     ],
 )
 def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
@@ -795,6 +796,7 @@ def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
         "eth_good": {**good, "symbol": "ETH/EUR"},
         "btc_good": {**good, "symbol": "BTC/EUR", "trade_id": 10},
         "no_symbol": {"side": "buy"},
+        "blank_symbol": {"symbol": "", "side": "buy"},
     }
     client = KrakenExchangeClient(api_key="k", api_secret="s")
     client._health_tracker.mark_confirmed("trade", "BTC/EUR")

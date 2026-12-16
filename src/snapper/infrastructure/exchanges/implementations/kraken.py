@@ -4427,7 +4427,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         the frame its symbol's stream stops counting as live until its next
         frame, and the trade builder forgets its history: no flat bar and no
         real bar is published for a minute that may lack the lost trade. A row
-        that names no symbol could belong to any stream, so it ends them all.
+        that names no symbol, or a blank one, could belong to any stream, so it
+        ends them all.
 
         Args:
             data: Raw trade data from WebSocket.
@@ -4436,13 +4437,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         for item in data if isinstance(data, list) else []:
             if not isinstance(item, dict):
                 continue
-            wire_symbol = item.get("symbol")
-            if isinstance(wire_symbol, str):
+            raw_symbol = item.get("symbol")
+            wire_symbol = raw_symbol if isinstance(raw_symbol, str) and raw_symbol else None
+            if wire_symbol is not None:
                 self._health_tracker.mark_data_seen("trade", wire_symbol)
             trades = parse_kraken_trade_list([item])
             if not trades:
                 lost.extend(
-                    [wire_symbol] if isinstance(wire_symbol, str) else self._trade_stream_symbols()
+                    [wire_symbol] if wire_symbol is not None else self._trade_stream_symbols()
                 )
             for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
