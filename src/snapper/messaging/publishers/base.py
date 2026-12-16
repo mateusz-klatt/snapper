@@ -821,6 +821,9 @@ class _TradeDedupState(Enum):
 class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC):
     """Base service for publishing market data via ZMQ messaging."""
 
+    _pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair]
+    _unprotected_candle_repairs: collections.OrderedDict[_CandleRepairKey, None]
+
     _minute_emitter: MinuteCompletionEmitter | None = None
     """Live-evidence gate that completes the base 1m plane, or None.
 
@@ -894,11 +897,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._initialize_completion_state()
         self._candle_flush_loop_task: asyncio.Task[None] | None = None
         self._candle_repair_loop_task: asyncio.Task[None] | None = None
-        self._pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair] = (
-            collections.OrderedDict()
-        )
-        self._unprotected_candle_repairs: collections.OrderedDict[_CandleRepairKey, None] = (
-            collections.OrderedDict()
+        self._pending_candle_repairs, self._unprotected_candle_repairs = (
+            collections.OrderedDict(),
+            collections.OrderedDict(),
         )
         self._pending_late_candle_drops: dict[_LateCandleDropKey, _PendingLateCandleDrop] = {}
         self._repair_drop_key_by_repair_key: dict[_CandleRepairKey, _LateCandleDropKey] = {}
