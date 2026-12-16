@@ -14205,3 +14205,24 @@ def test_reclassification_keeps_queue_order_of_still_unprotected_keys(
     protected.add("BBB-EUR")
     pub._reclassify_candle_repair_protection()
     assert list(pub._unprotected_candle_repairs) == [first, last]
+
+
+def test_full_protected_queue_refuses_an_unprotected_sequenced_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The late-drop repair path refuses an unprotected key the same way.
+
+    Given: A full queue of protected keys.
+    When: A sequenced repair for an unprotected symbol is scheduled.
+    Then: It is refused without error, the queue is unchanged and it is not linked.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    second = _seed_repair(pub, "ETH-EUR", 5)
+    sequenced = _CandleRepairKey("PEPE-EUR", "5m", _candle_minute(10, 10))
+    pub._schedule_candle_repair_key(
+        sequenced, 1, _LateCandleDropKey("PEPE-EUR", _candle_minute(10, 10))
+    )
+    assert list(pub._pending_candle_repairs) == [first, second]
+    assert sequenced not in pub._unprotected_candle_repairs
+    assert sequenced not in pub._repair_drop_key_by_repair_key
