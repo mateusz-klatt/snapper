@@ -1,6 +1,8 @@
 """Verify that live coordinator accounting shares the durable native fill identity."""
 
 from collections.abc import AsyncIterator
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -46,7 +48,10 @@ def _wire_live_handler(
 
 
 async def _record_native_fill(
-    repo: SQLAlchemyRepository, engine: TradingEngineService, sequence: int
+    repo: SQLAlchemyRepository,
+    engine: TradingEngineService,
+    sequence: int,
+    overrides: VenueEventInsertRow | None = None,
 ) -> None:
     """Record a fill whose native identifiers both name the same durable execution."""
     fields: VenueEventInsertRow = {
@@ -58,6 +63,8 @@ async def _record_native_fill(
         "fee_asset": "USD",
         "fee": 0.0,
     }
+    if overrides:
+        fields.update(overrides)
     await trader_fixtures._record_recovery_fill(repo, engine._shard_key, fields)
 
 
@@ -137,7 +144,7 @@ async def test_live_redelivery_matches_legacy_and_pending_alias_bookings(
         assert coord._unbooked_fills[live._shard_key] == [row]
 
 
-@pytest.mark.parametrize("foreign_scope", ["wallet_public_id", "exchange", "client_order_id"])
+@pytest.mark.parametrize("foreign_scope", ["wallet_public_id", "exchange"])
 async def test_live_redelivery_checks_pending_bookings_in_the_same_order_scope(
     monkeypatch: pytest.MonkeyPatch,
     alias_repo: SQLAlchemyRepository,
@@ -145,7 +152,7 @@ async def test_live_redelivery_checks_pending_bookings_in_the_same_order_scope(
 ) -> None:
     """Compare pending booking aliases within the same order scope.
 
-    Given: An alias is pending for a different wallet, exchange or order.
+    Given: An alias is pending for a different wallet or exchange.
     When: A proven fill arrives with that alias in its own scope.
     Then: Both pending records remain and the new fill changes only its own position.
     """
@@ -154,10 +161,8 @@ async def test_live_redelivery_checks_pending_bookings_in_the_same_order_scope(
     foreign = booked_row("cid-1", "T1", 1.0)
     if foreign_scope == "wallet_public_id":
         foreign["wallet_public_id"] = "another-wallet"
-    elif foreign_scope == "exchange":
-        foreign["exchange"] = "kraken_futures"
     else:
-        foreign["client_order_id"] = "another-client-order"
+        foreign["exchange"] = "kraken_futures"
     coord._unbooked_fills[live._shard_key] = [foreign]
     monkeypatch.setattr(coord, "_persist_checkpoint", AsyncMock())
 
@@ -166,6 +171,138 @@ async def test_live_redelivery_checks_pending_bookings_in_the_same_order_scope(
     assert live.position_qty == 1.0
     assert coord.trade_service.get_position(live._shard_key).position_qty == 1.0
     assert [row["exec_key"] for row in coord._unbooked_fills[live._shard_key]] == ["T1", "E1"]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+async def test_live_fill_quarantines_an_alias_reused_by_another_order(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+    restore: bool,
+) -> None:
+    """Keep live engine and trade projection aligned when an order reuses an alias.
+
+    Given: Distinct orders in one shard have native execution IDs and a shared
+        native trade alias, and the first fill is already accounted for.
+    When: The second fill arrives with that alias during runtime or after restore.
+    Then: The guard is not reopened and the second fill has no booking or projection.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    await _record_native_fill(alias_repo, live, 1)
+    await _record_native_fill(
+        alias_repo, live, 2, {"client_order_id": "cid-2", "trade_id": "T1", "cum_fill_size": 1.0}
+    )
+    await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill("E1" if restore else "T1"))
+
+    checkpoint = await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC))
+    assert checkpoint is not None
+    if restore:
+        assert checkpoint["last_venue_event_id"] is not None
+        coord, live = _wire_live_handler(monkeypatch, alias_repo)
+        coord._restore_trade_service_from_checkpoint(checkpoint, live._shard_key, [])
+        coord._restore_engine_from_shard(live, live._shard_key, live.instrument)
+    assert live.position_qty == 1.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 1.0
+    guard = trader_fixtures.guard_of(coord)
+    reopen = AsyncMock()
+    monkeypatch.setattr(guard, "reopen_after_late_fill", reopen)
+    second = trader_fixtures.fill("T1").model_copy(
+        update={
+            "client_order_id": "cid-2",
+            "sequence_id": 2,
+            "public_id": "00000000-0000-7000-8000-000000000002",
+        }
+    )
+
+    with pytest.raises(ValueError, match="live fill aliases conflict"):
+        await coord._handle_execution_fill(_TOPIC, second)
+
+    assert coord._recovery_certification_failed
+    reopen.assert_not_awaited()
+    assert live.position_qty == 1.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 1.0
+    assert await guard.booked_exec_keys(_KEY) == {"E1"}
+    assert await guard.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-2")) == set()
+    assert await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC)) == checkpoint
+
+
+async def test_live_fill_quarantines_a_pending_alias_on_another_order(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository
+) -> None:
+    """Hold an alias clash before a conflicting pending booking can be checkpointed.
+
+    Given: Another order in the same shard has a pending booking for the alias.
+    When: A newly witnessed fill arrives carrying that alias.
+    Then: The pending booking remains alone and the new fill changes no state.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    await _record_native_fill(alias_repo, live, 1)
+    previous = booked_row("cid-2", "T1", 1.0)
+    coord._unbooked_fills[live._shard_key] = [previous]
+    reopen = AsyncMock()
+    monkeypatch.setattr(trader_fixtures.guard_of(coord), "reopen_after_late_fill", reopen)
+
+    with pytest.raises(ValueError, match="live fill aliases conflict"):
+        await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill("T1"))
+
+    assert coord._recovery_certification_failed
+    reopen.assert_not_awaited()
+    assert live.position_qty == 0.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 0.0
+    assert coord._unbooked_fills[live._shard_key] == [previous]
+
+
+async def test_live_fill_quarantines_an_alias_only_the_engine_retains(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository
+) -> None:
+    """Keep the guard untouched if the engine would reject a new booking.
+
+    Given: The engine remembers a fill ID that the trade projection no longer holds.
+    When: A newly witnessed fill arrives with that ID as its canonical alias.
+    Then: The receipt is refused and neither projection nor the guard changes.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    await _record_native_fill(alias_repo, live, 1)
+    live.seen_exec_ids["E1"] = None
+    guard = trader_fixtures.guard_of(coord)
+    reopen = AsyncMock()
+    monkeypatch.setattr(guard, "reopen_after_late_fill", reopen)
+
+    with pytest.raises(ValueError, match="live fill aliases conflict"):
+        await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill("T1"))
+
+    assert coord._recovery_certification_failed
+    reopen.assert_not_awaited()
+    assert live.position_qty == 0.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 0.0
+    assert await guard.booked_exec_keys(_KEY) == set()
+
+
+async def test_live_fills_on_different_orders_with_distinct_aliases_keep_booking(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository
+) -> None:
+    """Apply independent fills even when their economics match within the shard.
+
+    Given: Separate orders have identical fill economics and different aliases.
+    When: Both fills arrive.
+    Then: Both positions reflect two executions and each order has its own receipt.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    await _record_native_fill(alias_repo, live, 1)
+    await _record_native_fill(
+        alias_repo, live, 2, {"client_order_id": "cid-2", "cum_fill_size": 1.0}
+    )
+
+    await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill("T1"))
+    await coord._handle_execution_fill(
+        _TOPIC, trader_fixtures.fill("T2").model_copy(update={"client_order_id": "cid-2"})
+    )
+
+    guard = trader_fixtures.guard_of(coord)
+    assert not coord._recovery_certification_failed
+    assert live.position_qty == 2.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 2.0
+    assert await guard.booked_exec_keys(_KEY) == {"E1"}
+    assert await guard.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-2")) == {"E2"}
 
 
 @pytest.mark.parametrize("failure", ["ambiguous", "unavailable"])

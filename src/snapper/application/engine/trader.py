@@ -5024,6 +5024,9 @@ class TraderCoordinator(RegisterableProcess):
 
         Returns:
             Whether to apply the fill, and its booking row for live fills.
+
+        Raises:
+            ValueError: A new receipt conflicts with an alias already used in its shard.
         """
         row = self._booked_fill_row(engine, fill)
         guard = self.order_resolution
@@ -5044,12 +5047,31 @@ class TraderCoordinator(RegisterableProcess):
                 fill.instrument,
             )
             return False, None
+        if (
+            row["exec_key"] in engine.seen_exec_ids
+            or self.trade_service.has_seen_fill_alias(venue_event)
+            or self._pending_fill_alias_conflicts(row, aliases)
+        ):
+            self._recovery_certification_failed = True
+            raise ValueError(
+                f"live fill aliases conflict for order {key.client_order_id} on {row['shard_key']}"
+            )
         try:
             await guard.reopen_after_late_fill(key)
         except Exception:
             self._recovery_certification_failed = True
             raise
         return True, row
+
+    def _pending_fill_alias_conflicts(self, row: BookedFillInsertRow, aliases: set[str]) -> bool:
+        """Check for a pending alias belonging to another order in the same scope."""
+        return any(
+            other["wallet_public_id"] == row["wallet_public_id"]
+            and other["exchange"] == row["exchange"]
+            and other["client_order_id"] != row["client_order_id"]
+            and other["exec_key"] in aliases
+            for other in self._unbooked_fills.get(row["shard_key"], [])
+        )
 
     async def _refuse_fill_without_exec_id(
         self, guard: OrderResolutionGuard, key: GuardKey, fill: ExecutionData
@@ -5234,9 +5256,9 @@ class TraderCoordinator(RegisterableProcess):
             return
         venue_event = self._live_fill_event(fill, engine)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine, venue_event)
+        admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
         if fill.status == FillStatusEnum.FILLED:
             self._retire_rearmable_cid(fill.client_order_id)
-        admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
         if not admitted:
             return
         await self._resolve_contract_fill_units([venue_event])
