@@ -8,6 +8,7 @@ evidence for reconciliation consistently across live, replay, recovery, and
 PnlTimeline surfaces.
 """
 
+import json
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -25,11 +26,28 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.trader import CheckpointGapContext
+from snapper.application.engine.trader import CheckpointRecoveryContext
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.pnl_anchor_identity import portfolio_pnl_anchor_public_id
+from snapper.application.portfolio.pnl_opening_checkpoint_verifier import PnlCheckpointFallback
+from snapper.application.portfolio.pnl_opening_checkpoint_verifier import (
+    PnlCheckpointResumeEligibility,
+)
+from snapper.application.portfolio.pnl_opening_checkpoint_verifier import (
+    verify_checkpoint_for_resume,
+)
+from snapper.application.portfolio.pnl_timeline_service import PNL_ANCHOR_CALC_VERSION
+from snapper.application.portfolio.pnl_timeline_service import PNL_CARRIED_ANCHOR_CALC_VERSION
+from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_CALC_VERSION
+from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MARK_SOURCE
 from snapper.application.portfolio.pnl_timeline_service import PnlAnchorEvidenceError
+from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPolicy
+from snapper.application.portfolio.pnl_timeline_service import _effective_mark_events
+from snapper.application.portfolio.pnl_timeline_service import _eligible_mark_minutes_and_state
+from snapper.application.portfolio.pnl_timeline_service import _MarkFxWindow
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
@@ -45,12 +63,19 @@ from snapper.data.models import Candle
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import Order
+from snapper.data.models import PortfolioPnlPoint
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
+from snapper.data.pnl_correction_state import IdAggregate
+from snapper.data.pnl_correction_state import PnlCorrectionKey
+from snapper.data.pnl_correction_state import PnlOpeningCheckpointCertificate
+from snapper.data.pnl_correction_state import PnlOpeningCheckpointRecord
+from snapper.data.repository import PortfolioPnlSampleScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _PnlTimelineExecutionPrefixSource
+from snapper.data.repository_types import PnlTimelineCandleRow
 from snapper.data.repository_types import PnlTimelineOpeningExecutionRow
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.schemas.data import ExecutionData
@@ -241,7 +266,12 @@ async def _seed_eth_eur_instrument(repo: SQLAlchemyRepository) -> None:
 
 
 def test_unleveraged_spot_sell_from_flat_keeps_sizing_clean() -> None:
-    """Cash spot SELL of unrecorded coins leaves position flat and sizing exact."""
+    """Cash spot SELL of unrecorded coins leaves position flat and sizing exact.
+
+    Given: A flat live Kraken Spot engine without margin leverage,
+    When: a proven cash spot sell fill is applied and strategy sizing runs,
+    Then: position stays flat at 0.0 and desired buy units are not inflated.
+    """
     engine = _make_engine(leverage=None)
     policy = _make_policy()
     fill = _make_fill("sell", 0.10, 2000.0, trade_id="cash-sell-1")
@@ -263,7 +293,12 @@ def test_unleveraged_spot_sell_from_flat_keeps_sizing_clean() -> None:
 
 
 def test_leveraged_spot_margin_sell_preserves_short_and_reduce_only_close() -> None:
-    """Proven margin spot SELL projects a real short and reduce-only close."""
+    """Proven margin spot SELL projects a real short and reduce-only close.
+
+    Given: A live Kraken Spot engine trading with margin leverage two,
+    When: a proven margin spot sell fill is applied and target zero is sized,
+    Then: a -0.10 short is projected and closing emits a reduce-only buy.
+    """
     engine = _make_engine(leverage=2)
     policy = _make_policy()
     fill = _make_fill("sell", 0.10, 2000.0, trade_id="margin-sell-1")
@@ -281,7 +316,12 @@ def test_leveraged_spot_margin_sell_preserves_short_and_reduce_only_close() -> N
 
 
 def test_known_cash_buy_and_partial_overshoot_sell_clamp_to_flat() -> None:
-    """Cash spot BUY followed by oversized cash SELL snaps flat cleanly."""
+    """Cash spot BUY followed by oversized cash SELL snaps flat cleanly.
+
+    Given: A live Kraken Spot cash position holding 0.04 ETH,
+    When: a proven cash sell of 0.10 ETH arrives exceeding recorded inventory,
+    Then: the position clamps cleanly to flat 0.0 without opening a phantom short.
+    """
     engine = _make_engine(leverage=None)
     policy = _make_policy()
     assert (
@@ -312,7 +352,12 @@ def test_known_cash_buy_and_partial_overshoot_sell_clamp_to_flat() -> None:
 
 
 def test_ambiguous_spot_financing_refuses_without_mutating_engine_or_trade_service() -> None:
-    """Ambiguous Kraken Spot SELL fails closed before mutating state or dedup caches."""
+    """Ambiguous Kraken Spot SELL fails closed before mutating state or dedup caches.
+
+    Given: Fresh TradingEngineService and TradeService instances at flat 0.0,
+    When: a Kraken Spot sell fill with unknown financing is applied,
+    Then: both raise AmbiguousSpotFinancingError without mutating position, cash, or dedup state.
+    """
     engine = _make_engine(leverage=None)
     fill = _make_fill("sell", 0.10, 2000.0, trade_id="ambig-1")
     with pytest.raises(AmbiguousSpotFinancingError):
@@ -333,7 +378,14 @@ def test_ambiguous_spot_financing_refuses_without_mutating_engine_or_trade_servi
 
 @pytest.mark.asyncio
 async def test_repository_get_fill_financing_and_no_bypass_override(tmp_path: Path) -> None:
-    """get_fill_financing separates spot/margin/unknown and cannot be bypassed."""
+    """get_fill_financing separates spot/margin/unknown and cannot be bypassed.
+
+    Given: A database with scoped cash, margin, foreign, conflicting, and zero-leverage
+        Order and TradeCommand witnesses,
+    When: repository get_fill_financing and coordinator _resolve_spot_fill_financing run,
+    Then: unanimous scoped evidence classifies cleanly, conflicts stay unknown, and
+        pre-populated spoofed event keys are overwritten from durable storage.
+    """
     repo = _make_repo(tmp_path, "financing.db")
     try:
         assert await repo.get_fill_financing([]) == {}
@@ -797,7 +849,14 @@ async def test_conflicting_spot_financing_holds_live_restart_recovery_and_timeli
     order_leverage: int | None,
     command_leverage: int | None,
 ) -> None:
-    """Conflicting Order vs TradeCommand leverage fails closed identically on every path."""
+    """Conflicting Order vs TradeCommand leverage fails closed identically on every path.
+
+    Given: A Kraken Spot ETH-EUR sell whose durable Order and TradeCommand disagree on
+        cash versus margin leverage,
+    When: live fill handling, restart replay, checkpoint delta, digest check, and
+        PnlTimeline cold and post-activation reads execute,
+    Then: every path fails closed and holds the shard or withholds the timeline.
+    """
     monkeypatch.setattr(
         trader_module,
         "resolve_symbol_public_id",
@@ -887,7 +946,14 @@ async def test_conflicting_spot_financing_holds_live_restart_recovery_and_timeli
 async def test_cold_activation_cash_spot_sell_from_flat_usd_needs_no_price_fx(
     tmp_path: Path,
 ) -> None:
-    """Cold USD activation with pre-activation cash ETH-EUR SELL needs no EUR-USD price FX."""
+    """Cold USD activation with pre-activation cash ETH-EUR SELL needs no EUR-USD price FX.
+
+    Given: A flat wallet with a pre-activation unleveraged ETH-EUR cash sell and no
+        EUR-USD FX candles at the sell minute,
+    When: a USD-valued PnlTimeline activates cold and later receives a fee-bearing cash sell,
+    Then: cold activation completes cleanly with zero rate sources and only the later fee
+        consumes EUR-USD FX.
+    """
     repo = _make_repo(tmp_path, "cold-activation-fx.db")
     try:
         shard = _shard_key()
@@ -1100,7 +1166,14 @@ async def test_cold_activation_cash_spot_sell_from_flat_usd_needs_no_price_fx(
 async def test_pnl_timeline_end_to_end_separates_cash_and_margin_spot_sells(
     tmp_path: Path,
 ) -> None:
-    """DB-backed PnlTimeline keeps proven cash spot SELL flat and preserves margin shorts."""
+    """DB-backed PnlTimeline keeps proven cash spot SELL flat and preserves margin shorts.
+
+    Given: An activated EUR PnlTimeline with an unleveraged ETH-EUR cash sell followed by
+        a proven leveraged margin sell from flat,
+    When: the series is built after each fill against falling ETH-EUR marks,
+    Then: the cash sell records only its fee with zero unrealized P&L while the margin sell
+        opens a real short with positive unrealized gain.
+    """
     repo = _make_repo(tmp_path, "pnl-timeline-670.db")
     try:
         shard = _shard_key()
@@ -1368,7 +1441,13 @@ async def test_conflicting_spot_financing_holds_checkpoint_gap_overlay_and_venue
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ambiguous financing quarantines both checkpoint gap overlay and venue-only gap recovery."""
+    """Ambiguous financing quarantines both checkpoint gap overlay and venue-only gap recovery.
+
+    Given: A gapped Kraken Spot shard carrying a fill_observed event whose Order and
+        TradeCommand disagree on leverage with no matching Execution row,
+    When: checkpoint gap overlay and venue-gap rebuild execute,
+    Then: both refuse the fold, revoke recovery trust, and hold the shard for reconciliation.
+    """
     monkeypatch.setattr(
         trader_module,
         "resolve_symbol_public_id",
@@ -1492,7 +1571,13 @@ async def test_conflicting_spot_financing_holds_checkpoint_gap_overlay_and_venue
 async def test_pnl_timeline_spot_financing_helpers_fail_closed_on_missing_metadata(
     tmp_path: Path,
 ) -> None:
-    """Missing symbol metadata, conflicting commands, or missing ids classify as unknown."""
+    """Missing symbol metadata, conflicting commands, or missing ids classify as unknown.
+
+    Given: Prefix source metadata with a missing instrument, an ambiguous multi-symbol
+        mapping, conflicting witness commands, and an id-less Kraken Spot row,
+    When: the timeline spot-financing helper methods classify the rows,
+    Then: every unproven or ambiguous input fails closed to unknown.
+    """
     repo = _make_repo(tmp_path, "spot-financing-meta.db")
     try:
         exec_no_inst = Execution(public_id="exec-no-inst")
@@ -1565,3 +1650,1220 @@ async def test_pnl_timeline_spot_financing_helpers_fail_closed_on_missing_metada
         assert row["spot_financing"] == "unknown"
     finally:
         await repo.engine.dispose()
+
+
+async def _seed_command_only_spot_sell(
+    repo: SQLAlchemyRepository,
+    order_leverage: int | None,
+    command_leverage: int | None,
+) -> tuple[str, str]:
+    """Seed a Kraken Spot fill carrying only command_public_id alongside Order and TradeCommand."""
+    shard = _shard_key()
+    order_pid = "019d0000-0000-7000-8000-00000000a001"
+    cmd_pid = "019d0000-0000-7000-8000-00000000a002"
+    await _seed_eth_eur_instrument(repo)
+    async with repo.session() as session, session.begin():
+        session.add_all(
+            [
+                Order(
+                    public_id=order_pid,
+                    timestamp=_T1,
+                    session_id="s1",
+                    sequence_id=3,
+                    instrument_public_id=_INST_ETH_EUR,
+                    mode="live",
+                    wallet_public_id=_WALLET_ID,
+                    client_order_id="cid-cmd-only-e2e",
+                    created_at=_T1,
+                    side="sell",
+                    order_type="limit",
+                    size=0.10,
+                    status="filled",
+                    leverage=order_leverage,
+                ),
+                TradeCommand(
+                    public_id=cmd_pid,
+                    timestamp=_T1,
+                    session_id="s1",
+                    sequence_id=4,
+                    shard_key=shard,
+                    wallet_public_id=_WALLET_ID,
+                    exchange=ExchangeEnum.KRAKEN,
+                    instrument="ETH-EUR",
+                    mode="live",
+                    strategy_id="strat-670",
+                    command_type="create",
+                    client_order_id="cid-cmd-only-e2e",
+                    venue_client_id="vcid-cmd-only-e2e",
+                    side="sell",
+                    quantity=0.10,
+                    order_type="limit",
+                    status="filled",
+                    created_at=_T1,
+                    leverage=command_leverage,
+                ),
+                VenueEvent(
+                    public_id="019d0000-0000-7000-8000-00000000a004",
+                    timestamp=_T1,
+                    session_id="s1",
+                    sequence_id=5,
+                    event_type="fill_observed",
+                    shard_key=shard,
+                    wallet_public_id=_WALLET_ID,
+                    command_public_id=cmd_pid,
+                    exchange=ExchangeEnum.KRAKEN,
+                    instrument="ETH-EUR",
+                    mode="live",
+                    client_order_id=None,
+                    side="sell",
+                    status="filled",
+                    fill_price=2000.0,
+                    fill_size=0.10,
+                    cum_fill_size=0.10,
+                    fee=0.0,
+                    fee_asset="EUR",
+                    exec_id="exec-cmd-only-e2e",
+                    trade_id="trade-cmd-only-e2e",
+                    venue_timestamp=_T1,
+                    received_at=_T1,
+                ),
+            ]
+        )
+    return shard, cmd_pid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param((None, 2, "unknown", None, None), id="order-cash-cmd-margin"),
+        pytest.param((2, None, "unknown", None, None), id="order-margin-cmd-cash"),
+        pytest.param((2, 2, "margin", "margin", -0.10), id="both-margin"),
+        pytest.param((None, None, "spot", "spot", 0.0), id="both-cash"),
+    ],
+)
+async def test_command_only_fill_derives_client_order_id_and_catches_order_conflicts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[int | None, int | None, SpotFillFinancing, str | None, float | None],
+) -> None:
+    """Command-only fills derive client_order_id and cross-check matching Order rows.
+
+    Given: A Kraken Spot sell VenueEvent with command_public_id set and client_order_id
+        omitted alongside durable Order and TradeCommand rows,
+    When: get_fill_financing, get_shard_fill_financing, and restart gap recovery run,
+    Then: conflicting leverages fail closed and hold the shard while unanimous leverages
+        project the exact spot or margin position.
+    """
+    order_leverage, command_leverage, expected_fill, expected_shard, expected_pos = case
+    monkeypatch.setattr(
+        trader_module,
+        "resolve_symbol_public_id",
+        AsyncMock(return_value=_SYM_ETH_EUR),
+    )
+    repo = _make_repo(tmp_path, f"cmd-only-{order_leverage}-{command_leverage}.db")
+    try:
+        shard, cmd_pid = await _seed_command_only_spot_sell(repo, order_leverage, command_leverage)
+        events = await repo.get_venue_events_after(shard, 0)
+        assert await repo.get_fill_financing(events) == {events[0]["id"]: expected_fill}
+        assert await repo.get_shard_fill_financing(shard, _WALLET_ID) == expected_shard
+        coord = _make_coordinator(repo)
+        rebuilt = await coord._rebuild_shard_if_gapped(shard, _T2)
+        if expected_pos is None:
+            assert rebuilt is False
+            assert coord._refuse_failed_recovery_shard(shard) is True
+        else:
+            assert rebuilt is True
+            assert coord.trade_service.get_position(shard).position_qty == pytest.approx(
+                expected_pos
+            )
+            assert cmd_pid
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_command_only_mixed_batch_and_ambiguous_identities(tmp_path: Path) -> None:
+    """Mixed batches isolate per-event command derivation and fail closed on ambiguity.
+
+    Given: A single batch mixing a command-only conflict, a command-only margin match,
+        an explicit-CID cash match, a missing command, a blank-CID command, and a sibling
+        command sharing one derived CID,
+    When: get_fill_financing classifies the entire batch together,
+    Then: each event resolves strictly from its own scoped witnesses without leakage.
+    """
+    repo = _make_repo(tmp_path, "cmd-only-batch.db")
+    try:
+        shard = _shard_key()
+        await _seed_eth_eur_instrument(repo)
+        cmd_conflict = "019d0000-0000-7000-8000-00000000b001"
+        cmd_margin = "019d0000-0000-7000-8000-00000000b002"
+        cmd_blank = "019d0000-0000-7000-8000-00000000b003"
+        cmd_sib_a = "019d0000-0000-7000-8000-00000000b004"
+        cmd_sib_b = "019d0000-0000-7000-8000-00000000b005"
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000b101",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-batch-conflict",
+                        created_at=_T0,
+                        side="sell",
+                        order_type="limit",
+                        size=0.1,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    TradeCommand(
+                        public_id=cmd_conflict,
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="create",
+                        client_order_id="cid-batch-conflict",
+                        venue_client_id="vc-1",
+                        side="sell",
+                        quantity=0.1,
+                        order_type="limit",
+                        status="filled",
+                        created_at=_T0,
+                        leverage=2,
+                    ),
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000b102",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=5,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-batch-margin",
+                        created_at=_T0,
+                        side="sell",
+                        order_type="limit",
+                        size=0.1,
+                        status="filled",
+                        leverage=2,
+                    ),
+                    TradeCommand(
+                        public_id=cmd_margin,
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=6,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="create",
+                        client_order_id="cid-batch-margin",
+                        venue_client_id="vc-2",
+                        side="sell",
+                        quantity=0.1,
+                        order_type="limit",
+                        status="filled",
+                        created_at=_T0,
+                        leverage=2,
+                    ),
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000b103",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=7,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-batch-spot",
+                        created_at=_T0,
+                        side="sell",
+                        order_type="limit",
+                        size=0.1,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    TradeCommand(
+                        public_id=cmd_blank,
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=8,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="create",
+                        client_order_id="",
+                        venue_client_id="vc-3",
+                        side="sell",
+                        quantity=0.1,
+                        order_type="limit",
+                        status="filled",
+                        created_at=_T0,
+                        leverage=2,
+                    ),
+                    TradeCommand(
+                        public_id=cmd_sib_a,
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=9,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="create",
+                        client_order_id="cid-batch-sibling",
+                        venue_client_id="vc-4",
+                        side="sell",
+                        quantity=0.1,
+                        order_type="limit",
+                        status="filled",
+                        created_at=_T0,
+                        leverage=2,
+                    ),
+                    TradeCommand(
+                        public_id=cmd_sib_b,
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=10,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="submit",
+                        client_order_id="cid-batch-sibling",
+                        venue_client_id="vc-5",
+                        side="sell",
+                        quantity=0.1,
+                        order_type="limit",
+                        status="filled",
+                        created_at=_T0,
+                        leverage=2,
+                    ),
+                ]
+            )
+        batch = [
+            _make_venue_event(1, client_order_id=None, command_public_id=cmd_conflict),
+            _make_venue_event(2, client_order_id=None, command_public_id=cmd_margin),
+            _make_venue_event(3, client_order_id="cid-batch-spot", command_public_id=None),
+            _make_venue_event(4, client_order_id=None, command_public_id="missing-cmd"),
+            _make_venue_event(5, client_order_id=None, command_public_id=cmd_blank),
+            _make_venue_event(6, client_order_id=None, command_public_id=cmd_sib_a),
+        ]
+        assert await repo.get_fill_financing(batch) == {
+            1: "unknown",
+            2: "margin",
+            3: "spot",
+            4: "unknown",
+            5: "unknown",
+            6: "unknown",
+        }
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mixed_cash_and_margin_live_checkpoint_and_pnl_timeline_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Mixed cash and margin fills fail closed on live, checkpoint restore, and PnlTimeline.
+
+    Given: An open Kraken Spot margin long of +1.0 ETH followed by an unleveraged cash
+        sell of 1.0 ETH on the same shard,
+    When: live engine, TradeService, checkpoint delta restore, and PnlTimeline process them,
+    Then: every surface refuses to blend cash and margin inventories without partial mutation.
+    """
+    engine = _make_engine(leverage=2)
+    assert engine.apply_fill(
+        _make_fill("buy", 1.0, 100.0, trade_id="mb-1"), spot_financing="margin"
+    )
+    assert engine.pool_spot_financing == "margin"
+    with pytest.raises(AmbiguousSpotFinancingError):
+        engine.apply_fill(_make_fill("sell", 1.0, 110.0, trade_id="cs-1"), spot_financing="spot")
+    assert engine.position_qty == pytest.approx(1.0)
+    assert "cs-1" not in engine.seen_exec_ids
+
+    service = TradeService()
+    margin_buy_ev = _make_venue_event(1)
+    margin_buy_ev["side"] = "buy"
+    margin_buy_ev["fill_size"] = 1.0
+    margin_buy_ev["fill_price"] = 100.0
+    margin_buy_ev["spot_financing"] = "margin"
+    service.apply_venue_event(margin_buy_ev)
+    cash_sell_ev = _make_venue_event(2)
+    cash_sell_ev["side"] = "sell"
+    cash_sell_ev["fill_size"] = 1.0
+    cash_sell_ev["fill_price"] = 110.0
+    cash_sell_ev["spot_financing"] = "spot"
+    with pytest.raises(AmbiguousSpotFinancingError):
+        service.apply_venue_event(cash_sell_ev)
+    assert service.get_position(margin_buy_ev["shard_key"]).position_qty == pytest.approx(1.0)
+
+    repo = _make_repo(tmp_path, "mixed-pool-e2e.db")
+    try:
+        shard = _shard_key()
+        await _seed_eth_eur_instrument(repo)
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000c001",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-mix-mb",
+                        created_at=_T0,
+                        side="buy",
+                        order_type="limit",
+                        size=1.0,
+                        status="filled",
+                        leverage=2,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000c002",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-mix-mb",
+                        side="buy",
+                        status="filled",
+                        fill_price=100.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-mix-mb",
+                        trade_id="trade-mix-mb",
+                        venue_timestamp=_T0,
+                        received_at=_T0,
+                    ),
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000c003",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=5,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-mix-cs",
+                        created_at=_T1,
+                        side="sell",
+                        order_type="limit",
+                        size=1.0,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000c004",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=6,
+                        order_public_id="019d0000-0000-7000-8000-00000000c001",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=1,
+                        exec_id="exec-mix-mb",
+                        trade_id="trade-mix-mb",
+                        side="buy",
+                        status="filled",
+                        price=100.0,
+                        size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T0,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000c005",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=7,
+                        order_public_id="019d0000-0000-7000-8000-00000000c003",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=2,
+                        exec_id="exec-mix-cs",
+                        trade_id="trade-mix-cs",
+                        side="sell",
+                        status="filled",
+                        price=110.0,
+                        size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T1,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000c006",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=8,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-mix-cs",
+                        side="sell",
+                        status="filled",
+                        fill_price=110.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-mix-cs",
+                        trade_id="trade-mix-cs",
+                        venue_timestamp=_T1,
+                        received_at=_T1,
+                    ),
+                    TradeProjectionCheckpoint(
+                        public_id="019d0000-0000-7000-8000-00000000c007",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=9,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        position_qty=1.0,
+                        entry_price=100.0,
+                        position_opened_at=_T0,
+                        realized_pnl=0.0,
+                        cash=9_900.0,
+                        peak_equity=10_000.0,
+                        turnover=100.0,
+                        last_venue_event_id=1,
+                        projection_calc_version=PROJECTION_CALC_VERSION,
+                        checkpoint_at=_T0,
+                    ),
+                ]
+            )
+        checkpoints = await repo.get_all_checkpoints(_T2)
+        coord = _make_coordinator(repo)
+        ctx = CheckpointRecoveryContext(
+            shard_key=shard,
+            exchange=ExchangeEnum.KRAKEN,
+            instrument="ETH-EUR",
+            mode="live",
+            strategy_tag=None,
+            wallet_public_id=_WALLET_ID,
+        )
+        assert (
+            await coord._restore_checkpoint_trade_service(ctx, checkpoints[0], [cash_sell_ev])
+            is False
+        )
+        assert coord._refuse_failed_recovery_shard(shard) is True
+
+        with pytest.raises(PnlAnchorEvidenceError):
+            await build_wallet_pnl_series(
+                repo, _WALLET_ID, "live", _T2, _T2, "1m", _T2, valuation_ccy="EUR"
+            )
+    finally:
+        await repo.engine.dispose()
+
+
+def test_zero_price_clamped_cash_spot_sell_does_not_suppress_subsequent_mark_fx() -> None:
+    """A zero-price clamped cash sell leaves mark FX eligible for a later valid open.
+
+    Given: A flat Kraken Spot shard receiving a cash sell with price 0.0 followed by a
+        valid cash buy at 2000.0,
+    When: _effective_mark_events and _eligible_mark_minutes_and_state evaluate marks,
+    Then: the clamped zero-effective sell does not latch mark_eligible false and the
+        subsequent open minute requests mark FX normally.
+    """
+    rows: list[PnlTimelineOpeningExecutionRow] = [
+        {
+            "public_id": "e1",
+            "instrument_public_id": _INST_ETH_EUR,
+            "exchange": ExchangeEnum.KRAKEN,
+            "scope_sequence": 1,
+            "order_public_id": "o1",
+            "client_order_id": "c1",
+            "shard_key": _shard_key(),
+            "side": "sell",
+            "status": "filled",
+            "size": 1.0,
+            "price": 0.0,
+            "fee": 0.0,
+            "fee_asset": "EUR",
+            "executed_at": _T0,
+            "timestamp": _T0,
+            "exec_id": "ex1",
+            "trade_id": "tr1",
+            "spot_financing": "spot",
+        },
+        {
+            "public_id": "e2",
+            "instrument_public_id": _INST_ETH_EUR,
+            "exchange": ExchangeEnum.KRAKEN,
+            "scope_sequence": 2,
+            "order_public_id": "o2",
+            "client_order_id": "c2",
+            "shard_key": _shard_key(),
+            "side": "buy",
+            "status": "filled",
+            "size": 1.0,
+            "price": 2000.0,
+            "fee": 0.0,
+            "fee_asset": "EUR",
+            "executed_at": _T1,
+            "timestamp": _T1,
+            "exec_id": "ex2",
+            "trade_id": "tr2",
+            "spot_financing": "spot",
+        },
+    ]
+    candles: list[PnlTimelineCandleRow] = [
+        {"instrument_public_id": _INST_ETH_EUR, "open_at": _T0, "close": 2000.0},
+        {"instrument_public_id": _INST_ETH_EUR, "open_at": _T1, "close": 2100.0},
+    ]
+    events_by_inst, shadows = _effective_mark_events(
+        rows,
+        {_INST_ETH_EUR: "ETH"},
+        {_INST_ETH_EUR: "EUR"},
+    )
+    window = _MarkFxWindow(grid_start=_T0, to_time=_T2, regression_shadows=shadows)
+    minutes, state = _eligible_mark_minutes_and_state(
+        _INST_ETH_EUR,
+        candles,
+        events_by_inst[_INST_ETH_EUR],
+        {},
+        window,
+    )
+    assert state.mark_eligible is True
+    assert minutes == {_T1, _T2}
+
+
+async def _seed_legacy_anchor(
+    repo: SQLAlchemyRepository,
+    *,
+    calc_version: str,
+    shard: str,
+    position_qty: float,
+    watermarks: dict[str, int] | None = None,
+) -> str:
+    """Persist one canonical legacy 5A.13 or 5A.14-carry anchor row for upgrade tests."""
+    anchor_pid = portfolio_pnl_anchor_public_id(_WALLET_ID, "live", "EUR")
+    t0_mark = 100.0
+    opening_unrealized = position_qty * (t0_mark - 100.0)
+    pool_entry: dict[str, object] = {
+        "instrument_public_id": _INST_ETH_EUR,
+        "shard_key": shard,
+        "exchange": ExchangeEnum.KRAKEN,
+        "position_qty": position_qty,
+        "historical_entry_price": 100.0,
+        "t0_mark": t0_mark,
+        "opening_unrealized_value": opening_unrealized,
+    }
+    if calc_version == PNL_CARRIED_ANCHOR_CALC_VERSION:
+        pool_entry["t0_mark_source_minute"] = _T0.strftime("%Y-%m-%dT%H:%M:%SZ")
+    opening_json = json.dumps(
+        {
+            "annulments": [],
+            "native_basket": {_INST_ETH_EUR: position_qty},
+            "pools": [pool_entry],
+            "schema_version": 3,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    contrib_json = json.dumps(
+        {
+            "pools": [
+                {
+                    "exchange": ExchangeEnum.KRAKEN,
+                    "instrument_public_id": _INST_ETH_EUR,
+                    "shard_key": shard,
+                    "weights": [
+                        {
+                            "origin": "unattributed",
+                            "quantity": abs(position_qty),
+                            "strategy_name": None,
+                        }
+                    ],
+                }
+            ],
+            "schema_version": 3,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    watermarks_json = json.dumps(
+        {ExchangeEnum.KRAKEN: 1} if watermarks is None else watermarks,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    async with repo.session() as session, session.begin():
+        session.add(
+            PortfolioPnlPoint(
+                public_id=anchor_pid,
+                timestamp=_T1,
+                session_id="019d0000-0000-7000-8000-000000005100",
+                sequence_id=20,
+                wallet_public_id=_WALLET_ID,
+                mode="live",
+                valuation_ccy="EUR",
+                point_time=_T1,
+                point_kind="anchor",
+                epoch_public_id=anchor_pid,
+                calc_version=calc_version,
+                valuation_status="complete",
+                realized_pnl=0.0,
+                fee_pnl=0.0,
+                accrual_pnl=0.0,
+                unrealized_pnl=opening_unrealized,
+                mark_source=PNL_TIMELINE_MARK_SOURCE,
+                mark_time=_T1,
+                opening_basket_json=opening_json,
+                contributions_json=contrib_json,
+                watermarks_json=watermarks_json,
+            )
+        )
+    return anchor_pid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "calc_version",
+    [
+        pytest.param(PNL_ANCHOR_CALC_VERSION, id="legacy-5A.13"),
+        pytest.param(PNL_CARRIED_ANCHOR_CALC_VERSION, id="legacy-5A.14-carry"),
+    ],
+)
+async def test_saved_legacy_synthetic_short_anchor_fails_closed_preserving_audit_history(
+    tmp_path: Path,
+    calc_version: str,
+) -> None:
+    """Pre-upgrade anchors freezing a cash synthetic short fail closed without deleting audit rows.
+
+    Given: A persisted legacy 5A.13 or 5A.14-carry anchor containing a -1.0 synthetic short
+        derived from a pre-activation unleveraged cash spot sell,
+    When: exact and carried PnlTimeline series reads execute under 5A.19,
+    Then: both fail closed with PnlAnchorEvidenceError naming anchor_spot_financing_drift and
+        leave the persisted anchor row untouched in storage.
+    """
+    repo = _make_repo(tmp_path, f"legacy-anchor-{calc_version}.db")
+    try:
+        shard = _shard_key()
+        await _seed_eth_eur_instrument(repo)
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000d001",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-legacy-cash",
+                        created_at=_T0,
+                        side="sell",
+                        order_type="limit",
+                        size=1.0,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000d002",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        order_public_id="019d0000-0000-7000-8000-00000000d001",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=1,
+                        exec_id="exec-legacy-cash",
+                        trade_id="trade-legacy-cash",
+                        side="sell",
+                        status="filled",
+                        price=100.0,
+                        size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T0,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000d003",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=5,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-legacy-cash",
+                        side="sell",
+                        status="filled",
+                        fill_price=100.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-legacy-cash",
+                        trade_id="trade-legacy-cash",
+                        venue_timestamp=_T0,
+                        received_at=_T0,
+                    ),
+                    Candle(
+                        public_id="019d0000-0000-7000-8000-00000000d004",
+                        timestamp=_T2,
+                        session_id="s1",
+                        sequence_id=6,
+                        instrument_public_id=_INST_ETH_EUR,
+                        timeframe="1m",
+                        open_at=_T1,
+                        open=110.0,
+                        high=110.0,
+                        low=110.0,
+                        close=110.0,
+                        volume=10.0,
+                        source="native",
+                        complete=True,
+                    ),
+                ]
+            )
+        anchor_pid = await _seed_legacy_anchor(
+            repo,
+            calc_version=calc_version,
+            shard=shard,
+            position_qty=-1.0,
+        )
+        for policy in (
+            PnlSeriesReadPolicy(carry_valuation=False),
+            PnlSeriesReadPolicy(carry_valuation=True),
+        ):
+            with pytest.raises(PnlAnchorEvidenceError, match="anchor_spot_financing_drift"):
+                await build_wallet_pnl_series(
+                    repo,
+                    _WALLET_ID,
+                    "live",
+                    _T1,
+                    _T2,
+                    "1m",
+                    _T2,
+                    valuation_ccy="EUR",
+                    policy=policy,
+                )
+        preserved = await repo.get_portfolio_pnl_anchor(_WALLET_ID, "live", "EUR", None)
+        assert preserved is not None
+        assert preserved["public_id"] == anchor_pid
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_saved_legacy_valid_margin_anchor_hydrates_and_5a18_checkpoint_falls_back(
+    tmp_path: Path,
+) -> None:
+    """Valid legacy margin anchors hydrate financing while legacy 5A.18 checkpoints fall back.
+
+    Given: A persisted legacy 5A.13 anchor matching a pre-activation margin long plus a
+        legacy 5A.18 opening checkpoint record,
+    When: the series reads cleanly, then receives a post-activation cash sell, and
+        verify_checkpoint_for_resume inspects the 5A.18 checkpoint under 5A.19,
+    Then: the valid margin anchor succeeds before conflict, catches the post-activation
+        mixed cash sell, and the 5A.18 checkpoint falls back with checkpoint_version_mismatch.
+    """
+    repo = _make_repo(tmp_path, "legacy-anchor-margin.db")
+    try:
+        shard = _shard_key()
+        await _seed_eth_eur_instrument(repo)
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000e001",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-legacy-margin",
+                        created_at=_T0,
+                        side="buy",
+                        order_type="limit",
+                        size=1.0,
+                        status="filled",
+                        leverage=2,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000e002",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        order_public_id="019d0000-0000-7000-8000-00000000e001",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=1,
+                        exec_id="exec-legacy-margin",
+                        trade_id="trade-legacy-margin",
+                        side="buy",
+                        status="filled",
+                        price=100.0,
+                        size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T0,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000e003",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=5,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-legacy-margin",
+                        side="buy",
+                        status="filled",
+                        fill_price=100.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-legacy-margin",
+                        trade_id="trade-legacy-margin",
+                        venue_timestamp=_T0,
+                        received_at=_T0,
+                    ),
+                    Candle(
+                        public_id="019d0000-0000-7000-8000-00000000e004",
+                        timestamp=_T2,
+                        session_id="s1",
+                        sequence_id=6,
+                        instrument_public_id=_INST_ETH_EUR,
+                        timeframe="1m",
+                        open_at=_T1,
+                        open=110.0,
+                        high=110.0,
+                        low=110.0,
+                        close=110.0,
+                        volume=10.0,
+                        source="native",
+                        complete=True,
+                    ),
+                ]
+            )
+        anchor_pid = await _seed_legacy_anchor(
+            repo,
+            calc_version=PNL_ANCHOR_CALC_VERSION,
+            shard=shard,
+            position_qty=1.0,
+        )
+        clean = await build_wallet_pnl_series(
+            repo, _WALLET_ID, "live", _T1, _T2, "1m", _T2, valuation_ccy="EUR"
+        )
+        assert clean.points[-1].valuation_status == "complete"
+        assert clean.points[-1].unrealized_pnl == pytest.approx(10.0)
+
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000e011",
+                        timestamp=_T2,
+                        session_id="s1",
+                        sequence_id=7,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-post-cash",
+                        created_at=_T2,
+                        side="sell",
+                        order_type="limit",
+                        size=1.0,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000e012",
+                        timestamp=_T2,
+                        session_id="s1",
+                        sequence_id=8,
+                        order_public_id="019d0000-0000-7000-8000-00000000e011",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=2,
+                        exec_id="exec-post-cash",
+                        trade_id="trade-post-cash",
+                        side="sell",
+                        status="filled",
+                        price=110.0,
+                        size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T2,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000e013",
+                        timestamp=_T2,
+                        session_id="s1",
+                        sequence_id=9,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-post-cash",
+                        side="sell",
+                        status="filled",
+                        fill_price=110.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-post-cash",
+                        trade_id="trade-post-cash",
+                        venue_timestamp=_T2,
+                        received_at=_T2,
+                    ),
+                ]
+            )
+        mixed = await build_wallet_pnl_series(
+            repo, _WALLET_ID, "live", _T1, _T2, "1m", _T2, valuation_ccy="EUR"
+        )
+        assert mixed.points[-1].valuation_status == "incomplete"
+        assert any(r.reason == "fill_evidence_gap" for r in mixed.points[-1].incompleteness_reasons)
+
+        key = PnlCorrectionKey(
+            wallet_public_id=_WALLET_ID,
+            mode="live",
+            valuation_ccy="EUR",
+            epoch_public_id=anchor_pid,
+            calc_version="5C.6",
+        )
+        legacy_record = PnlOpeningCheckpointRecord(
+            certificate=PnlOpeningCheckpointCertificate(
+                key=key,
+                timeline_calc_version="5A.18",
+                fx_policy_version="pnl-fiat-pointwise-v1",
+                schema_version=1,
+                anchor_public_id=anchor_pid,
+                anchor_digest="a" * 64,
+                source_generation=1,
+                checkpoint_minute=_T1,
+                as_of=_T1,
+                cutoff_execution_watermarks={"kraken": 1},
+                execution_chain_digests={"kraken": "b" * 64},
+                cutoff_execution_counts={"kraken": 1},
+                applied_watermarks_by_exchange={"kraken": 1},
+                deferred_execution_sequences={},
+                prefix_has_idless_executions=False,
+                execution_manifest_digest="d" * 64,
+                prefix_annulment_digest="c" * 64,
+                accrual_prefix_fingerprint=IdAggregate(0, 0, 0, None),
+                prefix_lineage_digest="f" * 64,
+                prefix_fill_witness_digest="e" * 64,
+                prefix_venue_event_watermarks={shard: 1},
+                source_expected_venues=frozenset({"kraken"}),
+                source_venue_event_watermarks={shard: 1},
+                source_fill_witness_digest="e" * 64,
+                symbol_ref_digest="0" * 64,
+                consumed_fx_pairs=(),
+                consumed_fx_open_ats=(),
+                event_fx_exchanges_digest="1" * 64,
+                event_fx_candles_fingerprint=IdAggregate(0, 0, 0, None),
+            ),
+            state_json="{}",
+            updated_at=_T1,
+        )
+        scope = PortfolioPnlSampleScope(
+            wallet_public_id=_WALLET_ID,
+            mode="live",
+            valuation_ccy="EUR",
+            epoch_public_id=anchor_pid,
+            anchor_point_time=_T1,
+        )
+        eligibility = PnlCheckpointResumeEligibility(
+            mode="active",
+            calc_version="5C.6",
+            timeline_calc_version=PNL_TIMELINE_CALC_VERSION,
+            fx_policy_version="pnl-fiat-pointwise-v1",
+            expected_anchor_public_id=anchor_pid,
+            expected_anchor_digest="a" * 64,
+            expected_execution_manifest_digest="d" * 64,
+            from_time=_T2,
+            frontier_tip=_T3,
+            replay_generation_tip=_T3,
+            pointwise_exact_fx=True,
+            metadata_only=False,
+            has_fill_gap=False,
+        )
+        res = await verify_checkpoint_for_resume(repo, legacy_record, scope, _T3, eligibility)
+        assert isinstance(res, PnlCheckpointFallback)
+        assert res.reason == "checkpoint_version_mismatch"
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_saved_legacy_anchor_ambiguous_or_unbacked_short_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Legacy anchors with ambiguous financing or unbacked Kraken Spot shorts fail closed.
+
+    Given: Two persisted legacy anchors, one covering a Kraken Spot sell with missing
+        financing witnesses and another holding a negative Kraken Spot pool with no
+        executions inside its watermark,
+    When: build_wallet_pnl_series validates each persisted anchor before suffix replay,
+    Then: both reads raise PnlAnchorEvidenceError naming anchor_spot_financing_drift.
+    """
+    shard = _shard_key()
+    repo_ambiguous = _make_repo(tmp_path, "legacy-anchor-ambiguous.db")
+    try:
+        await _seed_eth_eur_instrument(repo_ambiguous)
+        async with repo_ambiguous.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000f001",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-legacy-ambig",
+                        created_at=_T0,
+                        side="sell",
+                        order_type="limit",
+                        size=1.0,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    TradeCommand(
+                        public_id="019d0000-0000-7000-8000-00000000f009",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="submit",
+                        client_order_id="cid-legacy-ambig",
+                        venue_client_id="vc-f009",
+                        side="sell",
+                        quantity=1.0,
+                        order_type="limit",
+                        leverage=2,
+                        status="filled",
+                        created_at=_T0,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000f002",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=5,
+                        order_public_id="019d0000-0000-7000-8000-00000000f001",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=1,
+                        exec_id="exec-legacy-ambig",
+                        trade_id="trade-legacy-ambig",
+                        side="sell",
+                        status="filled",
+                        price=100.0,
+                        size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T0,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000f003",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=6,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-legacy-ambig",
+                        side="sell",
+                        status="filled",
+                        fill_price=100.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-legacy-ambig",
+                        trade_id="trade-legacy-ambig",
+                        venue_timestamp=_T0,
+                        received_at=_T0,
+                    ),
+                ]
+            )
+        await _seed_legacy_anchor(
+            repo_ambiguous,
+            calc_version=PNL_ANCHOR_CALC_VERSION,
+            shard=shard,
+            position_qty=-1.0,
+        )
+        with pytest.raises(PnlAnchorEvidenceError, match="anchor_spot_financing_drift"):
+            await build_wallet_pnl_series(
+                repo_ambiguous, _WALLET_ID, "live", _T1, _T2, "1m", _T2, valuation_ccy="EUR"
+            )
+    finally:
+        await repo_ambiguous.engine.dispose()
+
+    repo_unbacked = _make_repo(tmp_path, "legacy-anchor-unbacked.db")
+    try:
+        await _seed_eth_eur_instrument(repo_unbacked)
+        await _seed_legacy_anchor(
+            repo_unbacked,
+            calc_version=PNL_ANCHOR_CALC_VERSION,
+            shard=shard,
+            position_qty=-1.0,
+            watermarks={},
+        )
+        with pytest.raises(PnlAnchorEvidenceError, match="anchor_spot_financing_drift"):
+            await build_wallet_pnl_series(
+                repo_unbacked, _WALLET_ID, "live", _T1, _T2, "1m", _T2, valuation_ccy="EUR"
+            )
+    finally:
+        await repo_unbacked.engine.dispose()

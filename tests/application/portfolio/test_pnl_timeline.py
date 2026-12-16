@@ -30,6 +30,8 @@ from snapper.application.portfolio.exact_sum import faithful_roundings
 from snapper.application.portfolio.exact_sum import project_units
 from snapper.application.portfolio.pnl_adjusted_total import AdjustedFlowProjection
 from snapper.application.portfolio.pnl_faithful_recovery import FaithfulRecoveryBudget
+from snapper.application.portfolio.pnl_opening_checkpoint import checkpoint_from_json
+from snapper.application.portfolio.pnl_opening_checkpoint import checkpoint_to_json
 from snapper.application.portfolio.pnl_timeline import AttributionKey
 from snapper.application.portfolio.pnl_timeline import MarkMap
 from snapper.application.portfolio.pnl_timeline import OpeningPool
@@ -1825,7 +1827,9 @@ class TestOpeningDerivation:
             _exec("I1", 3, 2, "buy", 1.0, 70.0),
         )
         result = derive_timeline_opening(executions, {"I1": 75.0}, _T0)
-        assert result.opening.pools == (_opening_pool("I1", -3.0, 75.0),)
+        assert result.opening.pools == (
+            replace(_opening_pool("I1", -3.0, 75.0), spot_financing="margin"),
+        )
         assert result.per_pool[0].historical_entry_price == 90.0
         assert result.per_pool[0].opening_unrealized_value == 45.0
         assert result.raw_opening_unrealized_value == 45.0
@@ -1842,10 +1846,14 @@ class TestOpeningDerivation:
         )
         short_result = derive_timeline_opening(long_to_short, {"I1": 110.0}, _T0)
         long_result = derive_timeline_opening(short_to_long, {"I2": 90.0}, _T0)
-        assert short_result.opening.pools == (_opening_pool("I1", -1.0, 110.0),)
+        assert short_result.opening.pools == (
+            replace(_opening_pool("I1", -1.0, 110.0), spot_financing="margin"),
+        )
         assert short_result.per_pool[0].historical_entry_price == 120.0
         assert short_result.raw_opening_unrealized_value == 10.0
-        assert long_result.opening.pools == (_opening_pool("I2", 1.0, 90.0),)
+        assert long_result.opening.pools == (
+            replace(_opening_pool("I2", 1.0, 90.0), spot_financing="margin"),
+        )
         assert long_result.per_pool[0].historical_entry_price == 80.0
         assert long_result.raw_opening_unrealized_value == 10.0
 
@@ -1861,7 +1869,10 @@ class TestOpeningDerivation:
         result = derive_timeline_opening(executions, {"I1": 110.0}, _T0)
         assert result.opening.pools == (
             _opening_pool("I1", 1.0, 110.0, shard_key="shard-long"),
-            _opening_pool("I1", -1.0, 110.0, shard_key="shard-short"),
+            replace(
+                _opening_pool("I1", -1.0, 110.0, shard_key="shard-short"),
+                spot_financing="margin",
+            ),
         )
         assert [audit.opening_unrealized_value for audit in result.per_pool] == [
             10.0,
@@ -2518,28 +2529,25 @@ class TestShortSide:
             _exec("I1", 1, 1, "sell", 0.05, 1900.0, fee=1.0, exchange="kraken"),
             spot_financing="spot",
         )
-        close_buy = replace(
-            _exec("I1", 2, 2, "buy", 0.10, 1800.0, fee=0.0, exchange="kraken"),
-            spot_financing="spot",
-        )
         marks: MarkMap = {("I1", _m(0)): 2000.0, ("I1", _m(1)): 1800.0, ("I1", _m(2)): 1800.0}
-        result = build_pnl_timeline(
-            (cash_sell, close_buy), (), marks, _window(0, 2), opening=opening
-        )
-        assert result.points[1].valuation_status == "complete"
-        assert result.points[1].unrealized_pnl == pytest.approx(20.0)
-        assert result.points[1].fee_pnl == pytest.approx(-1.0)
-        assert result.points[1].net_pnl == pytest.approx(19.0)
-        assert result.points[2].valuation_status == "complete"
-        assert result.points[2].realized_pnl == pytest.approx(20.0)
-        assert result.points[2].unrealized_pnl == pytest.approx(0.0)
-        assert result.points[2].net_pnl == pytest.approx(19.0)
+        result = build_pnl_timeline((cash_sell,), (), marks, _window(0, 1), opening=opening)
+        assert result.points[1].valuation_status == "incomplete"
+        assert result.points[1].unrealized_pnl is None
+        assert any(r.reason == "fill_evidence_gap" for r in result.points[1].incompleteness_reasons)
 
         margin_sell = replace(cash_sell, spot_financing="margin")
-        margin_result = build_pnl_timeline(
-            (margin_sell,), (), marks, _window(0, 1), opening=opening
+        margin_close = replace(
+            _exec("I1", 2, 2, "buy", 0.15, 1800.0, fee=0.0, exchange="kraken"),
+            spot_financing="margin",
         )
+        margin_result = build_pnl_timeline(
+            (margin_sell, margin_close), (), marks, _window(0, 2), opening=opening
+        )
+        assert margin_result.points[1].valuation_status == "complete"
         assert margin_result.points[1].unrealized_pnl == pytest.approx(25.0)
+        assert margin_result.points[2].valuation_status == "complete"
+        assert margin_result.points[2].realized_pnl == pytest.approx(25.0)
+        assert margin_result.points[2].unrealized_pnl == pytest.approx(0.0)
 
     def test_partial_oversell_fee_attribution_matches_two_fill_split(self) -> None:
         """A single manual oversell splits closing vs excess fee identically to two fills."""
@@ -2609,6 +2617,193 @@ class TestShortSide:
         assert any(r.reason == "fill_evidence_gap" for r in point.incompleteness_reasons)
         with pytest.raises(ValueError, match="unproven financing"):
             derive_timeline_opening((ambiguous,), {}, _T0)
+
+    def test_mixed_cash_and_margin_fills_on_same_kraken_shard_fail_closed(self) -> None:
+        """Mixing cash and margin on an active Kraken Spot shard fails closed everywhere."""
+        marks: MarkMap = {
+            ("I1", _m(0)): 100.0,
+            ("I1", _m(1)): 110.0,
+            ("I1", _m(2)): 120.0,
+            ("I1", _m(3)): 130.0,
+        }
+        margin_buy = replace(
+            _exec("I1", 1, 0, "buy", 1.0, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="margin",
+        )
+        cash_sell = replace(
+            _exec("I1", 2, 1, "sell", 1.0, 110.0, fee=0.0, exchange="kraken"),
+            spot_financing="spot",
+        )
+        margin_sell = replace(
+            _exec("I1", 3, 2, "sell", 1.0, 120.0, fee=0.0, exchange="kraken"),
+            spot_financing="margin",
+        )
+        forward = build_pnl_timeline((margin_buy, cash_sell, margin_sell), (), marks, _window(0, 3))
+        assert forward.points[-1].valuation_status == "incomplete"
+        assert forward.points[-1].unrealized_pnl is None
+        assert any(
+            r.reason == "fill_evidence_gap" for r in forward.points[-1].incompleteness_reasons
+        )
+        with pytest.raises(ValueError, match="conflicts with open position pool financing"):
+            derive_timeline_opening((margin_buy, cash_sell), {"I1": 110.0}, _m(1))
+
+        captured = build_pnl_timeline(
+            (margin_buy,),
+            (),
+            marks,
+            replace(_window(0, 0), capture_checkpoint=True, recovery_budget_per_point=1),
+        )
+        assert captured.closing_checkpoint is not None
+        restored = checkpoint_from_json(checkpoint_to_json(captured.closing_checkpoint))
+        assert restored.pools[0].spot_financing == "margin"
+        resumed = build_pnl_timeline(
+            (cash_sell,),
+            (),
+            marks,
+            replace(_window(1, 1), recovery_budget_per_point=1),
+            opening=restored,
+        )
+        assert resumed.points[0].valuation_status == "incomplete"
+        assert any(
+            r.reason == "fill_evidence_gap" for r in resumed.points[0].incompleteness_reasons
+        )
+
+        margin_short = replace(
+            _exec("I1", 1, 0, "sell", 1.0, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="margin",
+        )
+        cash_buy = replace(
+            _exec("I1", 2, 1, "buy", 1.0, 110.0, fee=0.0, exchange="kraken"),
+            spot_financing="spot",
+        )
+        cash_close = replace(
+            _exec("I1", 3, 2, "sell", 1.0, 120.0, fee=0.0, exchange="kraken"),
+            spot_financing="spot",
+        )
+        reverse = build_pnl_timeline((margin_short, cash_buy, cash_close), (), marks, _window(0, 3))
+        assert reverse.points[-1].valuation_status == "incomplete"
+        assert reverse.points[-1].net_pnl is None
+        assert any(
+            r.reason == "fill_evidence_gap" for r in reverse.points[-1].incompleteness_reasons
+        )
+
+    def test_unknown_spot_sell_closing_long_within_flat_tolerance_stays_complete(self) -> None:
+        """Rounding dust at flat on an unknown spot sell matches a single exact close."""
+        marks: MarkMap = {
+            ("I1", _m(0)): 100.0,
+            ("I1", _m(1)): 100.0,
+            ("I1", _m(2)): 130.0,
+        }
+        buy_spot = replace(
+            _exec("I1", 1, 0, "buy", 0.3, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="spot",
+        )
+        sell_part = replace(
+            _exec("I1", 2, 1, "sell", 0.1, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="spot",
+        )
+        sell_rest_unknown = replace(
+            _exec("I1", 3, 2, "sell", 0.2, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="unknown",
+        )
+        sell_all_unknown = replace(
+            _exec("I1", 2, 2, "sell", 0.3, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="unknown",
+        )
+        split_point = build_pnl_timeline(
+            (buy_spot, sell_part, sell_rest_unknown), (), marks, _window(2, 2)
+        ).points[0]
+        single_point = build_pnl_timeline(
+            (buy_spot, sell_all_unknown), (), marks, _window(2, 2)
+        ).points[0]
+        assert split_point.valuation_status == "complete"
+        assert single_point.valuation_status == "complete"
+        assert split_point.realized_pnl == pytest.approx(0.0)
+        assert split_point.unrealized_pnl == pytest.approx(0.0)
+        assert split_point.net_pnl == pytest.approx(0.0)
+        assert split_point == single_point
+
+        material_overshoot = replace(
+            _exec("I1", 3, 2, "sell", 0.200001, 100.0, fee=0.0, exchange="kraken"),
+            spot_financing="unknown",
+        )
+        over_point = build_pnl_timeline(
+            (buy_spot, sell_part, material_overshoot), (), marks, _window(2, 2)
+        ).points[0]
+        assert over_point.valuation_status == "incomplete"
+
+    def test_simultaneous_clamped_cash_sell_preserves_margin_funding_attribution(self) -> None:
+        """A zero-effective cash sell on a peer shard never strips simultaneous funding lineage."""
+        margin_short = replace(
+            _exec(
+                "I1",
+                1,
+                0,
+                "sell",
+                1.0,
+                100.0,
+                fee=0.0,
+                exchange="kraken",
+                shard_key="shard-margin",
+            ),
+            order_public_id="ord-strategy",
+            spot_financing="margin",
+        )
+        clamped_cash = replace(
+            _exec(
+                "I1",
+                2,
+                1,
+                "sell",
+                1.0,
+                110.0,
+                fee=0.0,
+                exchange="kraken",
+                shard_key="shard-cash",
+            ),
+            order_public_id="ord-manual",
+            spot_financing="spot",
+        )
+        funding = TimelineAccrual(instrument_public_id="I1", accrued_at=_m(1), amount_usd=5.0)
+        lineage = {
+            "ord-strategy": TimelineExecutionLineage(
+                source_surface="strategy",
+                plan_public_id=None,
+                signal_public_id="sig-1",
+                origin="live",
+                strategy_name="trend",
+            ),
+            "ord-manual": TimelineExecutionLineage(
+                source_surface="rest",
+                plan_public_id=None,
+                signal_public_id=None,
+                origin="live",
+                strategy_name=None,
+            ),
+        }
+        marks: MarkMap = {("I1", _m(0)): 100.0, ("I1", _m(1)): 100.0}
+        point = build_pnl_timeline(
+            (margin_short, clamped_cash),
+            (funding,),
+            marks,
+            _window(1, 1),
+            lineage=lineage,
+        ).points[0]
+        assert point.valuation_status == "complete"
+        by_bucket = {(row.origin, row.strategy_name): row for row in point.attribution}
+        assert by_bucket[("system", "trend")].accrual_pnl == pytest.approx(-5.0)
+        assert ("unattributed", None) not in by_bucket
+
+        same_shard_cash = replace(clamped_cash, shard_key="shard-margin")
+        mixed_point = build_pnl_timeline(
+            (margin_short, same_shard_cash),
+            (funding,),
+            marks,
+            _window(1, 1),
+            lineage=lineage,
+        ).points[0]
+        assert mixed_point.valuation_status == "incomplete"
+        assert any(r.reason == "fill_evidence_gap" for r in mixed_point.incompleteness_reasons)
 
 
 class TestAccruals:

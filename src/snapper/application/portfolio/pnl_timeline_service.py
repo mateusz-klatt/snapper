@@ -87,9 +87,12 @@ from snapper.application.portfolio.basket_valuation import FiatVersionMap
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.fx_conversion_shadow import FxShadowEvaluation
 from snapper.application.portfolio.fx_conversion_shadow import PointwiseFxShadowRequirement
 from snapper.application.portfolio.fx_conversion_shadow import collect_pointwise_fx_shadow
@@ -747,6 +750,7 @@ class _SeriesReplayInputs:
     carried_seen_instruments: tuple[str, ...] = ()
     carried_pool_keys: tuple[_PoolKey, ...] = ()
     checkpoint_minute: datetime | None = None
+    validated_opening: TimelineOpening | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3165,6 +3169,31 @@ def _opening_pool_quantities(
     }
 
 
+def _opening_pool_spot_financing(
+    opening: TimelineOpening | TimelineCheckpointOpening | None,
+) -> dict[_PoolKey, SpotPoolFinancing | None]:
+    """Return proven Kraken Spot pool financing keyed by durable replay pools."""
+    if opening is None:
+        return {}
+    return {
+        (pool.instrument_public_id, pool.shard_key): pool.spot_financing
+        for pool in opening.pools
+        if pool.spot_financing is not None
+    }
+
+
+def _set_pool_spot_financing[TKey](
+    pool_financing: dict[TKey, SpotPoolFinancing | None],
+    key: TKey,
+    value: SpotPoolFinancing | None,
+) -> None:
+    """Store active Kraken Spot pool financing sparsely, omitting None entries."""
+    if value is None:
+        pool_financing.pop(key, None)
+    else:
+        pool_financing[key] = value
+
+
 def _next_effective_time(
     last_effective: dict[_PoolKey, datetime],
     pool_key: _PoolKey,
@@ -3213,6 +3242,7 @@ def _add_execution_fx_requirements(
         state.untrusted_at[instrument_public_id] = effective_time
         return
     old_qty = state.position_qty.get(pool_key, 0.0)
+    old_financing = state.pool_spot_financing.get(pool_key)
     raw_signed_size = booked_signed_quantity(
         row["side"],
         size,
@@ -3222,6 +3252,12 @@ def _add_execution_fx_requirements(
         resolve_position_quantity_unit(row["exchange"]),
     )
     try:
+        validate_spot_pool_financing(
+            row["exchange"],
+            old_qty,
+            old_financing,
+            row.get("spot_financing"),
+        )
         signed_size = resolve_effective_signed_quantity(
             row["exchange"],
             old_qty,
@@ -3267,6 +3303,16 @@ def _add_execution_fx_requirements(
         old_qty,
         signed_size,
         price_is_known_valid,
+    )
+    _set_pool_spot_financing(
+        state.pool_spot_financing,
+        pool_key,
+        next_spot_pool_financing(
+            row["exchange"],
+            state.position_qty[pool_key],
+            old_financing,
+            row.get("spot_financing"),
+        ),
     )
 
 
@@ -3318,6 +3364,7 @@ def _replay_event_fx_state(
             position_qty=_opening_pool_quantities(opening),
             basis_unknown=set(),
             untrusted_at={},
+            pool_spot_financing=_opening_pool_spot_financing(opening),
         )
     )
     for row in execution_rows:
@@ -3429,8 +3476,10 @@ def _conversion_fx_minutes(
     return requirements
 
 
-type _EffectiveMarkEvent = tuple[datetime, str, int, str, float, bool, SpotFillFinancing | None]
-"""Monotone event time, ordering lineage, quantity delta, invalidity, and spot financing."""
+type _EffectiveMarkEvent = tuple[
+    datetime, str, int, str, float, bool, bool, SpotFillFinancing | None
+]
+"""Monotone event time, ordering lineage, delta, size/price invalidity, and spot financing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3441,16 +3490,19 @@ class _MarkFxWindow:
     to_time: datetime
     regression_shadows: Sequence[tuple[datetime, datetime]]
     ignore_invalid_event_latch: bool = False
+    opening_spot_financing: Mapping[_PoolKey, SpotPoolFinancing | None] = field(
+        default_factory=dict
+    )
 
 
 def _mark_event_delta(
     row: PnlTimelineOpeningExecutionRow,
     base_asset: str,
-) -> tuple[float, bool]:
-    """Return one replay delta and whether it permanently invalidates later marks."""
+) -> tuple[float, bool, bool]:
+    """Return replay delta, size-invalidity latch, and price-invalidity flag."""
     size = row["size"]
     if not math.isfinite(size) or size < 0.0:
-        return 0.0, True
+        return 0.0, True, False
     signed_size = booked_signed_quantity(
         row["side"],
         size,
@@ -3459,8 +3511,7 @@ def _mark_event_delta(
         base_asset,
         resolve_position_quantity_unit(row["exchange"]),
     )
-    invalid_price = abs(signed_size) > 0.0 and not is_positive_finite(row["price"])
-    return signed_size, invalid_price
+    return signed_size, False, not is_positive_finite(row["price"])
 
 
 def _effective_mark_events(
@@ -3483,7 +3534,7 @@ def _effective_mark_events(
         effective_time = _next_effective_time(last_effective, pool_key, event_time)
         if instrument_public_id not in quote_by_instrument:
             continue
-        signed_size, invalid_event = _mark_event_delta(
+        signed_size, invalid_size, invalid_price = _mark_event_delta(
             row,
             base_by_instrument[instrument_public_id],
         )
@@ -3494,7 +3545,8 @@ def _effective_mark_events(
                 row["scope_sequence"],
                 row["shard_key"],
                 signed_size,
-                invalid_event,
+                invalid_size,
+                invalid_price,
                 row.get("spot_financing"),
             )
         )
@@ -3521,12 +3573,19 @@ def _advance_mark_replay(
         event = events[state.event_index]
         shard_key = event[3]
         old_quantity = state.pool_quantities.get(shard_key, 0.0)
+        old_financing = state.pool_spot_financing.get(shard_key)
         try:
+            validate_spot_pool_financing(
+                event[1],
+                old_quantity,
+                old_financing,
+                event[7],
+            )
             effective_delta = resolve_effective_signed_quantity(
                 event[1],
                 old_quantity,
                 event[4],
-                spot_financing=event[6],
+                spot_financing=event[7],
             )
         except AmbiguousSpotFinancingError:
             state.mark_eligible = False
@@ -3536,7 +3595,17 @@ def _advance_mark_replay(
         if abs(pool_quantity) < FLAT_EPSILON:
             pool_quantity = 0.0
         state.pool_quantities[shard_key] = pool_quantity
-        if event[5]:
+        _set_pool_spot_financing(
+            state.pool_spot_financing,
+            shard_key,
+            next_spot_pool_financing(
+                event[1],
+                pool_quantity,
+                old_financing,
+                event[7],
+            ),
+        )
+        if event[5] or (abs(effective_delta) > 0.0 and event[6]):
             state.mark_eligible = False
         state.event_index += 1
 
@@ -3604,6 +3673,11 @@ def _eligible_mark_minutes_and_state(
             if opening_instrument == instrument_public_id
         },
         mark_eligible=True,
+        pool_spot_financing={
+            shard_key: financing
+            for (opening_instrument, shard_key), financing in window.opening_spot_financing.items()
+            if opening_instrument == instrument_public_id
+        },
     )
     minutes = _eligible_mark_minutes_from_state(
         instrument_public_id,
@@ -3690,6 +3764,7 @@ def _mark_fx_minutes(
         to_time=to_time,
         regression_shadows=regression_shadows,
         ignore_invalid_event_latch=context.request_all_conversion_minutes,
+        opening_spot_financing=_opening_pool_spot_financing(opening),
     )
     for instrument_public_id, instrument_candles in _candles_by_instrument(candles).items():
         events = sorted(effective_events.get(instrument_public_id, []))
@@ -3742,6 +3817,11 @@ def _instrument_carry_minutes(
             if opening_instrument == instrument_public_id
         },
         mark_eligible=True,
+        pool_spot_financing={
+            shard_key: financing
+            for (opening_instrument, shard_key), financing in window.opening_spot_financing.items()
+            if opening_instrument == instrument_public_id
+        },
     )
     observed = {candle["open_at"] + timedelta(minutes=1) for candle in candles}
     demand: list[datetime] = []
@@ -3784,6 +3864,7 @@ def _capture_mark_walk_state(request: _MarkCarryRequest) -> PnlMarkFxReplayState
         grid_start=request.from_time.replace(second=0, microsecond=0),
         to_time=request.to_time,
         regression_shadows=regression_shadows,
+        opening_spot_financing=_opening_pool_spot_financing(request.opening),
     )
     instrument_ids = sorted(
         set(candles_by_instrument)
@@ -3897,6 +3978,7 @@ def _resume_event_requirements(
 ) -> _FxInstrumentRequirements:
     """Walk suffix event inputs, add suffix conversions, and merge carried prefix conversions."""
     state = event_walk_state_to_replay(resume.bundle.event_walk_state)
+    state.pool_spot_financing = _opening_pool_spot_financing(resume_engine_opening(resume))
     event_requirements = _replay_event_fx_state(
         trusted_replayed_rows,
         replay.accrual_rows,
@@ -3923,11 +4005,13 @@ def _resume_mark_requirements(
     )
     states, prefix_shadows = mark_walk_state_to_replay(resume.bundle.mark_walk_state)
     opening_quantities = _opening_pool_quantities(opening)
+    opening_financing = _opening_pool_spot_financing(opening)
     window = _MarkFxWindow(
         grid_start=request.from_time.replace(second=0, microsecond=0),
         to_time=request.to_time,
         regression_shadows=(*prefix_shadows, *suffix_shadows),
         ignore_invalid_event_latch=request.fx_context.request_all_conversion_minutes,
+        opening_spot_financing=opening_financing,
     )
     needed: _FxInstrumentRequirements = {}
     for instrument_public_id, candles in _candles_by_instrument(request.candles).items():
@@ -3942,6 +4026,11 @@ def _resume_mark_requirements(
                 },
                 mark_eligible=True,
             )
+        state.pool_spot_financing = {
+            shard_key: financing
+            for (instrument, shard_key), financing in opening_financing.items()
+            if instrument == instrument_public_id
+        }
         state.event_index = 0
         minutes = _eligible_mark_minutes_from_state(
             instrument_public_id,
@@ -4169,7 +4258,11 @@ def _series_valuation_context(
         for reason in (replay.fill_gap_reason, replay.late_pre_activation_reason)
         if reason is not None
     )
-    opening = resume_engine_opening(resume) if resume is not None else anchor.opening
+    opening = (
+        resume_engine_opening(resume)
+        if resume is not None
+        else (replay.validated_opening or anchor.opening)
+    )
     return reasons, opening
 
 
@@ -4226,6 +4319,7 @@ def _carried_mark_demand(request: _MarkCarryRequest) -> dict[str, list[datetime]
         grid_start=request.from_time.replace(second=0, microsecond=0),
         to_time=request.to_time,
         regression_shadows=regression_shadows,
+        opening_spot_financing=_opening_pool_spot_financing(request.opening),
     )
     opening_quantities = _opening_pool_quantities(request.opening)
     candles_by_instrument = _candles_by_instrument(request.candles)
@@ -6098,6 +6192,7 @@ def _opening_nonflat_instruments(
 ) -> set[str]:
     """Return instruments with at least one non-flat durable opening shard."""
     quantities: dict[tuple[str, str], float] = {}
+    financing: dict[tuple[str, str], SpotPoolFinancing | None] = {}
     exchange_by_pool: dict[tuple[str, str], str] = {}
     for row in execution_rows:
         instrument_public_id = row["instrument_public_id"]
@@ -6122,7 +6217,14 @@ def _opening_nonflat_instruments(
         if not math.isfinite(delta):
             raise PnlAnchorEvidenceError("opening execution quantity arithmetic is invalid")
         old_quantity = quantities.get(pool_key, 0.0)
+        old_financing = financing.get(pool_key)
         try:
+            validate_spot_pool_financing(
+                row["exchange"],
+                old_quantity,
+                old_financing,
+                row.get("spot_financing"),
+            )
             effective_delta = resolve_effective_signed_quantity(
                 row["exchange"],
                 old_quantity,
@@ -6137,6 +6239,12 @@ def _opening_nonflat_instruments(
         if abs(quantity) < FLAT_EPSILON:
             quantity = 0.0
         quantities[pool_key] = quantity
+        financing[pool_key] = next_spot_pool_financing(
+            row["exchange"],
+            quantity,
+            old_financing,
+            row.get("spot_financing"),
+        )
     return {
         instrument_public_id
         for (instrument_public_id, _), quantity in quantities.items()
@@ -6858,6 +6966,133 @@ async def _load_checkpoint_resume_inputs(
     )
 
 
+def _replay_anchor_kraken_spot_pools(
+    anchor_kraken_rows: Sequence[PnlTimelineOpeningExecutionRow],
+    base_by_instrument: Mapping[str, str],
+) -> tuple[dict[_PoolKey, float], dict[_PoolKey, SpotPoolFinancing | None], bool]:
+    """Replay Kraken Spot executions inside an anchor watermark under 5A.19 rules."""
+    quantities: dict[_PoolKey, float] = {}
+    financing: dict[_PoolKey, SpotPoolFinancing | None] = {}
+    clamped_any = False
+    for row in anchor_kraken_rows:
+        instrument_public_id = row["instrument_public_id"]
+        pool_key = (instrument_public_id, row["shard_key"])
+        old_qty = quantities.get(pool_key, 0.0)
+        old_financing = financing.get(pool_key)
+        raw_delta = booked_signed_quantity(
+            row["side"],
+            row["size"],
+            row["fee"],
+            row["fee_asset"],
+            base_by_instrument.get(instrument_public_id, ""),
+            resolve_position_quantity_unit(row["exchange"]),
+        )
+        try:
+            validate_spot_pool_financing(
+                row["exchange"],
+                old_qty,
+                old_financing,
+                row.get("spot_financing"),
+            )
+            effective_delta = resolve_effective_signed_quantity(
+                row["exchange"],
+                old_qty,
+                raw_delta,
+                spot_financing=row.get("spot_financing"),
+            )
+        except AmbiguousSpotFinancingError as exc:
+            raise PnlAnchorEvidenceError(
+                "anchor_spot_financing_drift: Kraken Spot executions inside anchor watermark "
+                "have unproven or mixed cash/margin financing; operator re-activation required"
+            ) from exc
+        if effective_delta != raw_delta:
+            clamped_any = True
+        new_qty = old_qty + effective_delta
+        if abs(new_qty) < FLAT_EPSILON:
+            new_qty = 0.0
+        quantities[pool_key] = new_qty
+        financing[pool_key] = next_spot_pool_financing(
+            row["exchange"],
+            new_qty,
+            old_financing,
+            row.get("spot_financing"),
+        )
+    nonflat = {key: qty for key, qty in quantities.items() if abs(qty) >= FLAT_EPSILON}
+    return nonflat, financing, clamped_any
+
+
+async def _validate_anchor_kraken_spot_opening(
+    repo: Repository,
+    anchor: _ResolvedPnlAnchor,
+    prefix_executions: Sequence[PnlTimelineOpeningExecutionRow],
+    as_of: datetime,
+) -> TimelineOpening:
+    """Verify legacy anchor Kraken Spot pools match 5A.19 replay and hydrate financing."""
+    annulled_coords = {
+        (annulment.exchange, annulment.scope_sequence) for annulment in anchor.annulments
+    }
+    anchor_kraken_rows = [
+        row
+        for row in prefix_executions
+        if row["exchange"] == "kraken"
+        and row["scope_sequence"] <= anchor.watermarks.get(row["exchange"], 0)
+        and (row["exchange"], row["scope_sequence"]) not in annulled_coords
+    ]
+    persisted_kraken = {
+        (pool.instrument_public_id, pool.shard_key): pool.position_qty
+        for pool in anchor.opening.pools
+        if pool.exchange == "kraken" and abs(pool.position_qty) >= FLAT_EPSILON
+    }
+    persisted_negative = {key: qty for key, qty in persisted_kraken.items() if qty <= -FLAT_EPSILON}
+    if not anchor_kraken_rows:
+        if persisted_negative:
+            raise PnlAnchorEvidenceError(
+                "anchor_spot_financing_drift: persisted Kraken Spot short has no proven margin "
+                "replay inside anchor watermark; operator re-activation required "
+                f"(anchor_public_id={anchor.row['public_id']})"
+            )
+        return anchor.opening
+    fee_instruments = sorted(
+        {
+            row["instrument_public_id"]
+            for row in anchor_kraken_rows
+            if not is_exact_zero(row["fee"]) and row["fee_asset"]
+        }
+    )
+    refs = await repo.get_instrument_symbol_refs(fee_instruments, as_of) if fee_instruments else []
+    base_by_instrument = {ref["instrument_public_id"]: ref["base_currency"] for ref in refs}
+    replayed_nonflat, replayed_financing, clamped_any = _replay_anchor_kraken_spot_pools(
+        anchor_kraken_rows,
+        base_by_instrument,
+    )
+    persisted_matches_replayed = persisted_kraken.keys() == replayed_nonflat.keys() and all(
+        abs(persisted_kraken[key] - replayed_nonflat[key]) < FLAT_EPSILON
+        for key in persisted_kraken
+    )
+    if (clamped_any and not persisted_matches_replayed) or any(
+        abs(replayed_nonflat.get(key, 0.0) - qty) >= FLAT_EPSILON
+        or replayed_financing.get(key) != "margin"
+        for key, qty in persisted_negative.items()
+    ):
+        raise PnlAnchorEvidenceError(
+            "anchor_spot_financing_drift: persisted opening differs from 5A.19 Kraken Spot "
+            "financing replay; operator re-activation required "
+            f"(anchor_public_id={anchor.row['public_id']})"
+        )
+    hydrated_pools = tuple(
+        (
+            replace(
+                pool,
+                spot_financing=replayed_financing.get((pool.instrument_public_id, pool.shard_key)),
+            )
+            if pool.exchange == "kraken"
+            else pool
+        )
+        for pool in anchor.opening.pools
+    )
+    return replace(anchor.opening, pools=hydrated_pools)
+
+
 async def _load_series_replay_inputs(
     repo: Repository,
     anchor_load: _AnchorLoadResult,
@@ -6897,6 +7132,12 @@ async def _load_series_replay_inputs(
                 "current execution prefix regressed below the activation watermark"
             )
     _require_anchor_manifest_unchanged(anchor, loaded_prefix["annulments"])
+    validated_opening = await _validate_anchor_kraken_spot_opening(
+        repo,
+        anchor,
+        loaded_prefix["executions"],
+        as_of,
+    )
     if options.verify_replay_probe and options.frozen_execution_watermarks is None:
         await _verify_replay_probe(repo, scope, loaded_prefix)
     loaded_execution_rows = [
@@ -6931,6 +7172,7 @@ async def _load_series_replay_inputs(
         applied_annulments=tuple(loaded_prefix["annulments"]),
         raw_watermarks=loaded_prefix["watermarks"],
         fill_witness_cut=loaded_prefix.get("fill_witness_cut"),
+        validated_opening=validated_opening,
     )
 
 
@@ -8340,12 +8582,12 @@ async def build_wallet_pnl_series(
                         valuation_ccy=valuation_ccy,
                         from_time=from_time,
                         to_time=to_time,
-                        opening=anchor.opening,
+                        opening=replay.validated_opening or anchor.opening,
                         as_of=as_of,
                     ),
                     options=options,
                     policy=policy,
-                    opening=anchor.opening,
+                    opening=replay.validated_opening or anchor.opening,
                 ),
             )
         fx_evidence = await _load_and_validate_series_fx(

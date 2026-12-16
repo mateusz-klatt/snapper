@@ -18,6 +18,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import NotRequired
 from typing import TypedDict
 
 from loguru import logger
@@ -25,11 +26,14 @@ from loguru import logger
 from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -113,6 +117,7 @@ class ShardState:
     recon_failure_count: int = 0
     active_cycle_public_id: str | None = None
     active_cycle_max_qty: float = 0.0
+    pool_spot_financing: SpotPoolFinancing | None = None
 
 
 class FillProjection(TypedDict):
@@ -132,6 +137,7 @@ class FillProjection(TypedDict):
     turnover: float
     seen_exec_ids: OrderedDict[str, None]
     last_venue_event_id: int
+    pool_spot_financing: NotRequired[SpotPoolFinancing | None]
 
 
 class TradeService:
@@ -411,6 +417,7 @@ class TradeService:
             "turnover": temp.turnover,
             "seen_exec_ids": temp.seen_exec_ids,
             "last_venue_event_id": temp.last_venue_event_id,
+            "pool_spot_financing": temp.pool_spot_financing,
         }
 
     def overlay_fill_state(self, shard_key: str, projection: FillProjection) -> None:
@@ -437,6 +444,7 @@ class TradeService:
         shard.turnover = projection["turnover"]
         shard.seen_exec_ids = projection["seen_exec_ids"]
         shard.last_venue_event_id = projection["last_venue_event_id"]
+        shard.pool_spot_financing = projection.get("pool_spot_financing")
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
         """Update command state on venue acceptance."""
@@ -493,6 +501,12 @@ class TradeService:
                 base_asset,
                 quantity_unit,
             )
+            validate_spot_pool_financing(
+                event["exchange"],
+                shard.position.position_qty,
+                shard.pool_spot_financing,
+                event.get("spot_financing"),
+            )
             effective_qty = resolve_effective_signed_quantity(
                 event["exchange"],
                 shard.position.position_qty,
@@ -509,6 +523,12 @@ class TradeService:
                 fill_price,
                 event_time,
                 multiplier,
+            )
+            shard.pool_spot_financing = next_spot_pool_financing(
+                event["exchange"],
+                shard.position.position_qty,
+                shard.pool_spot_financing,
+                event.get("spot_financing"),
             )
             self._update_cash(
                 shard,
@@ -714,6 +734,7 @@ class TradeService:
         shard.turnover = turnover
         shard.last_venue_event_id = last_venue_event_id
         shard.seen_exec_ids = seen_exec_ids
+        shard.pool_spot_financing = None
         if open_command_ids:
             shard.command.in_flight = True
             shard.command.command_public_id = open_command_ids[-1]

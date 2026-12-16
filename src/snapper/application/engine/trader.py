@@ -55,9 +55,11 @@ from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
@@ -1632,6 +1634,8 @@ class TraderCoordinator(RegisterableProcess):
         checkpoint: TradeProjectionCheckpointRow,
         shard_key: str,
         delta_events: list[VenueEventRow],
+        *,
+        pool_spot_financing: SpotPoolFinancing | None = None,
     ) -> None:
         """Restore TradeService state from one checkpoint plus delta venue events."""
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
@@ -1657,6 +1661,8 @@ class TraderCoordinator(RegisterableProcess):
             seen_exec_ids=seen_ids,
             position_opened_at=checkpoint.get("position_opened_at"),
         )
+        if pool_spot_financing is not None:
+            self.trade_service._shards[shard_key].pool_spot_financing = pool_spot_financing
         for event in delta_events:
             self.trade_service.apply_venue_event(event)
         if delta_events:
@@ -2860,6 +2866,7 @@ class TraderCoordinator(RegisterableProcess):
         """
         shard = self.trade_service._shards[shard_key]
         engine.position_qty = shard.position.position_qty
+        engine.pool_spot_financing = shard.pool_spot_financing
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
@@ -5294,6 +5301,27 @@ class TraderCoordinator(RegisterableProcess):
             )
             return None
 
+    async def _resolve_checkpoint_pool_spot_financing(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+    ) -> SpotPoolFinancing | None:
+        """Resolve active cash/margin financing behind a non-flat Kraken Spot checkpoint."""
+        if (
+            context.exchange != ExchangeEnum.KRAKEN
+            or abs(checkpoint["position_qty"]) < FLAT_POSITION_TOLERANCE
+            or not context.wallet_public_id
+            or not isinstance(self.repository, SQLAlchemyRepository)
+        ):
+            return None
+        financing = await self.repository.get_shard_fill_financing(
+            context.shard_key,
+            context.wallet_public_id,
+            since=checkpoint.get("position_opened_at"),
+            until_venue_event_id=checkpoint.get("last_venue_event_id"),
+        )
+        return financing if financing in ("spot", "margin") else None
+
     async def _restore_checkpoint_trade_service(
         self,
         context: CheckpointRecoveryContext,
@@ -5301,8 +5329,17 @@ class TraderCoordinator(RegisterableProcess):
         delta_events: list[VenueEventRow],
     ) -> bool:
         """Restore checkpoint state and delta events, quarantining ambiguous spot sells."""
+        pool_spot_financing = await self._resolve_checkpoint_pool_spot_financing(
+            context,
+            checkpoint,
+        )
         try:
-            self._restore_trade_service_from_checkpoint(checkpoint, context.shard_key, delta_events)
+            self._restore_trade_service_from_checkpoint(
+                checkpoint,
+                context.shard_key,
+                delta_events,
+                pool_spot_financing=pool_spot_financing,
+            )
         except AmbiguousSpotFinancingError:
             self.trade_service.reset_shard(context.shard_key)
             self._trusted_recovery_shards.discard(context.shard_key)

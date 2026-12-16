@@ -9,6 +9,7 @@ as output from the current rules.
 
 import math
 from decimal import Decimal
+from typing import Final
 from typing import Literal
 
 from snapper.core.strategy_order_cap import parse_positive_decimal
@@ -18,14 +19,20 @@ from snapper.core.types import TradeSideEnum
 type SpotFillFinancing = Literal["spot", "margin", "unknown"]
 """Durable financing classification for a Kraken Spot fill."""
 
+type SpotPoolFinancing = Literal["spot", "margin"]
+"""Active financing regime held by a non-flat Kraken Spot inventory pool."""
+
 
 class AmbiguousSpotFinancingError(ValueError):
-    """Raised when a Kraken Spot sell exceeding recorded inventory lacks proven financing."""
+    """Raised when Kraken Spot financing is unproven or mixes cash and margin pools."""
 
+
+FLAT_POSITION_TOLERANCE: Final[float] = 1e-12
+"""Quantity magnitude at or below which residual position dust snaps to flat."""
 
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
-PROJECTION_CALC_VERSION = 3
+PROJECTION_CALC_VERSION = 4
 FUTURES_PROJECTION_CALC_VERSION = 3
 
 
@@ -173,7 +180,7 @@ def resolve_effective_signed_quantity(
         and math.isfinite(position_qty)
         and math.isfinite(signed_qty)
         and signed_qty < 0.0
-        and position_qty + signed_qty < 0.0
+        and position_qty + signed_qty <= -FLAT_POSITION_TOLERANCE
     ):
         raise AmbiguousSpotFinancingError(
             "Kraken Spot sell exceeding recorded inventory has unproven financing"
@@ -184,6 +191,86 @@ def resolve_effective_signed_quantity(
         leverage=leverage,
     )
     return clamp_signed_quantity(position_qty, signed_qty, allow_short=allow_short)
+
+
+def validate_spot_pool_financing(
+    exchange: str,
+    position_qty: float,
+    pool_spot_financing: SpotPoolFinancing | None,
+    spot_financing: SpotFillFinancing | None,
+) -> None:
+    """Reject Kraken Spot fills that mix cash and margin on one active inventory pool.
+
+    On Kraken Spot, cash wallet holdings and margin positions are distinct
+    exchange inventories. Applying a cash fill against an open margin position
+    (or a margin fill against an open cash position) within a single netted
+    shard would corrupt position quantity and realized P&L. Callers must fail
+    closed rather than blending the two regimes.
+
+    Args:
+        exchange: Immutable execution venue identity.
+        position_qty: Signed position quantity held before the fill.
+        pool_spot_financing: Proven active financing of the open Kraken Spot
+            pool, or ``None`` when flat or unspecified.
+        spot_financing: Durable financing classification of the incoming fill.
+
+    Raises:
+        AmbiguousSpotFinancingError: If the incoming fill conflicts with an
+            open Kraken Spot pool's financing regime.
+    """
+    if exchange != ExchangeEnum.KRAKEN or not math.isfinite(position_qty):
+        return
+    if abs(position_qty) < FLAT_POSITION_TOLERANCE:
+        return
+    active_financing: SpotPoolFinancing | None = (
+        "margin"
+        if pool_spot_financing is None and position_qty <= -FLAT_POSITION_TOLERANCE
+        else pool_spot_financing
+    )
+    if active_financing is None:
+        return
+    if (spot_financing in ("spot", "margin") and spot_financing != active_financing) or (
+        active_financing == "margin" and spot_financing == "unknown"
+    ):
+        raise AmbiguousSpotFinancingError(
+            "Kraken Spot fill financing conflicts with open position pool financing"
+        )
+
+
+def next_spot_pool_financing(
+    exchange: str,
+    new_qty: float,
+    pool_spot_financing: SpotPoolFinancing | None,
+    spot_financing: SpotFillFinancing | None,
+) -> SpotPoolFinancing | None:
+    """Return the active Kraken Spot pool financing after applying a fill.
+
+    Flattening a position clears the active financing so a subsequent cycle may
+    legitimately open in either cash or margin mode without conflict.
+
+    Args:
+        exchange: Immutable execution venue identity.
+        new_qty: Signed position quantity after applying the fill.
+        pool_spot_financing: Active financing before the fill.
+        spot_financing: Durable financing classification of the applied fill.
+
+    Returns:
+        Updated active pool financing, or ``None`` when flat, non-Kraken Spot,
+        or unspecified.
+    """
+    if (
+        exchange != ExchangeEnum.KRAKEN
+        or not math.isfinite(new_qty)
+        or abs(new_qty) < FLAT_POSITION_TOLERANCE
+    ):
+        return None
+    if pool_spot_financing is not None:
+        return pool_spot_financing
+    if spot_financing == "spot":
+        return "spot"
+    if spot_financing == "margin" or new_qty <= -FLAT_POSITION_TOLERANCE:
+        return "margin"
+    return None
 
 
 def native_base_asset(instrument: str) -> str:

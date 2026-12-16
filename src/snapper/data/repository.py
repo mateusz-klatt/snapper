@@ -31899,6 +31899,7 @@ class SQLAlchemyRepository(Repository):
         shard_key: str,
         wallet_public_id: str,
         since: datetime | None = None,
+        until_venue_event_id: int | None = None,
     ) -> Literal["spot", "margin"] | None:
         """Classify every witnessed fill from consistent, fully scoped order intent.
 
@@ -31906,7 +31907,9 @@ class SQLAlchemyRepository(Repository):
         margin, including leverage one. Missing, foreign, mixed or conflicting
         evidence never authorizes either classification. Current versions are
         selected without coordinator-clock filters. An optional current-cycle
-        boundary retains unknown venue timestamps so uncertainty fails closed.
+        boundary retains unknown venue timestamps so uncertainty fails closed,
+        and an optional venue-event watermark bounds checkpoint queries to fills
+        at or before that checkpoint.
         """
         parsed = parse_shard_key(shard_key)
         if parsed is None or not wallet_public_id:
@@ -31921,14 +31924,17 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(
                     or_(VenueEvent.venue_timestamp >= since, VenueEvent.venue_timestamp.is_(None))
                 )
+            if until_venue_event_id is not None:
+                query = query.where(VenueEvent.id <= until_venue_event_id)
             events = list((await session.execute(query)).scalars().all())
             scope = (wallet_public_id, parsed[0], parsed[1], parsed[2], shard_key)
             if not events or not all(
                 self._financing_fill_scope_matches(event, scope, since) for event in events
             ):
                 return None
-            evidence = await self._get_fill_financing_orders(session, events)
-            evidence.extend(await self._get_fill_financing_commands(session, events))
+            client_ids = {event.client_order_id for event in events if event.client_order_id}
+            command_ids = {event.command_public_id for event in events if event.command_public_id}
+            evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
         classifications = {
             self._fill_financing_from_evidence(event, evidence, scope) for event in events
         }
@@ -31976,10 +31982,7 @@ class SQLAlchemyRepository(Repository):
         if not client_ids and not command_ids:
             return {event["id"]: "unknown" for event in events}
         async with self.session() as session:
-            evidence = await self._get_fill_financing_orders_by_ids(session, client_ids)
-            evidence.extend(
-                await self._get_fill_financing_commands_by_ids(session, client_ids, command_ids)
-            )
+            evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
         return {
             event["id"]: self._venue_event_financing_from_evidence(event, evidence)
             for event in events
@@ -32003,12 +32006,7 @@ class SQLAlchemyRepository(Repository):
             for row in spot_rows
             for cmd in commands_by_key.get((row["client_order_id"], row["shard_key"]), set())
         }
-        evidence: list[_FillFinancingEvidence] = []
-        if client_ids or command_ids:
-            evidence = await self._get_fill_financing_orders_by_ids(session, client_ids)
-            evidence.extend(
-                await self._get_fill_financing_commands_by_ids(session, client_ids, command_ids)
-            )
+        evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
         for row in spot_rows:
             row["spot_financing"] = self._classify_pnl_timeline_spot_row(
                 row,
@@ -32101,6 +32099,22 @@ class SQLAlchemyRepository(Repository):
         return classified or "unknown"
 
     @staticmethod
+    def _resolve_financing_client_id(
+        client_id: str | None,
+        command_id: str | None,
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> tuple[bool, str | None]:
+        """Resolve explicit or uniquely command-derived client order identity."""
+        if client_id:
+            return True, client_id
+        if not command_id:
+            return False, None
+        cmd_matches = [item for item in evidence if item.command_public_id == command_id]
+        if len(cmd_matches) != 1 or not cmd_matches[0].client_order_id:
+            return False, None
+        return True, cmd_matches[0].client_order_id
+
+    @staticmethod
     def _classify_fill_financing(
         *,
         client_id: str | None,
@@ -32109,14 +32123,26 @@ class SQLAlchemyRepository(Repository):
         evidence: Sequence[_FillFinancingEvidence],
     ) -> Literal["spot", "margin"] | None:
         """Require every matching witness to agree on scope and exact leverage."""
+        resolved, effective_client_id = SQLAlchemyRepository._resolve_financing_client_id(
+            client_id,
+            command_id,
+            evidence,
+        )
+        if not resolved:
+            return None
         matches = [
             item
             for item in evidence
-            if (client_id and item.client_order_id == client_id)
+            if item.client_order_id == effective_client_id
             or (command_id and item.command_public_id == command_id)
         ]
         if not matches or not all(
-            SQLAlchemyRepository._financing_row_scope_matches(item, client_id, command_id, scope)
+            SQLAlchemyRepository._financing_row_scope_matches(
+                item,
+                effective_client_id,
+                command_id,
+                scope,
+            )
             for item in matches
         ):
             return None
@@ -32132,13 +32158,36 @@ class SQLAlchemyRepository(Repository):
         return "margin" if type(leverage) is int and leverage > 0 else None
 
     @staticmethod
-    async def _get_fill_financing_orders(
+    async def _load_fill_financing_evidence(
         session: AsyncSession,
-        events: list[VenueEvent],
+        client_ids: set[str],
+        command_ids: set[str],
     ) -> list[_FillFinancingEvidence]:
-        """Load current order evidence, retaining unresolved or foreign identities."""
-        client_ids = {event.client_order_id for event in events if event.client_order_id}
-        return await SQLAlchemyRepository._get_fill_financing_orders_by_ids(session, client_ids)
+        """Load commands first, then sibling commands and orders for derived client ids."""
+        if not client_ids and not command_ids:
+            return []
+        commands = await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+            session,
+            client_ids,
+            command_ids,
+        )
+        derived_client_ids = {
+            item.client_order_id
+            for item in commands
+            if item.client_order_id and item.client_order_id not in client_ids
+        }
+        all_client_ids = client_ids | derived_client_ids
+        if derived_client_ids:
+            commands = await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+                session,
+                all_client_ids,
+                command_ids,
+            )
+        orders = await SQLAlchemyRepository._get_fill_financing_orders_by_ids(
+            session,
+            all_client_ids,
+        )
+        return [*orders, *commands]
 
     @staticmethod
     async def _get_fill_financing_orders_by_ids(
@@ -32177,18 +32226,6 @@ class SQLAlchemyRepository(Repository):
             )
             for order, exchange, instrument in result.all()
         ]
-
-    @staticmethod
-    async def _get_fill_financing_commands(
-        session: AsyncSession,
-        events: list[VenueEvent],
-    ) -> list[_FillFinancingEvidence]:
-        """Load current create/submit intents by either durable fill identifier."""
-        client_ids = {event.client_order_id for event in events if event.client_order_id}
-        command_ids = {event.command_public_id for event in events if event.command_public_id}
-        return await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
-            session, client_ids, command_ids
-        )
 
     @staticmethod
     async def _get_fill_financing_commands_by_ids(

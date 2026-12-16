@@ -32,12 +32,15 @@ from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import native_base_asset
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
@@ -395,6 +398,7 @@ class TradingEngineService:
         self.portfolio = PortfolioTracker(cash=self.cfg.initial_cash)
         self.risk = risk or RiskEvaluator(RiskConfigModel())
         self.position_qty = 0.0
+        self.pool_spot_financing: SpotPoolFinancing | None = None
         self.peak_equity = self.cfg.initial_cash
         self.entry_price: float | None = None
         self.instrument_specs = instrument_specs or {}
@@ -615,6 +619,12 @@ class TradingEngineService:
             base_asset,
             quantity_unit,
         )
+        validate_spot_pool_financing(
+            self.exchange,
+            self.position_qty,
+            self.pool_spot_financing,
+            spot_financing,
+        )
         position_delta = resolve_effective_signed_quantity(
             self.exchange,
             self.position_qty,
@@ -657,6 +667,12 @@ class TradingEngineService:
             self.entry_price = (
                 old_abs * self.entry_price + position_size * fill.last_price
             ) / new_abs
+        self.pool_spot_financing = next_spot_pool_financing(
+            self.exchange,
+            self.position_qty,
+            self.pool_spot_financing,
+            spot_financing,
+        )
         if (
             fill.client_order_id == self.pending_client_order_id
             and fill.status == FillStatusEnum.FILLED
