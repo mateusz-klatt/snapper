@@ -1057,9 +1057,6 @@
       "ExchangeExecutorService._record_correlated_fill_event": {
         "PLR0913": 6
       },
-      "ExchangeExecutorService._register_recovered_pending": {
-        "PLR0913": 6
-      },
       "ExchangeExecutorService._schedule_portfolio_reconciliation": {
         "PLR0913": 6
       }

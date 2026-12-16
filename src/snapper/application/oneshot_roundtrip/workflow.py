@@ -75,6 +75,8 @@ from snapper.application.trade.live_halt_admission import require_live_halt_admi
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.core.engine_orders import ENGINE_BUY_ID
+from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
@@ -1354,7 +1356,7 @@ async def _insert_admitted_command(
         "exchange": row.exchange,
         "instrument": row.instrument,
         "mode": "live",
-        "strategy_id": "engine-buy" if side == "buy" else "engine-sell",
+        "strategy_id": ENGINE_BUY_ID if side == "buy" else ENGINE_SELL_ID,
         "client_order_id": identity.client_order_id,
         "venue_client_id": identity.client_order_id,
         "side": side,

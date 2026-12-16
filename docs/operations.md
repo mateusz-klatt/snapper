@@ -432,7 +432,8 @@ execution subscriptions, or account channels in Snapper. To enable it:
 
 1. Seed or select a wallet credential row with `exchange='kraken'`,
     `credential_type='api_key_secret'`, and Kraken's WebSocket interface
-    permission.
+    permission. See the token endpoint in
+    [Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 2. Optionally set
     `kraken_equities_realtime_wallet_public_id` to pin a specific wallet —
     either `<wallet_public_id>` used verbatim, or `label:<wallet-label>`
@@ -973,16 +974,161 @@ planes per order — the durable `venue_events` fill rows and the
 seeds the committed and durable watermarks from what each plane proves,
 republishes recorded-but-unpublished fills through the normal pipeline
 under their original exec ids (every consumer dedupes by exec id, so
-this is idempotent), and emits the remaining venue-ahead gap as a recon
+this is idempotent; when the published plane cannot be proven by exec id
+the order is blocked instead, see below), and emits the remaining venue-ahead gap as a recon
 corrective with a deterministic id (`recon-{order}-c{cum}`), so repeated
 restarts and publish retries converge instead of double-applying.
 Orders that went terminal during the downtime get their fill gap healed
 BEFORE the terminal event is projected. Orders the venue cannot verify
 at startup are parked in tracking with DB-derived seeds — the 60s recon
 loop retries them every cycle instead of dropping them. If the durable
-plane is unreadable for an order, recovery degrades to the legacy
-venue-truth seeding for that order only and logs an ERROR (the downtime
-gap for it stays unhealed — fix the DB and restart).
+`venue_events` plane is unreadable for an order, recovery blocks the order
+instead of seeding from a venue snapshot (a stale snapshot would re-book
+already-published fills) and retries the proof each reconciliation cycle.
+
+#### Blocked fill recovery
+
+Republishing a recorded fill is exact only because consumers dedupe it by
+its own exec id. Recovery therefore republishes only when every published
+quantity in `executions` is explained by the `venue_events` fill row with
+the same exec id. At startup recovery and at ghost adoption, the executor
+blocks the order instead when any of these holds:
+
+- the `venue_events` read failed;
+- the `executions` read failed (the recovery read is clock-free, so venue
+    timestamps ahead of the local clock do not cause false blocks);
+- an execution row has no exec id (legacy history);
+- an execution published more than its own fill row, or has no fill row at
+    all. A cumulative poll or a reconciliation corrective absorbed an
+    earlier fill's quantity under another id;
+- at startup recovery or ghost adoption, the order row's `filled_size` is
+    larger than the sum of the order's `executions`. Only a successful
+    publish writes `filled_size`, so the difference was published, for
+    example by a corrective that absorbed a recorded fill and then lost its
+    execution insert. Replaying that recorded fill would book it twice.
+
+A blocked order publishes nothing more: no replay, no corrective, and no
+terminal. Live fills for it are written to `venue_events` without
+publishing when the fill carries an exec id, the recorded plane was readable,
+and the fill's cumulative is provable; duplicate exec ids already in
+`venue_events` are skipped, and id-less live fills, fills arriving while
+`venue_events` was unread, or delta-only fills arriving behind a `recon-*`
+or id-less durable row are kept in unresolved fill frames instead of being
+recorded against an unproven watermark. Duplicate bookings cannot
+happen; the cost is a stalled order. The executor logs
+`Fill recovery BLOCKED for <client_order_id>` at CRITICAL. While the order
+stays blocked, its heartbeat is WARNING with the reason
+`fill recovery blocked orders: N`, and each 60 s reconciliation pass logs
+`Fill recovery still BLOCKED` at ERROR. A confirmed cancel or a stream
+terminal is held as well, so the engine's in-flight guard for the order
+stays held.
+
+Each reconciliation pass retries the proof. The pre-check reads both durable
+planes outside the order's fill lock within a 10 s timeout so a degraded
+database cannot stall live fills; only a passing pre-check acquires the fill
+lock and re-checks the proof. The block lifts by itself only when that fresh
+read proves the prefix by exec id and the `executions` explain the
+`filled_size` read at startup or adoption. A venue snapshot never lifts a
+block, so a stale or zero snapshot cannot clear it and then let a corrective
+book a published fill again. A transient `venue_events` or `executions` read
+failure usually clears this way. Recovery then replays the unpublished rows
+under their own ids while holding the fill lock, drains any retained
+cumulative frames for that order, and only then lets the gap corrective book
+the remaining venue-ahead delta once under its stable `recon-{order}-c{cum}`
+id.
+
+To clear a block that does not lift by itself:
+
+1. Compare the order's `executions` rows, its `venue_events` fill rows and
+    the venue's own fill history. Work out which fills reached the engine.
+2. Repair the `executions` plane until each published fill has a row with
+    its exec id and the size of its own fill row. Insert the row of a fill
+    that published but lost its insert. Re-attribute an absorbing
+    corrective or poll to the fills it covered. Book any fill that never
+    reached the engine through the usual manual-correction path.
+3. Leave the executor running for the next reconciliation pass, or restart
+    it only after checking the heartbeat for `unresolved fill frames: N`
+    (retained frames live in memory only, so a restart discards any that have
+    not yet written to `venue_events`; reconcile them from the venue's fill
+    history if a restart is unavoidable). Once the proof holds, the block
+    lifts and the log shows `Fill recovery unblocked for <client_order_id>`.
+
+#### Confirmed cancels with unbooked fills
+
+A venue-confirmed cancel or a stream `canceled` / `expired` terminal ends
+tracking only when every queued fill has published, no unresolved fill frames
+remain for the order, and the booked quantity
+covers the highest filled quantity reported by the cancel response or stream
+frame. While fills remain unbooked, unresolved fill frames remain, or recovery
+is blocked, the executor logs
+`Cancel for <client_order_id> HELD: the cancel reports ...` at ERROR (or holds
+the stream terminal), withholds the `CANCELLED` / `EXPIRED` event, and keeps
+the order tracked so reconciliation books the remainder first. Once the
+booked cumulative covers what the venue reported, the `order_terminal` row
+records the venue-proven `cum_fill_size` (or `NULL` when the venue reported no
+proven final total) and the terminal publishes. If draining
+queued fills completes the order before the terminal runs, the order closes
+as filled and no cancel terminal is recorded or published.
+
+#### Unbookable cancel fill
+
+On native Kraken Futures inventory reconciliation, no synthetic corrective
+fill exists to book a remainder reported only in a cancel response or stream
+cancel. When `cancel_reported_filled` stays above the booked quantity on
+that path, the executor logs a CRITICAL alert once
+(`Native reconciliation cannot book the cancel fill of <client_order_id>`),
+keeps the order tracked, and holds its terminal so the reported fill is not
+silently dropped. Reconcile the venue fill history manually (or wait for the
+venue fill frame to arrive and book); once the booked cumulative catches up,
+the next reconciliation pass publishes the withheld `CANCELLED` event and
+ends tracking.
+
+#### Unresolved fill frames
+
+Fill frames are never dropped when correlation cannot book them safely:
+
+- a frame whose holder changed across all fill-lock correlation attempts;
+- a frame with unbooked quantity whose tracking ended while it waited on the
+    fill lock (frames already covered by the former holder's published exec
+    id or cumulative are discarded as duplicates);
+- a live fill arriving while fill recovery is blocked without an exec id,
+    with an unread `venue_events` plane, or as a delta-only fill behind
+    a `recon-*` or id-less durable row.
+
+Such frames are kept in `_unresolved_fill_frames` in memory with no TTL while
+the executor process lives (they are NOT persisted to disk, so restarting the
+executor discards them — inspect heartbeat warnings before restarting), logged
+at CRITICAL (`kept as an unresolved fill`), and surface in executor heartbeat
+warnings as `unresolved fill frames: N`. Reconciliation drains kept frames
+that carry an absolute `cum_qty` under the order's fill lock once the order is
+tracked and unblocked (immediately upon unblock, before any subsequent live
+fill can book ahead of them, and on each reconciliation pass), keeping each
+frame retained until its durable write and booking settle so a transient
+database or publish failure never loses its original exec id or fee. While any
+unresolved fill frame remains for an order, live fills are retained behind it
+instead of overtaking it, fill-gap reconciliation defers without emitting a
+synthetic `recon-*` corrective, and cancel or disappeared-order terminals stay
+held so the retained frame is never overwritten or orphaned. A retained
+delta-only head (`cum_qty is None`) retires automatically once its exact
+`exec_id` is proven published (draining `unpublished_fills` first when that
+same `exec_id` is queued). Any remaining unproven delta-only head — for
+example behind a `recon-*` corrective that does not carry the venue trade's
+`exec_id` — stays fail-closed so the executor can neither double-book nor
+silently drop a distinct fill of the same size.
+
+To release an order held by an unproven delta-only frame:
+
+1. Inspect the CRITICAL `kept as an unresolved fill` log lines for the order
+    and compare them with `executions`, `venue_events`, and the venue's own
+    fill history.
+2. Confirm whether an existing `recon-*` corrective already covers each
+    retained frame, and book any genuinely missing fill through the manual
+    reconciliation path.
+3. Once every retained frame for the executor's tracked orders is accounted
+    for, restart the executor. Startup recovery re-seeds tracking from
+    durable database rows and live venue state with a clean in-memory
+    `_unresolved_fill_frames` map, allowing reconciliation and terminal
+    projection to resume.
 
 ### Executor task supervision and service restarts
 
@@ -1227,6 +1373,9 @@ At runtime, `ProcessLauncherService` spawns one instance per active
 Those instances load credentials through `CredentialResolver` and ignore
 commands for other wallets. Operators should start/stop the generated
 wallet instances, not the bare templates.
+
+When provisioning or rotating a live Kraken Spot wallet key, use the
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 
 ## Persistent process control across containers
 

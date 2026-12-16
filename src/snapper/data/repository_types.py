@@ -297,6 +297,24 @@ class CandlePredecessor(TypedDict):
     timestamp: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class RepairSourceVersion:
+    """One current 1m version a synthesized repair derived from, as its reader saw it.
+
+    A guarded repair commit compares the set of these with the current 1m
+    versions it reads under the writer fence. Any added, removed or revised
+    minute, including a revision that kept the public ID and the author time,
+    makes the sets differ.
+    """
+
+    open_at: datetime
+    public_id: str
+    timestamp: datetime
+    source: str
+    complete: bool
+    payload: tuple[float | int | None, ...]
+
+
 class SynthesizedRebuildExpectation(TypedDict):
     """The voted output predecessor and fingerprint of its current minute inputs."""
 
