@@ -64,11 +64,12 @@ Example:
 """
 
 import asyncio
-import contextlib
 import json as json_mod
+import logging
 import os
 import signal
 import threading
+import time
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -80,6 +81,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Annotated
 from typing import Any
+from typing import Final
 from typing import cast
 
 import sqlalchemy as sa
@@ -231,9 +233,14 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
+from snapper.strategies.base import BaseStrategy
 from snapper.strategies.cointegration import CointegrationPairs
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
 from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
+from snapper.strategies.liveness import StrategiesLivenessSnapshot
+from snapper.strategies.liveness import liveness_file_from_env
+from snapper.strategies.liveness import remove_liveness_file
+from snapper.strategies.liveness import write_liveness_snapshot
 from snapper.strategies.macd import MACDCrossover
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from snapper.strategies.rsi import RSIReversion
@@ -253,6 +260,7 @@ _REGISTERED_STRATEGIES = (
     HeartbeatConsultLive,
     OneShotRoundtrip,
 )
+_cli_logger = logging.getLogger(__name__)
 
 _FORCE_UPDATE_HELP = "Force update even if recently updated"
 _CLI_SYMBOL_SOURCE_ALL_MAPPED = "all mapped"
@@ -832,7 +840,9 @@ async def _run_strategies_engine() -> None:
             listener_started = True
         await launcher.sync_registry_to_database()
         await launcher.start_all_processes()
-        summary_task = asyncio.ensure_future(_engine_summary_loop(launcher))
+        summary_task = asyncio.ensure_future(
+            _engine_summary_loop(launcher, liveness_path=liveness_file_from_env())
+        )
         if (
             getattr(app_settings, "process_autostart_profile", None)
             is ProcessAutostartProfileEnum.STRATEGY
@@ -864,18 +874,118 @@ async def _run_strategies_engine() -> None:
         shutdown_audit_publisher(publisher, zmq_ctx)
 
 
-async def _engine_summary_loop(launcher: ProcessLauncherService) -> None:
-    """Emit an engine launcher's summary snapshot every 5s, best-effort.
+_SUMMARY_INTERVAL_SECONDS: Final[float] = 5.0
+"""Cadence of the dedicated engine summary snapshot and liveness heartbeat loop."""
+
+_SUMMARY_SNAPSHOT_TIMEOUT_SECONDS: Final[float] = 15.0
+"""Upper bound on one summary broadcast so a wedged DB socket cannot hang the loop."""
+
+
+async def _run_summary_tick(launcher: ProcessLauncherService) -> bool:
+    """Execute one bounded summary broadcast and report whether it succeeded."""
+    try:
+        await asyncio.wait_for(
+            launcher.emit_summary_snapshot(),
+            timeout=_SUMMARY_SNAPSHOT_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        _cli_logger.warning(
+            "Strategies summary snapshot timed out after %.1fs",
+            _SUMMARY_SNAPSHOT_TIMEOUT_SECONDS,
+        )
+        return False
+    except Exception as exc:
+        _cli_logger.warning("Strategies summary snapshot failed: %s", exc)
+        return False
+    return getattr(launcher, "last_summary_ok", False) is True
+
+
+def _max_live_strategy_silence(
+    launcher: ProcessLauncherService,
+    now: float,
+) -> float | None:
+    """Return the longest frame silence across running live-market strategies."""
+    started = getattr(launcher, "started_processes", None)
+    if not isinstance(started, Mapping):
+        return None
+    oldest_ts: float | None = None
+    for process in started.values():
+        if not isinstance(process, BaseStrategy) or process._is_paper_input:
+            continue
+        if not any(topic.startswith("market.") for topic in process.inputs):
+            continue
+        ts = process.last_data_timestamp
+        if oldest_ts is None or ts < oldest_ts:
+            oldest_ts = ts
+    if oldest_ts is None:
+        return None
+    return max(0.0, now - oldest_ts)
+
+
+def _record_liveness_tick(
+    liveness_path: Path,
+    launcher: ProcessLauncherService,
+    snapshot: StrategiesLivenessSnapshot,
+    *,
+    previously_failed: bool,
+) -> bool:
+    """Persist one liveness snapshot and return whether the filesystem write failed."""
+    del launcher
+    return not write_liveness_snapshot(liveness_path, snapshot, log_error=not previously_failed)
+
+
+async def _engine_summary_loop(
+    launcher: ProcessLauncherService,
+    *,
+    liveness_path: Path | None = None,
+) -> None:
+    """Emit an engine launcher's summary snapshot every 5s, bounded and observable.
 
     Keeps the API-side RemoteSummaryCache (15s TTL) fresh for a
     dedicated coordinator, including when it currently owns zero
-    workloads. An individual emission failure logs at the publisher
-    layer and never stops the loop.
+    workloads. Each tick is bounded by :data:`_SUMMARY_SNAPSHOT_TIMEOUT_SECONDS`
+    so a transient PostgreSQL outage cannot hang the loop indefinitely, and
+    when ``liveness_path`` is set each tick atomically updates the container
+    healthcheck snapshot.
     """
-    while True:
-        with contextlib.suppress(Exception):
-            await launcher.emit_summary_snapshot()
-        await asyncio.sleep(5.0)
+    last_summary_ok_at: float | None = None
+    consecutive_failures = 0
+    liveness_write_failed = False
+    try:
+        while True:
+            ok = await _run_summary_tick(launcher)
+            now = time.time()
+            if ok:
+                if consecutive_failures > 0:
+                    _cli_logger.info(
+                        "Strategies summary snapshot recovered after %d failed tick(s)",
+                        consecutive_failures,
+                    )
+                consecutive_failures = 0
+                last_summary_ok_at = now
+            else:
+                consecutive_failures += 1
+            if liveness_path is not None:
+                started = getattr(launcher, "started_processes", ())
+                snapshot = StrategiesLivenessSnapshot(
+                    updated_at=now,
+                    last_summary_ok_at=last_summary_ok_at,
+                    summary_ok=ok,
+                    publisher_attached=bool(getattr(launcher, "has_msg_publisher", False)),
+                    summary_consecutive_failures=consecutive_failures,
+                    running_strategies=len(started),
+                    max_live_strategy_silence_seconds=_max_live_strategy_silence(launcher, now),
+                )
+                liveness_write_failed = _record_liveness_tick(
+                    liveness_path,
+                    launcher,
+                    snapshot,
+                    previously_failed=liveness_write_failed,
+                )
+            await asyncio.sleep(_SUMMARY_INTERVAL_SECONDS)
+    finally:
+        if liveness_path is not None:
+            remove_liveness_file(liveness_path)
 
 
 _strategies_summary_loop = _engine_summary_loop
@@ -885,21 +995,43 @@ _RECONCILE_INTERVAL_SECONDS = 10.0
 """How often a coordinator converges running processes to the DB desired-state."""
 
 
+async def _run_reconcile_pass(launcher: ProcessLauncherService) -> bool:
+    """Run one desired-state reconcile pass and report whether it succeeded."""
+    try:
+        await launcher.reconcile_desired_state()
+    except TimeoutError:
+        _cli_logger.warning("Desired-state reconcile pass timed out while reading configs")
+        return False
+    except Exception as exc:
+        _cli_logger.warning("Desired-state reconcile pass failed: %s", exc)
+        return False
+    return True
+
+
 async def _reconcile_loop(launcher: ProcessLauncherService) -> None:
-    """Converge running processes to the DB desired-state every ~10s, best-effort.
+    """Converge running processes to the DB desired-state every ~10s, observable.
 
     The coordinator-side driver of the control plane: an operator
     enable/disable/restart (a ``PATCH /desired-state`` write) takes effect
-    within one tick without a manual restart. A whole-pass failure is
-    suppressed so a single bad cycle never stops the loop; per-process
-    failures are already fail-soft inside ``reconcile_desired_state``.
+    within one tick without a manual restart. Config reads and per-process
+    convergences are bounded independently inside ``reconcile_desired_state``
+    so a transient database outage cannot hold ``_reconcile_lock`` forever
+    and one wedged process cannot starve subsequent strategies.
 
     Args:
         launcher: The coordinator's process launcher service.
     """
+    consecutive_failures = 0
     while True:
-        with contextlib.suppress(Exception):
-            await launcher.reconcile_desired_state()
+        if await _run_reconcile_pass(launcher):
+            if consecutive_failures > 0:
+                _cli_logger.info(
+                    "Desired-state reconcile loop recovered after %d failed pass(es)",
+                    consecutive_failures,
+                )
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
         await asyncio.sleep(_RECONCILE_INTERVAL_SECONDS)
 
 

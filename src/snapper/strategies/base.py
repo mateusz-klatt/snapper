@@ -57,6 +57,7 @@ from snapper.messaging.infrastructure.validated_socket import HWM_MARKET_DATA
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
+from snapper.messaging.infrastructure.validated_socket import apply_subscriber_keepalive
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.schemas.data import SignalData
@@ -71,6 +72,7 @@ from snapper.strategies.frame_context import restore_frame_provenance
 from snapper.strategies.frame_context import set_frame_provenance
 from snapper.strategies.frame_context import snapshot_frame_provenance
 from snapper.strategies.health import StrategyHealthMonitor
+from snapper.strategies.liveness import stall_timeout_from_env
 from snapper.strategies.missing_candles import MissingCandleTracker
 from snapper.strategies.missing_candles import missing_candle_alert_enabled
 from snapper.strategies.models import StrategyConfig
@@ -706,14 +708,12 @@ class BaseStrategy(ABC):
             self.subscriber.subscribe(heartbeat_topic)
             subscribed_heartbeats.add(heartbeat_topic)
 
-    async def _subscribe_inputs(self) -> None:
-        """Subscribe to input topics via ZMQ."""
-        if self.subscriber:
-            await asyncio.sleep(0)
-            return
+    def _open_subscriber_socket(self) -> None:
+        """Create, tune, connect, and subscribe the ZMQ SUB socket."""
         assert self.zmq_context is not None, "ZMQ context must be initialized in start()"
         raw_sub_socket = self.zmq_context.socket(zmq.SUB)
         apply_hwm(raw_sub_socket, rcvhwm=HWM_MARKET_DATA)
+        apply_subscriber_keepalive(raw_sub_socket)
         self._connect_subscriber_socket(raw_sub_socket)
         self.subscriber = ValidatedSubscriber(raw_sub_socket)
         for topic in self.inputs:
@@ -729,6 +729,20 @@ class BaseStrategy(ABC):
                 f"Strategy {self.name}: Auto-subscribing to system.replay. (paper input detected)"
             )
             self.subscriber.subscribe("system.replay.")
+
+    async def _reconnect_subscriber_socket(self) -> None:
+        """Replace a silently stalled subscriber socket and replay all subscriptions."""
+        if self.subscriber is not None:
+            await _close_resource_async(self.subscriber)
+            self.subscriber = None
+        self._open_subscriber_socket()
+
+    async def _subscribe_inputs(self) -> None:
+        """Subscribe to input topics via ZMQ."""
+        if self.subscriber:
+            await asyncio.sleep(0)
+            return
+        self._open_subscriber_socket()
         self._start_missing_candle_alert()
         self._listen_task = asyncio.create_task(self._listen_loop())
         await asyncio.sleep(0)
@@ -820,15 +834,44 @@ class BaseStrategy(ABC):
         except MessageParseError:
             pass
 
+    async def _recv_next_frame(self, stall_timeout: float) -> tuple[str, bytes] | None:
+        """Receive the next subscriber frame, returning None on a stall timeout."""
+        assert self.subscriber is not None
+        if stall_timeout > 0.0:
+            try:
+                return await asyncio.wait_for(
+                    self.subscriber.recv_multipart(),
+                    timeout=stall_timeout,
+                )
+            except TimeoutError:
+                return None
+        return await self.subscriber.recv_multipart()
+
     async def _listen_loop(self) -> None:
         """Main loop for receiving and processing market data."""
         if not self.subscriber:
             logger.error(f"Strategy {self.name}: No subscriber socket in listen loop")
             return
+        has_live_market_inputs = not self._is_paper_input and any(
+            topic.startswith(_MARKET_TOPIC_PREFIX) for topic in self.inputs
+        )
+        stall_timeout = stall_timeout_from_env() if has_live_market_inputs else 0.0
         logger.info(f"Strategy {self.name}: Starting listen loop")
         try:
             while self._running:
-                topic_str, payload = await self.subscriber.recv_multipart()
+                frame = await self._recv_next_frame(stall_timeout)
+                if frame is None:
+                    if not self._running:
+                        break
+                    if self.subscriber.has_pending():
+                        continue
+                    logger.warning(
+                        f"Strategy {self.name}: No bus frames received for "
+                        f"{stall_timeout:.0f}s; reconnecting subscriber socket"
+                    )
+                    await self._reconnect_subscriber_socket()
+                    continue
+                topic_str, payload = frame
                 payload_str = payload.decode()
                 self.last_data_timestamp = time.time()
                 await self._handle_bus_frame(topic_str, payload_str)
