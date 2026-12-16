@@ -3360,6 +3360,53 @@ class TestKrakenResubscribePacing:
         assert sleep_mock.await_count == 2
         assert sleep_mock.await_args_list[0].args == (_RESUBSCRIBE_PACE_S,)
 
+    def test_recover_sends_the_publishers_first_subscriptions_first(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The owning publisher's first subscriptions lead the replay.
+
+        Given: A connector whose publisher wants the BTC/EUR trade stream first,
+        When: the patched _recover_subscriptions runs,
+        Then: BTC/EUR is re-sent first and the rest keep their cached order.
+        """
+        subs: list[Any] = [
+            {"channel": "trade", "symbol": ["FWOG/EUR"]},
+            {"channel": "ticker", "symbol": ["PEPE/EUR"]},
+            {"channel": "trade", "symbol": ["BTC/EUR"]},
+        ]
+        fake = self._connector(subs)
+        publisher = MagicMock(spec=["_replay_subscription_first"])
+        publisher._replay_subscription_first.side_effect = lambda sub: sub["symbol"] == ["BTC/EUR"]
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+        event = asyncio.Event()
+        event.set()
+        asyncio.run(_patched_recover_subscriptions(fake, event))
+        sent = [call.kwargs["params"] for call in fake.client.subscribe.await_args_list]
+        assert sent == [subs[2], subs[0], subs[1]]
+
+    def test_recover_keeps_cache_order_for_a_publisher_without_priorities(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A registered publisher without the hook leaves the order unchanged.
+
+        Given: A connector registered to a publisher that names no first subscriptions,
+        When: the patched _recover_subscriptions runs,
+        Then: the subscriptions are re-sent in cached order.
+        """
+        subs: list[Any] = [
+            {"channel": "trade", "symbol": ["B"]},
+            {"channel": "trade", "symbol": ["A"]},
+        ]
+        fake = self._connector(subs)
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), MagicMock(spec=[]))
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+        event = asyncio.Event()
+        event.set()
+        asyncio.run(_patched_recover_subscriptions(fake, event))
+        sent = [call.kwargs["params"] for call in fake.client.subscribe.await_args_list]
+        assert sent == subs
+
     def test_recover_empty_cache_sends_and_sleeps_nothing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
