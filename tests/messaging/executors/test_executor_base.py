@@ -680,6 +680,7 @@ async def test_only_engine_sells_on_kraken_ask_for_quote_fees(
         return_value=SimpleNamespace(id="ex123", db_order_id=None, db_order_public_id=None)
     )
     ex._require_consistent_command_material = AsyncMock()
+    ex._require_dispatch_guard = AsyncMock()
     _enable_live_trading(ex)
     order = make_order(wallet_public_id=_INTENT_WALLET, exchange=exchange, mode="live", **material)
     ex.pending_orders[order.client_order_id] = base_module.PendingOrderState(request=order)
@@ -706,6 +707,7 @@ async def test_kraken_engine_sell_wire_flags(leverage: int | None) -> None:
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
     executor.exchange_client = client
     executor._require_consistent_command_material = AsyncMock()
+    executor._require_dispatch_guard = AsyncMock()
     _enable_live_trading(executor)
     with (
         patch.object(kraken_module, "native_to_ccxt", return_value="BTC/USD") as symbol,
@@ -743,6 +745,7 @@ async def test_kraken_futures_engine_sell_wire_flags() -> None:
     client = KrakenFuturesExchangeClient(api_key="key", api_secret="secret")
     executor.exchange_client = client
     executor._require_consistent_command_material = AsyncMock()
+    executor._require_dispatch_guard = AsyncMock()
     _enable_live_trading(executor)
     response = {"sendStatus": {"order_id": "futures", "status": "placed"}}
     with (
