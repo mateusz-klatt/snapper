@@ -2201,17 +2201,23 @@ async def test_kraken_futures_incomplete_fill_leaves_terminal_total_none(
             futures_client._trade_client.get_orders_status = MagicMock(
                 return_value={"orders": [{"order": dict(order_payload), "status": "CANCELLED"}]}
             )
-            snapshot = await futures_client.cancel_order("ex-1", symbol="BTC-USD-PERP")
+            snapshot = await futures_client.cancel_order(
+                "ex-1", symbol="BTC-USD-PERP", expected_amount=float(order.quantity)
+            )
         elif path == "reconcile-nested":
             futures_client._trade_client.get_orders_status = MagicMock(
                 return_value={"orders": [{"order": dict(order_payload), "status": "CANCELLED"}]}
             )
-            snapshot = await futures_client.get_order("ex-1", symbol="BTC-USD-PERP")
+            snapshot = await futures_client.get_order(
+                "ex-1", symbol="BTC-USD-PERP", expected_amount=float(order.quantity)
+            )
         else:
             futures_client._trade_client.get_orders_status = MagicMock(
                 return_value={"orders": [{**order_payload, "status": "CANCELLED"}]}
             )
-            snapshot = await futures_client.get_order("ex-1", symbol="BTC-USD-PERP")
+            snapshot = await futures_client.get_order(
+                "ex-1", symbol="BTC-USD-PERP", expected_amount=float(order.quantity)
+            )
 
     assert snapshot.status == ExchangeOrderStatusEnum.CANCELED
     assert snapshot.filled_reported is False
@@ -2299,17 +2305,23 @@ async def test_kraken_futures_explicit_fill_proves_cancel_and_reconcile_terminal
             futures_client._trade_client.get_orders_status = MagicMock(
                 return_value={"orders": [{"order": dict(order_payload), "status": "CANCELLED"}]}
             )
-            snapshot = await futures_client.cancel_order("ex-1", symbol="BTC-USD-PERP")
+            snapshot = await futures_client.cancel_order(
+                "ex-1", symbol="BTC-USD-PERP", expected_amount=float(order.quantity)
+            )
         elif path == "reconcile-nested":
             futures_client._trade_client.get_orders_status = MagicMock(
                 return_value={"orders": [{"order": dict(order_payload), "status": "CANCELLED"}]}
             )
-            snapshot = await futures_client.get_order("ex-1", symbol="BTC-USD-PERP")
+            snapshot = await futures_client.get_order(
+                "ex-1", symbol="BTC-USD-PERP", expected_amount=float(order.quantity)
+            )
         else:
             futures_client._trade_client.get_orders_status = MagicMock(
                 return_value={"orders": [{**order_payload, "status": "CANCELLED"}]}
             )
-            snapshot = await futures_client.get_order("ex-1", symbol="BTC-USD-PERP")
+            snapshot = await futures_client.get_order(
+                "ex-1", symbol="BTC-USD-PERP", expected_amount=float(order.quantity)
+            )
 
     assert snapshot.status == ExchangeOrderStatusEnum.CANCELED
     assert snapshot.filled_reported is True
@@ -2438,20 +2450,63 @@ async def test_kraken_futures_conflicting_positive_fill_stays_held_for_readback(
     assert order.client_order_id in executor.pending_orders
 
 
-@pytest.mark.asyncio
-async def test_kraken_futures_held_conflicting_cancel_recovers_on_clean_readback() -> None:
-    """Recover a Futures cancel held for a conflicting payload once clean status arrives.
+def _setup_native_futures_reconcile_executor(
+    *,
+    quantity: float = 2.0,
+) -> tuple[
+    _FuturesWitnessExecutor,
+    KrakenFuturesExchangeClient,
+    OrderRequestData,
+    PendingOrderState,
+    list[ExecutionData],
+]:
+    """Build a real KrakenFuturesExchangeClient executor for _reconcile_with_exchange tests.
 
-    Given: A KRAKEN_FUTURES order whose REST cancel reported conflicting filledSize=0.5 and
-        filled=0 while zero fills were booked locally, leaving tracking held,
-    When: Disappeared-order reconciliation reads back a clean CANCELLED status payload with
-        quantity=2.0, filled=0.5, and limitPrice=100.0,
-    Then: Reconciliation books the missing 0.5 fill, writes order_terminal with
-        cum_fill_size=0.5, and removes tracking.
+    Stubs only the SDK transport methods on ``_trade_client`` and persistence/inventory
+    boundaries so ``_process_cancel`` and ``_reconcile_with_exchange`` traverse the real
+    native Kraken Futures runtime path.
+
+    Args:
+        quantity: Original ordered quantity on the tracked order.
+
+    Returns:
+        Tuple of ``(executor, futures_client, order, pending, published_ledger)``.
     """
     executor, order, pending, _, ledger = _setup_durable_futures_witness_executor()
+    order = order.model_copy(update={"quantity": quantity})
+    pending.request = order
     futures_client = KrakenFuturesExchangeClient(api_key="k", api_secret="s")
     futures_client._trade_client = MagicMock()
+    futures_client._log_order_update_to_db = AsyncMock(return_value=1)
+    futures_client._log_execution_to_db = AsyncMock(return_value=1)
+    executor.exchange_client = futures_client
+    executor._enforce_live_halt_at_venue = AsyncMock()
+    executor._recover_native_inventory_orders = AsyncMock(return_value=True)
+    executor._publish_cancel_event = AsyncMock()
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    executor._publish_order_status = AsyncMock(return_value=True)
+    return executor, futures_client, order, pending, ledger
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_conflicting_higher_fill_superseded_by_authoritative_readback_via_native_reconcile() -> (
+    None
+):
+    """Supersede a higher conflicting cancel fill via native _reconcile_with_exchange.
+
+    Given: A size-2 KRAKEN_FUTURES order with 0 booked fills whose REST cancel returns
+        conflicting filledSize=0.9 and filled=0.5 (holding the cancel at 0.9),
+    When: Native _reconcile_with_exchange runs with get_orders_status returning a clean
+        CANCELLED status (quantity=1.5 remaining, filled=0.5) and get_fills returning the
+        0.5 fill at price 100.0 with fee 0.05 USD,
+    Then: The authoritative 0.5 read-back supersedes the unproven 0.9 hold, the missed
+        0.5 fill is booked from get_fills, order_terminal records cum_fill_size=0.5,
+        CANCELLED publishes once, and tracking is removed.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=2.0
+    )
+    assert futures_client._trade_client is not None
     futures_client._trade_client.cancel_order = MagicMock(
         return_value={
             "cancelStatus": {
@@ -2465,8 +2520,8 @@ async def test_kraken_futures_held_conflicting_cancel_recovers_on_clean_readback
                             "side": "buy",
                             "type": "limit",
                             "size": 2.0,
-                            "filledSize": 0.5,
-                            "filled": 0.0,
+                            "filledSize": 0.9,
+                            "filled": 0.5,
                             "limitPrice": 100.0,
                         },
                     }
@@ -2483,7 +2538,7 @@ async def test_kraken_futures_held_conflicting_cancel_recovers_on_clean_readback
                         "symbol": "PF_XBTUSD",
                         "side": "buy",
                         "type": "limit",
-                        "quantity": 2.0,
+                        "quantity": 1.5,
                         "filled": 0.5,
                         "limitPrice": 100.0,
                     },
@@ -2492,19 +2547,24 @@ async def test_kraken_futures_held_conflicting_cancel_recovers_on_clean_readback
             ]
         }
     )
-    with patch(
-        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
-        return_value="BTC-USD-PERP",
-    ):
-        conflicting_snap = await futures_client.cancel_order("ex-1", symbol="BTC-USD-PERP")
-        clean_snap = await futures_client.get_order("ex-1", symbol="BTC-USD-PERP")
-
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-fut-1",
+                    "order_id": "ex-1",
+                    "price": 100.0,
+                    "size": 0.5,
+                    "fee_paid": 0.05,
+                    "fee_currency": "USD",
+                }
+            ]
+        }
+    )
     record_terminal = AsyncMock(return_value="BTC-USD-PERP")
     executor._record_or_hold_order_terminal = record_terminal
-    executor._publish_cancel_event = AsyncMock()
-    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
     cancel = OrderCancelData(
-        public_id="cancel-fut-recover",
+        public_id="cancel-fut-supersede",
         timestamp=datetime.now(UTC),
         session_id="s1",
         sequence_id=14,
@@ -2513,19 +2573,441 @@ async def test_kraken_futures_held_conflicting_cancel_recovers_on_clean_readback
         client_order_id=order.client_order_id,
         exchange_order_id="ex-1",
     )
-    await executor._handle_cancel_result(cancel, conflicting_snap, ExchangeEnum.KRAKEN_FUTURES)
-    assert record_terminal.await_count == 0
-    assert order.client_order_id in executor.pending_orders
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        assert pending.cancel_event_held is True
+        assert pending.cancel_unproven_filled == pytest.approx(0.9)
+        assert pending.cancel_proven_filled is None
+        assert pending.cancel_reported_filled == pytest.approx(0.9)
+        assert record_terminal.await_count == 0
+        assert order.client_order_id in executor.pending_orders
 
-    assert executor.exchange_client is not None
-    executor.exchange_client.get_order = AsyncMock(return_value=clean_snap)
-    await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
+        await executor._reconcile_with_exchange()
 
     assert len(ledger) == 1
     assert ledger[0].size == pytest.approx(0.5)
+    assert ledger[0].price == pytest.approx(100.0)
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.5)
+    cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
+        cancel, OrderEventEnum.CANCELLED
+    )
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_missed_ws_fill_recovers_after_status_window_expires() -> None:
+    """Recover a missed WS fill via get_fills even after get_orders_status expires (>5s).
+
+    Given: A size-1 KRAKEN_FUTURES order with 0 booked fills whose REST cancel proves
+        0.75 filled (quantity=1.0, filled=0.75), followed by get_orders_status returning
+        empty (past the 5-second venue terminal window) while get_fills retains the 0.75 fill,
+    When: Native _reconcile_with_exchange runs,
+    Then: Reconciliation books the 0.75 fill from get_fills without needing get_orders_status,
+        records order_terminal with cum_fill_size=0.75, publishes CANCELLED, and clears tracking.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={
+            "cancelStatus": {
+                "status": "cancelled",
+                "orderEvents": [
+                    {
+                        "type": "CANCEL",
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 1.0,
+                            "filled": 0.75,
+                            "limitPrice": 100.0,
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    futures_client._trade_client.get_orders_status = MagicMock(return_value={"orders": []})
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-fut-window",
+                    "order_id": "ex-1",
+                    "price": 101.0,
+                    "size": 0.75,
+                    "fee_paid": 0.08,
+                    "fee_currency": "USD",
+                }
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+    cancel = OrderCancelData(
+        public_id="cancel-fut-5s-expired",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=14,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        assert pending.cancel_event_held is True
+        assert pending.cancel_proven_filled == pytest.approx(0.75)
+        assert record_terminal.await_count == 0
+
+        await executor._reconcile_with_exchange()
+
+    futures_client._trade_client.get_orders_status.assert_not_called()
+    assert len(ledger) == 1
+    assert ledger[0].size == pytest.approx(0.75)
+    assert ledger[0].price == pytest.approx(101.0)
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.75)
+    cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
+        cancel, OrderEventEnum.CANCELLED
+    )
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_positive_remaining_more_than_half_filled_recovers_via_native_reconcile() -> (
+    None
+):
+    """Corroborate cached status with quantity=0.25 remaining and filled=0.75 for size-1 order.
+
+    Given: A size-1 KRAKEN_FUTURES order held after a conflicting cancel (filledSize=0.9,
+        filled=0.75) with 0.75 already booked locally,
+    When: Native _reconcile_with_exchange reads back get_orders_status carrying quantity=0.25
+        and filled=0.75 with status CANCELLED,
+    Then: expected_amount=1.0 corroborates quantity as remaining (0.75+0.25==1.0), supersedes
+        the unproven 0.9 hold, writes order_terminal(cum_fill_size=0.75) without duplicate fills,
+        and clears tracking.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    pending.last_seen_cum_qty = 0.75
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={
+            "cancelStatus": {
+                "status": "cancelled",
+                "orderEvents": [
+                    {
+                        "type": "CANCEL",
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "size": 1.0,
+                            "filledSize": 0.9,
+                            "filled": 0.75,
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    futures_client._trade_client.get_orders_status = MagicMock(
+        return_value={
+            "orders": [
+                {
+                    "order": {
+                        "orderId": "ex-1",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "limit",
+                        "quantity": 0.25,
+                        "filled": 0.75,
+                    },
+                    "status": "CANCELLED",
+                }
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+    cancel = OrderCancelData(
+        public_id="cancel-fut-gt-half",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=14,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+        assert pending.cancel_event_held is True
+        assert pending.cancel_unproven_filled == pytest.approx(0.9)
+        assert pending.cancel_proven_filled is None
+
+        await executor._reconcile_with_exchange()
+
+    assert ledger == []
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.75)
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_unproven_conflict_stays_held_when_status_expired_or_unproven() -> (
+    None
+):
+    """Keep conflicting cancel held fail-closed when status expired or returns unproven data.
+
+    Given: A size-2 KRAKEN_FUTURES order held after a conflicting cancel (0.9 vs 0.5),
+    When: Native _reconcile_with_exchange sees get_orders_status return empty (expired >5s),
+        then return an open or unproven status,
+    Then: Tracking stays held, cancel_proven_filled remains None, zero terminals are written,
+        and native escalation logs once.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=2.0
+    )
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        return_value={
+            "cancelStatus": {
+                "status": "cancelled",
+                "orderEvents": [
+                    {
+                        "type": "CANCEL",
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "size": 2.0,
+                            "filledSize": 0.9,
+                            "filled": 0.5,
+                        },
+                    }
+                ],
+            }
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+    cancel = OrderCancelData(
+        public_id="cancel-fut-expired",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=14,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with (
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ),
+        patch.object(base_module.logger, "critical") as critical,
+    ):
+        await executor._process_cancel(cancel)
+
+        futures_client._trade_client.get_orders_status = MagicMock(return_value={"orders": []})
+        await executor._reconcile_with_exchange()
+
+        futures_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 1.0,
+                            "filled": 0.5,
+                        },
+                        "status": "ENTERED_BOOK",
+                    }
+                ]
+            }
+        )
+        await executor._reconcile_with_exchange()
+
+        futures_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ex-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "size": 2.0,
+                            "filledSize": 0.9,
+                            "filled": 0.5,
+                        },
+                        "status": "CANCELLED",
+                    }
+                ]
+            }
+        )
+        await executor._reconcile_with_exchange()
+
+    assert critical.call_count == 1
+    assert pending.cancel_proven_filled is None
+    assert pending.cancel_unproven_filled == pytest.approx(0.9)
+    assert record_terminal.await_count == 0
+    assert ledger == []
+    assert order.client_order_id in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_stream_terminal_and_proven_floor_invariants() -> None:
+    """Exercise stream-cancel native fill recovery and proven-vs-unproven floor precedence.
+
+    Given: A KRAKEN_FUTURES order with a stream cancel frame ahead of a missed WS fill,
+        plus direct floor updates mixing proven and higher unproven observations,
+    When: Native _reconcile_with_exchange runs with get_fills covering the stream total,
+    Then: The stream cancel recovers the fill via get_fills, writes order_terminal, and
+        later unproven observations never override an already proven cancel floor.
+    """
+    executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.get_fills = MagicMock(
+        return_value={
+            "fills": [
+                {
+                    "fill_id": "fill-stream-1",
+                    "order_id": "ex-1",
+                    "price": 102.0,
+                    "size": 0.6,
+                    "fee_paid": 0.06,
+                    "fee_currency": "USD",
+                }
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    stream_cancel = ExecutionUpdate(
+        order_id="ex-1",
+        exec_type="canceled",
+        symbol="BTC-USD-PERP",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CANCELED,
+        cum_qty=0.6,
+        timestamp=datetime.now(UTC),
+    )
+    await executor._process_execution(stream_cancel)
+    assert pending.stream_terminal_pending is stream_cancel
+    assert pending.cancel_proven_filled == pytest.approx(0.6)
+
+    base_module.ExchangeExecutorService._update_cancel_fill_floor(
+        pending, reported_filled=0.9, proven_filled=None
+    )
+    assert pending.cancel_reported_filled == pytest.approx(0.6)
+    assert pending.cancel_unproven_filled == pytest.approx(0.0)
+
+    await executor._reconcile_with_exchange()
+
+    assert len(ledger) == 1
+    assert ledger[0].size == pytest.approx(0.6)
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.6)
+    assert order.client_order_id not in executor.pending_orders
+
+    orphan_pending = PendingOrderState(request=order, exchange_order_id=None)
+    assert (
+        base_module.ExchangeExecutorService._held_cancel_exchange_order_id(orphan_pending) is None
+    )
+    await executor._recover_native_held_cancel_fills(orphan_pending, ExchangeEnum.KRAKEN_FUTURES)
+    assert executor._expected_amount_for_exchange_order("missing-oid") is None
+
+
+@pytest.mark.asyncio
+async def test_kraken_futures_refused_durable_cancel_corroborates_status_readback() -> None:
+    """Corroborate status read-back with tracked order size on a refused durable cancel.
+
+    Given: A tracked size-1.0 KRAKEN_FUTURES order with 0.75 already booked where REST cancel
+        raises an error and get_orders_status reports remaining quantity=0.25 with filled=0.75,
+    When: _process_cancel handles the refused durable cancel (command_public_id set),
+    Then: _read_back_cancel_target forwards expected_amount=1.0 from the tracked order, proves
+        cum_fill_size=0.75, records order_terminal, and clears pending tracking.
+    """
+    executor, futures_client, order, pending, _ = _setup_native_futures_reconcile_executor(
+        quantity=1.0
+    )
+    pending.last_seen_cum_qty = 0.75
+    pending.last_recorded_cum_qty = 0.75
+    assert futures_client._trade_client is not None
+    futures_client._trade_client.cancel_order = MagicMock(
+        side_effect=RuntimeError("order already closed")
+    )
+    futures_client._trade_client.get_orders_status = MagicMock(
+        return_value={
+            "orders": [
+                {
+                    "order": {
+                        "orderId": "ex-1",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "limit",
+                        "quantity": 0.25,
+                        "filled": 0.75,
+                    },
+                    "status": "CANCELLED",
+                }
+            ]
+        }
+    )
+    record_terminal = AsyncMock(return_value="BTC-USD-PERP")
+    executor._record_or_hold_order_terminal = record_terminal
+
+    cancel = OrderCancelData(
+        public_id="cancel-fut-refused-durable",
+        command_public_id="cmd-fut-refused-1",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=18,
+        exchange=ExchangeEnum.KRAKEN_FUTURES,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+        return_value="BTC-USD-PERP",
+    ):
+        await executor._process_cancel(cancel)
+
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.75)
     assert order.client_order_id not in executor.pending_orders
 
 

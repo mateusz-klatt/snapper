@@ -888,14 +888,20 @@ class PendingOrderState:
             order and cannot leak.
         confirmed_requested_cancel: Venue-confirmed cancel awaiting evidence
             or projection. Native Futures reconciliation retries it directly.
-        cancel_reported_filled: Highest filled quantity that a cancel response
-            or a stream cancel or expiry reported. While it exceeds the booked
-            quantity every terminal path is held and tracking stays, so
-            reconciliation can book the remainder.
+        cancel_reported_filled: Active cancel-fill floor holding a confirmed
+            cancel until local bookings catch up (set to
+            ``cancel_proven_filled`` once a venue-proven final total exists, or
+            to ``cancel_unproven_filled`` while only an unproven or conflicting
+            positive observation exists).
         cancel_proven_filled: Final cumulative fill proven by a confirmed cancel
-            response (``_proven_cancelled_fill``), retained across held-cancel
-            retries so ``order_terminal`` records the venue-proven total once
-            fills finish booking and stays ``None`` for quantity-less replies.
+            response, clean status read-back, or authoritative stream terminal,
+            retained across held-cancel retries so ``order_terminal`` records
+            the venue-proven total and superseding any earlier unproven
+            conflicting hold.
+        cancel_unproven_filled: Highest unproven or conflicting filled quantity
+            observed on a cancel reply, kept separate from
+            ``cancel_proven_filled`` so a subsequent authoritative terminal
+            can supersede it cleanly instead of latching permanently.
         cancel_event_held: True while a confirmed cancel's ``CANCELLED`` event
             is withheld because fills were not yet booked. Native Futures
             reconciliation publishes it once the cancel can finish.
@@ -971,6 +977,7 @@ class PendingOrderState:
     published_total_record: float | None = None
     cancel_reported_filled: float = 0.0
     cancel_proven_filled: float | None = None
+    cancel_unproven_filled: float = 0.0
     cancel_event_held: bool = False
     cancel_fill_escalated: bool = False
 
@@ -4217,6 +4224,51 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"timeout; operator must verify this order on the venue"
         )
 
+    def _expected_amount_for_exchange_order(self, exchange_order_id: str) -> float | None:
+        """Return the tracked original order size for ``exchange_order_id``, if known."""
+        client_id = self.client_by_exchange.get(exchange_order_id, "")
+        holder = self.pending_orders.get(client_id) if client_id else None
+        if holder is None:
+            return None
+        return float(holder.request.quantity)
+
+    async def _get_order_for_expected_amount(
+        self,
+        exchange_oid: str,
+        instrument: str,
+        expected_amount: float | None,
+    ) -> ExchangeOrderSnapshot:
+        """Fetch an order snapshot, passing ``expected_amount`` to Kraken Futures."""
+        client = self._require_exchange_client()
+        if isinstance(client, KrakenFuturesExchangeClient) and expected_amount is not None:
+            return await client.get_order(
+                exchange_oid,
+                instrument,
+                expected_amount=expected_amount,
+            )
+        return await client.get_order(exchange_oid, instrument)
+
+    @staticmethod
+    def _update_cancel_fill_floor(
+        holder: PendingOrderState,
+        *,
+        reported_filled: float,
+        proven_filled: float | None,
+    ) -> None:
+        """Update proven vs unproven cancel-fill floors without permanent conflict latching."""
+        if proven_filled is not None:
+            holder.cancel_proven_filled = (
+                proven_filled
+                if holder.cancel_proven_filled is None
+                else max(holder.cancel_proven_filled, proven_filled)
+            )
+            holder.cancel_unproven_filled = 0.0
+            holder.cancel_reported_filled = holder.cancel_proven_filled
+            return
+        if holder.cancel_proven_filled is None:
+            holder.cancel_unproven_filled = max(holder.cancel_unproven_filled, reported_filled)
+            holder.cancel_reported_filled = holder.cancel_unproven_filled
+
     async def _process_cancel(self, cancel: OrderCancelData) -> None:
         """Cancel an existing order on the exchange.
 
@@ -4269,8 +4321,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if cancel.command_public_id is None:
             return None
         try:
-            return await self._require_exchange_client().get_order(
-                cancel.exchange_order_id, cancel.instrument
+            return await self._get_order_for_expected_amount(
+                cancel.exchange_order_id,
+                cancel.instrument,
+                self._expected_amount_for_exchange_order(cancel.exchange_order_id),
             )
         except Exception as exc:
             logger.warning(
@@ -4315,8 +4369,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         reason = str(error) or "ambiguous cancel outcome"
         try:
-            result = await self._require_exchange_client().get_order(
-                cancel.exchange_order_id, cancel.instrument
+            result = await self._get_order_for_expected_amount(
+                cancel.exchange_order_id,
+                cancel.instrument,
+                self._expected_amount_for_exchange_order(cancel.exchange_order_id),
             )
         except Exception as exc:
             logger.warning(
@@ -4407,13 +4463,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         async with holder.fill_lock:
             tracked_before_drain = self.pending_orders.get(client_id) is holder
             holder.confirmed_requested_cancel = cancel
-            holder.cancel_reported_filled = max(holder.cancel_reported_filled, reported_filled)
-            if proven_filled is not None:
-                holder.cancel_proven_filled = (
-                    proven_filled
-                    if holder.cancel_proven_filled is None
-                    else max(holder.cancel_proven_filled, proven_filled)
-                )
+            self._update_cancel_fill_floor(
+                holder,
+                reported_filled=reported_filled,
+                proven_filled=proven_filled,
+            )
             if not await self._drain_unpublished_fills(
                 holder, cancel.exchange_order_id, exchange_name
             ) or self._cancel_fill_unbooked(holder, exchange_name):
@@ -7235,14 +7289,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         The native inventory cannot infer terminal status from absence. A saved
         stream terminal or cancel confirmation authorizes the persistence retry.
-        A withheld ``CANCELLED`` publishes once the cancel can finish. Native
-        inventory sends no corrective, so a reported cancel fill that stays
-        unbooked is escalated instead of retried silently.
+        When a confirmed cancel is held for unbooked fills on a live
+        :class:`KrakenFuturesExchangeClient`, native reconciliation refreshes
+        unproven status (within the venue status window) and recovers missed
+        WebSocket fills from the fills endpoint (which has no 5-second terminal
+        window) before retrying finalization. A withheld ``CANCELLED`` publishes
+        once the cancel finishes; any fill that still cannot be proven or booked
+        stays held and escalates once.
         """
         for client_id in tuple(self.pending_orders):
             pending = self.pending_orders.get(client_id)
             if pending is None or pending.terminal_row_projection == "blocked":
                 continue
+            if (
+                pending.stream_terminal_pending is not None
+                or pending.confirmed_requested_cancel is not None
+            ) and pending.cancel_reported_filled > pending.last_seen_cum_qty + 1e-12:
+                await self._recover_native_held_cancel_fills(pending, exchange_name)
             if pending.stream_terminal_pending is not None:
                 await self._process_execution(pending.stream_terminal_pending)
             elif (cancel := pending.confirmed_requested_cancel) is not None:
@@ -7250,6 +7313,86 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 if await self._finalize_successful_cancel(cancel, exchange_name) and was_held:
                     await self._publish_cancel_event(cancel, OrderEventEnum.CANCELLED)
             self._escalate_unbookable_cancel_fill(pending, exchange_name)
+
+    @staticmethod
+    def _held_cancel_exchange_order_id(pending: PendingOrderState) -> str | None:
+        """Return the venue order id for a tracked order with a held confirmed cancel."""
+        if pending.confirmed_requested_cancel is not None:
+            return pending.confirmed_requested_cancel.exchange_order_id
+        if pending.stream_terminal_pending is not None:
+            return pending.stream_terminal_pending.order_id
+        return pending.exchange_order_id
+
+    async def _refresh_native_held_cancel_status(
+        self,
+        pending: PendingOrderState,
+        exchange_oid: str,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Attempt one corroborated status read-back when a held cancel lacks a proven fill."""
+        try:
+            snapshot = await self._get_order_for_expected_amount(
+                exchange_oid,
+                pending.request.instrument,
+                float(pending.request.quantity),
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[{exchange_name}] Native held-cancel status read-back unavailable for "
+                f"{exchange_oid}: {exc}"
+            )
+            return
+        if snapshot.status in (ExchangeOrderStatusEnum.CANCELED, ExchangeOrderStatusEnum.EXPIRED):
+            proven = _proven_cancelled_fill(snapshot)
+            if proven is not None:
+                async with pending.fill_lock:
+                    self._update_cancel_fill_floor(
+                        pending,
+                        reported_filled=snapshot.filled,
+                        proven_filled=proven,
+                    )
+
+    @staticmethod
+    def _native_held_cancel_fill_snapshot(
+        exchange_oid: str,
+        pending: PendingOrderState,
+        target_filled: float,
+    ) -> ExchangeOrderSnapshot:
+        """Build a venue-proven fill-gap snapshot priced strictly from the fills endpoint."""
+        ordered = float(pending.request.quantity)
+        return ExchangeOrderSnapshot(
+            id=exchange_oid,
+            client_order_id=pending.request.client_order_id,
+            symbol=pending.request.instrument,
+            side=OrderSideEnum(pending.request.side),
+            type=ExchangeOrderTypeEnum(pending.request.order_type),
+            amount=ordered,
+            price=None,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            filled=target_filled,
+            remaining=max(0.0, ordered - target_filled),
+            timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=True,
+        )
+
+    async def _recover_native_held_cancel_fills(
+        self,
+        pending: PendingOrderState,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Recover missed fills for a held Kraken Futures cancel via status + fills endpoints."""
+        if not isinstance(self.exchange_client, KrakenFuturesExchangeClient):
+            return
+        exchange_oid = self._held_cancel_exchange_order_id(pending)
+        if not exchange_oid:
+            return
+        if pending.cancel_proven_filled is None:
+            await self._refresh_native_held_cancel_status(pending, exchange_oid, exchange_name)
+        target_filled = pending.cancel_proven_filled
+        if target_filled is None or target_filled <= pending.last_seen_cum_qty + 1e-12:
+            return
+        fill_snapshot = self._native_held_cancel_fill_snapshot(exchange_oid, pending, target_filled)
+        await self._reconcile_fill_gap(exchange_name, exchange_oid, pending, fill_snapshot)
 
     def _escalate_unbookable_cancel_fill(
         self, pending: PendingOrderState, exchange_name: OrderExchange
@@ -8103,9 +8246,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Calls get_order() to determine actual status. Emits any
         remaining fill gap before the terminal event.
         """
-        exchange_client = self._require_exchange_client()
+        self._require_exchange_client()
         try:
-            snapshot = await exchange_client.get_order(exchange_oid, pending.request.instrument)
+            snapshot = await self._get_order_for_expected_amount(
+                exchange_oid,
+                pending.request.instrument,
+                float(pending.request.quantity),
+            )
         except Exception:
             logger.warning(
                 f"[{exchange_name}] Recon: get_order failed for {exchange_oid}, skipping this cycle"
@@ -9308,8 +9455,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             True when stream terminalization may continue for this holder.
         """
-        pending.cancel_reported_filled = max(
-            pending.cancel_reported_filled, float(execution.cum_qty or 0.0)
+        stream_proven = (
+            float(execution.cum_qty)
+            if exchange_name in (ExchangeEnum.KRAKEN, ExchangeEnum.KRAKEN_FUTURES)
+            and execution.cum_qty is not None
+            else None
+        )
+        self._update_cancel_fill_floor(
+            pending,
+            reported_filled=float(execution.cum_qty or 0.0),
+            proven_filled=stream_proven,
         )
         if not await self._drain_unpublished_fills(
             pending, exchange_order_id, exchange_name

@@ -7754,6 +7754,12 @@ class TestConvertSdkOrderFillProvenance:
             pytest.param(
                 {"size": 2, "qty": 3, "filledSize": 0}, False, 0.0, id="size-qty-mismatch"
             ),
+            pytest.param(
+                {"quantity": 10**400, "filled": 0},
+                False,
+                0.0,
+                id="overflow-quantity-returns-none",
+            ),
             pytest.param({"size": 2, "qty": "bad", "filledSize": 0}, False, 0.0, id="size-bad-qty"),
         ],
     )
@@ -7789,37 +7795,126 @@ class TestConvertSdkOrderFillProvenance:
         assert snap.filled == pytest.approx(expected_filled)
 
     @pytest.mark.parametrize(
-        ("raw_status", "extra_fields", "expected"),
+        ("raw_status", "extra_fields", "expected_amount_arg", "expected"),
         [
             pytest.param(
                 "CANCELLED",
                 {"quantity": 2.0, "filled": 0.5},
-                (ExchangeOrderStatusEnum.CANCELED, True, 2.0),
-                id="uppercase-cancelled-partial",
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 2.5, 2.0),
+                id="uncorroborated-status-positive-both-stays-unproven",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.25, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 1.0, 0.25),
+                id="uncorroborated-status-more-than-half-filled-unproven",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.25, "filled": 0.75},
+                1.0,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="corroborated-status-remaining-more-than-half-filled",
+            ),
+            pytest.param(
+                "PARTIALLY_FILLED",
+                {"quantity": 1.0, "filled": 2.0},
+                3.0,
+                (ExchangeOrderStatusEnum.OPEN, True, 3.0, 1.0),
+                id="corroborated-status-remaining-size-3",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 2.0, "filled": 0.5},
+                2.0,
+                (ExchangeOrderStatusEnum.CANCELED, True, 2.0, 1.5),
+                id="corroborated-status-total-semantics",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 1.0, "filled": 3.0},
+                2.0,
+                (ExchangeOrderStatusEnum.CANCELED, False, 4.0, 1.0),
+                id="corroborated-status-overfill-rejected",
             ),
             pytest.param(
                 "CANCELED",
                 {"quantity": 2.0, "filled": 0.0},
-                (ExchangeOrderStatusEnum.CANCELED, True, 2.0),
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 2.0, 2.0),
                 id="uppercase-canceled-zero",
             ),
             pytest.param(
-                "PARTIALLY_FILLED",
-                {"quantity": 2.0, "filled": 0.5},
-                (ExchangeOrderStatusEnum.OPEN, True, 2.0),
-                id="uppercase-partially-filled",
+                "CANCELED",
+                {"quantity": 2.0, "filled": 0.0},
+                3.0,
+                (ExchangeOrderStatusEnum.CANCELED, False, 2.0, 2.0),
+                id="status-zero-fill-expected-amount-mismatch",
             ),
             pytest.param(
                 "FULLY_EXECUTED",
                 {"quantity": 0.0, "filled": 0.0001},
-                (ExchangeOrderStatusEnum.CLOSED, True, 0.0001),
+                None,
+                (ExchangeOrderStatusEnum.CLOSED, True, 0.0001, 0.0),
                 id="fully-executed-zero-remaining",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.0, "filled": 0.5},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 0.5, 0.0),
+                id="cancelled-zero-quantity-uncorroborated",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.0, "filled": 0.5},
+                0.5,
+                (ExchangeOrderStatusEnum.CANCELED, True, 0.5, 0.0),
+                id="cancelled-zero-quantity-corroborated",
             ),
             pytest.param(
                 "FULLY_EXECUTED",
                 {"quantity": 0.0, "size": 1.0, "filled": 0.0001},
-                (ExchangeOrderStatusEnum.CLOSED, False, 0.0001),
+                None,
+                (ExchangeOrderStatusEnum.CLOSED, False, 1.0, 0.9999),
                 id="fully-executed-conflicting-size",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"size": 1.0, "quantity": 0.25, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="size-corroborates-status-remaining-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"size": 1.0, "quantity": 1.0, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="size-corroborates-status-total-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"unfilledSize": 0.25, "quantity": 0.25, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="unfilled-corroborates-status-remaining-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"size": 2.0, "unfilledSize": 2.0, "quantity": 1.0, "filledSize": 0.0},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 2.0, 2.0),
+                id="status-conflicting-size-unfilled-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"filled": 0.5},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 0.5, 0.0),
+                id="status-missing-all-size-fields",
             ),
         ],
     )
@@ -7828,16 +7923,18 @@ class TestConvertSdkOrderFillProvenance:
         auth_client: KrakenFuturesExchangeClient,
         raw_status: str,
         extra_fields: dict[str, object],
-        expected: tuple[ExchangeOrderStatusEnum, bool, float],
+        expected_amount_arg: float | None,
+        expected: tuple[ExchangeOrderStatusEnum, bool, float, float],
     ) -> None:
-        """Map documented Kraken Futures uppercase status enums and validate fill provenance.
+        """Map Kraken Futures status enums and enforce status-endpoint quantity corroboration.
 
-        Given: A Kraken Futures get_orders_status entry carrying uppercase status enum strings,
+        Given: A Kraken Futures get_orders_status entry carrying uppercase status enums and
+            remaining/total/conflicting quantity combinations with or without expected_amount,
         When: _convert_status_entry normalizes the entry,
-        Then: Status, amount, and filled_reported match the documented schema and fail closed
-            on conflicting size fields.
+        Then: Status, amount, remaining, and filled_reported distinguish remaining vs total
+            via corroboration and fail closed when ambiguous or conflicting.
         """
-        expected_status, expected_reported, expected_amount = expected
+        expected_status, expected_reported, expected_amount, expected_remaining = expected
         entry: dict[str, object] = {
             "order": {
                 "orderId": "ord-upper",
@@ -7852,10 +7949,11 @@ class TestConvertSdkOrderFillProvenance:
             "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
             return_value="BTC-USD-PERP",
         ):
-            snap = auth_client._convert_status_entry(entry)
+            snap = auth_client._convert_status_entry(entry, expected_amount=expected_amount_arg)
         assert snap.status == expected_status
         assert snap.filled_reported is expected_reported
         assert snap.amount == pytest.approx(expected_amount)
+        assert snap.remaining == pytest.approx(expected_remaining)
 
     @pytest.mark.asyncio
     async def test_cancel_and_get_order_propagate_fill_provenance(
