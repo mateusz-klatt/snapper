@@ -34,6 +34,9 @@ _LABEL_TO_INTERVAL: dict[str, int] = {
 _DATA_GAP_SMOOTHING: Final = 0.05
 """Weight of the newest gap in an entry's smoothed gap between data frames."""
 
+_DATA_GAP_BUCKET_S: Final = 1.0
+"""Frames this soon after a bucket's first frame count as part of that bucket."""
+
 _FAST_DARK_GAP_RATIO: Final = 10.0
 """How many smoothed data gaps must fit in the stale threshold for early recovery."""
 
@@ -123,10 +126,15 @@ class _SymbolEntry:
             that proved it exists once is never later mistaken for a
             never-confirmed subscription because an outage happened before a
             periodic health snapshot observed it.
-        mean_data_gap_s: Smoothed gap in seconds between consecutive data
-            frames, or None before the second frame. It reflects how densely
-            the stream normally delivers, so early dark recovery applies
-            only to streams whose silence is unusual.
+        mean_data_gap_s: Smoothed gap in seconds between data buckets, or
+            None before the second bucket. Frames less than
+            :data:`_DATA_GAP_BUCKET_S` after the bucket's first frame belong to
+            it, so a burst of trades counts once. It reflects how densely the
+            stream normally delivers, so early dark recovery applies only to
+            streams whose silence is unusual. A re-subscribe keeps it.
+        data_gap_anchor_at: Monotonic time of the current bucket's first
+            frame, or None before the first frame since the last subscribe,
+            so the outage behind a re-subscribe is never counted as a gap.
     """
 
     channel: str
@@ -146,6 +154,7 @@ class _SymbolEntry:
     ever_seen_data: bool = False
     ever_confirmed: bool = False
     mean_data_gap_s: float | None = None
+    data_gap_anchor_at: float | None = None
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -365,8 +374,10 @@ class SubscriptionHealthTracker:
         key = self._validate_key(channel, symbol)
         existing = self._entries.get(key)
         ever_confirmed = False
+        mean_data_gap_s = None
         if existing is not None:
             ever_confirmed = existing.ever_confirmed
+            mean_data_gap_s = existing.mean_data_gap_s
         if existing is not None and preserve_retry_count:
             if existing.quarantined:
                 return
@@ -389,6 +400,7 @@ class SubscriptionHealthTracker:
             dark_recovery_count=dark_recovery_count,
             ever_seen_data=ever_seen_data,
             ever_confirmed=ever_confirmed,
+            mean_data_gap_s=mean_data_gap_s,
         )
 
     def mark_confirmed(
@@ -540,15 +552,19 @@ class SubscriptionHealthTracker:
                 last_seen_data_at=now,
                 ever_seen_data=True,
                 ever_confirmed=True,
+                data_gap_anchor_at=now,
             )
             return
-        previous = entry.last_seen_data_at
-        if previous is not None:
-            gap = now - previous
+        anchor = entry.data_gap_anchor_at
+        if anchor is None:
+            entry.data_gap_anchor_at = now
+        elif now - anchor >= _DATA_GAP_BUCKET_S:
+            gap = now - anchor
             mean = entry.mean_data_gap_s
             entry.mean_data_gap_s = (
                 gap if mean is None else mean + (gap - mean) * _DATA_GAP_SMOOTHING
             )
+            entry.data_gap_anchor_at = now
         entry.last_seen_data_at = now
         entry.stale_logged = False
         entry.ever_confirmed = True

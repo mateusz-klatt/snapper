@@ -1152,6 +1152,47 @@ class TestDarkRecovery:
             gaps.append(tracker.snapshot()[("trade", "BTC/EUR")].mean_data_gap_s)
         assert gaps == [None, 10.0, pytest.approx(10.5)]
 
+    def test_a_burst_of_trades_counts_as_one_bucket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Trades arriving together do not make a thin stream look dense.
+
+        Given: A listed stream that delivers 20 trades within 10 ms every 600 s,
+        When: Its cadence is read after three bursts and recovery is queried,
+        Then: The smoothed gap is 600 s and it keeps the long threshold.
+        """
+        tracker = SubscriptionHealthTracker(
+            data_stale_threshold_s=100.0,
+            dark_recovery_threshold_multiplier=3.0,
+            dark_recovery_channels=frozenset({"trade"}),
+            slow_retry_jitter=0.0,
+        )
+        tracker.set_fast_dark_recovery("trade", frozenset({"THIN/EUR"}))
+        for burst in range(3):
+            for trade in range(20):
+                _set_clock(monkeypatch, burst * 600.0 + trade * 0.0005)
+                tracker.mark_data_seen("trade", "THIN/EUR")
+        assert tracker.snapshot()[("trade", "THIN/EUR")].mean_data_gap_s == pytest.approx(600.0)
+        assert _due_symbols(tracker, 1200.0 + 100.0) == []
+
+    def test_cadence_survives_a_resubscribe_but_the_outage_is_not_a_gap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A replayed subscription keeps its cadence, and its first frame starts a new bucket.
+
+        Given: A dense listed stream that is replayed after a 1,000 s outage,
+        When: Its re-subscribe is confirmed with no trade yet, and then one trade arrives,
+        Then: It is due one stale threshold after the confirm, and the trade
+            does not count the outage into its cadence.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        _set_clock(monkeypatch, 1000.0)
+        tracker.mark_pending("trade", "BTC/EUR", preserve_retry_count=True)
+        tracker.mark_confirmed("trade", "BTC/EUR")
+        assert tracker.snapshot()[("trade", "BTC/EUR")].mean_data_gap_s == pytest.approx(1.0)
+        assert "BTC/EUR" in _due_symbols(tracker, 1100.0)
+        _set_clock(monkeypatch, 1050.0)
+        tracker.mark_data_seen("trade", "BTC/EUR")
+        assert tracker.snapshot()[("trade", "BTC/EUR")].mean_data_gap_s == pytest.approx(1.0)
+
     def test_wildcard_confirm_disables_dark_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A wildcard-seeded confirm is never dark-recovered.
 
