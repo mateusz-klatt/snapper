@@ -161,6 +161,12 @@ from snapper.application.portfolio.exact_sum import ExactSum
 from snapper.application.portfolio.exact_sum import exact_units_of
 from snapper.application.portfolio.exact_sum import faithful_roundings
 from snapper.application.portfolio.exact_sum import project_units
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.pnl_adjusted_total import AdjustedFlowProjection
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEY_VISITS
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEYS
@@ -380,6 +386,9 @@ class TimelineExecution:
         carried_inputs: Rates this fill's price or fee reached back for.
         conversion_uses_mark_evidence: Whether converting this fill relied on
             mark-evidence fallbacks incompatible with checkpointing.
+        spot_financing: Durable scoped financing classification for Kraken Spot
+            fills (``"spot"``, ``"margin"``, or ``"unknown"``), or ``None`` for
+            direct unit tests without persistence.
     """
 
     instrument_public_id: str
@@ -398,6 +407,7 @@ class TimelineExecution:
     fee_incompleteness_reason: PnlIncompletenessReason | None = None
     carried_inputs: tuple[PnlCarriedInput, ...] = ()
     conversion_uses_mark_evidence: bool = False
+    spot_financing: SpotFillFinancing | None = None
 
 
 @dataclass(frozen=True)
@@ -469,6 +479,7 @@ class OpeningPool:
     exchange: str
     position_qty: float
     entry_price: float | None
+    spot_financing: SpotPoolFinancing | None = None
 
 
 @dataclass(frozen=True)
@@ -575,6 +586,7 @@ class TimelineCheckpointPool:
     shard_key: str
     position_qty: float
     entry_price: float | None
+    spot_financing: SpotPoolFinancing | None = None
 
 
 @dataclass(frozen=True)
@@ -1008,6 +1020,7 @@ class _Pool:
 
     position_qty: float
     entry_price: float | None
+    spot_financing: SpotPoolFinancing | None = None
 
 
 @dataclass
@@ -1106,24 +1119,47 @@ def _apply_opening_execution(
     """Replay one validated non-zero prefix execution through average cost."""
     if _is_exactly_zero(execution.position_delta):
         return
+    pool_key = (execution.instrument_public_id, execution.shard_key)
+    pool = state.pools.get(pool_key, _Pool(0.0, None))
+    validate_spot_pool_financing(
+        execution.exchange,
+        pool.position_qty,
+        pool.spot_financing,
+        execution.spot_financing,
+    )
+    effective_delta = resolve_effective_signed_quantity(
+        execution.exchange,
+        pool.position_qty,
+        execution.position_delta,
+        spot_financing=execution.spot_financing,
+    )
+    if _is_exactly_zero(effective_delta):
+        return
     if execution.price_incompleteness_reason is not None:
         raise ValueError("opening execution price provenance must be trusted")
     if not is_positive_finite(execution.price):
         raise ValueError("opening execution price must be positive and finite")
-    pool_key = (execution.instrument_public_id, execution.shard_key)
-    pool = state.pools.get(pool_key, _Pool(0.0, None))
     outcome = apply_fill(
         pool.position_qty,
         pool.entry_price,
-        execution.position_delta,
-        abs(execution.position_delta),
+        effective_delta,
+        abs(effective_delta),
         execution.price,
     )
     if not math.isfinite(outcome.position_qty):
         raise ValueError("opening position quantity arithmetic must remain finite")
     if abs(outcome.position_qty) >= FLAT_EPSILON and not is_positive_finite(outcome.entry_price):
         raise ValueError("opening cost basis arithmetic must remain positive and finite")
-    state.pools[pool_key] = _Pool(outcome.position_qty, outcome.entry_price)
+    state.pools[pool_key] = _Pool(
+        outcome.position_qty,
+        outcome.entry_price,
+        next_spot_pool_financing(
+            execution.exchange,
+            outcome.position_qty,
+            pool.spot_financing,
+            execution.spot_financing,
+        ),
+    )
 
 
 def _opening_pool_valuation(
@@ -1151,6 +1187,7 @@ def _opening_pool_valuation(
         exchange=exchange,
         position_qty=pool.position_qty,
         entry_price=resolved_mark,
+        spot_financing=pool.spot_financing,
     )
     valuation = OpeningPoolValuation(
         instrument_public_id=instrument_public_id,
@@ -1821,16 +1858,37 @@ def _valuation_pool_index(
     }
 
 
-def _position_changes_by_effective_time(
-    prepared: Sequence[_PreparedExecution],
-    to_time: datetime,
-) -> Mapping[datetime, set[str]]:
-    """Index only in-window position changes for accrual ambiguity checks."""
-    changing: defaultdict[datetime, set[str]] = defaultdict(set)
-    for item in prepared:
-        if item.effective_time <= to_time and not _is_exactly_zero(item.execution.position_delta):
-            changing[item.effective_time].add(item.execution.instrument_public_id)
-    return changing
+def _has_simultaneous_position_change(
+    state: _TimelineBuildState,
+    executions: Sequence[_PreparedExecution],
+    instrument_public_id: str,
+) -> bool:
+    """Return whether any same-instant execution mutates the instrument position."""
+    for item in executions:
+        execution = item.execution
+        if execution.instrument_public_id != instrument_public_id or _is_exactly_zero(
+            execution.position_delta
+        ):
+            continue
+        pool = state.pools.get((instrument_public_id, execution.shard_key), _Pool(0.0, None))
+        try:
+            validate_spot_pool_financing(
+                execution.exchange,
+                pool.position_qty,
+                pool.spot_financing,
+                execution.spot_financing,
+            )
+            effective_delta = resolve_effective_signed_quantity(
+                execution.exchange,
+                pool.position_qty,
+                execution.position_delta,
+                spot_financing=execution.spot_financing,
+            )
+        except AmbiguousSpotFinancingError:
+            return True
+        if not _is_exactly_zero(effective_delta):
+            return True
+    return False
 
 
 def _untrusted_point(
@@ -3270,7 +3328,6 @@ class _TimelineSchedule:
     prepared: Sequence[_PreparedExecution]
     accruals: Sequence[TimelineAccrual]
     pool_index: PoolIndex
-    position_changes: Mapping[datetime, set[str]]
     shadow_trigger_changes: Mapping[int, str | None]
     minute_grid: Sequence[datetime]
 
@@ -3294,6 +3351,7 @@ class _ExecutionApplication:
     pre_fill_weights: Mapping[AttributionKey, float]
     pre_fill_basis_reasons: Collection[PnlIncompletenessReason]
     position_size: float
+    raw_position_size: float
     price_is_trusted: bool
     outcome: PoolFillOutcome
 
@@ -3336,7 +3394,7 @@ def _seed_timeline_pool(
     """Seed one opening pool and retain its exact causal trust state."""
     instrument_public_id = seed.instrument_public_id
     pool_key = (instrument_public_id, seed.shard_key)
-    state.pools[pool_key] = _Pool(seed.position_qty, seed.entry_price)
+    state.pools[pool_key] = _Pool(seed.position_qty, seed.entry_price, seed.spot_financing)
     state.pool_keys_by_instrument[instrument_public_id].add(pool_key)
     state.scope_by_shard[seed.shard_key] = (instrument_public_id, seed.exchange)
     state.exchange_by_instrument[instrument_public_id] = seed.exchange
@@ -3390,6 +3448,7 @@ def _restore_timeline_state(
             (pool.instrument_public_id, pool.shard_key): _Pool(
                 pool.position_qty,
                 pool.entry_price,
+                pool.spot_financing,
             )
             for pool in opening.pools
         },
@@ -3579,10 +3638,6 @@ def _timeline_schedule(
         prepared,
         window.to_time,
     )
-    position_changes = _position_changes_by_effective_time(
-        prepared,
-        window.to_time,
-    )
     if checkpoint_opening is None:
         filtered_accruals: Iterable[TimelineAccrual] = (
             accrual
@@ -3607,7 +3662,6 @@ def _timeline_schedule(
         prepared=prepared,
         accruals=sorted_accruals,
         pool_index=pool_index,
-        position_changes=position_changes,
         shadow_trigger_changes=shadow_trigger_changes,
         minute_grid=minute_grid,
     )
@@ -3674,15 +3728,36 @@ def _begin_execution_application(
             "execution_size_invalid",
         )
         return None
-    position_size = abs(execution.position_delta)
     pool = state.pools.get(pool_key, _Pool(0.0, None))
+    try:
+        validate_spot_pool_financing(
+            execution.exchange,
+            pool.position_qty,
+            pool.spot_financing,
+            execution.spot_financing,
+        )
+        effective_delta = resolve_effective_signed_quantity(
+            execution.exchange,
+            pool.position_qty,
+            execution.position_delta,
+            spot_financing=execution.spot_financing,
+        )
+    except AmbiguousSpotFinancingError:
+        _add_instrument_untrusted_reason(
+            state.untrusted_reasons_by_instrument,
+            instrument_public_id,
+            "fill_evidence_gap",
+        )
+        return None
+    raw_position_size = abs(execution.position_delta)
+    position_size = abs(effective_delta)
     pre_fill_weights = dict(state.weights_by_pool.get(pool_key, {}))
     pre_fill_basis_reasons = set(state.basis_reasons_by_pool.get(pool_key, ()))
     price_is_trusted = _is_exactly_zero(position_size) or is_positive_finite(execution.price)
     outcome = apply_fill(
         pool.position_qty,
         pool.entry_price,
-        execution.position_delta,
+        effective_delta,
         position_size,
         execution.price if price_is_trusted else math.nan,
     )
@@ -3697,6 +3772,7 @@ def _begin_execution_application(
         pre_fill_weights=pre_fill_weights,
         pre_fill_basis_reasons=pre_fill_basis_reasons,
         position_size=position_size,
+        raw_position_size=raw_position_size,
         price_is_trusted=price_is_trusted,
         outcome=outcome,
     )
@@ -3708,9 +3784,16 @@ def _record_execution_pool_basis(
 ) -> None:
     """Record post-fill pool state and any newly unavailable cost basis."""
     outcome = application.outcome
+    prior = state.pools.get(application.pool_key, _Pool(0.0, None))
     state.pools[application.pool_key] = _Pool(
         outcome.position_qty,
         outcome.entry_price,
+        next_spot_pool_financing(
+            application.execution.exchange,
+            outcome.position_qty,
+            prior.spot_financing,
+            application.execution.spot_financing,
+        ),
     )
     if not application.price_is_trusted and abs(outcome.position_qty) >= FLAT_EPSILON:
         price_reason = (
@@ -3759,9 +3842,12 @@ def _record_execution_fee(
     fee_pnl = 0.0 if execution.fee_incompleteness_reason is not None else -execution.fee
     state.fee_by_instrument[application.instrument_public_id].add(fee_pnl)
     state.fee_total.add(fee_pnl)
-    opened_opposite_side = outcome.closed_qty > 0.0 and outcome.opened_new_side
-    if opened_opposite_side:
-        closing_fee_pnl = fee_pnl * (outcome.closed_qty / application.position_size)
+    overshoot_clamped = application.raw_position_size - application.position_size >= FLAT_EPSILON
+    split_fee_across_lineages = outcome.closed_qty > 0.0 and (
+        outcome.opened_new_side or overshoot_clamped
+    )
+    if split_fee_across_lineages:
+        closing_fee_pnl = fee_pnl * (outcome.closed_qty / application.raw_position_size)
         allocation = _allocate_flow(
             state.fee_by_attribution,
             closing_fee_pnl,
@@ -3948,14 +4034,19 @@ def _apply_scheduled_event_time(
         cursor.accrual_index,
         event_time,
     )
+    same_time_executions = schedule.prepared[cursor.execution_index : execution_end]
     for accrual in schedule.accruals[cursor.accrual_index : accrual_end]:
         _apply_accrual_event(
             state,
             schedule.pool_index,
             accrual,
-            accrual.instrument_public_id in schedule.position_changes.get(event_time, set()),
+            _has_simultaneous_position_change(
+                state,
+                same_time_executions,
+                accrual.instrument_public_id,
+            ),
         )
-    for item in schedule.prepared[cursor.execution_index : execution_end]:
+    for item in same_time_executions:
         _apply_execution_event(state, evidence, item.execution)
     cursor.execution_index = execution_end
     cursor.accrual_index = accrual_end
@@ -4225,6 +4316,7 @@ def _capture_closing_checkpoint(
                     shard_key=pool_key[1],
                     position_qty=pool.position_qty,
                     entry_price=pool.entry_price,
+                    spot_financing=pool.spot_financing,
                 )
                 for pool_key, pool in state.pools.items()
             ),
