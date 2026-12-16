@@ -3427,13 +3427,23 @@ class TestKrakenResubscribePacing:
         publisher = MagicMock(spec=["_replay_subscription_first"])
         publisher._replay_subscription_first.side_effect = lambda sub: sub["symbol"][0] in wanted
         monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        entered = asyncio.Event()
+
+        class _ReadyEvent(asyncio.Event):
+            """Signal the test once the replay starts waiting for the socket."""
+
+            async def wait(self) -> Literal[True]:
+                """Mark the wait as entered, then wait as usual."""
+                entered.set()
+                return await super().wait()
+
         monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
 
         async def run() -> None:
             """Refresh the roster before the socket becomes ready."""
-            event = asyncio.Event()
+            event = _ReadyEvent()
             replay = asyncio.create_task(_patched_recover_subscriptions(fake, event))
-            await asyncio.sleep(0)
+            await entered.wait()
             wanted.add("B")
             event.set()
             await replay
