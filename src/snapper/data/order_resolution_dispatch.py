@@ -159,9 +159,9 @@ async def require_dispatch_guard(
 ) -> None:
     """Verify an outbox command or queued executor frame under the wallet and order locks.
 
-    Only Kraken has a later wallet claim that can prove an exit. A candidate
-    there must at least consume a holding. The final claim checks rounded
-    terms, including any added reduce-only constraint, against fresh inventory.
+    Only Kraken has a later wallet claim that can prove an exit. The original
+    order must already be restricted to reducing a holding. The final claim
+    checks the rounded terms against fresh inventory.
 
     Args:
         repository: Repository for the execution scope.
@@ -179,7 +179,7 @@ async def require_dispatch_guard(
                 raise DispatchGuardUnavailableError("guard does not cover the requested order")
             await _require_unsent(session, key, command)
             if await has_other_open_guard(session, key, instrument):
-                if key.exchange != ExchangeEnum.KRAKEN or _wallet_terms(command).consumes is None:
+                if key.exchange != ExchangeEnum.KRAKEN or _wallet_terms(command).reduces is None:
                     raise DispatchGuardUnavailableError(_UNRESOLVED_PEER)
 
 

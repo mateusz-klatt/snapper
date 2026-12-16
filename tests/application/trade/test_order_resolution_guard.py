@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from loguru import logger
 
+from snapper.application.trade import order_resolution
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import HealthStatusEnum
@@ -21,6 +22,7 @@ from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from tests.helpers.order_resolution import NOW
+from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import SHARD
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
@@ -82,13 +84,48 @@ def test_mirror_tracks_booking_in_one_scope(guard: OrderResolutionGuard) -> None
     guard.note_booked("cid-sell", 0.1)
     guard.note_booked("cid-other", 1.0)
     assert guard.unresolved((WALLET, "kraken", "ETH-USD")) == []
-    assert guard._orders["cid-sell"].booked == 0.1
+    assert guard._orders[GuardKey(WALLET, "kraken", "cid-sell")].booked == 0.1
     assert guard.unresolved(SCOPE) == ["cid-sell"]
     assert guard.is_unresolved("cid-sell") and not guard.is_unresolved("cid-x")
     assert guard.key_of("cid-x") is None and guard.scope_of("cid-x") is None
     assert guard.scope_of("cid-sell") == SCOPE
     guard.reset()
     assert guard.unresolved_orders() == []
+
+
+async def test_shared_client_order_id_needs_an_exact_owner_for_proof(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """Keep both wallets visible when a venue client id is reused.
+
+    Given: two wallets have the same client order id, one cancelled and one held.
+    When: a bare id is passed to the mirror and then the sweep runs.
+    Then: only the sweep can select each owner and release the cancelled order.
+    """
+    first = GuardKey(WALLET, "kraken", "cid-1")
+    second = GuardKey(SESSION, "kraken", "cid-1")
+    await open_tracked(repository, guard, guard_row())
+    other = guard_row()
+    other["wallet_public_id"] = SESSION
+    other["opened_at"] = NOW + timedelta(seconds=1)
+    await open_tracked(repository, guard, other)
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    assert guard.unresolved_keys() == [first, second]
+    assert guard.unresolved(SCOPE) == guard.unresolved((SESSION, "kraken", "BTC-USD")) == ["cid-1"]
+    assert guard.is_unresolved("cid-1")
+    assert guard.key_of("cid-1") is None and guard.scope_of("cid-1") is None
+    assert await guard.resolve("cid-1") is None
+    assert not await guard.hold("cid-1", "review", "unknown owner")
+    guard.note_booked("cid-1", 1.0)
+    guard.note_booked(second, 0.25)
+    assert [guard._orders[key].booked for key in (first, second)] == [0.0, 0.25]
+    assert await guard.hold(second, "review", "recheck the venue")
+    await guard.sweep()
+    assert guard.unresolved_keys() == [second]
+    assert guard.key_of("cid-1") == second
+    assert [(row.key, row.hold_kind) for row in await guard._store.list_open()] == [
+        (second, "review")
+    ]
 
 
 async def test_resolve_releases_only_on_proof(
@@ -195,6 +232,39 @@ async def test_old_proof_preserves_reopened_generation(
     assert guard.key_of("cid-1") == GuardKey(WALLET, "kraken", "cid-1", 1)
 
 
+async def test_stale_read_cannot_restore_a_released_or_superseded_generation(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the replacement guard across delayed reads and delayed tracking.
+
+    Given: an old snapshot of a guard with a definitive cancellation.
+    When: a proof commits during the read and an unidentified fill then reopens it.
+    Then: neither a stale snapshot nor a delayed command callback revives generation zero.
+    """
+    await open_tracked(repository, guard, guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    original = GuardKey(WALLET, "kraken", "cid-1")
+    read = guard._store.list_open
+    stale = await read()
+
+    async def read_during_release() -> list[OpenGuard]:
+        """Complete proof while the snapshot is still in flight."""
+        assert await guard.resolve(original) == ResolutionProof("released")
+        return stale
+
+    monkeypatch.setattr(guard._store, "list_open", read_during_release)
+    await guard.refresh()
+    assert not guard.unresolved_keys()
+    monkeypatch.setattr(guard._store, "list_open", read)
+    await guard.park_unbookable_fill(guard_row())
+    guard.track(guard_row())
+    monkeypatch.setattr(guard._store, "list_open", AsyncMock(return_value=stale))
+    await guard.refresh()
+    assert guard.unresolved_keys() == [GuardKey(WALLET, "kraken", "cid-1", 1)]
+    assert guard.has_unbookable_fill(SCOPE)
+    assert await guard.resolve(original) is None
+
+
 async def test_restart_skips_foreign_and_owner_reviewed_fills(
     guard: OrderResolutionGuard, repository: SQLAlchemyRepository
 ) -> None:
@@ -230,6 +300,61 @@ async def test_restart_skips_foreign_and_owner_reviewed_fills(
     await repository.insert_trade_command(command_row("cid-next", "created"))
     await guard.refresh()
     assert guard.unresolved(SCOPE) == ["cid-next"]
+
+
+@pytest.mark.parametrize("reset_offset", [-1, 0, 1])
+async def test_reset_only_covers_observations_visible_to_the_owner(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, reset_offset: int
+) -> None:
+    """A later insert can carry the same receive time or an earlier one.
+
+    Given: an owner reviews an unidentified fill with a skewed or tied clock.
+    When: recovery runs before and after a second observation with the same timestamp.
+    Then: only the second observation opens another generation and neither can replay.
+    """
+    await add_event(repository, "fill_observed", side="buy", fill_size=1.0)
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    guards = await guard._store.list_open()
+    async with repository.session() as session:
+        await release_by_owner(
+            session, guards, ("owner", "verified"), NOW + timedelta(seconds=reset_offset)
+        )
+        await session.commit()
+    recovered = OrderResolutionGuard(OrderResolutionStore(repository))
+    await recovered.restore_unbookable_fills(repository, lambda _shard: True)
+    assert recovered.unresolved_orders() == []
+    await add_event(repository, "fill_observed", side="buy", fill_size=1.0)
+    await recovered.restore_unbookable_fills(repository, lambda _shard: True)
+    assert recovered.key_of("cid-1") == GuardKey(WALLET, "kraken", "cid-1", 1)
+    assert recovered.has_unbookable_fill(SCOPE)
+    events = await repository.get_venue_events_after(SHARD, 0)
+    assert len(events) == 2
+    assert all(recovered.blocks_replay(event) for event in events)
+    with pytest.raises(OrderResolutionRefusalError):
+        await repository.insert_trade_command(command_row("cid-next", "created"))
+
+
+async def test_recovery_rechecks_a_concurrent_owner_reset_under_lock(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale startup scan cannot undo a concurrent owner review.
+
+    Given: the coordinator saw an unidentified fill before the reset committed.
+    When: it acquires the order lock after the release.
+    Then: it leaves the guard released and creates no extra generation.
+    """
+    await add_event(repository, "fill_observed", side="buy", fill_size=1.0)
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    guards = await guard._store.list_open()
+    async with repository.session() as session:
+        await release_by_owner(session, guards, ("owner", "verified"), NOW)
+        await session.commit()
+    stale_scan = AsyncMock(return_value={})
+    monkeypatch.setattr(order_resolution, "reviewed_unidentified_fills", stale_scan)
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    stale_scan.assert_awaited_once()
+    assert await guard._store.list_open() == []
+    assert not guard.has_unbookable_fill(SCOPE)
 
 
 @pytest.mark.parametrize("identifier", ["exec_id", "trade_id"])

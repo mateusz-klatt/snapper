@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import Wallet
+from snapper.data.repository import CredentialNotFoundError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import WalletCredentialRow
 from tests.helpers.kraken_account import ACCOUNT_A
@@ -42,9 +44,9 @@ async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
 
 
 async def _credential(
-    repository: SQLAlchemyRepository, wallet_id: str, sequence: int
+    repository: SQLAlchemyRepository, wallet_id: str, sequence: int, *, exchange: str = "kraken"
 ) -> WalletCredentialRow:
-    """Create a live wallet and register an opaque synthetic Kraken credential."""
+    """Create a live wallet and register an opaque synthetic credential at the venue."""
     now = datetime.now(UTC)
     async with repository.session() as session:
         session.add(
@@ -61,7 +63,7 @@ async def _credential(
         await session.commit()
     return await repository.create_wallet_credential(
         wallet_public_id=wallet_id,
-        exchange="kraken",
+        exchange=exchange,
         credential_type="api_key_secret",
         encrypted_payload=f"synthetic-{sequence}",
         label=None,
@@ -90,6 +92,68 @@ async def _observe(
         store.record_snapshot(now, snapshot)
         await session.commit()
         return snapshot
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_backdated_rotation_cannot_reopen_a_closed_credential(
+    repository: SQLAlchemyRepository, exchange: str
+) -> None:
+    """An earlier request timestamp cannot authorize a second rotation of the same version.
+
+    Given: The original credential was current at the earlier request time.
+    When: A later request commits first and the earlier request attempts to rotate it.
+    Then: The loser reports a missing credential and preserves both historical revisions.
+    """
+    original = await _credential(repository, WALLET, 1, exchange=exchange)
+    earlier = original["timestamp"] + timedelta(seconds=1)
+    later = earlier + timedelta(seconds=1)
+    winner = await repository.rotate_wallet_credential(
+        original["public_id"], "winner", None, SESSION, 2, later
+    )
+    with pytest.raises(CredentialNotFoundError):
+        await repository.rotate_wallet_credential(
+            original["public_id"], "stale", None, SESSION, 3, earlier
+        )
+    previous = await repository.get_active_credential(exchange, WALLET, earlier)
+    current = await repository.get_active_credential(exchange, WALLET, later)
+    assert previous is not None and previous["public_id"] == original["public_id"]
+    assert current is not None and current["public_id"] == winner["public_id"]
+
+
+async def test_other_venue_rotation_preserves_kraken_inventory(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Keep the spot inventory proof when the wallet rotates a different credential.
+
+    Given: One wallet has a fresh Kraken spot snapshot and a separate futures credential.
+    When: The futures credential is rotated.
+    Then: The new credential takes effect and the spot snapshot remains usable.
+    """
+    spot = await _credential(repository, WALLET, 1)
+    snapshot = await _observe(repository, spot, ACCOUNT_A)
+    futures = await repository.create_wallet_credential(
+        wallet_public_id=WALLET,
+        exchange="kraken_futures",
+        credential_type="api_key_secret",
+        encrypted_payload="synthetic-futures",
+        label=None,
+        session_id=SESSION,
+        sequence_id=2,
+        timestamp=datetime.now(UTC),
+        reconciliation_method="unclassified",
+    )
+    rotated = await repository.rotate_wallet_credential(
+        credential_public_id=futures["public_id"],
+        encrypted_payload="synthetic-rotated",
+        label=None,
+        session_id=SESSION,
+        sequence_id=3,
+        timestamp=datetime.now(UTC),
+    )
+    assert rotated["public_id"] != futures["public_id"]
+    assert rotated["exchange"] == "kraken_futures"
+    async with repository.session() as session:
+        assert await WalletInventory(session, WALLET).fresh_snapshot() == snapshot
 
 
 async def test_rotation_invalidates_only_the_rotated_wallet_exit_proof(

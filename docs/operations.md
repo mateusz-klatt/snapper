@@ -962,14 +962,28 @@ proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
 has since expired. Elapsed time alone never releases a guard.
 
+The sweep identifies each order by wallet, exchange, client order ID and
+guard generation. When wallets share a client order ID, the coordinator
+defers an ambiguous notification to the next scoped sweep. A proof that
+finishes after the guard reopens can only release the generation it read.
+Conflicting venue order IDs, instruments, sides or shard identities
+prevent automatic release.
+
 Fill dedupe is durable as well. Every booked fill is written to
 `order_booked_fills` in the checkpoint transaction that books it. The table
 has a unique key on wallet, exchange, client order id and venue execution id.
 A fill already booked before a restart is dropped before it reaches the
-engine. When a live fill lacks a unique venue execution identifier and
+engine. Consistent redeliveries of the same identified execution contribute
+one quantity to the proof. A cumulative report alone adds no extra fill.
+Contradictory execution details keep the order guarded.
+
+When a live fill lacks a unique venue execution identifier and
 no durable alias can establish it, the coordinator logs an ERROR and holds
 the order (`fill_without_exec_id`) until an audited owner reset. A reset
-cannot authorize replay of an unidentified fill. A terminal update with
+records the public IDs of the unidentified events reviewed under the order
+lock. A later observation with a new ID needs its own review, even when its
+timestamp precedes the reset. A reset cannot authorize replay.
+A terminal update with
 zero size delta and no fee can still settle the order status without a new
 booking. During recovery the event must identify one matching engine shard
 before the coordinator can adopt a booking. It withholds
@@ -981,10 +995,12 @@ line, stops checkpointing that shard and marks its projection as no longer
 certified until a restart recovers it from the database.
 
 A rejection contradicted by an acceptance, a terminal report or a fill is
-stored as a `rejection_contradicted` hold. This also covers an ACCEPTED that
-was re-published after the rejection had released the guard: the guard
-reopens as a new generation with the hold, before the engine is re-armed. A
-held guard is never released by proof.
+stored as a `rejection_contradicted` hold. If the rejection already released
+the guard, the coordinator reopens a new generation before rearming the
+engine. When the reconciler restores a rejected live order to accepted,
+it records the hold in the same transaction as the command update. This
+also protects a guarded order whose acceptance notification was lost.
+A held guard requires an audited reset.
 
 Fill after release: a fill can still arrive after its order's guard was
 released, for example a trailing fill after a cancel was proven terminal.

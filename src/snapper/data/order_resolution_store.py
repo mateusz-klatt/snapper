@@ -29,6 +29,7 @@ from math import isclose
 from math import isfinite
 from typing import Final
 from typing import Protocol
+from uuid import UUID
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -37,6 +38,7 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExecutionModeEnum
 from snapper.data.models import LiveWalletReservationFact
@@ -400,6 +402,53 @@ def conflicting_disposition(
     )
 
 
+async def _conflicting_lineage(
+    session: AsyncSession, key: GuardKey, command: TradeCommand | None, rows: list[VenueEvent]
+) -> bool:
+    """Compare every witness with the original admission, even after a reopen.
+
+    The opening time of a later generation is the time of the reopen. Earlier
+    valid fills still belong to this order. A recovered order may have no
+    CREATE, in which case the original guard still fixes its scope.
+    """
+    original = GuardKey(key.wallet_public_id, key.exchange, key.client_order_id)
+    guards = (
+        await session.scalars(
+            select(OrderResolutionGuard)
+            .where(_guard_filter(original) | _guard_filter(key))
+            .order_by(OrderResolutionGuard.generation)
+        )
+    ).all()
+    if not guards or guards[0].generation != 0:
+        return True
+    admission = guards[0]
+    terms = (admission.instrument, admission.side, admission.quantity)
+    if (guards[-1].instrument, guards[-1].side, guards[-1].quantity) != terms:
+        return True
+    if command and (
+        (command.instrument, command.side, command.quantity) != terms
+        or command.created_at != admission.opened_at
+    ):
+        return True
+    venue_ids = {row.exchange_order_id for row in rows if row.exchange_order_id}
+    shards = {row.shard_key for row in rows}
+    if command:
+        shards.add(command.shard_key)
+        if command.exchange_order_id:
+            venue_ids.add(command.exchange_order_id)
+    return (
+        len(venue_ids) > 1
+        or len(shards) > 1
+        or any(
+            row.instrument != admission.instrument
+            or row.side not in {None, admission.side}
+            or row.received_at < admission.opened_at
+            or (row.command_public_id is not None and command is None)
+            for row in rows
+        )
+    )
+
+
 async def _conflicting_history(
     session: AsyncSession, key: GuardKey, rows: list[VenueEvent], types: frozenset[str]
 ) -> bool:
@@ -410,6 +459,8 @@ async def _conflicting_history(
     command = commands[0] if commands else None
     if command and any(conflicts_with_command(row, command) for row in rows):
         return True
+    if await _conflicting_lineage(session, key, command, rows):
+        return True
     return conflicting_disposition(
         rows,
         types,
@@ -418,13 +469,78 @@ async def _conflicting_history(
     )
 
 
+def _fill_delta(rows: list[VenueEvent]) -> float | None:
+    """Return one execution's delta, rejecting incompatible redeliveries.
+
+    A cumulative-only report can corroborate an execution but contributes no
+    additional delta. A fill with neither quantity cannot support release.
+    """
+    if any(row.fill_size is None and row.cum_fill_size is None for row in rows):
+        return None
+    exec_ids = {row.exec_id for row in rows if row.exec_id}
+    trade_ids = {row.trade_id for row in rows if row.trade_id}
+    if exec_ids & trade_ids and not any(row.exec_id and row.trade_id for row in rows):
+        return None
+    sizes = {row.fill_size for row in rows if row.fill_size is not None}
+    totals = {row.cum_fill_size for row in rows if row.cum_fill_size is not None}
+    if (
+        len(sizes) > 1
+        or len(totals) > 1
+        or 0.0 in sizes
+        or 0.0 in totals
+        or len(exec_ids) > 1
+        or len(trade_ids) > 1
+        or len({row.exchange_order_id for row in rows if row.exchange_order_id}) > 1
+        or len({row.instrument for row in rows}) > 1
+        or len({row.side for row in rows if row.side}) > 1
+        or len({row.fill_price for row in rows if row.fill_price is not None}) > 1
+    ):
+        return None
+    delta = next(iter(sizes), 0.0)
+    cumulative = next(iter(totals), delta)
+    if delta > cumulative and not quantities_match(delta, cumulative):
+        return None
+    return delta
+
+
+def _sum_fill_deltas(fills: list[VenueEvent]) -> float | None:
+    """Count each stable venue identity once, retaining every unidentified fill.
+
+    As in TradeService replay, either exec_id or trade_id identifies a fill.
+    A later alias cannot merge two already independent executions. Price and
+    size alone never establish identity for a release proof.
+    """
+    seen: dict[str, list[VenueEvent]] = {}
+    groups: list[list[VenueEvent]] = []
+    for row in fills:
+        keys = [key for key in (row.exec_id, row.trade_id) if key]
+        if any(key.strip() != key for key in keys):
+            return None
+        group = next((seen[key] for key in keys if key in seen), None)
+        if group is None:
+            group = []
+            groups.append(group)
+        for key in keys:
+            if seen.setdefault(key, group) is not group:
+                return None
+        group.append(row)
+
+    total = 0.0
+    for group in groups:
+        delta = _fill_delta(group)
+        if delta is None:
+            return None
+        total += delta
+    return total
+
+
 async def read_venue_evidence(
     session: AsyncSession, key: GuardKey, *, refused_before_send: bool = False
 ) -> VenueEvidence:
     """Read the executor's durable venue evidence for one live order.
 
     The cumulative fill is the larger of the highest reported cumulative and
-    the sum of fill deltas, so a missing cumulative never lowers it. The
+    the sum of distinct fill deltas. Conflicting repeats block proof. The
     final cumulatives on every ``order_terminal`` and ``filled`` fill are kept
     separately, including zero, so a higher total cannot hide a conflict. With no
     venue event at all, the order never reached the venue when its command
@@ -441,28 +557,33 @@ async def read_venue_evidence(
     """
     rows = await scoped_events(session, key)
     types = frozenset(str(row.event_type) for row in rows)
+    if any(
+        not isinstance(quantity, int | float) or not _valid_quantity(quantity)
+        for row in rows
+        for quantity in (row.fill_size, row.cum_fill_size)
+        if quantity is not None
+    ):
+        return VenueEvidence(types, 0.0, False, False, conflicting=True)
     fills = [row for row in rows if row.event_type == "fill_observed"]
     highest = max((float(row.cum_fill_size or 0.0) for row in rows), default=0.0)
-    summed = sum(float(row.fill_size or 0.0) for row in fills)
+    summed = _sum_fill_deltas(fills)
     filled_rows = [row for row in fills if str(row.status or "").lower() == "filled"]
     terminal_rows = [row for row in rows if row.event_type == "order_terminal"] + filled_rows
     terminal_cums = tuple(
         float(row.cum_fill_size) for row in terminal_rows if row.cum_fill_size is not None
     )
-    invalid = any(
-        not _valid_quantity(quantity)
-        for row in rows
-        for quantity in (row.fill_size, row.cum_fill_size)
-        if quantity is not None
-    )
     never_dispatched = not rows and await _never_reached_venue(session, key, refused_before_send)
     return VenueEvidence(
         types,
-        max(highest, summed),
+        max(highest, summed or 0.0),
         bool(filled_rows),
         never_dispatched,
         terminal_cums,
-        invalid or (bool(rows) and await _conflicting_history(session, key, rows, types)),
+        summed is None
+        or (
+            (bool(rows) or never_dispatched)
+            and await _conflicting_history(session, key, rows, types)
+        ),
     )
 
 
@@ -805,6 +926,80 @@ def guard_row_for_order(order: OrderRow) -> OrderResolutionGuardInsertRow | None
     }
 
 
+async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject | None:
+    """Snapshot the exact unidentified observations covered by an owner review.
+
+    An insert may commit after the reset with an older timestamp or a lower
+    sequence number. Only the public IDs visible in this transaction qualify.
+    """
+    if guard.hold_kind != FILL_WITHOUT_EXEC_ID:
+        return None
+    ids: JsonArray = [
+        event.public_id
+        for event in await scoped_events(session, guard.key)
+        if event.wallet_public_id
+        and event.instrument == guard.instrument
+        and event.side == guard.side
+        and event.event_type == "fill_observed"
+        and not event.exec_id
+        and not event.trade_id
+    ]
+    return {"reviewed_fill_ids": ids}
+
+
+def _reviewed_ids(detail: JsonObject | None) -> set[str]:
+    """Ignore a legacy or malformed review receipt in its entirety."""
+    values = detail.get("reviewed_fill_ids") if isinstance(detail, dict) else None
+    if not isinstance(values, list):
+        return set()
+    ids: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            return set()
+        try:
+            UUID(value)
+        except ValueError:
+            return set()
+        ids.add(value)
+    return ids
+
+
+async def reviewed_unidentified_fills(
+    session: AsyncSession, key: GuardKey | None = None
+) -> dict[tuple[GuardKey, str], set[str]]:
+    """Read exact event IDs from audited resets across all generations.
+
+    Args:
+        session: Startup scan or the transaction holding the order lock.
+        key: Restrict the locked recheck to this wallet, venue and client order.
+
+    Returns:
+        Reviewed event IDs by order identity and instrument, irrespective of clock skew.
+    """
+    query = (
+        select(OrderResolutionFact, OrderResolutionGuard.instrument)
+        .join(OrderResolutionGuard)
+        .where(
+            OrderResolutionFact.fact == RELEASED,
+            OrderResolutionFact.kind == OWNER_RESET,
+            OrderResolutionFact.detail.is_not(None),
+        )
+    )
+    if key is not None:
+        query = query.where(
+            OrderResolutionFact.wallet_public_id == key.wallet_public_id,
+            OrderResolutionFact.exchange == key.exchange,
+            OrderResolutionFact.client_order_id == key.client_order_id,
+        )
+    reviewed: dict[tuple[GuardKey, str], set[str]] = {}
+    for fact, instrument in await session.execute(query):
+        ids = _reviewed_ids(fact.detail)
+        if ids:
+            order = GuardKey(fact.wallet_public_id, fact.exchange, fact.client_order_id)
+            reviewed.setdefault((order, instrument), set()).update(ids)
+    return reviewed
+
+
 async def release_by_owner(
     session: AsyncSession, guards: Iterable[OpenGuard], terms: tuple[str, str], now: datetime
 ) -> list[str]:
@@ -822,7 +1017,8 @@ async def release_by_owner(
     actor, reason = terms
     released: list[str] = []
     for guard in guards:
-        session.add(_fact(guard.key, RELEASED, now, (OWNER_RESET, actor, reason)))
+        detail = await _review_detail(session, guard)
+        session.add(_fact(guard.key, RELEASED, now, (OWNER_RESET, actor, reason), detail))
         released.append(guard.key.client_order_id)
     await session.flush()
     return released
@@ -987,7 +1183,9 @@ class OrderResolutionStore:
         reason: str,
         now: datetime,
         terms: tuple[str, str] = (RECOVERY_REVIEW, "executor"),
-    ) -> GuardKey:
+        *,
+        observation_ids: set[str] | None = None,
+    ) -> GuardKey | None:
         """Guard and hold an order that must not trade until an owner reviews it.
 
         Opens the guard if the order has none, or the next generation after a
@@ -1000,21 +1198,28 @@ class OrderResolutionStore:
             reason: Why the order needs review.
             now: Time the order was parked.
             terms: Hold kind and the component that parks the order.
+            observation_ids: Public IDs from the recovery scan to recheck under the order lock.
 
         Returns:
-            The held guard's key.
+            The held guard's key, or None if the owner reviewed every observation
+            between the scan and acquisition of the lock.
+
+        Raises:
+            ValueError: The observation would park a different instrument or side.
         """
-        row = {**row, "wallet_public_id": canonical_wallet(row["wallet_public_id"])}
+        key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+        row = {**row, "wallet_public_id": key.wallet_public_id}
         async with self._repository.session() as session:
-            await begin_guard_transaction(
-                session,
-                self._repository.dialect_name,
-                GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"]),
-                fence=True,
-            )
+            await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
             guard = await _latest_guard(
                 session, row["wallet_public_id"], row["exchange"], row["client_order_id"]
             )
+            if guard and (guard.instrument, guard.side) != (row["instrument"], row["side"]):
+                raise ValueError("review scope conflicts with the order-resolution guard")
+            if observation_ids:
+                reviewed = await reviewed_unidentified_fills(session, key)
+                if observation_ids <= reviewed.get((key, row["instrument"]), set()):
+                    return None
             if guard is None:
                 guard = OrderResolutionGuard(**row)
                 session.add(guard)

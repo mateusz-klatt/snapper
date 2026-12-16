@@ -39,6 +39,7 @@ from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import command_row
 from tests.helpers.order_resolution import guard_row
+from tests.helpers.order_resolution import key
 
 
 @pytest.fixture
@@ -125,7 +126,7 @@ async def test_long_hold_expiry_does_not_release_unresolved_order(
     Then: it is refused because only proof or an owner reset releases.
     """
     engine = live_engine(guard)
-    guard._orders["cid-1"].opened_at = datetime(2026, 1, 1, tzinfo=UTC)
+    guard._orders[key()].opened_at = datetime(2026, 1, 1, tzinfo=UTC)
     engine._in_flight_since = time.monotonic() - 3600.0
     engine._check_in_flight_timeout()
     await assert_increase_refused(guard, engine)

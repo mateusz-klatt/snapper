@@ -1,6 +1,7 @@
 """Proof needs an authoritative cumulative, and expiry needs an untouched CREATE."""
 
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -11,6 +12,7 @@ from sqlalchemy import update
 import snapper.data.repository as repository_module
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_store import REJECTION_CONTRADICTED
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventInsertRow
@@ -88,6 +90,69 @@ async def test_live_rejection_serializes_with_the_final_claim(
         assert lock.await_args.args[1:] == ("sqlite", wallet, [cid])
     else:
         lock.assert_not_awaited()
+
+
+async def test_resurrection_holds_the_order_without_a_subscriber(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A durable rejection reversal must restore the guard even if delivery was lost.
+
+    Given: A rejected live order released at zero and a newly discovered fill.
+    When: The reconciler reverses the rejection with no running engine.
+    Then: The transition reopens one held generation and a stale retry does nothing.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    _, public_id = await seed_trade_command(repository, command_row("cid-1", "rejected"))
+    await add_event(repository, "order_rejected")
+    assert (await store.prove_and_release(key(), NOW)).released
+    await add_event(repository, "fill_observed", fill_size=0.25, exec_id="late")
+    now = NOW + timedelta(seconds=1)
+    for expected in (True, False):
+        assert (
+            await repository.advance_trade_command_lifecycle(
+                public_id, "rejected", "accepted", now, SESSION, 2, clear_terminal_at=True
+            )
+            is expected
+        )
+    [guard] = await store.list_open()
+    assert guard.key == key(generation=1)
+    assert guard.hold_kind == REJECTION_CONTRADICTED
+
+
+async def test_missing_rejected_command_loses_the_recovery_race(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Keep an absent command out of the guard ledger.
+
+    Given: The public ID no longer names a current revision.
+    When: A stale recovery task tries to reverse the rejection.
+    Then: It loses the compare-and-swap without inventing a guard.
+    """
+    assert not await repository.advance_trade_command_lifecycle(
+        SESSION, "rejected", "accepted", NOW, SESSION, 1, clear_terminal_at=True
+    )
+    assert await OrderResolutionStore(repository).list_open() == []
+
+
+async def test_resurrection_cannot_commit_without_its_hold(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Roll back the command transition if persisting its hold fails.
+
+    Given: A durable live rejection and a store that cannot record its contradiction.
+    When: The reconciler attempts resurrection.
+    Then: The rejection remains visible for the next recovery cycle.
+    """
+    _, public_id = await seed_trade_command(repository, command_row("cid-1", "rejected"))
+    failure = AsyncMock(side_effect=RuntimeError("hold unavailable"))
+    monkeypatch.setattr(repository_module, "record_contradiction", failure)
+    with pytest.raises(RuntimeError, match="hold unavailable"):
+        await repository.advance_trade_command_lifecycle(
+            public_id, "rejected", "accepted", NOW, SESSION, 2, clear_terminal_at=True
+        )
+    command = await repository.get_active_create_command_by_client_order_id("cid-1", "kraken")
+    assert command is not None and command["status"] == "rejected"
 
 
 async def test_postgres_rejection_without_a_wallet_cannot_lock_a_different_identity(

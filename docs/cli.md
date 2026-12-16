@@ -1399,8 +1399,10 @@ every open guard of the wallet and instrument is released. The `owner_reset`
 facts and one `control` audit row (`transport=cli`,
 `message_type=order-resolution-reset`) commit in one transaction. The row holds
 the operator, the scope, the reason and every released order with its booked
-quantity and hold. A running coordinator picks the release up within 15
-seconds.
+quantity and hold. For a `fill_without_exec_id` hold, the release fact
+records the event IDs under review in `detail.reviewed_fill_ids`.
+Recovery can raise a new hold for any unidentified fill outside that set.
+A running coordinator picks the release up within 15 seconds.
 
 ```bash
 snapper order-resolution-reset --wallet WALLET --exchange kraken --instrument BTC-EUR --operator USER --reason TEXT

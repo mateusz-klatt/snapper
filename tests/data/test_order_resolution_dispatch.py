@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import and_
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +29,7 @@ from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
 from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.order_resolution_dispatch import DispatchRejectedError
@@ -37,6 +39,7 @@ from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import current_creates
 from snapper.data.order_resolution_store import scoped_events
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import _event_matches_create
 from snapper.data.repository_types import VenueEventInsertRow
 from tests.data.test_order_resolution_store import _started
 from tests.helpers.order_resolution import NOW
@@ -208,6 +211,33 @@ async def _queue_before_reopen(repository: SQLAlchemyRepository, terms: WalletOr
         await session.commit()
     await require_dispatch_guard(repository, key(), terms.instrument, terms.side, 1.0)
     assert await guards.reopen_after_late_fill(key("older"), NOW) == key("older", 1)
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("reduce_only", [False, True])
+async def test_reopened_guard_only_dispatches_reduce_only_margin_orders(
+    repository: SQLAlchemyRepository, side: str, reduce_only: bool
+) -> None:
+    """Keep unrestricted margin orders pending before publishing the queued command.
+
+    Given: A margin order was admitted before a late fill reopened an older guard.
+    When: The outbox checks that order and a second dispatcher resumes the same queue.
+    Then: Only reduce-only orders reach the wallet check and no other order is marked sent.
+    """
+    terms = WalletOrderTerms("BTC-USD", side, "market", Decimal(1), None, 2, reduce_only)
+    await _queue_before_reopen(repository, terms)
+    publish = AsyncMock()
+    for _ in range(2):
+        await OutboxDispatcher(repository, publish)._dispatch_batch()
+    active = await repository.get_active_create_command_by_client_order_id("cid-1", "kraken")
+    assert active is not None
+    if reduce_only:
+        publish.assert_awaited_once()
+        assert active["status"] == "dispatched"
+    else:
+        publish.assert_not_awaited()
+        assert active["status"] == "created"
+        assert active["attempt_count"] == 0
 
 
 @pytest.mark.parametrize(("side", "leverage"), [("buy", None), ("sell", 2)])
@@ -730,6 +760,20 @@ async def test_definitive_local_refusal_after_send_claim(
     with pytest.raises(DispatchAlreadyDeliveredError):
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
     assert (await OrderResolutionStore(repository).prove_and_release(key(), NOW)).released
+
+
+def test_postgresql_rejection_backstop_joins_native_wallet_uuids() -> None:
+    """Keep the rejection lookup on the indexed native UUID columns.
+
+    Given: Two wallets may share a venue client ID.
+    When: PostgreSQL joins a venue event to a candidate CREATE command.
+    Then: The join compares the two wallet UUIDs directly.
+    """
+    dialect = postgresql.dialect()
+    query = select(TradeCommand.id).join(VenueEvent, and_(*_event_matches_create(dialect.name)))
+    assert "venue_events.wallet_public_id = trade_commands.wallet_public_id" in str(
+        query.compile(dialect=dialect)
+    )
 
 
 async def test_native_uuid_queries_scope_evidence_before_reading_rows() -> None:

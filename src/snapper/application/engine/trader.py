@@ -75,6 +75,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
+from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.order_resolution import (
     SWEEP_SECONDS as ORDER_RESOLUTION_SWEEP_SECONDS,
@@ -4889,21 +4890,19 @@ class TraderCoordinator(RegisterableProcess):
             return
         rows = [row for row in map(guard_row_for_order, self._active_live_orders) if row]
         await guard.rebuild(rows)
-        for client_order_id in guard.unresolved_orders():
-            await self._adopt_recovered_bookings(guard, client_order_id)
+        for key in guard.unresolved_keys():
+            await self._adopt_recovered_bookings(guard, key)
         logger.info(
             "ZMQTrader: order resolution rebuilt with {} unresolved order(s)",
-            len(guard.unresolved_orders()),
+            len(guard.unresolved_keys()),
         )
 
-    async def _adopt_recovered_bookings(
-        self, guard: OrderResolutionGuard, client_order_id: str
-    ) -> None:
+    async def _adopt_recovered_bookings(self, guard: OrderResolutionGuard, key: GuardKey) -> None:
         """Record the recovered projection's fills of one guarded order as booked."""
-        key = guard.key_of(client_order_id)
-        scope = guard.scope_of(client_order_id)
-        if key is None or scope is None:
+        scope = guard.scope_of(key)
+        if scope is None:
             return
+        client_order_id = key.client_order_id
         events = await self.repository.get_fill_venue_events_for_order_identity(
             client_order_id=client_order_id,
             wallet_public_id=key.wallet_public_id,
@@ -4914,18 +4913,46 @@ class TraderCoordinator(RegisterableProcess):
         shard_key = await self._recovered_booking_shard(key, scope, events)
         if shard_key is None:
             return
+        confirmed = self._confirmed_booking_fills(events)
+        if confirmed is None:
+            logger.error("Refusing conflicting recovered fill evidence for {}", client_order_id)
+            return
         snapshot = self.trade_service.snapshot_for_checkpoint(shard_key)
         seen = set(json.loads(str(snapshot["seen_exec_ids"])))
         booked = await guard.booked_exec_keys(key)
-        rows = [
-            row
-            for row in (_booked_fill_from_event(event, shard_key) for event in events)
-            if row is not None and row["exec_key"] not in booked and row["exec_key"] in seen
-        ]
+        if guard.key_of(key) is None:
+            return
+        booked.update(
+            row["exec_key"]
+            for row in self._unbooked_fills.get(shard_key, [])
+            if row["wallet_public_id"] == key.wallet_public_id
+            and row["exchange"] == key.exchange
+            and row["client_order_id"] == client_order_id
+        )
+        rows: list[BookedFillInsertRow] = []
+        for event in confirmed:
+            if not booked.isdisjoint(fill_aliases(event)):
+                continue
+            row = _booked_fill_from_event(event, shard_key)
+            if row is not None and row["exec_key"] in seen:
+                rows.append(row)
         if rows:
             self._unbooked_fills.setdefault(shard_key, []).extend(rows)
             await self._commit_checkpoint(shard_key)
-        await guard.resolve(client_order_id)
+        await guard.resolve(key)
+
+    def _confirmed_booking_fills(self, events: list[VenueEventRow]) -> list[VenueEventRow] | None:
+        """Only collapse redeliveries that agree on their complete durable fill witness."""
+        if not self._fill_events_sound(events):
+            return None
+        fills = self._bookable_recovery_events(events)
+        unique = self.trade_service.dedup_fill_events(fills)
+        if len(unique) != len(fills):
+            observed = {alias for event in fills for alias in fill_aliases(event)}
+            replayed = {alias for event in unique for alias in fill_aliases(event)}
+            if not aliases_cover_same_fills(observed, replayed, fills):
+                return None
+        return unique
 
     async def _recovered_booking_shard(
         self, key: GuardKey, scope: GuardScope, events: list[VenueEventRow]

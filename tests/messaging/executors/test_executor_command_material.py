@@ -49,6 +49,8 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import OrderCancelData
 from tests.helpers.command_material import MATERIAL_WALLET
+from tests.helpers.command_material import OTHER_MATERIAL_WALLET
+from tests.helpers.command_material import MaterialIntent
 from tests.helpers.command_material import active_command
 from tests.helpers.command_material import seed_command_history
 from tests.messaging.executors.test_executor_base import _place_with_test_client
@@ -509,17 +511,24 @@ async def test_marker_append_failure_never_falls_through_to_create_or_terminal_s
         assert await session.scalar(select(func.count()).select_from(VenueEvent)) == 0
 
 
+@pytest.mark.parametrize("blocked_wallet", [MATERIAL_WALLET, OTHER_MATERIAL_WALLET])
 async def test_distinct_new_false_intent_reaches_existing_create_transport(
     executor_material_repository: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
+    blocked_wallet: str,
 ) -> None:
-    """A blocked logical UUID does not ban an independently authored false intent.
+    """An independent wallet can submit despite another wallet's quarantined buy.
 
-    Given: An old command is quarantined and a separate new UUID requests ordinary execution,
+    Given: A quarantined buy and a distinct ordinary buy in the same or a different wallet,
     When: The new command reaches final CREATE with matching material,
-    Then: Its existing client transport runs once with post_only=False.
+    Then: Only the independent wallet reaches the transport, once with post_only=False.
     """
-    old = await seed_command_history(executor_material_repository, "old-conflict", (True, False))
+    old = await seed_command_history(
+        executor_material_repository,
+        "old-conflict",
+        (True, False),
+        intent=MaterialIntent(wallet_public_id=blocked_wallet),
+    )
     with pytest.raises(TradeCommandMaterialChangedError):
         await executor_material_repository.require_consistent_trade_command_material(old)
     new = await seed_command_history(executor_material_repository, "healthy", (False,))
@@ -533,12 +542,17 @@ async def test_distinct_new_false_intent_reaches_existing_create_transport(
         executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
     )
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
-    assert await executor._execute_live_order(request) == "venue-created"
-    send = cast(AsyncMock, client.create_order)
-    send.assert_awaited_once()
-    assert send.await_args is not None
-    assert send.await_args.args[0].post_only is False
     assert old != new
+    send = cast(AsyncMock, client.create_order)
+    if blocked_wallet == MATERIAL_WALLET:
+        with pytest.raises(DispatchGuardUnavailableError, match="unresolved"):
+            await executor._execute_live_order(request)
+        send.assert_not_awaited()
+    else:
+        assert await executor._execute_live_order(request) == "venue-created"
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert send.await_args.args[0].post_only is False
 
 
 async def test_actual_paper_create_requires_matching_durable_material(

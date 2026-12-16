@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
+from snapper.core.json_types import JsonObject
 from snapper.data import order_locks
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
@@ -25,7 +26,9 @@ from snapper.data.models import OrderResolutionFact
 from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_admission import guard_row_for_command
+from snapper.data.order_resolution_store import FILL_WITHOUT_EXEC_ID
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import VenueEvidence
 from snapper.data.order_resolution_store import assess_evidence
@@ -34,10 +37,13 @@ from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import release_by_owner
+from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import unresolved_reason
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderRow
 from tests.helpers.order_resolution import NOW
+from tests.helpers.order_resolution import SESSION
+from tests.helpers.order_resolution import SHARD
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
@@ -98,6 +104,145 @@ async def test_proof_releases_terminal_order_booked_to_venue_cumulative(
     assert await store.list_open() == []
     again = await store.prove_and_release(key(), NOW)
     assert (again.outcome, again.released) == ("already_released", True)
+
+
+@pytest.mark.parametrize(
+    ("exec_id", "trade_id", "size"),
+    [("E1", None, 1.0), (None, "T1", 1.0), ("E1", "T1", 1.0), ("E1", None, None)],
+)
+async def test_redelivered_fill_counts_once_and_retains_its_final(
+    repository: SQLAlchemyRepository, exec_id: str | None, trade_id: str | None, size: float | None
+) -> None:
+    """A redelivery can add terminal evidence without adding a second execution.
+
+    Given: two observations of one execution and one booking,
+    When: only the second report carries the terminal status,
+    Then: proof keeps that final and counts the execution once.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for status in ("partial", "filled"):
+        await add_event(
+            repository,
+            "fill_observed",
+            status=status,
+            exec_id=exec_id,
+            trade_id=trade_id,
+            fill_size=size,
+            cum_fill_size=1.0,
+        )
+    await repository.upsert_checkpoint(
+        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+    )
+
+    proof = await store.prove_and_release(key(), NOW)
+
+    assert (proof.outcome, proof.venue_cum) == ("released", 1.0)
+
+
+async def test_fill_aliases_and_cumulative_only_reports_preserve_the_delta(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """An additional venue identifier can link later reports to the same execution.
+
+    Given: a cumulative-only report, its delta with both ids and a trade-only retry,
+    When: a second distinct execution also fills,
+    Then: the two actual deltas are counted once each.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "fill_observed", exec_id="E1", cum_fill_size=0.5)
+    await add_event(repository, "fill_observed", exec_id="E1", trade_id="T1", fill_size=0.5)
+    await add_event(repository, "fill_observed", trade_id="T1", fill_size=0.5)
+    await add_event(repository, "fill_observed", exec_id="E2", fill_size=0.5)
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(),
+        booked_fills=[booked_row("cid-1", execution, 0.5) for execution in ("E1", "E2")],
+    )
+
+    proof = await store.prove_and_release(key(), NOW)
+
+    assert (proof.outcome, proof.venue_cum) == ("released", 1.0)
+
+
+@pytest.mark.parametrize("identifier", [None, ""])
+async def test_identical_unidentified_deltas_stay_distinct(
+    repository: SQLAlchemyRepository, identifier: str | None
+) -> None:
+    """Matching economics cannot prove two anonymous fills are one.
+
+    Given: two equal deltas without stable execution or trade ids,
+    When: the final and booking cover just one of them,
+    Then: the total of both deltas prevents release.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for _ in range(2):
+        await add_event(
+            repository,
+            "fill_observed",
+            exec_id=identifier,
+            trade_id=identifier,
+            fill_size=1.0,
+            fill_price=20.0,
+        )
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+    )
+
+    proof = await store.prove_and_release(key(), NOW)
+
+    assert (proof.outcome, proof.venue_cum) == ("ambiguous_evidence", 2.0)
+
+
+@pytest.mark.parametrize(
+    "fills",
+    [
+        ({"exec_id": "E1", "fill_size": 0.25}, {"exec_id": "E1", "fill_size": 0.75}),
+        ({"exec_id": "123", "fill_size": 1.0}, {"trade_id": "123", "fill_size": 1.0}),
+        ({"trade_id": "T1", "fill_size": 0.75}, {"trade_id": "T1", "fill_size": 0.25}),
+        ({"exec_id": "E1", "cum_fill_size": 0.5}, {"exec_id": "E1", "cum_fill_size": 1.0}),
+        (
+            {"exec_id": "E1", "trade_id": "T1", "fill_size": 0.5},
+            {"exec_id": "E1", "trade_id": "T2", "fill_size": 0.5},
+        ),
+        (
+            {"exec_id": "E1", "fill_size": 0.25},
+            {"trade_id": "T1", "fill_size": 0.25},
+            {"exec_id": "E1", "trade_id": "T1", "fill_size": 0.25},
+        ),
+        (
+            {"exec_id": "E1", "fill_size": 0.5, "fill_price": 10.0},
+            {"exec_id": "E1", "fill_size": 0.5, "fill_price": 20.0},
+        ),
+        ({"exec_id": "E1", "fill_size": 1.0, "cum_fill_size": 0.5},),
+        ({"exec_id": " E1", "fill_size": 1.0},),
+        ({"exec_id": "E1", "fill_size": 0.0},),
+        ({"exec_id": "E1"},),
+    ],
+)
+async def test_matching_final_cannot_hide_ambiguous_fill_history(
+    repository: SQLAlchemyRepository, fills: tuple[dict[str, str | float | None], ...]
+) -> None:
+    """Conflicting or malformed observations prevent release even when totals match.
+
+    Given: a history without a reliable quantity for each execution,
+    When: the booked quantity matches the final venue cumulative,
+    Then: the order remains guarded.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for fields in fills:
+        await add_event(repository, "fill_observed", status="partial", **fields)
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+    )
+
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+    assert [guard.key for guard in await store.list_open()] == [key()]
 
 
 async def test_cancelled_alone_does_not_release_unbooked_fills(
@@ -312,6 +457,104 @@ async def test_hold_blocks_proof_until_owner_reset(repository: SQLAlchemyReposit
         assert await list_open_guards(session, instrument="ETH-USD") == []
     assert [guard.key for guard in await store.list_open()] == [key("cid-2")]
     assert await store.hold(key(), ("k", "a", "r"), NOW) is False
+
+
+async def test_owner_reset_records_only_same_scope_unidentified_observations(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Capture immutable review evidence for the selected order only.
+
+    Given: the same live client ID in distinct wallets, venues, modes and markets.
+    When: the owner releases the hold on one wallet and instrument.
+    Then: only its unidentified live observations are named, including a UUID alias.
+    """
+    store = OrderResolutionStore(repository)
+    await store.park_for_review(guard_row(), "unidentified", NOW, (FILL_WITHOUT_EXEC_ID, "engine"))
+    async with repository.session() as session:
+        events: list[VenueEvent] = []
+        for overrides in (
+            {},
+            {"wallet_public_id": WALLET.upper().replace("-", "")},
+            {"wallet_public_id": SESSION},
+            {"wallet_public_id": ""},
+            {"exchange": "walutomat"},
+            {"mode": "paper"},
+            {"instrument": "ETH-USD"},
+            {"client_order_id": "cid-2"},
+            {"side": "sell"},
+            {"event_type": "order_terminal"},
+            {"trade_id": "trade"},
+            {"exec_id": "execution"},
+        ):
+            fields = {
+                "wallet_public_id": WALLET,
+                "exchange": "kraken",
+                "mode": "live",
+                "instrument": "BTC-USD",
+                "client_order_id": "cid-1",
+                "event_type": "fill_observed",
+                "side": "buy",
+                **overrides,
+            }
+            event = VenueEvent(
+                session_id=SESSION,
+                sequence_id=len(events) + 1,
+                timestamp=NOW,
+                shard_key=SHARD,
+                received_at=NOW,
+                fill_size=1.0,
+                **fields,
+            )
+            session.add(event)
+            events.append(event)
+        await session.flush()
+        expected = {event.public_id for event in events[:2]}
+        await release_by_owner(session, await list_open_guards(session), ("owner", "verified"), NOW)
+        await session.commit()
+    async with repository.session() as session:
+        assert await reviewed_unidentified_fills(session) == {(key(), "BTC-USD"): expected}
+        assert await reviewed_unidentified_fills(session, key("cid-2")) == {}
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        None,
+        {},
+        {"reviewed_fill_ids": "invalid"},
+        {"reviewed_fill_ids": [WALLET, 1]},
+        {"reviewed_fill_ids": [WALLET, "broken"]},
+    ],
+)
+async def test_invalid_reset_detail_cannot_exclude_an_observation(
+    repository: SQLAlchemyRepository, detail: JsonObject | None
+) -> None:
+    """Require a complete receipt for any exclusion after an owner reset.
+
+    Given: a historical release with absent or malformed review details.
+    When: the recovery query loads the owner's reviewed observations.
+    Then: the fact cannot suppress any event, even a valid subset of a malformed list.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    async with repository.session() as session:
+        session.add(
+            OrderResolutionFact(
+                wallet_public_id=WALLET,
+                exchange="kraken",
+                client_order_id="cid-1",
+                generation=0,
+                fact="released",
+                kind="owner_reset",
+                actor="owner",
+                reason="reviewed",
+                recorded_at=NOW,
+                detail=detail,
+            )
+        )
+        await session.commit()
+    async with repository.session() as session:
+        assert await reviewed_unidentified_fills(session) == {}
 
 
 async def test_never_dispatched_command_releases(repository: SQLAlchemyRepository) -> None:

@@ -29,23 +29,20 @@ from typing import Final
 
 from loguru import logger
 from sqlalchemy import String
-from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import select
 
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import HealthStatusEnum
-from snapper.data.models import OrderResolutionFact
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_store import FILL_WITHOUT_EXEC_ID
-from snapper.data.order_resolution_store import OWNER_RESET
-from snapper.data.order_resolution_store import RELEASED
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
+from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import VenueEventRow
 
@@ -69,6 +66,12 @@ class _Tracked:
     opened_at: datetime
     booked: float = 0.0
     alerted: HealthStatusEnum | None = None
+    unbookable: bool = False
+
+    @property
+    def identity(self) -> tuple[str, str, str]:
+        """Return the order identity shared by all generations of this guard."""
+        return (self.key.wallet_public_id, self.key.exchange, self.key.client_order_id)
 
     @property
     def scope(self) -> GuardScope:
@@ -100,6 +103,7 @@ def _from_open(guard: OpenGuard) -> _Tracked:
         guard.quantity,
         guard.opened_at,
         guard.booked,
+        unbookable=guard.hold_kind == FILL_WITHOUT_EXEC_ID,
     )
 
 
@@ -119,7 +123,7 @@ class OrderResolutionGuard:
         """
         self._store = store
         self._clock = clock
-        self._orders: dict[str, _Tracked] = {}
+        self._orders: dict[GuardKey, _Tracked] = {}
         self._unbookable_scopes: set[GuardScope] = set()
         self._refresh_started = 0
         self._refresh_applied = 0
@@ -130,6 +134,15 @@ class OrderResolutionGuard:
         self._unbookable_scopes.clear()
         self._refresh_applied = self._refresh_started
 
+    def _lookup(self, client_order_id: str | GuardKey) -> _Tracked | None:
+        """A bare client order id can select a guard only when it has one owner."""
+        if isinstance(client_order_id, GuardKey):
+            return self._orders.get(client_order_id)
+        matches = [
+            order for key, order in self._orders.items() if key.client_order_id == client_order_id
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def is_unresolved(self, client_order_id: str) -> bool:
         """Return whether an order still holds its guard.
 
@@ -139,7 +152,7 @@ class OrderResolutionGuard:
         Returns:
             True while the order's guard is open.
         """
-        return client_order_id in self._orders
+        return any(key.client_order_id == client_order_id for key in self._orders)
 
     def unresolved(self, scope: GuardScope) -> list[str]:
         """List the unresolved orders of one wallet and instrument.
@@ -150,7 +163,7 @@ class OrderResolutionGuard:
         Returns:
             Their client order ids.
         """
-        return [cid for cid, order in self._orders.items() if order.scope == scope]
+        return [key.client_order_id for key, order in self._orders.items() if order.scope == scope]
 
     def unresolved_orders(self) -> list[str]:
         """List every unresolved order.
@@ -158,30 +171,38 @@ class OrderResolutionGuard:
         Returns:
             Client order ids, in tracking order.
         """
+        return [key.client_order_id for key in self._orders]
+
+    def unresolved_keys(self) -> list[GuardKey]:
+        """Snapshot all owners and generations for recovery and proof.
+
+        Returns:
+            One key for each tracked order, including its wallet and generation.
+        """
         return list(self._orders)
 
-    def key_of(self, client_order_id: str) -> GuardKey | None:
+    def key_of(self, client_order_id: str | GuardKey) -> GuardKey | None:
         """Return the durable identity of an unresolved order.
 
         Args:
             client_order_id: Order to look up.
 
         Returns:
-            Its key, or None when the order is not guarded.
+            Its key, or None when absent or ambiguous.
         """
-        order = self._orders.get(client_order_id)
+        order = self._lookup(client_order_id)
         return order.key if order is not None else None
 
-    def scope_of(self, client_order_id: str) -> GuardScope | None:
+    def scope_of(self, client_order_id: str | GuardKey) -> GuardScope | None:
         """Return the wallet, exchange and instrument an unresolved order guards.
 
         Args:
             client_order_id: Order to look up.
 
         Returns:
-            Its scope, or None when the order is not guarded.
+            Its scope, or None when absent or ambiguous.
         """
-        order = self._orders.get(client_order_id)
+        order = self._lookup(client_order_id)
         return order.scope if order is not None else None
 
     async def booked_exec_keys(self, key: GuardKey) -> set[str]:
@@ -201,37 +222,39 @@ class OrderResolutionGuard:
         Args:
             row: Guard row.
         """
-        self._orders.setdefault(row["client_order_id"], _tracked(row))
+        order = _tracked(row)
+        if not any(previous.identity == order.identity for previous in self._orders.values()):
+            self._orders[order.key] = order
 
-    def note_booked(self, client_order_id: str, quantity: float) -> None:
+    def note_booked(self, client_order_id: str | GuardKey, quantity: float) -> None:
         """Add a durably booked fill to an order's booked quantity.
 
         Args:
             client_order_id: Order of the fill.
             quantity: Fill size.
         """
-        order = self._orders.get(client_order_id)
+        order = self._lookup(client_order_id)
         if order is not None:
             order.booked += quantity
 
-    async def resolve(self, client_order_id: str) -> ResolutionProof | None:
+    async def resolve(self, client_order_id: str | GuardKey) -> ResolutionProof | None:
         """Try to release one order's guard on proof.
 
         Args:
             client_order_id: Order to resolve.
 
         Returns:
-            The proof outcome, or None when the order is not guarded.
+            The proof outcome, or None when absent or ambiguous.
         """
-        order = self._orders.get(client_order_id)
+        order = self._lookup(client_order_id)
         if order is None:
             return None
         proof = await self._store.prove_and_release(order.key, self._clock())
-        if proof.released and self.key_of(client_order_id) == order.key:
-            self._orders.pop(client_order_id, None)
+        if proof.released:
+            self._orders.pop(order.key, None)
             logger.info(
                 "Order resolution guard released for {} on {} (booked {}, venue {})",
-                client_order_id,
+                order.key.client_order_id,
                 order.instrument,
                 proof.booked,
                 proof.venue_cum,
@@ -308,14 +331,6 @@ class OrderResolutionGuard:
             repository: Source of execution observations and owner resets.
             owns: Whether this coordinator recovers the observation's shard.
         """
-        reviewed = exists().where(
-            OrderResolutionFact.wallet_public_id == VenueEvent.wallet_public_id.cast(String),
-            OrderResolutionFact.exchange == VenueEvent.exchange,
-            OrderResolutionFact.client_order_id == VenueEvent.client_order_id,
-            OrderResolutionFact.fact == RELEASED,
-            OrderResolutionFact.kind == OWNER_RESET,
-            OrderResolutionFact.recorded_at >= VenueEvent.received_at,
-        )
         query = (
             select(VenueEvent)
             .where(
@@ -327,18 +342,23 @@ class OrderResolutionGuard:
                 VenueEvent.client_order_id != "",
                 VenueEvent.side.in_(("buy", "sell")),
                 VenueEvent.fill_size > 0,
-                ~reviewed,
             )
             .order_by(VenueEvent.id)
         )
         async with repository.session() as session:
             events = (await session.scalars(query)).all()
-        rows: dict[GuardKey, OrderResolutionGuardInsertRow] = {}
+            reviewed = await reviewed_unidentified_fills(session)
+        rows: dict[tuple[GuardKey, str], OrderResolutionGuardInsertRow] = {}
+        pending: dict[tuple[GuardKey, str], set[str]] = {}
         for event in events:
             if not owns(event.shard_key):
                 continue
             key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id or "")
-            rows[key] = {
+            scope = (key, event.instrument)
+            if event.public_id in reviewed.get(scope, set()):
+                continue
+            pending.setdefault(scope, set()).add(event.public_id)
+            rows[scope] = {
                 "wallet_public_id": key.wallet_public_id,
                 "exchange": key.exchange,
                 "client_order_id": key.client_order_id,
@@ -347,12 +367,13 @@ class OrderResolutionGuard:
                 "quantity": event.cum_fill_size or event.fill_size or 0.0,
                 "opened_at": event.received_at,
             }
-        for row in rows.values():
+        for scope, row in rows.items():
             await self._store.park_for_review(
                 row,
                 "unidentified fill during recovery",
                 self._clock(),
                 (FILL_WITHOUT_EXEC_ID, "engine"),
+                observation_ids=pending[scope],
             )
         await self.refresh()
 
@@ -387,7 +408,7 @@ class OrderResolutionGuard:
         """
         return scope in self._unbookable_scopes
 
-    async def hold(self, client_order_id: str, kind: str, reason: str) -> bool:
+    async def hold(self, client_order_id: str | GuardKey, kind: str, reason: str) -> bool:
         """Keep an order's guard until an owner reset, whatever the venue reports.
 
         The hook for fill recovery that cannot prove its watermarks, and for a
@@ -401,14 +422,14 @@ class OrderResolutionGuard:
         Returns:
             True when the hold was recorded.
         """
-        order = self._orders.get(client_order_id)
+        order = self._lookup(client_order_id)
         if order is None:
             return False
         held = await self._store.hold(order.key, (kind, "engine", reason), self._clock())
         if held:
             logger.error(
                 "Order resolution guard for {} on {} is held ({}): {}",
-                client_order_id,
+                order.key.client_order_id,
                 order.instrument,
                 kind,
                 reason,
@@ -427,8 +448,8 @@ class OrderResolutionGuard:
         for row in live_orders:
             await self._store.open_guard(row)
         await self.refresh()
-        for client_order_id in list(self._orders):
-            await self.resolve(client_order_id)
+        for key in self.unresolved_keys():
+            await self.resolve(key)
 
     async def refresh(self) -> None:
         """Replace the mirror with the durable open guards, keeping alert levels.
@@ -444,27 +465,28 @@ class OrderResolutionGuard:
         if sequence <= self._refresh_applied:
             return
         self._refresh_applied = sequence
-        self._unbookable_scopes = {
-            (guard.key.wallet_public_id, guard.key.exchange, guard.instrument)
-            for guard in durable
-            if guard.hold_kind == FILL_WITHOUT_EXEC_ID
-        }
-        tracked_meanwhile = {cid: order for cid, order in self._orders.items() if cid not in before}
-        alerted = {cid: order.alerted for cid, order in self._orders.items()}
-        self._orders = {guard.key.client_order_id: _from_open(guard) for guard in durable}
-        for cid, order in self._orders.items():
-            order.alerted = alerted.get(cid)
-        for cid, order in tracked_meanwhile.items():
-            self._orders.setdefault(cid, order)
+        released = before - self._orders.keys()
+        observed = (_from_open(guard) for guard in durable if guard.key not in released)
+        fresh = {order.identity: order for order in observed}
+        for key, order in self._orders.items():
+            incoming = fresh.get(order.identity)
+            if incoming is not None and incoming.key == key:
+                incoming.alerted = order.alerted
+            elif (incoming is None and key not in before) or (
+                incoming is not None and incoming.key.generation < key.generation
+            ):
+                fresh[order.identity] = order
+        self._orders = {order.key: order for order in fresh.values()}
+        self._unbookable_scopes = {order.scope for order in fresh.values() if order.unbookable}
 
     async def sweep(self) -> None:
         """Re-read the durable guards, offer each to proof, then alert on age."""
         await self.refresh()
-        for client_order_id in list(self._orders):
+        for key in self.unresolved_keys():
             try:
-                await self.resolve(client_order_id)
+                await self.resolve(key)
             except Exception:
-                logger.exception("Order resolution proof failed for {}", client_order_id)
+                logger.exception("Order resolution proof failed for {}", key.client_order_id)
         self._alert(self._clock())
 
     def _alert(self, now: datetime) -> None:

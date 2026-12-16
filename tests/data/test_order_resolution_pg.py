@@ -8,6 +8,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
+from datetime import timedelta
 from typing import Final
 from uuid import uuid4
 
@@ -16,18 +17,24 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.data import repository as repository_module
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.order_locks import begin_order_transaction
+from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.order_resolution_store import release_by_owner
+from snapper.data.repository import CredentialNotFoundError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventInsertRow
+from tests.data.test_order_resolution_rotation import _credential
 from tests.helpers.order_resolution import NOW
+from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
@@ -207,6 +214,49 @@ async def test_pg_late_fill_reopen_waits_for_the_wallet_fence(
     reopened = await _waits_while_held(pg_repository, fence=True, cids=[], writer=writer)
 
     assert reopened == GuardKey(WALLET, "kraken", "cid-1", 1)
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_pg_rotation_rechecks_the_current_revision_after_waiting_for_the_wallet(
+    pg_repository: SQLAlchemyRepository, exchange: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A competing credential rotation can commit between wallet lookup and fencing.
+
+    Given: One request has resolved the wallet but has yet to take its execution fence.
+    When: A second connection rotates the same credential before the first can proceed.
+    Then: The first request observes the closed revision without deadlock or duplicate insert.
+    """
+    original = await _credential(pg_repository, WALLET, 1, exchange=exchange)
+    earlier = original["timestamp"] + timedelta(seconds=1)
+    later = earlier + timedelta(seconds=1)
+    parked = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def park_first(session: AsyncSession, dialect: str, wallet_public_id: str) -> None:
+        """Pause the first request before acquiring the real wallet fence."""
+        assert wallet_public_id == WALLET
+        if not parked.is_set():
+            parked.set()
+            await resume.wait()
+        await lock_wallet_fence(session, dialect, wallet_public_id)
+
+    async def rotate_first() -> None:
+        """Request the old revision at an instant when it was still active."""
+        with pytest.raises(CredentialNotFoundError):
+            await pg_repository.rotate_wallet_credential(
+                original["public_id"], "stale", None, SESSION, 2, earlier
+            )
+
+    monkeypatch.setattr(repository_module, "lock_wallet_fence", park_first)
+    async with asyncio.timeout(_WAIT_SECONDS), asyncio.TaskGroup() as tasks:
+        tasks.create_task(rotate_first())
+        await parked.wait()
+        winner = await pg_repository.rotate_wallet_credential(
+            original["public_id"], "winner", None, SESSION, 3, later
+        )
+        resume.set()
+    current = await pg_repository.get_active_credential(exchange, WALLET, later)
+    assert current is not None and current["public_id"] == winner["public_id"]
 
 
 async def test_pg_order_locks_follow_one_order_without_deadlock(

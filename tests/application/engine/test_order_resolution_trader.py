@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
@@ -29,6 +30,7 @@ from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderRow
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ExecutionData
@@ -147,29 +149,32 @@ def test_guard_built_only_for_sql_repository(
     assert live.order_resolution is guard_of(coord)
 
 
-async def _record_recovery_fill(repository: SQLAlchemyRepository, shard_key: str) -> None:
-    """Persist a terminal execution observed on the given exact shard."""
-    await repository.insert_venue_event(
-        {
-            "event_type": "fill_observed",
-            "shard_key": shard_key,
-            "wallet_public_id": WALLET,
-            "exchange": "kraken",
-            "mode": "live",
-            "instrument": "BTC-USD",
-            "client_order_id": "cid-1",
-            "exec_id": "E1",
-            "side": "buy",
-            "status": "filled",
-            "fill_size": 1.0,
-            "cum_fill_size": 1.0,
-            "fill_price": 100.0,
-            "timestamp": NOW,
-            "received_at": NOW,
-            "session_id": SESSION,
-            "sequence_id": 1,
-        }
-    )
+async def _record_recovery_fill(
+    repository: SQLAlchemyRepository, shard_key: str, overrides: VenueEventInsertRow | None = None
+) -> None:
+    """Persist an execution observed on the given exact shard."""
+    event: VenueEventInsertRow = {
+        "event_type": "fill_observed",
+        "shard_key": shard_key,
+        "wallet_public_id": WALLET,
+        "exchange": "kraken",
+        "mode": "live",
+        "instrument": "BTC-USD",
+        "client_order_id": "cid-1",
+        "exec_id": "E1",
+        "side": "buy",
+        "status": "filled",
+        "fill_size": 1.0,
+        "cum_fill_size": 1.0,
+        "fill_price": 100.0,
+        "timestamp": NOW,
+        "received_at": NOW,
+        "session_id": SESSION,
+        "sequence_id": 1,
+    }
+    if overrides:
+        event.update(overrides)
+    await repository.insert_venue_event(event)
 
 
 async def test_restart_rebuilds_guards_and_adopts_recovered_bookings(
@@ -209,6 +214,190 @@ async def test_restart_rebuilds_guards_and_adopts_recovered_bookings(
     await coord._rebuild_order_resolution()
     assert guard_of(coord).unresolved_orders() == ["cid-live"]
     assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
+
+
+async def test_recovery_adopts_the_proven_owner_despite_a_shared_client_id(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A later guard with a shared client id must not hide an earlier wallet's fill.
+
+    Given: one wallet has a recovered fill and a second has a held order.
+    When: the coordinator rebuilds both guards.
+    Then: only the recovered wallet receives a booking and the hold survives.
+    """
+    coord = coordinator(monkeypatch, repository)
+    owner = engine()
+    coord.engines["owner"] = owner
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    other = guard_row()
+    other["wallet_public_id"] = SESSION
+    other["opened_at"] = NOW + timedelta(seconds=1)
+    await store.park_for_review(other, "recovery failed", NOW)
+    await _record_recovery_fill(repository, owner._shard_key)
+    [event] = await repository.get_venue_events_after(owner._shard_key, 0)
+    coord.trade_service.apply_venue_event(event)
+    await coord._rebuild_order_resolution()
+    held = GuardKey(SESSION, "kraken", "cid-1")
+    assert guard_of(coord).unresolved_keys() == [held]
+    assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
+    assert not await store.booked_exec_keys(held)
+
+
+async def test_recovery_abandons_a_booking_if_the_generation_changes(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A delayed booking read may refer to a superseded generation.
+
+    Given: a recovered fill with one open guard.
+    When: an owner reset and a new hold commit during the receipt lookup.
+    Then: the stale pass writes no checkpoint and leaves the new generation untouched.
+    """
+    coord = coordinator(monkeypatch, repository)
+    owner = engine()
+    coord.engines["owner"] = owner
+    guard = guard_of(coord)
+    await open_tracked(repository, guard, guard_row())
+    await _record_recovery_fill(repository, owner._shard_key)
+    [event] = await repository.get_venue_events_after(owner._shard_key, 0)
+    coord.trade_service.apply_venue_event(event)
+    read = guard.booked_exec_keys
+
+    async def replace_generation(key: GuardKey) -> set[str]:
+        """Commit a new generation before the stale receipt lookup returns."""
+        booked = await read(key)
+        guards = await guard._store.list_open()
+        async with repository.session() as session:
+            await release_by_owner(session, guards, ("owner", "verified"), NOW)
+            await session.commit()
+        await guard.park_unbookable_fill(guard_row())
+        return booked
+
+    monkeypatch.setattr(guard, "booked_exec_keys", replace_generation)
+    original = GuardKey(WALLET, "kraken", "cid-1")
+    await coord._adopt_recovered_bookings(guard, original)
+    assert guard.unresolved_keys() == [GuardKey(WALLET, "kraken", "cid-1", 1)]
+    assert guard.has_unbookable_fill(owner.resolution_scope)
+    assert not await read(original)
+    assert await repository.get_checkpoint(owner._shard_key, datetime.now(UTC)) is None
+
+
+@pytest.mark.parametrize(
+    ("identifiers", "expected"),
+    [
+        ({"exec_id": "E1"}, "E1"),
+        ({"exec_id": None, "trade_id": "T1"}, "T1"),
+        ({"exec_id": "E1", "trade_id": "T1"}, "E1"),
+    ],
+)
+async def test_recovery_books_a_redelivered_execution_once(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
+    identifiers: VenueEventInsertRow,
+    expected: str,
+) -> None:
+    """Repeated observations of one confirmed execution yield one durable receipt.
+
+    Given: two durable deliveries and a recovered projection that applied the fill once,
+    When: the guard adopts the recovered booking,
+    Then: one checkpoint and receipt commit, the guard releases and certification holds.
+    """
+    coord = coordinator(monkeypatch, repository)
+    owner = engine()
+    coord.engines["owner"] = owner
+    await OrderResolutionStore(repository).open_guard(guard_row())
+    for _ in range(2):
+        await _record_recovery_fill(repository, owner._shard_key, identifiers)
+    for event in await repository.get_venue_events_after(owner._shard_key, 0):
+        coord.trade_service.apply_venue_event(event)
+
+    await coord._rebuild_order_resolution()
+
+    async with repository.session() as session:
+        [booking] = await session.scalars(select(OrderBookedFill))
+        assert (booking.exec_key, booking.quantity) == (expected, 1.0)
+    checkpoint = await repository.get_checkpoint(owner._shard_key, datetime.now(UTC))
+    assert checkpoint is not None and checkpoint["position_qty"] == 1.0
+    assert not coord._unbooked_fills
+    assert not coord._recovery_certification_failed
+    assert not guard_of(coord).is_unresolved("cid-1")
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"fill_size": 0.5},
+        {"fill_price": 99.0},
+        {"side": "sell"},
+        {"cum_fill_size": 2.0},
+        {"trade_id": "T2"},
+        {"exec_id": "E2"},
+        {"fee": 0.1},
+    ],
+)
+async def test_recovery_refuses_conflicting_execution_observations(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, conflict: VenueEventInsertRow
+) -> None:
+    """Deduplication must preserve evidence of contradictory deliveries.
+
+    Given: a recovered fill and a second observation contradicting one of its native ids,
+    When: recovery considers a receipt for the first observation,
+    Then: no booking is queued or persisted and the guard stays open.
+    """
+    coord = coordinator(monkeypatch, repository)
+    owner = engine()
+    coord.engines["owner"] = owner
+    await OrderResolutionStore(repository).open_guard(guard_row())
+    identifiers: VenueEventInsertRow = {"exec_id": "E1", "trade_id": "T1"}
+    await _record_recovery_fill(repository, owner._shard_key, identifiers)
+    [original] = await repository.get_venue_events_after(owner._shard_key, 0)
+    coord.trade_service.apply_venue_event(original)
+    identifiers.update(conflict)
+    await _record_recovery_fill(repository, owner._shard_key, identifiers)
+
+    await coord._rebuild_order_resolution()
+
+    assert not coord._unbooked_fills
+    assert await repository.get_checkpoint(owner._shard_key, datetime.now(UTC)) is None
+    assert not await guard_of(coord).booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1"))
+    assert guard_of(coord).is_unresolved("cid-1")
+
+
+@pytest.mark.parametrize("pending", [True, False])
+async def test_recovery_does_not_repeat_a_receipt_under_its_other_id(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, pending: bool
+) -> None:
+    """A receipt under the native trade id also covers the execution id.
+
+    Given: one partial execution with a committed or queued receipt under its trade id,
+    When: recovery sees both native ids in the projection,
+    Then: no second receipt is added and the partial order remains guarded.
+    """
+    coord = coordinator(monkeypatch, repository)
+    owner = engine()
+    coord.engines["owner"] = owner
+    await OrderResolutionStore(repository).open_guard(guard_row())
+    await _record_recovery_fill(
+        repository, owner._shard_key, {"trade_id": "T1", "status": "partial"}
+    )
+    [original] = await repository.get_venue_events_after(owner._shard_key, 0)
+    coord.trade_service.apply_venue_event(original)
+    receipt = booked_row("cid-1", "T1", 1.0)
+    receipt["shard_key"] = owner._shard_key
+    if pending:
+        coord._unbooked_fills[owner._shard_key] = [receipt]
+    else:
+        checkpoint = checkpoint_row(position=1.0)
+        checkpoint["shard_key"] = owner._shard_key
+        await repository.upsert_checkpoint(checkpoint, booked_fills=[receipt])
+
+    await coord._rebuild_order_resolution()
+
+    guard = guard_of(coord)
+    keys = await guard.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1"))
+    queued = coord._unbooked_fills.get(owner._shard_key, [])
+    assert sorted(keys) + [row["exec_key"] for row in queued] == ["T1"]
+    assert guard.is_unresolved("cid-1")
 
 
 @pytest.mark.parametrize("with_command", [True, False])
@@ -299,7 +488,7 @@ async def test_rebuild_without_engine_or_projection_keeps_guard(
     coord.engines["k"] = engine()
     await coord._rebuild_order_resolution()
     assert guard_of(coord).unresolved_orders() == ["cid-1"]
-    await coord._adopt_recovered_bookings(guard_of(coord), "missing")
+    await coord._adopt_recovered_bookings(guard_of(coord), GuardKey(WALLET, "kraken", "missing"))
     coord.order_resolution = None
     await coord._rebuild_order_resolution()
 
@@ -356,7 +545,7 @@ async def test_new_fill_is_booked_with_its_checkpoint(
     await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
     assert live.position_qty == 1.0
     assert coord._unbooked_fills == {}
-    assert guard_of(coord)._orders["cid-1"].booked == 1.0
+    assert guard_of(coord)._orders[GuardKey(WALLET, "kraken", "cid-1")].booked == 1.0
     async with repository.session() as session:
         assert await session.scalar(select(func.count()).select_from(OrderBookedFill)) == 1
     await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())

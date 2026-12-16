@@ -3,6 +3,7 @@
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import NamedTuple
 from uuid import uuid7
 
 from snapper.application.engine.service import compute_shard_key
@@ -15,6 +16,17 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 
 MATERIAL_WALLET = "00000000-0000-7000-8000-000000000211"
+OTHER_MATERIAL_WALLET = "01975a8b-3c7d-7000-8000-000000000211"
+
+
+class MaterialIntent(NamedTuple):
+    """Keep the original wallet and command type consistent across all historical versions."""
+
+    wallet_public_id: str = MATERIAL_WALLET
+    command_type: str = "create"
+
+
+_DEFAULT_INTENT = MaterialIntent()
 
 
 async def seed_command_history(
@@ -22,7 +34,7 @@ async def seed_command_history(
     client_order_id: str,
     post_only_versions: tuple[bool, ...],
     *,
-    command_type: str = "create",
+    intent: MaterialIntent = _DEFAULT_INTENT,
     exchange: OrderExchange = "kraken",
 ) -> str:
     """Persist a logical command's exact versions without repairing historical modifier loss.
@@ -31,7 +43,7 @@ async def seed_command_history(
         repository: Private test repository.
         client_order_id: Venue client identity distinct from the generated command UUID.
         post_only_versions: Historical modifier values in physical insertion order.
-        command_type: Create, submit or a separately identified cancel intent.
+        intent: Wallet and command type for the shard, guard and all command versions.
         exchange: Actual execution venue; Paper uses its corresponding isolated mode.
 
     Returns:
@@ -44,14 +56,14 @@ async def seed_command_history(
         instrument="BTC-USD",
         exchange=exchange,
         mode=mode,
-        wallet_public_id=MATERIAL_WALLET,
+        wallet_public_id=intent.wallet_public_id,
         strategy_tag=None,
     )
     async with repository.session() as session:
-        if mode == "live" and command_type in {"create", "submit"}:
+        if mode == "live" and intent.command_type in {"create", "submit"}:
             session.add(
                 OrderResolutionGuard(
-                    wallet_public_id=MATERIAL_WALLET,
+                    wallet_public_id=intent.wallet_public_id,
                     exchange=exchange,
                     client_order_id=client_order_id,
                     instrument="BTC-USD",
@@ -64,7 +76,7 @@ async def seed_command_history(
             session.add(
                 TradeCommand(
                     public_id=command_id,
-                    command_type=command_type,
+                    command_type=intent.command_type,
                     shard_key=shard_key,
                     exchange=exchange,
                     instrument="BTC-USD",
@@ -92,7 +104,7 @@ async def seed_command_history(
                         if index == len(post_only_versions) - 1
                         else first_at + timedelta(seconds=index + 1)
                     ),
-                    wallet_public_id=MATERIAL_WALLET,
+                    wallet_public_id=intent.wallet_public_id,
                 )
             )
         await session.commit()

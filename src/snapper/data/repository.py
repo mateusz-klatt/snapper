@@ -310,6 +310,7 @@ from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
 from snapper.data.models import LiveWalletObservation
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import MarketView
 from snapper.data.models import MarketViewSource
@@ -364,13 +365,16 @@ from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
 from snapper.data.order_locks import begin_order_transaction
+from snapper.data.order_locks import begin_serialised
 from snapper.data.order_locks import canonical_wallet
+from snapper.data.order_locks import lock_orders
 from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import scoped_events
 from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
@@ -28774,6 +28778,35 @@ class SQLAlchemyRepository(Repository):
             **options,
         )
 
+    async def _lock_lifecycle_command(
+        self, session: AsyncSession, public_id: str, resurrecting: bool
+    ) -> TradeCommand | None:
+        """Lock a current revision, taking the wallet and order locks first on resurrection.
+
+        A scalar projection identifies the locks without caching a stale ORM row.
+        If another transaction replaces the revision while we wait, the caller
+        loses the compare-and-swap and retries from the new evidence.
+        """
+        query = select(TradeCommand).where(
+            TradeCommand.public_id == public_id, TradeCommand.known_to == KNOWN_TO_MAX
+        )
+        if resurrecting:
+            await begin_serialised(session, self.dialect_name)
+            identity = (
+                await session.execute(
+                    query.with_only_columns(
+                        TradeCommand.id, TradeCommand.wallet_public_id, TradeCommand.client_order_id
+                    )
+                )
+            ).first()
+            if identity is None:
+                return None
+            revision, wallet, client_order_id = identity
+            await lock_wallet_fence(session, self.dialect_name, wallet or "")
+            await lock_orders(session, self.dialect_name, wallet or "", [client_order_id])
+            query = query.where(TradeCommand.id == revision)
+        return await session.scalar(query.with_for_update())
+
     async def advance_trade_command_lifecycle(
         self,
         public_id: str,
@@ -28811,26 +28844,30 @@ class SQLAlchemyRepository(Repository):
         iff the transition was applied.
         """
         attempt_count = options.get("attempt_count")
+        resurrecting = (
+            expected_status == TradeCommandStatusEnum.REJECTED
+            and new_status == TradeCommandStatusEnum.ACCEPTED
+        )
         async with self.session() as s:
-            existing = (
-                (
-                    await s.execute(
-                        select(TradeCommand)
-                        .where(
-                            TradeCommand.public_id == public_id,
-                            TradeCommand.known_to == KNOWN_TO_MAX,
-                        )
-                        .with_for_update()
-                    )
-                )
-                .scalars()
-                .first()
-            )
+            existing = await self._lock_lifecycle_command(s, public_id, resurrecting)
             if existing is None:
                 return False
             if existing.status != expected_status:
                 return False
             effective_ts = max(bus_time, existing.timestamp)
+            if (
+                resurrecting
+                and existing.mode == ExecutionModeEnum.LIVE
+                and existing.command_type in {"create", "submit"}
+            ):
+                key = GuardKey(
+                    canonical_wallet(existing.wallet_public_id or ""),
+                    existing.exchange,
+                    existing.client_order_id,
+                )
+                await record_contradiction(
+                    s, key, ("reconciler", "venue evidence reversed the rejection"), effective_ts
+                )
             await s.execute(
                 update(TradeCommand)
                 .where(TradeCommand.id == existing.id)
@@ -40427,28 +40464,46 @@ class SQLAlchemyRepository(Repository):
         sequence_id: int,
         timestamp: datetime,
     ) -> WalletCredentialRow:
-        """Rotate a credential and invalidate cached Kraken inventory under the wallet fence."""
+        """Rotate only the credential revision still current after taking the wallet fence.
+
+        Resolve the wallet without locking the credential or caching its ORM row.
+        Take the wallet fence before reading the reservations table and locking the
+        credential, as LiveWalletStore does. The original request time alone could
+        select a historical revision closed by a competing rotation during the wait.
+        """
         async with self.session() as s:
             await self._begin_execution_insert_transaction(s)
-            existing = (
-                (
-                    await s.execute(
-                        select(WalletCredential).where(
-                            WalletCredential.public_id == credential_public_id,
-                            *where_active(WalletCredential, timestamp),
-                        )
-                    )
+            requested = (
+                WalletCredential.public_id == credential_public_id,
+                *where_active(WalletCredential, timestamp),
+            )
+            missing = (
+                f"active credential {credential_public_id} not found at {timestamp.isoformat()}"
+            )
+            candidate = (
+                await s.execute(
+                    select(WalletCredential.id, WalletCredential.wallet_public_id).where(*requested)
                 )
-                .scalars()
-                .first()
+            ).first()
+            if candidate is None:
+                raise CredentialNotFoundError(missing)
+            revision_id, owner = candidate
+            wallet = canonical_wallet(owner)
+            await lock_wallet_fence(s, self.dialect_name, wallet)
+            await s.execute(select(LiveWalletReservation.wallet_id).limit(1))
+            existing = await s.scalar(
+                select(WalletCredential)
+                .where(
+                    *requested,
+                    WalletCredential.id == revision_id,
+                    WalletCredential.wallet_public_id == owner,
+                    where_current_revision(WalletCredential.known_to),
+                )
+                .with_for_update()
             )
             if existing is None:
-                raise CredentialNotFoundError(
-                    f"active credential {credential_public_id} not found at {timestamp.isoformat()}"
-                )
+                raise CredentialNotFoundError(missing)
             if existing.exchange == "kraken" and existing.credential_type == "api_key_secret":
-                wallet = canonical_wallet(existing.wallet_public_id)
-                await lock_wallet_fence(s, self.dialect_name, wallet)
                 s.add(
                     LiveWalletObservation(
                         wallet_id=wallet,

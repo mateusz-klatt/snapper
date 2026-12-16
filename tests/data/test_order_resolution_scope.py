@@ -1,12 +1,14 @@
 """Resolution evidence must refer to the wallet holding the live guard."""
 
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.data import models
 from snapper.data.models import OrderResolutionFact
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import release_by_owner
@@ -15,7 +17,11 @@ from snapper.data.repository import SQLAlchemyRepository
 from tests.data.test_order_resolution_store import _started
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
+from tests.helpers.order_resolution import SHARD
 from tests.helpers.order_resolution import WALLET
+from tests.helpers.order_resolution import add_event
+from tests.helpers.order_resolution import booked_row
+from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import command_row
 from tests.helpers.order_resolution import guard_row
 from tests.helpers.order_resolution import key
@@ -152,3 +158,165 @@ async def test_unbookable_fill_on_a_held_order_survives_restart(
     await guard.refresh()
     assert not guard.has_unbookable_fill(scope)
     assert not await store.list_open()
+
+
+@pytest.mark.parametrize("source", ["acceptance", "create", "shard"])
+async def test_terminal_must_belong_to_the_same_venue_order(
+    repository: SQLAlchemyRepository, source: str
+) -> None:
+    """A zero final cannot settle another order sharing the same client id.
+
+    Given: an acceptance or live command identifies the original order.
+    When: a cancellation names a different venue order or shard.
+    Then: proof keeps the guard even with matching zero quantities.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    if source == "acceptance":
+        await add_event(repository, "order_accepted", exchange_order_id="A")
+    else:
+        command = command_row("cid-1", "dispatched")
+        command["exchange_order_id"] = "A" if source == "create" else "B"
+        if source == "shard":
+            command["shard_key"] = "kraken.BTC-USD.live"
+        await seed_trade_command(repository, command)
+    await add_event(
+        repository, "order_terminal", status="canceled", exchange_order_id="B", cum_fill_size=0.0
+    )
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+    assert [row.key for row in await store.list_open()] == [key()]
+
+
+@pytest.mark.parametrize("conflict", ["instrument", "side", "command", "stale"])
+async def test_recovered_guard_rejects_unrelated_terminal_without_a_create(
+    repository: SQLAlchemyRepository, conflict: str
+) -> None:
+    """Legacy recovery preserves the original guard's scope without a CREATE.
+
+    Given: a live order restored from the orders table.
+    When: a mismatched terminal shares the wallet, venue and client id.
+    Then: the evidence cannot establish cancellation of the recovered order.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await repository.insert_venue_event(
+        {
+            "event_type": "order_terminal",
+            "wallet_public_id": WALLET,
+            "shard_key": SHARD,
+            "exchange": "kraken",
+            "mode": "live",
+            "instrument": "ETH-USD" if conflict == "instrument" else "BTC-USD",
+            "side": "sell" if conflict == "side" else "buy",
+            "client_order_id": "cid-1",
+            "command_public_id": SESSION if conflict == "command" else None,
+            "status": "canceled",
+            "cum_fill_size": 0.0,
+            "timestamp": NOW,
+            "received_at": NOW - timedelta(seconds=1) if conflict == "stale" else NOW,
+            "session_id": SESSION,
+            "sequence_id": 1,
+        }
+    )
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+
+
+@pytest.mark.parametrize("conflict", ["terms", "created_at"])
+async def test_unrelated_expired_command_cannot_close_a_guard(
+    repository: SQLAlchemyRepository, conflict: str
+) -> None:
+    """Require the original admission for a pre-dispatch expiry.
+
+    Given: an undispatched expired order shares a guarded client id.
+    When: the original quantity or creation time differs.
+    Then: the absence of venue activity still leaves the guard unresolved.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    row = command_row("cid-1", "expired")
+    if conflict == "terms":
+        row["quantity"] = 2.0
+    else:
+        row["created_at"] = NOW - timedelta(seconds=1)
+    await seed_trade_command(repository, row)
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_reopened_guard_requires_matching_original_admission(
+    repository: SQLAlchemyRepository, missing: bool
+) -> None:
+    """An orphaned or altered generation cannot inherit release evidence.
+
+    Given: the stored second generation lacks a matching first generation.
+    When: a zero final would otherwise release the order.
+    Then: proof requires operator review.
+    """
+    store = OrderResolutionStore(repository)
+    if not missing:
+        await store.open_guard(guard_row())
+    async with repository.session() as session:
+        session.add(models.OrderResolutionGuard(**guard_row(quantity=2.0), generation=1))
+        await session.commit()
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    proof = await store.prove_and_release(key(generation=1), NOW)
+    assert proof.outcome == "ambiguous_evidence"
+
+
+async def test_reopened_guard_uses_original_time_and_canonical_wallet(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A delayed booking can still prove an order after a reopen.
+
+    Given: a CREATE with a compact wallet UUID and a canonical fill observation.
+    When: the fill is booked in a later generation.
+    Then: the matching venue id and original creation time support release.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    row = command_row("cid-1", "dispatched")
+    row["wallet_public_id"] = WALLET.replace("-", "").upper()
+    row["exchange_order_id"] = "A"
+    _, command_id = await seed_trade_command(repository, row)
+    guards = await store.list_open()
+    async with repository.session() as session:
+        await release_by_owner(session, guards, ("owner", "verified"), NOW)
+        await session.commit()
+    await add_event(
+        repository,
+        "fill_observed",
+        command_public_id=command_id,
+        exchange_order_id="A",
+        exec_id="E1",
+        fill_size=1.0,
+        cum_fill_size=1.0,
+        status="filled",
+    )
+    later = NOW + timedelta(seconds=1)
+    reopened = await store.reopen_after_late_fill(key(), later)
+    assert reopened is not None
+    await repository.upsert_checkpoint(
+        checkpoint_row(1), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+    )
+    assert (await store.prove_and_release(reopened, later)).released
+
+
+@pytest.mark.parametrize(("instrument", "side"), [("ETH-USD", "buy"), ("BTC-USD", "sell")])
+async def test_review_cannot_park_a_different_order(
+    repository: SQLAlchemyRepository, instrument: str, side: str
+) -> None:
+    """A conflicting observation must stop recovery before a misdirected hold.
+
+    Given: an existing BTC buy and a second observation sharing its client id.
+    When: the observation names a different instrument or side.
+    Then: recovery fails and no misleading review fact is written.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    row = guard_row()
+    row["instrument"] = instrument
+    row["side"] = side
+    row["wallet_public_id"] = WALLET.upper()
+    with pytest.raises(ValueError, match="review scope"):
+        await store.park_for_review(row, "unidentified", NOW)
+    assert [(guard.key, guard.hold_kind) for guard in await store.list_open()] == [(key(), None)]
