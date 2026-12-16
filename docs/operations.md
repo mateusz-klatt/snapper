@@ -432,7 +432,8 @@ execution subscriptions, or account channels in Snapper. To enable it:
 
 1. Seed or select a wallet credential row with `exchange='kraken'`,
     `credential_type='api_key_secret'`, and Kraken's WebSocket interface
-    permission.
+    permission. See the token endpoint in
+    [Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 2. Optionally set
     `kraken_equities_realtime_wallet_public_id` to pin a specific wallet —
     either `<wallet_public_id>` used verbatim, or `label:<wallet-label>`
@@ -1372,6 +1373,9 @@ At runtime, `ProcessLauncherService` spawns one instance per active
 Those instances load credentials through `CredentialResolver` and ignore
 commands for other wallets. Operators should start/stop the generated
 wallet instances, not the bare templates.
+
+When provisioning or rotating a live Kraken Spot wallet key, use the
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 
 ## Persistent process control across containers
 
