@@ -6,6 +6,7 @@ unique key rejects a second booking inside the checkpoint transaction.
 """
 
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
@@ -131,8 +132,10 @@ async def test_redelivered_fill_counts_once_and_retains_its_final(
             fill_size=size,
             cum_fill_size=1.0,
         )
+    execution = exec_id or trade_id
+    assert execution is not None
     await repository.upsert_checkpoint(
-        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+        checkpoint_row(), booked_fills=[booked_row("cid-1", execution, 1.0)]
     )
 
     proof = await store.prove_and_release(key(), NOW)
@@ -164,6 +167,77 @@ async def test_fill_aliases_and_cumulative_only_reports_preserve_the_delta(
     proof = await store.prove_and_release(key(), NOW)
 
     assert (proof.outcome, proof.venue_cum) == ("released", 1.0)
+
+
+@pytest.mark.parametrize(
+    ("keys", "first_size", "wrong_shard", "expected"),
+    [
+        (("T1", "E2"), 0.25, False, "released"),
+        (("E1", "T1"), 0.25, False, "booked_mismatch"),
+        (("E1", "unrelated"), 0.25, False, "booked_mismatch"),
+        (("E1", "E2"), 0.75, False, "booked_mismatch"),
+        (("E1", "E2"), 0.25, True, "booked_mismatch"),
+    ],
+)
+async def test_proof_requires_one_matching_receipt_per_identified_execution(
+    repository: SQLAlchemyRepository,
+    keys: tuple[str, str],
+    first_size: float,
+    wrong_shard: bool,
+    expected: str,
+) -> None:
+    """The right total cannot substitute for the right execution receipts.
+
+    Given: two distinct executions, one with both a native and a trade identifier,
+    When: two bookings total the terminal amount,
+    Then: each execution needs one receipt of its own size on its own shard.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await add_event(repository, "fill_observed", exec_id="E1", trade_id="T1", fill_size=0.25)
+    await add_event(repository, "fill_observed", exec_id="E2", fill_size=0.75)
+    await add_event(repository, "order_terminal", status="filled", cum_fill_size=1.0)
+    first = booked_row("cid-1", keys[0], first_size)
+    second = booked_row("cid-1", keys[1], 1.0 - first_size)
+    if wrong_shard:
+        second["shard_key"] = "other"
+    await repository.upsert_checkpoint(checkpoint_row(), booked_fills=[first, second])
+
+    proof = await store.prove_and_release(key(), NOW)
+
+    assert (proof.outcome, proof.venue_cum, proof.booked) == (expected, 1.0, 1.0)
+
+
+@pytest.mark.parametrize("conflict", ["fee", "fee_asset", "venue_timestamp"])
+async def test_proof_refuses_incompatible_execution_cost_or_time(
+    repository: SQLAlchemyRepository, conflict: str
+) -> None:
+    """A replay of a fill cannot change its fee or execution time.
+
+    Given: a single booked execution,
+    When: a redelivery changes one known economic field,
+    Then: no release follows from the matching terminal amount.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for repeated in (False, True):
+        await add_event(
+            repository,
+            "fill_observed",
+            exec_id="E1",
+            fill_size=1.0,
+            fee=0.2 if repeated and conflict == "fee" else 0.1,
+            fee_asset="BTC" if repeated and conflict == "fee_asset" else "USD",
+            venue_timestamp=(
+                NOW + timedelta(seconds=1) if repeated and conflict == "venue_timestamp" else NOW
+            ),
+        )
+    await add_event(repository, "order_terminal", status="filled", cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 1.0)]
+    )
+
+    assert (await store.prove_and_release(key(), NOW)).outcome == "ambiguous_evidence"
 
 
 @pytest.mark.parametrize("identifier", [None, ""])

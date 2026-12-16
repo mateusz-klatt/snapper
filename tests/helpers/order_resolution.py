@@ -108,7 +108,7 @@ async def add_event(
     repository: SQLAlchemyRepository,
     event_type: str,
     cid: str = "cid-1",
-    **values: float | str | None,
+    **values: datetime | float | str | None,
 ) -> None:
     """Record one durable venue event as the executor would."""
     async with repository.session() as session:

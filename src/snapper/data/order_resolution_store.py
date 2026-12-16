@@ -34,7 +34,6 @@ from uuid import UUID
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
 from sqlalchemy import exists
-from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,6 +123,25 @@ class OpenGuard:
 
 
 @dataclass(frozen=True, slots=True)
+class _Execution:
+    """The aliases, shard and known delta of a distinct venue execution."""
+
+    aliases: frozenset[str]
+    shard_key: str
+    delta: float
+
+    def has_receipt(self, receipts: dict[str, OrderBookedFill]) -> bool:
+        """Check that exactly one alias was booked on the expected shard."""
+        keys = self.aliases.intersection(receipts)
+        if len(keys) != 1:
+            return False
+        booking = receipts[next(iter(keys))]
+        return booking.shard_key == self.shard_key and (
+            self.delta == 0.0 or quantities_match(booking.quantity, self.delta)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class VenueEvidence:
     """The executor's durable evidence for one order, reduced to what proof needs."""
 
@@ -133,6 +151,7 @@ class VenueEvidence:
     never_dispatched: bool
     terminal_cums: tuple[float, ...] = ()
     conflicting: bool = False
+    executions: tuple[_Execution, ...] = ()
 
     def matches_finals(self, quantity: float) -> bool:
         """Check the quantity directly against every reported final cumulative.
@@ -284,17 +303,23 @@ async def booked_quantity(session: AsyncSession, key: GuardKey) -> float:
     return total
 
 
-async def _booked_summary(session: AsyncSession, key: GuardKey) -> tuple[float, bool]:
-    """Check the minimum as well as the sum so negative bookings cannot net out."""
-    result = await session.execute(
-        select(func.sum(OrderBookedFill.quantity), func.min(OrderBookedFill.quantity)).where(
+async def _booked_summary(
+    session: AsyncSession, key: GuardKey, executions: tuple[_Execution, ...] = ()
+) -> tuple[float, bool]:
+    """Match identified fills to receipts before comparing the whole order's totals."""
+    rows = await session.scalars(
+        select(OrderBookedFill).where(
             OrderBookedFill.wallet_public_id == key.wallet_public_id,
             OrderBookedFill.exchange == key.exchange,
             OrderBookedFill.client_order_id == key.client_order_id,
         )
     )
-    total, minimum = result.one()
-    return float(total or 0.0), _valid_quantity(float(minimum or 0.0))
+    receipts = {row.exec_key: row for row in rows}
+    quantities = [row.quantity for row in receipts.values()]
+    valid = all(_valid_quantity(q) for q in quantities) and all(
+        execution.has_receipt(receipts) for execution in executions if execution.aliases
+    )
+    return sum(quantities, 0.0), valid
 
 
 async def current_creates(session: AsyncSession, key: GuardKey) -> list[TradeCommand]:
@@ -494,6 +519,9 @@ def _fill_delta(rows: list[VenueEvent]) -> float | None:
         or len({row.instrument for row in rows}) > 1
         or len({row.side for row in rows if row.side}) > 1
         or len({row.fill_price for row in rows if row.fill_price is not None}) > 1
+        or len({row.fee for row in rows if row.fee is not None}) > 1
+        or len({row.fee_asset for row in rows if row.fee_asset}) > 1
+        or len({row.venue_timestamp for row in rows if row.venue_timestamp is not None}) > 1
     ):
         return None
     delta = next(iter(sizes), 0.0)
@@ -503,8 +531,8 @@ def _fill_delta(rows: list[VenueEvent]) -> float | None:
     return delta
 
 
-def _sum_fill_deltas(fills: list[VenueEvent]) -> float | None:
-    """Count each stable venue identity once, retaining every unidentified fill.
+def _distinct_executions(fills: list[VenueEvent]) -> tuple[_Execution, ...] | None:
+    """Group each stable venue identity once, retaining every unidentified fill.
 
     As in TradeService replay, either exec_id or trade_id identifies a fill.
     A later alias cannot merge two already independent executions. Price and
@@ -525,13 +553,14 @@ def _sum_fill_deltas(fills: list[VenueEvent]) -> float | None:
                 return None
         group.append(row)
 
-    total = 0.0
+    executions: list[_Execution] = []
     for group in groups:
         delta = _fill_delta(group)
         if delta is None:
             return None
-        total += delta
-    return total
+        aliases = frozenset(key for row in group for key in (row.exec_id, row.trade_id) if key)
+        executions.append(_Execution(aliases, group[0].shard_key, delta))
+    return tuple(executions)
 
 
 async def read_venue_evidence(
@@ -566,7 +595,8 @@ async def read_venue_evidence(
         return VenueEvidence(types, 0.0, False, False, conflicting=True)
     fills = [row for row in rows if row.event_type == "fill_observed"]
     highest = max((float(row.cum_fill_size or 0.0) for row in rows), default=0.0)
-    summed = _sum_fill_deltas(fills)
+    executions = _distinct_executions(fills)
+    summed = sum(execution.delta for execution in executions or ())
     filled_rows = [row for row in fills if str(row.status or "").lower() == "filled"]
     terminal_rows = [row for row in rows if row.event_type == "order_terminal"] + filled_rows
     terminal_cums = tuple(
@@ -575,15 +605,16 @@ async def read_venue_evidence(
     never_dispatched = not rows and await _never_reached_venue(session, key, refused_before_send)
     return VenueEvidence(
         types,
-        max(highest, summed or 0.0),
+        max(highest, summed),
         bool(filled_rows),
         never_dispatched,
         terminal_cums,
-        summed is None
+        executions is None
         or (
             (bool(rows) or never_dispatched)
             and await _conflicting_history(session, key, rows, types)
         ),
+        executions or (),
     )
 
 
@@ -1291,7 +1322,7 @@ class OrderResolutionStore:
         if RELEASED in facts:
             return ResolutionProof("already_released")
         evidence = await read_venue_evidence(session, key, refused_before_send=REFUSED in facts)
-        booked, valid = await _booked_summary(session, key)
+        booked, valid = await _booked_summary(session, key, evidence.executions)
         if HOLD in facts:
             return ResolutionProof("held", evidence.venue_cum, booked)
         refusal = assess_evidence(evidence)
