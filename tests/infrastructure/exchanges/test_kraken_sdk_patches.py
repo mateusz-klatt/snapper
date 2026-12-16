@@ -3452,6 +3452,89 @@ class TestKrakenResubscribePacing:
         sent = [call.kwargs["params"] for call in fake.client.subscribe.await_args_list]
         assert sent == [subs[1], subs[0]]
 
+    def test_recover_withdraws_liveness_before_the_socket_is_ready(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The broken connection's subscriptions are named before the replay waits.
+
+        Given: A connector whose publisher accepts the broken connection's subscriptions,
+        When: the patched _recover_subscriptions starts waiting for the socket,
+        Then: the publisher has already received the full cached snapshot.
+        """
+        subs: list[Any] = [
+            {"channel": "trade", "symbol": ["A"]},
+            {"channel": "ticker", "symbol": ["B"]},
+        ]
+        fake = self._connector(subs)
+        publisher = MagicMock(spec=["_await_subscription_replay"])
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        seen: list[int] = []
+
+        class _ReadyEvent(asyncio.Event):
+            """Record how often the publisher was told before the wait."""
+
+            async def wait(self) -> Literal[True]:
+                """Count the hook calls made so far, then wait as usual."""
+                seen.append(publisher._await_subscription_replay.call_count)
+                return await super().wait()
+
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+
+        async def runner() -> None:
+            """Let the socket become ready once the replay has started waiting."""
+            event = _ReadyEvent()
+            replay = asyncio.create_task(_patched_recover_subscriptions(fake, event))
+            await real_sleep(0)
+            event.set()
+            await replay
+
+        asyncio.run(runner())
+        assert seen == [1]
+        publisher._await_subscription_replay.assert_called_once_with(subs)
+        assert len(fake.client.subscribe.await_args_list) == 2
+
+    def test_recover_of_an_authenticated_connector_names_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An authenticated connector carries no market-data streams to withdraw.
+
+        Given: An authenticated connector registered to a publisher,
+        When: the patched _recover_subscriptions runs,
+        Then: the publisher's await hook is not called and the replay still runs.
+        """
+        subs: list[Any] = [{"channel": "executions"}]
+        fake = self._connector(subs)
+        fake.is_auth = True
+        publisher = MagicMock(spec=["_await_subscription_replay"])
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+        event = asyncio.Event()
+        event.set()
+        asyncio.run(_patched_recover_subscriptions(fake, event))
+        publisher._await_subscription_replay.assert_not_called()
+        assert len(fake.client.subscribe.await_args_list) == 1
+
+    def test_recover_goes_on_when_the_await_hook_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failing liveness hook never stops the replay.
+
+        Given: A connector whose publisher's await hook raises,
+        When: the patched _recover_subscriptions runs,
+        Then: every subscription is still re-sent.
+        """
+        subs: list[Any] = [{"channel": "trade", "symbol": ["A"]}]
+        fake = self._connector(subs)
+        publisher = MagicMock(spec=["_await_subscription_replay"])
+        publisher._await_subscription_replay.side_effect = RuntimeError("tracker")
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+        event = asyncio.Event()
+        event.set()
+        asyncio.run(_patched_recover_subscriptions(fake, event))
+        assert [call.kwargs["params"] for call in fake.client.subscribe.await_args_list] == subs
+
     def test_recover_keeps_cache_order_for_a_publisher_without_priorities(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

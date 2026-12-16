@@ -1161,3 +1161,43 @@ class TestConflictDiagnostics:
                 complete=True,
             ),
         ]
+
+
+def test_forgetting_a_symbol_withholds_its_first_minute_again() -> None:
+    """An interrupted stream's first minute back is withheld like a cold start.
+
+    Given: A live builder that has emitted BTC-USD's second observed minute,
+    When: The symbol's history is forgotten and trades arrive in two later minutes,
+    Then: The first of those minutes is withheld and the second is emitted.
+    """
+    builder = TradeCandleBuilder()
+    base = datetime(2026, 12, 16, 11, 0, 30, tzinfo=UTC)
+    for minute in (0, 1, 2):
+        builder.update(_trade("BTC-USD", 100.0, 1.0, base + timedelta(minutes=minute)))
+    before = [
+        bar.interval_begin.minute for bar in builder.pop_completed(base + timedelta(minutes=3))
+    ]
+    builder.forget_symbol_history("BTC-USD")
+    for minute in (5, 6, 7):
+        builder.update(_trade("BTC-USD", 100.0, 1.0, base + timedelta(minutes=minute)))
+    after = [
+        bar.interval_begin.minute for bar in builder.pop_completed(base + timedelta(minutes=8))
+    ]
+    assert before == [1, 2]
+    assert after == [6, 7]
+
+
+def test_forgetting_a_symbol_drops_its_open_minute() -> None:
+    """The minute open when a stream broke is not emitted without its later trades.
+
+    Given: A live builder holding an open 11:03 minute for BTC-USD and one for ETH-USD,
+    When: BTC-USD's history is forgotten and the minute closes,
+    Then: Only ETH-USD's 11:03 minute is emitted.
+    """
+    builder = _builder()
+    minute = datetime(2026, 12, 16, 11, 3, 10, tzinfo=UTC)
+    builder.update(_trade("BTC-USD", 100.0, 1.0, minute))
+    builder.update(_trade("ETH-USD", 10.0, 1.0, minute))
+    builder.forget_symbol_history("BTC-USD")
+    bars = builder.pop_completed(minute + timedelta(minutes=1))
+    assert [bar.symbol for bar in bars] == ["ETH-USD"]

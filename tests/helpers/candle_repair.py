@@ -43,6 +43,9 @@ BTC = "00000000-0000-4000-8000-000000000c02"
 ETH = "00000000-0000-4000-8000-000000000c03"
 """Instrument public IDs of the seeded symbols."""
 
+CATALOG_SESSION = "00000000-0000-4000-8000-000000000c00"
+"""Session ID of every seeded catalog row, a UUID so PostgreSQL accepts it."""
+
 CODE_REVISION = {"snapper/application/updaters/historical/candle_repair.py": "0" * 64}
 """A fixed code revision for contexts that do not hash the installed source."""
 
@@ -65,7 +68,7 @@ async def seed_instrument(
         channel: Alias channel.
     """
     symbol_id = instrument_id[:-4] + "5" + instrument_id[-3:]
-    common = {"timestamp": CATALOG_TIME, "session_id": "seed", "sequence_id": 1}
+    common = {"timestamp": CATALOG_TIME, "session_id": CATALOG_SESSION, "sequence_id": 1}
     base, quote = native_symbol.split("-")
     async with repository.session() as session:
         session.add(
