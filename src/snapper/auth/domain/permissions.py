@@ -67,6 +67,8 @@ class Permission(StrEnum):
     READ_NOTIFICATIONS = "read:notifications"
     MANAGE_NOTIFICATION_DEVICES = "manage:notification_devices"
     MANAGE_PAIRED_EXECUTION = "manage:paired_execution"
+    STOP_LIVE_TRADING = "stop:live_trading"
+    RESET_LIVE_HALT = "reset:live_halt"
 
 
 RESOURCE_PERMISSIONS: dict[str, frozenset[Permission]] = {
@@ -104,6 +106,15 @@ RESOURCE_PERMISSIONS: dict[str, frozenset[Permission]] = {
 Each frozenset uses any-of semantics. An empty requirement exposes an
 authenticated-only resource, while a non-empty requirement exposes the
 resource when at least one listed permission is effective for the token.
+"""
+
+
+HUMAN_OWNER_PERMISSIONS: frozenset[Permission] = frozenset({Permission.RESET_LIVE_HALT})
+"""Capabilities that only a human owner role may hold.
+
+No AI, delegate or service principal may ever receive one, through a role or
+through an OAuth scope. ``tests/auth/domain/test_auth_permissions.py`` enforces
+the rule for every role and scope in the catalog.
 """
 
 
@@ -293,9 +304,15 @@ _PERMISSION_SCOPE_V4_ADDITIONS: frozenset[Permission] = frozenset(
         Permission.READ_ALL_SCOPES,
         Permission.READ_POSITION_CYCLES,
         Permission.INITIALIZE_PNL_ANCHORS,
+        Permission.STOP_LIVE_TRADING,
+        Permission.RESET_LIVE_HALT,
     }
 )
-"""Capabilities introduced with global read-only administration."""
+"""Capabilities introduced with global read-only administration and the live halt.
+
+A version-two grant cannot name them, so they are set aside when such a grant
+is compared with its old full role.
+"""
 
 
 _PRE_V4_AUTHENTICATED_PERMISSIONS: dict[UserRole, frozenset[Permission]] = {

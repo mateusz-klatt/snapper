@@ -21,6 +21,7 @@ from typing import Literal
 from typing import Never
 from typing import cast
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 from sqlalchemy import create_engine
@@ -39,6 +40,7 @@ from snapper.application.portfolio.fx_conversion_shadow import reset_fx_shadow_p
 from snapper.application.portfolio.fx_rates import convert_amount
 from snapper.application.portfolio.fx_rates import currency_pair_key
 from snapper.application.portfolio.pnl_anchor_identity import portfolio_pnl_anchor_public_id
+from snapper.application.portfolio.pnl_snapshotter_checkpoint import checkpoint_anchor_identity
 from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReasonEntry
 from snapper.application.portfolio.pnl_timeline import PnlTimelinePoint
 from snapper.application.portfolio.pnl_timeline import PnlTimelineResult
@@ -48,6 +50,7 @@ from snapper.application.portfolio.pnl_timeline import TimelineWindow
 from snapper.application.portfolio.pnl_timeline import build_pnl_timeline
 from snapper.application.portfolio.pnl_timeline_service import _UNSAMPLED_EQUITY_COVERAGE
 from snapper.application.portfolio.pnl_timeline_service import PNL_ANCHOR_CALC_VERSION
+from snapper.application.portfolio.pnl_timeline_service import PNL_CARRIED_ANCHOR_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PNL_SAMPLE_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_CALC_VERSION
 from snapper.application.portfolio.pnl_timeline_service import PNL_TIMELINE_MARK_SOURCE
@@ -305,22 +308,90 @@ def _test_anchor_annulment(
 def _one_pool_anchor() -> PortfolioPnlAnchorRow:
     """Build one valid non-flat anchor for persisted-payload poison tests."""
     row = _empty_anchor(_W1, "live", "USD", point_time=_m(1))
+    return _anchor_with_pool(row, _I1, "shard-a", {})
+
+
+def _anchor_with_pool(
+    row: PortfolioPnlAnchorRow,
+    instrument: str,
+    shard: str,
+    audit: dict[str, object],
+) -> PortfolioPnlAnchorRow:
+    """Populate an anchor fixture with one non-flat opening shard."""
     row["unrealized_pnl"] = 10.0
     row["opening_basket_json"] = _canonical_test_json(
         {
             "schema_version": 3,
-            "pools": [_test_anchor_pool()],
+            "pools": [_test_anchor_pool(instrument_public_id=instrument, shard_key=shard) | audit],
             "annulments": [],
-            "native_basket": {_I1: 1.0},
+            "native_basket": {instrument: 1.0},
         }
     )
     row["contributions_json"] = _canonical_test_json(
         {
             "schema_version": 3,
-            "pools": [_test_anchor_contribution()],
+            "pools": [_test_anchor_contribution(instrument_public_id=instrument, shard_key=shard)],
         }
     )
     return row
+
+
+@pytest.mark.parametrize(
+    "audit",
+    [
+        {},
+        {"t0_mark_source_minute": "2026-07-20T10:00:00Z"},
+        {"t0_mark_source_minute": "2026-07-20T10:01:00Z"},
+    ],
+)
+def test_carried_anchor_reader_accepts_optional_source(audit: dict[str, object]) -> None:
+    """Rebase on the frozen mark for each supported source minute shape.
+
+    Given: A carried-version row with an absent, earlier, or equal source minute.
+    When: The reader validates the persisted opening audit.
+    Then: The stored price seeds the opening basis and the mark at t0.
+    """
+    row = _anchor_with_pool(_empty_anchor(_W1, "live", "USD", _m(1)), _I1, "shard-a", audit)
+    row["calc_version"] = PNL_CARRIED_ANCHOR_CALC_VERSION
+    parsed = _parse_anchor(row)
+    assert parsed.opening.pools[0].entry_price == 110.0
+    assert parsed.marks == {(_I1, _m(1)): 110.0}
+
+
+@pytest.mark.parametrize(
+    ("version", "source", "message"),
+    [
+        ("5A.13", "2026-07-20T10:00:00Z", "payload validation failed"),
+        ("5A.14-carry", None, "payload JSON is not canonical"),
+        ("5A.14-carry", 1784541600, "payload validation failed"),
+        ("5A.14-carry", "2026-07-20T10:00:00+00:00", "payload JSON is not canonical"),
+        ("5A.14-carry", "2026-07-20T10:00:00", "UTC minute"),
+        ("5A.14-carry", "2026-07-20T11:00:00+01:00", "UTC minute"),
+        ("5A.14-carry", "2026-07-20T10:00:01Z", "UTC minute"),
+        ("5A.14-carry", "2026-07-20T10:00:00.000001Z", "UTC minute"),
+        ("5A.14-carry", "2026-07-20T10:02:00Z", "UTC minute"),
+    ],
+)
+def test_carried_anchor_reader_rejects_bad_source(
+    version: str,
+    source: object,
+    message: str,
+) -> None:
+    """Keep the legacy audit closed and enforce the carried timestamp contract.
+
+    Given: A legacy row with a carry field or a carried row with invalid evidence.
+    When: The reader validates the persisted opening audit.
+    Then: It refuses the row with the corresponding evidence error.
+    """
+    row = _anchor_with_pool(
+        _empty_anchor(_W1, "live", "USD", _m(1)),
+        _I1,
+        "shard-a",
+        {"t0_mark_source_minute": source},
+    )
+    row["calc_version"] = version
+    with pytest.raises(PnlAnchorEvidenceError, match=message):
+        _parse_anchor(row)
 
 
 def _reason_rows(point: PnlTimelinePoint) -> list[tuple[str, str, str, str | None]]:
@@ -5109,8 +5180,16 @@ class TestDurableActivationAnchor:
         assert len(repo.anchor_record_calls) == 1
         assert all(call[0] == _W1 for call in repo.anchor_calls)
 
-    async def test_creates_canonical_rebased_anchor_and_reuses_it(self) -> None:
-        """A surviving shard retains raw audit while its public t0 is zero."""
+    async def test_creates_canonical_rebased_anchor_and_reuses_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pin the exact writer's canonical row bytes to master at 3fe18490.
+
+        Given: A non-flat position, an exact opening mark, and fixed provenance.
+        When: The writer mints the anchor and a later call asks for the same scope.
+        Then: The canonical bytes match master and the later call reuses the anchor.
+        """
+        monkeypatch.setattr(pnl_timeline_service, "uuid7", lambda: UUID(_ANCHOR_SESSION))
         repo = FakeRepo(
             executions=[
                 _exec_row(
@@ -5138,6 +5217,10 @@ class TestDurableActivationAnchor:
             _m(2),
         )
         parsed = _parse_anchor(row)
+        assert row["calc_version"] == "5A.13"
+        assert checkpoint_anchor_identity(row)[1] == (
+            "034e9b87cf9a7dfbb5afc1a2094b2a3c29625701b223e959f176dc405fba4960"
+        )
         assert row["unrealized_pnl"] == 20.0
         assert row["watermarks_json"] == '{"kraken":1}'
         assert len(parsed.opening.pools) == 1

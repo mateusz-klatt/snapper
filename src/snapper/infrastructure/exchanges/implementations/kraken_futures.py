@@ -2524,6 +2524,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             filled=filled,
             remaining=qty - filled,
             timestamp=datetime.now(UTC).timestamp(),
+            reduce_only=data.get("reduceOnly") is True,
         )
 
     def subscribe_ticks(self, symbols: list[str]) -> AsyncIterator[TickerUpdate]:

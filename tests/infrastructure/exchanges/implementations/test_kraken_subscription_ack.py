@@ -872,3 +872,27 @@ async def test_a_routed_trade_update_whose_data_is_not_a_list_ends_every_stream(
         await client._handle_channel_data({"channel": "trade", "type": "update", "data": data})
     snapshot = client._health_tracker.snapshot()
     assert all(entry.awaiting_replay for entry in snapshot.values())
+
+
+def test_fast_trade_dark_recovery_maps_known_symbols_and_skips_unknown() -> None:
+    """Native symbols become wire names for early trade recovery; unknown ones are skipped.
+
+    Given: A Spot client and one known and one unknown native symbol,
+    When: Early trade dark recovery is set for both,
+    Then: The tracker lists only the known symbol's wire name for the trade channel.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    known = {"BTC-EUR": "BTC/EUR"}
+
+    def to_wire(native: str) -> str:
+        """Map the test's known symbol and reject any other."""
+        if native not in known:
+            raise ValueError(native)
+        return known[native]
+
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.native_to_kraken_websocket",
+        to_wire,
+    ):
+        client.set_fast_trade_dark_recovery(frozenset({"BTC-EUR", "NOPE-EUR"}))
+    assert client._health_tracker._fast_dark_symbols == {"trade": frozenset({"BTC/EUR"})}

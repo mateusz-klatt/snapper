@@ -979,6 +979,8 @@ async def _prepare_manual_order(
         idempotency_key=order.idempotency_key,
         execution_exchange=execution_exchange,
         round_to_lot=True,
+        leverage=order.leverage,
+        reduce_only=order.reduce_only,
         ai_review_public_id=order.ai_review_public_id,
     )
     plan_row: ExecutionPlanInsertRow = {

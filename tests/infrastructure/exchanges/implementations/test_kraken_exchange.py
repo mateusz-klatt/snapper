@@ -10108,7 +10108,12 @@ class TestResolveCcxtOrderType:
         Then: the snapshot type is STOP_LOSS_LIMIT, not LIMIT — fetched
             protective stops stay distinguishable on adoption paths.
         """
+        assert kraken_client._convert_ccxt_order(self._ccxt_order(reduceOnly=True)).reduce_only
+        assert kraken_client._convert_ccxt_order(
+            self._ccxt_order(info={"reduce_only": True})
+        ).reduce_only
         snapshot = kraken_client._convert_ccxt_order(self._ccxt_order())
+        assert not snapshot.reduce_only
         assert snapshot.type is ExchangeOrderTypeEnum.STOP_LOSS_LIMIT
         market_collapsed = self._ccxt_order(
             type="market",

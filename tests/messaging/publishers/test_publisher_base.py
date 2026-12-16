@@ -4342,6 +4342,7 @@ class TestFeedPublisherCoverage:
         mock_context_class.return_value = mock_context
         mock_exchange_client = AsyncMock()
         mock_exchange_client.start_health_loop = MagicMock()
+        mock_exchange_client.set_fast_trade_dark_recovery = MagicMock()
         mock_exchange_client_class.return_value = mock_exchange_client
         mock_repo = MagicMock()
         mock_repo.get_latest_candle_ids = AsyncMock(return_value={})

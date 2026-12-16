@@ -818,7 +818,12 @@ class _EngineStub:
         """Allow the routing test to reach the order boundary."""
 
     def prepare_desired_units(
-        self, desired_units: float, price: float, policy: LiveStrategyOrderPolicy
+        self,
+        desired_units: float,
+        price: float,
+        policy: LiveStrategyOrderPolicy,
+        *,
+        max_close_base_qty: Decimal | None = None,
     ) -> PreparedStrategyOrder:
         """Provide a prepared intent for the forwarding assertions."""
         return PreparedStrategyOrder("buy", abs(desired_units), False, 0.0, None, 0.0)

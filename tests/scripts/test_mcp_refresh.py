@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import call
@@ -14,6 +15,18 @@ from scripts.mcp_refresh import install_dependencies_npm
 from scripts.mcp_refresh import main
 from scripts.mcp_refresh import refresh_mcp
 from scripts.mcp_refresh import upgrade_dependencies_npm
+from scripts.release_age import MIN_RELEASE_AGE_DAYS
+
+
+@pytest.fixture(autouse=True)
+def _mature_ncu() -> Iterator[None]:
+    """Resolve npm-check-updates to a fixed mature version in every test.
+
+    Yields:
+        Nothing; the patch is active for the test's duration.
+    """
+    with patch("scripts.mcp_refresh.mature_npm_version", return_value="23.1.1"):
+        yield
 
 
 class TestUpgradeDependenciesNpm:
@@ -42,7 +55,8 @@ class TestUpgradeDependenciesNpm:
 
         Given: A directory with package.json,
         When: upgrade_dependencies_npm is called,
-        Then: ``npx --yes npm-check-updates -u --reject <protected>`` runs in cwd.
+        Then: ``npx --yes npm-check-updates -u --cooldown <days> --reject <protected>``
+            runs in cwd.
         """
         package_json = tmp_path / "package.json"
         package_json.write_text("{}")
@@ -56,8 +70,10 @@ class TestUpgradeDependenciesNpm:
                 [
                     "npx",
                     "--yes",
-                    "npm-check-updates",
+                    "npm-check-updates@23.1.1",
                     "-u",
+                    "--cooldown",
+                    str(MIN_RELEASE_AGE_DAYS),
                     "--reject",
                     ",".join(PROTECTED_DEPENDENCIES),
                 ],
@@ -94,8 +110,10 @@ class TestUpgradeDependenciesNpm:
             [
                 "npx",
                 "--yes",
-                "npm-check-updates",
+                "npm-check-updates@23.1.1",
                 "-u",
+                "--cooldown",
+                str(MIN_RELEASE_AGE_DAYS),
                 "--reject",
                 ",".join(PROTECTED_DEPENDENCIES),
             ],
@@ -143,12 +161,17 @@ class TestInstallDependenciesNpm:
         When: install_dependencies_npm is called with that directory,
         Then: ``npm install`` is executed with cwd set to the target and check=True.
         """
-        with patch("scripts.mcp_refresh.run_cmd") as mock_run:
+        with (
+            patch("scripts.mcp_refresh.run_cmd") as mock_run,
+            patch("scripts.mcp_refresh.npm_before", return_value="2026-12-14T08:00:00Z"),
+        ):
             mock_run.return_value = subprocess.CompletedProcess([], 0)
 
             install_dependencies_npm(tmp_path)
 
-            mock_run.assert_called_once_with(["npm", "install"], cwd=tmp_path, check=True)
+            mock_run.assert_called_once_with(
+                ["npm", "install", "--before=2026-12-14T08:00:00Z"], cwd=tmp_path, check=True
+            )
             captured = capsys.readouterr()
             assert "Installing snapper-mcp dependencies" in captured.out
             assert "snapper-mcp dependencies refreshed" in captured.out
@@ -194,7 +217,10 @@ class TestRefreshMcp:
         node_modules = mcp_dir / "node_modules"
         node_modules.mkdir()
 
-        with patch("scripts.mcp_refresh.run_cmd") as mock_run:
+        with (
+            patch("scripts.mcp_refresh.run_cmd") as mock_run,
+            patch("scripts.mcp_refresh.npm_before", return_value="2026-12-14T08:00:00Z"),
+        ):
             mock_run.return_value = subprocess.CompletedProcess([], 0)
 
             refresh_mcp(tmp_path)
@@ -206,15 +232,17 @@ class TestRefreshMcp:
                     [
                         "npx",
                         "--yes",
-                        "npm-check-updates",
+                        "npm-check-updates@23.1.1",
                         "-u",
+                        "--cooldown",
+                        str(MIN_RELEASE_AGE_DAYS),
                         "--reject",
                         ",".join(PROTECTED_DEPENDENCIES),
                     ],
                     cwd=mcp_dir,
                     check=True,
                 ),
-                call(["npm", "install"], cwd=mcp_dir, check=True),
+                call(["npm", "install", "--before=2026-12-14T08:00:00Z"], cwd=mcp_dir, check=True),
             ]
 
     def test_refresh_with_default_root(self) -> None:
@@ -246,3 +274,25 @@ class TestMain:
             result = main()
 
         assert result == 0
+
+
+class TestMatureNcu:
+    """Cover running a mature npm-check-updates instead of whatever npx finds."""
+
+    def test_skips_the_upgrade_without_a_mature_ncu(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Verify the upgrade is skipped when no npm-check-updates release is old enough.
+
+        Given: A package.json and no npm-check-updates release npm can date,
+        When: upgrade_dependencies_npm is called,
+        Then: npx is never run and the skip is printed.
+        """
+        (tmp_path / "package.json").write_text("{}")
+        with (
+            patch("scripts.mcp_refresh.mature_npm_version", return_value=None),
+            patch("scripts.mcp_refresh.run_cmd") as mock_run,
+        ):
+            upgrade_dependencies_npm(tmp_path)
+        mock_run.assert_not_called()
+        assert "no npm-check-updates release" in capsys.readouterr().out
