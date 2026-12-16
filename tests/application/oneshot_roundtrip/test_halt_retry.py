@@ -11,6 +11,7 @@ from uuid import uuid7
 import pytest
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
@@ -20,6 +21,7 @@ from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade import live_halt_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_halt import LiveHaltActor
@@ -48,6 +50,7 @@ from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Fill
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
@@ -197,6 +200,76 @@ async def _cancel_sibling(repo: SQLAlchemyRepository, client_id: str) -> None:
                 )
             )
         await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("side", "expected_phase", "expected_reason"),
+    [
+        ("buy", "done", LIVE_HALT_STATE_UNAVAILABLE),
+        ("sell", "buy_filled", None),
+    ],
+)
+async def test_oneshot_latch_timeout_recovers_the_exact_claim_after_connection_loss(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    expected_phase: str,
+    expected_reason: str | None,
+) -> None:
+    """Record the halt refusal after an interrupted read invalidates its transaction.
+
+    Given: The one-shot journal owns a buy or sell signal with no command for that leg.
+    When: The latch read times out after invalidating the borrowed SQLite connection.
+    Then: The buy records the exact incident and the sell can claim a fresh signal.
+    """
+    now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    selling = side == "sell"
+    if selling:
+        await _prove_buy(repo)
+    claim = await advance_oneshot(repo, request(Poll(now=now)))
+    assert claim.envelope is not None
+    attempt = admission(
+        claim.envelope.public_id,
+        Admit(
+            now=now,
+            command_side=side,
+            strength=claim.envelope.strength,
+            position=float(QUANTITY) if selling else 0.0,
+        ),
+    )
+
+    async def interrupted_read(session: AsyncSession) -> None:
+        """Invalidate an in-flight database transaction before returning a timeout."""
+        connection = await session.connection()
+        await connection.invalidate()
+        raise TimeoutError("interrupted latch read")
+
+    read = AsyncMock(side_effect=interrupted_read)
+    with monkeypatch.context() as fault:
+        fault.setattr(live_halt_admission, "read_live_halt", read)
+        result = await admit_oneshot(repo, attempt)
+
+    read.assert_awaited_once()
+    assert result.handled and result.command_public_id is None
+    row = await journal(repo)
+    assert row is not None
+    assert row.phase == expected_phase
+    assert row.incident_reason == expected_reason
+    assert row.outcome == (None if selling else "incident")
+    assert row.sell_signal_public_id is None
+    assert row.sell_command_public_id is None
+    async with repo.session() as session:
+        sides = (
+            await session.scalars(
+                select(TradeCommand.side).where(TradeCommand.known_to == KNOWN_TO_MAX)
+            )
+        ).all()
+    assert sides == (["buy"] if selling else [])
+    if selling:
+        retried = await advance_oneshot(repo, request(Poll(now=now)))
+        assert retried.envelope is not None and retried.phase == "sell_sent"
+        assert retried.envelope.public_id != claim.envelope.public_id
 
 
 @pytest.mark.asyncio

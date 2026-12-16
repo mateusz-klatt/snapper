@@ -77,6 +77,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -1335,6 +1336,10 @@ async def _insert_admitted_command(
             session,
         )
     except LiveSubmitRefusalError as exc:
+        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and isinstance(
+            exc.__cause__, (TimeoutError, SQLAlchemyError)
+        ):
+            return await _recover_interrupted_halt_refusal(repository, session, request)
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
@@ -1386,6 +1391,40 @@ async def _insert_admitted_command(
     row.updated_at = request.now
     await _commit_session(session)
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
+
+
+async def _recover_interrupted_halt_refusal(
+    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest
+) -> AdmissionResult:
+    """Release the interrupted transaction before refusing the exact signal.
+
+    A cancelled or failed database read can invalidate the connection while
+    the session still holds its transaction. The new transaction only updates
+    the journal if the original signal still owns an unclaimed leg.
+
+    Args:
+        repository: Repository that owns the journal.
+        session: Admission transaction that was interrupted.
+        request: Original routed signal and shard scope.
+
+    Returns:
+        The handled result without a command.
+    """
+    await session.rollback()
+    await refuse_oneshot_signal(
+        repository,
+        SignalRefusal(
+            strategy_name=request.strategy_name,
+            signal_public_id=request.signal_public_id,
+            wallet_public_id=request.wallet_public_id,
+            exchange=request.exchange,
+            instrument=request.instrument,
+            shard_key=request.shard_key,
+            reason=LIVE_HALT_STATE_UNAVAILABLE,
+            ownership=request.ownership,
+        ),
+    )
+    return _HANDLED
 
 
 async def _refuse_admitted_leg(
