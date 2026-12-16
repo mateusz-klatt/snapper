@@ -1,0 +1,231 @@
+"""Venue-side enforcement of the live halt latch, run by each live executor.
+
+The cancel sweep works from durable order commands. This guard works from the
+venue's own list of open orders, so it also reaches an order that no working
+command describes: a direct operator probe, an order whose command already
+ended, or an order placed outside Snapper. It only ever cancels.
+
+It also settles cancels with an unknown outcome. A sweep cancel that was sent
+long ago while the venue still lists its order as open did not work, so the
+guard records the failure and the sweep retries it.
+"""
+
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from typing import Final
+
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.trade.cancel_target import CancelHydrationStamp
+from snapper.application.trade.cancel_target import hydrate_awaiting_target_cancel
+from snapper.application.trade.live_halt import HaltWrite
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltState
+from snapper.application.trade.live_halt import audit_live_halt
+from snapper.application.trade.live_halt import read_live_halt
+from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.core.json_types import JsonObject
+from snapper.core.types import OrderExchange
+from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.live_halt_store import inventory_command
+from snapper.data.live_halt_store import latch_cancel_commands
+from snapper.data.models import Control
+from snapper.data.models import TradeCommand
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.base import ExchangeClientBase
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+UNKNOWN_CANCEL_AGE: Final[timedelta] = timedelta(seconds=90)
+"""Age after which a sent cancel is judged against the venue's open orders."""
+
+_GUARD: Final[LiveHaltActor] = LiveHaltActor("system", "live halt venue guard", "system")
+_SENT_CANCEL_STATUSES: Final[frozenset[str]] = frozenset(
+    {
+        TradeCommandStatusEnum.DISPATCHED.value,
+        TradeCommandStatusEnum.DIRECT_DISPATCHED.value,
+        TradeCommandStatusEnum.ACCEPTED.value,
+    }
+)
+_MAX_ERROR_LENGTH: Final[int] = 512
+
+
+async def fail_cancel_command(
+    repository: SQLAlchemyRepository,
+    command_public_id: str,
+    error: str,
+    tracker: SequenceTracker,
+) -> bool:
+    """Record that one cancel attempt ended while its order still works.
+
+    Args:
+        repository: Repository that owns the command.
+        command_public_id: Cancel command of the attempt.
+        error: Venue reason or evidence for the failure.
+        tracker: Provenance of the writer.
+
+    Returns:
+        True when the command moved to ``failed``. A command that already
+        ended, or is not stored, is left alone.
+    """
+    status = await repository.get_current_trade_command_status(command_public_id)
+    if status is None or status in TERMINAL_COMMAND_STATUSES:
+        return False
+    now = datetime.now(UTC)
+    return await repository.advance_trade_command_lifecycle(
+        command_public_id,
+        status,
+        TradeCommandStatusEnum.FAILED,
+        now,
+        tracker.session_id,
+        tracker.next_sequence("live_halt.cancel_outcome"),
+        terminal_at=now,
+        last_error=error[:_MAX_ERROR_LENGTH],
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class LiveHaltVenueGuard:
+    """Cancels venue orders the latch does not admit, for one executor."""
+
+    repository: SQLAlchemyRepository
+    client: ExchangeClientBase
+    exchange: OrderExchange
+    wallet_public_id: str
+    tracker: SequenceTracker
+
+    async def enforce(self) -> None:
+        """Compare the venue's open orders with the latch, if it is set."""
+        async with self.repository.session() as session:
+            state = await read_live_halt(session)
+        if state.latched and state.latched_at is not None and state.episode_id is not None:
+            for order in await self.client.get_orders(status=ExchangeOrderStatusEnum.OPEN):
+                await self._enforce_order(order, state, state.episode_id)
+
+            await self._record_inventory(state.episode_id)
+
+    async def _record_inventory(self, episode_id: str) -> None:
+        """Mark the first completed inventory only after processing all its orders."""
+        async with self.repository.session() as session:
+            seen = await session.scalar(
+                select(Control.id)
+                .where(
+                    Control.client_public_id == episode_id,
+                    Control.message_type == "live-halt-inventory",
+                    Control.detail == self.wallet_public_id,
+                )
+                .limit(1)
+            )
+            if seen is None:
+                audit_live_halt(
+                    session,
+                    "live-halt-inventory",
+                    {
+                        "episode_id": episode_id,
+                        "wallet_public_id": self.wallet_public_id,
+                        "exchange": self.exchange,
+                    },
+                    HaltWrite(_GUARD, datetime.now(UTC), self.tracker),
+                )
+                await session.commit()
+
+    async def _enforce_order(
+        self, order: ExchangeOrderSnapshot, state: LiveHaltState, episode_id: str
+    ) -> None:
+        """Leave admitted orders, judge swept ones, and cancel the rest."""
+        async with self.repository.session() as session:
+            command = await inventory_command(
+                session,
+                self.wallet_public_id,
+                (self.exchange, order.symbol),
+                order.id,
+                order.client_order_id,
+            )
+        if command is not None and command.wallet_public_id != self.wallet_public_id:
+            return
+        if command is None or command.status in TERMINAL_COMMAND_STATUSES:
+            await self._cancel_unclaimed(order, state, command)
+            return
+        async with self.repository.session() as session:
+            cancels = await latch_cancel_commands(session, episode_id)
+        for cancel in cancels:
+            if cancel.supersedes_command_id == command.public_id:
+                await self._reconcile_cancel(cancel, order.id)
+
+    async def _reconcile_cancel(self, cancel: TradeCommand, venue_id: str) -> None:
+        """Recover missing acknowledgements and retry stale sends for a still-open order."""
+        now = datetime.now(UTC)
+        if cancel.status == TradeCommandStatusEnum.AWAITING_TARGET:
+            await hydrate_awaiting_target_cancel(
+                self.repository,
+                SQLAlchemyRepository._trade_command_to_row(cancel),
+                venue_id,
+                CancelHydrationStamp(
+                    now, self.tracker.session_id, self.tracker.next_sequence("live_halt.hydrate")
+                ),
+            )
+        elif cancel.status in _SENT_CANCEL_STATUSES and now - cancel.timestamp > UNKNOWN_CANCEL_AGE:
+            await fail_cancel_command(
+                self.repository,
+                cancel.public_id,
+                "venue still lists the order as open after the cancel",
+                self.tracker,
+            )
+
+    async def _cancel_unclaimed(
+        self, order: ExchangeOrderSnapshot, state: LiveHaltState, command: TradeCommand | None
+    ) -> None:
+        """Cancel an open order without a working command and audit the answer."""
+        document: JsonObject = {
+            "episode_id": state.episode_id,
+            "exchange": self.exchange,
+            "instrument": order.symbol,
+            "exchange_order_id": order.id,
+            "client_order_id": order.client_order_id,
+            "wallet_public_id": self.wallet_public_id,
+            "order_type": str(order.type),
+            "reduce_only": order.reduce_only or bool(command and command.reduce_only),
+            "venue_status": None,
+        }
+        async with self.repository.session() as session:
+            await reserve_live_halt_write(session)
+            current = await read_live_halt(session)
+            if not current.latched or current.episode_id != state.episode_id:
+                return
+            try:
+                await self._record_target(session, "live-halt-venue-target", document)
+            except Exception as exc:
+                logger.error("Live halt could not record pending cancel: {}", type(exc).__name__)
+        error: str | None = None
+        answer: str | None = None
+        try:
+            result = await self.client.cancel_order(order.id, order.symbol)
+            answer = str(result.status)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_LENGTH]
+        logger.critical(
+            "[{}] Live halt cancelled open venue order {} without a working command: {}",
+            self.exchange,
+            order.id,
+            error or answer,
+        )
+        async with self.repository.session() as session:
+            await self._record_target(
+                session,
+                "live-halt-venue-cancel",
+                {**document, "venue_status": answer, "error": error},
+            )
+
+    async def _record_target(
+        self, session: AsyncSession, message_type: str, document: JsonObject
+    ) -> None:
+        """Make venue-only targets visible to reset even while the cancel is on the wire."""
+        write = HaltWrite(_GUARD, datetime.now(UTC), self.tracker)
+        audit_live_halt(session, message_type, document, write)
+        await session.commit()

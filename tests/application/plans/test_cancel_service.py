@@ -238,6 +238,197 @@ class TestPlansCancelService:
         repo.insert_trade_command.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("venue_order_id", [None, "replacement-order"])
+    async def test_protective_cancel_targets_claimed_replacement(
+        self, venue_order_id: str | None
+    ) -> None:
+        """Cancel the replacement selected by the claim.
+
+        Given an initial read with the previous child,
+        When cancellation claims the replacement revision,
+        Then it targets the replacement only and waits if its Kraken ACK is pending.
+        """
+        plan = _make_plan(child_client_order_id="previous")
+        plan["plan_type"] = "bracket"
+        claimed = {
+            **plan,
+            "status": "cancel_requested",
+            "params": {
+                "child_client_order_ids": ["replacement"],
+                "native_instrument": "BTC-USD",
+            },
+        }
+        repo = _build_repo(plan=plan, claim_plan=claimed, exchange_order_id=venue_order_id)
+        repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
+        repo.get_order_lifecycle_events = AsyncMock(return_value=[])
+
+        result = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+
+        assert result == claimed
+        repo.get_execution_plan.assert_awaited_once()
+        repo.get_exchange_order_id_for_client_order_id.assert_awaited_once()
+        assert repo.get_exchange_order_id_for_client_order_id.await_args.args[0] == "replacement"
+        repo.insert_trade_command.assert_awaited_once()
+        command = repo.insert_trade_command.await_args.args[0]
+        assert command["client_order_id"] == "replacement"
+        assert command["exchange_order_id"] == venue_order_id
+        assert command["status"] == ("created" if venue_order_id else "awaiting_target")
+
+    @pytest.mark.asyncio
+    async def test_protective_cancel_omits_venue_cancel_for_proven_unsent_child(self) -> None:
+        """Cancel locally when the wallet fence proves the replacement never sent.
+
+        Given a protective replacement with a permanent local cancel claim,
+        When the venue cancel service receives the terminal claim,
+        Then it returns the cancelled plan without inserting a cancel command.
+        """
+        plan = _make_plan(child_client_order_id=None)
+        plan["plan_type"] = "bracket"
+        plan["params"]["child_client_order_ids"] = ["replacement"]
+        claimed = {**plan, "status": "cancelled"}
+        repo = _build_repo(plan=plan)
+        repo.claim_execution_plan_cancel.return_value = {
+            "outcome": "claimed",
+            "plan": claimed,
+            "protective_child_unsent": True,
+        }
+
+        result = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+
+        assert result == claimed
+        assert result["status"] == "cancelled"
+        repo.get_exchange_order_id_for_client_order_id.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_protective_cancel_replays_claim_without_venue_command(self) -> None:
+        """Replay the same protective cancel key after a concurrent claim.
+
+        Given a stale plan read and a concurrent cancel with the same key,
+        When the protective cancel reaches the claim,
+        Then it returns the existing plan without creating a second venue cancel.
+        """
+        plan = _make_plan()
+        plan["plan_type"] = "bracket"
+        cancelled = {**plan, "status": "cancelled", "cancel_idempotency_key": "key-1"}
+        repo = _build_repo(plan=plan, claim_outcome="replay", claim_plan=cancelled)
+
+        result = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+
+        assert result == cancelled
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_protective_cancel_keeps_claim_when_venue_command_insert_fails(self) -> None:
+        """Keep the cancellation intent recoverable after an outbox failure.
+
+        Given a protective cancel claim for a possibly working venue order,
+        When persisting the venue cancel fails,
+        Then the service raises an emit error and the plan remains cancel requested.
+        """
+        plan = _make_plan()
+        plan["plan_type"] = "trailing_stop"
+        claimed = {**plan, "status": "cancel_requested"}
+        failure = RuntimeError("could not persist venue cancel")
+        repo = _build_repo(plan=plan, claim_plan=claimed, insert_command_raises=failure)
+
+        with pytest.raises(PlanCancelEmitError) as raised:
+            await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id="plan-1",
+                idempotency_key="key-1",
+                principal=_make_principal(),
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+
+        assert raised.value.__cause__ is failure
+        repo.update_execution_plan_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("missing_child", [False, True])
+    async def test_protective_cancel_without_exact_target_keeps_claim(
+        self, missing_child: bool
+    ) -> None:
+        """Require both an exact child and its instrument for a venue cancel.
+
+        Given a claimed protective plan with an incomplete target identity,
+        When it has neither an exact child nor a native instrument for that child,
+        Then it retains the claim without guessing the venue cancel target.
+        """
+        plan = _make_plan()
+        plan["plan_type"] = "bracket"
+        claimed = {**plan, "status": "cancel_requested", "params": dict(plan["params"])}
+        absent_param = "child_client_order_id" if missing_child else "native_instrument"
+        claimed["params"].pop(absent_param)
+        repo = _build_repo(plan=plan, claim_plan=claimed)
+
+        result = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+
+        assert result == claimed
+        repo.get_exchange_order_id_for_client_order_id.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_key", [False, True])
+    async def test_protective_cancel_cap_rejection_checks_for_replay(self, same_key: bool) -> None:
+        """Let an idempotent retry inherit a concurrent protective cancellation.
+
+        Given a protective cancel request denied by the cancel rate cap,
+        When the active plan is reloaded to check for a concurrent claim,
+        Then only a matching key returns a cancellation instead of the cap violation.
+        """
+        plan = _make_plan()
+        plan["plan_type"] = "bracket"
+        current = {**plan, "status": "cancelled", "cancel_idempotency_key": "key-1"}
+        repo = _build_repo(plan=plan)
+        repo.get_execution_plan.side_effect = [plan, current if same_key else plan]
+        cancellation = PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_reject_enforcer(),
+        )
+
+        if same_key:
+            assert await cancellation == current
+        else:
+            with pytest.raises(CapsViolationError):
+                await cancellation
+        repo.claim_execution_plan_cancel.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_plan_not_found_raises(self) -> None:
         """Missing plan → :class:`PlanNotFoundError`."""
         repo = _build_repo(plan=None)

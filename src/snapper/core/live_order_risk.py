@@ -3,6 +3,7 @@
 from decimal import Decimal
 from decimal import DecimalException
 
+from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -12,16 +13,22 @@ from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
 
 LIVE_MAX_ORDER_NOTIONAL_EUR = "live_max_order_notional_eur"
 LIVE_MARKET_ORDER_NOTIONAL_BUFFER = "live_market_order_notional_buffer"
+LIVE_CAP_REDUCTION_EXEMPTION = "live_cap_reduction_exemption_enabled"
+LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION = (
+    "Allow proven position reductions to exceed live size caps."
+)
 LIVE_NOTIONAL_DEFAULTS = {
     LIVE_MAX_ORDER_NOTIONAL_EUR: "25",
     LIVE_MARKET_ORDER_NOTIONAL_BUFFER: "0.01",
 }
 LIVE_ORDER_NOTIONAL_CAP_EXCEEDED = "live_order_notional_cap_exceeded"
 LIVE_CAPS_ROW_REQUIRED = "live_caps_row_required"
-LIVE_SUBMIT_REFUSAL_CODES = frozenset(
+LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT = "live_protective_replacement_not_current"
+LIVE_SUBMIT_REFUSAL_CODES = LIVE_HALT_REFUSAL_CODES | frozenset(
     {
         LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,
         LIVE_CAPS_ROW_REQUIRED,
+        LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT,
         LIVE_WALLET_EXPOSURE_CAP_EXCEEDED,
         LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
         LIVE_WALLET_EXIT_NOT_COVERED,

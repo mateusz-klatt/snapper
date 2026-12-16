@@ -26,6 +26,13 @@ from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SignalData
 
+
+@pytest.fixture(autouse=True)
+def no_live_halt_sweeper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the live halt sweeper off repository doubles that store no latch."""
+    monkeypatch.setattr(TraderCoordinator, "_create_live_halt_sweeper_task", lambda self: None)
+
+
 WALLET = "019aaa00-0000-7000-8000-123456789abc"
 SUFFIX_TWIN = "019bbb00-0000-7000-8000-123456789abc"
 OTHER_WALLET = "019ccc00-0000-7000-8000-987654321def"
