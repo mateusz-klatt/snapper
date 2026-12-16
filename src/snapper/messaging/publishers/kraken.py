@@ -1307,6 +1307,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             ]
         )
 
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Protect the windows of strategy symbols and of the catchup's priority symbols.
+
+        Reads only the cached strategy roster, so a full queue never waits on
+        or triggers a lookup.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            True for a symbol a running strategy reads or a catchup priority symbol.
+        """
+        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
+
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
         if self.settings.spot_candle_source != "trade_built":
@@ -1361,8 +1375,11 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN
             )
             prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
-            self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
-            self._apply_fast_dark_recovery()
+            refreshed = _KrakenStrategySymbols(symbols, prefixes)
+            if refreshed != self._strategy_symbols:
+                self._strategy_symbols = refreshed
+                self._reclassify_candle_repair_protection()
+                self._apply_fast_dark_recovery()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S

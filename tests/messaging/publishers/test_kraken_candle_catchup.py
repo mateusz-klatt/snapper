@@ -5084,6 +5084,51 @@ async def test_hour_published_live_is_not_repeated_after_a_reconnect_and_repair(
 
 
 @pytest.mark.parametrize(
+    "symbol,strategy,protected",
+    [
+        ("BTC-EUR", frozenset(), True),
+        ("SOL-EUR", frozenset({"SOL-EUR"}), True),
+        ("FWOG-EUR", frozenset(), False),
+    ],
+)
+def test_kraken_protects_strategy_and_priority_repair_keys(
+    symbol: str, strategy: frozenset[str], protected: bool
+) -> None:
+    """A full repair queue keeps the windows of strategy and catchup priority symbols.
+
+    Given: A strategy roster and the catchup's priority symbols.
+    When: A repair key's protection is read.
+    Then: Strategy and priority symbols are protected, others are not.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._strategy_symbols = _KrakenStrategySymbols(symbols=strategy)
+    key = _CandleRepairKey(symbol, "1h", HOUR)
+    assert publisher._candle_repair_key_protected(key) is protected
+
+
+@pytest.mark.asyncio
+async def test_roster_refresh_protects_windows_queued_before_the_strategy_started() -> None:
+    """A roster refresh reclassifies queued repairs, and an unchanged roster leaves the index alone.
+
+    Given: A voided window of a symbol no strategy reads yet, queued as unprotected.
+    When: The roster refresh finds a strategy reading that symbol, then finds it again.
+    Then: The window leaves the unprotected index, and the repeat refresh keeps the same index.
+    """
+    publisher, _send = _live_hour_publisher()
+    key = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
+    publisher._recover_voided_candle_windows([key])
+    assert key in publisher._unprotected_candle_repairs
+    read = AsyncMock(return_value={"market.kraken.ZZZ-USD.candles.1h"})
+    with patch("snapper.messaging.publishers.kraken.list_running_strategy_inputs", read):
+        await publisher._refresh_strategy_symbols()
+        index = publisher._unprotected_candle_repairs
+        await publisher._refresh_strategy_symbols()
+    assert key in publisher._pending_candle_repairs
+    assert key not in index
+    assert publisher._unprotected_candle_repairs is index
+
+
+@pytest.mark.parametrize(
     ("subscription", "first"),
     [
         ({"channel": "trade", "symbol": ["BTC/EUR"]}, True),
