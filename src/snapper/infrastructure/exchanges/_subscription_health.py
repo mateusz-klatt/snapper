@@ -31,17 +31,14 @@ _LABEL_TO_INTERVAL: dict[str, int] = {
     label: interval for interval, label in _INTERVAL_TO_LABEL.items()
 }
 
-_DATA_GAP_SMOOTHING: Final = 0.05
-"""Weight of the newest gap in an entry's smoothed gap between data frames."""
+_CADENCE_WINDOW_MINUTES: Final = 60
+"""Minutes of history behind an entry's active-minute mask."""
 
-_DATA_GAP_BUCKET_S: Final = 1.0
-"""Frames this soon after a bucket's first frame count as part of that bucket."""
+_CADENCE_WINDOW_MASK: Final = (1 << _CADENCE_WINDOW_MINUTES) - 1
+"""Bit mask that keeps the active-minute history to its window."""
 
-_FAST_DARK_MIN_SAMPLES: Final = 20
-"""Bucket gaps a stream must have delivered before its cadence counts as dense."""
-
-_FAST_DARK_GAP_RATIO: Final = 10.0
-"""How many smoothed data gaps must fit in the stale threshold for early recovery."""
+_FAST_DARK_MIN_ACTIVE_MINUTES: Final = 48
+"""Minutes of the window a stream must have delivered in to be recovered early."""
 
 
 @dataclass(slots=True)
@@ -129,18 +126,13 @@ class _SymbolEntry:
             that proved it exists once is never later mistaken for a
             never-confirmed subscription because an outage happened before a
             periodic health snapshot observed it.
-        mean_data_gap_s: Smoothed gap in seconds between data buckets, or
-            None before the second bucket. Frames less than
-            :data:`_DATA_GAP_BUCKET_S` after the bucket's first frame belong to
-            it, so a burst of trades counts once. It reflects how densely the
-            stream normally delivers, so early dark recovery applies only to
-            streams whose silence is unusual. A re-subscribe keeps it.
-        data_gap_anchor_at: Monotonic time of the current bucket's first
-            frame, or None before the first frame since the last subscribe,
-            so the outage behind a re-subscribe is never counted as a gap.
-        data_gap_samples: Number of bucket gaps behind ``mean_data_gap_s``,
-            counted up to :data:`_FAST_DARK_MIN_SAMPLES`. A re-subscribe
-            keeps it.
+        active_minute_mask: Bit ``k`` is set when data arrived in the
+            minute ``k`` minutes before ``active_minute``, over the last
+            :data:`_CADENCE_WINDOW_MINUTES` minutes. It shows how many recent
+            minutes the stream delivered in, so a burst counts as one minute.
+            A replayed subscription keeps it.
+        active_minute: Monotonic minute of the newest data frame, or None
+            before the first frame.
     """
 
     channel: str
@@ -159,9 +151,8 @@ class _SymbolEntry:
     quarantined: bool = False
     ever_seen_data: bool = False
     ever_confirmed: bool = False
-    mean_data_gap_s: float | None = None
-    data_gap_anchor_at: float | None = None
-    data_gap_samples: int = 0
+    active_minute_mask: int = 0
+    active_minute: int | None = None
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -381,12 +372,10 @@ class SubscriptionHealthTracker:
         key = self._validate_key(channel, symbol)
         existing = self._entries.get(key)
         ever_confirmed = False
-        mean_data_gap_s = None
-        data_gap_samples = 0
+        active_minute_mask = 0
+        active_minute = None
         if existing is not None:
             ever_confirmed = existing.ever_confirmed
-            mean_data_gap_s = existing.mean_data_gap_s
-            data_gap_samples = existing.data_gap_samples
         if existing is not None and preserve_retry_count:
             if existing.quarantined:
                 return
@@ -394,6 +383,8 @@ class SubscriptionHealthTracker:
             slow_retry_count = existing.slow_retry_count
             dark_recovery_count = existing.dark_recovery_count
             ever_seen_data = existing.ever_seen_data
+            active_minute_mask = existing.active_minute_mask
+            active_minute = existing.active_minute
         else:
             retry_count = 0
             slow_retry_count = 0
@@ -409,8 +400,8 @@ class SubscriptionHealthTracker:
             dark_recovery_count=dark_recovery_count,
             ever_seen_data=ever_seen_data,
             ever_confirmed=ever_confirmed,
-            mean_data_gap_s=mean_data_gap_s,
-            data_gap_samples=data_gap_samples,
+            active_minute_mask=active_minute_mask,
+            active_minute=active_minute,
         )
 
     def mark_confirmed(
@@ -562,21 +553,19 @@ class SubscriptionHealthTracker:
                 last_seen_data_at=now,
                 ever_seen_data=True,
                 ever_confirmed=True,
-                data_gap_anchor_at=now,
+                active_minute_mask=1,
+                active_minute=int(now // 60),
             )
             return
-        anchor = entry.data_gap_anchor_at
-        if anchor is None:
-            entry.data_gap_anchor_at = now
-        elif now - anchor >= _DATA_GAP_BUCKET_S:
-            gap = min(now - anchor, self.data_stale_threshold_s)
-            if entry.data_gap_samples < _FAST_DARK_MIN_SAMPLES:
-                entry.data_gap_samples += 1
-            mean = entry.mean_data_gap_s
-            entry.mean_data_gap_s = (
-                gap if mean is None else mean + (gap - mean) * _DATA_GAP_SMOOTHING
-            )
-            entry.data_gap_anchor_at = now
+        minute = int(now // 60)
+        latest = entry.active_minute
+        if latest is None:
+            entry.active_minute_mask = 1
+            entry.active_minute = minute
+        elif minute > latest:
+            shifted = entry.active_minute_mask << (minute - latest)
+            entry.active_minute_mask = (shifted | 1) & _CADENCE_WINDOW_MASK
+            entry.active_minute = minute
         entry.last_seen_data_at = now
         entry.stale_logged = False
         entry.ever_confirmed = True
@@ -1011,15 +1000,13 @@ class SubscriptionHealthTracker:
 
         A listed symbol of ``channel`` is due for dark recovery after
         ``data_stale_threshold_s`` instead of that threshold times
-        ``dark_recovery_threshold_multiplier``, but only while its own
-        smoothed gap between data buckets, over at least
-        :data:`_FAST_DARK_MIN_SAMPLES` gaps, is at most a
-        :data:`_FAST_DARK_GAP_RATIO` share of that threshold. Each gap is
-        capped at the stale threshold, so one outage barely moves a dense
-        stream's cadence while a thin stream's long gaps still keep it slow. A listed stream
-        that never delivered data, or that is normally quiet, keeps the long
-        threshold, so silence counts as dark only for a stream that usually
-        streams densely. The usual backoff still paces repeated recoveries.
+        ``dark_recovery_threshold_multiplier``, but only while it delivered
+        data in at least :data:`_FAST_DARK_MIN_ACTIVE_MINUTES` of the last
+        :data:`_CADENCE_WINDOW_MINUTES` minutes before its silence. Counting
+        minutes rather than frames means a burst of trades counts once, a new
+        stream needs most of an hour of history, and a listed stream that is
+        normally quiet keeps the long threshold, so silence counts as dark
+        only for a stream that usually trades every minute. The usual backoff still paces repeated recoveries.
 
         Args:
             channel: Tracker channel key, such as ``trade``.
@@ -1037,11 +1024,8 @@ class SubscriptionHealthTracker:
             The stale threshold for early-recovered symbols, else the
             stale threshold times the dark-recovery multiplier.
         """
-        mean_gap = entry.mean_data_gap_s
         if (
-            mean_gap is not None
-            and entry.data_gap_samples >= _FAST_DARK_MIN_SAMPLES
-            and mean_gap * _FAST_DARK_GAP_RATIO <= self.data_stale_threshold_s
+            entry.active_minute_mask.bit_count() >= _FAST_DARK_MIN_ACTIVE_MINUTES
             and entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset())
         ):
             return self.data_stale_threshold_s

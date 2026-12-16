@@ -1608,7 +1608,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         The catchup's priority symbols and the symbols running strategies read
         exactly are listed; broad prefixes do not count. The tracker still
         recovers a listed stream early only while its own data arrives
-        densely, so a listed but quiet or never-streaming symbol keeps the
+        in most recent minutes, so a listed but quiet or never-streaming symbol keeps the
         long threshold. The list is set when background tasks start and again
         on each strategy roster refresh; in native candle mode the roster is
         refreshed only by the trade-built catchup, so there the list normally

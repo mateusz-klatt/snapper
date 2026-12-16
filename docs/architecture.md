@@ -1497,9 +1497,11 @@ priority symbols and of the symbols running strategies read exactly first;
 the rest keep their cached order.
 A trade stream can also go dark without a reconnect. Kraken Spot re-subscribes
 a silent trade stream after the stale threshold of 5 minutes when the symbol is
-one of those same symbols and its own smoothed gap between trade frames is at
-most 30 seconds; every other trade stream, including a listed one that is quiet
-or never streamed, waits 30 minutes, for which a long silence is normal. The
+one of those same symbols and its stream delivered trades in at least 48 of
+the 60 minutes before the silence; every other trade stream, including a listed
+one that is quiet, new or never streamed, waits 30 minutes, for which a long
+silence is normal. A replayed subscription keeps that history, and a fresh
+subscribe starts it over. The
 usual backoff paces a stream that stays dark, and a stream waiting for its
 re-subscribe is not re-sent. In native candle mode the strategy roster is not
 refreshed, so the list normally holds the priority symbols only.
