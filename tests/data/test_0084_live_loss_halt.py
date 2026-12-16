@@ -220,3 +220,23 @@ def test_generations_backfill_and_collapse(dialect: str) -> None:
         }
         assert connection.execute(text("SELECT COUNT(*) FROM live_loss_outages")).scalar() == 1
         _GENERATIONS.upgrade()
+
+
+def test_postgresql_outage_swap_keeps_the_original_key_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rename the staged primary key so later migrations find the usual name.
+
+    Given: A PostgreSQL connection, where the rename runs only on that dialect.
+    When: 0085 swaps the staged outage table in.
+    Then: It drops the old table, renames the staged one and renames its key.
+    """
+    bind = MagicMock(dialect=SimpleNamespace(name="postgresql"))
+    operations = MagicMock(get_bind=MagicMock(return_value=bind))
+    monkeypatch.setattr(_GENERATIONS, "op", operations)
+    _GENERATIONS._replace_outages()
+    operations.drop_table.assert_called_once_with(_GENERATIONS._OUTAGES)
+    operations.rename_table.assert_called_once_with(_GENERATIONS._STAGING, _GENERATIONS._OUTAGES)
+    operations.execute.assert_called_once_with(
+        f"ALTER INDEX {_GENERATIONS._STAGING}_pkey RENAME TO {_GENERATIONS._OUTAGES}_pkey"
+    )

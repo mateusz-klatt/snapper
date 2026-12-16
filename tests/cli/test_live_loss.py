@@ -91,7 +91,7 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     When the CLI reviews funding,
     Then budget changes require a human admin.
     """
-    url = f"sqlite+aiosqlite:///{tmp_path/'cli.db'}"
+    url = f"sqlite+aiosqlite:///{tmp_path / 'cli.db'}"
     wallet = asyncio.run(_prepare(url, monkeypatch))
     monkeypatch.setattr(live_loss, "get_bootstrap_settings", lambda: MagicMock(db_url=url))
     runner = CliRunner()
@@ -134,7 +134,7 @@ def test_non_admin_funding_refusal_is_audited(
     When the operator attempts to confirm funding,
     Then the CLI refuses and commits the refusal audit.
     """
-    url = f"sqlite+aiosqlite:///{tmp_path/'refusal.db'}"
+    url = f"sqlite+aiosqlite:///{tmp_path / 'refusal.db'}"
     wallet = asyncio.run(_prepare(url, monkeypatch))
     monkeypatch.setattr(live_loss, "get_bootstrap_settings", lambda: MagicMock(db_url=url))
     reviewed = str(uuid7())
@@ -199,8 +199,9 @@ def test_cli_rejects_operator_amount() -> None:
         "--amount",
         "d=20",
     ]
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 2 and "No such option: --amount" in result.output
+    result = CliRunner().invoke(app, args, env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"})
+    rendered = " ".join(Text.from_ansi(result.output).plain.replace("│", "").split())
+    assert result.exit_code == 2 and "No such option: --amount" in rendered
 
 
 def test_bad_wallet_and_redacted_failure(monkeypatch: pytest.MonkeyPatch) -> None:
