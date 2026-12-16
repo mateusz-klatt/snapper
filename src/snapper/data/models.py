@@ -35,6 +35,10 @@ from sqlalchemy.types import TypeDecorator
 
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import CK_LIVE_HALT_ACTOR_KIND
+from snapper.core.live_halt_risk import CK_LIVE_HALT_EPISODE
+from snapper.core.live_halt_risk import CK_LIVE_HALT_SCOPE
+from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import RelationshipTypeEnum
@@ -3400,6 +3404,14 @@ class Control(TemporalMixin, Base):
     __tablename__ = "control"
     __table_args__ = (
         Index(
+            "ix_control_client_message",
+            "client_public_id",
+            "message_type",
+            "id",
+            sqlite_where=text("client_public_id IS NOT NULL"),
+            postgresql_where=text("client_public_id IS NOT NULL"),
+        ),
+        Index(
             "ix_control_public_id",
             "public_id",
             unique=True,
@@ -3466,6 +3478,22 @@ class TradeCommand(TemporalMixin, Base):
         ),
         Index("ix_trade_commands_shard_key", "shard_key"),
         Index("ix_trade_commands_client_order_id", "client_order_id"),
+        Index(
+            "ix_trade_commands_wallet_market_side",
+            "wallet_public_id",
+            "exchange",
+            "instrument",
+            "side",
+            "id",
+            sqlite_where=text(
+                "known_to = '9999-12-31 23:59:59.000000' AND mode = 'live' AND origin = 'live'"
+                " AND command_type IN ('create', 'submit')"
+            ),
+            postgresql_where=text(
+                "known_to = '9999-12-31T23:59:59+00:00' AND mode = 'live' AND origin = 'live'"
+                " AND command_type IN ('create', 'submit')"
+            ),
+        ),
         Index(
             "uq_trade_commands_idempotency",
             "idempotency_key",
@@ -3756,6 +3784,49 @@ class PairedExecutionHalt(TemporalMixin, Base):
     group_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     reason: Mapped[str] = mapped_column(String(512))
     created_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class LiveHaltLatch(TemporalMixin, Base):
+    """Durable wallet-wide live trading halt latch.
+
+    One active row per ``scope`` (always ``live``) records whether live order
+    admission is latched. A latch and an owner reset each close the active
+    version and insert its successor. ``episode_id`` names one latch episode:
+    every sweep cancel command carries it in its idempotency key, a reset must
+    present it, and the released successor keeps it for the audit. The
+    migration seeds one ``released`` row, so a missing row means the state is
+    unavailable and live orders are refused. The latch never changes
+    ``live_trading_mode``.
+    """
+
+    __tablename__ = "live_halt_latches"
+    __table_args__ = (
+        Index(
+            "ix_live_halt_latches_public_id",
+            "public_id",
+            unique=True,
+            sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
+            postgresql_where=_KNOWN_TO_ACTIVE_PG,
+        ),
+        Index(
+            "uq_live_halt_latches_scope",
+            "scope",
+            unique=True,
+            sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
+            postgresql_where=_KNOWN_TO_ACTIVE_PG,
+        ),
+        CheckConstraint(CK_LIVE_HALT_SCOPE, name="ck_live_halt_latches_scope"),
+        CheckConstraint(CK_LIVE_HALT_STATE, name="ck_live_halt_latches_state"),
+        CheckConstraint(CK_LIVE_HALT_ACTOR_KIND, name="ck_live_halt_latches_actor_kind"),
+        CheckConstraint(CK_LIVE_HALT_EPISODE, name="ck_live_halt_latches_episode"),
+    )
+    scope: Mapped[str] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(256))
+    actor_kind: Mapped[str] = mapped_column(String(16))
+    actor: Mapped[str] = mapped_column(String(128))
+    episode_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    latched_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
 
 
 class TradeProjectionCheckpoint(TemporalMixin, Base):

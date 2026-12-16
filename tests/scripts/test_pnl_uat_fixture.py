@@ -1022,6 +1022,7 @@ async def test_seed_rejects_a_database_behind_schema_head(
         "UPDATE settings SET value = 'not-a-token' WHERE key = 'gemini_api_key'",
         "UPDATE settings SET value = '6' WHERE key = 'max_ai_researchers_per_owner'",
         "UPDATE settings SET value = '101' WHERE key = 'live_wallet_max_exposure_eur'",
+        "UPDATE settings SET value = 'true' WHERE key = 'live_cap_reduction_exemption_enabled'",
         "UPDATE settings SET value = '61' WHERE key = 'live_wallet_settlement_delay_seconds'",
         "DELETE FROM settings WHERE key = 'max_ai_delegates_per_owner'",
         (
@@ -1095,6 +1096,7 @@ async def test_seed_rejects_semantically_mutated_oss_baselines(
         "max_ai_delegates_per_owner",
         "max_ai_researchers_per_owner",
         "live_wallet_max_exposure_eur",
+        "live_cap_reduction_exemption_enabled",
         "live_wallet_settlement_delay_seconds",
     ],
 )
@@ -1104,7 +1106,7 @@ async def test_pytest_fixture_freshness_requires_each_migrated_setting(
 ) -> None:
     """Verify the shared pytest guard rejects missing migration-owned settings.
 
-    Given: A fresh database seeded after applying migrations 0078, 0079 and 0082.
+    Given: A fresh database seeded after applying migrations 0078, 0079, 0082 and 0083.
     When: One of the six migration-owned settings is removed from the clone.
     Then: The shared fixture guard rejects the mismatch in settings.
     """

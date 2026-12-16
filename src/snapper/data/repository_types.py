@@ -3500,10 +3500,27 @@ class CancelClaimResult(TypedDict):
     - ``terminal`` — plan is in a terminal status. ``plan`` carries
       the active row so the caller can surface the final state.
     - ``not_found`` — no active row exists at ``bus_time``.
+
+    ``protective_child_unsent`` means the wallet fence proved the current live
+    replacement had not reached the send boundary. The successful claim already
+    made the plan terminal and no venue cancel is required.
     """
 
     outcome: str
     plan: ExecutionPlanRow | None
+    protective_child_unsent: NotRequired[bool]
+
+
+def protective_plan_cancel_child(params: JsonObject) -> str | None:
+    """Return the unambiguous single protective child in current or legacy params."""
+    children = params.get("child_client_order_ids")
+    legacy = params.get("child_client_order_id")
+    if children in (None, []):
+        return legacy if isinstance(legacy, str) and legacy else None
+    if not isinstance(children, list) or len(children) != 1:
+        return None
+    child = children[0]
+    return child if isinstance(child, str) and child and legacy in (None, child) else None
 
 
 class ExecutionPlanCheckpointRow(TypedDict):

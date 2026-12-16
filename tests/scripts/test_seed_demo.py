@@ -1387,7 +1387,7 @@ class TestMain:
             assert conn.execute(text("SELECT COUNT(*) FROM ai_reviews")).scalar() == 1
             assert conn.execute(text("SELECT COUNT(*) FROM ai_delegates")).scalar() == 1
             assert conn.execute(text("SELECT COUNT(*) FROM ai_review_events")).scalar() == 2
-            assert conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar() == 21
+            assert conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar() == 24
             assert (
                 conn.execute(text("SELECT COUNT(*) FROM wallet_operator_scope_grants")).scalar()
                 == 2
@@ -1405,7 +1405,7 @@ class TestMain:
                     ),
                     {"role": role},
                 ).scalar()
-                assert row_count == 7, f"expected 7 alerts for role {role}, got {row_count}"
+                assert row_count == 8, f"expected 8 alerts for role {role}, got {row_count}"
 
     def test_alert_columns_carry_their_declared_fields(
         self,
@@ -1744,7 +1744,7 @@ class TestMain:
         Given: Exact seeded admin and viewer identities but an inactive
             operator recipient,
         When: The demo alert fanout is inserted,
-        Then: The two active recipients receive their seven alerts and the
+        Then: The two active recipients receive their eight alerts and the
             remaining demo state still commits.
         """
         engine, db_url = migrated_db
@@ -1758,7 +1758,7 @@ class TestMain:
         monkeypatch.setenv("DB_URL", db_url)
         assert seed_demo.main() == 0
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar_one() == 14
+            assert conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar_one() == 16
             assert conn.execute(text("SELECT COUNT(*) FROM orders")).scalar_one() == 4
 
     async def test_seeded_executions_have_injective_fill_witnesses(
@@ -2244,7 +2244,7 @@ class TestMain:
             first_orders = conn.execute(text("SELECT COUNT(*) FROM orders")).scalar()
             first_alerts = conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar()
             assert first_orders == 4
-            assert first_alerts == 21
+            assert first_alerts == 24
 
         second_rc = seed_demo.main()
         assert second_rc == 0
@@ -2395,7 +2395,7 @@ class TestMain:
                 ).scalar()
                 == 4
             )
-            assert conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar() == 21
+            assert conn.execute(text("SELECT COUNT(*) FROM alert_events")).scalar() == 24
 
     def test_raises_when_paper_wallet_missing(
         self,

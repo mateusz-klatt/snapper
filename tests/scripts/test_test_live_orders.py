@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 from unittest.mock import call as mock_call
 from unittest.mock import patch
 
+import ccxt
 import pytest
 
 from scripts.test_live_orders import EXCHANGE_RUNNERS
@@ -35,6 +36,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -55,6 +57,7 @@ from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_context import executor_prefers_vpn
 from snapper.infrastructure.network.egress_context import resolve_egress_traffic
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from tests.helpers.live_admission import live_halt_row
 from tests.helpers.live_admission import sell_limit_mark
 
 LiveRunner = Callable[[ProbeSettings, list[str] | None], Awaitable[None]]
@@ -1376,6 +1379,10 @@ def _probe_policy(exchange: str = "kraken") -> tuple[LiveOrderProbe, MagicMock, 
             return_value={"exchange": exchange, "base": "BTC", "quote": "EUR", "spec": None}
         ),
     )
+    session = repository.session.return_value.__aenter__.return_value
+    session.scalars = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[live_halt_row(latched=False)]))
+    )
     mode = AsyncMock(return_value="enabled")
     return LiveOrderProbe(repository, MagicMock(get_setting_fresh=mode)), repository, mode
 
@@ -1396,7 +1403,7 @@ async def test_direct_runner_cannot_submit_without_operator_policy() -> None:
     client.create_order.assert_not_awaited()
 
 
-@pytest.mark.parametrize("exchange", ["kraken", "walutomat"])
+@pytest.mark.parametrize("exchange", ["kraken"])
 async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
     exchange: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1425,6 +1432,69 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
         await policy.submit(exchange, client, _probe_request())
     assert mode.await_count == 2
     client.create_order.assert_awaited_once()
+
+
+async def test_probe_is_cancelled_when_a_stop_lands_during_its_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close the gap between the probe's latch check and the venue's answer.
+
+    Given: A probe whose send is under way when live trading stops.
+    When: The venue accepts the order.
+    Then: The probe cancels it at once and reports the stop.
+    """
+    policy, repository, _ = _probe_policy()
+    scalars = repository.session.return_value.__aenter__.return_value.scalars
+    placed = MagicMock(id="venue-1", symbol="BTC-EUR")
+    client = AsyncMock(spec=KrakenExchangeClient)
+    credential = CredentialVersion(
+        "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+    )
+    monkeypatch.setattr(
+        KrakenWalletAdmission, "submit", AsyncMock(side_effect=_probe_transport(client))
+    )
+
+    async def place(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Commit the stop while the request is on the wire."""
+        scalars.return_value.all.return_value = [live_halt_row(latched=True)]
+        return placed
+
+    client.create_order.side_effect = place
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await policy.submit("kraken", client, _probe_request(), credential=credential)
+    client.cancel_order.assert_awaited_once_with("venue-1", "BTC-EUR")
+
+
+async def test_probe_reports_the_stop_when_it_filled_before_the_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a stop honestly when the probe filled before its cancel landed.
+
+    Given: An aggressive probe that fills at once while live trading stops.
+    When: The best-effort cancel finds no open order.
+    Then: The probe still reports the stop, not the cancel failure.
+    """
+    policy, repository, _ = _probe_policy()
+    scalars = repository.session.return_value.__aenter__.return_value.scalars
+    placed = MagicMock(id="venue-1", symbol="BTC-EUR")
+    client = AsyncMock(spec=KrakenExchangeClient)
+    client.cancel_order.side_effect = ccxt.OrderNotFound("already filled")
+    credential = CredentialVersion(
+        "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
+    )
+    monkeypatch.setattr(
+        KrakenWalletAdmission, "submit", AsyncMock(side_effect=_probe_transport(client))
+    )
+
+    async def place(_request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Fill the order while the stop commits."""
+        scalars.return_value.all.return_value = [live_halt_row(latched=True)]
+        return placed
+
+    client.create_order.side_effect = place
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_LATCHED):
+        await policy.submit("kraken", client, _probe_request(), credential=credential)
+    client.cancel_order.assert_awaited_once_with("venue-1", "BTC-EUR")
 
 
 @pytest.mark.parametrize("missing", ["instrument", "mode", "wire-price", "wallet"])
@@ -1716,3 +1786,18 @@ async def test_repeating_one_scenario_never_reuses_a_correlation_id(
     assert len(ids) == 2
     assert all(is_uuid7(value) for value in ids)
     assert len(set(ids)) == 2
+
+
+@pytest.mark.parametrize("venue", ["walutomat", "kraken_futures"])
+async def test_probe_blocks_unfenced_venue(venue: str) -> None:
+    """Refuse the probe before sending any live request.
+
+    Given: The selected venue lacks a fenced send claim.
+    When: The probe tries to submit.
+    Then: It fails with a stable reason before the venue call.
+    """
+    policy, _, _ = _probe_policy(venue)
+    client = AsyncMock(spec=ExchangeClientBase)
+    with pytest.raises(LiveSubmitRefusalError, match="live_halt_unfenced_venue"):
+        await policy.submit(venue, client, _probe_request())
+    client.create_order.assert_not_awaited()
