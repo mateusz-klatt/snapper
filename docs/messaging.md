@@ -1453,6 +1453,30 @@ Candle flushes that hit an `IntegrityError` (e.g. out-of-order timestamps)
 fall back to row-by-row retry, isolating the bad row without losing the
 rest of the batch.  The repository `upsert_candles()` contract is unchanged.
 
+A candle flush that the database rolls back only because it lost a race,
+a lock timeout (`55P03`), a serialization failure (`40001`) or a deadlock
+(`40P01`), keeps its exact batch: the writer reopens its session and
+writes the same rows again. A statement cancelled by `statement_timeout`
+(`57014`) is kept the same way for up to five consecutive attempts, so a
+statement that is always too slow cannot hold the writer forever. Rows the
+writer gives up on, after those attempts, on any other error, or as an
+integrity skip, and rows a full write queue evicts before the writer reaches
+them, are counted in the heartbeat's `meta.candle_rows_lost` and
+logged with their SQLSTATE.
+
+Every transaction that takes a lock on `candles` (or on another table the
+daily partition cutover locks) that blocks the live candle writer records
+when it asked for the lock and when it got it. Once the database has
+acknowledged that transaction's commit or rollback, so the commit itself
+counts (or the session is closed without either, `outcome=ended`), a wait
+or hold of one second or more, the writer's own lock wait,
+is logged as `slow candle fence: path=... table=... mode=... outcome=...
+held_s=... wait_s=...`, where `path` is the repository method or partition
+step that took the lock. A lock request that fails after waiting that long
+is logged too, as `outcome=lock_failed`, because a waiting request already
+queues the writer behind it. This names the holder behind a burst of candle
+writer lock timeouts.
+
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.
 Counters reset to zero on the next successful flush of that same stream.

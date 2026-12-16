@@ -344,7 +344,7 @@ async def test_competing_commits_between_preflight_and_lock_refuse_the_voted_win
     (before,) = await _versions(repository, key)
     fence = repository._begin_candle_reconciliation_write
 
-    async def race_then_lock(session: AsyncSession, *, sqlite_write_lock: bool) -> None:
+    async def race_then_lock(session: AsyncSession, *, sqlite_write_lock: bool, path: str) -> None:
         """Commit with a separate PostgreSQL connection before acquiring the fence."""
         async with database.admin.begin() as other:
             if change == "inputs":
@@ -357,7 +357,7 @@ async def test_competing_commits_between_preflight_and_lock_refuse_the_voted_win
                 )
                 successor = dict(current) | {"public_id": before["public_id"]}
                 await other.execute(insert(Candle).values(**successor))
-        await fence(session, sqlite_write_lock=sqlite_write_lock)
+        await fence(session, sqlite_write_lock=sqlite_write_lock, path=path)
 
     monkeypatch.setattr(repository, "_begin_candle_reconciliation_write", race_then_lock)
     new = _row(instrument, _DAY, "5m")
@@ -446,9 +446,9 @@ async def _lock_and_sample_for_daily_window(
     samples: list[ClientSample] = []
     run_id = str(uuid7())
 
-    async def fence(session: AsyncSession, *, sqlite_write_lock: bool) -> None:
+    async def fence(session: AsyncSession, *, sqlite_write_lock: bool, path: str) -> None:
         """Measure from acknowledgement of the lock."""
-        await real_fence(session, sqlite_write_lock=sqlite_write_lock)
+        await real_fence(session, sqlite_write_lock=sqlite_write_lock, path=path)
         locked_times.append(monotonic())
 
     async def observe(session: AsyncSession) -> ClientSample | None:

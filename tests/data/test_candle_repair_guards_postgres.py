@@ -419,7 +419,9 @@ async def _run_fenced_explain(
         Tuple of ``(jit_setting, plan_cache_mode_setting, top_explain_entry)``.
     """
     async with repository.session() as session:
-        await repository._begin_candle_reconciliation_write(session, sqlite_write_lock=False)
+        await repository._begin_candle_reconciliation_write(
+            session, sqlite_write_lock=False, path="guard_probe"
+        )
         jit_setting = str((await session.execute(text("SHOW jit"))).scalar_one())
         plan_cache_setting = str((await session.execute(text("SHOW plan_cache_mode"))).scalar_one())
         raw_conn = await (await session.connection()).get_raw_connection()
