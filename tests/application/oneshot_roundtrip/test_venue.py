@@ -765,3 +765,23 @@ async def test_unscoped_exit_ready_proves_nothing(repo: SQLAlchemyRepository) ->
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     client.verify_oneshot_quote_fees.assert_awaited()
     assert await _read(repo, leg) == "ready"
+
+
+async def test_leveraged_order_counts_before_a_failed_position_read(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A leveraged working order revokes READY even if OpenPositions then fails.
+
+    Given: A filled buy with a READY exit observation.
+    When: The first account read lists a foreign leveraged order, the position
+        read and the confirming order read both time out.
+    Then: The leg is no longer ready.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), TimeoutError()]
+    client.read_wallet_margin_sizes.side_effect = TimeoutError()
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "waiting"

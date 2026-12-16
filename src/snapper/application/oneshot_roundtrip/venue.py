@@ -317,10 +317,14 @@ async def _account_holds_margin(client: OneShotVenue) -> bool:
 
     A payload the connector rejects, such as an order with an attached close
     or an unidentified pair, cannot prove cash after a paid buy, so it counts
-    as margin. A busy lock or timeout raises instead and leaves the leg waiting.
+    as margin. A leveraged working order counts before ``OpenPositions`` is
+    read, so a later failed read cannot hide it. A busy lock or timeout raises
+    instead and leaves the leg waiting.
     """
     try:
         working = await client.read_wallet_open_orders()
+        if any(order.terms.leverage for order in working):
+            return True
         margin = await client.read_wallet_margin_sizes()
     except ValueError as exc:
         logger.warning("One-shot exit evidence: unclassifiable account read: {}", exc)
