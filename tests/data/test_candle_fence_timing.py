@@ -212,6 +212,55 @@ def test_a_session_closed_without_commit_or_rollback_still_reports(
     assert any("path=abandoned" in m and "outcome=ended" in m for m in warnings)
 
 
+@pytest.mark.usefixtures("always_slow")
+def test_a_savepoint_commit_does_not_label_a_later_close_as_a_commit(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """A session closed after a SAVEPOINT commit is reported as ended, not committed.
+
+    Given: A session holding a fence that commits a SAVEPOINT.
+    When: The session is closed without committing the outer transaction.
+    Then: The fence is reported once, with outcome ended.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'savepoint_close.db'}")
+    try:
+        session = Session(engine)
+        session.execute(text("SELECT 1"))
+        record_fence_granted(session.info, _hold("savepoint_close", 0.0, 0.0))
+        session.begin_nested().commit()
+        session.close()
+    finally:
+        engine.dispose()
+    assert len(warnings) == 1
+    assert "path=savepoint_close" in warnings[0]
+    assert "outcome=ended" in warnings[0]
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_a_partition_step_that_invalidates_its_connection_keeps_its_error_and_its_hold(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """A step whose failure invalidated the connection is reported without reconnecting.
+
+    Given: A partition step that recorded its lock and then invalidated its connection.
+    When: The step raises.
+    Then: The step's own error propagates, and the recorded hold is reported as a rollback.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'invalidated.db'}")
+    try:
+        with (
+            engine.connect() as connection,
+            pytest.raises(RuntimeError, match="step failed"),
+            daily_partitions._partition_step_transaction(connection),
+        ):
+            record_fence_granted(connection.info, _hold("daily_partition_cutover", 0.0, 0.0))
+            connection.invalidate()
+            raise RuntimeError("step failed")
+    finally:
+        engine.dispose()
+    assert any("path=daily_partition_cutover" in m and "outcome=rollback" in m for m in warnings)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("always_slow")
 async def test_a_cancelled_fence_request_is_reported(warnings: list[str]) -> None:

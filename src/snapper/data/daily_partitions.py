@@ -2469,7 +2469,10 @@ def _partition_step_transaction(connection: Connection) -> Iterator[None]:
     """Run one partition step's transaction and report its table lock once it has ended.
 
     The report comes after the transaction block has committed or rolled
-    back, so the commit itself counts as part of the hold.
+    back, so the commit itself counts as part of the hold. The connection's
+    ``info`` is taken before the transaction starts: reading it again after
+    a failure that invalidated the connection would reconnect, lose the
+    recorded hold, and could replace the step's own error.
 
     Args:
         connection: Connection running the step.
@@ -2477,13 +2480,14 @@ def _partition_step_transaction(connection: Connection) -> Iterator[None]:
     Yields:
         Inside the step's transaction.
     """
+    info = connection.info
     try:
         with connection.begin():
             yield
     except BaseException:
-        report_fence_released(connection.info, "rollback")
+        report_fence_released(info, "rollback")
         raise
-    report_fence_released(connection.info, "commit")
+    report_fence_released(info, "commit")
 
 
 def _lock_for_partition_step(connection: Connection, table: str, path: str) -> None:

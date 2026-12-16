@@ -132,13 +132,16 @@ def _report_session_transaction_end(session: Session, transaction: SessionTransa
     The root transaction ends after the database acknowledged its commit or
     rollback, and also when the session is closed without either, which
     ``after_rollback`` does not see. A SAVEPOINT ending reports nothing,
-    since the outer transaction still holds the lock.
+    since the outer transaction still holds the lock, and forgets the
+    outcome it noted, so a root transaction closed afterwards without a
+    commit or rollback is reported as ``ended``.
 
     Args:
         session: Session whose transaction ended.
         transaction: The transaction that ended.
     """
     if transaction.parent is not None:
+        session.info.pop(_OUTCOME_KEY, None)
         return
     outcome = session.info.pop(_OUTCOME_KEY, "ended")
     report_fence_released(session.info, str(outcome))
