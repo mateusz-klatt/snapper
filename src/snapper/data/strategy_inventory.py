@@ -150,7 +150,8 @@ def _ownership_proof(scope: StrategyInventoryScope) -> tuple[ColumnElement[bool]
         scope: Strategy, wallet and instrument.
 
     Returns:
-        Conditions on the command and on its review or its stored signal.
+        Conditions on the command and on its review or its stored signal. The
+        signal must name the instrument of the order itself.
     """
     if scope.strategy_name is None:
         return (
@@ -159,9 +160,12 @@ def _ownership_proof(scope: StrategyInventoryScope) -> tuple[ColumnElement[bool]
         )
     return (
         TradeCommand.source_surface == "strategy",
+        TradeCommand.exchange == scope.exchange,
+        TradeCommand.instrument == scope.instrument,
         Signal.public_id == TradeCommand.signal_public_id,
         Signal.wallet_public_id == scope.wallet_public_id,
         Signal.strategy_name == scope.strategy_name,
+        Signal.instrument_public_id == Order.instrument_public_id,
     )
 
 

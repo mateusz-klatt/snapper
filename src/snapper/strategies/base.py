@@ -1595,8 +1595,9 @@ class BaseStrategy(ABC):
     ) -> None:
         """Emit a trading signal to the output topic.
 
-        A live signal is stored before it is published, because the stored row
-        is the proof that a fill belongs to this strategy.
+        A live target other than flat is stored before it is published, because
+        the stored row is the proof that a fill belongs to this strategy. A flat
+        target goes out first, so that a failed or hung write never blocks an exit.
 
         Args:
             signal: The signal to emit.
@@ -1670,37 +1671,21 @@ class BaseStrategy(ABC):
             replay_window_end=frame_window_end,
         )
 
-        is_paper = self.exchange == ExchangeEnum.PAPER
-        if not is_paper:
-            await self._record_live_signal(signal, signal_envelope)
+        needs_proof = self.exchange != ExchangeEnum.PAPER and signal.strength != 0.0
+        signal_id = signal_envelope.public_id
+        if needs_proof and await self._store_signal(signal, signal_envelope) != signal_id:
+            raise RuntimeError(
+                f"Strategy {self.name}: live signal {signal_id} was not stored, "
+                f"so it is not published"
+            )
         if self.msg_publisher is not None:
             await self.msg_publisher.send(topic, signal_envelope)
-        if is_paper:
+        if not needs_proof:
             await self._store_signal(signal, signal_envelope)
         logger.debug(
             f"Strategy {self.name}: Signal {signal.side.upper()} {signal.instrument} "
             f"(strength={signal.strength:.2f}, price={signal.price:.2f}) -> {topic}"
         )
-
-    async def _record_live_signal(self, signal: StrategySignal, envelope: SignalData) -> None:
-        """Store a live signal before it is published.
-
-        A flat target goes out even when it can't be stored, so that a failed
-        write never blocks an exit.
-
-        Args:
-            signal: The signal to store.
-            envelope: The envelope about to be published.
-
-        Raises:
-            RuntimeError: A target other than flat could not be stored.
-        """
-        if await self._store_signal(signal, envelope) == envelope.public_id:
-            return
-        message = f"Strategy {self.name}: live signal {envelope.public_id} was not stored"
-        if signal.strength != 0.0:
-            raise RuntimeError(f"{message}, so it is not published")
-        logger.error(f"{message}, publishing the flat target anyway")
 
     async def _store_signal(self, signal: StrategySignal, envelope: SignalData) -> str:
         """Persist a signal under the identity of its envelope.

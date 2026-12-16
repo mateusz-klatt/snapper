@@ -1019,8 +1019,8 @@ def _record_signal_steps(
     ("exchange", "strength", "is_stored", "expected"),
     [
         ("kraken", 0.5, True, ["store", "send"]),
-        ("kraken", 0.0, True, ["store", "send"]),
-        ("kraken", 0.0, False, ["store", "send"]),
+        ("kraken", 0.0, True, ["send", "store"]),
+        ("kraken", 0.0, False, ["send", "store"]),
         ("paper", 0.5, True, ["send", "store"]),
         ("paper", 0.5, False, ["send", "store"]),
     ],
@@ -1036,8 +1036,8 @@ async def test_live_signal_is_stored_before_it_is_published(
 
     Given: A live or paper target, and a store that confirms the write or not,
     When: The signal is emitted,
-    Then: A live one is stored first, a flat one goes out either way, and paper
-        still publishes first.
+    Then: A live one is stored first, while a flat one and paper go out first and
+        whether or not they are stored.
     """
     strategy, steps = _record_signal_steps(monkeypatch, exchange, is_stored=is_stored)
     await strategy.emit_signal(
@@ -1046,6 +1046,27 @@ async def test_live_signal_is_stored_before_it_is_published(
         )
     )
     assert steps == expected
+
+
+@pytest.mark.asyncio
+async def test_hung_store_does_not_hold_back_a_live_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an exit doesn't wait for the database.
+
+    Given: A live flat target and a store that never returns,
+    When: The signal is emitted and its caller gives up,
+    Then: The target has already been published.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, "kraken", is_stored=True)
+
+    async def hang(*_args: object, **_kwargs: object) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr(signal_service, "store_signal", hang)
+    flat = StrategySignal(instrument="BTC-USD", side="buy", strength=0.0, reason="t", price=1.0)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(strategy.emit_signal(flat), timeout=0.05)
+    assert steps == ["send"]
 
 
 @pytest.mark.asyncio
