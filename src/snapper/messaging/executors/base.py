@@ -1054,6 +1054,25 @@ def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
     return None
 
 
+_CANCEL_FILL_REP_REL_TOL = 16 * sys.float_info.epsilon
+_CANCEL_FILL_REP_ABS_TOL = 1e-12
+
+
+def _cancel_fill_shortfall(reported_filled: float, booked_cum_qty: float) -> bool:
+    """Return whether ``reported_filled`` exceeds ``booked_cum_qty`` beyond IEEE-754 error.
+
+    Uses ``max(1e-12, 16 * sys.float_info.epsilon * max(abs(reported_filled),
+    abs(booked_cum_qty)))`` so sequential binary64 accumulation drift cannot
+    wedge an already fully booked cancel while genuine shortfalls still fail
+    closed.
+    """
+    tol = max(
+        _CANCEL_FILL_REP_ABS_TOL,
+        _CANCEL_FILL_REP_REL_TOL * max(abs(reported_filled), abs(booked_cum_qty)),
+    )
+    return reported_filled > booked_cum_qty + tol
+
+
 def _fee_breakdown_payload(execution: ExecutionUpdate) -> str:
     """Preserve the venue's per-asset fee list without collapsing it.
 
@@ -4517,7 +4536,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             True when the terminal must wait for reconciliation to book the rest.
         """
-        if holder.cancel_reported_filled <= holder.last_seen_cum_qty + 1e-12:
+        if not _cancel_fill_shortfall(holder.cancel_reported_filled, holder.last_seen_cum_qty):
             return False
         logger.error(
             f"[{exchange_name}] Cancel for {holder.request.client_order_id} HELD: the "
@@ -7325,7 +7344,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if (
                 pending.stream_terminal_pending is not None
                 or pending.confirmed_requested_cancel is not None
-            ) and pending.cancel_reported_filled > pending.last_seen_cum_qty + 1e-12:
+            ) and _cancel_fill_shortfall(pending.cancel_reported_filled, pending.last_seen_cum_qty):
                 await self._recover_native_held_cancel_fills(pending, exchange_name)
             if pending.stream_terminal_pending is not None:
                 await self._process_execution(pending.stream_terminal_pending)
@@ -7449,8 +7468,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return math.isclose(
             actual,
             target_total,
-            rel_tol=16 * sys.float_info.epsilon,
-            abs_tol=1e-12,
+            rel_tol=_CANCEL_FILL_REP_REL_TOL,
+            abs_tol=_CANCEL_FILL_REP_ABS_TOL,
         )
 
     def _select_native_unmatched_fills(
@@ -7496,7 +7515,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if pending.cancel_proven_filled is None:
             await self._refresh_native_held_cancel_status(pending, exchange_oid, exchange_name)
         target_filled = pending.cancel_proven_filled
-        if target_filled is None or target_filled <= pending.last_seen_cum_qty + 1e-12:
+        if target_filled is None or not _cancel_fill_shortfall(
+            target_filled, pending.last_seen_cum_qty
+        ):
             return None
         if pending.recovery_blocked is not None:
             return None
@@ -7504,9 +7525,26 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending.unpublished_fills or self._has_unresolved_fill_frames(exchange_oid)
         ) and not await self._replay_before_correction(pending, exchange_oid):
             return None
-        if target_filled <= pending.last_seen_cum_qty + 1e-12:
+        if not _cancel_fill_shortfall(target_filled, pending.last_seen_cum_qty):
             return None
         return target_filled
+
+    async def _commit_native_recovered_fill_proof(
+        self,
+        pending: PendingOrderState,
+        exchange_oid: str,
+        venue_fills: list[KrakenFuturesOrderFill],
+        target_filled: float,
+    ) -> None:
+        """Carry exact page-coverage proof onto ``pending`` once every fill is booked."""
+        async with pending.fill_lock:
+            if (
+                all(self._has_published_exec_id(fill.fill_id, pending) for fill in venue_fills)
+                and not pending.unpublished_fills
+                and not self._has_unresolved_fill_frames(exchange_oid)
+            ):
+                pending.last_seen_cum_qty = max(pending.last_seen_cum_qty, target_filled)
+                pending.last_recorded_cum_qty = max(pending.last_recorded_cum_qty, target_filled)
 
     async def _recover_native_held_cancel_fills(
         self,
@@ -7547,6 +7585,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for fill in unmatched:
             fill_update = self._build_native_recovered_fill_update(exchange_oid, pending, fill)
             await self._process_execution(fill_update)
+        await self._commit_native_recovered_fill_proof(
+            pending, exchange_oid, venue_fills, target_filled
+        )
 
     def _escalate_unbookable_cancel_fill(
         self, pending: PendingOrderState, exchange_name: OrderExchange
@@ -7561,7 +7602,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if (
             pending.cancel_fill_escalated
             or self.pending_orders.get(client_order_id) is not pending
-            or pending.cancel_reported_filled <= pending.last_seen_cum_qty + 1e-12
+            or not _cancel_fill_shortfall(pending.cancel_reported_filled, pending.last_seen_cum_qty)
         ):
             return
         pending.cancel_fill_escalated = True
@@ -9993,7 +10034,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         if not has_cancel:
             return False
-        return pending.cancel_reported_filled > cum_qty + 1e-12 or cum_qty < expected_qty - 1e-12
+        return _cancel_fill_shortfall(
+            pending.cancel_reported_filled, cum_qty
+        ) or _cancel_fill_shortfall(expected_qty, cum_qty)
 
     def _build_execution_data(
         self,
