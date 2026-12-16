@@ -424,9 +424,28 @@ def _database_sqlstate(exc: Exception) -> str | None:
     return None
 
 
+_CANDLE_LOCK_SQLSTATES: Final = frozenset({"55P03", "40001", "40P01"})
+"""Rolled-back candle transactions that only lost a race for a lock.
+
+``55P03`` is a lock timeout, ``40001`` a serialization failure and ``40P01`` a
+deadlock. Retrying the same statements later succeeds, so neither a candle
+write nor a candle repair may drop its work on them.
+"""
+
+_CANDLE_STATEMENT_TIMEOUT_SQLSTATE: Final = "57014"
+"""A statement cancelled by ``statement_timeout``, which may or may not recur."""
+
+_CANDLE_WRITER_TIMEOUT_MAX_RETRIES: Final = 5
+"""Consecutive statement timeouts a candle batch survives before it is dropped.
+
+A statement that is too slow under load usually succeeds later, but one that
+is always too slow would hold the writer forever, so its retries are bounded.
+"""
+
+
 def _candle_write_needs_recovery(exc: Exception) -> bool:
-    """Retain connection failures and PostgreSQL lock-aborted candle writes for retry."""
-    return _is_disconnect_error(exc) or _database_sqlstate(exc) == "55P03"
+    """Retain connection failures and lock-aborted candle writes for retry."""
+    return _is_disconnect_error(exc) or _database_sqlstate(exc) in _CANDLE_LOCK_SQLSTATES
 
 
 def _driver_sqlstate(source: object) -> str | None:
@@ -880,6 +899,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "trade": 0,
             "feed_health": 0,
         }
+        self._candle_rows_lost: int = 0
+        self._candle_timeout_retries: int = 0
         self._candle_batch_max_rows: int = 100
         self._tick_batch_max_rows: int = 500
         self._trade_batch_max_rows: int = 500
@@ -3452,6 +3473,38 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         elif self._record_failed_candle_repair_attempt(key, pending.required_sequence):
             self._candle_repair_event.set()
 
+    def _retry_timed_out_candle_write(self, exc: Exception) -> bool:
+        """Keep a statement-timed-out candle write for a bounded number of retries.
+
+        Args:
+            exc: Failure of the candle write.
+
+        Returns:
+            True when the batch should be held for writer recovery; False when
+            the failure is not a statement timeout or the retries are used up.
+        """
+        if _database_sqlstate(exc) != _CANDLE_STATEMENT_TIMEOUT_SQLSTATE:
+            return False
+        if self._candle_timeout_retries >= _CANDLE_WRITER_TIMEOUT_MAX_RETRIES:
+            self._candle_timeout_retries = 0
+            return False
+        self._candle_timeout_retries += 1
+        return True
+
+    def _lose_candle_writes(self, rows: list[CandleUpsertRow], exc: Exception) -> None:
+        """Drop rows that will not be retried, and count them for the heartbeat.
+
+        Args:
+            rows: Candle rows the writer gives up on.
+            exc: The failure that ended them.
+        """
+        self._candle_rows_lost += len(rows)
+        logger.error(
+            f"candle writer dropped {len(rows)} rows without a commit "
+            f"(SQLSTATE={_database_sqlstate(exc)}, total lost={self._candle_rows_lost}): {exc}"
+        )
+        self._forget_candle_writes(rows)
+
     def _forget_candle_writes(self, rows: list[CandleUpsertRow]) -> None:
         """Forget queued rows that the writer dropped without a commit.
 
@@ -4468,7 +4521,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             A transient SQLSTATE or False after logging an ordinary failure.
         """
         sqlstate = _database_sqlstate(exc)
-        if sqlstate is not None and sqlstate in ("55P03", "40001", "40P01"):
+        if sqlstate is not None and sqlstate in _CANDLE_LOCK_SQLSTATES:
             return sqlstate
         logger.error(
             f"candle repair failed: symbol={key.symbol} timeframe={key.timeframe} "
@@ -5812,6 +5865,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "symbols": list(self.symbols),
             "symbol_count": len(self.symbols),
             "running": self.running,
+            "candle_rows_lost": self._candle_rows_lost,
         }
         if venue_health.meta:
             hb_meta[_VENUE_META_KEY] = dict(venue_health.meta)
@@ -6123,6 +6177,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 await repository.upsert_candles(batch)
             self._mark_candle_writes_committed(batch)
             self._flush_errors["candle"] = 0
+            self._candle_timeout_retries = 0
         except IntegrityError:
             writer_session = self._candle_writer_session
             if writer_session is not None:
@@ -6136,9 +6191,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if writer_session is not None:
                 with contextlib.suppress(Exception):
                     await writer_session.rollback()
-            if _candle_write_needs_recovery(e):
+            if _candle_write_needs_recovery(e) or self._retry_timed_out_candle_write(e):
                 raise _WriterSessionLostError(f"SQLSTATE={_database_sqlstate(e)}: {e}") from e
-            self._forget_candle_writes(batch)
+            self._lose_candle_writes(batch, e)
 
     async def _flush_single_candle_row(self, row: CandleUpsertRow) -> bool:
         """Flush one candle row during row-by-row fallback.
@@ -6172,6 +6227,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if writer_session is not None:
                 with contextlib.suppress(Exception):
                     await writer_session.rollback()
+            self._candle_rows_lost += 1
             self._forget_candle_write_sequence(row)
             return False
         except Exception as e:
@@ -6180,9 +6236,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if writer_session is not None:
                 with contextlib.suppress(Exception):
                     await writer_session.rollback()
-            if _candle_write_needs_recovery(e):
+            if _candle_write_needs_recovery(e) or self._retry_timed_out_candle_write(e):
                 raise _WriterSessionLostError(f"SQLSTATE={_database_sqlstate(e)}: {e}") from e
-            self._forget_candle_write_sequence(row)
+            self._lose_candle_writes([row], e)
             return True
 
     @staticmethod
@@ -6620,4 +6676,5 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "heartbeat_seq": self.heartbeat_seq,
             "exchange": self._get_exchange_name(),
             "flush_errors": dict(self._flush_errors),
+            "candle_rows_lost": self._candle_rows_lost,
         }

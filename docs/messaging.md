@@ -1386,6 +1386,16 @@ Candle flushes that hit an `IntegrityError` (e.g. out-of-order timestamps)
 fall back to row-by-row retry, isolating the bad row without losing the
 rest of the batch.  The repository `upsert_candles()` contract is unchanged.
 
+A candle flush that the database rolls back only because it lost a race,
+a lock timeout (`55P03`), a serialization failure (`40001`) or a deadlock
+(`40P01`), keeps its exact batch: the writer reopens its session and
+writes the same rows again. A statement cancelled by `statement_timeout`
+(`57014`) is kept the same way for up to five consecutive attempts, so a
+statement that is always too slow cannot hold the writer forever. Rows the
+writer gives up on, after those attempts, on any other error, or as an
+integrity skip, are counted in the heartbeat's `meta.candle_rows_lost` and
+logged with their SQLSTATE.
+
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.
 Counters reset to zero on the next successful flush of that same stream.

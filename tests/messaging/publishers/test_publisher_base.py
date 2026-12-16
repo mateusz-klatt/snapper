@@ -68,6 +68,7 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers.base import _CANDLE_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
+from snapper.messaging.publishers.base import _CANDLE_WRITER_TIMEOUT_MAX_RETRIES
 from snapper.messaging.publishers.base import _DARK_FEED_EXIT_CEILING_S
 from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
@@ -719,7 +720,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
 
     Given: A publisher that does not override the venue health hook.
     When: One heartbeat tick is built,
-    Then: The meta object carries only the three standard keys, so every
+    Then: The meta object carries only the standard keys, so every
         existing publisher's heartbeat is byte-identical to before the hook.
 
     Returns:
@@ -737,6 +738,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
         "symbols": ["BTC-USD"],
         "symbol_count": 1,
         "running": False,
+        "candle_rows_lost": 0,
     }
 
 
@@ -6523,11 +6525,13 @@ async def test_candle_lock_timeout_preserves_actual_pending_repair_output() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sqlstate", ["55P03", "57014", "40001", "40P01", None])
 async def test_candle_lock_timeout_scope_uses_structured_code_only(sqlstate: str | None) -> None:
-    """Only structured lock failures gain candle retention.
+    """Only structured transient failures gain candle retention.
 
     Given: a structured PostgreSQL error or an unstructured lock hint,
     When: the candle writer classifies the failed batch,
-    Then: only SQLSTATE 55P03 retains the batch and queue debt for recovery.
+    Then: a lock timeout, serialization failure, deadlock or statement
+        timeout retains the batch and queue debt for recovery; the
+        unstructured hint drops the batch and counts it as lost.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     error = (
@@ -6539,15 +6543,79 @@ async def test_candle_lock_timeout_scope_uses_structured_code_only(sqlstate: str
     row = _publisher_candle_row("c1")
     pub._candle_write_queue.put_nowait(row)
     batch = [pub._candle_write_queue.get_nowait()]
-    if sqlstate == "55P03":
+    if sqlstate is not None:
         with pytest.raises(_WriterSessionLostError):
             await pub._flush_candle_writer_batch(batch)
         assert batch == [row]
         assert pub._candle_write_queue._unfinished_tasks == 1
+        assert pub._candle_rows_lost == 0
     else:
         await pub._flush_candle_writer_batch(batch)
         assert batch == []
         await asyncio.wait_for(pub._candle_write_queue.join(), 1)
+        assert pub._candle_rows_lost == 1
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_keeps_timing_out_is_dropped_after_bounded_retries() -> None:
+    """A statement that is always too slow cannot hold the candle writer forever.
+
+    Given: a candle batch whose every write is cancelled by statement_timeout,
+    When: the writer retries it up to the bound and then once more,
+    Then: it is retained for each bounded retry, then dropped and counted as
+        lost, and the retry count starts again for the next batch.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("57014"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    row = _publisher_candle_row("c1")
+    pub._candle_write_queue.put_nowait(row)
+    batch = [pub._candle_write_queue.get_nowait()]
+    for _ in range(_CANDLE_WRITER_TIMEOUT_MAX_RETRIES):
+        with pytest.raises(_WriterSessionLostError):
+            await pub._flush_candle_writer_batch(batch)
+        assert batch == [row]
+    await pub._flush_candle_writer_batch(batch)
+    assert batch == []
+    await asyncio.wait_for(pub._candle_write_queue.join(), 1)
+    assert (pub._candle_rows_lost, pub._candle_timeout_retries) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_committed_batch_resets_the_statement_timeout_retries() -> None:
+    """A success between timeouts gives the next slow batch its full retry budget.
+
+    Given: a batch retained once after a statement timeout,
+    When: its retry commits,
+    Then: the timeout retry count is zero again and nothing is lost.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("57014"))
+    pub.repository = cast(
+        Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=[error, None]))
+    )
+    pub._mark_candle_writes_committed = MagicMock()
+    row = _publisher_candle_row("c1")
+    with pytest.raises(_WriterSessionLostError):
+        await pub._flush_candle_batch([row])
+    assert pub._candle_timeout_retries == 1
+    await pub._flush_candle_batch([row])
+    assert (pub._candle_timeout_retries, pub._candle_rows_lost) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_row_skipped_for_integrity_counts_as_lost() -> None:
+    """A row the database rejects for integrity is dropped and counted.
+
+    Given: a batch whose first write and single-row retry both raise IntegrityError,
+    When: the candle writer flushes it,
+    Then: the row is skipped and the lost-row count grows by one.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = IntegrityError("INSERT", {}, Exception("duplicate"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    await pub._flush_candle_batch([_publisher_candle_row("c1")])
+    assert pub._candle_rows_lost == 1
 
 
 @pytest.mark.asyncio
