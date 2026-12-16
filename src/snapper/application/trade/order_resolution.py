@@ -341,7 +341,7 @@ class OrderResolutionGuard:
                 VenueEvent.wallet_public_id.cast(String) != "",
                 VenueEvent.client_order_id != "",
                 VenueEvent.side.in_(("buy", "sell")),
-                VenueEvent.fill_size > 0,
+                (VenueEvent.fill_size > 0) | (VenueEvent.cum_fill_size > 0),
             )
             .order_by(VenueEvent.id)
         )

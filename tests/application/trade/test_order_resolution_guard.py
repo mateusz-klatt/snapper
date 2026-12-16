@@ -139,7 +139,10 @@ async def test_resolve_releases_only_on_proof(
     """
     await OrderResolutionStore(repository).open_guard(guard_row())
     await guard.refresh()
-    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    await add_event(repository, "fill_observed", exec_id="e1", fill_size=0.4)
+    await add_event(
+        repository, "fill_observed", exec_id="e2", status="filled", fill_size=0.6, cum_fill_size=1.0
+    )
     await repository.upsert_checkpoint(
         checkpoint_row(1), booked_fills=[booked_row("cid-1", "e1", 0.4)]
     )
@@ -265,8 +268,12 @@ async def test_stale_read_cannot_restore_a_released_or_superseded_generation(
     assert await guard.resolve(original) is None
 
 
+@pytest.mark.parametrize(("size", "cumulative"), [(1.0, None), (None, 1.0)])
 async def test_restart_skips_foreign_and_owner_reviewed_fills(
-    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+    guard: OrderResolutionGuard,
+    repository: SQLAlchemyRepository,
+    size: float | None,
+    cumulative: float | None,
 ) -> None:
     """Only unreviewed local observations require a new hold.
 
@@ -275,7 +282,13 @@ async def test_restart_skips_foreign_and_owner_reviewed_fills(
     Then: foreign recovery and recovery after the reset open no generation.
     """
     await add_event(
-        repository, "fill_observed", status="filled", side="buy", fill_size=1.0, fill_price=100.0
+        repository,
+        "fill_observed",
+        status="filled",
+        side="buy",
+        fill_size=size,
+        cum_fill_size=cumulative,
+        fill_price=100.0,
     )
     await guard.restore_unbookable_fills(repository, lambda _shard: False)
     assert guard.unresolved_orders() == []

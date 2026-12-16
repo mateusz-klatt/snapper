@@ -208,8 +208,8 @@ async def test_terminal_cumulative_above_booked_holds(repository: SQLAlchemyRepo
     """A cancel reporting a fill the consumer has not booked keeps the guard.
 
     Given: an ``order_terminal`` with ``cum_fill_size`` 0.4 and nothing booked,
-    When: proof runs, then the fill is booked and proof runs again,
-    Then: the first attempt is a mismatch and the second releases.
+    When: a receipt arrives before the matching venue execution,
+    Then: proof waits for both the booking and its execution identity.
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
@@ -219,6 +219,8 @@ async def test_terminal_cumulative_above_booked_holds(repository: SQLAlchemyRepo
     await repository.upsert_checkpoint(
         checkpoint_row(), booked_fills=[booked_row("cid-1", "E1", 0.4)]
     )
+    assert (await store.prove_and_release(key(), NOW)).outcome == "booked_mismatch"
+    await add_event(repository, "fill_observed", exec_id="E1", fill_size=0.4)
     assert (await store.prove_and_release(key(), NOW)).released is True
 
 
@@ -290,8 +292,17 @@ async def test_matching_finals_allow_earlier_partials_and_float_noise(
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
-    await add_event(repository, "fill_observed", status="partial", fill_size=0.1, cum_fill_size=0.1)
-    await add_event(repository, "fill_observed", status="filled", fill_size=0.2, cum_fill_size=0.3)
+    await add_event(
+        repository,
+        "fill_observed",
+        status="partial",
+        exec_id="E1",
+        fill_size=0.1,
+        cum_fill_size=0.1,
+    )
+    await add_event(
+        repository, "fill_observed", status="filled", exec_id="E2", fill_size=0.2, cum_fill_size=0.3
+    )
     await add_event(repository, "order_terminal", status="filled", cum_fill_size=0.1 + 0.2)
     await repository.upsert_checkpoint(
         checkpoint_row(),

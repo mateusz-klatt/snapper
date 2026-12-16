@@ -90,7 +90,9 @@ async def test_proof_releases_terminal_order_booked_to_venue_cumulative(
     """
     store = OrderResolutionStore(repository)
     assert await store.open_guard(guard_row()) is True
-    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    await add_event(
+        repository, "fill_observed", status="filled", exec_id="e1", fill_size=1.0, cum_fill_size=1.0
+    )
     await repository.upsert_checkpoint(
         checkpoint_row(), booked_fills=[booked_row("cid-1", "e1", 1.0)]
     )
@@ -206,6 +208,89 @@ async def test_proof_requires_one_matching_receipt_per_identified_execution(
     proof = await store.prove_and_release(key(), NOW)
 
     assert (proof.outcome, proof.venue_cum, proof.booked) == (expected, 1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("fills", "receipts", "expected"),
+    [
+        ((("E1", 0.25, None), (None, 0.75, None)), (("E1", 0.25), ("X", 0.75)), False),
+        ((("E1", None, 1.0),), (("E1", 0.25), ("X", 0.75)), False),
+        ((), (("X", 1.0),), False),
+        ((("E1", None, 0.25), ("E2", 0.25, None)), (("E1", 0.75), ("E2", 0.25)), False),
+        ((("E1", 1.0, None), ("status", None, 1.0)), (("E1", 1.0),), True),
+        ((("E1", None, 1.0),), (("E1", 1.0),), True),
+        ((("E1", None, 0.75), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), False),
+        ((("E1", None, 0.6), ("E2", None, 1.0)), (("E1", 0.2), ("E2", 0.8)), False),
+        ((("E1", None, 0.5), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), False),
+        ((("E1", None, 0.75),), (("E1", 1.0),), False),
+        ((("E1", None, 1.0),), (("E1", 0.0),), False),
+        ((("E1", 0.5, 0.75), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), False),
+        ((("E1", 0.5, 1.0), ("E2", 0.5, 1.0)), (("E1", 0.5), ("E2", 0.5)), False),
+        (
+            (("E1", 1.0 - 1e-10, 1.0), ("E2", 1e-10, 1.0)),
+            (("E1", 1.0 - 1e-10), ("E2", 1e-10)),
+            False,
+        ),
+        ((("E1", 0.5, 1.0), ("E2", 0.5, 0.5)), (("E1", 0.5), ("E2", 0.5)), True),
+        ((("E1", 0.5, 1.0), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), True),
+        ((("E1", 1.0, None), ("status", None, 0.75)), (("E1", 1.0),), False),
+        ((("status", None, 1.0), ("E1", 1.0, 1.0)), (("E1", 1.0),), True),
+        (
+            (("E1", 0.25, None), ("E2", 0.5, 0.75), ("E3", 0.25, None)),
+            (("E1", 0.25), ("E2", 0.5), ("E3", 0.25)),
+            False,
+        ),
+        (
+            (("E1", 0.5, 0.5 - 4e-10), ("E2", 0.5, 1.0)),
+            (("E1", 0.5 + 4e-10), ("E2", 0.5 - 4e-10)),
+            False,
+        ),
+        (
+            (("E1", 0.25, None), ("E2", 0.25, 0.5 - 4e-10), ("E3", 0.5, 1.0)),
+            (("E1", 0.25 + 2e-10), ("E2", 0.25 + 2e-10), ("E3", 0.5 - 4e-10)),
+            False,
+        ),
+        ((("E1", 0.25, None), ("E2", 0.75, None)), (("E1", 0.25), ("E2", 0.75), ("X", 0.0)), False),
+        ((("E1", 1.0, None), (None, None, 1.0)), (("E1", 1.0),), False),
+        ((("E1", None, 1.0),), (("X", 1.0),), False),
+        ((("E1", 0.25, None), ("E2", 0.75, None)), (("E1", 0.25), ("E2", 0.75)), True),
+        ((("E1", 1.0, None), ("status", None, 1.0)), (("E1", 1.0), ("status", 0.0)), False),
+    ],
+)
+async def test_proof_accounts_for_every_receipt_and_distinguishes_status_reports(
+    repository: SQLAlchemyRepository,
+    fills: tuple[tuple[str | None, float | None, float | None], ...],
+    receipts: tuple[tuple[str, float], ...],
+    expected: bool,
+) -> None:
+    """Every receipt must refer to an execution with compatible evidence.
+
+    Given: a terminal order with a cumulative of one and receipts totaling one,
+    When: release proof compares native identities and individual quantities,
+    Then: an unambiguous single receipt or complete deltas must explain every
+        cumulative. A corroborating status adds no extra booking requirement.
+    """
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    for identity, size, cumulative in fills:
+        await add_event(
+            repository,
+            "fill_observed",
+            exec_id=identity,
+            fill_size=size,
+            cum_fill_size=cumulative,
+        )
+    await add_event(repository, "order_terminal", status="filled", cum_fill_size=1.0)
+    await repository.upsert_checkpoint(
+        checkpoint_row(),
+        booked_fills=[booked_row("cid-1", identity, size) for identity, size in receipts],
+    )
+
+    proof = await store.prove_and_release(key(), NOW)
+
+    assert proof.released is expected
+    assert proof.outcome == ("released" if expected else "booked_mismatch")
+    assert bool(await store.list_open()) is not expected
 
 
 @pytest.mark.parametrize("conflict", ["fee", "fee_asset", "venue_timestamp"])
@@ -331,7 +416,14 @@ async def test_cancelled_alone_does_not_release_unbooked_fills(
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
-    await add_event(repository, "fill_observed", status="partial", fill_size=0.4, cum_fill_size=0.4)
+    await add_event(
+        repository,
+        "fill_observed",
+        status="partial",
+        exec_id="e1",
+        fill_size=0.4,
+        cum_fill_size=0.4,
+    )
     await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.4)
     proof = await store.prove_and_release(key(), NOW)
     assert (proof.outcome, proof.venue_cum, proof.booked) == ("booked_mismatch", 0.4, 0.0)
@@ -829,7 +921,9 @@ async def test_late_fill_with_a_conflicting_final_keeps_reopened_guard(
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
-    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    await add_event(
+        repository, "fill_observed", status="filled", exec_id="e1", fill_size=1.0, cum_fill_size=1.0
+    )
     await repository.upsert_checkpoint(
         checkpoint_row(1), booked_fills=[booked_row("cid-1", "e1", 1.0)]
     )
@@ -842,7 +936,9 @@ async def test_late_fill_with_a_conflicting_final_keeps_reopened_guard(
     )
     late = await store.prove_and_release(key(generation=1), NOW)
     assert (late.outcome, late.booked) == ("booked_mismatch", 1.2)
-    await add_event(repository, "fill_observed", status="filled", fill_size=0.2, cum_fill_size=1.2)
+    await add_event(
+        repository, "fill_observed", status="filled", exec_id="e2", fill_size=0.2, cum_fill_size=1.2
+    )
     assert (await store.prove_and_release(key(generation=1), NOW)).outcome == "ambiguous_evidence"
     assert [guard.key for guard in await store.list_open()] == [key(generation=1)]
     assert await facts(repository) == [("cid-1", 0, "released", "proof")]
@@ -862,7 +958,9 @@ async def test_late_fill_after_owner_reset_releases_with_consistent_final(
     async with repository.session() as session:
         await release_by_owner(session, await list_open_guards(session), ("op", "reviewed"), NOW)
         await session.commit()
-    await add_event(repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0)
+    await add_event(
+        repository, "fill_observed", status="filled", exec_id="e1", fill_size=1.0, cum_fill_size=1.0
+    )
     reopened = await store.reopen_after_late_fill(key(), NOW)
     assert reopened is not None and reopened == key(generation=1)
     assert (await store.prove_and_release(reopened, NOW)).outcome == "booked_mismatch"
