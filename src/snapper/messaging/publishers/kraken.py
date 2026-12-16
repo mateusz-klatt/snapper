@@ -1285,17 +1285,17 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._request_candle_catchup()
 
     def _recover_voided_candle_windows(self, voided: list[_CandleRepairKey]) -> None:
-        """Queue lost windows for repair from native history in trade-built mode.
+        """Queue lost windows for repair from the stored minutes.
 
-        The catchup requested by the same break supplies the missing minutes.
-        Symbols without candle persistence are skipped: their repair has no
-        stored minutes to read.
+        Both 1m sources synthesize the higher timeframes from the 1m stream, so
+        a break voids the same windows whether the live minutes come from the
+        native ``ohlc:1m`` channel or from trades. The catchup requested by the
+        same break supplies any missing minutes. Symbols without candle
+        persistence are skipped: their repair has no stored minutes to read.
 
         Args:
             voided: Windows the live path can no longer emit.
         """
-        if self.settings.spot_candle_source != "trade_built":
-            return
         policy = self._persist_policy
         self._schedule_voided_candle_recoveries(
             [
@@ -1308,8 +1308,6 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
-        if self.settings.spot_candle_source != "trade_built":
-            return None
         if self.running and (
             self._strategy_symbol_read_failed
             or not self._voided_candle_windows.isdisjoint(self._pending_candle_repairs)

@@ -3970,10 +3970,11 @@ def _stored_hour() -> CandleRow:
 
 def _live_hour_publisher(
     stored: set[datetime] | None = None,
+    source: str = "trade_built",
 ) -> tuple[KrakenMarketDataPublisher, AsyncMock]:
-    """Build a live trade-built publisher with stored minutes, and its bus send."""
+    """Build a live publisher with stored minutes and the given 1m source, and its bus send."""
     publisher = _publisher()
-    publisher.settings.spot_candle_source = "trade_built"
+    publisher.settings.spot_candle_source = source
     publisher._persist_policy = None
     publisher._ensure_instrument = AsyncMock(return_value=INSTRUMENT_ID)
     publisher._candle_aggregator = CandleAggregator(["1h"], live_epoch=HOUR, forward_fill=True)
@@ -4684,7 +4685,7 @@ async def test_strategy_symbol_cache_refresh_is_nonblocking_and_retains_last_suc
         assert publisher._strategy_symbols.symbols == frozenset()
         assert calls == 3
         publisher.settings.spot_candle_source = "native"
-        assert publisher._candle_repair_priority_symbols() is None
+        assert publisher._candle_repair_priority_symbols() is publisher._strategy_symbols
 
 
 @pytest.mark.asyncio
@@ -4731,14 +4732,19 @@ async def test_initial_strategy_lookup_failure_wakes_a_short_retry_without_voide
 
 
 @pytest.mark.asyncio
-async def test_hour_voided_by_reconnects_is_announced_once_after_it_settles() -> None:
+@pytest.mark.parametrize("source", ["trade_built", "native"])
+async def test_hour_voided_by_reconnects_is_announced_once_after_it_settles(source: str) -> None:
     """Reconnects inside the hour must not hide that hour from live strategies.
+
+    The native ``ohlc:1m`` source synthesizes its higher timeframes from the
+    1m stream exactly like the trade-built one, so a break voids its hour the
+    same way and the stored minutes must rebuild it.
 
     Given: Two breaks inside one hour whose gaps history fills before the close.
     When: The live roll-up stays silent, the hour settles, and a catchup repeats.
     Then: Nothing is sent early, the stored hour is sent once, and repeats are silent.
     """
-    publisher, send = _live_hour_publisher()
+    publisher, send = _live_hour_publisher(source=source)
     aggregator = cast(CandleAggregator, publisher._candle_aggregator)
     live: list[tuple[str, CandleUpdate]] = []
     with freeze_time(HOUR) as clock:
@@ -4894,16 +4900,24 @@ async def test_live_publication_ends_the_recovery_only_when_it_was_sent(sent: bo
 
 @pytest.mark.parametrize(
     "source,persisted,queued",
-    [("trade_built", True, True), ("trade_built", False, False), ("native", True, False)],
+    [
+        ("trade_built", True, True),
+        ("trade_built", False, False),
+        ("native", True, True),
+        ("native", False, False),
+    ],
 )
-def test_only_persisted_trade_built_windows_are_recovered(
+def test_only_persisted_windows_are_recovered(
     source: Literal["native", "trade_built"], persisted: bool, queued: bool
 ) -> None:
-    """Recovery is queued only where native history repairs stored minutes.
+    """Recovery is queued wherever stored minutes can rebuild the lost window.
+
+    Both 1m sources synthesize the higher timeframes, so the source does not
+    matter; only a symbol without candle persistence has nothing to read.
 
     Given: A lost hour under one candle source and persistence policy.
     When: The break hands the lost window over.
-    Then: Only a persisted symbol in trade-built mode gets a pending repair.
+    Then: Only a persisted symbol gets a pending repair.
     """
     publisher, _send = _live_hour_publisher()
     publisher.settings.spot_candle_source = source

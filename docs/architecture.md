@@ -1471,7 +1471,9 @@ window that was open at that moment, so the live roll-up never publishes it.
 In trade-built mode the interrupted minute itself counts as lost, so a break in
 a window's opening minute voids that window too.
 The break itself queues a historical repair of each voided window for the
-moment the window settles. Kraken Spot in trade-built mode runs due repairs in
+moment the window settles, with either Kraken Spot 1m source: both synthesize
+the higher timeframes, so the stored minutes rebuild the window even when the
+native catchup finds nothing to insert. Kraken Spot runs due repairs in
 batches of up to four groups, checking the queue again after each batch.
 The repair loop yields between batches while ready work remains and applies
 the debounce delay to individual event-driven retries during that backlog.
