@@ -54,7 +54,7 @@ psutil = "^7.2.2"
 statsmodels = "^0.15.0"
 python-socks = {extras = ["asyncio"], version = "^3.2.2"}
 PySocks = "^1.7.1"
-pyroute2 = "^0.9.7"
+pyroute2 = "^0.9.8"
 websockets = "^17.4"
 
 [tool.poetry.group.cloud.dependencies]
