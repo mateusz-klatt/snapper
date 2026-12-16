@@ -37,6 +37,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import PositionProduct
 from snapper.core.live_halt_risk import on_step
+from snapper.core.live_loss_risk import LIVE_LOSS_REFUSAL_CODES
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import ended_evidence
@@ -1073,18 +1074,21 @@ async def latch_cancel_commands(session: AsyncSession, episode_id: str) -> Seque
 
 
 async def stopped_by_live_halt(session: AsyncSession, command_public_ids: Sequence[str]) -> bool:
-    """Return whether the halt cancelled or refused any of these orders or their flattens.
+    """Return whether a stop cancelled or refused any of these orders or their flattens.
 
     The evidence is durable and outlives a reset, so an exposure the stop
-    created is never flattened automatically later either.
+    created is never flattened automatically later either. A refusal by the
+    loss limit counts as a stop too: the second leg of a pair can be refused
+    before the latch is set, and a person decides then, not an automatic
+    flatten.
 
     Args:
         session: Caller-owned session.
         command_public_ids: Original order commands of one paired group.
 
     Returns:
-        True when a sweep cancel targets one of the orders, or a halt refusal
-        ended one of them.
+        True when a sweep cancel targets one of the orders, or a halt or loss
+        refusal ended one of them.
     """
     ids = tuple(command_public_ids)
     prefix = f"{LIVE_HALT_CANCEL_KEY_PREFIX}:"
@@ -1102,7 +1106,7 @@ async def stopped_by_live_halt(session: AsyncSession, command_public_ids: Sequen
             ),
             and_(
                 TradeCommand.public_id.in_(related),
-                TradeCommand.last_error.in_(LIVE_HALT_REFUSAL_CODES),
+                TradeCommand.last_error.in_(LIVE_HALT_REFUSAL_CODES | LIVE_LOSS_REFUSAL_CODES),
             ),
         ),
     )

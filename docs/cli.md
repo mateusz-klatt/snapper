@@ -218,6 +218,9 @@ system account that ran the command. The stored JSON has an explicit `kind`
 of `owner-waiver-margin-capable-key` and records the key's margin or borrow
 capability.
 
+For the permissions used by the live Spot executor, see
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
+
 The one-shot gate accepts either kind when it is bound to the credential
 revision the executor currently has loaded, and it logs which kind it used.
 It still refuses a mismatched or stale revision, and it still refuses when
@@ -2190,13 +2193,51 @@ snapper polygon-backfill-grouped [OPTIONS]
 | `--csv` / `--no-csv` | flag | `--csv` | Save data to CSV files |
 | `--adjusted` / `--unadjusted` | flag | `--adjusted` | Use adjusted prices |
 
+## Live loss
+
+`snapper live-loss status` prints JSON for each live Kraken wallet. Check the
+target database on stderr, both equity readings, account ID, pending entries
+and anchor before changing anything. Use the existing `snapper stop-live-trading
+--operator NAME --reason REASON` for an immediate manual stop.
+
+The following are independent examples. Replace the placeholders with reviewed
+IDs. The operator must be an active administrator. Each change writes an audit
+record. A confirmation returns a new anchor ID. Repeat `--ledger-id` once
+per reviewed entry. Snapper computes the EUR adjustment from the stored
+Kraken ledger entry and price evidence.
+
+```shell
+snapper live-loss seal --wallet WALLET_UUID --operator NAME --reason "Opening equity verified" --confirm-no-pending-withdrawals
+snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason "Deposit settled" --anchor-id ANCHOR_UUID --ledger-id LEDGER_ID
+snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget --confirm-no-pending-withdrawals
+```
+
+Re-anchoring starts a fresh loss budget. Sealing and re-anchoring require
+halted mode, fresh evidence and a settled wallet. Check Kraken for pending
+withdrawals before passing `--confirm-no-pending-withdrawals`. Omitting that
+flag refuses both commands. The current balance alone cannot prove settlement.
+Wait for the latest attempt to identify the account and include a valid
+ledger-covered sample. Re-anchoring requires a new sample. Neither action
+releases a stop. A credit without a usable price stays pending and shows
+`null` in both `proposed_eur` and `minimum_eur`. Restore pricing before
+confirming the entry. A funding confirmation refused because the CLI operator
+is missing or lacks administrator permission writes a
+`live-loss-funding-refused` audit. See
+[Confirming ledger funding](operations.md#confirming-ledger-funding).
+
+A replacement wallet on the same Kraken account remains blocked while the old
+wallet's anchor is open. An active human administrator can close that budget
+through the [halt reset](operations.md#releasing-the-latch). The reset records
+the old loss and closes its budget. Wait for fresh samples from the replacement
+wallet, then use `live-loss seal` while the mode is still halted.
+
 ## Data Archive
 
 ### `archive`
 
 Export data to CSV archive files.  Supports candle cache projection,
 append-only event tables (`ticks`, `trades`, `signals`, `executions`,
-`telemetry`, `control`), and SCD2 state tables (`orders`, `positions`,
+`telemetry`, `control`, `live_loss_samples`), and SCD2 state tables (`orders`, `positions`,
 `instruments`, `instrument_specs`, `settings`, `symbols`,
 `symbol_aliases`, `symbol_exchange_capabilities`, `users`,
 `user_login_events`, `market_snapshots`, `process_runs`,
@@ -2212,7 +2253,7 @@ snapper archive [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--table` | TEXT | `candles` | Table to archive. Accepts `candles`, `candles-audit`, any event table (`ticks`, `trades`, `signals`, `executions`, `telemetry`, `control`), or any state table (see the section intro for the full list). |
+| `--table` | TEXT | `candles` | Table to archive. Accepts `candles`, `candles-audit`, any event table (`ticks`, `trades`, `signals`, `executions`, `telemetry`, `control`, `live_loss_samples`), or any state table (see the section intro for the full list). |
 | `--exchange` | TEXT | None | Exchange filter (e.g. `polygon`, `kraken`) |
 | `--symbol` | TEXT | None | Native symbol filter (e.g. `BTC-USD`), resolved to stable archive_symbol |
 | `--timeframe` | TEXT | `1m` | Candle timeframe (`1m`, `5m`, `1h`, `1d`) — `candles` and `candles-audit` only |
@@ -2231,7 +2272,7 @@ snapper archive [OPTIONS]
 ```text
 Candles:  {output_dir}/{exchange}/cache/{timespan}/{archive_symbol}/{year}/{date}.csv
 Events:   {output_dir}/archive/{table}/{exchange}/{archive_symbol}/{year}/{date}.csv
-Flat:     {output_dir}/archive/{table}/{year}/{date}.csv  (telemetry, control)
+Flat:     {output_dir}/archive/{table}/{year}/{date}.csv  (telemetry, control, live_loss_samples)
 ```
 
 **Examples:**
@@ -2275,9 +2316,11 @@ snapper archive --table instruments --day 2024-03-15
   spot/margin signals, which the archiver does not consult. Executions
   still export to CSV — only the DB delete is refused. As a direct
   consequence, execution storage is currently **UNBOUNDED**: no
-  automatic retention prunes it (only telemetry has a configured
-  retention policy), and no manual purge path exists. Bounding execution
+  automatic retention prunes it and no manual purge path exists. Bounding execution
   storage is deferred pending an anchor-aware retention design.
+- Purging `live_loss_samples` keeps 30 days, both samples behind each loss halt,
+    every anchor and outage reference, each wallet's latest identified sample
+    and each account's latest valid sample. An unreferenced breach can expire.
 - Event archive CSV files include full temporal metadata (`public_id`,
   `timestamp`, `known_to`, `session_id`, `sequence_id`).
 - Merge/dedup for events uses `(public_id, timestamp, known_to)` as key.

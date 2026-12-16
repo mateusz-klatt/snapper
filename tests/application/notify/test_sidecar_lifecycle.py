@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from snapper.application.notify.apns_client import ApnsClientPool
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
+from snapper.application.notify.live_loss_paging import LiveLossPagingScanner
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.sidecar import NotifySidecar
@@ -93,6 +94,7 @@ class _Harness:
             portfolio_drift_recovery_scanner=cast(PortfolioDriftRecoveryScanner, self.scanner),
         )
         self.sidecar._live_halt_paging_scanner = MagicMock(spec=LiveHaltPagingScanner)
+        self.sidecar._live_loss_paging_scanner = MagicMock(spec=LiveLossPagingScanner)
         self.sidecar._drain_outbox = AsyncMock()
         self.sidecar._process_retry_queue_loop = self.retry.run
 

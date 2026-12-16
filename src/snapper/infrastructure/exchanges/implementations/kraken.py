@@ -157,6 +157,7 @@ from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
 from snapper.infrastructure.symbols.functions import kraken_rest_to_native
+from snapper.infrastructure.symbols.functions import kraken_websocket_to_native
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 from snapper.infrastructure.symbols.functions import native_to_kraken_asset_class
 from snapper.infrastructure.symbols.functions import native_to_kraken_rest
@@ -586,6 +587,59 @@ def _kraken_user_order_descr(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(descr_raw, dict):
         return descr_raw
     return {}
+
+
+def _mapping_nonneg_finite_float(mapping: dict[str, Any], key: str) -> float | None:
+    """Return a non-negative finite float field value, or None when absent or invalid."""
+    raw = mapping.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _reported_float(value: float | None) -> float:
+    """Return a parsed non-negative float or zero when absent."""
+    return 0.0 if value is None else value
+
+
+def _ccxt_order_fill_reported(
+    ccxt_order: dict[str, Any],
+    raw_amount: float | None,
+    raw_filled: float | None,
+    raw_remaining: float | None,
+) -> bool:
+    """Return whether a CCXT Kraken order carries raw venue quantity provenance.
+
+    CCXT's ``safe_order`` can synthesize ``filled = 0.0`` and
+    ``remaining = amount`` when Kraken's raw ``QueryOrders`` payload carries
+    trade IDs alongside an absent, null, or blank ``vol_exec``. Require both
+    explicit raw Kraken ``info.vol`` and ``info.vol_exec`` and agreement with
+    the normalized CCXT quantities before treating the fill total as proven.
+    """
+    if raw_amount is None or raw_filled is None or raw_remaining is None:
+        return False
+    info = ccxt_order.get("info")
+    if not isinstance(info, dict):
+        return False
+    info_amount = _mapping_nonneg_finite_float(info, "vol")
+    info_filled = _mapping_nonneg_finite_float(info, "vol_exec")
+    if info_amount is None or info_filled is None:
+        return False
+    return (
+        math.isclose(raw_amount, info_amount)
+        and math.isclose(raw_filled, info_filled)
+        and math.isclose(raw_filled + raw_remaining, raw_amount)
+    )
 
 
 def _mapping_float_value(mapping: dict[str, Any], key: str) -> float:
@@ -2835,6 +2889,41 @@ class KrakenExchangeClient(ExchangeClientBase):
             balances[asset] = wallet_decimal(raw_amount)
         return balances
 
+    async def read_account_balances(self) -> dict[str, Decimal]:
+        """Read every account balance, with EUR and the amounts held by open orders.
+
+        Kraken documents Balance as "all cash balances, net of pending
+        withdrawals". It does not subtract amounts that open orders hold.
+
+        Returns:
+            Signed units by canonical asset.
+
+        Raises:
+            ValueError: When two entries name one asset or an amount is no number.
+        """
+        result = await self._read_oneshot_private_result("Balance", {})
+        balances: dict[str, Decimal] = {}
+        for raw_asset, raw_amount in result.items():
+            asset = self._oneshot_currency_code(raw_asset)
+            if not asset or asset in balances:
+                raise ValueError("Ambiguous Kraken balance asset")
+            amount = Decimal(str(raw_amount))
+            if not amount.is_finite():
+                raise ValueError("Nonfinite Kraken balance")
+            balances[asset] = amount
+        return balances
+
+    def ledger_asset(self, asset: str) -> str:
+        """Decode the asset of a ledger entry like the asset of a balance.
+
+        Args:
+            asset: Kraken asset code.
+
+        Returns:
+            Canonical asset code.
+        """
+        return self._oneshot_currency_code(asset)
+
     async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
         """Read the gross long and short size of every open margin pair.
 
@@ -2987,6 +3076,24 @@ class KrakenExchangeClient(ExchangeClientBase):
             parse_trade_balance_payload,
         )
 
+    async def read_eur_trade_balance(self) -> KrakenTradeBalance:
+        """Read TradeBalance valued in EUR.
+
+        Returns:
+            Evidence fields, with every amount in EUR.
+
+        Raises:
+            RuntimeError: When API credentials are missing.
+            KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
+            ValueError: When the envelope is malformed.
+        """
+        return await self._read_private_ledger_payload(
+            self._get_ledger_ccxt_client().privatePostTradeBalance,
+            {"asset": "ZEUR"},
+            "privatePostTradeBalance",
+            parse_trade_balance_payload,
+        )
+
     async def _read_private_ledger_payload[PayloadT](
         self,
         func: Callable[..., object],
@@ -3115,6 +3222,57 @@ class KrakenExchangeClient(ExchangeClientBase):
         except Exception as e:
             logger.error(f"WebSocket tick subscription error: {e}")
             raise
+
+    def trade_live_since(self, ws_symbol: str) -> float | None:
+        """Return when a trade stream's current live stretch began, if it is live.
+
+        Args:
+            ws_symbol: Wire-format symbol.
+
+        Returns:
+            Wall-clock start of the live stretch, or None.
+        """
+        return self._health_tracker.live_since("trade", ws_symbol)
+
+    def await_trade_replay(self, ws_symbols: list[str]) -> int:
+        """Stop treating these trade streams as live until the replay re-confirms them.
+
+        The trade builder also forgets each symbol's history, so the first minute
+        that streams again is withheld rather than emitted without its earlier
+        trades.
+
+        Args:
+            ws_symbols: Wire-format symbols of the trade subscriptions that a
+                broken connection carried.
+
+        Returns:
+            How many confirmed trade entries now await their replay.
+        """
+        for ws_symbol in ws_symbols:
+            self._forget_trade_history(ws_symbol)
+        return self._health_tracker.await_replay("trade", ws_symbols)
+
+    def _on_dark_recovery_claimed(self, channel: str, symbol: str) -> None:
+        """Withhold a dark trade stream's first minute after its re-subscribe.
+
+        Args:
+            channel: Tracker channel key of the claimed stream.
+            symbol: Wire-format symbol of the claimed stream.
+        """
+        if channel == "trade":
+            self._forget_trade_history(symbol)
+
+    def _forget_trade_history(self, ws_symbol: str) -> None:
+        """Reinstate the trade builder's cold-start guard for one interrupted stream.
+
+        Args:
+            ws_symbol: Wire-format symbol of the interrupted trade stream.
+        """
+        try:
+            native = kraken_websocket_to_native(ws_symbol)
+        except ValueError:
+            return
+        self._trade_built_candle_builder.forget_symbol_history(native)
 
     def _seed_ticker_health(self, ws_symbols: list[str]) -> int:
         """Seed ticker health entries for the subscribed universe.
@@ -4370,24 +4528,47 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _handle_trade_data(self, data: Any) -> None:
         """Parse and enqueue trade data.
 
+        Each row is parsed on its own, and only a decoded row counts as
+        evidence that its symbol's stream is live. A row that fails to parse is
+        a lost trade, so after the frame its symbol's stream stops counting as
+        live until its next frame, and the trade builder forgets its history:
+        no flat bar and no real bar is published for a minute that may lack the
+        lost trade. A failed row whose symbol is blank, missing or not a
+        tracked trade stream, a row that is not an object at all, or a payload
+        that is not a list of rows, could belong to any stream, so it ends them
+        all.
+
         Args:
             data: Raw trade data from WebSocket.
         """
-        try:
-            if isinstance(data, list):
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    wire_symbol = item.get("symbol")
-                    if isinstance(wire_symbol, str):
-                        self._health_tracker.mark_data_seen("trade", wire_symbol)
-            trade_list = parse_kraken_trade_list(data)
-            for trade_data in trade_list:
+        lost: list[str] = [] if isinstance(data, list) else self._trade_stream_symbols()
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                lost.extend(self._trade_stream_symbols())
+                continue
+            raw_symbol = item.get("symbol")
+            wire_symbol = raw_symbol if isinstance(raw_symbol, str) and raw_symbol.strip() else None
+            trades = parse_kraken_trade_list([item])
+            if not trades:
+                tracked = self._trade_stream_symbols()
+                lost.extend([wire_symbol] if wire_symbol in tracked else tracked)
+                continue
+            if wire_symbol is not None:
+                self._health_tracker.mark_data_seen("trade", wire_symbol)
+            for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:
                     self._fold_observed_trade_candle(trade_data)
-        except ValueError as e:
-            logger.warning(f"Failed to parse trade data: {e}")
+        if lost:
+            self.await_trade_replay(list(dict.fromkeys(lost)))
+
+    def _trade_stream_symbols(self) -> list[str]:
+        """Return every trade stream the tracker knows, for a lost row without a symbol.
+
+        Returns:
+            Wire-format symbols of all tracked trade streams.
+        """
+        return [symbol for channel, symbol in self._health_tracker.snapshot() if channel == "trade"]
 
     async def _handle_executions_data(self, message: dict[str, Any]) -> None:
         """Persist full private message selectors before parsing and await execution backpressure.
@@ -5074,6 +5255,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         ccxt_symbol = ccxt_order.get("symbol")
         native_symbol = ccxt_to_native(ccxt_symbol) if ccxt_symbol else ""
         info = ccxt_order.get("info")
+        raw_amount = _mapping_nonneg_finite_float(ccxt_order, "amount")
+        raw_filled = _mapping_nonneg_finite_float(ccxt_order, "filled")
+        raw_remaining = _mapping_nonneg_finite_float(ccxt_order, "remaining")
         return ExchangeOrderSnapshot(
             id=ccxt_order["id"],
             reduce_only=ccxt_order.get("reduceOnly") is True
@@ -5082,11 +5266,11 @@ class KrakenExchangeClient(ExchangeClientBase):
             symbol=native_symbol,
             side=_CCXT_SIDE_MAP.get(ccxt_order.get("side", ""), OrderSideEnum.BUY),
             type=_resolve_ccxt_order_type(ccxt_order),
-            amount=float(ccxt_order.get("amount") or 0),
+            amount=_reported_float(raw_amount),
             price=_resolve_ccxt_fill_price(ccxt_order),
             status=_CCXT_STATUS_MAP[ccxt_order["status"]],
-            filled=float(ccxt_order.get("filled") or 0),
-            remaining=float(ccxt_order.get("remaining") or 0),
+            filled=_reported_float(raw_filled),
+            remaining=_reported_float(raw_remaining),
             timestamp=(
                 ccxt_order["timestamp"] / 1000.0 if ccxt_order.get("timestamp") else time.time()
             ),
@@ -5095,6 +5279,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 str(ccxt_order["fee"]["currency"])
                 if ccxt_order.get("fee") and ccxt_order["fee"].get("currency")
                 else None
+            ),
+            filled_reported=_ccxt_order_fill_reported(
+                ccxt_order, raw_amount, raw_filled, raw_remaining
             ),
         )
 
@@ -5129,8 +5316,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             KeyError: If the order ``status`` is missing or unknown.
         """
         descr = _kraken_user_order_descr(payload)
-        amount = _mapping_float_value(payload, "vol")
-        filled = _mapping_float_value(payload, "vol_exec")
+        raw_amount = _mapping_nonneg_finite_float(payload, "vol")
+        raw_filled = _mapping_nonneg_finite_float(payload, "vol_exec")
+        amount = _reported_float(raw_amount)
+        filled = _reported_float(raw_filled)
         order_type = _resolve_kraken_user_order_type(_mapping_string_value(descr, "ordertype"))
         limit_price = _resolve_kraken_user_limit_price(descr, order_type)
         average_price = _mapping_float_value(payload, "price")
@@ -5152,6 +5341,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             fee_currency=_resolve_kraken_user_fee_currency(
                 native_symbol, _mapping_string_value(payload, "oflags"), fee
             ),
+            filled_reported=raw_amount is not None and raw_filled is not None,
             reduce_only=payload.get("reduce_only") is True,
         )
 

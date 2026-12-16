@@ -51,6 +51,8 @@ from snapper.application.trade.live_wallet_admission import wallet_command_admis
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.engine_orders import ENGINE_BUY_ID
+from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -1851,7 +1853,7 @@ class TradingEngineService:
         if not self._prepared_order_is_current(prepared, policy):
             await self.refuse_claimed_oneshot_signal(policy, signal_public_id, "stale-prepared")
             return None
-        reason = "engine-buy" if prepared.side == TradeSideEnum.BUY else "engine-sell"
+        reason = ENGINE_BUY_ID if prepared.side == TradeSideEnum.BUY else ENGINE_SELL_ID
         dispatch = await self._send_order(
             side=prepared.side,
             size=prepared.quantity,

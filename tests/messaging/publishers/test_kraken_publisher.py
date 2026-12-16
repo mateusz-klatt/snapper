@@ -260,11 +260,11 @@ class TestKrakenMarketDataPublisher:
         Then: Both rosters are empty and the existing client is queried for evidence.
         """
         publisher = KrakenMarketDataPublisher(symbols=["BTC-USD"])
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
         client = MagicMock(spec=KrakenExchangeClient)
         client.subscription_health_snapshot.return_value = {}
         publisher._exchange_client = client
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
         client.subscription_health_snapshot.assert_called_once_with()
 
     @pytest.mark.asyncio

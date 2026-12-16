@@ -33,10 +33,13 @@ from snapper.cli.app import app as cli_app
 from snapper.config import settings_routes
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data import live_loss_store
+from snapper.data.live_loss_store import read_loss_limit
 from snapper.data.models import Control
 from snapper.data.models import Setting
 from snapper.data.repository import SQLAlchemyRepository
@@ -176,6 +179,8 @@ async def test_unauthorized_principals_cannot_change_policy(
     assert response.status_code == 403
     with pytest.raises(PermissionError, match="configure:system"):
         await service.set_live_cap_reduction_exemption("true", principal)
+    with pytest.raises(PermissionError, match="configure:system"):
+        await service.set_live_wallet_loss_limit("25", principal)
     assert await policy_repo.get_active_setting_value(_KEY) is None
     async with policy_repo.session() as session:
         assert await session.scalar(select(Control.id)) is None
@@ -257,3 +262,74 @@ async def test_mcp_has_no_policy_mutation(policy_repo: SQLAlchemyRepository) -> 
     with pytest.raises(ToolError, match="Unknown tool"):
         await call_raw_tool(mcp, "set_setting", {"key": _KEY, "value": "true"})
     assert await policy_repo.get_active_setting_value(_KEY) is None
+
+
+@pytest.mark.parametrize("before", [None, "broken", "10"])
+async def test_loss_limit_audit_and_fallback(
+    policy_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, before: str | None
+) -> None:
+    """Only valid changes receive an audit row.
+
+    Given a missing or invalid policy,
+    When an admin tightens it,
+    Then only valid changes receive an audit row.
+    """
+    key = LIVE_WALLET_LOSS_LIMIT_EUR
+    app, service = _settings_app(policy_repo, _ADMIN, monkeypatch)
+    async with policy_repo.session() as session:
+        if before is not None:
+            session.add(
+                Setting(
+                    key=key,
+                    value=before,
+                    category="risk",
+                    session_id=str(uuid7()),
+                    timestamp=datetime.now(UTC),
+                    sequence_id=1,
+                )
+            )
+            await session.commit()
+        assert await read_loss_limit(session) == (10 if before == "10" else 50)
+    with pytest.raises(LiveRiskSettingError, match="audited"):
+        await service.update_setting(key, "12")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for value in ("0", "50.01", "NaN", "x", "50", "12.5"):
+            response = await client.post(
+                f"/settings/{key}/set", json=_mutation("setting_update", {"value": value})
+            )
+            assert response.status_code == (200 if value in ("50", "12.5") else 422)
+        remove = await client.post(
+            f"/settings/{key}/remove", json=_mutation("remove_setting_request", {})
+        )
+        assert remove.status_code == 409
+    async with policy_repo.session() as session:
+        audits = (await session.scalars(select(Control).order_by(Control.id))).all()
+        assert [row.message_type for row in audits] == ["live-wallet-loss-limit-set"] * 2
+        docs = [json.loads(row.payload or "{}") for row in audits]
+        assert [(d["before"], d["after"], d["actor"]) for d in docs] == [
+            ("10" if before == "10" else None, "50", _ADMIN.username),
+            ("50", "12.5", _ADMIN.username),
+        ]
+        assert await read_loss_limit(session) == 12.5
+        monkeypatch.setattr(
+            live_loss_store, "decrypt_if_encrypted", MagicMock(side_effect=RuntimeError())
+        )
+        assert await read_loss_limit(session) == 50
+        assert await session.scalar(select(Control.id)) is not None
+
+
+def test_loss_limit_seed_refuses_higher_budget() -> None:
+    """Abort before touching the settings table.
+
+    Given a seed above fifty EUR,
+    When validated,
+    Then abort before touching the settings table.
+    """
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as conn, pytest.raises(ValueError, match="at most 50"):
+            seed_settings(
+                conn, [SeedSetting(LIVE_WALLET_LOSS_LIMIT_EUR, "51", "risk", "")], SequenceTracker()
+            )
+    finally:
+        engine.dispose()

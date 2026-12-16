@@ -577,6 +577,23 @@ class TestSyncHelpers:
             result = DatabaseRepository.get_instrument_spec_sync(session, ipid, _ts(1))
         assert result is None
 
+    def test_locked_revision_can_decline_a_write(
+        self, sync_repo: tuple[DatabaseRepository, str]
+    ) -> None:
+        """Leave the instrument alone when the resolver finds no evidence.
+
+        Given: An instrument without a specification.
+        When: The locked resolver declines to propose a revision.
+        Then: No specification is inserted.
+        """
+        repo, ipid = sync_repo
+        with repo.get_session() as session:
+            outcome = DatabaseRepository.revise_instrument_spec_from_locked_sync(
+                session, ipid, ("s1", 1, _ts()), lambda existing: None
+            )
+            assert outcome == "unchanged"
+            assert DatabaseRepository.get_instrument_spec_sync(session, ipid, _ts(1)) is None
+
     def test_revise_and_get_sync(self, sync_repo: tuple[DatabaseRepository, str]) -> None:
         """Given spec created via sync revise, When get_sync called, Then ORM row returned."""
         repo, ipid = sync_repo
@@ -1211,6 +1228,17 @@ class TestEffectiveUnitCertification:
         row = _certified_row(_ts())
         row["spec_version"] = version
         assert is_effective_unit_certified(row, _ts()) is False
+
+    def test_position_units_must_be_contracts(self) -> None:
+        """Reject contradictory quantity evidence even with a current version.
+
+        Given: A certified futures row with base units for its position.
+        When: The repository validates the quantity interpretation.
+        Then: The stored certificate cannot be used.
+        """
+        row = _certified_row(_ts())
+        row["quantity_unit"] = "base_asset"
+        assert not is_effective_unit_certified(row, _ts())
 
     def test_other_quantity_sources_keep_their_own_version_contract(self) -> None:
         """Do not apply Kraken's ETL namespace to independent venue evidence.

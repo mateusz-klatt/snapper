@@ -165,3 +165,9 @@ key = "live_wallet_settlement_delay_seconds"
 value = "60"
 category = "risk"
 description = "Seconds after a Kraken order report before an account snapshot can confirm it."
+
+[[settings]]
+key = "live_wallet_loss_limit_eur"
+value = "50"
+category = "risk"
+description = "EUR loss since the sealed anchor that latches the live halt, above 0 and at most 50."

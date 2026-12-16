@@ -2127,6 +2127,9 @@ feed, tokenized assets and Kraken Futures, and the remaining accounting work.
   `delayed` flag propagates onto every `TickData.is_delayed` value so ZMQ
   subscribers can distinguish delayed and realtime frames.
 
+The token mint uses the Spot key permission listed in
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
+
 ### Capability model
 
 Each TradFi symbol is seeded with a

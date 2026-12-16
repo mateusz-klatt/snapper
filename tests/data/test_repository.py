@@ -91,6 +91,7 @@ from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import FundingRateInsertRow
 from snapper.data.repository_types import MarketSnapshotRow
 from snapper.data.repository_types import OrderInsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceRow
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceUpsertRow
@@ -1928,6 +1929,13 @@ class DummyRepository(Repository):
         del rows
         return 0
 
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Report unchanged sources without writing for the dummy repository."""
+        del row, sources
+        return True
+
     async def upsert_shadow_candles(
         self, rows: list[ShadowCandleUpsertRow], session: AsyncSession | None = None
     ) -> int:
@@ -3116,6 +3124,13 @@ class _MinimalRepository(Repository):
         """Return no historical changes for the minimal repository."""
         del rows
         return 0
+
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Report unchanged sources without writing for the minimal repository."""
+        del row, sources
+        return True
 
     async def upsert_candles(
         self, rows: list[dict[str, Any]], session: AsyncSession | None = None
@@ -12658,11 +12673,11 @@ async def test_get_rejected_commands_with_later_live_evidence(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
-    """The identity lookup returns the newest active row's triple.
+    """The identity lookup returns the newest active row's identity and filled size.
 
     Given: an active orders row for the cid,
     When: get_order_identity_for_client_order_id runs,
-    Then: (id, public_id, exchange_order_id) returns; an unknown cid
+    Then: (id, public_id, exchange_order_id, filled_size) returns; an unknown cid
         returns None.
     """
     db_path = tmp_path / "order_identity.db"
@@ -12705,8 +12720,41 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident")
+    assert identity == (oid, opid, "ex-ident", 0.0)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
+    ahead = now + timedelta(hours=1)
+    oid_ahead, opid_ahead = await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-ahead",
+        exchange_order_id="ex-ahead",
+        created_at=ahead,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="open",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=4,
+        timestamp=ahead,
+        wallet_public_id="wallet-1",
+    )
+    oid_ahead_v2 = await r.update_order(
+        order_id=oid_ahead,
+        status="partially_filled",
+        updated_at=ahead,
+        session_id="s1",
+        sequence_id=5,
+        timestamp=ahead,
+        filled_size=0.4,
+        average_price=100.0,
+    )
+    assert await r.get_order_identity_for_client_order_id("cid-ahead", now) == (
+        oid_ahead_v2,
+        opid_ahead,
+        "ex-ahead",
+        0.4,
+    )
 
 
 @pytest.mark.asyncio

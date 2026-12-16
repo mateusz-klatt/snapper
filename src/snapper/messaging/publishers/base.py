@@ -61,9 +61,11 @@ from snapper.core.types import PriceBasis
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
+from snapper.data.repository import repair_source_versions
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import InstrumentFeedHealthUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import TickUpsertRow
 from snapper.data.repository_types import TradeUpsertRow
 from snapper.infrastructure.exchanges._subscription_health import _SymbolEntry
@@ -818,6 +820,28 @@ class _TradeDedupState(Enum):
     OBLIGATED = "obligated"
 
 
+async def _commit_historical_rows(
+    repository: Repository,
+    rows: list[CandleUpsertRow],
+    sources: frozenset[RepairSourceVersion] | None,
+) -> bool:
+    """Write quiet historical rows, rechecking a single repair's sources when given.
+
+    Args:
+        repository: Durable candle store.
+        rows: Complete synthesized rows.
+        sources: The 1m versions one repaired row was derived from, or ``None``.
+
+    Returns:
+        False only when the given sources changed and nothing was written.
+    """
+    if sources is None:
+        await repository.upsert_historical_synthesized_candles(rows)
+        return True
+    (row,) = rows
+    return await repository.commit_repaired_synthesized_candle(row, sources)
+
+
 class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC):
     """Base service for publishing market data via ZMQ messaging."""
 
@@ -1323,6 +1347,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             forward_fill=forward_fill,
             flush_grace_seconds=self._candle_flush_grace_seconds(),
         )
+        self._configure_candle_grid(self._candle_aggregator)
         await self._seed_aggregator_from_db(
             symbols_to_subscribe, supported_higher, datetime.now(UTC)
         )
@@ -1332,7 +1357,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             self._candle_repair_loop(self._get_data_exchange())
         )
         tasks.append(self._candle_repair_loop_task)
-        if self._candle_aggregator.forward_fill:
+        if self._candle_aggregator.forward_fill or self._candle_aggregator.requires_full_grid():
             self._candle_flush_loop_task = asyncio.create_task(
                 self._candle_flush_loop(self._get_data_exchange())
             )
@@ -2463,8 +2488,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return MINUTE_SWEEP_MARGIN_S
 
-    def _confirmed_trade_roster(self) -> set[str]:
-        """Native symbols whose ``trade`` subscription is confirmed right now.
+    def _confirmed_trade_roster(self) -> dict[str, int]:
+        """Native symbols whose ``trade`` subscription is live, with their first covered minute.
 
         The roster must describe what the LIVE connection actually holds, not
         what the symbol mapper currently knows: a symbol the connection never
@@ -2473,9 +2498,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         and therefore names nobody.
 
         Returns:
-            Confirmed native symbols; empty for publishers without a tracker.
+            Live native symbols mapped to the UNIX start of the first whole
+            minute their current live stretch covers; empty for publishers
+            without a tracker.
         """
-        return set()
+        return {}
 
     def _candle_flush_grace_seconds(self) -> float:
         """Wall-clock slack before a higher-TF window or held 1m bar is sealed.
@@ -3592,11 +3619,31 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return []
 
     def _drain_aggregator_repair_signals(self) -> None:
-        """Drain pure aggregator repair signals into publisher repair queues."""
+        """Drain pure aggregator repair signals into publisher repair queues.
+
+        A live window withheld for lack of a full minute grid goes to the same
+        voided-window recovery as a window lost to a feed break, which admits
+        only windows whose minutes the venue's history can supply.
+        """
         self._record_late_candle_drops(self._pop_aggregator_late_drops())
         self._record_seeded_incomplete_window_repairs(
             self._pop_aggregator_seeded_incomplete_windows()
         )
+        aggregator = self._candle_aggregator
+        voids = aggregator.pop_grid_voids() if isinstance(aggregator, CandleAggregator) else []
+        keys = [_CandleRepairKey(symbol, timeframe, begin) for symbol, timeframe, begin in voids]
+        if keys:
+            self._recover_voided_candle_windows(keys)
+
+    def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
+        """Switch the aggregator to full-grid mode where the 1m plane states quiet minutes.
+
+        The base publisher's 1m plane does not, so its aggregator keeps the
+        trust-on-open rule.
+
+        Args:
+            aggregator: The freshly built aggregator.
+        """
 
     def _record_late_candle_drops(self, drops: list[LateCandleDrop]) -> None:
         """Remember late drops until a matching correction write commits.
@@ -4428,14 +4475,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         try:
             pending = self._pending_candle_repairs.get(key)
             required_sequence = None if pending is None else pending.required_sequence
-            candle = await self._derive_repaired_synthesized_candle(key, expected_source_minutes)
+            candle, sources = await self._derive_repair_with_sources(key, expected_source_minutes)
             if candle is None:
                 return False
             if self._completion_follows_consumer():
                 candle = replace(candle, acquired_at=datetime.now(UTC))
             if pending is not None and pending.historical_only:
                 return await self._commit_historical_candle_repair(
-                    candle, exchange, key.timeframe
+                    candle, exchange, key.timeframe, sources
                 ) and await self._announce_recovered_candle(
                     key, pending, required_sequence, exchange
                 )
@@ -4477,17 +4524,28 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return False
 
     async def _commit_historical_candle_repair(
-        self, candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str
+        self,
+        candle: CandleUpdate,
+        exchange: MarketDataExchange,
+        timeframe: str,
+        sources: frozenset[RepairSourceVersion],
     ) -> bool:
         """Commit historical repairs under source ownership without market events.
+
+        The commit also proves, under the writer fence, that the 1m versions the
+        candle was derived from are still current. If a minute changed after
+        the read, nothing is written and nothing is announced; the repair stays
+        pending and its next attempt derives from the new grid.
 
         Args:
             candle: Complete synthesized repair derived from committed inputs.
             exchange: Canonical exchange owning the durable candle.
             timeframe: Canonical higher timeframe being repaired.
+            sources: The 1m versions the candle was derived from.
 
         Returns:
-            True after acknowledged guarded commit, False when identity or policy refuses.
+            True after acknowledged guarded commit, False when identity or policy
+            refuses or a source minute changed.
 
         Raises:
             Exception: Propagates uncertain or failed transaction outcomes.
@@ -4515,8 +4573,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "source": "synthesized",
             "price_basis": self._candle_price_basis_for(timeframe),
         }
-        await self._persist_historical_candle_rows([row])
-        return True
+        committed = await self._persist_historical_candle_rows([row], sources=sources)
+        if not committed:
+            logger.info(
+                f"candle repair rederives after a source minute changed: symbol={candle.symbol} "
+                f"timeframe={timeframe} window={candle.interval_begin.isoformat()}"
+            )
+        return committed
 
     async def _announce_recovered_candle(
         self,
@@ -4576,13 +4639,20 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         )
         return True
 
-    async def _persist_historical_candle_rows(self, rows: list[CandleUpsertRow]) -> None:
+    async def _persist_historical_candle_rows(
+        self, rows: list[CandleUpsertRow], *, sources: frozenset[RepairSourceVersion] | None = None
+    ) -> bool:
         """Commit quiet historical rows through the publisher's owned boundary.
 
         Args:
             rows: Complete synthesized rows without live event sequence numbers.
+            sources: For one repaired row, the 1m versions it was derived from,
+                which the commit rechecks under the writer fence.
+
+        Returns:
+            False only when a repaired row's sources changed and nothing was written.
         """
-        await self._require_repository().upsert_historical_synthesized_candles(rows)
+        return await _commit_historical_rows(self._require_repository(), rows, sources)
 
     async def _derive_repaired_synthesized_candle(
         self, key: _CandleRepairKey, expected_source_minutes: frozenset[datetime] | None = None
@@ -4599,10 +4669,28 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             Re-derived synthesized candle, or ``None`` when fail-safe guards
             suppress the repair.
         """
+        candle, _sources = await self._derive_repair_with_sources(key, expected_source_minutes)
+        return candle
+
+    async def _derive_repair_with_sources(
+        self, key: _CandleRepairKey, expected_source_minutes: frozenset[datetime] | None
+    ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
+        """Rebuild one higher-timeframe candle and return the 1m versions it was built from.
+
+        A guarded commit compares those versions with the current ones under
+        its writer fence, see :meth:`_commit_historical_candle_repair`.
+
+        Args:
+            key: Synthesized candle natural key to repair.
+            expected_source_minutes: See :meth:`_derive_repaired_synthesized_candle`.
+
+        Returns:
+            The candle or ``None``, and the source versions that were read.
+        """
         repository = self.repository
         aggregator = self._candle_aggregator
         if repository is None or aggregator is None:
-            return None
+            return None, frozenset()
         tf_seconds = aggregator.timeframe_seconds(key.timeframe)
         window_end = key.window_begin + timedelta(seconds=tf_seconds)
         rows = await repository.get_candles(
@@ -4614,18 +4702,17 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             datetime.now(UTC),
             order="asc",
         )
+        sources = repair_source_versions(rows)
         pending = self._pending_candle_repairs.get(key)
         observed_source_minutes = {row["open_at"] for row in rows if row["complete"]}
         if pending is not None and expected_source_minutes is not None:
             pending.last_observed_minute_count = len(observed_source_minutes)
-        if not rows:
-            return None
-        if any(not row["complete"] for row in rows):
-            return None
+        if not rows or any(not row["complete"] for row in rows):
+            return None, sources
         if not self._candle_repair_source_ready(
             key, rows, observed_source_minutes, expected_source_minutes
         ):
-            return None
+            return None, sources
         repair_aggregator = CandleAggregator(
             [key.timeframe],
             live_epoch=key.window_begin,
@@ -4635,8 +4722,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             repair_aggregator.fold(self._candle_update_from_row(row, key.symbol))
         for timeframe, candle in repair_aggregator.flush(window_end):
             if timeframe == key.timeframe and candle.interval_begin == key.window_begin:
-                return candle
-        return None
+                return candle, sources
+        return None, sources
 
     def _candle_repair_source_ready(
         self,
@@ -4646,6 +4733,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         expected: frozenset[datetime] | None,
     ) -> bool:
         """Require exact full history inputs while preserving normal repair semantics.
+
+        In full-grid mode an ordinary repair, a seeded-incomplete one as much
+        as a late correction, also needs every minute of its window.
 
         Args:
             key: Repair whose pending policy selects exact historical evidence.
@@ -4664,7 +4754,22 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 and observed == expected
                 and all(is_complete_historical_minute(row, datetime.now(UTC)) for row in rows)
             )
+        if self._candle_repair_requires_full_grid():
+            return observed == _window_minutes(key.window_begin, window_seconds(key.timeframe))
         return expected is None or observed.issuperset(expected)
+
+    def _candle_repair_requires_full_grid(self) -> bool:
+        """Return whether a repair must see every minute of its window, as the live path does.
+
+        Where the live aggregator closes a bar complete only on a full minute
+        grid, a repair from the durable plane must hold the same line, or it
+        would publish the very bar the live path withheld.
+
+        Returns:
+            Whether the live aggregator is in active full-grid mode.
+        """
+        aggregator = self._candle_aggregator
+        return isinstance(aggregator, CandleAggregator) and aggregator.requires_full_grid()
 
     async def _candle_writer_loop(self) -> None:
         """Drain :attr:`_candle_write_queue` and flush candles to the database.

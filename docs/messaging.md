@@ -234,6 +234,14 @@ attempts to update that row skip the publish. After a restart that loses the
 in-memory retry map, the still-active `Order` row remains eligible for startup
 recovery.
 
+Before a stream cancellation, an expiry or a venue-confirmed cancel request
+ends tracking, the executor publishes the order's recorded but unpublished
+fills in order. If one still cannot publish, or the order's fill recovery is
+blocked, the terminal is held the same way: the `Order` row stays
+non-terminal, the order stays tracked, and reconciliation replays the fills
+before it projects the terminal. A confirmed cancel request still answers
+with `cancelled`, as it does for held terminal evidence.
+
 After three consecutive venue reconciliation failures, the coordinator
 uses the heartbeat to halt known real shard keys for the matching
 exchange/wallet scope and to drop new cold-path signals for that scope.
@@ -1182,6 +1190,14 @@ Key properties:
     not survive a hard restart, and exhausted or abandoned work still requires
     an explicit bounded recovery. Each SCD2 version keeps its own knowledge
     timestamp; corrections do not rewrite what an older horizon knew.
+- **Historical repairs recheck their sources** — a historical-only repair
+    reads its 1m minutes without the candle writer fence, so it keeps the
+    identity and payload of every minute it derived from. Its commit takes the
+    fence, reads the window's current 1m versions again and writes only if
+    they are the same. If a minute was added, removed or revised in between,
+    the commit writes nothing and nothing is announced. The repair stays
+    pending, and its next attempt derives from the new grid, so a stale
+    derivation can never replace a bar rebuilt from newer minutes.
 - **Forward-fill (opt-in, default off)** — with `candle_forward_fill` enabled, a
     time-driven flush (every 30s) seals a wall-clock-ended window that no later
     1m arrived to close, and forward-fills empty windows with a flat bar
@@ -1249,16 +1265,23 @@ Key properties:
       per-minute witness spans);
     - no detected reconnect, WS restart or liveness recovery may overlap the
       minute;
-    - the symbol's `trade` subscription must be confirmed and not quarantined
-      right now, read from the exchange client's subscription-health tracker
-      (never from the symbol mapper, which would name pairs the connection never
-      subscribed, and never from the `ticker` channel, which a reconnect re-seeds
-      as confirmed wholesale); and
-    - the symbol must have printed at least one real bar in THIS process. The
-      carried close is never seeded from the database: reconstructing a flat bar
-      after the fact cannot distinguish "nobody traded" from "we were not
-      listening", so a restarted publisher produces no flat bars for an instrument
-      until it trades again.
+    - the symbol's `trade` stream must be live, read from the exchange client's
+      subscription-health tracker (never from the symbol mapper, which would name
+      pairs the connection never subscribed, and never from the `ticker` channel,
+      which a reconnect re-seeds as confirmed wholesale). Live means confirmed,
+      not quarantined and not awaiting its replay: when a Spot connection drops,
+      the trade streams it carried stop counting as live until the new
+      connection's ACK or first frame for each of them, and a dark-recovery
+      claim ends a stream's live stretch too;
+    - the minute must start at or after the first whole minute of the stream's
+      current live stretch, because the minute in which it came back may have
+      missed earlier trades; and
+    - the symbol must have printed a real bar in its current live stretch (the
+      minute it came back counts). The carried close is never seeded from the
+      database or carried across a break: reconstructing a flat bar after the
+      fact cannot distinguish "nobody traded" from "we were not listening", so
+      after a restart or a break an instrument gets no flat bars until it trades
+      again.
     A minute that fails any gate is simply absent, and it is never retro-filled —
     the sweep considers only the single minute that has just settled. Refusals are
     counted per reason and surfaced on the feed heartbeat under
@@ -1272,6 +1295,50 @@ Key properties:
     flush grace past the sweep settle, so higher-TF bars publish about 20 s later
     and now include their final minute, which the default 5 s seal could drop as
     late.
+- **Full minute grid for Kraken spot higher timeframes** — in `trade_built`
+    mode, while minute completion is on, the 1m plane states every tradeless
+    minute of a live stream, so a synthesized 5m..1d window closes
+    `complete = true` only when every one of its minutes was counted: a real bar
+    or a flat bar from a minute in which the symbol's trade stream was live for
+    the whole minute. A window that misses a minute is not published; a live one
+    is queued for the same full-grid repair from native history as a window lost
+    to a feed break, and one rebuilt from the database after a restart goes
+    through the seeded-incomplete repair. Either repair, like a late correction,
+    rebuilds the bar only from a stored grid that holds every minute of the
+    window. Only windows of a product whose minutes the REST history can supply
+    are queued. An empty window is never forward-filled in this mode; the empty
+    window that has just ended is queued for the same repair while the symbol
+    traded within the forward-fill horizon, and older or later empties are not.
+    The trade-built 1m plane holds the same line on its own side: when a stream
+    awaits its replay or is claimed for dark recovery, the trade builder forgets
+    the symbol's history, so the first minute that streams again, which may lack
+    earlier trades, is withheld exactly as after a cold start and left for the
+    native catchup to insert; the minute that was open when the stream broke is
+    dropped as well, because it lacks the trades that followed. A trade row
+    that fails to parse is handled the same way: its stream stops counting as
+    live until their next frame and their open minutes are dropped, so no flat
+    and no real bar is published for a minute that may lack the lost trades.
+    The rule is per row: each trade row is decoded on its own and only a
+    decoded row counts as evidence that its stream is live; one row that fails
+    ends its symbol's stretch even beside valid rows of the same symbol, and a
+    failed row whose symbol is blank, missing or not a tracked trade stream, or
+    a row that is not an object, ends every trade stream's stretch. The
+    wall-clock flush task also runs whenever grid mode is active, so a window
+    that cannot complete is reported in time even when completion follows the
+    wall clock and forward-fill is off.
+    Each completion mark seals every window ending at or before its boundary
+    in grid mode as well, though nothing is filled, so a window that cannot be
+    complete is reported for repair as soon as its minutes are final, not only
+    when the symbol trades again; otherwise a symbol that returned late in the
+    following window would have its repaired bar stored but never announced.
+    Grid mode also needs the flat-bar emitter to be running, so switching minute
+    completion on after startup does not turn it on. Without minute completion, and on Kraken futures, the older
+    rule stays: a window that opened after the live epoch is trusted and a
+    missing minute is read as a minute without trades. The cost is that after a
+    restart or a break a symbol's first longer bars stay incomplete until it
+    trades again or the repair has the full grid, so more bars are withheld than
+    before; the timing of a complete bar does not change, because the flush grace
+    already covers the settle of the last minute's flat bar.
 - **Completion that follows the consumer (Kraken spot, `trade_built`)** — the
     trade-built producer puts completion marks into the same FIFO queue as its
     bars. Before each minute group that advances its boundary, a mark certifies
@@ -1654,7 +1721,9 @@ the durable recovery and reconciliation backbone. At startup the
 executor recovers open orders from those rows and the `executions` log
 (rows exist only for successfully published fills):
 recorded-but-unpublished fills are republished under their original
-exec ids (every consumer dedupes by exec id), and the remaining
+exec ids (every consumer dedupes by exec id; an order whose published
+fills cannot be proven by exec id is blocked instead, see
+docs/operations.md → Blocked fill recovery), and the remaining
 venue-ahead gap is emitted as corrective fills with deterministic
 synthetic ids — fills that landed while the executor was down are
 projected instead of being silently re-baselined away (see

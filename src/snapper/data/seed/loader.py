@@ -48,6 +48,8 @@ from snapper.auth.domain.permissions import Permission
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
+from snapper.core.live_loss_risk import parse_loss_limit
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.data.models import KNOWN_TO_MAX
@@ -936,6 +938,9 @@ def seed_settings(conn: Connection, settings: list[SeedSetting], tracker: Sequen
         for setting in settings
     ):
         raise LiveRiskSettingError("Seed profiles can only initialize the live cap opt-in as false")
+    for setting in settings:
+        if setting.key == LIVE_WALLET_LOSS_LIMIT_EUR:
+            parse_loss_limit(setting.value)
     encryption = get_encryption_service()
     now = _timestamp_value(conn)
     inserted = 0

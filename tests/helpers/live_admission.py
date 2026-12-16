@@ -22,6 +22,7 @@ from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ActiveCandlePriceRow
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.live_loss import seed_loss_anchor
 
 
 @asynccontextmanager
@@ -124,3 +125,4 @@ async def seed_strategy_wallet_exposure(
         store = await LiveWalletStore.open(session, wallet_id)
         store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, WalletEvidence({}, {})))
         await session.commit()
+    await seed_loss_anchor(repository, wallet_id)

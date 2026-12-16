@@ -1,9 +1,10 @@
-"""Derive what one AI-reviewed strategy still holds from recorded fills.
+"""Derive what one strategy still holds from recorded fills.
 
 A wallet position carries no owner, so its size alone never proves that a
 strategy opened it. The proof here is durable and survives a restart: a buy
 fill belongs to a strategy when its order came from a trade command approved
-by one of that strategy's AI reviews.
+by one of that strategy's AI reviews, or, for a strategy without reviews, from a
+trade command that executed one of its stored signals.
 
 Coins are interchangeable, so everything that takes the same asset out of the
 wallet counts against the strategy: sells on any pair of that asset, buys on
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+from sqlalchemy import ColumnElement
+from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import or_
@@ -29,6 +32,7 @@ from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import Instrument
 from snapper.data.models import Order
+from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.repository import where_active
@@ -39,16 +43,28 @@ class StrategyInventoryScope:
     """Identify the fills that can belong to one strategy.
 
     Attributes:
-        strategy_public_id: Strategy identity stamped on its AI reviews.
+        strategy_public_id: Strategy identity stamped on its AI reviews, or None
+            for a strategy without reviews.
         wallet_public_id: Full wallet identity.
         exchange: Venue of the traded instrument.
         instrument: Native symbol of the traded instrument.
+        strategy_name: Name stored on the signals of a strategy without reviews.
     """
 
-    strategy_public_id: str
+    strategy_public_id: str | None
     wallet_public_id: str
     exchange: str
     instrument: str
+    strategy_name: str | None = None
+
+    def __post_init__(self) -> None:
+        """Require exactly one proof of ownership.
+
+        Raises:
+            ValueError: Both identities are given, or neither is.
+        """
+        if bool(self.strategy_public_id) == bool(self.strategy_name):
+            raise ValueError("Scope needs either a reviewed strategy ID or a strategy name")
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +144,32 @@ def _rank_versions(model: type[Instrument] | type[Symbol]) -> Subquery:
     return select(model, rank.label("version_rank")).subquery()
 
 
+def _ownership_proof(scope: StrategyInventoryScope) -> ColumnElement[bool]:
+    """Select what links a trade command to the strategy in the scope.
+
+    Args:
+        scope: Strategy, wallet and instrument.
+
+    Returns:
+        A condition on the command and on its review or its stored signal. The
+        signal must name the instrument of the order itself.
+    """
+    if scope.strategy_name is None:
+        return and_(
+            AiReview.public_id == TradeCommand.ai_review_public_id,
+            AiReview.strategy_public_id == scope.strategy_public_id,
+        )
+    return and_(
+        TradeCommand.source_surface == "strategy",
+        TradeCommand.exchange == scope.exchange,
+        TradeCommand.instrument == scope.instrument,
+        Signal.public_id == TradeCommand.signal_public_id,
+        Signal.wallet_public_id == scope.wallet_public_id,
+        Signal.strategy_name == scope.strategy_name,
+        Signal.instrument_public_id == Order.instrument_public_id,
+    )
+
+
 async def load_open_owned_quantity(
     session: AsyncSession, scope: StrategyInventoryScope, as_of: datetime
 ) -> Decimal:
@@ -171,8 +213,7 @@ async def load_open_owned_quantity(
             TradeCommand.client_order_id == Order.client_order_id,
             TradeCommand.wallet_public_id == scope.wallet_public_id,
             TradeCommand.mode == "live",
-            AiReview.public_id == TradeCommand.ai_review_public_id,
-            AiReview.strategy_public_id == scope.strategy_public_id,
+            _ownership_proof(scope),
         )
         .correlate(Order)
     )

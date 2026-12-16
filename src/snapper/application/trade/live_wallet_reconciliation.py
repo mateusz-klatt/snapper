@@ -290,7 +290,7 @@ class KrakenWalletAdmission:
                                 store,
                                 send.client_id,
                                 send.terms,
-                                snapshot.evidence,
+                                snapshot,
                             )
                             await session.flush()
                         deadline = await self._claim_observed(store, send, snapshot)

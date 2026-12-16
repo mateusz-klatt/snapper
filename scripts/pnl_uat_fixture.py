@@ -207,11 +207,21 @@ _OSS_BASELINE_HALT_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = 
         1,
     ),
 }
+_OSS_BASELINE_LOSS_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
+    "live_wallet_loss_limit_eur": (
+        "50",
+        "risk",
+        "EUR loss since the sealed anchor that latches the live halt, above 0 and at most 50.",
+        8,
+        1,
+    ),
+}
 _OSS_BASELINE_MIGRATED_SETTINGS = (
     _OSS_BASELINE_RISK_SETTINGS
     | _OSS_BASELINE_AI_LIMIT_SETTINGS
     | _OSS_BASELINE_WALLET_SETTINGS
     | _OSS_BASELINE_HALT_SETTINGS
+    | _OSS_BASELINE_LOSS_SETTINGS
 )
 _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
     **_OSS_BASELINE_MIGRATED_SETTINGS,
@@ -219,7 +229,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
         "http://localhost:3000,http://localhost:8000",
         "server",
         "Allowed UI origins for WebSocket CORS (comma-separated)",
-        8,
+        9,
         1,
     ),
     "market_persist_ticks": (
@@ -229,7 +239,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Tick persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
-        9,
+        10,
         2,
     ),
     "market_persist_trades": (
@@ -239,7 +249,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Trade persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
-        10,
+        11,
         3,
     ),
     "market_persist_candles": (
@@ -249,7 +259,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Candle persistence mode (auto = wallet-scope-derived, explicit = configured "
             "allowlist). MarketPersistPolicy"
         ),
-        11,
+        12,
         4,
     ),
     "market_persist_extra": (
@@ -259,7 +269,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Per-data-type per-exchange overlay-INCLUDE allowlist applied on top of mode. "
             "MarketPersistPolicy"
         ),
-        12,
+        13,
         5,
     ),
     "market_persist_exclude": (
@@ -269,7 +279,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Per-data-type per-exchange overlay-EXCLUDE blocklist subtracted from the "
             "resolved set. MarketPersistPolicy"
         ),
-        13,
+        14,
         6,
     ),
     "market_stats_pairs": (
@@ -279,7 +289,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Cross-exchange pairs for Pearson + cointegration computation (cap 50, "
             "configured at implementation time)"
         ),
-        14,
+        15,
         7,
     ),
     "live_trading_mode": (
@@ -290,7 +300,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "admits non-paper submits. Read fresh from DB on every non-paper submit; paper "
             "is exempt. Flipping to enabled is an explicit operator money-risk action."
         ),
-        15,
+        16,
         8,
     ),
     "risk_max_leverage": (
@@ -300,7 +310,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Maximum prospective gross exposure as a multiple of equity, enforced by the "
             "portfolio risk gate (Phase 6). Placeholder until the gate ships."
         ),
-        16,
+        17,
         12,
     ),
     "risk_max_drawdown": (
@@ -311,7 +321,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "portfolio risk gate blocks exposure increases (Phase 6). Placeholder until "
             "the gate ships."
         ),
-        17,
+        18,
         13,
     ),
     "risk_r_per_trade": (
@@ -321,7 +331,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Fraction of equity risked per trade for risk-based position sizing. Placeholder "
             "until the sizing/gate path ships."
         ),
-        18,
+        19,
         14,
     ),
     "gemini_api_key": (
@@ -332,7 +342,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "generativelanguage.googleapis.com/v1beta/openai). Placeholder: real value "
             "lives in the environment seed, never this skeleton."
         ),
-        19,
+        20,
         15,
     ),
     "kimi_api_key": (
@@ -342,7 +352,7 @@ _OSS_BASELINE_SETTINGS: Final[dict[str, tuple[str, str, str, int, int]]] = {
             "Moonshot Kimi K3 API key (OpenAI-compat, api.moonshot.ai/v1). Placeholder: "
             "real value lives in the environment seed, never this skeleton."
         ),
-        20,
+        21,
         16,
     ),
 }
@@ -961,7 +971,7 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
     Every mapped table that neither migration nor the OSS seed populates must
     be empty. The ten populated tables must retain their exact row counts,
     while the users, settings, symbols, wallet, and credential are checked
-    semantically. Migrations 0078, 0079, 0082 and 0083 each own a distinct settings
+    semantically. Migrations 0078, 0079 and 0082 to 0084 each own a distinct settings
     session before the seed inserts its rows. This prevents a merely prefix-named
     but previously used database from being mistaken for a disposable target.
 
@@ -1055,13 +1065,14 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
             sequence_id,
         ) in _OSS_BASELINE_SETTINGS.items()
     }
-    risk_sessions, ai_limit_sessions, wallet_sessions, halt_sessions = (
+    risk_sessions, ai_limit_sessions, wallet_sessions, halt_sessions, loss_sessions = (
         {setting.session_id for setting in setting_rows if setting.key in migrated_settings}
         for migrated_settings in (
             _OSS_BASELINE_RISK_SETTINGS,
             _OSS_BASELINE_AI_LIMIT_SETTINGS,
             _OSS_BASELINE_WALLET_SETTINGS,
             _OSS_BASELINE_HALT_SETTINGS,
+            _OSS_BASELINE_LOSS_SETTINGS,
         )
     )
     if (
@@ -1070,14 +1081,16 @@ async def _require_fresh_oss_seed_baseline(session: AsyncSession) -> None:
         len(ai_limit_sessions),
         len(wallet_sessions),
         len(halt_sessions),
-        len(risk_sessions | ai_limit_sessions | wallet_sessions | halt_sessions),
+        len(loss_sessions),
+        len(risk_sessions | ai_limit_sessions | wallet_sessions | halt_sessions | loss_sessions),
     ) != (
         expected_settings,
         1,
         1,
         1,
         1,
-        4,
+        1,
+        5,
     ):
         raise PnlUatFixtureError(_OSS_BASELINE_REFUSAL)
     await _require_canonical_symbol_seed_baseline(session)

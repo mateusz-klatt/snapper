@@ -19,6 +19,7 @@ from sqlalchemy import update
 from snapper.application.trade import live_halt_venue
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltRequestError
+from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
 from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt import reset_live_halt
 from snapper.application.trade.live_halt_protection import unresolved_halt_orders
@@ -197,7 +198,11 @@ async def test_reset_waits_for_an_unclaimed_order_on_the_wire(
             await reset_live_halt(session, "review", OWNER_ACTOR, episode_id=state.episode_id)
     async with halt_repo.session() as session:
         await reset_live_halt(
-            session, "review", OWNER_ACTOR, episode_id=state.episode_id, override_unresolved=True
+            session,
+            "review",
+            OWNER_ACTOR,
+            episode_id=state.episode_id,
+            acknowledged=LiveHaltResetAcknowledgement(override_unresolved=True),
         )
         await session.commit()
         payload = await session.scalar(
