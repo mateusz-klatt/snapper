@@ -31858,7 +31858,7 @@ class SQLAlchemyRepository(Repository):
         Include other orders and observations newer than a checkpoint so neither
         an older matching witness nor a checkpoint can hide a conflicting row.
         The caller verifies the exact wallet, mode, exchange and instrument.
-        This rare lookup bounds the returned rows, not the database scan.
+        Use the fixed event type so prepared plans can use the partial indexes.
 
         Args:
             shard_key: Shard of the live fill under review.
@@ -31871,7 +31871,7 @@ class SQLAlchemyRepository(Repository):
             select(VenueEvent)
             .where(
                 VenueEvent.shard_key == shard_key,
-                VenueEvent.event_type == "fill_observed",
+                VenueEvent.event_type == literal("fill_observed", literal_execute=True),
                 or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
             )
             .order_by(VenueEvent.id)
@@ -36517,14 +36517,19 @@ class SQLAlchemyRepository(Repository):
             return [(str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in result.all()]
 
     async def get_checkpoint(
-        self, shard_key: str, as_of: datetime
+        self, shard_key: str, as_of: datetime | None
     ) -> TradeProjectionCheckpointRow | None:
-        """Return the active checkpoint for a shard, or None."""
+        """Return the shard checkpoint at a time, or its current version when time is None."""
+        active = (
+            (TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,)
+            if as_of is None
+            else where_active(TradeProjectionCheckpoint, as_of)
+        )
         async with self.session() as s:
             result = await s.execute(
                 select(TradeProjectionCheckpoint).where(
                     TradeProjectionCheckpoint.shard_key == shard_key,
-                    *where_active(TradeProjectionCheckpoint, as_of),
+                    *active,
                 )
             )
             cp = result.scalars().first()
@@ -36547,6 +36552,7 @@ class SQLAlchemyRepository(Repository):
                 "seen_exec_ids": cp.seen_exec_ids,
                 "checkpoint_at": cp.checkpoint_at,
                 "session_id": cp.session_id,
+                "wallet_public_id": cp.wallet_public_id,
                 "operator_public_id": cp.operator_public_id,
             }
             return row

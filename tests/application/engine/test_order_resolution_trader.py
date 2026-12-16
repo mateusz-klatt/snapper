@@ -25,11 +25,13 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import OrderResolutionFact
+from snapper.data.models import Position
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderRow
+from snapper.data.repository_types import TradeProjectionCheckpointRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -38,6 +40,8 @@ from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderEventData
 from tests.application.engine.live_strategy_fixtures import live_order_policy
 from tests.application.engine.live_strategy_fixtures import wire_live_order_backend
+from tests.helpers.candle_repair import BTC
+from tests.helpers.candle_repair import seed_instrument
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import WALLET
@@ -175,6 +179,15 @@ async def _record_recovery_fill(
     if overrides:
         event.update(overrides)
     await repository.insert_venue_event(event)
+
+
+async def _record_published_fill(repository: SQLAlchemyRepository, shard_key: str) -> None:
+    """Persist the executor's witness before publishing the standard fill fixture."""
+    await _record_recovery_fill(
+        repository,
+        shard_key,
+        {"exec_id": "T1", "venue_timestamp": NOW, "fee": 0.0, "fee_asset": "USD"},
+    )
 
 
 async def test_restart_rebuilds_guards_and_adopts_recovered_bookings(
@@ -511,9 +524,7 @@ async def test_durable_dedupe_drops_fill_booked_before_restart(
     live = engine()
     coord.engines["k"] = live
     monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
-    monkeypatch.setattr(
-        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
-    )
+    await _record_published_fill(repository, live._shard_key)
     await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
     assert live.position_qty == 0.0
 
@@ -529,19 +540,9 @@ async def test_new_fill_is_booked_with_its_checkpoint(
     """
     coord = coordinator(monkeypatch, repository)
     live = engine()
-    coord.engines["k"] = live
+    _wire_fill_path(monkeypatch, coord, live)
     guard_of(coord).track(guard_row("cid-1"))
-    monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
-    monkeypatch.setattr(
-        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
-    )
-    monkeypatch.setattr(coord, "_resolve_contract_fill_units", AsyncMock())
-
-    async def sync(_fill: ExecutionData, eng: TradingEngineService, _event: object) -> None:
-        """Commit the shard checkpoint as the trade-service sync would."""
-        await coord._commit_checkpoint(eng._shard_key)
-
-    monkeypatch.setattr(coord, "_sync_fill_to_trade_service", sync)
+    await _record_published_fill(repository, live._shard_key)
     await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
     assert live.position_qty == 1.0
     assert coord._unbooked_fills == {}
@@ -786,9 +787,6 @@ def _wire_fill_path(
     """Route fills to one engine and commit its checkpoint as the trade-service sync would."""
     coord.engines["k"] = live
     monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
-    monkeypatch.setattr(
-        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
-    )
     monkeypatch.setattr(coord, "_resolve_contract_fill_units", AsyncMock())
 
     async def sync(_fill: ExecutionData, eng: TradingEngineService, _event: object) -> None:
@@ -939,6 +937,7 @@ async def test_fill_after_release_reopens_guard_and_refuses_increase(
     await add_event(repository, "order_rejected")
     await coord._resolve_order_guard("cid-1")
     assert not guard_of(coord).is_unresolved("cid-1")
+    await _record_published_fill(repository, live._shard_key)
     levels: list[str] = []
     sink = logger.add(lambda message: levels.append(message.record["level"].name))
     try:
@@ -968,6 +967,7 @@ async def test_failed_reopen_refuses_fill_and_decertifies(
     monkeypatch.setattr(
         guard_of(coord), "reopen_after_late_fill", AsyncMock(side_effect=OSError("down"))
     )
+    await _record_published_fill(repository, live._shard_key)
     with pytest.raises(OSError):
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
     assert live.position_qty == 0.0
@@ -1080,6 +1080,199 @@ async def test_live_fill_uses_proven_native_alias_before_parking(
     with pytest.raises(ValueError, match="no durable fill witness"):
         await coord._resolve_live_fill_aliases(coord._live_fill_event(fill(), live))
     assert coord._recovery_certification_failed
+
+
+async def _record_restart_alias(
+    repository: SQLAlchemyRepository, shard: str, sequence: int, trade_id: str
+) -> ExecutionData:
+    """Persist a native observation and return its matching publication."""
+    client_order_id = f"cid-{sequence}"
+    exchange_order_id = f"native-order-{sequence}"
+    exec_id = f"E{sequence}"
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": client_order_id,
+            "exchange_order_id": exchange_order_id,
+            "exec_id": exec_id,
+            "trade_id": trade_id,
+            "sequence_id": sequence,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    return fill(exec_id).model_copy(
+        update={
+            "client_order_id": client_order_id,
+            "exchange_order_id": exchange_order_id,
+            "sequence_id": sequence,
+        }
+    )
+
+
+async def _seed_booked_alias_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
+) -> TradeProjectionCheckpointRow:
+    """Book a first fill and persist the checkpoint the next coordinator will recover."""
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    previous = coordinator(monkeypatch, repository)
+    live = engine()
+    previous.engines["live"] = live
+    first = await _record_restart_alias(repository, live._shard_key, 1, "T1")
+    await previous._handle_execution_fill("orders.events.kraken.BTC-USD.executed", first)
+    original = await repository.get_checkpoint(live._shard_key, datetime.now(UTC))
+    assert original is not None
+    assert original["position_qty"] == 1.0
+    assert original["last_venue_event_id"] is not None
+    return original
+
+
+def _restart_coordinator(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> TraderCoordinator:
+    """Supply local risk settings so startup can recreate its live engine."""
+    restarted = coordinator(monkeypatch, repository)
+    monkeypatch.setattr(restarted.settings, "risk_r_per_trade", 0.01)
+    monkeypatch.setattr(restarted.settings, "risk_max_leverage", 2.0)
+    monkeypatch.setattr(restarted.settings, "risk_max_drawdown", 0.15)
+    return restarted
+
+
+async def test_restart_refuses_durable_alias_reused_by_another_order(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Keep live booking after startup from consuming another order's alias.
+
+    Given: A fresh coordinator recovers a real checkpoint for one booked fill.
+    When: A conflicting fill arrives after both runtime caches are cleared.
+    Then: The second order has no booking and the position and checkpoint stay unchanged.
+    """
+    original = await _seed_booked_alias_checkpoint(monkeypatch, repository)
+    shard = original["shard_key"]
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+
+    assert shard in restarted._trusted_recovery_shards
+    assert restarted.trade_service.get_position(shard).position_qty == 1.0
+    checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
+    assert checkpoint is not None
+    assert checkpoint["last_venue_event_id"] == original["last_venue_event_id"]
+    recovered = next(engine for engine in restarted.engines.values() if engine._shard_key == shard)
+    recovered.seen_exec_ids.clear()
+    restarted.trade_service._shards[shard].seen_exec_ids.clear()
+    second = await _record_restart_alias(repository, shard, 2, "T1")
+    with pytest.raises(ValueError, match="live fill aliases conflict"):
+        await restarted._handle_execution_fill("orders.events.kraken.BTC-USD.executed", second)
+
+    assert restarted._recovery_certification_failed
+    assert recovered.position_qty == 1.0
+    assert restarted.trade_service.get_position(shard).position_qty == 1.0
+    store = OrderResolutionStore(repository)
+    assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
+    assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-2")) == set()
+    assert await repository.get_checkpoint(shard, datetime.now(UTC)) == checkpoint
+    async with repository.session() as session:
+        assert await session.scalar(select(Position.quantity)) == 1.0
+
+
+@pytest.mark.parametrize("unavailable", [False, True], ids=["ambiguous", "unavailable"])
+async def test_failed_alias_recovery_refuses_later_bookings(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, unavailable: bool
+) -> None:
+    """A failed alias ownership check quarantines the shard across recovery and admission.
+
+    Given: A checkpoint delta has either a conflicting alias or an unavailable ownership read.
+    When: Startup encounters the delta and the shard later receives a separate valid fill.
+    Then: Recovery never publishes the shard, and even the valid fill cannot advance its state.
+    """
+    original = await _seed_booked_alias_checkpoint(monkeypatch, repository)
+    shard = original["shard_key"]
+    await _record_restart_alias(repository, shard, 2, "T2" if unavailable else "T1")
+    restarted = _restart_coordinator(monkeypatch, repository)
+    with monkeypatch.context() as during_recovery:
+        lookup = AsyncMock(side_effect=RuntimeError("alias evidence unavailable"))
+        if unavailable:
+            during_recovery.setattr(
+                repository, "get_live_fill_venue_events_touching_aliases", lookup
+            )
+        await restarted._recover_engine_state()
+    if unavailable:
+        lookup.assert_awaited_once_with(shard, {"E2", "T2"})
+
+    assert shard in restarted._checkpoint_recovered_shard_keys
+    assert shard not in restarted._trusted_recovery_shards
+    assert shard not in restarted.trade_service.known_shard_keys()
+    assert await repository.get_checkpoint(shard, datetime.now(UTC)) == original
+    live = engine()
+    assert live._shard_key == shard
+    restarted.engines["live"] = live
+    third = await _record_restart_alias(repository, shard, 3, "T3")
+    with pytest.raises(ValueError, match="unverified live fill checkpoint for order cid-3"):
+        await restarted._handle_execution_fill("orders.events.kraken.BTC-USD.executed", third)
+
+    assert restarted._recovery_certification_failed
+    assert live.position_qty == 0.0
+    assert shard not in restarted.trade_service.known_shard_keys()
+    store = OrderResolutionStore(repository)
+    assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
+    for client_order_id in ("cid-2", "cid-3"):
+        assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", client_order_id)) == set()
+    assert await repository.get_checkpoint(shard, datetime.now(UTC)) == original
+    async with repository.session() as session:
+        assert await session.scalar(select(Position.quantity)) is None
+
+
+async def test_restart_retries_transient_delta_alias_lookup(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A temporary alias lookup outage retries recovery from the durable checkpoint.
+
+    Given: One booked fill and a second distinct fill durably recorded after its checkpoint.
+    When: Ownership lookup for the delta fails until the database readiness check.
+    Then: The clean retry books the second fill once and publishes the recovered position.
+    """
+    original = await _seed_booked_alias_checkpoint(monkeypatch, repository)
+    shard = original["shard_key"]
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row("cid-2"))
+    await _record_restart_alias(repository, shard, 2, "T2")
+    durable_lookup = repository.get_live_fill_venue_events_touching_aliases
+    ready = AsyncMock()
+
+    async def lookup(shard_key: str, aliases: set[str]) -> list[VenueEventRow]:
+        """Return the real evidence once the temporary outage has cleared."""
+        if not ready.await_count:
+            raise ConnectionRefusedError("temporary alias lookup outage")
+        return await durable_lookup(shard_key, aliases)
+
+    read = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(repository, "get_live_fill_venue_events_touching_aliases", read)
+    monkeypatch.setattr(repository, "wait_until_ready", ready)
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state_with_retry()
+
+    ready.assert_awaited_once_with()
+    assert read.await_count == 2
+    assert not restarted._recovery_certification_failed
+    assert shard in restarted._trusted_recovery_shards
+    recovered = next(engine for engine in restarted.engines.values() if engine._shard_key == shard)
+    assert recovered.position_qty == restarted.trade_service.get_position(shard).position_qty == 2.0
+    assert set(recovered.seen_exec_ids) == {"E1", "T1", "E2", "T2"}
+    assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == {"E1"}
+    assert await store.booked_exec_keys(GuardKey(WALLET, "kraken", "cid-2")) == {"E2"}
+    delta = await repository.get_venue_events_after(shard, original["last_venue_event_id"] or 0)
+    assert len(delta) == 1
+    checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
+    assert checkpoint is not None and checkpoint["position_qty"] == 2.0
+    assert checkpoint["last_venue_event_id"] == delta[0]["id"]
+    async with repository.session() as session:
+        position = (
+            await session.execute(select(Position.quantity, Position.source_venue_event_id))
+        ).one()
+    assert position == (2.0, delta[0]["id"])
 
 
 async def test_restart_parks_unpublished_fill_before_replay(

@@ -1,4 +1,4 @@
-"""Opt-in PostgreSQL witness of the booked-fill unique key and the single lock order.
+"""Opt-in PostgreSQL witnesses for fill admission, booking and lock order.
 
 Skips unless ``PNL_TEST_POSTGRES_URL`` names a PostgreSQL server; each run
 creates and drops its own database.
@@ -32,6 +32,9 @@ from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import CredentialNotFoundError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventInsertRow
+from snapper.messaging.schemas.data import ExecutionData
+from tests.application.engine import test_order_resolution_live_fill_alias as alias_fixtures
+from tests.application.engine import test_order_resolution_trader as trader_fixtures
 from tests.data.test_order_resolution_rotation import _credential
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
@@ -103,6 +106,117 @@ async def test_pg_unique_key_rejects_duplicate_booking_in_checkpoint_transaction
         assert await session.scalar(select(func.count()).select_from(OrderBookedFill)) == 1
         positions = (await session.scalars(select(TradeProjectionCheckpoint.position_qty))).all()
         assert positions == [0.0]
+
+
+def _pg_alias_observation(shard_key: str, sequence: int) -> VenueEventInsertRow:
+    """Produce observations for two distinct orders sharing one native trade ID."""
+    return {
+        "event_type": "fill_observed",
+        "shard_key": shard_key,
+        "wallet_public_id": WALLET,
+        "exchange": "kraken",
+        "instrument": "BTC-USD",
+        "mode": "live",
+        "client_order_id": f"cid-{sequence}",
+        "exchange_order_id": f"order-{sequence}",
+        "exec_id": f"E{sequence}",
+        "trade_id": "T1",
+        "side": "buy",
+        "status": "filled",
+        "fill_size": 1.0,
+        "cum_fill_size": 1.0,
+        "fill_price": 100.0,
+        "fee": 0.0,
+        "fee_asset": "USD",
+        "venue_timestamp": NOW,
+        "timestamp": NOW,
+        "received_at": NOW,
+        "session_id": SESSION,
+        "sequence_id": sequence,
+    }
+
+
+def _pg_alias_publication(sequence: int) -> ExecutionData:
+    """Publish the first order by execution ID and the second by its trade alias."""
+    return trader_fixtures.fill("E1" if sequence == 1 else "T1").model_copy(
+        update={
+            "client_order_id": f"cid-{sequence}",
+            "exchange_order_id": f"order-{sequence}",
+            "public_id": str(uuid4()),
+            "sequence_id": sequence,
+        }
+    )
+
+
+@pytest.mark.parametrize("both_committed", [True, False], ids=["both-visible", "staggered"])
+async def test_pg_concurrent_cross_order_alias_claims_cannot_both_book(
+    pg_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, both_committed: bool
+) -> None:
+    """Exercise durable alias admission with separate workers and transactions.
+
+    Given: Two fresh coordinators and observations linking different orders to one trade ID.
+    When: Both observations commit before publication, or the second write stays uncommitted
+        until the first fill is booked and checkpointed.
+    Then: Both workers hold in the first case, and only the first order books in the second.
+    """
+    first, first_engine = alias_fixtures._wire_live_handler(monkeypatch, pg_repository)
+    second, second_engine = alias_fixtures._wire_live_handler(monkeypatch, pg_repository)
+    shard_key = first_engine._shard_key
+    assert second_engine._shard_key == shard_key
+    first_committed = asyncio.Event()
+    first_processed = asyncio.Event()
+    second_flushed = asyncio.Event()
+    second_committed = asyncio.Event()
+
+    async def publish_first() -> None:
+        """Commit its observation and process only when the chosen write is visible."""
+        async with pg_repository.session() as session, session.begin():
+            await pg_repository.insert_venue_event_in_transaction(
+                session, _pg_alias_observation(shard_key, 1)
+            )
+        first_committed.set()
+        if both_committed:
+            await second_committed.wait()
+            with pytest.raises(ValueError, match="live fill aliases conflict"):
+                await first._handle_execution_fill(alias_fixtures._TOPIC, _pg_alias_publication(1))
+        else:
+            await second_flushed.wait()
+            await first._handle_execution_fill(alias_fixtures._TOPIC, _pg_alias_publication(1))
+        first_processed.set()
+
+    async def publish_second() -> None:
+        """Publish the conflicting trade alias only after its observation commits."""
+        await first_committed.wait()
+        async with pg_repository.session() as session, session.begin():
+            await pg_repository.insert_venue_event_in_transaction(
+                session, _pg_alias_observation(shard_key, 2)
+            )
+            second_flushed.set()
+            if not both_committed:
+                await first_processed.wait()
+        second_committed.set()
+        with pytest.raises(ValueError, match="live fill aliases conflict"):
+            await second._handle_execution_fill(alias_fixtures._TOPIC, _pg_alias_publication(2))
+
+    async with asyncio.timeout(_WAIT_SECONDS), asyncio.TaskGroup() as tasks:
+        tasks.create_task(publish_first())
+        tasks.create_task(publish_second())
+
+    first_quantity = 0.0 if both_committed else 1.0
+    assert first._recovery_certification_failed is both_committed
+    assert second._recovery_certification_failed
+    assert first_engine.position_qty == first.trade_service.get_position(shard_key).position_qty
+    assert first_engine.position_qty == first_quantity
+    assert second_engine.position_qty == second.trade_service.get_position(shard_key).position_qty
+    assert second_engine.position_qty == 0.0
+    assert first._unbooked_fills == second._unbooked_fills == {}
+    async with pg_repository.session() as session:
+        bookings = await session.execute(
+            select(OrderBookedFill.client_order_id, OrderBookedFill.exec_key)
+        )
+        assert bookings.all() == ([] if both_committed else [("cid-1", "E1")])
+        positions = await session.scalars(select(TradeProjectionCheckpoint.position_qty))
+        assert positions.all() == ([] if both_committed else [1.0])
 
 
 async def test_pg_proof_releases_under_advisory_lock(
