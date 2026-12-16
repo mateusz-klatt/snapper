@@ -1,5 +1,6 @@
 """Prove that a set latch admits only orders that can only reduce a live position."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import timedelta
@@ -13,6 +14,7 @@ from sqlalchemy import delete
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade import live_halt_admission
 from snapper.application.trade.live_cap_exemption import commit_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
@@ -345,6 +347,35 @@ async def test_duplicate_position_rows_are_unproven() -> None:
     session.scalars.return_value = MagicMock(all=MagicMock(return_value=[1.0, 2.0]))
     with pytest.raises(LiveHaltEvidenceError, match="ambiguous"):
         await live_position_quantity(session, HALT_WALLET, HALT_INSTRUMENT, ("kraken", "BTC-USD"))
+
+
+async def test_hung_latch_read_is_refused_at_the_bound(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a live order when the latch read never answers.
+
+    Given: The production bound of two seconds, shortened for the test, and a hung read.
+    When: A live order and a direct operator probe ask for admission.
+    Then: Both are refused as unavailable and the read is cancelled each time.
+    """
+    assert pytest.approx(2.0) == live_halt_admission._ADMISSION_TIMEOUT_SECONDS
+    cancelled: list[bool] = []
+
+    async def hung_read(_session: AsyncSession) -> None:
+        """Wait forever and record the cancellation."""
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    monkeypatch.setattr(live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(live_halt_admission, "read_live_halt", hung_read)
+    async with asyncio.timeout(30):
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
+            await require_live_halt_admission(halt_repo, _SELL)
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
+            await require_live_halt_released(halt_repo)
+    assert len(cancelled) == 2
 
 
 async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyRepository) -> None:
