@@ -569,12 +569,13 @@ class TestCreateOrder:
         Then: Its plan records the refusal and the caller receives the matching 422 code.
         """
         repo = _create_order_repo()
-        repo.insert_trade_command = AsyncMock(side_effect=LiveSubmitRefusalError(code))
+        repo.insert_trade_command = AsyncMock(side_effect=LiveSubmitRefusalError(code, "KFEE: x"))
         client = _create_client(repo)
         response = client.post("/api/orders", json=_create_order_body())
         client.close()
         assert response.status_code == 422
         assert response.json()["detail"]["cap_type"] == code
+        assert response.json()["detail"]["detail"] == "KFEE: x"
         assert repo.update_execution_plan_status.await_args.kwargs["last_error"] == code
 
     def test_create_order_caps_violation_returns_422(self) -> None:
@@ -610,6 +611,7 @@ class TestCreateOrder:
         body = response.json()
         assert body["detail"]["error_code"] == "caps_violation"
         assert body["detail"]["cap_type"] == "max_open_orders"
+        assert "detail" not in body["detail"]
         client.close()
 
     def test_cancel_order_caps_violation_returns_422(self) -> None:

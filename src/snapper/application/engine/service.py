@@ -404,6 +404,7 @@ class TradingEngineService:
         self._in_flight_since: float | None = None
         self._pending_unknown = False
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
+        self._fill_cum_by_order: OrderedDict[str, float] = OrderedDict()
         self._repository = repository
         self._outbox = outbox
         self._strategy_tag = strategy_tag
@@ -592,6 +593,8 @@ class TradingEngineService:
         if guard_key in self.seen_exec_ids:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
+        if not self._fill_advances_order(fill):
+            return False
         self._sync_portfolio_multiplier(contract_size)
         self.seen_exec_ids[guard_key] = None
         if len(self.seen_exec_ids) > 10_000:
@@ -637,6 +640,35 @@ class TradingEngineService:
             self.pending_client_order_id = None
             self._in_flight_since = None
             self._pending_unknown = False
+        return True
+
+    def _fill_advances_order(self, fill: ExecutionData) -> bool:
+        """Drop a fill whose order cumulative is already covered, and record a new one.
+
+        An executor that lost its published watermark can republish a fill that
+        a later fill already absorbed, under that earlier fill's own trade ID.
+        Every executor fill carries the order's cumulative, so a quantity-bearing
+        fill that does not advance it books nothing new.
+
+        Args:
+            fill: Execution event with the order's cumulative ``size``.
+
+        Returns:
+            False when the cumulative is not above the order's booked cumulative.
+        """
+        if fill.last_size <= 1e-12:
+            return True
+        booked = self._fill_cum_by_order.get(fill.client_order_id)
+        if booked is not None and fill.size <= booked + 1e-12:
+            logger.error(
+                f"Fill {fill.trade_id} of {fill.client_order_id} ignored for {self.instrument}: "
+                f"its cumulative {fill.size} does not advance the booked {booked}"
+            )
+            return False
+        self._fill_cum_by_order[fill.client_order_id] = fill.size
+        self._fill_cum_by_order.move_to_end(fill.client_order_id)
+        if len(self._fill_cum_by_order) > 10_000:
+            self._fill_cum_by_order.popitem(last=False)
         return True
 
     def clear_pending_intent(self, client_order_id: str) -> bool:
@@ -833,7 +865,7 @@ class TradingEngineService:
                 row, ownership=self._ownership, wallet_admission=admission
             )
         except LiveSubmitRefusalError as exc:
-            raise CapsViolationError(exc.refusal_reason) from exc
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
         return public_id
 
     def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:

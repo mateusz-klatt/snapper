@@ -23,12 +23,14 @@ price moves can take the positions above it.
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
 from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
+from decimal import InvalidOperation
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
@@ -45,6 +47,13 @@ LIVE_WALLET_EXIT_NOT_COVERED = "live_wallet_exit_not_covered"
 
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""
+
+SETTLEMENT_CASH = frozenset({SETTLEMENT_CURRENCY, f"{SETTLEMENT_CURRENCY}.HOLD"})
+"""Balances that are settlement cash.
+
+Kraken's public asset list names ``EUR.HOLD`` as its own EUR currency row but does
+not document what puts funds there. Whatever the hold is, the balance is EUR.
+"""
 
 ORDER_DEADLINE = timedelta(seconds=30)
 """How long after the send claim Kraken may still accept the order.
@@ -73,7 +82,10 @@ def wallet_decimal(value: object) -> Decimal:
     """
     if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
         raise ValueError("Missing or invalid wallet quantity")
-    result = Decimal(str(value))
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid wallet quantity") from exc
     if not result.is_finite() or result < 0:
         raise ValueError("Negative or nonfinite wallet quantity")
     return result
@@ -251,12 +263,22 @@ class WalletMarginSize:
 
 
 @dataclass(frozen=True)
+class WalletSpotTotals:
+    """Spot balances by currency, and the reason for each one that is not usable."""
+
+    held: dict[str, Decimal]
+    unresolved: dict[str, str]
+
+
+@dataclass(frozen=True)
 class WalletEvidence:
     """Account quantities and the complete open order set from one read."""
 
     inventory: dict[str, Decimal]
     margin: dict[str, WalletMarginSize]
     orders: tuple[WalletVenueOrder, ...] = ()
+    unresolved: dict[str, str] = field(default_factory=dict)
+    """Why the balance of an asset is unknown. It is not in the inventory and not zero."""
 
     def held(self, holding: tuple[str, str]) -> Decimal:
         """Read the size of one reducible holding.
@@ -276,10 +298,9 @@ class WalletEvidence:
     def agrees(self, other: WalletEvidence, terms: WalletOrderTerms) -> bool:
         """Check that two snapshots show the same position in the order's product.
 
-        Agreement is exact equality of the quantity the order moves: the spot
-        balance of the traded asset for a cash order, or both the long and the
-        short size of the pair for a margin order. Nothing else is compared, so
-        a deposit, a fee or a trade in another asset cannot prevent agreement.
+        Agreement requires equal balances for every non-EUR leg of a cash
+        order, or equal long and short sizes for a margin pair. Nothing
+        else is compared, so a change in another asset cannot prevent agreement.
 
         A snapshot that misses the fill differs from one that shows it, so one
         stale snapshot on either side keeps the floor. The quantities are not
@@ -289,6 +310,8 @@ class WalletEvidence:
         stale position in two reads, both requested after the settlement delay.
         Each further pair of such reads can release one more order.
 
+        An asset whose own balance is unresolved never agrees.
+
         Args:
             other: The snapshot taken immediately before or after this one.
             terms: Terms of the settled order.
@@ -297,8 +320,13 @@ class WalletEvidence:
             Whether both snapshots hold the same quantity.
         """
         if terms.leverage is None:
-            holding = (terms.asset, "spot")
-            return self.held(holding) == other.held(holding)
+            return all(
+                asset not in self.unresolved
+                and asset not in other.unresolved
+                and self.held((asset, "spot")) == other.held((asset, "spot"))
+                for asset in terms.instrument.split("-")
+                if asset != SETTLEMENT_CURRENCY
+            )
         return all(
             self.held((terms.instrument, side)) == other.held((terms.instrument, side))
             for side in ("long", "short")
@@ -307,11 +335,17 @@ class WalletEvidence:
     def document(self) -> JsonObject:
         """Serialize quantities without a binary floating-point conversion.
 
+        A null inventory value makes readers that predate unresolved assets
+        reject the snapshot instead of treating a missing balance as zero.
+
         Returns:
             Account and open order quantities as exact decimal strings.
         """
+        inventory: JsonObject = {key: str(value) for key, value in self.inventory.items()}
+        inventory.update(dict.fromkeys(self.unresolved))
         return {
-            "inventory": {key: str(value) for key, value in self.inventory.items()},
+            "inventory": inventory,
+            "unresolved": dict(self.unresolved),
             "margin": {
                 key: {"long": str(value.long), "short": str(value.short)}
                 for key, value in self.margin.items()
@@ -343,10 +377,17 @@ class WalletEvidence:
         margin = {
             key: _decimal_values(sizes) for key, sizes in _mapping(document["margin"]).items()
         }
+        reasons = _mapping(document.get("unresolved", {}))
+        unresolved = {key: str(value) for key, value in reasons.items()}
+        inventory = _mapping(document["inventory"]).copy()
+        for asset in unresolved:
+            if inventory.pop(asset, None) is not None:
+                raise ValueError(f"Unresolved wallet asset {asset} also has a balance")
         return cls(
-            _decimal_values(document["inventory"]),
+            _decimal_values(inventory),
             {key: WalletMarginSize(sizes["long"], sizes["short"]) for key, sizes in margin.items()},
             tuple(_venue_order(_mapping(order)) for order in orders),
+            unresolved,
         )
 
 

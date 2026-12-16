@@ -1715,6 +1715,14 @@ exactly the restart-lost parked entries the sweep must re-verify), and
 ``order_rejected`` DOES (rejecting again on stale absence evidence after
 a legal retry would race the retry's own lifecycle).
 """
+_ORDER_LIVE_EVENT_TYPES: tuple[str, ...] = ("order_accepted", "fill_observed")
+"""Resolving venue events that prove the venue accepted the order."""
+_ORDER_ENDING_EVENT_TYPES: tuple[str, ...] = tuple(
+    event_type
+    for event_type in _ORDER_RESOLVING_EVENT_TYPES
+    if event_type not in _ORDER_LIVE_EVENT_TYPES
+)
+"""Resolving venue events that end the order or prove it was never placed."""
 _LIFECYCLE_FOLD_COMMAND_TYPES: tuple[str, ...] = ("create", "submit")
 _CandleNaturalKey = tuple[str, str, datetime]
 _ReconciledCandleSource = Literal["native", "calculated", "synthesized"]
@@ -29417,6 +29425,86 @@ class SQLAlchemyRepository(Repository):
                     TradeCommand.known_to == KNOWN_TO_MAX,
                     TradeCommand.created_at < older_than,
                     ~evidence_exists,
+                )
+                .order_by(TradeCommand.created_at, TradeCommand.id)
+            )
+            return [self._trade_command_to_row(cmd) for cmd in result.scalars().all()]
+
+    async def get_accepted_commands_without_order_rows(
+        self, exchange: str, wallet_public_id: str, older_than: datetime
+    ) -> list[TradeCommandRow]:
+        """Open create/submit commands with venue evidence but no ``orders`` row.
+
+        Start-up recovery reads ``orders`` rows and the dispatched sweep skips
+        commands with acceptance evidence, so a command whose ``order_accepted``
+        or ``fill_observed`` event committed while its ``orders`` row write
+        failed has no owner after a restart. So does an ``order_submit_unknown``
+        command that is no longer dispatched. A terminal, breaker or interlock
+        event ends the search. A rejection ends it only while no acceptance or
+        fill was recorded after the latest rejection: such later evidence
+        supersedes a false absence rejection, as in
+        ``get_rejected_commands_with_later_live_evidence``. Ordered
+        ``(created_at, id)`` for stable rotation.
+
+        Args:
+            exchange: The executor's exchange name.
+            wallet_public_id: The executor's wallet.
+            older_than: Only commands created strictly before this.
+
+        Returns:
+            Ordered command rows that need a venue lookup by client ID.
+        """
+
+        def evidence(event_types: tuple[str, ...]) -> ColumnElement[bool]:
+            """Match a venue event of these types for the command's client ID."""
+            return exists().where(
+                VenueEvent.client_order_id == TradeCommand.client_order_id,
+                VenueEvent.event_type.in_(event_types),
+            )
+
+        latest_rejection = (
+            select(func.coalesce(func.max(VenueEvent.id), 0))
+            .where(
+                VenueEvent.client_order_id == TradeCommand.client_order_id,
+                VenueEvent.event_type == "order_rejected",
+            )
+            .correlate(TradeCommand)
+            .scalar_subquery()
+        )
+        superseded_rejection = exists().where(
+            VenueEvent.client_order_id == TradeCommand.client_order_id,
+            VenueEvent.event_type.in_(_ORDER_LIVE_EVENT_TYPES),
+            VenueEvent.id > latest_rejection,
+        )
+        ending = tuple(
+            event_type for event_type in _ORDER_ENDING_EVENT_TYPES if event_type != "order_rejected"
+        )
+        dispatched = (TradeCommandStatusEnum.DISPATCHED, TradeCommandStatusEnum.DIRECT_DISPATCHED)
+        live = (TradeCommandStatusEnum.ACCEPTED, TradeCommandStatusEnum.PARTIALLY_FILLED)
+        order_row = exists().where(
+            Order.client_order_id == TradeCommand.client_order_id,
+            Order.known_to == KNOWN_TO_MAX,
+        )
+        async with self.session() as s:
+            result = await s.execute(
+                select(TradeCommand)
+                .where(
+                    TradeCommand.exchange == exchange,
+                    TradeCommand.wallet_public_id == wallet_public_id,
+                    TradeCommand.command_type.in_(_LIFECYCLE_FOLD_COMMAND_TYPES),
+                    TradeCommand.status.in_((*dispatched, *live)),
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                    TradeCommand.created_at < older_than,
+                    or_(
+                        evidence(_ORDER_LIVE_EVENT_TYPES),
+                        and_(
+                            TradeCommand.status.in_(live),
+                            evidence(("order_submit_unknown",)),
+                        ),
+                    ),
+                    ~evidence(ending),
+                    or_(~evidence(("order_rejected",)), superseded_rejection),
+                    ~order_row,
                 )
                 .order_by(TradeCommand.created_at, TradeCommand.id)
             )

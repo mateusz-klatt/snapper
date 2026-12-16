@@ -49,6 +49,11 @@ TERMINAL_STATUSES: Final[frozenset[str]] = frozenset(
 
 FILL_EVENT_TYPES: Final[frozenset[str]] = frozenset({"fill_observed"})
 
+_REJECTION_EVENT_TYPES: Final[frozenset[str]] = frozenset(
+    {"order_rejected", "order_breaker_open", "order_interlock_blocked"}
+)
+"""Refusals of one submit, which must not end another command on the shard."""
+
 
 @dataclass
 class PositionProjection:
@@ -107,6 +112,7 @@ class ShardState:
     turnover: float = 0.0
     last_venue_event_id: int = 0
     seen_exec_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    fill_cum_by_order: OrderedDict[str, float] = field(default_factory=OrderedDict)
     halted: bool = False
     halt_reasons: set[str] = field(default_factory=set)
     recon_failure_count: int = 0
@@ -260,11 +266,11 @@ class TradeService:
         return self._get_or_create_shard(shard_key).halted
 
     def register_command(self, shard_key: str, cmd: TradeCommandRow) -> None:
-        """Register a newly created trade command in the in-memory state.
+        """Register a durable trade command as the shard's in-flight command.
 
-        Use when a caller has already inserted a ``TradeCommand`` row
-        and needs the runtime projection to reflect the command as
-        in-flight.
+        The coordinator calls this on checkpoint restore with the row of the
+        checkpoint's last open command, before it replays the delta events, so
+        the projection knows the command's client order ID.
 
         Args:
             shard_key: Unique identifier for the trading shard.
@@ -463,8 +469,9 @@ class TradeService:
     def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
         """Apply a fill to position and cash projection."""
         multiplier = self._fill_multiplier(event)
-        if not self._dedup_fill(shard, event):
+        if not self._fill_advances_order(shard, event) or not self._dedup_fill(shard, event):
             return
+        self._record_fill_cumulative(shard, event)
 
         fill_size = event.get("fill_size") or 0.0
         fill_price = event.get("fill_price") or 0.0
@@ -516,6 +523,43 @@ class TradeService:
         if multiplier is None:
             raise ValueError(f"Missing linear contract terms for {event['instrument']}")
         return multiplier
+
+    @staticmethod
+    def _fill_advances_order(shard: ShardState, event: VenueEventRow) -> bool:
+        """Drop a quantity-bearing fill whose order cumulative is already booked.
+
+        An executor that lost its published watermark, because the order had
+        no ``orders`` row, republishes each durable fill under its own ID. A
+        fill that a later one already absorbed then arrives with a new ID but
+        a cumulative the shard has booked, and must book nothing. Fills without
+        a cumulative, such as the executions-plane replay, are not checked.
+        """
+        client_order_id = event.get("client_order_id")
+        cumulative = event.get("cum_fill_size")
+        if not client_order_id or cumulative is None or (event.get("fill_size") or 0.0) <= 1e-12:
+            return True
+        booked = shard.fill_cum_by_order.get(client_order_id)
+        if booked is None or cumulative > booked + 1e-12:
+            return True
+        logger.error(
+            f"TradeService: fill {event.get('exec_id') or event.get('trade_id')} of "
+            f"{client_order_id} ignored on {event['shard_key']}: its cumulative "
+            f"{cumulative} does not advance the booked {booked}"
+        )
+        return False
+
+    @staticmethod
+    def _record_fill_cumulative(shard: ShardState, event: VenueEventRow) -> None:
+        """Remember the highest booked cumulative of the fill's order."""
+        client_order_id = event.get("client_order_id")
+        cumulative = event.get("cum_fill_size")
+        if not client_order_id or cumulative is None:
+            return
+        booked = shard.fill_cum_by_order.get(client_order_id, 0.0)
+        shard.fill_cum_by_order[client_order_id] = max(booked, cumulative)
+        shard.fill_cum_by_order.move_to_end(client_order_id)
+        while len(shard.fill_cum_by_order) > 10_000:
+            shard.fill_cum_by_order.popitem(last=False)
 
     def _dedup_fill(self, shard: ShardState, event: VenueEventRow) -> bool:
         """Return True if the fill is new and should be applied.
@@ -655,8 +699,29 @@ class TradeService:
         ``str | None`` so such values assign cleanly; callers that
         compare should use ``TradeCommandStatusEnum`` members which
         equal their underlying string value thanks to ``StrEnum``.
+
+        A rejection, including the breaker and interlock refusals, applies only
+        to the in-flight command it names. A rejection retried after the order
+        ended would otherwise clear a newer command that holds the same shard.
+        A checkpoint restore takes the in-flight command's client order ID from
+        its durable command row; see :meth:`register_command`. When either ID
+        is unknown, the rejection applies as before.
         """
         event_type = event["event_type"]
+        rejected_id = event.get("client_order_id")
+        active_id = shard.command.client_order_id
+        if (
+            event_type in _REJECTION_EVENT_TYPES
+            and shard.command.in_flight
+            and rejected_id
+            and active_id
+            and rejected_id != active_id
+        ):
+            logger.warning(
+                f"TradeService: {event_type} for {rejected_id} ignored on "
+                f"{event['shard_key']}; the active command is {active_id}"
+            )
+            return
         if event_type == "order_rejected":
             shard.command.status = TradeCommandStatusEnum.REJECTED
         else:

@@ -12150,6 +12150,103 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_get_accepted_commands_without_order_rows_evidence_rules(tmp_path: Path) -> None:
+    """The recovery queue finds acknowledged orders that no orders row can restore.
+
+    Given: open commands with acceptance, fill or late unknown evidence and no orders row,
+        plus commands that have a row, a terminal event, only dispatched unknown
+        evidence, a terminal status, a fresh timestamp or another wallet,
+    When: get_accepted_commands_without_order_rows runs,
+    Then: only the unrecorded acknowledged commands of the wallet return, in created order.
+    """
+    r, _, inst_pid = await _seed_full_repo(tmp_path)
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    cases: list[tuple[str, str, tuple[str, ...]]] = [
+        ("cid-accepted", "dispatched", ("order_accepted",)),
+        ("cid-filled", "partially_filled", ("fill_observed",)),
+        ("cid-late-unknown", "accepted", ("order_submit_unknown",)),
+        ("cid-row", "accepted", ("order_accepted",)),
+        ("cid-ended", "accepted", ("order_accepted", "order_terminal")),
+        ("cid-dispatched-unknown", "dispatched", ("order_submit_unknown",)),
+        ("cid-terminal-status", "filled", ("order_accepted",)),
+    ]
+    sequence = 0
+    for offset, (cid, status, events) in enumerate(cases):
+        await r.insert_trade_command(
+            _phase_e_command(
+                f"cmd-{cid}", cid, status=status, created_at=old + timedelta(seconds=offset)
+            )
+        )
+        for event_type in events:
+            sequence += 1
+            await r.insert_venue_event(_phase_e_event(cid, event_type, sequence))
+    await r.insert_trade_command(_phase_e_command("cmd-fresh", "cid-fresh", status="accepted"))
+    await r.insert_venue_event(_phase_e_event("cid-fresh", "order_accepted", 90))
+    await r.insert_trade_command(
+        _phase_e_command("cmd-other", "cid-other", wallet="wallet-2", created_at=old)
+    )
+    await r.insert_venue_event(_phase_e_event("cid-other", "order_accepted", 91))
+    await r.insert_order(
+        instrument_public_id=inst_pid,
+        wallet_public_id="00000000-0000-7000-8000-000000000001",
+        client_order_id="cid-row",
+        exchange_order_id="e-row",
+        created_at=old,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="open",
+        session_id="s1",
+        sequence_id=92,
+        timestamp=old,
+    )
+    cutoff = datetime.now(UTC) - timedelta(seconds=120)
+    rows = await r.get_accepted_commands_without_order_rows("kraken", "wallet-1", cutoff)
+    assert [row["client_order_id"] for row in rows] == [
+        "cid-accepted",
+        "cid-filled",
+        "cid-late-unknown",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_accepted_commands_without_order_rows_follows_later_live_evidence(
+    tmp_path: Path,
+) -> None:
+    """A rejection excludes recovery only until live evidence supersedes it.
+
+    Given: commands rejected and then accepted or filled, accepted and then rejected,
+        and rejected, accepted and then terminal, none with an orders row,
+    When: get_accepted_commands_without_order_rows runs,
+    Then: only the commands whose latest rejection a later acceptance or fill
+        supersedes, and that never ended, return.
+    """
+    r, _, _ = await _seed_full_repo(tmp_path)
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    cases: list[tuple[str, tuple[str, ...]]] = [
+        ("cid-revived", ("order_rejected", "order_accepted")),
+        ("cid-revived-fill", ("order_rejected", "fill_observed")),
+        ("cid-rejected-last", ("order_accepted", "order_rejected")),
+        ("cid-revived-ended", ("order_rejected", "order_accepted", "order_terminal")),
+        ("cid-rejected-again", ("order_rejected", "order_accepted", "order_rejected")),
+    ]
+    sequence = 0
+    for offset, (cid, events) in enumerate(cases):
+        await r.insert_trade_command(
+            _phase_e_command(
+                f"cmd-{cid}", cid, status="accepted", created_at=old + timedelta(seconds=offset)
+            )
+        )
+        for event_type in events:
+            sequence += 1
+            await r.insert_venue_event(_phase_e_event(cid, event_type, sequence))
+    cutoff = datetime.now(UTC) - timedelta(seconds=120)
+    rows = await r.get_accepted_commands_without_order_rows("kraken", "wallet-1", cutoff)
+    assert [row["client_order_id"] for row in rows] == ["cid-revived", "cid-revived-fill"]
+
+
+@pytest.mark.asyncio
 async def test_advance_trade_command_lifecycle_clears_terminal_at(tmp_path: Path) -> None:
     """The restore path can NULL a stale terminal stamp.
 

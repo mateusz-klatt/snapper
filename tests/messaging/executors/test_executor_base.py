@@ -10513,23 +10513,118 @@ class TestRecoveryWatermarkSeeding:
         assert ex.pending_orders["c1"].db_order_id == 4242
 
     @pytest.mark.asyncio
-    async def test_venue_events_unreadable_falls_back_to_legacy(self) -> None:
-        """An unreadable durable plane degrades to venue-truth seeding.
+    @pytest.mark.parametrize(
+        "snap_status", [ExchangeOrderStatusEnum.OPEN, ExchangeOrderStatusEnum.CANCELED]
+    )
+    async def test_venue_events_unreadable_blocks_until_readable(
+        self, snap_status: ExchangeOrderStatusEnum
+    ) -> None:
+        """An unreadable durable plane blocks the order instead of guessing its fills.
 
-        Given: get_fill_venue_events_for_order raises,
-        When: Recovery runs,
-        Then: Both watermarks seed from the venue snapshot (today's
-            behavior, no correctives, never a double-apply).
+        Given: get_fill_venue_events_for_order raises while the venue reports 0.7 filled,
+            the order open or canceled, and the durable plane holds an unpublished 0.5.
+        When: Recovery runs, reconciliation retries while the read still fails, and then
+            retries once the read recovers.
+        Then: Nothing is booked or terminalized while the history is unreadable; then the
+            0.5 row republishes under its own ID before the 0.2 corrective, and a canceled
+            order ends.
         """
-        ex = self._executor(fill_rows=[], exec_sizes=[], snap_filled=0.7)
+        ex = self._executor(
+            fill_rows=[_fill_row(0.5, 0.5, "f1")],
+            exec_sizes=[],
+            snap_filled=0.7,
+            snap_status=snap_status,
+            db_order=_make_db_order(size=2.0),
+        )
+        ex._publish_cancel_event = AsyncMock()
         ex.repository.get_fill_venue_events_for_order = AsyncMock(
             side_effect=RuntimeError("db down")
         )
         await ex._recover_pending_orders("kraken")
-        pending = ex.pending_orders["c1"]
-        assert pending.last_seen_cum_qty == pytest.approx(0.7)
-        assert pending.last_recorded_cum_qty == pytest.approx(0.7)
         assert _recovery_sent_fills(ex) == []
+        assert "c1" in ex.pending_orders
+        open_by_id = (
+            {"ex-1": ex.exchange_client.get_orders.return_value[0]}
+            if (snap_status == ExchangeOrderStatusEnum.OPEN)
+            else {}
+        )
+        await ex._retry_fill_histories()
+        await ex._reconcile_tracked_orders("kraken", open_by_id)
+        assert _recovery_sent_fills(ex) == []
+        assert ex.pending_orders["c1"].fill_history_unread
+        ex.repository.get_fill_venue_events_for_order = AsyncMock(
+            return_value=[_fill_row(0.5, 0.5, "f1")]
+        )
+        await ex._retry_fill_histories()
+        await ex._reconcile_tracked_orders("kraken", open_by_id)
+        sent = _recovery_sent_fills(ex)
+        assert [f.trade_id for f in sent[:2]] == ["f1", "recon-ex-1-c0.7"]
+        assert sent[1].last_size == pytest.approx(0.2)
+        assert ("c1" in ex.pending_orders) is (snap_status == ExchangeOrderStatusEnum.OPEN)
+
+    @pytest.mark.asyncio
+    async def test_fill_history_replay_keeps_rows_it_cannot_confirm(self) -> None:
+        """Replay skips rows already shown and keeps the first row it cannot publish.
+
+        Given: A tracked order whose queued durable rows are one without a cumulative,
+            one whose exec ID was already published, and one whose booking raises.
+        When: The history is replayed, and replayed again once booking works.
+        Then: The first replay stops at the failed row and keeps it queued; the retry
+            publishes it under its own ID and empties the queue.
+        """
+        ex = self._executor(fill_rows=[], exec_sizes=[])
+        await ex._recover_pending_orders("kraken")
+        pending = ex.pending_orders["c1"]
+        ex._register_seen_exec_id("f0")
+        rows = [_fill_row(0.1, 0.1, "fx"), _fill_row(0.2, 0.2, "f0"), _fill_row(0.5, 0.3, "f1")]
+        rows[0]["cum_fill_size"] = None
+        pending.adoption_fill_rows = rows
+        ex._record_venue_event = AsyncMock(side_effect=RuntimeError("db down"))
+        async with pending.fill_lock:
+            assert not await ex._replay_fill_history_locked(pending, "ex-1")
+        assert [row["exec_id"] for row in pending.adoption_fill_rows] == ["f1"]
+        assert pending.last_seen_cum_qty == pytest.approx(0.2)
+        assert _recovery_sent_fills(ex) == []
+        ex._record_venue_event = AsyncMock()
+        await ex._retry_fill_histories()
+        assert pending.adoption_fill_rows == []
+        assert [fill.trade_id for fill in _recovery_sent_fills(ex)] == ["f1"]
+
+    @pytest.mark.asyncio
+    async def test_fill_history_retry_needs_venue_id_and_order_identity(self) -> None:
+        """A blocked order without a venue ID or an orders-row identity stays blocked.
+
+        Given: One blocked order without a venue ID and one without an orders-row identity.
+        When: Reconciliation retries the fill histories.
+        Then: Neither history is read, and both orders stay blocked.
+        """
+        ex = self._executor(fill_rows=[], exec_sizes=[])
+        await ex._recover_pending_orders("kraken")
+        request = ex.pending_orders.pop("c1").request
+        reads = ex.repository.get_fill_venue_events_for_order.await_count
+        ex.pending_orders["unsent"] = base_module.PendingOrderState(
+            request=request, fill_history_unread=True
+        )
+        ex.pending_orders["nameless"] = base_module.PendingOrderState(
+            request=request, exchange_order_id="ex-2", fill_history_unread=True
+        )
+        await ex._retry_fill_histories()
+        assert ex.repository.get_fill_venue_events_for_order.await_count == reads
+        assert all(pending.fill_history_unread for pending in ex.pending_orders.values())
+
+    @pytest.mark.asyncio
+    async def test_non_kraken_executor_has_no_deferred_wallet_evidence(self) -> None:
+        """An executor without a Kraken wallet neither stores venue IDs nor sees rejections.
+
+        Given: A non-Kraken executor holding a queued venue ID.
+        When: Reconciliation stores pending venue IDs and checks an acceptance retry.
+        Then: The ID stays queued and no rejection precedes the acceptance.
+        """
+        ex = self._executor(fill_rows=[], exec_sizes=[])
+        ex._pending_kraken_order_ids["c1"] = "ex-1"
+        await ex._remember_pending_venue_ids()
+        assert ex._pending_kraken_order_ids == {"c1": "ex-1"}
+        assert not await ex._acceptance_follows_rejection("c1")
 
     @pytest.mark.asyncio
     async def test_executions_unreadable_republishes_full_tail(self) -> None:

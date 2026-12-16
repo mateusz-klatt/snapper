@@ -609,12 +609,23 @@ and enters this ambiguity path; it never directly fabricates REJECTED.
 The same applies to a submit that fails *after the request may have left
 the process* (request timeout, connection reset, gateway 5xx, or an
 unparseable success body) where the adapter can establish that timing.
-On the Kraken Spot
-ccxt path the same treatment covers a submit whose placement is simply
-*unproven*: a venue error ccxt could not classify — the bare
-`ccxt.ExchangeError` type — parks and verifies rather than rejecting,
-because "not proven safe to reject" is not the same as "rejected". The executor
-first verifies against venue truth — up to three lookups by client id
+On Kraken Spot, once the executor owns the committed send claim it must
+verify every failure whose outcome remains unproven. This includes
+`ccxt.RestrictedLocation`, `ccxt.NotSupported`, unexpected SDK errors,
+deadline expiry and failures decoding the reply.
+A local refusal on a competing delivery cannot reject the claimed order.
+
+Kraken Spot rejects an AddOrder request with an invalid key, invalid
+session or locked user before placement. CCXT maps these replies to
+`AuthenticationError` or its `AccountSuspended` subclass. The executor
+rejects the claimed order immediately because those replies establish
+refusal and the same credentials can prevent a verification lookup.
+The native Kraken SDK also reports explicit refusals for invalid arguments,
+prices, order limits, insufficient funds or margin, permissions, credentials,
+market restrictions and rate limits. These refusals release the reservation
+without waiting for a venue lookup.
+
+The executor checks the venue up to three times by client id
 (`cl_ord_id` on Kraken Spot via open+closed orders, `cliOrdId` on
 Futures via order status; 15s bound each). The spacing before each
 lookup depends on which kind of ambiguity produced it. A *lost
@@ -631,12 +642,14 @@ is identical on both schedules. A found
 order finalizes as accepted (an already-terminal one additionally
 projects its fills through the disappeared-order reconciler); two
 consecutive authoritative not-found answers permit rejection only when the
-durable original command material and executor scope are also proven. A material
+durable original command material and executor scope are also proven (and,
+for claimed Kraken Spot orders, only after the send deadline plus configured
+settlement delay without acceptance). A material
 conflict or unavailable proof holds that inference; it does not manufacture a
 venue rejection. When verification or durable request/scope proof cannot establish
 a safe terminal outcome — including an unreachable venue, unsupported lookup,
 unavailable proof, or conflicting material — the executor parks the order, records a non-terminal
-`order_submit_unknown` venue event, and publish a single
+`order_submit_unknown` venue event, and publishes a single
 `orders.events.*.unknown` message:
 
 - the engine **holds its in-flight guard indefinitely** (the 60 s
@@ -646,18 +659,18 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   assume flat" for ambiguous submits; "do not assume the order is
   cancelled" for ambiguous cancels emitting `OrderEventData` on
   `orders.events.*.unknown`, each with a 5-minute dedup window);
-- failures that provably happened *before* any send (circuit breaker
-  open, credentials, symbol/order-type validation) and authoritative
-  venue answers (4xx, `success=false`, exhausted 429) still reject
-  immediately on every venue — only genuine ambiguity parks. On the
-  Kraken Spot ccxt path "authoritative" means ccxt *classified* the
-  error into a typed `ExchangeError` subclass (`InvalidOrder`,
-  `InsufficientFunds`, `BadSymbol`, `PermissionDenied`, `BadRequest`,
-  …); those still reject at once. An error ccxt left unclassified is
-  matched on runtime TYPE, never on the venue's error text — Kraken
-  documents no duplicate-`cl_ord_id` error and ccxt maps none, so the
-  wire text for the motivating case is unknown and a string match would
-  be a guess. A breaker-open refusal additionally lands a durable terminal
+- a local failure before the send or a definitive venue refusal can
+  still reject immediately. To reject a local failure before the Kraken Spot
+  send claim, the executor must close the unsent reservation under the wallet
+  fence. If that fails, reconciliation decides the outcome. The wallet recognizes
+  the CCXT exception families `BadRequest`, `InvalidOrder`, `InsufficientFunds`,
+  `AuthenticationError` (including `PermissionDenied`) and `RateLimitExceeded`
+  as definitive. A bare `ccxt.ExchangeError` still requires verification, and
+  so do `DuplicateOrderId` and `OrderNotFound`, because a duplicate client ID
+  can collide with a resting order. `DDoSProtection` also requires
+  verification: CCXT raises it for Kraken's rate-limit and lockout answers, but
+  also for HTTP 429 and proxy pages, and the adapter never matches error text.
+  A breaker-open refusal additionally lands a durable terminal
   disposition before its REJECTED — a venue event recording the
   refusal plus the command row moved to FAILED — and publishes the
   rejection with reason `circuit_breaker_open`, so consumers can tell
@@ -883,7 +896,184 @@ engine intent. Absence never auto-rejects when
 the dispatch TTL is disabled (nothing expires frames, so one may
 legitimately still be in flight at any age) or past the hour bound
 (venue closed-order lookback makes absence non-authoritative) — those
-cases WARN for operator attention instead. Consecutive executor venue
+cases WARN for operator attention instead, apart from an expired Kraken Spot
+send claim described below. A live Kraken Spot command whose
+wallet reservation holds no send claim is the exception. The claim commits
+before anything is sent, so the order provably never left. Once the command is
+older than 120 s and twice the TTL, counted from its dispatch, the executor
+closes the reservation without a venue lookup, even when the open-order read
+fails or the TTL is disabled. Local refusals, including interlock and caps
+failures, must also close the unsent reservation under the wallet fence. If
+another executor has claimed it or the ledger cannot prove it was unsent,
+the executor drops the frame and leaves the command for reconciliation.
+Rejection still requires proof of the command's identity, unchanged history
+and executor scope. If proof fails, the reservation has already returned
+capacity and the command stays unresolved. The notification sidecar pages
+each operator once per command for each condition.
+
+- If proof is unavailable, the executor retries on every sweep. It starts
+  sending notices ten minutes after dispatch, using creation time if the
+  dispatch timestamp is missing. Check the command history while retries
+  continue (`live_wallet_material_unavailable.<wallet>.<client_order_id>`).
+- For a confirmed conflict, the executor stops rechecking and immediately
+  starts sending notices until manual retirement
+  (`live_wallet_material_conflict.<wallet>.<client_order_id>`).
+
+A proven rejection carries the error `dispatched command was never sent to the venue`. A
+frame that arrives later finds the reservation closed and is dropped before a
+venue lookup or a `submitted` event. A command still in `created` belongs to the
+outbox and keeps its reservation.
+
+For claimed Kraken Spot orders the executor counts absences only after the send
+deadline plus the configured settlement delay, and only without evidence of
+acceptance. After a negative lookup, the executor rechecks the claim under
+the wallet fence and discards the absence count if eligibility changed.
+A young dispatch or unavailable ledger cannot contribute an absence.
+The executor commits `order_rejected` in the same transaction that checked
+for acceptance, so a waiting adopter records a later event ID. The same
+transaction appends the `reject_queued` reservation fact, which queues the
+publication durably. After releasing the fence and the credential lock, the
+executor publishes REJECTED only if that fact committed, allowing one second
+per attempt. A commit whose reply was lost therefore still publishes, and a
+rolled-back one does not. A failed or timed-out publish never undoes the
+committed rejection. Reconciliation, including the first cycle after a
+restart, retries every `reject_queued` fact that has no `reject_published`
+fact until a publish is confirmed. Each cycle first gathers every acceptance
+it can prove, in this order: the failed `order_accepted` writes, the Kraken
+order IDs still waiting for a ledger write, and the durable fill replays; then
+the Kraken reads (open orders, ghost adoption and unrecorded-order recovery);
+then the wallet refresh, which asks Kraken about every send still in doubt.
+Only then does it retry the queued rejections. A cycle whose Kraken read fails
+retries none. Before each attempt, and after a confirmed one, the executor
+reads the wallet for a venue ID recorded since the rejection. If one exists,
+it publishes the adopted ACCEPTED re-arm instead of, or after, REJECTED, so
+the engine's last message matches Kraken. An acceptance that the executor holds
+only in memory, because its write has not succeeded yet, keeps the rejection
+queued without any publish. When that acceptance write heals, its ACCEPTED
+carries the adopted re-arm reason, because the engine released the intent on
+REJECTED. If Kraken has already finished that order, no re-arm is sent. A
+terminal report or event, a filled fill, an unusable report, or a closed
+current order or command row counts as finished. The executor then logs
+`CRITICAL` and pages operators to reconcile the order's fills. The engine
+applies a rejection only to the command it names: a retried REJECTED of an
+older order cannot clear a newer command on the same shard. An expired, unaccepted send claim on the current
+account counts absence even when the dispatch TTL is disabled, because its only
+send is spent and no late frame can place it.
+
+For a discovered Kraken order, the executor commits the acceptance event
+and the claimed order's venue ID under the same wallet fence before
+publishing ACCEPTED. If the write fails, the executor publishes UNKNOWN
+unless it already did so. This holds the engine guard through the usual
+60-second timeout. Reconciliation retries the write and any unconfirmed
+UNKNOWN. Once the write commits, it retries delivery of the deferred
+ACCEPTED until confirmed. Both absence
+verification and settlement honor an earlier release's `order_accepted`
+event even if it is the only evidence of acceptance. A `fill_observed` or
+`order_terminal` event that names a venue order counts as acceptance too.
+
+An accepted order can also lose its `orders` row, for example when that write
+failed while the acceptance event committed. Start-up recovery reads only
+`orders` rows, and the dispatched sweep skips commands with acceptance
+evidence, so after a restart such an order would have no owner. Both start-up
+and every reconciliation cycle therefore look up, by client ID, each open
+create or submit command older than 120 s with `order_accepted` or
+`fill_observed` evidence (or `order_submit_unknown` once the command is
+accepted), no terminal, breaker or interlock event and no `orders` row. A
+rejection excludes the command only while no acceptance or fill was recorded
+after the latest rejection. A found order, open or closed, is adopted. Its row
+is repaired as open, so a crash or a deferred fill before the terminal is
+booked leaves it for the next start-up recovery. The terminal execution closes
+the row. Fills already recorded are republished under their own execution IDs,
+which the engine deduplicates, before the order can take a live or buffered
+fill and before the corrective for the venue's remainder. A fill that reached
+the engine before the row existed is therefore not booked twice. A recorded
+fill whose publish fails stays queued with the rows after it: until a later
+cycle publishes it, live fills wait in the orphan buffer and the corrective and
+terminal wait too. If the fill history cannot be read, at start-up recovery or
+after the row repair, the order is tracked but blocked in the same way, never
+terminalized, until a cycle reads it. The engine guard then resolves. Venue absence never rejects
+such an acknowledged order. It is logged every cycle for an operator to
+reconcile.
+
+If the current account differs from the one that claimed the order, check the
+reservation status and verify the original account before releasing any
+remaining reservation. An account-loss release closes the reservation but
+preserves the send claim, so a later mismatch alert can still arrive.
+Wallet refresh also checks accepted orders awaiting settlement.
+Operators receive one page per client ID
+(`live_wallet_claim_account_mismatch.<wallet>.<client_order_id>`).
+
+A dispatched Kraken Spot create/submit command that has **no** row in
+`live_wallet_reservations` (for example, a legacy row left over from before live
+wallet reservations were enabled) cannot auto-reject on venue absence. The
+executor logs a `CRITICAL` message once, sends a safety-critical
+`order_unknown` page (`live_wallet_unreserved.<wallet>.<client_order_id>`), and
+continues checking Kraken for positive adoption. Manual cleanup for an
+unreserved or conflicting-material command:
+
+1. Check Kraken directly (open orders and closed orders by `cl_ord_id` equal to
+    the command's `client_order_id`) to confirm whether Kraken ever accepted or
+    filled the order.
+2. If Kraken lists the order, let the executor adopt it on the next cycle (or
+    reconcile its fills and status directly on Kraken).
+3. If Kraken confirms the order does not exist, inspect the `trade_commands`
+    revision history and `venue_events`, stop the wallet's executor (or set
+    `live_trading_mode=halted`), and retire the stuck `trade_commands` row by
+    appending a terminal SCD2 successor revision (`status='failed'`,
+    `terminal_at` set, and an operator-verified `last_error` via
+    `SQLAlchemyRepository.update_trade_command_status` — never edit historical
+    SCD2 rows in place and never inject synthetic acceptance or fill rows into
+    `venue_events`), then restart the executor.
+
+When live Kraken Spot buys are refused with `live_wallet_exposure_unverifiable`,
+look for `Live wallet refuses an order` in the log. It names the balance that
+cannot be valued. Convert or move that balance at Kraken, and the next wallet
+refresh admits buys again. Exits are not affected.
+
+### Live Kraken wallet exposure rollback
+
+Snapshots written by this release record an unresolved spot balance as a JSON
+`null` value in `live_wallet_observations.evidence` (under `inventory`, with the
+reason under `unresolved`) so older readers cannot misread it as zero. Releases
+predating this format decode the newest observation inside `_settle()` outside
+`_observe()`'s error handler: while the newest `live_wallet_observations` row
+for a wallet carries a JSON `null` balance, an older executor fails every
+refresh without appending a new row and refuses every wallet command, covered
+exits included.
+
+1. **Stop every observation writer** for every affected wallet on every host.
+    Stop executors, probes and other refresh jobs, disable automatic restarts
+    and wait for in-flight writes to finish. Keep live trading halted.
+    Setting `live_trading_mode=halted` alone still allows observations.
+2. **Check the newest row** in `live_wallet_observations` for each live Kraken
+    wallet by descending `id`. Keep writers stopped through deployment.
+    Prefer a complete snapshot with no unresolved balances and no JSON `null`
+    in `inventory`. If needed, resolve the balance at Kraken, run one refresh
+    with the current release and repeat steps 1 and 2.
+3. **Emergency rollback only.** If the newest evidence is incompatible and
+    rollback cannot wait, append a failed observation per affected wallet
+    while all writers remain stopped. Preserve the existing history.
+
+    ```sql
+    INSERT INTO live_wallet_observations (wallet_id, observed_at, account_id, evidence, spent)
+    VALUES ('<wallet_public_id>', CURRENT_TIMESTAMP, NULL, NULL, false);
+    ```
+
+    Recheck that the failed observation is the newest row for each affected
+    wallet. The older reader will see `last_snapshot() is None` and discard the
+    previous snapshot pair. **Unresolved venue balances can still block the
+    older release** from completing a refresh and admitting orders.
+4. **Deploy the older release** only after verifying the newest rows. Restart
+    observation and confirm a fresh, complete snapshot for every wallet before
+    resuming live trading. If refresh still fails, keep trading halted and
+    resolve the balance or restore the compatible release.
+
+This release's own `_observe()` / `_settle()` tolerates an undecodable prior
+observation row by treating the prior snapshot as absent (fail-closed) and
+recording the new observation so forward upgrades and future formats cannot
+wedge the wallet.
+
+Consecutive executor venue
 reconciliation failures are exposed on executor heartbeats; after
 three failures, the coordinator halts known real shard keys for that
 exchange/wallet scope and drops new cold-path signals for the same
@@ -980,9 +1170,11 @@ Orders that went terminal during the downtime get their fill gap healed
 BEFORE the terminal event is projected. Orders the venue cannot verify
 at startup are parked in tracking with DB-derived seeds — the 60s recon
 loop retries them every cycle instead of dropping them. If the durable
-plane is unreadable for an order, recovery degrades to the legacy
-venue-truth seeding for that order only and logs an ERROR (the downtime
-gap for it stays unhealed — fix the DB and restart).
+plane is unreadable for an order, recovery logs an ERROR and keeps the
+order tracked but blocked: no fill, corrective or terminal is booked for
+it, and its live fills wait in the orphan buffer. Each reconciliation
+cycle reads the plane again; once it can, the recorded fills republish
+first and the corrective and terminal follow.
 
 ### Executor task supervision and service restarts
 

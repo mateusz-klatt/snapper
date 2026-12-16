@@ -817,6 +817,7 @@ def caps_violation_detail(exc: CapsViolationError) -> JsonObject:
         "cap_type": exc.cap_type,
         "attempted": exc.attempted,
         "limit": exc.limit,
+        **({"detail": exc.detail} if exc.detail else {}),
     }
 
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from uuid import UUID
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -18,6 +19,7 @@ from sqlalchemy import exists
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
@@ -31,6 +33,8 @@ from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_wallet_fills import VENUE_ORDER_EVENT_TYPES
+from snapper.data.live_wallet_fills import unresolved_late_acceptances
 from snapper.data.models import Instrument
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
@@ -39,13 +43,18 @@ from snapper.data.models import Order
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_current_revision
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _SNAPSHOT_MAX_AGE = timedelta(seconds=90)
 _VENUE = ExchangeEnum.KRAKEN
+_REJECTION_QUEUED = "reject_queued"
+_REJECTION_PUBLISHED = "reject_published"
 
 
 class WalletAccountSharedError(ValueError):
@@ -54,6 +63,11 @@ class WalletAccountSharedError(ValueError):
 
 class WalletAccountChangedError(ValueError):
     """The wallet's key names another account than its unresolved orders."""
+
+    def __init__(self, client_ids: tuple[str, ...]) -> None:
+        """Identify every open claim on a different account."""
+        self.client_ids = client_ids
+        super().__init__("Unresolved orders belong to another Kraken account")
 
 
 class WalletCredentialChangedError(ValueError):
@@ -137,20 +151,35 @@ class LiveWalletStore:
             seconds=float(parse_live_risk_setting(LIVE_WALLET_SETTLEMENT_DELAY_SECONDS, raw))
         )
 
-    async def reservations(self) -> dict[str, WalletReservation]:
+    async def reservations(self, *, include_late: bool = False) -> dict[str, WalletReservation]:
         """Load every reservation that is not closed.
+
+        Args:
+            include_late: Include prematurely closed orders for operator release.
 
         Returns:
             Counted reservations keyed by client order ID.
         """
+        closed = exists().where(
+            LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
+            LiveWalletReservationFact.client_id == LiveWalletReservation.client_id,
+            LiveWalletReservationFact.fact == "closed",
+        )
+        counted = ~closed
+        if include_late:
+            counted = or_(
+                counted,
+                unresolved_late_acceptances()
+                .where(
+                    LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
+                    LiveWalletReservationFact.client_id == LiveWalletReservation.client_id,
+                )
+                .exists(),
+            )
         rows = await self.session.scalars(
             select(LiveWalletReservation).where(
                 LiveWalletReservation.wallet_id == self.wallet_id,
-                ~exists().where(
-                    LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
-                    LiveWalletReservationFact.client_id == LiveWalletReservation.client_id,
-                    LiveWalletReservationFact.fact == "closed",
-                ),
+                counted,
             )
         )
         reserved = {row.client_id: row for row in rows}
@@ -163,6 +192,26 @@ class LiveWalletStore:
         ):
             facts[fact.client_id][fact.fact] = fact
         return {key: _reservation(row, facts[key]) for key, row in reserved.items()}
+
+    async def has_claimable_reservation(self, client_id: str) -> bool:
+        """Check the reservation before requesting any venue evidence.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the reservation exists with neither a send claim nor a closing fact.
+        """
+        reserved = exists().where(
+            LiveWalletReservation.wallet_id == self.wallet_id,
+            LiveWalletReservation.client_id == client_id,
+        )
+        used = exists().where(
+            LiveWalletReservationFact.wallet_id == self.wallet_id,
+            LiveWalletReservationFact.client_id == client_id,
+            LiveWalletReservationFact.fact.in_(("started", "closed")),
+        )
+        return bool(await self.session.scalar(select(and_(reserved, ~used))))
 
     async def has_send_claim(self, client_id: str) -> bool:
         """Look up the permanent send claim, including already closed reservations.
@@ -179,6 +228,58 @@ class LiveWalletStore:
             )
             is not None
         )
+
+    async def send_claim(self, client_id: str) -> WalletSend | None:
+        """Read the permanent send claim, even after a reservation closes.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            The claimed send details, or None without a send claim.
+        """
+        started = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "started")
+        )
+        if started is None:
+            return None
+        return _wallet_send(started)
+
+    async def has_acceptance(self, client_id: str) -> bool:
+        """Check both wallet evidence and executor records for venue acceptance.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the venue ever named this order.
+        """
+        accepted = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "accepted")
+        )
+        return accepted is not None or await self.has_venue_order(client_id)
+
+    async def close_unsent(self, client_id: str) -> bool:
+        """Close a reservation whose order provably never left.
+
+        The send claim commits under the wallet fence before anything is sent,
+        so under the same fence a missing claim proves that nothing was. The
+        claim needs an open reservation, so no later frame can send either.
+
+        Args:
+            client_id: Client order ID.
+
+        Returns:
+            Whether the order was reserved and never claimed. It stays True once closed.
+        """
+        key = (self.wallet_id, client_id)
+        if await self.session.get(LiveWalletReservation, key) is None or await self.has_send_claim(
+            client_id
+        ):
+            return False
+        if await self.session.get(LiveWalletReservationFact, (*key, "closed")) is None:
+            self.record_fact(client_id, "closed", {"basis": "never_sent"})
+        return True
 
     async def last_snapshot(self) -> WalletSnapshot | None:
         """Read the most recent attempt to observe the account.
@@ -272,14 +373,18 @@ class LiveWalletStore:
     async def require_resolved_account(self, account_id: str) -> None:
         """Refuse a new account while orders sent to another one are unresolved.
 
+        A late acceptance counts as unresolved until an operator releases it.
+
         Args:
             account_id: Account identity reported by Kraken for the current key.
         """
-        if any(
-            item.send is not None and item.send.account_id != account_id
-            for item in (await self.reservations()).values()
-        ):
-            raise WalletAccountChangedError("Unresolved orders belong to another Kraken account")
+        mismatched = tuple(
+            client_id
+            for client_id, item in (await self.reservations(include_late=True)).items()
+            if item.send is not None and item.send.account_id != account_id
+        )
+        if mismatched:
+            raise WalletAccountChangedError(mismatched)
 
     async def require_sole_account(self, account_id: str) -> None:
         """Refuse when another live wallet trades on this Kraken account.
@@ -304,7 +409,10 @@ class LiveWalletStore:
                 raise WalletAccountSharedError("Kraken account already backs another live wallet")
 
     async def _uses_account(self, account_id: str) -> bool:
-        """Check whether this wallet can still add exposure to an account."""
+        """Check whether this wallet can still add exposure to an account.
+
+        An unreleased late acceptance keeps the account, as an open order does.
+        """
         latest = await self.session.scalar(
             select(LiveWalletObservation.account_id)
             .where(
@@ -320,24 +428,225 @@ class LiveWalletStore:
             return True
         return any(
             item.send is not None and item.send.account_id == account_id
-            for item in (await self.reservations()).values()
+            for item in (await self.reservations(include_late=True)).values()
         )
 
-    async def has_venue_order(self, client_id: str) -> bool:
-        """Check whether the executor ever stored a venue order ID for this client ID.
+    def _accepted_event(self, client_id: str) -> ColumnElement[bool]:
+        """Include event-only adoptions that predate fenced wallet acceptance."""
+        return self._venue_order_event(client_id, ("order_accepted",))
 
-        This backs up the ``accepted`` fact with the executor's own records.
+    def _venue_order_event(self, client_id: str, event_types: Sequence[str]) -> ColumnElement[bool]:
+        """Match this wallet's Kraken events of these types that name a venue order."""
+        return and_(
+            VenueEvent.wallet_public_id == self.wallet_id,
+            VenueEvent.client_order_id == client_id,
+            VenueEvent.exchange == _VENUE,
+            VenueEvent.event_type.in_(event_types),
+            VenueEvent.exchange_order_id.is_not(None),
+        )
+
+    @classmethod
+    async def record_acceptance(
+        cls, repository: SQLAlchemyRepository, row: VenueEventInsertRow
+    ) -> bool:
+        """Commit acceptance, returning whether it contradicts a negative closure.
+
+        A retry after an uncertain commit must match the wallet and venue ID.
+        Legacy orders without claims retain the event as their durable evidence.
+        Serialize acceptance retries for both active and inactive wallets. Only
+        an active wallet needs the send fence and its reservation updated.
+
+        Args:
+            repository: Executor repository supplying the wallet writer.
+            row: Acceptance event prepared by the executor.
+
+        Returns:
+            Whether an operator must resolve a premature closure.
+        """
+        wallet_id = str(UUID(row["wallet_public_id"]))
+        client_id = row["client_order_id"]
+        exchange_id = row["exchange_order_id"]
+        if not client_id or not exchange_id:
+            raise ValueError("Kraken acceptance requires client and venue order IDs")
+        row = {**row, "wallet_public_id": wallet_id}
+        async with repository.live_wallet_writer(f"kraken-acceptance:{wallet_id}") as session:
+            store = cls(session, wallet_id)
+            live = await session.scalar(select(_live_kraken_wallet(wallet_id)))
+            if live:
+                await repository._acquire_execution_fence_lock(session, wallet_id)
+            await session.execute(select(LiveWalletReservation.wallet_id).limit(1))
+            if live:
+                await store.record_venue_order(client_id, exchange_id)
+            recorded = exists().where(
+                store._accepted_event(client_id), VenueEvent.exchange_order_id == exchange_id
+            )
+            if not await session.scalar(select(recorded)):
+                await repository.insert_venue_event_in_transaction(session, row)
+            late = await store.has_late_acceptance(client_id)
+            await session.commit()
+        return late
+
+    async def has_late_acceptance(self, client_id: str | None = None) -> bool:
+        """Check the durable submit block for the wallet or a specific order."""
+        query = unresolved_late_acceptances().where(
+            LiveWalletReservationFact.wallet_id == self.wallet_id
+        )
+        if client_id is not None:
+            query = query.where(LiveWalletReservationFact.client_id == client_id)
+        return bool(await self.session.scalar(select(query.exists())))
+
+    @staticmethod
+    async def record_rejection(
+        repository: SQLAlchemyRepository, session: AsyncSession, row: VenueEventInsertRow
+    ) -> None:
+        """Commit the first rejection under the caller's absence fence.
+
+        The same transaction queues its REJECTED publication as the
+        ``reject_queued`` fact, so a crash or a lost commit reply cannot lose
+        it: :meth:`unpublished_rejections` finds it until
+        :meth:`record_rejection_published` marks it delivered. The caller's
+        fence guarantees a send claim, so the reservation exists.
+        """
+        wallet_id = str(UUID(row["wallet_public_id"]))
+        row = {**row, "wallet_public_id": wallet_id}
+        rejected = exists().where(
+            VenueEvent.wallet_public_id == wallet_id,
+            VenueEvent.exchange == row["exchange"],
+            VenueEvent.client_order_id == row["client_order_id"],
+            VenueEvent.event_type == "order_rejected",
+        )
+        if not await session.scalar(select(rejected)):
+            client_id = row["client_order_id"]
+            if client_id is None:
+                raise ValueError("Kraken rejection requires a client order ID")
+            LiveWalletStore(session, wallet_id).record_fact(client_id, _REJECTION_QUEUED)
+            await repository.insert_venue_event_in_transaction(session, row)
+        await session.commit()
+
+    async def unpublished_rejections(
+        self, client_id: str | None = None, *, queued_before: datetime | None = None
+    ) -> list[str]:
+        """List committed rejections whose REJECTED publication is not confirmed.
+
+        Args:
+            client_id: Only check this client order ID.
+            queued_before: Only list rejections queued before this time.
+
+        Returns:
+            Client order IDs, oldest rejection first.
+        """
+        queued = aliased(LiveWalletReservationFact)
+        published = exists().where(
+            LiveWalletReservationFact.wallet_id == queued.wallet_id,
+            LiveWalletReservationFact.client_id == queued.client_id,
+            LiveWalletReservationFact.fact == _REJECTION_PUBLISHED,
+        )
+        query = select(queued.client_id).where(
+            queued.wallet_id == self.wallet_id,
+            queued.fact == _REJECTION_QUEUED,
+            ~published,
+        )
+        if client_id is not None:
+            query = query.where(queued.client_id == client_id)
+        if queued_before is not None:
+            query = query.where(queued.recorded_at < queued_before)
+        return list(await self.session.scalars(query.order_by(queued.recorded_at)))
+
+    async def has_terminal_report(self, client_id: str) -> bool:
+        """Check for any record that Kraken finished the order.
+
+        A filled order writes no ``order_terminal`` event, and Kraken can report
+        a terminal order without a usable executed quantity. So a filled fill,
+        an ``unusable_report`` fact and a closed current order or command row
+        count as well as the ``terminal`` fact and a terminal event.
 
         Args:
             client_id: Client order ID.
 
         Returns:
-            Whether a local order or command row carries a venue ID.
+            Whether the order is known to be finished at the venue.
+        """
+        facts = await self.session.scalar(
+            select(
+                exists().where(
+                    LiveWalletReservationFact.wallet_id == self.wallet_id,
+                    LiveWalletReservationFact.client_id == client_id,
+                    LiveWalletReservationFact.fact.in_(("terminal", "unusable_report")),
+                )
+            )
+        )
+        if facts:
+            return True
+        terminal_event = or_(
+            VenueEvent.event_type == "order_terminal",
+            and_(VenueEvent.event_type == "fill_observed", VenueEvent.status == "filled"),
+        )
+        closed_rows = (
+            (Order, Order.status.in_(("closed", "canceled", "expired")), Order.known_to),
+            (
+                TradeCommand,
+                TradeCommand.status.in_(("filled", "cancelled", "expired")),
+                TradeCommand.known_to,
+            ),
+        )
+        return bool(
+            await self.session.scalar(
+                select(
+                    or_(
+                        exists().where(
+                            self._venue_order_event(client_id, VENUE_ORDER_EVENT_TYPES),
+                            terminal_event,
+                        ),
+                        *(
+                            exists().where(
+                                model.wallet_public_id == self.wallet_id,
+                                model.client_order_id == client_id,
+                                where_current_revision(known_to),
+                                closed,
+                            )
+                            for model, closed, known_to in closed_rows
+                        ),
+                    )
+                )
+            )
+        )
+
+    @classmethod
+    async def record_rejection_published(
+        cls, repository: SQLAlchemyRepository, wallet_id: str, client_id: str
+    ) -> None:
+        """Mark a queued rejection delivered, for an active or a retired wallet.
+
+        Args:
+            repository: Executor repository supplying the wallet writer.
+            wallet_id: Canonical public ID of the wallet.
+            client_id: Client order ID with a ``reject_queued`` fact.
+        """
+        async with repository.live_wallet_writer(wallet_id) as session:
+            await session.execute(select(LiveWalletReservation.wallet_id).limit(1))
+            key = (wallet_id, client_id, _REJECTION_PUBLISHED)
+            if await session.get(LiveWalletReservationFact, key) is None:
+                cls(session, wallet_id).record_fact(client_id, _REJECTION_PUBLISHED)
+            await session.commit()
+
+    async def has_venue_order(self, client_id: str) -> bool:
+        """Check whether the executor ever stored a venue order ID for this client ID.
+
+        This backs up the ``accepted`` fact with the executor's own records. A
+        fill or terminal event that names a venue order proves acceptance as
+        well, so it protects a filled order from a negative closure.
+
+        Args:
+            client_id: Client order ID.
+
+        Returns:
+            Whether an order, command or venue event carries a venue ID.
         """
         return bool(
             await self.session.scalar(
                 select(
                     or_(
+                        exists().where(self._venue_order_event(client_id, VENUE_ORDER_EVENT_TYPES)),
                         *(
                             exists().where(
                                 model.wallet_public_id == self.wallet_id,
@@ -345,11 +654,44 @@ class LiveWalletStore:
                                 model.exchange_order_id.is_not(None),
                             )
                             for model in (Order, TradeCommand)
-                        )
+                        ),
                     )
                 )
             )
         )
+
+    async def venue_order_id(self, client_id: str) -> str | None:
+        """Return a venue order ID from any record that proves acceptance.
+
+        Args:
+            client_id: Client order ID.
+
+        Returns:
+            The ID from the ``accepted`` fact or the executor's own records, or None.
+        """
+        accepted = await self.session.get(
+            LiveWalletReservationFact, (self.wallet_id, client_id, "accepted")
+        )
+        if accepted is not None:
+            return str((accepted.detail or {})["exchange_id"])
+        named = (
+            select(VenueEvent.exchange_order_id).where(
+                self._venue_order_event(client_id, VENUE_ORDER_EVENT_TYPES)
+            ),
+            *(
+                select(model.exchange_order_id).where(
+                    model.wallet_public_id == self.wallet_id,
+                    model.client_order_id == client_id,
+                    model.exchange_order_id.is_not(None),
+                )
+                for model in (Order, TradeCommand)
+            ),
+        )
+        for query in named:
+            exchange_id = await self.session.scalar(query.limit(1))
+            if exchange_id is not None:
+                return exchange_id
+        return None
 
     async def command_failed_before_send(self, client_id: str) -> bool:
         """Check for a command that ended without reaching the send claim.
@@ -417,20 +759,24 @@ def _kraken_credential(wallet_id: str) -> tuple[ColumnElement[bool], ...]:
     )
 
 
+def _wallet_send(started: LiveWalletReservationFact) -> WalletSend:
+    """Decode one persisted send claim."""
+    detail = started.detail or {}
+    return WalletSend(
+        str(detail["account_id"]),
+        wallet_decimal(detail["quantity"]),
+        datetime.fromisoformat(str(detail["deadline"])),
+    )
+
+
 def _reservation(
     row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
 ) -> WalletReservation:
     """Rebuild the state of one reservation from its facts."""
     started, terminal = facts.get("started"), facts.get("terminal")
     unusable = facts.get("unusable_report")
-    send = report = None
-    if started is not None:
-        detail = started.detail or {}
-        send = WalletSend(
-            str(detail["account_id"]),
-            wallet_decimal(detail["quantity"]),
-            datetime.fromisoformat(str(detail["deadline"])),
-        )
+    send = None if started is None else _wallet_send(started)
+    report = None
     if terminal is not None:
         filled = wallet_decimal((terminal.detail or {})["filled"])
         report = WalletTerminal(terminal.recorded_at, filled)

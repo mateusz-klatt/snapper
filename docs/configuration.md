@@ -181,7 +181,7 @@ execution safety.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `TRADE_COMMAND_DISPATCH_TTL_S` | `30.0` | Max age, in seconds, for trade commands. Stale `CREATED` submits expire in the outbox before publishing; executor stale-frame handling verifies venue state before any order placement; the executor's reconciliation sweep auto-rejects an unresolved `DISPATCHED` command on verified venue absence only after `max(120 s, 2 × TTL)`. Values `<= 0` disable the cap and the absence auto-reject. Keep this below the engine's 60 s in-flight valve. |
+| `TRADE_COMMAND_DISPATCH_TTL_S` | `30.0` | Max age, in seconds, for trade commands. Stale `CREATED` submits expire in the outbox before publishing; executor stale-frame handling verifies venue state before any order placement; the executor's reconciliation sweep auto-rejects an unresolved `DISPATCHED` command on verified venue absence only after `max(120 s, 2 × TTL)`. Values `<= 0` disable the cap and the absence auto-reject, except for a Kraken Spot order whose wallet send claim expired without acceptance. Keep this below the engine's 60 s in-flight valve. |
 | `PAIRED_EXECUTION_GUARD_ENABLED` | `false` | Fail-closed live multi-leg strategy gate. With the default, live exchanges refuse multi-leg groups while paper multi-leg remains allowed. Enable only after the paired-execution guard is deployed. |
 | `PAIRED_EXECUTION_ASSEMBLY_TIMEOUT_S` | `5.0` | Seconds a paired-execution group waits for all sibling legs to register durable commands before the guard can break the group. |
 | `PAIRED_EXECUTION_FILL_TIMEOUT_S` | `30.0` | Seconds an armed paired-execution group waits for fills before the guard treats a lagging leg as breakage and compensates. |
@@ -664,7 +664,13 @@ For Kraken spot, admission also limits the gross exposure of the whole
 wallet. The total is the sum of three counts:
 
 1. Held spot balances and gross margin positions at fresh marks. EUR cash is
-    excluded. USD cash counts.
+    excluded, also what Kraken lists as `EUR.HOLD`. USD cash counts. An asset
+    without a fresh EUR or USD mark, for example `KFEE` or a balance in an Earn
+    product such as `BTC.F`, cannot be valued. Neither can a negative balance
+    or one that Kraken reports under two names. While such a balance is not
+    zero, every buy is refused with `live_wallet_exposure_unverifiable`, and
+    the refusal and the log name the asset. Covered exits of other assets and
+    settlement continue. An asset whose own balance is unclear cannot be sold.
 2. The unfilled remainder of every open Kraken order that Snapper did not
     reserve, for example one placed by hand.
 3. Every reservation that is not closed.
@@ -693,20 +699,28 @@ A reservation moves in these steps:
     executed quantity. An order that executed nothing closes here.
 3. The executed quantity keeps counting on top of the positions until two
     consecutive snapshots, both requested after that delay, agree. They agree
-    when they show the same quantity of what the order trades: the asset
-    balance for a cash order, or the long and short sizes of the pair for a
-    margin order. Deposits of other assets, fees and later closes do not
-    prevent agreement. A failed or partial read starts the count again.
+    when every non-EUR balance of a cash pair is known and unchanged, or
+    when both long and short sizes of a margin pair are unchanged. A BTC-USD
+    sale requires agreement on both BTC and USD. Changes in unrelated assets
+    do not prevent agreement. A failed or partial read starts the count again.
 4. One pair of snapshots closes at most one filled order, the one Kraken
     reported first, and neither snapshot serves another pair. Several filled
     orders therefore close one after the other.
 
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
-pair still have to be complete and agree.
+pair still have to be complete and agree. An unresolved asset has a JSON
+`null` balance in stored inventory. Older readers reject that snapshot
+because they require a number for every balance. Before rolling back to an
+earlier release that predates `unresolved` balances, follow the
+[live Kraken wallet exposure rollback runbook](operations.md#live-kraken-wallet-exposure-rollback)
+so the older executor does not wedge on that row.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with
-`read:system_status`.
+`read:system_status`. It sends the same alert once for an order that was created
+more than 10 minutes ago, still holds its reservation and was never sent. The
+executor normally ends such an order itself, so the alert means that the command
+still waits in the outbox or that the wallet's executor is not running.
 
 A submit without an answer closes only when Kraken lists the client order ID
 in neither open nor closed orders, in a lookup made after the order's deadline
@@ -757,7 +771,8 @@ Notify logs errors handling a safety notice and keeps listening. It records
 one alert per user with `read:system_status` for each stale credential revision
 or order ID.
 A key of another Kraken account is refused while orders sent to the old
-account are unresolved.
+account are unresolved, including a late acceptance that no operator has
+released. Such an order also keeps its account from backing another live wallet.
 Put the old key back to let them settle. If that account is unreachable, an
 administrator can release them one by one with
 `snapper live-wallet-release --old-account-unreachable`.
@@ -771,6 +786,13 @@ Two cases need an operator: Kraken reports a finished order with an executed
 quantity that is missing or larger than reserved, or it acknowledged an order
 that it later lists nowhere.
 Use [`live-wallet-release`](cli.md#live-wallet-release) for them.
+If Kraken reports an acceptance after a reservation closed on a negative
+result, Snapper also pages operators and blocks new submits for that wallet.
+A late fill or terminal event, or an order or command row, that names a Kraken
+order counts as such an acceptance.
+Reconcile the order at Kraken and use the same release command for its client
+order ID. The release is audited and clears that order's submit block.
+
 The settlement delay starts when periodic reconciliation or a release attempt
 first sees the finished order, even if its executed quantity is unusable.
 The first real release attempt that sees the report saves it even when release

@@ -1,15 +1,22 @@
 """Observe a Kraken account, settle wallet reservations and place claimed orders."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from collections.abc import Callable
+from contextlib import AsyncExitStack
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from enum import Enum
+from enum import auto
+from typing import Literal
 from uuid import UUID
 
 import ccxt
+from kraken import exceptions as sdk
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +36,7 @@ from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletAccountChangedError
 from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -41,18 +49,116 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 
 _VENUE_READ_TIMEOUT_S = 15
 _REMEMBER_TIMEOUT_S = 5
+
+_DEFINITIVE_SUBMIT_REFUSALS = (
+    CircuitBreakerOpenError,
+    KrakenOrderNotSentError,
+    OrderLimitPriceUnconfirmedError,
+    OrderNotionalWireBoundError,
+    ccxt.AuthenticationError,
+    ccxt.BadRequest,
+    ccxt.InvalidOrder,
+    ccxt.InsufficientFunds,
+    ccxt.RateLimitExceeded,
+    sdk.KrakenAuthenticationFailedError,
+    sdk.KrakenInvalidAPIKeyError,
+    sdk.KrakenInvalidSignatureError,
+    sdk.KrakenInvalidNonceError,
+    sdk.KrakenPermissionDeniedError,
+    sdk.KrakenTemporaryLockoutError,
+    sdk.KrakenApiLimitExceededError,
+    sdk.KrakenRateLimitExceededError,
+    sdk.KrakenBadRequestError,
+    sdk.KrakenRequiredArgumentMissingError,
+    sdk.KrakenInvalidArgumentsError,
+    sdk.KrakenInvalidArgumentsIndexUnavailableError,
+    sdk.KrakenInvalidArgumentsStartTimeError,
+    sdk.KrakenInvalidArgumentsExpireTimeError,
+    sdk.KrakenInvalidArgumentBelowMinError,
+    sdk.KrakenUnknownAssetPairError,
+    sdk.KrakenInvalidOrderError,
+    sdk.KrakenInvalidPriceError,
+    sdk.KrakenTickSizeInvalidCheckError,
+    sdk.KrakenOrderMinimumNotMetError,
+    sdk.KrakenCostMinimumNotMetError,
+    sdk.KrakenOrderLimitsExceededError,
+    sdk.KrakenPositionLimitExceededError,
+    sdk.KrakenCannotOpenPositionError,
+    sdk.KrakenMarginAllowedExceededError,
+    sdk.KrakenMarginLevelToLowError,
+    sdk.KrakenMarginPositionSizeExceededError,
+    sdk.KrakenInsufficientMarginError,
+    sdk.KrakenInsufficientFundsError,
+    sdk.KrakenMarketInOnlyCancelModeError,
+    sdk.KrakenMarketInOnlyPostModeError,
+)
+"""Local no-send failures and typed Kraken Spot AddOrder refusals.
+
+CCXT maps invalid key and session to AuthenticationError, and user lockout
+to its AccountSuspended subclass. Both rule out placement and may also
+prevent authenticated verification. Transport failures, deadline expiry
+and unreadable responses provide no such proof.
+
+``ccxt.DDoSProtection`` is deliberately absent. The pinned CCXT raises it for
+Kraken's ``EAPI:Rate limit exceeded``, ``EOrder:Rate limit exceeded``,
+``EGeneral:Temporary lockout`` and ``EGeneral:Too many requests``, but also for
+HTTP 429 and proxy or DDoS pages that carry no Kraken answer at all. It is a
+``NetworkError``, so ``_submit_ccxt_order`` sends it to the ambiguous path, and
+that client classifies by type, never by venue text. Nothing on this path can
+prove which of the two produced it, so it stays ambiguous: the order parks as
+UNKNOWN and is verified by client ID before its reservation can close.
+"""
+_UNPROVEN_SUBMIT_REFUSALS = (ccxt.DuplicateOrderId, ccxt.OrderNotFound)
+"""Typed ``InvalidOrder`` refusals that do not rule out a live order.
+
+A duplicate client ID can collide with an order that is resting on Kraken, and
+an order lookup error says nothing about the order just sent.
+"""
 _PROBE_SETTLEMENT_WAIT_S = 90
+
+
+class WalletDispatchState(Enum):
+    """Authority of the wallet ledger for a dispatched command."""
+
+    TOO_YOUNG = auto()
+    UNSENT = auto()
+    CLAIM_PROTECTED = auto()
+    CLAIM_EXPIRED = auto()
+    UNRESERVED = auto()
+    UNAVAILABLE = auto()
 
 
 class WalletReleaseRefusedError(Exception):
     """An operator release cannot proceed on the current evidence."""
 
 
+class WalletReportUnusableError(ValueError):
+    """Kraken answered about an order, but the answer cannot settle its reservation.
+
+    The read succeeded, so it is no gap in the cycle's evidence: the
+    reservation stays and the stalled-fill page covers it.
+    """
+
+
+type WalletSafetyKind = Literal[
+    "credential_changed",
+    "unstored_order_id",
+    "unreserved_command",
+    "conflicting_material",
+    "material_unavailable",
+    "claim_account_mismatch",
+    "late_acceptance",
+    "fill_history_blocked",
+    "rejection_backlog",
+]
+
+
 @dataclass(frozen=True)
 class WalletSafetyIssue:
-    """A credential mismatch or an order whose venue ID could not be stored."""
+    """One live wallet condition that requires operator attention."""
 
     client_id: str | None = None
+    kind: WalletSafetyKind | None = None
 
 
 @dataclass(frozen=True)
@@ -73,8 +179,26 @@ class KrakenWalletAdmission:
         """Return the canonical wallet identity that names the fence."""
         return str(UUID(self.credential.wallet_public_id))
 
+    async def can_claim(self, client_id: str) -> bool:
+        """Screen late frames before staleness lookups or submission events.
+
+        Args:
+            client_id: Client order ID from the frame.
+
+        Returns:
+            Whether a claim is still possible. The fenced claim checks again.
+        """
+        async with self.repository.session() as session:
+            store = LiveWalletStore(session, self._wallet_id)
+            return await store.has_claimable_reservation(client_id)
+
     async def submit(
-        self, request: ExchangeOrderRequest, *, probe: bool = False
+        self,
+        request: ExchangeOrderRequest,
+        *,
+        probe: bool = False,
+        on_claim: Callable[[], None] | None = None,
+        on_definitive_refusal: Callable[[], None] | None = None,
     ) -> ExchangeOrderSnapshot:
         """Claim and place one order, keeping its reservation on any unknown outcome.
 
@@ -85,6 +209,8 @@ class KrakenWalletAdmission:
         Args:
             request: Prepared venue order, including its wallet and client identities.
             probe: Reserve in the same transaction for the direct operator probe.
+            on_claim: Mark the owning executor attempt after the claim commits.
+            on_definitive_refusal: Identify a refusal of this caller's own committed claim.
 
         Returns:
             The authenticated venue answer for the claimed order.
@@ -106,35 +232,34 @@ class KrakenWalletAdmission:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
         send = WalletSendRequest(request.client_order_id, terms)
         deadline = await self._claim(send, probe=probe)
+        if on_claim is not None:
+            on_claim()
         try:
             placed = await self.client.create_order(
                 replace(request, amount=float(quantity), venue_deadline=deadline)
             )
-        except (
-            ccxt.BadRequest,
-            ccxt.InvalidOrder,
-            ccxt.InsufficientFunds,
-            ccxt.PermissionDenied,
-            ccxt.RateLimitExceeded,
-            CircuitBreakerOpenError,
-            KrakenOrderNotSentError,
-            OrderLimitPriceUnconfirmedError,
-            OrderNotionalWireBoundError,
-        ):
+        except _DEFINITIVE_SUBMIT_REFUSALS as exc:
+            if isinstance(exc, _UNPROVEN_SUBMIT_REFUSALS):
+                raise
             await self._close_rejected(request.client_order_id)
+            if on_definitive_refusal is not None:
+                on_definitive_refusal()
             raise
         if placed.id:
             await self._remember_order(request.client_order_id, placed.id)
         return placed
 
-    async def refresh(self) -> None:
+    async def refresh(self) -> bool:
         """Snapshot the account, then ask Kraken about every order still in doubt.
 
         The questions run after the snapshot committed and without the fence, so
         a slow or failing lookup can neither block nor invalidate it.
+
+        Returns:
+            Whether the snapshot and every question succeeded. A failed one
+            leaves the evidence incomplete, so no queued rejection may rely on it.
         """
-        for client_id, exchange_id in tuple(self.pending_order_ids.items()):
-            await self._remember_order(client_id, exchange_id)
+        await self.remember_pending_orders()
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
                 store = await self._open_current(session)
@@ -143,12 +268,165 @@ class KrakenWalletAdmission:
                 await session.commit()
         except Exception as exc:
             logger.warning("Kraken wallet snapshot unavailable: {}", exc)
-            return
+            return False
+        complete = True
         for client_id, send in doubtful.items():
             try:
                 await self._resolve_send(client_id, send)
+            except WalletReportUnusableError as exc:
+                logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+                complete = False
+        return complete
+
+    async def remember_pending_orders(self) -> None:
+        """Retry storing each placed order's Kraken ID whose earlier write failed.
+
+        A failure keeps the ID queued; see :meth:`_remember_order`.
+        """
+        for client_id, exchange_id in tuple(self.pending_order_ids.items()):
+            await self._remember_order(client_id, exchange_id)
+
+    async def close_unsent(self, client_id: str) -> bool:
+        """Return the capacity of an order that was never claimed for sending.
+
+        This uses no venue evidence, so it works while Kraken cannot be read.
+
+        Args:
+            client_id: Client order ID of a command that no delivery is pending for.
+
+        Returns:
+            Whether the order provably never left and never can.
+        """
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            try:
+                store = await self._open_current(session)
+            except WalletCredentialChangedError:
+                return False
+            if not await store.close_unsent(client_id):
+                return False
+            await session.commit()
+            return True
+
+    async def resolve_dispatch(self, client_id: str) -> WalletDispatchState:
+        """Close a proven unsent order or classify its permanent claim under one fence.
+
+        Args:
+            client_id: Client order ID past the delivery window.
+
+        Returns:
+            Only an expired, unacknowledged claim on the current account permits
+            counting venue absence.
+        """
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            try:
+                store = await self._open_current(session)
+            except WalletCredentialChangedError:
+                return WalletDispatchState.UNAVAILABLE
+            if await store.close_unsent(client_id):
+                await session.commit()
+                return WalletDispatchState.UNSENT
+            state, account_id = await self._expired_claim_account(store, client_id)
+        if account_id is None:
+            return state
+        return await self._verify_claim_account(client_id, account_id)
+
+    async def claim_allows_absence(self, client_id: str) -> bool:
+        """Report whether a claimed order may count venue absence now.
+
+        Never closes a reservation; used before counting absence for a parked
+        ambiguous submit.
+
+        Args:
+            client_id: Client order ID of the claimed ambiguous submit.
+
+        Returns:
+            True only when the claim is expired, unacknowledged, and belongs to
+            this client's current Kraken account.
+        """
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            try:
+                store = await self._open_current(session)
+            except WalletCredentialChangedError:
+                return False
+            _, account_id = await self._expired_claim_account(store, client_id)
+        if account_id is None:
+            return False
+        state = await self._verify_claim_account(client_id, account_id)
+        return state is WalletDispatchState.CLAIM_EXPIRED
+
+    @asynccontextmanager
+    async def guard_absence(self, client_id: str) -> AsyncIterator[AsyncSession | None]:
+        """Fence the negative lookup through the rejection commit.
+
+        The client caches its immutable account. Resolve it before entering the
+        writer so no venue read can stall acceptance. The caller must complete
+        material proof before entry and commit the rejection in this session so
+        a waiting adopter receives a later venue event ID. REJECTED is published
+        only after this writer is released, so no broker I/O holds the fence.
+
+        Args:
+            client_id: Previously eligible claim whose lookup returned no order.
+
+        Yields:
+            The guarded writer, or None when this absence cannot count.
+        """
+        async with AsyncExitStack() as stack:
+            try:
+                async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+                    account_id = await self.client.read_wallet_account_id()
+                session = await stack.enter_async_context(
+                    self.repository.live_wallet_writer(self._wallet_id)
+                )
+                store = await self._open_current(session)
+                _, expected = await self._expired_claim_account(store, client_id)
+                eligible = expected is not None and self._same_claim_account(
+                    client_id, expected, account_id
+                )
+            except Exception as exc:
+                logger.warning("Cannot confirm Kraken absence for {}: {}", client_id, exc)
+                eligible = False
+            if not eligible:
+                await stack.aclose()
+                yield None
+                return
+            yield session
+
+    @staticmethod
+    async def _expired_claim_account(
+        store: LiveWalletStore, client_id: str
+    ) -> tuple[WalletDispatchState, str | None]:
+        """Classify a send claim inside the wallet fence before reading the account."""
+        send = await store.send_claim(client_id)
+        if send is None:
+            return WalletDispatchState.UNRESERVED, None
+        earliest = send.deadline + await store.settlement_delay()
+        if datetime.now(UTC) < earliest or await store.has_acceptance(client_id):
+            return WalletDispatchState.CLAIM_PROTECTED, None
+        return WalletDispatchState.CLAIM_EXPIRED, send.account_id
+
+    async def _verify_claim_account(
+        self, client_id: str, expected_account_id: str
+    ) -> WalletDispatchState:
+        """Confirm that the current client reads the same Kraken account as the claim."""
+        try:
+            async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+                account_id = await self.client.read_wallet_account_id()
+        except Exception as exc:
+            logger.warning("Cannot verify Kraken account for expired send claim: {}", exc)
+            return WalletDispatchState.UNAVAILABLE
+        if self._same_claim_account(client_id, expected_account_id, account_id):
+            return WalletDispatchState.CLAIM_EXPIRED
+        return WalletDispatchState.CLAIM_PROTECTED
+
+    def _same_claim_account(self, client_id: str, expected: str, actual: str) -> bool:
+        """Protect the reservation and alert operators if the account changed."""
+        if expected == actual:
+            return True
+        logger.warning("Claimed Kraken order {} belongs to a different account", client_id)
+        self._signal(WalletSafetyIssue(client_id, kind="claim_account_mismatch"))
+        return False
 
     async def reconcile_probe(self, client_id: str) -> bool:
         """Try to settle a probe order and report whether it still uses capacity.
@@ -208,7 +486,7 @@ class KrakenWalletAdmission:
             store = await self._open_current(session)
         except WalletCredentialChangedError as exc:
             raise WalletReleaseRefusedError(str(exc)) from exc
-        reservation = (await store.reservations()).get(client_id)
+        reservation = (await store.reservations(include_late=True)).get(client_id)
         if reservation is None:
             raise WalletReleaseRefusedError("no such unreleased reservation in this wallet")
         async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
@@ -251,7 +529,10 @@ class KrakenWalletAdmission:
         if report is not None:
             filled = None if report.filled is None else str(report.filled)
             evidence |= {"venue": "terminal", "exchange_id": report.exchange_id, "filled": filled}
-        store.record_fact(reservation.client_id, "closed", evidence)
+        fact = (
+            "late_resolved" if await store.has_late_acceptance(reservation.client_id) else "closed"
+        )
+        store.record_fact(reservation.client_id, fact, evidence)
         return evidence
 
     async def _open_current(self, session: AsyncSession) -> LiveWalletStore:
@@ -277,6 +558,8 @@ class KrakenWalletAdmission:
                 store = await self._open_current(session)
                 if await store.has_send_claim(send.client_id):
                     raise LiveWalletSubmitAlreadyStartedError(send.client_id)
+                if not probe and not await store.has_claimable_reservation(send.client_id):
+                    raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
                 snapshot = await self._observe(store)
                 try:
                     async with session.begin_nested():
@@ -298,6 +581,7 @@ class KrakenWalletAdmission:
         except WalletCredentialChangedError as exc:
             raise LiveSubmitRefusalError(str(exc)) from exc
         except Exception as exc:
+            logger.warning("Cannot claim live wallet order {}: {}", send.client_id, exc)
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
     async def _claim_observed(
@@ -324,7 +608,10 @@ class KrakenWalletAdmission:
             await self.repository._acquire_execution_fence_lock(store.session, snapshot.account_id)
             await store.require_sole_account(snapshot.account_id)
             await store.require_resolved_account(snapshot.account_id)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, WalletAccountChangedError):
+                for client_id in exc.client_ids:
+                    self._signal(WalletSafetyIssue(client_id, kind="claim_account_mismatch"))
             store.record_snapshot(requested_at, None)
             await store.session.commit()
             raise
@@ -343,9 +630,22 @@ class KrakenWalletAdmission:
         for order in orders:
             if order.client_id is not None:
                 await store.record_venue_order(order.client_id, order.exchange_id)
-        inventory = await self.client.read_wallet_spot_totals()
+        spot = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
-        return WalletSnapshot(requested_at, account_id, WalletEvidence(inventory, margin, orders))
+        evidence = WalletEvidence(spot.held, margin, orders, spot.unresolved)
+        return WalletSnapshot(requested_at, account_id, evidence)
+
+    @staticmethod
+    async def _previous_unspent_snapshot(store: LiveWalletStore) -> WalletSnapshot | None:
+        """Read the previous observation, breaking the pair fail-closed if undecodable or spent."""
+        try:
+            previous = await store.last_snapshot()
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Ignoring undecodable prior wallet snapshot for {}: {}", store.wallet_id, exc
+            )
+            return None
+        return None if previous is None or previous.spent else previous
 
     @staticmethod
     async def _settle(store: LiveWalletStore, snapshot: WalletSnapshot) -> bool:
@@ -353,15 +653,15 @@ class KrakenWalletAdmission:
 
         At most one filled reservation closes, the one Kraken reported first
         among those whose positions agree. The others need further pairs. An
-        order without a fill needs no pair and is not limited.
+        order without a fill needs no pair and is not limited. An undecodable
+        prior observation breaks the snapshot pair fail-closed so the fresh
+        observation still records and the wallet does not wedge.
 
         Returns:
             Whether the snapshot closed a filled reservation and is spent.
         """
         delay = await store.settlement_delay()
-        previous = await store.last_snapshot()
-        if previous is not None and previous.spent:
-            previous = None
+        previous = await KrakenWalletAdmission._previous_unspent_snapshot(store)
         spent = False
         for client_id, reservation in _oldest_report_first(await store.reservations()):
             if reservation.send is None:
@@ -391,7 +691,9 @@ class KrakenWalletAdmission:
                 if requested_at < send.deadline + await store.settlement_delay():
                     return
                 if reservation.accepted or await store.has_venue_order(client_id):
-                    raise ValueError("Kraken accepted this order and no longer lists it")
+                    raise WalletReportUnusableError(
+                        "Kraken accepted this order and no longer lists it"
+                    )
                 store.record_fact(client_id, "closed", {"basis": "never_accepted"})
                 await session.commit()
                 return
@@ -399,7 +701,7 @@ class KrakenWalletAdmission:
             self._record_terminal(store, reservation, report, received_at)
             await session.commit()
             if report.filled is None or report.filled > reservation.counted:
-                raise ValueError("Kraken did not state a usable executed quantity")
+                raise WalletReportUnusableError("Kraken did not state a usable executed quantity")
 
     @staticmethod
     def _record_terminal(

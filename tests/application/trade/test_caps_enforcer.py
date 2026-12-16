@@ -22,6 +22,7 @@ Covers:
 """
 
 import asyncio
+import dataclasses
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -33,10 +34,14 @@ import pytest
 
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade import caps_enforcer as caps_enforcer_module
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.data.repository import Repository
 from snapper.data.repository_types import InstrumentSourceResolution
 from snapper.data.repository_types import UserRecentSubmitRow
@@ -1605,3 +1610,56 @@ async def test_quote_rejects_non_positive_notional_with_cap() -> None:
     uncapped = TradingCapsEnforcer(_stub_repo(None), _stub_pricing(negative), now=lambda: _NOW)
     async with uncapped.guard(_submission()) as guard:
         assert guard.submitted_notional_usd is None
+
+
+async def test_live_submit_refusals_preserve_detail_in_caps_enforcer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forward refusal detail from live caps and live notional checks through CapsViolationError.
+
+    Given: A live Kraken submission whose live caps or live notional check raises
+        LiveSubmitRefusalError carrying a safe detail string.
+    When: ``guard()`` and ``guard_service_principal()`` evaluate the submission.
+    Then: Both paths raise CapsViolationError preserving ``exc.detail``.
+    """
+    enforcer = TradingCapsEnforcer(
+        _stub_repo(_caps(max_open_orders=5)),
+        _stub_pricing(Decimal("10")),
+        now=lambda: _NOW,
+    )
+    live_sub = dataclasses.replace(
+        _submission(user="user-1", quantity=Decimal("0.1")),
+        execution_exchange="kraken",
+        order_type="market",
+        side="buy",
+    )
+    service_sub = dataclasses.replace(live_sub, user_public_id=None)
+
+    monkeypatch.setattr(
+        caps_enforcer_module,
+        "require_live_submit_caps",
+        MagicMock(
+            side_effect=LiveSubmitRefusalError(LIVE_CAPS_ROW_REQUIRED, "caps detail preserved")
+        ),
+    )
+    with pytest.raises(CapsViolationError) as caps_exc:
+        async with enforcer.guard(live_sub):
+            pytest.fail("guard should have rejected live submit")
+    assert caps_exc.value.cap_type == LIVE_CAPS_ROW_REQUIRED
+    assert caps_exc.value.detail == "caps detail preserved"
+
+    monkeypatch.setattr(caps_enforcer_module, "require_live_submit_caps", MagicMock())
+    monkeypatch.setattr(
+        caps_enforcer_module,
+        "require_live_order_notional",
+        AsyncMock(
+            side_effect=LiveSubmitRefusalError(
+                LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, "Candle evidence is absent, invalid or stale"
+            )
+        ),
+    )
+    with pytest.raises(CapsViolationError) as notional_exc:
+        async with enforcer.guard_service_principal(service_sub):
+            pytest.fail("guard_service_principal should have rejected stale mark")
+    assert notional_exc.value.cap_type == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    assert notional_exc.value.detail == "Candle evidence is absent, invalid or stale"

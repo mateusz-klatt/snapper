@@ -461,6 +461,71 @@ def test_apply_order_rejected_clears_in_flight() -> None:
     assert svc.get_command_state("kraken.BTC-USD.live").status == "rejected"
 
 
+@pytest.mark.parametrize("event_type", ["order_rejected", "order_breaker_open"])
+def test_stale_rejection_keeps_the_newer_command_in_flight(event_type: str) -> None:
+    """A retried rejection of an older order cannot clear the shard's newer command.
+
+    Given: a shard whose active command is B, registered after order A ended.
+    When: the rejection of A is delivered again, and then the rejection of B.
+    Then: B stays in flight after A's rejection and only B's own rejection ends it.
+    """
+    svc = TradeService()
+    shard = "kraken.BTC-USD.live"
+    svc.register_command(
+        shard,
+        {
+            "public_id": "cmd-b",
+            "timestamp": datetime.now(UTC),
+            "session_id": "s1",
+            "sequence_id": 2,
+            "command_type": "submit",
+            "shard_key": shard,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "strategy_id": "engine-buy",
+            "client_order_id": "cid-b",
+            "venue_client_id": "vcid-b",
+            "idempotency_key": None,
+            "side": "buy",
+            "order_type": "market",
+            "quantity": 0.5,
+            "price": None,
+            "stop_price": None,
+            "leverage": None,
+            "reduce_only": False,
+            "post_only": False,
+            "status": "created",
+            "attempt_count": 0,
+            "last_error": None,
+            "created_at": datetime.now(UTC),
+            "dispatched_at": None,
+            "acked_at": None,
+            "terminal_at": None,
+            "exchange_order_id": None,
+            "supersedes_command_id": None,
+            "correlation_id": "corr-b",
+            "wallet_public_id": None,
+            "operator_public_id": None,
+            "user_public_id": None,
+            "source_surface": "strategy",
+        },
+    )
+    for event_id, client_id in ((1, "cid-a"), (2, "cid-b")):
+        event = _make_venue_event(
+            event_id=event_id,
+            event_type=event_type,
+            side=None,
+            fill_price=None,
+            fill_size=None,
+            status=None,
+        )
+        svc.apply_venue_event({**event, "client_order_id": client_id})
+        command = svc.get_command_state(shard)
+        assert command.in_flight is (client_id == "cid-a")
+        assert (command.status == "created") is (client_id == "cid-a")
+
+
 def test_apply_order_submit_unknown_holds_in_flight() -> None:
     """Ambiguous submit event holds command state and advances the watermark.
 
