@@ -149,12 +149,17 @@ class TestInstallDependenciesNpm:
         When: install_dependencies_npm is called with that directory,
         Then: ``npm install`` is executed with cwd set to the target and check=True.
         """
-        with patch("scripts.mcp_refresh.run_cmd") as mock_run:
+        with (
+            patch("scripts.mcp_refresh.run_cmd") as mock_run,
+            patch("scripts.mcp_refresh.npm_before", return_value="2026-12-14T08:00:00Z"),
+        ):
             mock_run.return_value = subprocess.CompletedProcess([], 0)
 
             install_dependencies_npm(tmp_path)
 
-            mock_run.assert_called_once_with(["npm", "install"], cwd=tmp_path, check=True)
+            mock_run.assert_called_once_with(
+                ["npm", "install", "--before=2026-12-14T08:00:00Z"], cwd=tmp_path, check=True
+            )
             captured = capsys.readouterr()
             assert "Installing snapper-mcp dependencies" in captured.out
             assert "snapper-mcp dependencies refreshed" in captured.out
@@ -200,7 +205,10 @@ class TestRefreshMcp:
         node_modules = mcp_dir / "node_modules"
         node_modules.mkdir()
 
-        with patch("scripts.mcp_refresh.run_cmd") as mock_run:
+        with (
+            patch("scripts.mcp_refresh.run_cmd") as mock_run,
+            patch("scripts.mcp_refresh.npm_before", return_value="2026-12-14T08:00:00Z"),
+        ):
             mock_run.return_value = subprocess.CompletedProcess([], 0)
 
             refresh_mcp(tmp_path)
@@ -222,7 +230,7 @@ class TestRefreshMcp:
                     cwd=mcp_dir,
                     check=True,
                 ),
-                call(["npm", "install"], cwd=mcp_dir, check=True),
+                call(["npm", "install", "--before=2026-12-14T08:00:00Z"], cwd=mcp_dir, check=True),
             ]
 
     def test_refresh_with_default_root(self) -> None:

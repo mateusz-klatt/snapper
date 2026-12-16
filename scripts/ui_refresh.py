@@ -6,6 +6,12 @@ then removes node_modules and lock file and performs a clean install.
 
 This keeps the UI refresh behavior consistent with the backend refresh target
 which upgrades dependencies to the latest available versions.
+
+The pnpm ``packageManager`` pin and the global corepack follow the same
+minimum release age as every other refresh step (see ``scripts.release_age``):
+each takes the newest stable version published at least
+``MIN_RELEASE_AGE_DAYS`` ago, read from ``npm view <package> time``, and never
+moves to a version older than the one already in place.
 """
 
 import json
@@ -17,6 +23,9 @@ import sys
 from pathlib import Path
 from typing import Any
 from typing import cast
+
+from scripts.release_age import parse_timestamp
+from scripts.release_age import release_cutoff
 
 IS_WINDOWS = sys.platform == "win32"
 COREPACK_PACKAGE = "corepack"
@@ -179,17 +188,51 @@ def ensure_corepack_installed() -> None:
     run_cmd(["corepack", "enable"], check=True)
 
 
-def _latest_npm_version(package_name: str) -> str | None:
-    """Return the latest published npm version for a package."""
+def _mature_npm_version(package_name: str) -> str | None:
+    """Return the newest stable npm version published before the release-age cutoff.
+
+    Args:
+        package_name: The npm package to look up.
+
+    Returns:
+        The version, or None when npm dates no stable version old enough.
+    """
     result = run_cmd(
-        ["npm", "view", package_name, "version"],
+        ["npm", "view", package_name, "time", "--json"],
         capture_output=True,
         text=True,
     )
-    latest = result.stdout.strip()
-    if not latest:
+    try:
+        times: object = json.loads(result.stdout or "null")
+    except json.JSONDecodeError:
         return None
-    return latest
+    if not isinstance(times, dict):
+        return None
+    cutoff = release_cutoff()
+    eligible: list[tuple[tuple[int, int, int], str]] = []
+    for version, published in times.items():
+        key = _version_sort_key(version) if isinstance(version, str) else None
+        stamp = parse_timestamp(published) if isinstance(published, str) else None
+        if key is not None and stamp is not None and stamp <= cutoff:
+            eligible.append((key, version))
+    return max(eligible)[1] if eligible else None
+
+
+def _is_newer(candidate: str, current: str | None) -> bool:
+    """Report whether a candidate version is newer than the current one.
+
+    Args:
+        candidate: The version a refresh would move to.
+        current: The version in place, or None when unknown.
+
+    Returns:
+        ``True`` unless both versions are comparable and the candidate is not higher.
+    """
+    candidate_key = _version_sort_key(candidate)
+    current_key = _version_sort_key(current) if current else None
+    if candidate_key is None or current_key is None:
+        return True
+    return candidate_key > current_key
 
 
 def _current_corepack_version() -> str | None:
@@ -208,7 +251,7 @@ def _current_corepack_version() -> str | None:
 
 
 def upgrade_corepack() -> None:
-    """Upgrade corepack to its latest npm-published version and enable it.
+    """Upgrade corepack to its newest version at least the release-age window old, and enable it.
 
     Skips the global ``npm install`` when the local corepack already matches
     the latest published version. If the upgrade install fails (commonly an
@@ -216,7 +259,7 @@ def upgrade_corepack() -> None:
     logs a warning and continues with the current corepack so the broader
     refresh pipeline is not blocked on tooling already capable of running.
     """
-    latest = _latest_npm_version(COREPACK_PACKAGE)
+    latest = _mature_npm_version(COREPACK_PACKAGE)
     if latest is None:
         print("Could not determine latest corepack version, skipping upgrade")
         run_cmd(["corepack", "enable"], check=True)
@@ -224,6 +267,10 @@ def upgrade_corepack() -> None:
     current = _current_corepack_version()
     if current == latest:
         print(f"corepack already at {latest}, skipping upgrade")
+        run_cmd(["corepack", "enable"], check=True)
+        return
+    if not _is_newer(latest, current):
+        print(f"corepack {current} is not older than {latest}, skipping upgrade")
         run_cmd(["corepack", "enable"], check=True)
         return
     print(f"Upgrading corepack to {latest} (current: {current or 'unknown'})")
@@ -242,12 +289,12 @@ def upgrade_corepack() -> None:
 
 
 def upgrade_package_manager(ui_dir: Path) -> None:
-    """Upgrade pnpm to latest and update packageManager field in package.json.
+    """Move the packageManager pin to the newest pnpm old enough, never backwards.
 
     Args:
         ui_dir: Path to the UI directory containing package.json.
     """
-    latest = _latest_npm_version(PNPM_PACKAGE)
+    latest = _mature_npm_version(PNPM_PACKAGE)
     if latest is None:
         print("Could not determine latest pnpm version, skipping packageManager update")
         return
@@ -255,7 +302,9 @@ def upgrade_package_manager(ui_dir: Path) -> None:
     package_json = ui_dir / "package.json"
     package_data = read_package_json(package_json)
     new_value = f"pnpm@{latest}"
-    if package_data.get("packageManager") != new_value:
+    pinned = package_data.get("packageManager")
+    current = pinned.removeprefix("pnpm@").split("+")[0] if isinstance(pinned, str) else None
+    if pinned != new_value and _is_newer(latest, current):
         print(f"Updating packageManager to {new_value}")
         package_data["packageManager"] = new_value
         write_package_json(package_json, package_data)

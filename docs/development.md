@@ -70,16 +70,28 @@ the same window (`cooldown.default-days: 2`), and so does the frontend's pnpm
 (`minimumReleaseAge: 2880` minutes). `scripts/release_age.py` holds the shared
 value, and each tool applies it as follows:
 
-- Poetry resolves with `POETRY_SOLVER_MIN_RELEASE_AGE=2`.
+- Poetry resolves with `POETRY_SOLVER_MIN_RELEASE_AGE=2`, and a missing
+    `poetry.lock` is created the same way.
 - The Poetry tool is upgraded with `pip install --uploaded-prior-to P2D`.
-- npm-check-updates runs with `--cooldown 2`.
-- A GitHub Action moves only to a release published at least two days ago.
+- npm-check-updates runs with `--cooldown 2`, and the MCP's `npm install` runs
+    with `--before=<cutoff>`, so transitive packages obey the window too.
+- The frontend's `packageManager` pnpm pin and the global corepack take the
+    newest stable version published at least two days ago.
+- A GitHub Action moves only to a release published at least two days ago. A
+    major-only pin (`@v6`) moves to a newer major only when that major's newest
+    release is old enough, and a SHA pin moves only when its comment names its
+    exact version (`# v6.0.2`).
 
 When the newest release is still too young, the newest eligible release is
 taken instead, so a dependency is never frozen. A package whose locked version
 is itself younger than two days, for example one taken in by an owner waiver
-or a security update, stays exactly where it is. A pin is never moved
-backwards.
+or a security update, stays exactly where it is: a Python lock that would move
+it is rejected. A pin is never moved backwards.
+
+If a raised Python constraint cannot be locked, for example a new major that
+another package caps, the lock is refreshed again with the original
+constraints, so updates within them still land. Only when that fails too does
+`make py-refresh` exit 1, with both files restored.
 
 A second refresh in a row changes nothing. Run `make py-refresh` twice: after
 the second run, `git status --porcelain` shows no change beyond the first

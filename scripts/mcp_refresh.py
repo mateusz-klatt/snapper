@@ -38,6 +38,7 @@ and bump both together once a stable typescript-eslint widens that peer range.
 from pathlib import Path
 
 from scripts.release_age import MIN_RELEASE_AGE_DAYS
+from scripts.release_age import npm_before
 from scripts.ui_refresh import collect_dependency_specs
 from scripts.ui_refresh import guard_against_downgrades
 from scripts.ui_refresh import read_package_json
@@ -99,14 +100,19 @@ def upgrade_dependencies_npm(mcp_dir: Path) -> None:
 
 
 def install_dependencies_npm(mcp_dir: Path) -> None:
-    """Run npm install in the snapper-mcp directory.
+    """Run npm install in the snapper-mcp directory, inside the release-age window.
+
+    ``--before`` makes npm resolve every package it has to pick, transitive
+    ones included, among versions published before the cutoff. Entries the
+    lock already holds are kept as they are, so a deliberately adopted young
+    version is neither moved nor rejected.
 
     Args:
         mcp_dir: Path to the snapper-mcp directory where dependencies will
             be installed.
     """
     print("Installing snapper-mcp dependencies...")
-    run_cmd(["npm", "install"], cwd=mcp_dir, check=True)
+    run_cmd(["npm", "install", f"--before={npm_before()}"], cwd=mcp_dir, check=True)
     print("snapper-mcp dependencies refreshed!")
 
 

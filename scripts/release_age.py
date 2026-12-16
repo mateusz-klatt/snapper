@@ -40,6 +40,18 @@ def release_cutoff(now: datetime | None = None) -> datetime:
     return reference - timedelta(days=MIN_RELEASE_AGE_DAYS)
 
 
+def npm_before(now: datetime | None = None) -> str:
+    """Return the cutoff as the ISO 8601 UTC instant npm's ``--before`` takes.
+
+    Args:
+        now: Reference instant. Defaults to the current UTC time.
+
+    Returns:
+        The cutoff in whole seconds, such as ``2026-12-14T08:00:30Z``.
+    """
+    return release_cutoff(now).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def parse_timestamp(text: str) -> datetime | None:
     """Parse an ISO 8601 timestamp, as written by PyPI and the GitHub API.
 

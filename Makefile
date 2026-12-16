@@ -584,7 +584,7 @@ ui-setup:
 	$(PNPM) install --frozen-lockfile
 
 ui-refresh:
-	$(PYTHON) scripts/ui_refresh.py
+	$(PYTHON) -m scripts.ui_refresh
 
 ui-dev:
 	$(PNPM) dev

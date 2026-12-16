@@ -2,6 +2,9 @@
 
 import json
 import subprocess
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import call
@@ -10,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from scripts.ui_refresh import _current_corepack_version
+from scripts.ui_refresh import _mature_npm_version
 from scripts.ui_refresh import _version_sort_key
 from scripts.ui_refresh import collect_dependency_specs
 from scripts.ui_refresh import ensure_corepack_installed
@@ -27,6 +31,25 @@ from scripts.ui_refresh import upgrade_corepack
 from scripts.ui_refresh import upgrade_dependencies
 from scripts.ui_refresh import upgrade_package_manager
 from scripts.ui_refresh import write_package_json
+
+_MATURE_STAMP = "2026-01-01T00:00:00.000Z"
+
+
+def _npm_times(*mature: str, young: tuple[str, ...] = ()) -> str:
+    """Render ``npm view <package> time --json`` output.
+
+    Args:
+        *mature: Versions published long before any cutoff.
+        young: Versions published an hour ago.
+
+    Returns:
+        The JSON text npm prints.
+    """
+    recent = (datetime.now(tz=UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    times: dict[str, str] = {"created": _MATURE_STAMP, "modified": recent}
+    times.update(dict.fromkeys(mature, _MATURE_STAMP))
+    times.update(dict.fromkeys(young, recent))
+    return json.dumps(times)
 
 
 class TestRunCmd:
@@ -259,7 +282,7 @@ class TestUpgradePackageManager:
         )
 
         with patch("scripts.ui_refresh.run_cmd") as mock_run:
-            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="10.30.3\n")
+            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout=_npm_times("10.30.3"))
 
             upgrade_package_manager(ui_dir)
 
@@ -285,7 +308,7 @@ class TestUpgradePackageManager:
             patch("scripts.ui_refresh.run_cmd") as mock_run,
             patch("scripts.ui_refresh.write_package_json") as mock_write,
         ):
-            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="10.30.3\n")
+            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout=_npm_times("10.30.3"))
 
             upgrade_package_manager(ui_dir)
 
@@ -323,7 +346,7 @@ class TestUpgradeCorepack:
         """Latest corepack is installed when current version differs."""
         with patch("scripts.ui_refresh.run_cmd") as mock_run:
             mock_run.side_effect = [
-                subprocess.CompletedProcess([], 0, stdout="0.35.0\n"),
+                subprocess.CompletedProcess([], 0, stdout=_npm_times("0.35.0")),
                 subprocess.CompletedProcess([], 0, stdout="0.34.0\n"),
                 subprocess.CompletedProcess([], 0),
                 subprocess.CompletedProcess([], 0),
@@ -332,7 +355,7 @@ class TestUpgradeCorepack:
             upgrade_corepack()
 
         assert mock_run.call_args_list == [
-            call(["npm", "view", "corepack", "version"], capture_output=True, text=True),
+            call(["npm", "view", "corepack", "time", "--json"], capture_output=True, text=True),
             call(["corepack", "--version"], capture_output=True, text=True, check=True),
             call(["npm", "install", "-g", "--ignore-scripts", "corepack@0.35.0"], check=True),
             call(["corepack", "enable"], check=True),
@@ -344,7 +367,7 @@ class TestUpgradeCorepack:
         """No global install runs when the local corepack already matches latest."""
         with patch("scripts.ui_refresh.run_cmd") as mock_run:
             mock_run.side_effect = [
-                subprocess.CompletedProcess([], 0, stdout="0.34.0\n"),
+                subprocess.CompletedProcess([], 0, stdout=_npm_times("0.34.0")),
                 subprocess.CompletedProcess([], 0, stdout="0.34.0\n"),
                 subprocess.CompletedProcess([], 0),
             ]
@@ -352,7 +375,7 @@ class TestUpgradeCorepack:
             upgrade_corepack()
 
         assert mock_run.call_args_list == [
-            call(["npm", "view", "corepack", "version"], capture_output=True, text=True),
+            call(["npm", "view", "corepack", "time", "--json"], capture_output=True, text=True),
             call(["corepack", "--version"], capture_output=True, text=True, check=True),
             call(["corepack", "enable"], check=True),
         ]
@@ -371,8 +394,8 @@ class TestUpgradeCorepack:
 
         def side_effect(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             _ = kwargs
-            if args == ["npm", "view", "corepack", "version"]:
-                return subprocess.CompletedProcess(args, 0, stdout="0.35.0\n")
+            if args == ["npm", "view", "corepack", "time", "--json"]:
+                return subprocess.CompletedProcess(args, 0, stdout=_npm_times("0.35.0"))
             if args == ["corepack", "--version"]:
                 return subprocess.CompletedProcess(args, 0, stdout="0.34.0\n")
             if args[:3] == ["npm", "install", "-g"]:
@@ -394,8 +417,8 @@ class TestUpgradeCorepack:
 
         def side_effect(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             _ = kwargs
-            if args == ["npm", "view", "corepack", "version"]:
-                return subprocess.CompletedProcess(args, 0, stdout="0.35.0\n")
+            if args == ["npm", "view", "corepack", "time", "--json"]:
+                return subprocess.CompletedProcess(args, 0, stdout=_npm_times("0.35.0"))
             if args == ["corepack", "--version"]:
                 raise FileNotFoundError()
             if args[:3] == ["npm", "install", "-g"]:
@@ -436,7 +459,7 @@ class TestUpgradeCorepack:
             upgrade_corepack()
 
         assert mock_run.call_args_list == [
-            call(["npm", "view", "corepack", "version"], capture_output=True, text=True),
+            call(["npm", "view", "corepack", "time", "--json"], capture_output=True, text=True),
             call(["corepack", "enable"], check=True),
         ]
         captured = capsys.readouterr()
@@ -888,7 +911,7 @@ class TestRefreshUi:
         node_modules.mkdir()
 
         with patch("scripts.ui_refresh.run_cmd") as mock_run:
-            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="10.30.3\n")
+            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout=_npm_times("10.30.3"))
 
             refresh_ui(tmp_path)
 
@@ -928,3 +951,98 @@ class TestMain:
             result = main()
 
         assert result == 0
+
+
+class TestMatureToolVersions:
+    """Cover the release-age window and the no-downgrade rule for pnpm and corepack."""
+
+    def test_package_manager_never_moves_down_past_a_young_release(self, tmp_path: Path) -> None:
+        """A young newest pnpm never pulls the pin down to an older mature one.
+
+        Given: packageManager pnpm@12.29.0, a young 12.30.0 and a mature 12.28.0,
+        When: upgrade_package_manager is called,
+        Then: package.json is not rewritten.
+        """
+        ui_dir = tmp_path / "frontend"
+        ui_dir.mkdir()
+        (ui_dir / "package.json").write_text(
+            json.dumps({"packageManager": "pnpm@12.29.0"}) + "\n", encoding="utf-8"
+        )
+        times = _npm_times("12.28.0", "12.29.0", young=("12.30.0",))
+        with (
+            patch(
+                "scripts.ui_refresh.run_cmd",
+                return_value=subprocess.CompletedProcess([], 0, stdout=times),
+            ),
+            patch("scripts.ui_refresh.write_package_json") as mock_write,
+        ):
+            upgrade_package_manager(ui_dir)
+        mock_write.assert_not_called()
+
+    def test_package_manager_takes_the_newest_mature_stable_release(self, tmp_path: Path) -> None:
+        """The pin moves to the newest stable release old enough, skipping prereleases.
+
+        Given: pnpm@12.20.0, a mature 12.29.0, a mature 13.0.0-alpha.0 and a young 12.30.0,
+        When: upgrade_package_manager is called,
+        Then: packageManager becomes pnpm@12.29.0.
+        """
+        ui_dir = tmp_path / "frontend"
+        ui_dir.mkdir()
+        package_json = ui_dir / "package.json"
+        package_json.write_text(
+            json.dumps({"packageManager": "pnpm@12.20.0"}) + "\n", encoding="utf-8"
+        )
+        times = _npm_times("12.29.0", "13.0.0-alpha.0", young=("12.30.0",))
+        with patch(
+            "scripts.ui_refresh.run_cmd",
+            return_value=subprocess.CompletedProcess([], 0, stdout=times),
+        ):
+            upgrade_package_manager(ui_dir)
+        assert (
+            json.loads(package_json.read_text(encoding="utf-8"))["packageManager"] == "pnpm@12.29.0"
+        )
+
+    def test_corepack_never_moves_down_past_a_young_release(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A young newest corepack never installs an older mature one over the current.
+
+        Given: corepack 0.34.0 installed, a young 0.35.0 and a mature 0.33.0,
+        When: upgrade_corepack is called,
+        Then: No global install runs and corepack is still enabled.
+        """
+        with patch("scripts.ui_refresh.run_cmd") as mock_run:
+            mock_run.side_effect = [
+                subprocess.CompletedProcess([], 0, stdout=_npm_times("0.33.0", young=("0.35.0",))),
+                subprocess.CompletedProcess([], 0, stdout="0.34.0\n"),
+                subprocess.CompletedProcess([], 0),
+            ]
+            upgrade_corepack()
+        assert mock_run.call_args_list[-1] == call(["corepack", "enable"], check=True)
+        assert mock_run.call_count == 3
+        assert (
+            "corepack 0.34.0 is not older than 0.33.0, skipping upgrade" in capsys.readouterr().out
+        )
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            pytest.param("not json", id="not_json"),
+            pytest.param("[]", id="not_an_object"),
+            pytest.param(
+                '{"1.0.0": 7, "1.1.0": "later", "created": "2026-01-01T00:00:00Z"}', id="no_dates"
+            ),
+        ],
+    )
+    def test_unreadable_times_yield_no_version(self, stdout: str) -> None:
+        """Output that dates no stable release yields no candidate.
+
+        Given: npm output that is not JSON, not an object, or dates nothing,
+        When: Asking for the newest mature version,
+        Then: None is returned.
+        """
+        with patch(
+            "scripts.ui_refresh.run_cmd",
+            return_value=subprocess.CompletedProcess([], 0, stdout=stdout),
+        ):
+            assert _mature_npm_version("pnpm") is None

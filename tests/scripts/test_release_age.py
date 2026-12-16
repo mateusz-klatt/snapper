@@ -17,6 +17,7 @@ from typing import Final
 import yaml
 
 from scripts.release_age import MIN_RELEASE_AGE_DAYS
+from scripts.release_age import npm_before
 from scripts.release_age import parse_timestamp
 from scripts.release_age import release_cutoff
 
@@ -47,6 +48,20 @@ class TestReleaseCutoff:
         cutoff = release_cutoff()
         after = datetime.now(tz=UTC) - timedelta(days=MIN_RELEASE_AGE_DAYS)
         assert before <= cutoff <= after
+
+
+class TestNpmBefore:
+    """Cover the cutoff written for npm's ``--before`` option."""
+
+    def test_formats_the_cutoff_as_utc_seconds(self) -> None:
+        """The cutoff is written as an ISO 8601 UTC instant npm accepts.
+
+        Given: A fixed reference instant,
+        When: Formatting npm's ``--before`` value,
+        Then: It is the cutoff in whole seconds with a Z suffix.
+        """
+        now = datetime(2026, 12, 16, 8, 0, 30, 999, tzinfo=UTC)
+        assert npm_before(now) == "2026-12-14T08:00:30Z"
 
 
 class TestParseTimestamp:
