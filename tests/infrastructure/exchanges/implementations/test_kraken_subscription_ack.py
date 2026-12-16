@@ -830,3 +830,22 @@ def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
     assert waiting == affected
     assert sorted(call.args[0] for call in forget.call_args_list) == affected
     assert {symbol for _channel, symbol in snapshot} == {"BTC/EUR", "ETH/EUR"}
+
+
+def test_a_trade_payload_that_is_not_a_list_ends_every_trade_stream() -> None:
+    """A malformed trade payload could have carried any stream's trades.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: The trade handler receives a payload that is a single object, not a list.
+    Then: Both streams await their next frame.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+        lambda symbol: symbol.replace("/", "-"),
+    ):
+        client._handle_trade_data({"symbol": "ETH/EUR"})
+    snapshot = client._health_tracker.snapshot()
+    assert all(entry.awaiting_replay for entry in snapshot.values())
