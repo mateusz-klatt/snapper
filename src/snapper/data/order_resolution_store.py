@@ -124,11 +124,12 @@ class OpenGuard:
 
 @dataclass(frozen=True, slots=True)
 class _Execution:
-    """The aliases, shard and known delta of a distinct venue execution."""
+    """The native identities, shard and quantitative limits of an execution."""
 
     aliases: frozenset[str]
     shard_key: str
     delta: float
+    cumulative: float
 
     def has_receipt(self, receipts: dict[str, OrderBookedFill]) -> bool:
         """Check that exactly one alias was booked on the expected shard."""
@@ -136,8 +137,12 @@ class _Execution:
         if len(keys) != 1:
             return False
         booking = receipts[next(iter(keys))]
-        return booking.shard_key == self.shard_key and (
-            self.delta == 0.0 or quantities_match(booking.quantity, self.delta)
+        if booking.shard_key != self.shard_key:
+            return False
+        if self.delta:
+            return quantities_match(booking.quantity, self.delta)
+        return booking.quantity < self.cumulative or quantities_match(
+            booking.quantity, self.cumulative
         )
 
 
@@ -316,10 +321,17 @@ async def _booked_summary(
     )
     receipts = {row.exec_key: row for row in rows}
     quantities = [row.quantity for row in receipts.values()]
-    valid = all(_valid_quantity(q) for q in quantities) and all(
-        execution.has_receipt(receipts) for execution in executions if execution.aliases
+    total = sum(quantities, 0.0)
+    deltas = [execution for execution in executions if execution.delta]
+    covered = quantities_match(sum(execution.delta for execution in deltas), total)
+    required = deltas if covered else executions
+    valid = (
+        all(_valid_quantity(q) and q > 0.0 for q in quantities)
+        and all(execution.aliases for execution in executions)
+        and len(required) == len(receipts)
+        and all(execution.has_receipt(receipts) for execution in required)
     )
-    return sum(quantities, 0.0), valid
+    return total, valid
 
 
 async def current_creates(session: AsyncSession, key: GuardKey) -> list[TradeCommand]:
@@ -494,8 +506,8 @@ async def _conflicting_history(
     )
 
 
-def _fill_delta(rows: list[VenueEvent]) -> float | None:
-    """Return one execution's delta, rejecting incompatible redeliveries.
+def _execution_evidence(rows: list[VenueEvent]) -> _Execution | None:
+    """Return one execution's quantities, rejecting incompatible redeliveries.
 
     A cumulative-only report can corroborate an execution but contributes no
     additional delta. A fill with neither quantity cannot support release.
@@ -528,7 +540,7 @@ def _fill_delta(rows: list[VenueEvent]) -> float | None:
     cumulative = next(iter(totals), delta)
     if delta > cumulative and not quantities_match(delta, cumulative):
         return None
-    return delta
+    return _Execution(frozenset(exec_ids | trade_ids), rows[0].shard_key, delta, cumulative)
 
 
 def _distinct_executions(fills: list[VenueEvent]) -> tuple[_Execution, ...] | None:
@@ -555,11 +567,10 @@ def _distinct_executions(fills: list[VenueEvent]) -> tuple[_Execution, ...] | No
 
     executions: list[_Execution] = []
     for group in groups:
-        delta = _fill_delta(group)
-        if delta is None:
+        execution = _execution_evidence(group)
+        if execution is None:
             return None
-        aliases = frozenset(key for row in group for key in (row.exec_id, row.trade_id) if key)
-        executions.append(_Execution(aliases, group[0].shard_key, delta))
+        executions.append(execution)
     return tuple(executions)
 
 

@@ -975,7 +975,13 @@ has a unique key on wallet, exchange, client order id and venue execution id.
 A fill already booked before a restart is dropped before it reaches the
 engine. Consistent redeliveries of the same identified execution contribute
 one quantity to the proof. A cumulative report alone adds no extra fill.
-Contradictory execution details keep the order guarded.
+Each booking needs a matching native execution or trade identifier on the
+same shard. The guard stays open when a receipt has no matching execution,
+even if the total equals a terminal report. Once the individual deltas
+account for the full quantity, an identified cumulative status report
+needs no separate receipt. A booking supported only by a cumulative
+report cannot exceed that report. Contradictory execution details and
+unidentified positive cumulative fills keep the order guarded.
 
 When a live fill lacks a unique venue execution identifier and
 no durable alias can establish it, the coordinator logs an ERROR and holds

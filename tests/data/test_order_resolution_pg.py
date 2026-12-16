@@ -117,7 +117,12 @@ async def test_pg_proof_releases_under_advisory_lock(
     store = OrderResolutionStore(pg_repository)
     await store.open_guard(guard_row())
     await add_event(
-        pg_repository, "fill_observed", status="filled", fill_size=1.0, cum_fill_size=1.0
+        pg_repository,
+        "fill_observed",
+        status="filled",
+        trade_id="T1",
+        fill_size=1.0,
+        cum_fill_size=1.0,
     )
     await pg_repository.upsert_checkpoint(
         checkpoint_row(1), booked_fills=[booked_row("cid-1", "T1", 1.0)]
