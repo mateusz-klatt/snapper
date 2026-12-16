@@ -74,6 +74,10 @@ class _Ledger:
         self.repo = repo
         self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), "kraken", "BTC-EUR")
         self.sequence = 0
+        self.command_wallet: str | None = None
+        self.execution_wallet: str | None = None
+        self.order_known_to = KNOWN_TO_MAX
+        self.execution_sequence: int | None = None
 
     def stamp(self) -> dict[str, str | int | datetime]:
         """Return the provenance columns shared by temporal rows."""
@@ -180,7 +184,7 @@ class _Ledger:
                         public_id=str(uuid7()),
                         command_type="create",
                         shard_key=f"kraken.BTC-EUR.live.{wallet[-12:]}",
-                        wallet_public_id=wallet,
+                        wallet_public_id=self.command_wallet or wallet,
                         exchange="kraken",
                         instrument="BTC-EUR",
                         mode="live",
@@ -209,6 +213,7 @@ class _Ledger:
                     size=0.0004,
                     filled_size=0.0004,
                     status="filled",
+                    known_to=self.order_known_to,
                     **self.stamp(),
                 )
             )
@@ -216,10 +221,10 @@ class _Ledger:
                 Execution(
                     public_id=execution_id,
                     order_public_id=order_id,
-                    wallet_public_id=wallet,
+                    wallet_public_id=self.execution_wallet or wallet,
                     exchange="kraken",
                     mode="live",
-                    scope_sequence=self.sequence,
+                    scope_sequence=self.execution_sequence or self.sequence,
                     exec_id=f"exec-{self.sequence}",
                     side=side,
                     status="filled",
@@ -348,5 +353,58 @@ async def test_other_pairs_and_fees_of_the_same_asset_count(tmp_path: Path) -> N
         assert await ledger.owned() == _LOT
         await ledger.fill(cross)
         assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_scope", ["inactive-order", "execution-wallet", "command-wallet"])
+async def test_owned_proof_requires_active_order_and_matching_wallets(
+    tmp_path: Path, invalid_scope: str
+) -> None:
+    """Reject a fill whose order version or wallet lineage is outside the proof.
+
+    Given: A reviewed buy with one mismatched lineage field,
+    When: Ownership is read for the intended wallet,
+    Then: The fill contributes nothing.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'scope.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        instrument = await ledger.instrument("BTC-EUR")
+        if invalid_scope == "inactive-order":
+            ledger.order_known_to = _AT + timedelta(days=1)
+        elif invalid_scope == "execution-wallet":
+            ledger.execution_wallet = str(uuid7())
+        else:
+            ledger.command_wallet = str(uuid7())
+        await ledger.fill(instrument, strategy=ledger.scope.strategy_public_id)
+        assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_owned_proof_uses_booking_order(tmp_path: Path) -> None:
+    """Fold fills by their booking sequence when their row IDs disagree.
+
+    Given: An earlier sale inserted after a later reviewed buy,
+    When: The record is read in booking order and the early outflow floors at zero,
+    Then: The later buy remains fully owned.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'booking.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        instrument = await ledger.instrument("BTC-EUR")
+        ledger.execution_sequence = 2
+        await ledger.fill(instrument, strategy=ledger.scope.strategy_public_id)
+        ledger.execution_sequence = 1
+        await ledger.fill(instrument, "sell")
+        async with repo.session() as session:
+            connection = await session.connection()
+            await connection.exec_driver_sql("PRAGMA reverse_unordered_selects = ON")
+            assert await load_open_owned_quantity(session, ledger.scope, datetime.now(UTC)) == _LOT
     finally:
         await repo.engine.dispose()

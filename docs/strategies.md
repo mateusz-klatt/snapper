@@ -705,24 +705,26 @@ latches the exit once the position reaches `max_hold_hours` or the fresh
 price falls `stop_loss_pct` percent below the entry, even if it cannot verify
 ownership on that pass. The reason remains latched until the entry ends.
 
-**The wallet must be dedicated. Do not trade in it by hand while the strategy
-runs.** A flat target closes the whole wallet position. The strategy
-therefore refuses to enter while the wallet holds any other position, any
-open order, or more than one lot.
+The guard sells at most the smaller of the configured lot and the quantity
+still owned according to recorded fills. It adopts proven leftovers after
+restart. An unreadable wallet or a position below the record beyond dust
+blocks emission. The guard blocks retries while the quantities disagree
+and gives them two minutes from first observation to settle. When surplus
+pushes the position beyond the configured lot, the guard immediately
+limits the entry to one attempt. Smaller surplus, or a shortfall after an
+attempted exit, limits it after the grace. A prolonged shortfall reports
+`position_unguarded`.
 
-It sells only what its own AI-approved buys still hold according to the
-recorded fills, including a lot left by a restart with a working order.
-Every outflow of the same asset counts against that record, including
-sales on retired pairs. A hand buy can make the position larger than the
-record. The guard reports the discrepancy and holds the flat target until
-it can verify ownership. It also holds the flat target while the wallet is
-unreadable.
+**Keep the wallet dedicated.** A hand buy leaves the first capped exit
+available. A hand sale also reduces recorded ownership, so hand trades
+can leave the stop unable to sell. New entries require a wallet clear of
+holdings above dust, working orders and recorded ownership.
 
-The guard repeats the flat target for a proven position. When the fills
-still show an open lot and the wallet position is zero, it attempts up to
-three flat targets in that state because the engine may have the fill.
-After those attempts, it reports `position_unguarded` and blocks new entries
-pending reconciliation. Exits resume if the proven position reappears.
+The guard can miss a hand buy or outside sale between the wallet read and
+engine sizing, or one too recent to show before a retry. A stale retry can
+sell foreign dust below the strategy threshold if it meets the venue minimum.
+Restarting the strategy loses the mismatch timer, the one-attempt flag and
+the count of earlier attempts.
 
 **Disabling the process stops its exits**, so close the position first.
 
