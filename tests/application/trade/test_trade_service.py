@@ -1,5 +1,6 @@
 """Tests for TradeService — trade domain service."""
 
+import json
 from collections import OrderedDict
 from datetime import UTC
 from datetime import datetime
@@ -2364,3 +2365,99 @@ def test_stale_awaiting_target_counts_track_per_exchange_and_total() -> None:
 
     svc.record_stale_awaiting_target_count("kraken", 0)
     assert svc.stale_awaiting_target_count == 0
+
+
+@pytest.mark.parametrize(
+    (
+        "fee",
+        "fee_asset",
+        "expected_incomplete",
+        "expected_unpriced",
+        "expected_cash",
+        "expected_pnl",
+    ),
+    [
+        (0.70, "USD", True, {"USD": 0.70}, 9900.0, 0.0),
+        (100.0, "KFEE", True, {"KFEE": 100.0}, 9900.0, 0.0),
+        (1.0, "EUR", False, {}, 9899.0, -1.0),
+    ],
+)
+def test_snapshot_for_checkpoint_preserves_and_restores_unpriced_fees(
+    fee: float,
+    fee_asset: str,
+    expected_incomplete: bool,
+    expected_unpriced: dict[str, float],
+    expected_cash: float,
+    expected_pnl: float,
+) -> None:
+    """Checkpoint snapshot serializes unpriced-fee evidence for recovery.
+
+    Given: a BTC-EUR buy fill carrying a USD, KFEE, or EUR fee,
+    When: snapshot_for_checkpoint runs and a fresh TradeService restores the
+        checkpoint and fee-accounting metadata,
+    Then: cash, realized PnL, fee_accounting_incomplete, and unpriced_fees are
+        preserved end to end and restore_from_checkpoint clears prior stale
+        incompleteness markers.
+    """
+    shard_key = "kraken.BTC-EUR.live"
+    source = TradeService()
+    source.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
+            shard_key=shard_key,
+            instrument="BTC-EUR",
+            side="buy",
+            fill_price=100.0,
+            fill_size=1.0,
+            fee=fee,
+            fee_asset=fee_asset,
+        )
+    )
+    snap = source.snapshot_for_checkpoint(shard_key)
+    assert snap["fee_accounting_incomplete"] is expected_incomplete
+    unpriced_raw = snap["unpriced_fees"]
+    assert isinstance(unpriced_raw, str)
+    restored_unpriced = json.loads(unpriced_raw)
+    assert restored_unpriced == pytest.approx(expected_unpriced)
+    assert snap["cash"] == pytest.approx(expected_cash)
+    assert snap["realized_pnl"] == pytest.approx(expected_pnl)
+
+    restored = TradeService()
+    restored.restore_fee_accounting(
+        shard_key,
+        fee_accounting_incomplete=True,
+        unpriced_fees={"STALE": 5.0},
+    )
+    seen_raw = snap["seen_exec_ids"]
+    assert isinstance(seen_raw, str)
+    restored.restore_from_checkpoint(
+        shard_key=shard_key,
+        position_qty=(
+            float(snap["position_qty"]) if isinstance(snap["position_qty"], float) else 0.0
+        ),
+        entry_price=snap["entry_price"] if isinstance(snap["entry_price"], float) else None,
+        cash=float(snap["cash"]) if isinstance(snap["cash"], float) else 0.0,
+        peak_equity=float(snap["peak_equity"]) if isinstance(snap["peak_equity"], float) else 0.0,
+        realized_pnl=(
+            float(snap["realized_pnl"]) if isinstance(snap["realized_pnl"], float) else 0.0
+        ),
+        turnover=float(snap["turnover"]) if isinstance(snap["turnover"], float) else 0.0,
+        last_venue_event_id=(
+            int(snap["last_venue_event_id"]) if isinstance(snap["last_venue_event_id"], int) else 0
+        ),
+        open_command_ids=[],
+        seen_exec_ids=OrderedDict.fromkeys(json.loads(seen_raw)),
+    )
+    cleared = restored.get_position(shard_key)
+    assert cleared.fee_accounting_incomplete is False
+    assert cleared.unpriced_fees == {}
+
+    restored.restore_fee_accounting(
+        shard_key,
+        fee_accounting_incomplete=bool(snap["fee_accounting_incomplete"]),
+        unpriced_fees=restored_unpriced,
+    )
+    pos = restored.get_position(shard_key)
+    assert pos.fee_accounting_incomplete is expected_incomplete
+    assert pos.unpriced_fees == pytest.approx(expected_unpriced)
+    assert pos.realized_pnl == pytest.approx(expected_pnl)

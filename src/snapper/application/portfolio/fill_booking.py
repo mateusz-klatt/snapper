@@ -296,7 +296,7 @@ def _fee_requires_booking(fee: float) -> bool:
         True when the fee is non-finite or non-zero, False for an exact zero
         fee.
     """
-    return not math.isfinite(fee) or fee != 0.0
+    return not math.isfinite(fee) or not math.isclose(fee, 0.0, abs_tol=0.0)
 
 
 def record_unpriced_fee(
@@ -367,7 +367,7 @@ def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
         fill.fill_size, fill.fee, fill.fee_asset, base_asset, quantity_unit
     ):
         realized = _base_fee_in_quote(fill.fill_price, fill.fee)
-        if _fee_requires_booking(fill.fee) and realized == 0.0:
+        if _fee_requires_booking(fill.fee) and math.isclose(realized, 0.0, abs_tol=0.0):
             return FillBooking(
                 signed_quantity=signed_qty,
                 cash_fee=0.0,

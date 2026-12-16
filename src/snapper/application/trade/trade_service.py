@@ -12,6 +12,7 @@ executor / exchange-client path.
 import json
 import math
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -442,10 +443,11 @@ class TradeService:
         shard.turnover = projection["turnover"]
         shard.seen_exec_ids = projection["seen_exec_ids"]
         shard.last_venue_event_id = projection["last_venue_event_id"]
-        shard.position.fee_accounting_incomplete = projection.get(
-            "fee_accounting_incomplete", False
+        self.restore_fee_accounting(
+            shard_key,
+            fee_accounting_incomplete=projection.get("fee_accounting_incomplete", False),
+            unpriced_fees=projection.get("unpriced_fees", {}),
         )
-        shard.position.unpriced_fees = dict(projection.get("unpriced_fees", {}))
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
         """Update command state on venue acceptance."""
@@ -693,7 +695,10 @@ class TradeService:
         """Restore shard state from a checkpoint during recovery.
 
         Called at startup to fast-forward state from the last checkpoint
-        before replaying delta VenueEvents.
+        before replaying delta VenueEvents. Resets in-memory unpriced-fee
+        tracking to clean defaults so authoritative fill replay or
+        :meth:`restore_fee_accounting` can populate verified fee-accounting
+        evidence without leaking prior shard state.
 
         Args:
             shard_key: Unique identifier for the trading shard.
@@ -717,6 +722,8 @@ class TradeService:
         shard.position.entry_price = entry_price
         shard.position.realized_pnl = realized_pnl
         shard.position.position_opened_at = position_opened_at
+        shard.position.fee_accounting_incomplete = False
+        shard.position.unpriced_fees = {}
         shard.cash = cash
         shard.peak_equity = peak_equity
         shard.turnover = turnover
@@ -725,6 +732,31 @@ class TradeService:
         if open_command_ids:
             shard.command.in_flight = True
             shard.command.command_public_id = open_command_ids[-1]
+
+    def restore_fee_accounting(
+        self,
+        shard_key: str,
+        *,
+        fee_accounting_incomplete: bool,
+        unpriced_fees: Mapping[str, float],
+    ) -> None:
+        """Restore unpriced-fee accounting evidence onto a recovered shard.
+
+        Preserves both the incompleteness flag and per-asset unpriced fee
+        totals reconstructed from a checkpoint snapshot or an authoritative
+        full venue-event replay.
+
+        Args:
+            shard_key: Unique identifier for the trading shard.
+            fee_accounting_incomplete: Whether any booked fill carried an
+                unpriced fee excluded from realized P&L.
+            unpriced_fees: Mapping of fee asset symbol to accumulated finite
+                unpriced fee amount.
+        """
+        shard = self._get_or_create_shard(shard_key)
+        copied = {asset: float(amount) for asset, amount in unpriced_fees.items()}
+        shard.position.unpriced_fees = copied
+        shard.position.fee_accounting_incomplete = bool(fee_accounting_incomplete or copied)
 
     def mark_to_market(self, shard_key: str, price: float) -> float:
         """Update peak equity with current mark-to-market price.
@@ -889,8 +921,8 @@ class TradeService:
         Returns:
             Dictionary containing position, cash, realized PnL,
             peak-equity, turnover, venue-event watermark,
-            open-command metadata, and checkpoint timestamp fields ready
-            for DB persistence.
+            open-command metadata, unpriced-fee accounting metadata,
+            and checkpoint timestamp fields ready for persistence.
         """
         shard = self._get_or_create_shard(shard_key)
         active_cmd_ids: list[str] = []
@@ -908,5 +940,7 @@ class TradeService:
             "last_venue_event_at": datetime.now(UTC),
             "open_command_ids": json.dumps(active_cmd_ids) if active_cmd_ids else None,
             "seen_exec_ids": json.dumps(sorted(shard.seen_exec_ids)),
+            "fee_accounting_incomplete": shard.position.fee_accounting_incomplete,
+            "unpriced_fees": json.dumps(dict(sorted(shard.position.unpriced_fees.items()))),
             "checkpoint_at": datetime.now(UTC),
         }
