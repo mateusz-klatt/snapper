@@ -1116,3 +1116,249 @@ async def test_other_wallet_cash_pool_does_not_block_flat_shard(harness: _Harnes
     await harness.admit(leveraged)
     await harness.gate().submit(leveraged)
     assert harness.venue.sent().client_order_id == leveraged.client_order_id
+
+
+async def test_cash_long_exit_passes_beside_open_leveraged_order_while_oversize_and_buy_refuse(
+    harness: _Harness,
+) -> None:
+    """Proven cash sells pass beside an unrelated leveraged order; new exposure still fails.
+
+    Given: A Kraken Spot shard holding a proven 0.2 BTC cash long and a manual
+        leveraged buy resting open on the same pair at Kraken.
+    When: An oversized cash sell (0.25), an opening cash buy (0.05), a partial
+        cash sell (0.15), a second oversized cash sell (0.1), and a final
+        fitting cash sell (0.05) are proposed and sent.
+    Then: The oversized sell, the opening buy, and the over-claimed second sell
+        are refused with ``live_spot_financing_conflict``, while the fitting
+        cash sells pass both reservation and send claim and reach Kraken.
+    """
+    await add_rows(
+        harness.repository,
+        _trade_command(harness.wallet_id, "cash-long-open", leverage=None, quantity=0.2),
+        _fill_event(
+            harness.wallet_id, "cash-long-open", side="buy", fill_size=0.2, exec_id="exec-cl-1"
+        ),
+    )
+    manual_margin = harness.request(0.1, side=OrderSideEnum.BUY, leverage=2)
+    await harness.observe(
+        held="0.2",
+        open_orders={"MANUAL-MARGIN": raw_order(manual_margin) | {"cl_ord_id": None}},
+    )
+
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(harness.request(0.25, side=OrderSideEnum.SELL, leverage=None))
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(harness.request(0.05, side=OrderSideEnum.BUY, leverage=None))
+
+    first_exit = harness.request(0.15, side=OrderSideEnum.SELL, leverage=None)
+    await harness.admit(first_exit)
+    await harness.gate().submit(first_exit)
+    assert harness.venue.sent().client_order_id == first_exit.client_order_id
+
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(harness.request(0.1, side=OrderSideEnum.SELL, leverage=None))
+
+    second_exit = harness.request(0.05, side=OrderSideEnum.SELL, leverage=None)
+    await harness.admit(second_exit)
+    await harness.gate().submit(second_exit)
+    assert harness.venue.sent().client_order_id == second_exit.client_order_id
+
+
+async def test_margin_short_reduce_only_cover_passes_beside_open_cash_order(
+    harness: _Harness,
+) -> None:
+    """Proven reduce-only leveraged covers pass beside an unrelated open cash order.
+
+    Given: A Kraken Spot shard holding a proven -0.2 BTC margin short and an
+        open cash buy resting on the same pair at Kraken.
+    When: An oversized reduce-only cover (0.25), a non-reduce-only leveraged
+        buy (0.2), an opening leveraged sell (0.1), and a fitting reduce-only
+        cover (0.2) are proposed and sent.
+    Then: The oversized cover, non-reduce-only buy, and opening sell are
+        refused with ``live_spot_financing_conflict``, while the fitting
+        reduce-only cover passes both reservation and send claim and reaches
+        Kraken.
+    """
+    await add_rows(
+        harness.repository,
+        _trade_command(
+            harness.wallet_id, "margin-short-open", leverage=2, side="sell", quantity=0.2
+        ),
+        _fill_event(
+            harness.wallet_id,
+            "margin-short-open",
+            side="sell",
+            fill_size=0.2,
+            exec_id="exec-ms-1",
+        ),
+    )
+    manual_cash = harness.request(0.1, side=OrderSideEnum.BUY, leverage=None)
+    await harness.observe(
+        short="0.2",
+        open_orders={"MANUAL-CASH": raw_order(manual_cash) | {"cl_ord_id": None}},
+    )
+
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(
+            harness.request(0.25, side=OrderSideEnum.BUY, leverage=2, reduce_only=True)
+        )
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(
+            harness.request(0.2, side=OrderSideEnum.BUY, leverage=2, reduce_only=False)
+        )
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(
+            harness.request(0.1, side=OrderSideEnum.SELL, leverage=2, reduce_only=False)
+        )
+
+    cover = harness.request(0.2, side=OrderSideEnum.BUY, leverage=2, reduce_only=True)
+    await harness.admit(cover)
+    await harness.gate().submit(cover)
+    assert harness.venue.sent().client_order_id == cover.client_order_id
+
+
+async def test_unreserved_venue_exit_counts_against_proven_reduction_without_double_counting(
+    harness: _Harness,
+) -> None:
+    """Unreserved foreign venue exits reduce remaining room while reserved orders count once.
+
+    Given: A proven 0.2 BTC cash long with a resting leveraged order, one
+        reserved cash sell of 0.1 echoed on the venue, and one unreserved
+        foreign cash sell of 0.05 on the venue.
+    When: A cash sell of 0.06 (exceeding the 0.05 left) and a cash sell of 0.05
+        are evaluated directly.
+    Then: The 0.06 sell is refused because 0.15 is already claimed, while the
+        0.05 sell passes without double-counting the reserved 0.1 order.
+    """
+    await add_rows(
+        harness.repository,
+        _trade_command(harness.wallet_id, "cash-long-2", leverage=None, quantity=0.2),
+        _fill_event(
+            harness.wallet_id, "cash-long-2", side="buy", fill_size=0.2, exec_id="exec-cl-2"
+        ),
+    )
+    reserved_sell = harness.request(0.1, side=OrderSideEnum.SELL, leverage=None)
+    await harness.observe(held="0.2")
+    await harness.admit(reserved_sell)
+    await harness.gate().submit(reserved_sell)
+
+    foreign_sell = harness.request(0.05, side=OrderSideEnum.SELL, leverage=None)
+    foreign_margin = harness.request(0.1, side=OrderSideEnum.BUY, leverage=2)
+    await harness.observe(
+        held="0.2",
+        open_orders={
+            "RES-SELL": raw_order(reserved_sell),
+            "FOR-SELL": raw_order(foreign_sell) | {"cl_ord_id": None},
+            "FOR-MARGIN": raw_order(foreign_margin) | {"cl_ord_id": None},
+        },
+    )
+
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(harness.request(0.06, side=OrderSideEnum.SELL, leverage=None))
+
+    final_exit = harness.request(0.05, side=OrderSideEnum.SELL, leverage=None)
+    await harness.admit(final_exit)
+    await harness.gate().submit(final_exit)
+    assert harness.venue.sent().client_order_id == final_exit.client_order_id
+
+
+async def test_wallet_aware_checkpoint_shard_keys_are_enforced(harness: _Harness) -> None:
+    """Wallet-aware checkpoint shard keys participate in contradiction and duplicate checks.
+
+    Given: Flat fills on ``BTC-EUR`` alongside a wallet-aware checkpoint on
+        ``ETH-EUR`` (ignored), then a contradicting wallet-aware checkpoint
+        ``kraken.BTC-EUR.live.w0123456789ab``, and finally both legacy and
+        wallet-aware checkpoints for ``BTC-EUR`` simultaneously.
+    When: Orders are admitted at each step.
+    Then: The unrelated pair's wallet-aware checkpoint does not block admission,
+        while both the contradicting wallet-aware checkpoint and duplicate
+        legacy+wallet-aware checkpoints refuse with
+        ``live_spot_financing_conflict``.
+    """
+    wallet_short = "0123456789ab"
+    await add_rows(
+        harness.repository,
+        _trade_command(harness.wallet_id, "wa-buy", leverage=None, quantity=0.1),
+        _trade_command(harness.wallet_id, "wa-sell", leverage=None, side="sell", quantity=0.1),
+        _fill_event(harness.wallet_id, "wa-buy", side="buy", fill_size=0.1, exec_id="wa-1"),
+        _fill_event(harness.wallet_id, "wa-sell", side="sell", fill_size=0.1, exec_id="wa-2"),
+    )
+    async with harness.repository.session() as session:
+        max_id = int(
+            (await session.scalars(select(VenueEvent.id).order_by(VenueEvent.id))).all()[-1]
+        )
+
+    other_cp = _checkpoint_row(
+        harness.wallet_id, 0.5, last_venue_event_id=max_id, instrument=_OTHER_PAIR
+    )
+    other_cp.shard_key = f"kraken.{_OTHER_PAIR}.live.w{wallet_short}"
+    await add_rows(harness.repository, other_cp)
+
+    ctx = SpotFinancingContext([], WalletEvidence({}, {}, ()))
+    margin = WalletOrderTerms(_PAIR, "buy", "limit", Decimal("0.1"), Decimal("100"), 2)
+    async with harness.repository.session() as session:
+        store = await LiveWalletStore.open(session, harness.wallet_id)
+        await require_spot_financing_admission(store, "other-pair-wa-ok", margin, ctx)
+
+    btc_wa_cp = _checkpoint_row(harness.wallet_id, 0.1, last_venue_event_id=max_id)
+    btc_wa_cp.shard_key = f"kraken.{_PAIR}.live.w{wallet_short}"
+    await add_rows(harness.repository, btc_wa_cp)
+    async with harness.repository.session() as session:
+        store = await LiveWalletStore.open(session, harness.wallet_id)
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_SPOT_FINANCING_CONFLICT):
+            await require_spot_financing_admission(store, "wa-contradiction", margin, ctx)
+
+    async with harness.repository.session() as session:
+        await session.execute(
+            update(TradeProjectionCheckpoint)
+            .where(TradeProjectionCheckpoint.shard_key == f"kraken.{_PAIR}.live.w{wallet_short}")
+            .values(position_qty=0.0)
+        )
+        await session.commit()
+    await add_rows(harness.repository, _checkpoint_row(harness.wallet_id, 0.0))
+    async with harness.repository.session() as session:
+        store = await LiveWalletStore.open(session, harness.wallet_id)
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_SPOT_FINANCING_CONFLICT):
+            await require_spot_financing_admission(store, "legacy-plus-wa-dup", margin, ctx)
+
+
+@pytest.mark.parametrize("mode", ["cash", "margin"])
+async def test_proven_exit_passes_send_claim_when_opposite_order_appears_after_reservation(
+    harness: _Harness,
+    mode: str,
+) -> None:
+    """An unrelated opposite-financing buy arriving before send never blocks a proven exit.
+
+    Given: A proven 0.2 BTC cash long (or -0.2 BTC margin short) with a
+        matching exit reserved cleanly, followed by an unrelated 0.01 BTC
+        opposite-financing buy appearing on Kraken before ``submit``.
+    When: The executor claims the send for the reserved exit.
+    Then: The exit passes ``claim_wallet_send`` and reaches Kraken.
+    """
+    if mode == "cash":
+        await add_rows(
+            harness.repository,
+            _trade_command(harness.wallet_id, "late-open-c", leverage=None, quantity=0.2),
+            _fill_event(
+                harness.wallet_id, "late-open-c", side="buy", fill_size=0.2, exec_id="exec-lc-1"
+            ),
+        )
+        await harness.observe(held="0.2")
+        exit_order = harness.request(0.2, side=OrderSideEnum.SELL, leverage=None)
+        opposite = harness.request(0.01, side=OrderSideEnum.BUY, leverage=2)
+    else:
+        await add_rows(
+            harness.repository,
+            _trade_command(harness.wallet_id, "late-open-m", leverage=2, side="sell", quantity=0.2),
+            _fill_event(
+                harness.wallet_id, "late-open-m", side="sell", fill_size=0.2, exec_id="exec-lm-1"
+            ),
+        )
+        await harness.observe(short="0.2")
+        exit_order = harness.request(0.2, side=OrderSideEnum.BUY, leverage=2, reduce_only=True)
+        opposite = harness.request(0.01, side=OrderSideEnum.BUY, leverage=None)
+
+    await harness.admit(exit_order)
+    harness.venue.open = {"LATE-OPPOSITE": raw_order(opposite) | {"cl_ord_id": None}}
+    await harness.gate().submit(exit_order)
+    assert harness.venue.sent().client_order_id == exit_order.client_order_id

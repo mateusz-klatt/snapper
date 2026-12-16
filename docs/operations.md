@@ -1817,6 +1817,46 @@ at the send claim. For a fully covered limit sell, the exemption allows the
 reservation to use an aged mark with the usual buffer. New exposure still
 requires fresh marks for all pending orders. FX must always be fresh.
 
+## Live Kraken Spot financing conflicts
+
+Kraken Spot keeps spot cash holdings and margin positions in separate venue
+inventories while Snapper nets one live `(wallet, instrument)` shard. Live
+order admission enforces financing isolation under the wallet fence both when
+the command is reserved and again at the send claim right before Kraken is
+called, refusing conflicts with reason code `live_spot_financing_conflict`:
+
+- A leveraged order is refused while the shard holds an open cash pool
+    (including cash dust at or above `1e-12` base units).
+- A cash order is refused while the shard holds an open margin pool.
+- Opening or flipping orders are refused on a flat or open shard when an
+    opposite-financing order is already open on the same pair (including
+    unreserved venue orders). A clean flat shard with no open orders accepts
+    both cash and leveraged orders.
+- Pure reductions of a proven, matching-financing pool — a cash sell within
+    the proven cash long, or a `reduce_only` leveraged order within the proven
+    margin position after already-claimed exits — remain admitted even when an
+    unrelated opposite-financing order is open on the pair.
+- **Unknown or conflicting pool financing:** when the shard's open pool
+    financing is `unknown` or conflicting (for example missing or contradictory
+    order/command fill witnesses, mixed cash and margin fills, or a projection
+    that disagrees with durable fills), Snapper refuses **every** order on that
+    shard with `live_spot_financing_conflict`, including exits, because Snapper
+    cannot safely book the resulting fill either.
+
+### Operator recovery when `live_spot_financing_conflict` refuses an exit
+
+1. Do not retry or force additional Snapper orders on the affected shard while
+    its pool financing is `unknown` or conflicting.
+2. Cancel any unwanted open orders on the pair first. Cancels are never
+    blocked by `live_spot_financing_conflict`.
+3. Inspect the live Kraken account directly (spot balances, open margin
+    positions, and recent executions) and close or flatten the open position
+    directly on Kraken if immediate risk reduction is required.
+4. Reconcile the shard's durable fill/order provenance and projections against
+    Kraken's trade history (see [Kraken Spot trade recovery evidence](#kraken-spot-trade-recovery-evidence))
+    so the shard converges back to a clean flat or uniquely financed state
+    before resuming Snapper orders on that pair.
+
 ## Automatic live loss halt
 
 Treat this as a cumulative loss budget for a dedicated Kraken account.

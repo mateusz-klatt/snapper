@@ -12,8 +12,10 @@ committed and again right before the venue send.
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Final
 from typing import Literal
+from typing import NoReturn
 
 from loguru import logger
 from sqlalchemy import and_
@@ -31,7 +33,11 @@ from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
+from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.core.live_halt_risk import PositionProduct
+from snapper.core.live_halt_risk import ReductionEvidence
+from snapper.core.live_halt_risk import reduction_verdict
 from snapper.core.live_wallet_risk import LIVE_SPOT_FINANCING_CONFLICT
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
@@ -39,6 +45,8 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.types import ExchangeEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.live_halt_store import SiblingScope
+from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
 from snapper.data.models import Order
@@ -98,6 +106,14 @@ class _ProjectionSnapshot:
     watermark: int
 
 
+@dataclass(frozen=True, slots=True)
+class _PoolSnapshot:
+    """Resolved financing state and signed quantity of the shard's open pool."""
+
+    state: _PoolState
+    quantity: Decimal
+
+
 async def require_spot_financing_admission(
     store: LiveWalletStore,
     client_id: str,
@@ -105,6 +121,13 @@ async def require_spot_financing_admission(
     context: SpotFinancingContext,
 ) -> None:
     """Refuse Kraken Spot orders that conflict with shard pool or open-order financing.
+
+    Pure reductions of a proven, matching-financing pool (a cash sell within the
+    proven cash long, or a ``reduce_only`` leveraged order within the proven
+    margin position after already-claimed exits) remain admitted even when an
+    unrelated opposite-financing order is open on the pair. New or flipping
+    exposure keeps the full pool-and-sibling check, and an ``unknown`` or
+    conflicting pool refuses every order including exits.
 
     Args:
         store: Fenced live wallet store owning the admission transaction.
@@ -125,13 +148,17 @@ async def require_spot_financing_admission(
 
     native_symbol = terms.instrument
     instrument_id = await _resolve_kraken_instrument_id(store.session, native_symbol)
-    pool_state = await _shard_pool_state(
-        store.session, store.wallet_id, instrument_id, native_symbol
-    )
-    constraints: set[_FinancingState] = set()
-    if pool_state != "flat":
-        constraints.add(pool_state)
+    pool = await _shard_pool_state(store.session, store.wallet_id, instrument_id, native_symbol)
+    if pool.state in ("unknown", "conflict") or (pool.state != "flat" and pool.state != requested):
+        _refuse(requested, client_id, native_symbol, [pool.state])
+    if pool.state == requested and await _is_proven_pool_reduction(
+        store, client_id, terms, context, pool
+    ):
+        return
 
+    constraints: set[_FinancingState] = set()
+    if pool.state != "flat":
+        constraints.add(pool.state)
     constraints.update(_reservation_states(context, native_symbol, client_id))
     constraints.update(_venue_order_states(context.evidence, native_symbol, client_id))
     constraints.update(
@@ -139,18 +166,82 @@ async def require_spot_financing_admission(
             store.session, store.wallet_id, instrument_id, native_symbol, client_id
         )
     )
+    if constraints and constraints != {requested}:
+        _refuse(requested, client_id, native_symbol, sorted(constraints))
 
-    if not constraints:
-        return
-    if "unknown" in constraints or "conflict" in constraints or constraints != {requested}:
-        logger.warning(
-            "Refusing Kraken Spot {} order {} on {}: shard financing constraints={}",
-            requested,
-            client_id,
-            native_symbol,
-            sorted(constraints),
-        )
-        raise LiveSubmitRefusalError(LIVE_SPOT_FINANCING_CONFLICT)
+
+def _refuse(
+    requested: Literal["spot", "margin"],
+    client_id: str,
+    native_symbol: str,
+    constraints: list[str],
+) -> NoReturn:
+    """Log the financing conflict context and raise the stable refusal error."""
+    logger.warning(
+        "Refusing Kraken Spot {} order {} on {}: shard financing constraints={}",
+        requested,
+        client_id,
+        native_symbol,
+        constraints,
+    )
+    raise LiveSubmitRefusalError(LIVE_SPOT_FINANCING_CONFLICT)
+
+
+async def _is_proven_pool_reduction(
+    store: LiveWalletStore,
+    client_id: str,
+    terms: WalletOrderTerms,
+    context: SpotFinancingContext,
+    pool: _PoolSnapshot,
+) -> bool:
+    """Return whether ``terms`` strictly reduces a proven matching-financing pool."""
+    if pool.state == "spot":
+        if terms.side != "sell":
+            return False
+        product: PositionProduct = "cash"
+    else:
+        if not terms.reduce_only:
+            return False
+        product = "margin"
+    claimed = await _claimed_same_side_exits(store, client_id, terms, context, product)
+    evidence = ReductionEvidence(
+        position=pool.quantity,
+        product=product,
+        committed_same_side=claimed,
+    )
+    return reduction_verdict(terms.side, terms.quantity, product, evidence) == "reduces"
+
+
+async def _claimed_same_side_exits(
+    store: LiveWalletStore,
+    client_id: str,
+    terms: WalletOrderTerms,
+    context: SpotFinancingContext,
+    product: PositionProduct,
+) -> Decimal:
+    """Sum same-side exit quantities already claimed by siblings and unreserved venue orders."""
+    scope = SiblingScope(
+        store.wallet_id,
+        (ExchangeEnum.KRAKEN.value, terms.instrument),
+        terms.side,
+        client_id,
+        product=product,
+    )
+    committed = await committed_same_side_quantity(store.session, scope)
+    expected_financing: Literal["spot", "margin"] = "spot" if product == "cash" else "margin"
+    unreserved_venue = sum(
+        (
+            max(Decimal(0), order.terms.quantity - order.filled)
+            for order in context.evidence.orders
+            if order.client_id != client_id
+            and order.terms.instrument == terms.instrument
+            and order.terms.side == terms.side
+            and _order_financing(order.terms.leverage) == expected_financing
+            and not any(res.holds(order) for res in context.reservations)
+        ),
+        Decimal(0),
+    )
+    return committed + unreserved_venue
 
 
 def _order_financing(leverage: int | None) -> Literal["spot", "margin", "conflict"]:
@@ -262,8 +353,8 @@ async def _shard_pool_state(
     wallet_id: str,
     instrument_id: str,
     native_symbol: str,
-) -> _PoolState:
-    """Resolve the active financing state of the shard's open position pool."""
+) -> _PoolSnapshot:
+    """Resolve the active financing state and signed quantity of the shard's open pool."""
     fills = (
         await session.scalars(
             select(VenueEvent)
@@ -280,7 +371,7 @@ async def _shard_pool_state(
     ).all()
     projections = await _load_projections(session, wallet_id, instrument_id, native_symbol)
     if projections is None:
-        return "conflict"
+        return _PoolSnapshot("conflict", Decimal(0))
     if not fills:
         return _pool_state_without_fills(projections)
     witnesses = await _load_fill_witnesses(
@@ -291,9 +382,21 @@ async def _shard_pool_state(
     scope: _FillScope = (wallet_id, ExchangeEnum.KRAKEN.value, native_symbol, "live")
     replayed_qty, replayed_state = _replay_fills(fills, witnesses, scope)
     if replayed_state == "conflict":
-        return "conflict"
-    return _reconcile_fills_with_projections(
+        return _PoolSnapshot("conflict", Decimal(0))
+    reconciled = _reconcile_fills_with_projections(
         replayed_qty, replayed_state, fills[-1].id, projections
+    )
+    quantity = Decimal(str(replayed_qty)) if reconciled in ("spot", "margin") else Decimal(0)
+    return _PoolSnapshot(reconciled, quantity)
+
+
+def _checkpoint_matches_shard(shard_key: str, native_symbol: str) -> bool:
+    """Return whether a persisted shard key targets this live Kraken Spot pair."""
+    parsed = parse_shard_key(shard_key)
+    return parsed is not None and parsed[:3] == (
+        ExchangeEnum.KRAKEN.value,
+        native_symbol,
+        "live",
     )
 
 
@@ -314,16 +417,17 @@ async def _load_projections(
             )
         )
     ).all()
-    checkpoints = (
+    wallet_checkpoints = (
         await session.scalars(
             select(TradeProjectionCheckpoint).where(
                 TradeProjectionCheckpoint.wallet_public_id == wallet_id,
-                TradeProjectionCheckpoint.shard_key
-                == f"{ExchangeEnum.KRAKEN.value}.{native_symbol}.live",
                 where_current_revision(TradeProjectionCheckpoint.known_to),
             )
         )
     ).all()
+    checkpoints = [
+        cp for cp in wallet_checkpoints if _checkpoint_matches_shard(cp.shard_key, native_symbol)
+    ]
     if len(positions) > 1 or len(checkpoints) > 1:
         return None
     snapshots: list[_ProjectionSnapshot] = []
@@ -340,16 +444,18 @@ async def _load_projections(
     return snapshots
 
 
-def _pool_state_without_fills(projections: Sequence[_ProjectionSnapshot]) -> _PoolState:
+def _pool_state_without_fills(projections: Sequence[_ProjectionSnapshot]) -> _PoolSnapshot:
     """Infer pool state when no durable fill events exist on the shard."""
     non_flat = [
         snap.quantity for snap in projections if abs(snap.quantity) >= FLAT_POSITION_TOLERANCE
     ]
     if not non_flat:
-        return "flat"
+        return _PoolSnapshot("flat", Decimal(0))
     if len(non_flat) != len(projections) or len({qty > 0.0 for qty in non_flat}) > 1:
-        return "conflict"
-    return "margin" if non_flat[0] <= -FLAT_POSITION_TOLERANCE else "unknown"
+        return _PoolSnapshot("conflict", Decimal(0))
+    if non_flat[0] <= -FLAT_POSITION_TOLERANCE:
+        return _PoolSnapshot("margin", Decimal(str(non_flat[0])))
+    return _PoolSnapshot("unknown", Decimal(0))
 
 
 def _reconcile_fills_with_projections(
