@@ -5126,3 +5126,39 @@ async def test_roster_refresh_protects_windows_queued_before_the_strategy_starte
     assert key in publisher._pending_candle_repairs
     assert key not in index
     assert publisher._unprotected_candle_repairs is index
+
+
+@pytest.mark.parametrize(
+    ("subscription", "first"),
+    [
+        ({"channel": "trade", "symbol": ["BTC/EUR"]}, True),
+        ({"channel": "trade", "symbol": ["FWOG/EUR", "SOL/EUR"]}, True),
+        ({"channel": "trade", "symbol": ["FWOG/EUR"]}, False),
+        ({"channel": "trade", "symbol": ["NOPE/EUR"]}, False),
+        ({"channel": "trade", "symbol": "BTC/EUR"}, False),
+        ({"channel": "heartbeat"}, False),
+    ],
+)
+def test_kraken_replays_priority_and_strategy_streams_first(
+    subscription: dict[str, object], first: bool
+) -> None:
+    """Priority and strategy streams lead a reconnect replay; others and unknowns do not.
+
+    Given: A publisher whose strategies read SOL-EUR and a broad Kraken prefix.
+    When: The replay asks whether a cached subscription goes first.
+    Then: BTC-EUR and SOL-EUR streams do; thin, unknown and malformed entries do not.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._strategy_symbols = _KrakenStrategySymbols(
+        frozenset({"SOL-EUR"}), ("market.kraken.",)
+    )
+    known = {"BTC/EUR": "BTC-EUR", "FWOG/EUR": "FWOG-EUR", "SOL/EUR": "SOL-EUR"}
+
+    def to_native(wire: str) -> str:
+        """Map the test's wire symbols and reject any other."""
+        if wire not in known:
+            raise ValueError(wire)
+        return known[wire]
+
+    with patch("snapper.messaging.publishers.kraken.kraken_websocket_to_native", to_native):
+        assert publisher._replay_subscription_first(subscription) is first

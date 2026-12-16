@@ -1617,6 +1617,34 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         finally:
             _CURRENT_PUBLISHER.reset(token)
 
+    def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
+        """Return True when a reconnect replay must re-send this subscription first.
+
+        The streams of the catchup's priority symbols and of the symbols that
+        running strategies read exactly go first, so their bars resume within
+        seconds of a reconnect instead of after the whole paced replay. A broad
+        topic prefix would match every symbol and order nothing, so prefixes do
+        not count.
+
+        Args:
+            subscription: One cached SDK subscription, with a ``symbol`` list.
+
+        Returns:
+            True when any of its wire symbols maps to a protected native symbol.
+        """
+        symbols = subscription.get("symbol")
+        if not isinstance(symbols, list):
+            return False
+        exact = self._strategy_symbols.symbols
+        for wire in symbols:
+            try:
+                native = kraken_websocket_to_native(str(wire))
+            except ValueError:
+                continue
+            if native in CatchupPolicy.priority_symbols or native in exact:
+                return True
+        return False
+
     def _on_sdk_reconnect_wait(self) -> None:
         """Fence candle completion as soon as the SDK starts waiting to reconnect."""
         self._suspend_candle_synthesis_across_break()
