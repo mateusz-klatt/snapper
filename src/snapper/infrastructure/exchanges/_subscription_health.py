@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from math import ceil
 from math import log
+from typing import Final
 from typing import Literal
 
 SubscriptionStatus = Literal["pending", "confirmed", "failed"]
@@ -29,6 +30,12 @@ _INTERVAL_TO_LABEL: dict[int, str] = {
 _LABEL_TO_INTERVAL: dict[str, int] = {
     label: interval for interval, label in _INTERVAL_TO_LABEL.items()
 }
+
+_DATA_GAP_SMOOTHING: Final = 0.05
+"""Weight of the newest gap in an entry's smoothed gap between data frames."""
+
+_FAST_DARK_GAP_RATIO: Final = 10.0
+"""How many smoothed data gaps must fit in the stale threshold for early recovery."""
 
 
 @dataclass(slots=True)
@@ -116,6 +123,10 @@ class _SymbolEntry:
             that proved it exists once is never later mistaken for a
             never-confirmed subscription because an outage happened before a
             periodic health snapshot observed it.
+        mean_data_gap_s: Smoothed gap in seconds between consecutive data
+            frames, or None before the second frame. It reflects how densely
+            the stream normally delivers, so early dark recovery applies
+            only to streams whose silence is unusual.
     """
 
     channel: str
@@ -134,6 +145,7 @@ class _SymbolEntry:
     quarantined: bool = False
     ever_seen_data: bool = False
     ever_confirmed: bool = False
+    mean_data_gap_s: float | None = None
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -530,6 +542,13 @@ class SubscriptionHealthTracker:
                 ever_confirmed=True,
             )
             return
+        previous = entry.last_seen_data_at
+        if previous is not None:
+            gap = now - previous
+            mean = entry.mean_data_gap_s
+            entry.mean_data_gap_s = (
+                gap if mean is None else mean + (gap - mean) * _DATA_GAP_SMOOTHING
+            )
         entry.last_seen_data_at = now
         entry.stale_logged = False
         entry.ever_confirmed = True
@@ -964,9 +983,12 @@ class SubscriptionHealthTracker:
 
         A listed symbol of ``channel`` is due for dark recovery after
         ``data_stale_threshold_s`` instead of that threshold times
-        ``dark_recovery_threshold_multiplier``. The owner lists only streams
-        that trade so often that this long a silence means the stream is
-        dark, not quiet. The usual backoff still paces repeated recoveries.
+        ``dark_recovery_threshold_multiplier``, but only while its own
+        smoothed gap between data frames is at most a
+        :data:`_FAST_DARK_GAP_RATIO` share of that threshold. A listed stream
+        that never delivered data, or that is normally quiet, keeps the long
+        threshold, so silence counts as dark only for a stream that usually
+        streams densely. The usual backoff still paces repeated recoveries.
 
         Args:
             channel: Tracker channel key, such as ``trade``.
@@ -984,7 +1006,12 @@ class SubscriptionHealthTracker:
             The stale threshold for early-recovered symbols, else the
             stale threshold times the dark-recovery multiplier.
         """
-        if entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset()):
+        mean_gap = entry.mean_data_gap_s
+        if (
+            mean_gap is not None
+            and mean_gap * _FAST_DARK_GAP_RATIO <= self.data_stale_threshold_s
+            and entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset())
+        ):
             return self.data_stale_threshold_s
         return self.data_stale_threshold_s * self.dark_recovery_threshold_multiplier
 

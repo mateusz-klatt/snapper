@@ -1603,11 +1603,16 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             _CURRENT_PUBLISHER.reset(token)
 
     def _apply_fast_dark_recovery(self) -> None:
-        """Let the client recover the priority and strategy trade streams early.
+        """Offer the priority and strategy trade streams for early dark recovery.
 
         The catchup's priority symbols and the symbols running strategies read
-        exactly trade every minute or so, so a silence of the stale threshold
-        means their stream is dark. Broad prefixes do not count.
+        exactly are listed; broad prefixes do not count. The tracker still
+        recovers a listed stream early only while its own data arrives
+        densely, so a listed but quiet or never-streaming symbol keeps the
+        long threshold. The list is set when background tasks start and again
+        on each strategy roster refresh; in native candle mode the roster is
+        refreshed only by the trade-built catchup, so there the list normally
+        holds the static priority symbols.
         """
         client = self._exchange_client
         if client is None:

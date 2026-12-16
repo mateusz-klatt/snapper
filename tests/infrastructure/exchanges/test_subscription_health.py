@@ -1029,7 +1029,13 @@ class TestDarkRecovery:
 
     @staticmethod
     def _fast_tracker(monkeypatch: pytest.MonkeyPatch) -> SubscriptionHealthTracker:
-        """Build a trade tracker with BTC/EUR recovered early and two silent streams."""
+        """Build a trade tracker whose listed streams differ only in their cadence.
+
+        BTC/EUR delivers every second until t=20 and is listed for early
+        recovery. XRP/EUR is listed too but delivers only every 50 s.
+        NEW/EUR is listed and confirmed but never delivered. FWOG/EUR is
+        dense but not listed.
+        """
         tracker = SubscriptionHealthTracker(
             data_stale_threshold_s=100.0,
             dark_recovery_threshold_multiplier=3.0,
@@ -1037,73 +1043,114 @@ class TestDarkRecovery:
             slow_retry_base_s=50.0,
             slow_retry_jitter=0.0,
         )
-        tracker.set_fast_dark_recovery("trade", frozenset({"BTC/EUR"}))
+        tracker.set_fast_dark_recovery("trade", frozenset({"BTC/EUR", "XRP/EUR", "NEW/EUR"}))
         _set_clock(monkeypatch, 0.0)
-        tracker.mark_confirmed("trade", "BTC/EUR")
-        tracker.mark_confirmed("trade", "FWOG/EUR")
+        for symbol in ("BTC/EUR", "XRP/EUR", "NEW/EUR", "FWOG/EUR"):
+            tracker.mark_confirmed("trade", symbol)
+        for second in range(1, 21):
+            _set_clock(monkeypatch, float(second))
+            tracker.mark_data_seen("trade", "BTC/EUR")
+            tracker.mark_data_seen("trade", "FWOG/EUR")
+        for moment in (-30.0, 20.0):
+            _set_clock(monkeypatch, moment)
+            tracker.mark_data_seen("trade", "XRP/EUR")
         return tracker
 
-    def test_fast_symbol_is_dark_after_the_stale_threshold_only(
+    def test_only_a_dense_listed_stream_is_dark_after_the_stale_threshold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An early-recovered stream is due after the stale threshold, its neighbour is not.
+        """Early recovery needs both the listing and a dense own cadence.
 
-        Given: Two silent trade streams, one of them listed for early recovery,
-        When: Recovery is queried just before and at the stale threshold,
-        Then: Only the listed stream becomes due, and only at the threshold.
+        Given: A dense listed stream, a quiet listed one, a never-seen listed
+            one and a dense unlisted one, all silent since t=20 or earlier,
+        When: Recovery is queried just before and at one stale threshold of silence,
+        Then: Only the dense listed stream becomes due, and only at the threshold.
         """
         tracker = self._fast_tracker(monkeypatch)
-        assert tracker.list_due_dark_recovery(now=99.0) == []
-        due = tracker.list_due_dark_recovery(now=100.0)
-        assert [entry.symbol for entry in due] == ["BTC/EUR"]
+        assert _due_symbols(tracker, 119.0) == []
+        assert _due_symbols(tracker, 120.0) == ["BTC/EUR"]
+
+    def test_quiet_and_never_seen_listed_streams_keep_the_long_threshold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A listed stream whose silence is normal is recovered on the long threshold.
+
+        Given: The same four streams,
+        When: Recovery is queried at the long threshold after each one's last frame,
+        Then: The quiet and the never-seen listed streams become due with the unlisted one.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        assert _due_symbols(tracker, 300.0) == ["BTC/EUR", "NEW/EUR"]
+        assert sorted(_due_symbols(tracker, 320.0)) == [
+            "BTC/EUR",
+            "FWOG/EUR",
+            "NEW/EUR",
+            "XRP/EUR",
+        ]
 
     def test_fast_symbol_that_is_only_quiet_is_not_recovered(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A trade inside the threshold restarts the silence clock.
 
-        Given: An early-recovered stream that trades again before the threshold,
-        When: Recovery is queried one threshold after the first trade,
+        Given: A dense listed stream that trades again at t=110,
+        When: Recovery is queried one second before one threshold after that trade,
         Then: It is not due.
         """
         tracker = self._fast_tracker(monkeypatch)
-        _set_clock(monkeypatch, 90.0)
+        _set_clock(monkeypatch, 110.0)
         tracker.mark_data_seen("trade", "BTC/EUR")
-        assert tracker.list_due_dark_recovery(now=150.0) == []
+        assert "BTC/EUR" not in _due_symbols(tracker, 209.0)
 
     def test_fast_symbol_recovery_is_one_at_a_time_and_backs_off(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A re-subscribe in flight is not repeated, and a stream that stays dark waits longer.
 
-        Given: An early-recovered stream claimed for recovery,
+        Given: A dense listed stream claimed for recovery at t=120,
         When: Recovery is queried again before and after its re-subscribe confirms,
         Then: It is not listed while pending, and once confirmed again it is due
             only after the threshold plus the first backoff.
         """
         tracker = self._fast_tracker(monkeypatch)
-        _set_clock(monkeypatch, 100.0)
-        (entry,) = tracker.list_due_dark_recovery(now=100.0)
+        _set_clock(monkeypatch, 120.0)
+        (entry,) = tracker.list_due_dark_recovery(now=120.0)
         assert tracker.mark_dark_recovery("trade", "BTC/EUR", expected=entry)
         assert "BTC/EUR" not in _due_symbols(tracker, 500.0)
         tracker.mark_confirmed("trade", "BTC/EUR")
-        assert _due_symbols(tracker, 249.0) == []
-        assert _due_symbols(tracker, 250.0) == ["BTC/EUR"]
+        assert "BTC/EUR" not in _due_symbols(tracker, 269.0)
+        assert "BTC/EUR" in _due_symbols(tracker, 270.0)
 
     def test_clearing_fast_symbols_restores_the_long_threshold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Replacing the list with an empty one returns every stream to the long threshold.
 
-        Given: An early-recovered stream whose listing is then cleared,
-        When: Recovery is queried at the stale threshold and at the long one,
-        Then: Nothing is due at the stale threshold and both are due at the long one.
+        Given: A dense listed stream whose listing is then cleared,
+        When: Recovery is queried at one stale threshold of silence and at the long one,
+        Then: It is due only at the long one.
         """
         tracker = self._fast_tracker(monkeypatch)
         tracker.set_fast_dark_recovery("trade", frozenset())
-        assert tracker.list_due_dark_recovery(now=100.0) == []
-        due = tracker.list_due_dark_recovery(now=300.0)
-        assert sorted(entry.symbol for entry in due) == ["BTC/EUR", "FWOG/EUR"]
+        assert "BTC/EUR" not in _due_symbols(tracker, 120.0)
+        assert "BTC/EUR" in _due_symbols(tracker, 320.0)
+
+    def test_data_gap_is_smoothed_from_the_second_frame(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first frame sets no gap, the second sets it, later ones smooth it.
+
+        Given: A stream that delivers at t=0, 10 and 30,
+        When: Its smoothed gap is read after each frame,
+        Then: It is None, then 10, then 10 plus 5 percent of the 10 s difference.
+        """
+        tracker = SubscriptionHealthTracker()
+        gaps: list[float | None] = []
+        for moment in (0.0, 10.0, 30.0):
+            _set_clock(monkeypatch, moment)
+            tracker.mark_data_seen("trade", "BTC/EUR")
+            gaps.append(tracker.snapshot()[("trade", "BTC/EUR")].mean_data_gap_s)
+        assert gaps == [None, 10.0, pytest.approx(10.5)]
 
     def test_wildcard_confirm_disables_dark_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A wildcard-seeded confirm is never dark-recovered.

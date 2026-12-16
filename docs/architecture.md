@@ -1496,10 +1496,13 @@ own subscribe is re-sent. The replay therefore re-sends the streams of the
 priority symbols and of the symbols running strategies read exactly first;
 the rest keep their cached order.
 A trade stream can also go dark without a reconnect. Kraken Spot re-subscribes
-a silent trade stream after the stale threshold of 5 minutes for those same
-symbols, which trade every minute or so, and after 30 minutes for every other
-symbol, for which a long silence is normal. The usual backoff paces a stream
-that stays dark, and a stream waiting for its re-subscribe is not re-sent.
+a silent trade stream after the stale threshold of 5 minutes when the symbol is
+one of those same symbols and its own smoothed gap between trade frames is at
+most 30 seconds; every other trade stream, including a listed one that is quiet
+or never streamed, waits 30 minutes, for which a long silence is normal. The
+usual backoff paces a stream that stays dark, and a stream waiting for its
+re-subscribe is not re-sent. In native candle mode the strategy roster is not
+refreshed, so the list normally holds the priority symbols only.
 A deferred or transiently failed replay request gets one paced retry after
 the first attempts. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same
