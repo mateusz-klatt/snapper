@@ -105,6 +105,7 @@ from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedFillProjection
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_legacy_wallet_short
 from snapper.core.wallet_short import compute_wallet_short
@@ -292,6 +293,17 @@ class SignalRoutingContext:
     operator_public_id: str
     engine_key: str
     shard_key: str
+
+
+_UNFILLED_END_STATUSES: frozenset[str] = frozenset(
+    {
+        TradeCommandStatusEnum.REJECTED,
+        TradeCommandStatusEnum.CANCELLED,
+        TradeCommandStatusEnum.EXPIRED,
+        TradeCommandStatusEnum.FAILED,
+    }
+)
+"""Command statuses that end an order the venue never accepted."""
 
 
 @dataclass(frozen=True)
@@ -7215,45 +7227,58 @@ class TraderCoordinator(RegisterableProcess):
             policy = await resolve_live_signal_policy(self.repository, signal)
         await self._execute_routed_signal(signal, context, policy)
 
-    async def _paper_order_still_open(self, client_order_id: str, wallet_public_id: str) -> bool:
-        """Return whether stored evidence shows a paper order still working.
+    async def _paper_order_ended_unfilled(
+        self, client_order_id: str, wallet_public_id: str
+    ) -> bool:
+        """Return whether stored evidence proves that a paper order ended without a fill.
 
-        The order row decides when there is one. The paper venue logs that row on
-        a best-effort basis, so an accepted order can lack it. Such an order counts
-        as open until a fill or a terminal event is stored. An order with neither a
-        row nor an acceptance never reached the venue.
+        A stored fill is no such proof: the engine still waits for this order, so it
+        has not booked that fill, and its position is too small or too large until
+        recovery books it. A missing acceptance is none either, because storing it
+        can fail after the venue took the order. Without an acceptance the command
+        must therefore have been rejected, cancelled, expired or failed. Only the
+        paper venue and the engine's own wallet can prove the end of its order.
 
         Args:
             client_order_id: The pending order's client id.
             wallet_public_id: The engine's wallet, or an empty string for none.
 
         Returns:
-            True when the order is open, partially filled or accepted without an outcome.
+            True when a new order cannot add to anything that this one bought or sold.
         """
         repository = cast(SQLAlchemyRepository, self.repository)
-        now = datetime.now(UTC)
-        active = await repository.get_active_orders_for_recovery(
-            exchange=None, as_of=now, wallet_public_id=wallet_public_id
-        )
-        if any(order["client_order_id"] == client_order_id for order in active):
-            return True
-        if await repository.get_order_identity_for_client_order_id(client_order_id, now):
-            return False
         events = await repository.get_order_lifecycle_events([client_order_id])
-        observed = {event["event_type"] for event in events}
-        return "order_accepted" in observed and observed.isdisjoint(
-            {"fill_observed", "order_terminal"}
+        if any(event["event_type"] == "fill_observed" for event in events):
+            return False
+        scope = (ExchangeEnum.PAPER, wallet_public_id)
+        observed = {
+            event["event_type"]
+            for event in events
+            if (event["exchange"], event["wallet_public_id"]) == scope
+        }
+        if "order_terminal" in observed:
+            return True
+        if "order_accepted" in observed:
+            return False
+        command = await repository.get_active_create_command_by_client_order_id(
+            client_order_id, ExchangeEnum.PAPER
+        )
+        return (
+            command is not None
+            and command["wallet_public_id"] == wallet_public_id
+            and command["status"] in _UNFILLED_END_STATUSES
         )
 
-    async def _hold_guard_of_open_paper_order(self, engine: TradingEngineService) -> None:
-        """Keep the in-flight guard of a paper order for as long as the order is open.
+    async def _hold_guard_of_unsettled_paper_order(self, engine: TradingEngineService) -> None:
+        """Keep the in-flight guard of a paper order until it is known to be settled.
 
-        The engine clears a guard after ``IN_FLIGHT_TIMEOUT`` without asking
-        whether the order still works, so the next target would repeat an accepted
-        order whose fill is late or lost. An order that is still open gets a fresh
-        timeout window instead, and the engine refuses the signal. Any other order
-        lets the guard expire as before. A failed read raises, and the caller
-        refuses the signal with the guard in place.
+        The engine clears a guard after ``IN_FLIGHT_TIMEOUT`` without asking what
+        became of the order, so the next target would repeat an order that is still
+        open, or one whose fill never reached the engine. Unless the order is proven
+        to have ended without a fill, it gets a fresh timeout window instead, and the
+        engine refuses the signal. The guard then ends with the order's own fill or
+        cancellation, or with a restart, whose recovery books stored fills. A failed
+        read raises, and the caller refuses the signal with the guard in place.
 
         The read does not wait for the timeout, because the timeout could
         otherwise elapse between this check and the engine's own. The pending
@@ -7266,14 +7291,14 @@ class TraderCoordinator(RegisterableProcess):
         client_order_id = engine.pending_client_order_id
         if client_order_id is None:
             return
-        if not await self._paper_order_still_open(client_order_id, engine.wallet_public_id or ""):
+        if await self._paper_order_ended_unfilled(client_order_id, engine.wallet_public_id or ""):
             return
         if engine.pending_client_order_id != client_order_id:
             return
         engine.rearm_pending_intent(client_order_id)
         logger.warning(
-            f"ZMQTrader: paper order {client_order_id} for {engine.instrument} is still open, "
-            f"refusing new orders until it is filled or cancelled"
+            f"ZMQTrader: paper order {client_order_id} for {engine.instrument} is not "
+            f"settled, refusing new orders until its fill or cancellation arrives"
         )
 
     async def _execute_routed_signal(
@@ -7315,7 +7340,7 @@ class TraderCoordinator(RegisterableProcess):
             options["policy"] = policy
             options["prepared"] = prepared
         else:
-            await self._hold_guard_of_open_paper_order(engine)
+            await self._hold_guard_of_unsettled_paper_order(engine)
         self.last_signal_time[context.engine_key] = time.time()
         strategy_name = signal.strategy_name or "unknown"
         logger.info(

@@ -1,4 +1,4 @@
-"""Tests that the trader never repeats a paper order that is still open."""
+"""Tests that the trader never repeats a paper order that may still count."""
 
 import time
 from datetime import UTC
@@ -20,13 +20,13 @@ NOW = datetime(2026, 12, 16, tzinfo=UTC)
 EXPIRED = TradingEngineService.IN_FLIGHT_TIMEOUT + 1.0
 
 
-def _engine(age: float, wallet_public_id: str = WALLET) -> TradingEngineService:
+def _engine(age: float) -> TradingEngineService:
     """Create an engine whose order ``first`` has been in flight for ``age`` seconds."""
     engine = TradingEngineService(
         instrument="BTC-EUR",
         execution_socket=AsyncMock(),
         exchange="paper",
-        wallet_public_id=wallet_public_id,
+        wallet_public_id=WALLET,
     )
     engine.order_in_flight = True
     engine.pending_client_order_id = "first"
@@ -35,18 +35,19 @@ def _engine(age: float, wallet_public_id: str = WALLET) -> TradingEngineService:
 
 
 def _repository(
-    active: tuple[str, ...] = (),
-    identity: tuple[int, str, str | None] | None = None,
+    status: str | None = None,
     events: tuple[str, ...] = (),
+    exchange: str = "paper",
+    wallet: str = WALLET,
 ) -> MagicMock:
-    """Create a repository that answers the three reads of the guard."""
+    """Create a repository that knows the order's command status and venue events."""
+    scope = {"exchange": exchange, "wallet_public_id": wallet}
     return MagicMock(
-        get_active_orders_for_recovery=AsyncMock(
-            return_value=[{"client_order_id": client_order_id} for client_order_id in active]
-        ),
-        get_order_identity_for_client_order_id=AsyncMock(return_value=identity),
         get_order_lifecycle_events=AsyncMock(
-            return_value=[{"event_type": event_type} for event_type in events]
+            return_value=[{"event_type": event_type, **scope} for event_type in events]
+        ),
+        get_active_create_command_by_client_order_id=AsyncMock(
+            return_value=None if status is None else {"status": status, **scope}
         ),
     )
 
@@ -99,14 +100,32 @@ async def _send_target(coordinator: TraderCoordinator, engine: TradingEngineServ
 @pytest.mark.parametrize(
     "repository",
     [
-        pytest.param(_repository(active=("other", "first")), id="stored-as-open"),
-        pytest.param(_repository(events=("order_accepted",)), id="accepted-but-not-stored"),
+        pytest.param(_repository("accepted", ("order_accepted",)), id="open"),
+        pytest.param(_repository("rejected", ("order_rejected", "order_accepted")), id="revived"),
+        pytest.param(_repository("filled", ("order_accepted", "fill_observed")), id="filled"),
+        pytest.param(
+            _repository("cancelled", ("order_accepted", "fill_observed", "order_terminal")),
+            id="partly-filled-then-cancelled",
+        ),
+        pytest.param(_repository("dispatched"), id="sent-without-an-answer"),
+        pytest.param(_repository("dispatched", ("order_submit_unknown",)), id="unknown"),
+        pytest.param(_repository(), id="no-command"),
+        pytest.param(_repository("cancelled", wallet="other"), id="command-of-another-wallet"),
+        pytest.param(
+            _repository("dispatched", ("order_terminal",), wallet="other"),
+            id="ended-in-another-wallet",
+        ),
+        pytest.param(
+            _repository("dispatched", ("order_terminal",), exchange="kraken"),
+            id="ended-at-another-venue",
+        ),
     ],
 )
-async def test_open_order_is_not_repeated(repository: MagicMock, age: float) -> None:
-    """Refuse a target while the previous order is open, however old that order is.
+async def test_unsettled_order_is_not_repeated(repository: MagicMock, age: float) -> None:
+    """Refuse a target while the previous order may have changed the position.
 
-    Given: An order that is stored as open, or accepted without a stored row,
+    Given: An order that is open, that has a fill the engine never saw, or whose fate is
+        unknown,
     When: The next target arrives before or after the in-flight timeout,
     Then: No order is sent, and the guard holds with a fresh timeout window.
     """
@@ -122,17 +141,19 @@ async def test_open_order_is_not_repeated(repository: MagicMock, age: float) -> 
 @pytest.mark.parametrize(
     "repository",
     [
-        pytest.param(_repository(active=("other",), identity=(1, "o", "v")), id="stored-as-done"),
-        pytest.param(_repository(), id="never-reached-the-venue"),
-        pytest.param(_repository(events=("order_rejected",)), id="rejected"),
-        pytest.param(_repository(events=("order_accepted", "fill_observed")), id="filled"),
-        pytest.param(_repository(events=("order_accepted", "order_terminal")), id="terminal"),
+        pytest.param(
+            _repository("accepted", ("order_accepted", "order_terminal")), id="cancelled-at-venue"
+        ),
+        pytest.param(_repository("rejected", ("order_rejected",)), id="rejected"),
+        pytest.param(_repository("cancelled"), id="cancelled-before-it-was-sent"),
+        pytest.param(_repository("expired"), id="expired"),
+        pytest.param(_repository("failed", ("order_breaker_open",)), id="failed"),
     ],
 )
-async def test_finished_order_permits_a_new_target(repository: MagicMock) -> None:
-    """Let the guard of an order that is not open expire.
+async def test_order_that_ended_unfilled_permits_a_new_target(repository: MagicMock) -> None:
+    """Let the guard of an order expire once it is proven to have changed nothing.
 
-    Given: A timed-out order that ended or never reached the venue,
+    Given: A timed-out order that ended without a fill,
     When: The next target arrives,
     Then: The engine sends a new order.
     """
@@ -142,29 +163,29 @@ async def test_finished_order_permits_a_new_target(repository: MagicMock) -> Non
     assert engine.pending_client_order_id == "second"
 
 
-async def test_finished_order_keeps_its_guard_until_the_timeout() -> None:
-    """Leave the engine's own timeout in charge of an order that is not open.
+async def test_ended_order_keeps_its_guard_until_the_timeout() -> None:
+    """Leave the engine's own timeout in charge of an order that ended unfilled.
 
-    Given: An order sent just now that the venue has not accepted yet,
+    Given: An order rejected just now, whose rejection has not reached the engine yet,
     When: The next target arrives,
     Then: No order is sent, and the timeout window does not start again.
     """
     engine = _engine(10.0)
     since = engine._in_flight_since
-    send = await _send_target(_coordinator(_repository()), engine)
+    send = await _send_target(_coordinator(_repository("rejected")), engine)
     send.assert_not_awaited()
     assert engine._in_flight_since == since
 
 
 async def test_failed_read_keeps_the_guard() -> None:
-    """Refuse the target when the order's state cannot be read.
+    """Refuse the target when the order's fate cannot be read.
 
     Given: A timed-out order and a repository that fails,
     When: The next target arrives,
     Then: The error reaches the caller, no order is sent and the guard holds.
     """
     repository = _repository()
-    repository.get_active_orders_for_recovery.side_effect = OSError("database is away")
+    repository.get_order_lifecycle_events.side_effect = OSError("database is away")
     engine = _engine(EXPIRED)
     with pytest.raises(OSError, match="database is away"):
         await _send_target(_coordinator(repository), engine)
@@ -181,35 +202,31 @@ async def test_fill_during_the_read_releases_the_engine() -> None:
     engine = _engine(EXPIRED)
     repository = _repository()
 
-    async def _fill_arrives(**_: object) -> list[dict[str, str]]:
-        """Release the engine as a fill does, then answer with the older state."""
+    async def _fill_arrives(_: list[str]) -> list[dict[str, str]]:
+        """Release the engine as a fill does, then answer with the older events."""
         engine.order_in_flight = False
         engine.pending_client_order_id = None
-        return [{"client_order_id": "first"}]
+        return [{"event_type": "order_accepted", "exchange": "paper", "wallet_public_id": WALLET}]
 
-    repository.get_active_orders_for_recovery.side_effect = _fill_arrives
+    repository.get_order_lifecycle_events.side_effect = _fill_arrives
     send = await _send_target(_coordinator(repository), engine)
     send.assert_awaited_once()
     assert engine.pending_client_order_id == "second"
 
 
-@pytest.mark.parametrize("wallet_public_id", [WALLET, ""])
-async def test_reads_are_limited_to_the_order_and_its_wallet(wallet_public_id: str) -> None:
-    """Ask only for the pending order and the engine's own wallet.
+async def test_reads_concern_only_the_pending_order() -> None:
+    """Ask for the pending order on the paper venue and for nothing else.
 
-    Given: An engine with or without a wallet,
-    When: A target arrives while its order is in flight,
-    Then: The reads name that wallet and that order.
+    Given: An engine that waits for an order without any venue event,
+    When: A target arrives,
+    Then: Both reads name that order, and the command is looked up on paper.
     """
-    repository = _repository()
-    await _send_target(_coordinator(repository), _engine(EXPIRED, wallet_public_id))
-    [active] = repository.get_active_orders_for_recovery.await_args_list
-    assert (active.kwargs["exchange"], active.kwargs["wallet_public_id"]) == (
-        None,
-        wallet_public_id,
-    )
-    assert repository.get_order_identity_for_client_order_id.await_args.args[0] == "first"
+    repository = _repository("dispatched")
+    await _send_target(_coordinator(repository), _engine(EXPIRED))
     repository.get_order_lifecycle_events.assert_awaited_once_with(["first"])
+    repository.get_active_create_command_by_client_order_id.assert_awaited_once_with(
+        "first", "paper"
+    )
 
 
 async def test_idle_engine_reads_nothing() -> None:
@@ -225,4 +242,4 @@ async def test_idle_engine_reads_nothing() -> None:
     engine.pending_client_order_id = None
     send = await _send_target(_coordinator(repository), engine)
     send.assert_awaited_once()
-    repository.get_active_orders_for_recovery.assert_not_awaited()
+    repository.get_order_lifecycle_events.assert_not_awaited()
