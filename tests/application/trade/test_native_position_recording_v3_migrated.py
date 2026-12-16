@@ -1,4 +1,4 @@
-"""Record genuine SDK sources against unchanged migrations through 0072 on both backends.
+"""Record genuine SDK sources against unchanged migrations through 0086 on both backends.
 
 PostgreSQL requires SNAPPER_NEXT38_PG_CONNECTION_FILE naming an owner-only JSON
 receipt with run_directory, socket_directory, role and port. The fixture accepts
@@ -162,7 +162,7 @@ def _require_blank(connection: Connection) -> None:
 
 
 def _upgrade_empty(url: URL) -> None:
-    """Apply the real blank-to-0072 chain without model DDL or a substitute migration.
+    """Apply the real blank-to-0086 chain without model DDL or a substitute migration.
 
     Args:
         url: Newly owned empty SQLite file or PostgreSQL database.
@@ -181,7 +181,7 @@ def _upgrade_empty(url: URL) -> None:
     config.set_main_option(
         "sqlalchemy.url", url.render_as_string(hide_password=False).replace("%", "%%")
     )
-    command.upgrade(config, "0072")
+    command.upgrade(config, "0086")
 
 
 @asynccontextmanager
@@ -189,7 +189,7 @@ async def _migrated_source(url: URL) -> AsyncIterator[NativeAuthorityDatabase]:
     """Own actual migrated storage and independent observer resources for one complete SDK case.
 
     Args:
-        url: Fresh isolated target whose actual migration graph ends at 0072.
+        url: Fresh isolated target whose actual migration graph ends at 0086.
 
     Yields:
         Explicit initialized source injection that bypasses every ORM create_all fixture.
@@ -199,7 +199,7 @@ async def _migrated_source(url: URL) -> AsyncIterator[NativeAuthorityDatabase]:
     observer = _CommittedObserver(create_engine(_sync_url(url), poolclass=NullPool))
     try:
         async with repository.session() as session:
-            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0072"
+            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0086"
             assert await session.scalar(select(func.count()).select_from(Execution)) == 0
             symbol = (
                 await session.scalars(
@@ -334,7 +334,7 @@ async def migrated_database(
         tmp_path: Per-case private namespace for the real empty database or cluster passfile.
 
     Yields:
-        Same-database source and observer injection after the real complete0065 upgrade.
+        Same-database source and observer injection after the real complete 0086 upgrade.
     """
     assert request.param in {"sqlite", "postgresql"}
     if request.param == "sqlite":
@@ -452,7 +452,7 @@ async def test_actual_migrated_sdk_recording_commits_original_graph_and_thirty_g
 ) -> None:
     """Prove one real SDK financial transaction on the actual unchanged migration chain.
 
-    Given: A genuinely blank-to0065 migrated database and original signed HTTP and SDK sources.
+    Given: A genuinely blank-to-0086 migrated database and original signed HTTP and SDK sources.
     When: The atomic caller records one actual partial or full original fill and later position log.
     Then: Complete outer V3, inner V2, shared claim, publication, held projection and thirty guards bind.
     """

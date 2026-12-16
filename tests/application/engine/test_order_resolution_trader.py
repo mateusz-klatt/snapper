@@ -1390,3 +1390,54 @@ async def test_restart_restores_hold_before_projection(
 
     monkeypatch.setattr(coord, "_rebuild_position_projections", verify_projection)
     await coord._recover_engine_state()
+
+
+async def test_restart_books_late_fill_and_keeps_stale_terminal_guarded(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Recover the booked quantity even when the last fill never reached the trader.
+
+    Given: a release on 0.4 units and a second 0.1 fill committed by the executor,
+    When: a new coordinator replays the shard before rebuilding its guard mirror,
+    Then: both executions are booked once and the old final cannot release generation one.
+    """
+    owner = engine()
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row())
+    await _record_recovery_fill(
+        repository, owner._shard_key, {"fill_size": 0.4, "cum_fill_size": 0.4}
+    )
+    receipt = booked_row("cid-1", "E1", 0.4)
+    receipt["shard_key"] = owner._shard_key
+    checkpoint = checkpoint_row(1, position=0.4)
+    checkpoint["shard_key"] = owner._shard_key
+    await repository.upsert_checkpoint(checkpoint, booked_fills=[receipt])
+    original = GuardKey(WALLET, "kraken", "cid-1")
+    assert (await store.prove_and_release(original, NOW)).released
+    await _record_recovery_fill(
+        repository,
+        owner._shard_key,
+        {
+            "exec_id": "E2",
+            "sequence_id": 2,
+            "fill_size": 0.1,
+            "cum_fill_size": 0.5,
+            "status": "partial",
+        },
+    )
+
+    await repository.engine.dispose()
+    coord = coordinator(monkeypatch, repository)
+    coord.engines["owner"] = owner
+    for event in await repository.get_venue_events_after(owner._shard_key, 0):
+        coord.trade_service.apply_venue_event(event)
+    await coord._rebuild_order_resolution()
+    await coord._rebuild_order_resolution()
+
+    assert guard_of(coord).unresolved_keys() == [GuardKey(WALLET, "kraken", "cid-1", 1)]
+    assert await store.booked_exec_keys(original) == {"E1", "E2"}
+    [reopened] = await store.list_open()
+    assert reopened.booked == 0.5
+    recovered = await repository.get_checkpoint(owner._shard_key, datetime.now(UTC))
+    assert recovered is not None and recovered["position_qty"] == 0.5
+    assert not coord._recovery_certification_failed

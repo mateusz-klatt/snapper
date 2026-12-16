@@ -380,6 +380,7 @@ from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import record_contradiction
+from snapper.data.order_resolution_store import reopen_released_guard
 from snapper.data.order_resolution_store import scoped_events
 from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
@@ -29912,14 +29913,48 @@ class SQLAlchemyRepository(Repository):
                     s, GuardKey(wallet, row.get("exchange", ""), cid)
                 ):
                     raise ValueError("A local refusal cannot override a wallet send claim")
-            else:
-                await self._fence_live_wallet_execution_evidence(s, row)
-            row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
-            ve = VenueEvent(**row_with_defaults)
-            s.add(ve)
+            ve = await self._stage_venue_event(s, row, caller_fenced=False)
             await s.commit()
             await s.refresh(ve)
             return ve.id
+
+    async def _stage_venue_event(
+        self, session: AsyncSession, row: VenueEventInsertRow, *, caller_fenced: bool
+    ) -> VenueEvent:
+        """Commit a scoped live fill and any reopened guard in one transaction.
+
+        Native and futures ledger writers already hold the wallet fence in
+        the caller's transaction. The standalone writer must acquire it before
+        taking the order lock, which also serializes proof and owner reset.
+        """
+        event = VenueEvent(**{"wallet_public_id": "", **row})
+        key = None
+        if (
+            event.mode == ExecutionModeEnum.LIVE
+            and event.event_type == "fill_observed"
+            and event.wallet_public_id
+            and event.client_order_id
+        ):
+            key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id)
+            if caller_fenced:
+                await lock_orders(
+                    session, self.dialect_name, key.wallet_public_id, [key.client_order_id]
+                )
+            else:
+                await begin_order_transaction(
+                    session,
+                    self.dialect_name,
+                    key.wallet_public_id,
+                    [key.client_order_id],
+                    fence=True,
+                )
+        elif not caller_fenced:
+            await self._fence_live_wallet_execution_evidence(session, row)
+        session.add(event)
+        await session.flush()
+        if key is not None:
+            await reopen_released_guard(session, key, event.received_at, check_replay=True)
+        return event
 
     async def _fence_live_wallet_execution_evidence(
         self, session: AsyncSession, row: VenueEventInsertRow
@@ -29946,7 +29981,7 @@ class SQLAlchemyRepository(Repository):
         """Flush source evidence inside the caller's atomic execution/accounting transaction.
 
         Args:
-            session: Open caller-owned financial transaction.
+            session: Open financial transaction holding the wallet fence for live fills.
             row: Actual durable source event, including its explicit wallet identity.
 
         Returns:
@@ -29959,10 +29994,9 @@ class SQLAlchemyRepository(Repository):
         if not session.in_transaction():
             raise RuntimeError("venue_event_requires_caller_transaction")
         wallet_public_id = str(UUID(row.get("wallet_public_id", "")))
-        event = VenueEvent(**{**row, "wallet_public_id": wallet_public_id})
-        session.add(event)
-        await session.flush()
-        return event
+        return await self._stage_venue_event(
+            session, {**row, "wallet_public_id": wallet_public_id}, caller_fenced=True
+        )
 
     _PEG_UPDATABLE_FIELDS: frozenset[str] = frozenset({"failure_reason", "halted_at"})
     _PEL_UPDATABLE_FIELDS: frozenset[str] = frozenset(
