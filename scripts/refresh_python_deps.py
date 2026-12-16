@@ -52,7 +52,8 @@ row therefore changes nothing the second time.
 
 A selective update can still move a package it was not asked to move, when a
 bumped parent needs a newer child. Every lock the refresh writes is therefore
-checked: each held row must still be locked at its held version. When the lock
+checked: each held row must still be locked at its held version, with the
+same groups and markers, so two held versions cannot swap their scopes. When the lock
 fails, or moves a held row, the refresh retries with the original constraints,
 so the updates that fit today's constraints still land even if one bumped major
 cannot be locked. Only when that retry fails too, or when anything interrupts
@@ -127,6 +128,15 @@ class ReleaseStatus(StrEnum):
     MATURE = "mature"
     YOUNG = "young"
     UNKNOWN = "unknown"
+
+
+class LockRow(NamedTuple):
+    """One ``[[package]]`` row of ``poetry.lock``, with the scope it applies to."""
+
+    name: str
+    version: str
+    groups: tuple[str, ...]
+    markers: str
 
 
 class ConstraintBump(NamedTuple):
@@ -356,6 +366,54 @@ def fetch_release(name: str, version: str) -> JsonValue:
         body = response.read()
     payload: JsonValue = json.loads(body.decode("utf-8"))
     return payload
+
+
+def _markers_of(package: dict[str, object]) -> str:
+    """Return a lock row's markers in a comparable form.
+
+    Args:
+        package: One ``[[package]]`` table.
+
+    Returns:
+        The marker string, a canonical JSON rendering of per-group markers, or
+        an empty string when the row applies everywhere.
+    """
+    markers = package.get("markers")
+    if isinstance(markers, str):
+        return markers
+    if isinstance(markers, dict):
+        return json.dumps(markers, sort_keys=True)
+    return ""
+
+
+def held_lock_rows(lock_text: str, held: Sequence[str]) -> list[LockRow]:
+    """Return every PyPI lock row of the held packages, with its scope.
+
+    Args:
+        lock_text: Full text of ``poetry.lock``.
+        held: Normalized names of the held packages.
+
+    Returns:
+        The held rows.
+    """
+    packages = tomllib.loads(lock_text).get("package", [])
+    if not isinstance(packages, list):
+        return []
+    wanted = set(held)
+    rows: list[LockRow] = []
+    for package in packages:
+        if not isinstance(package, dict) or "source" in package:
+            continue
+        name = package.get("name")
+        version = package.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        if _normalize(name) not in wanted:
+            continue
+        groups = package.get("groups")
+        scope = tuple(sorted(str(group) for group in groups)) if isinstance(groups, list) else ()
+        rows.append(LockRow(_normalize(name), version, scope, _markers_of(package)))
+    return rows
 
 
 def _file_upload_time(entry: JsonValue) -> datetime | None:
@@ -771,20 +829,23 @@ def refresh_lock(root: Path, names: list[str]) -> bool:
     return completed.returncode == 0
 
 
-def _keeps_held_rows(lock_path: Path, held_rows: Sequence[tuple[str, str]]) -> bool:
+def _keeps_held_rows(lock_path: Path, held_rows: Sequence[LockRow]) -> bool:
     """Report whether a refreshed lock still holds every held row where it was.
 
     Args:
         lock_path: Path of the refreshed ``poetry.lock``.
-        held_rows: ``(name, version)`` pairs that must still be locked.
+        held_rows: Rows that must still be locked, with the same groups and markers.
 
     Returns:
-        ``True`` when every held row is still locked at its version.
+        ``True`` when every held row is still locked unchanged.
     """
-    locked = locked_versions(lock_path.read_bytes().decode("utf-8"))
-    moved = [(name, version) for name, version in held_rows if version not in locked.get(name, [])]
-    for name, version in moved:
-        print(f"refresh-python-deps: the lock refresh moved held {name} {version}; rejecting it")
+    names = sorted({row.name for row in held_rows})
+    current = set(held_lock_rows(lock_path.read_bytes().decode("utf-8"), names))
+    moved = [row for row in held_rows if row not in current]
+    for row in moved:
+        print(
+            f"refresh-python-deps: the lock refresh moved held {row.name} {row.version}; rejecting it"
+        )
     return not moved
 
 
@@ -793,7 +854,7 @@ def _lock_attempts(
     attempts: Sequence[bytes],
     lock_bytes: bytes,
     names: list[str],
-    held_rows: Sequence[tuple[str, str]],
+    held_rows: Sequence[LockRow],
 ) -> bool:
     """Try each project text in turn until one locks without moving a held row.
 
@@ -802,7 +863,7 @@ def _lock_attempts(
         attempts: Project file contents to try, the bumped one first.
         lock_bytes: The original lock, restored before every attempt.
         names: Normalized names of every package the lock refresh may move.
-        held_rows: ``(name, version)`` pairs that must not move.
+        held_rows: Rows that must not move or change scope.
 
     Returns:
         ``True`` when an attempt succeeded; its files are left in place.
@@ -839,7 +900,7 @@ def refresh(root: Path) -> int:
     if not names:
         print("refresh-python-deps: no locked package may move; nothing to refresh")
         return 0
-    held_rows = [(name, version) for name in held for version in locked[name]]
+    held_rows = held_lock_rows(lock_text, held)
     bumped = bump_constraints(root, project_text, _bump_exclusions(project_text, lock_text, held))
     attempts = (
         [project_bytes] if bumped == project_text else [bumped.encode("utf-8"), project_bytes]

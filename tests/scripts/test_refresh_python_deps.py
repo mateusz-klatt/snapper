@@ -35,6 +35,7 @@ from scripts.refresh_python_deps import ConstraintBump
 from scripts.refresh_python_deps import ReleaseStatus
 from scripts.refresh_python_deps import _classify
 from scripts.refresh_python_deps import _default_root
+from scripts.refresh_python_deps import _keeps_held_rows
 from scripts.refresh_python_deps import _raises_floor
 from scripts.refresh_python_deps import apply_bumps
 from scripts.refresh_python_deps import build_command
@@ -44,6 +45,7 @@ from scripts.refresh_python_deps import direct_dependency_names
 from scripts.refresh_python_deps import dumped_project
 from scripts.refresh_python_deps import exactly_pinned_dependencies
 from scripts.refresh_python_deps import fetch_release
+from scripts.refresh_python_deps import held_lock_rows
 from scripts.refresh_python_deps import held_packages
 from scripts.refresh_python_deps import lock_command
 from scripts.refresh_python_deps import locked_versions
@@ -1270,3 +1272,75 @@ class TestRoundTwoFindings:
             MIN_RELEASE_AGE_DAYS
         )
         assert "no lock file; locking" in capsys.readouterr().out
+
+
+_MARKER_LOCK: Final = (
+    '[[package]]\nname = "numpy"\nversion = "1.0"\ngroups = ["main"]\n'
+    'markers = "python_version < \\"3.13\\""\n\n'
+    '[[package]]\nname = "numpy"\nversion = "2.0"\ngroups = ["main"]\n'
+    'markers = {main = "python_version >= \\"3.13\\""}\n\n'
+    '[[package]]\nname = "requests"\nversion = "2.32.0"\ngroups = ["main"]\n'
+)
+
+
+class TestRoundThreeFindings:
+    """Cover the r3 review finding on marker and group scope of held rows."""
+
+    def test_a_marker_swap_of_held_rows_is_rejected(self, tmp_path: Path) -> None:
+        """Held rows keep their marker scope, not just their versions.
+
+        Given: numpy held at 1.0 below Python 3.13 and 2.0 from 3.13 on,
+        When: A refreshed lock swaps the two versions across the markers,
+        Then: The lock is rejected, although both versions are still present.
+        """
+        held = held_lock_rows(_MARKER_LOCK, ["numpy"])
+        swapped = (
+            _MARKER_LOCK.replace('version = "1.0"', 'version = "X"')
+            .replace('version = "2.0"', 'version = "1.0"')
+            .replace('version = "X"', 'version = "2.0"')
+        )
+        lock_path = tmp_path / "poetry.lock"
+        lock_path.write_text(swapped, encoding="utf-8")
+        assert _keeps_held_rows(lock_path, held) is False
+
+    def test_a_group_change_of_a_held_row_is_rejected(self, tmp_path: Path) -> None:
+        """A held row that changes group is a different row.
+
+        Given: numpy 1.0 held in the main group,
+        When: The refreshed lock moves that row to the dev group,
+        Then: The lock is rejected.
+        """
+        held = held_lock_rows(_MARKER_LOCK, ["numpy"])
+        lock_path = tmp_path / "poetry.lock"
+        lock_path.write_text(
+            _MARKER_LOCK.replace('groups = ["main"]', 'groups = ["dev"]', 1), encoding="utf-8"
+        )
+        assert _keeps_held_rows(lock_path, held) is False
+
+    def test_an_unchanged_lock_keeps_every_held_row(self, tmp_path: Path) -> None:
+        """The same rows, in any order, pass the check.
+
+        Given: The held numpy rows,
+        When: The refreshed lock holds the same rows and a moved unheld package,
+        Then: The lock is accepted, and only held packages contribute rows.
+        """
+        held = held_lock_rows(_MARKER_LOCK, ["numpy"])
+        assert {row.name for row in held} == {"numpy"}
+        lock_path = tmp_path / "poetry.lock"
+        lock_path.write_text(_MARKER_LOCK.replace('"2.32.0"', '"2.33.0"'), encoding="utf-8")
+        assert _keeps_held_rows(lock_path, held) is True
+
+    def test_malformed_rows_are_skipped(self) -> None:
+        """Rows without a name or version, or from another source, contribute nothing.
+
+        Given: A lock with a nameless row, a sourced row and a non-table value,
+        When: Reading held rows,
+        Then: Nothing is returned, and a non-list package key yields nothing.
+        """
+        lock = (
+            '[[package]]\nversion = "1.0"\n\n'
+            '[[package]]\nname = "local"\nversion = "1.0"\n\n[package.source]\ntype = "directory"\nurl = "x"\n'
+        )
+        assert held_lock_rows(lock, ["local", ""]) == []
+        assert held_lock_rows('package = ["x"]\n', ["x"]) == []
+        assert held_lock_rows('package = "x"\n', ["x"]) == []
