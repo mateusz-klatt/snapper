@@ -5414,6 +5414,7 @@ class _DarkFeed:
         self.client = client
         self.clock = clock
         self.trade_id = 0
+        self.callbacks: list[tuple[str, datetime, datetime, frozenset[datetime]]] = []
         native = MagicMock(spec=KrakenExchangeClient)
         native.get_closed_1m_candles = AsyncMock(side_effect=_dark_native)
         self.worker = KrakenCandleCatchup(
@@ -5422,13 +5423,27 @@ class _DarkFeed:
             CatchupCallbacks(
                 symbols=lambda: list(DARK_SYMBOLS),
                 resolve=publisher._ensure_instrument,
-                committed=publisher._reconcile_catchup_repairs,
+                committed=self.committed,
                 active=lambda: True,
                 tracker=publisher._tracker,
                 insert_missing=publisher._insert_catchup_candle_rows,
                 correct_zero=publisher._correct_catchup_candle_rows,
             ),
         )
+
+    async def committed(
+        self, symbol: str, start: datetime, end: datetime, changed: frozenset[datetime]
+    ) -> None:
+        """Record each successful catchup callback and hand it to the publisher."""
+        self.callbacks.append((symbol, start, end, changed))
+        await self.publisher._reconcile_catchup_repairs(symbol, start, end, changed)
+
+    async def replay_callbacks(self) -> None:
+        """Deliver every recorded catchup callback again, then run due repairs twice."""
+        for symbol, start, end, changed in list(self.callbacks):
+            await self.publisher._reconcile_catchup_repairs(symbol, start, end, changed)
+        await self.publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        await self.publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
 
     def trade(self, symbol: str, at: datetime) -> None:
         """Deliver one raw trade frame of a symbol through the real adapter at its time."""
@@ -5491,7 +5506,10 @@ class _DarkFeed:
 async def _stored(
     repository: SQLAlchemyRepository, symbol: str, timeframe: str
 ) -> list[tuple[str, datetime, int, bool]]:
-    """Return every stored version of a symbol's timeframe as (open, close, trades, current)."""
+    """Return every stored version of a symbol's timeframe as (label, open, trades, current).
+
+    A version counts as current only while it is the open revision and stored complete.
+    """
     async with repository.session() as session:
         rows = (
             await session.execute(
@@ -5506,10 +5524,25 @@ async def _stored(
                 f"{row.open_at:%H:%M}",
                 row.open_at,
                 int(row.trades or 0),
-                row.known_to == KNOWN_TO_MAX,
+                row.known_to == KNOWN_TO_MAX and bool(row.complete),
             )
             for row in rows
         ]
+
+
+async def _stored_ids(repository: SQLAlchemyRepository, symbol: str) -> dict[str, str]:
+    """Return the public ID of each current complete 5m bar of a symbol, by window label."""
+    async with repository.session() as session:
+        rows = (
+            await session.execute(
+                select(Candle)
+                .where(Candle.instrument_public_id == DARK_SYMBOLS[symbol])
+                .where(Candle.timeframe == "5m")
+                .where(Candle.known_to == KNOWN_TO_MAX)
+                .where(Candle.complete.is_(True))
+            )
+        ).scalars()
+        return {f"{row.open_at:%H:%M}": str(row.public_id) for row in rows}
 
 
 def _dark_wire_to_native(symbol: str) -> str:
@@ -5518,7 +5551,10 @@ def _dark_wire_to_native(symbol: str) -> str:
 
 
 def _dark_publisher(
-    repository: SQLAlchemyRepository, announced: list[str], monkeypatch: pytest.MonkeyPatch
+    repository: SQLAlchemyRepository,
+    announced: list[str],
+    frames: dict[str, tuple[bool, str]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> KrakenMarketDataPublisher:
     """Build a full-grid trade-built publisher on real storage that records its 5m frames."""
     publisher, _send = _live_hour_publisher()
@@ -5530,7 +5566,9 @@ def _dark_publisher(
         """Record each 5m frame and forward it to the real publish path."""
         if topic.endswith(".candles.5m"):
             begin = cast(datetime, getattr(message, "open_at"))
-            announced.append(f"{topic.split('.')[2]} {begin:%H:%M}")
+            label = f"{topic.split('.')[2]} {begin:%H:%M}"
+            announced.append(label)
+            frames[label] = (bool(getattr(message, "complete")), str(getattr(message, "public_id")))
         return await original(topic, message)
 
     monkeypatch.setattr(publisher, "_publish_message", spy)
@@ -5565,16 +5603,20 @@ async def test_dark_resubscribe_repairs_each_withheld_window_once_in_real_storag
         builder, publisher, writer and a real SQLite store; ETH-EUR is claimed
         dark at 11:48:30, re-ACKed at 11:52:30 and trades at 11:52:40.
     When: The live path runs to 12:02 while the real catchup commits history at
-        11:54:30, 11:56:30 and 11:57:30, each followed by two repair rounds.
-    Then: ETH-EUR 11:48 to 11:52 never reach storage live, every 5m window of
-        both symbols is stored once from all five minutes, and each is
-        announced exactly once.
+        11:54:30, 11:56:30 and 11:57:30, each followed by two repair rounds, and
+        every successful catchup callback is then delivered again.
+    Then: ETH-EUR 11:48 to 11:52 never reach storage live; BTC-EUR's windows are
+        stored and announced live before any catchup; every 5m window of both
+        symbols is stored once, complete, from all five minutes, and announced
+        exactly once, the repaired ETH-EUR bars as complete with their stored ID;
+        the replayed callbacks announce nothing.
     """
     repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'dark.db'}")
     await repository.create_all()
     for symbol, instrument in DARK_SYMBOLS.items():
         await seed_instrument(repository, instrument, symbol, None)
     announced: list[str] = []
+    frames: dict[str, tuple[bool, str]] = {}
     with (
         freeze_time(_dark_minute(39, 30), real_asyncio=True) as clock,
         patch(
@@ -5590,7 +5632,7 @@ async def test_dark_resubscribe_repairs_each_withheld_window_once_in_real_storag
             _dark_wire_to_native,
         ),
     ):
-        publisher = _dark_publisher(repository, announced, monkeypatch)
+        publisher = _dark_publisher(repository, announced, frames, monkeypatch)
         feed = _DarkFeed(publisher, cast(KrakenExchangeClient, publisher._exchange_client), clock)
         for minute in range(39, 48):
             await feed.minute(minute, tuple(DARK_SYMBOLS))
@@ -5600,11 +5642,30 @@ async def test_dark_resubscribe_repairs_each_withheld_window_once_in_real_storag
             await feed.minute(minute, tuple(DARK_SYMBOLS))
             if minute == 53:
                 withheld_live = [row[0] for row in await _stored(repository, "ETH-EUR", "1m")]
+            if minute == 54:
+                btc_45_live = (
+                    [row[0] for row in await _stored(repository, "BTC-EUR", "5m")],
+                    "BTC-EUR 11:45" in announced,
+                )
+            if minute == 56:
+                btc_50_live = (
+                    [row[0] for row in await _stored(repository, "BTC-EUR", "5m")],
+                    "BTC-EUR 11:50" in announced,
+                )
             if minute in (54, 56, 57):
                 await feed.catch_up(minute)
+        before_replay = list(announced)
+        await feed.replay_callbacks()
         eth = await _stored(repository, "ETH-EUR", "5m")
         btc = await _stored(repository, "BTC-EUR", "5m")
+        eth_ids = await _stored_ids(repository, "ETH-EUR")
     await repository.engine.dispose()
+    assert feed.callbacks
+    assert announced == before_replay
+    assert btc_45_live == (["11:40", "11:45"], True)
+    assert btc_50_live == (["11:40", "11:45", "11:50"], True)
+    for window in ("11:45", "11:50"):
+        assert frames[f"ETH-EUR {window}"] == (True, eth_ids[window])
     assert withheld_live == [f"11:{minute}" for minute in range(40, 48)]
     expected = [(label, 5, True) for label in ("11:40", "11:45", "11:50", "11:55")]
     assert [(label, trades, current) for label, _, trades, current in eth] == expected
