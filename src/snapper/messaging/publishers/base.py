@@ -821,6 +821,9 @@ class _TradeDedupState(Enum):
 class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC):
     """Base service for publishing market data via ZMQ messaging."""
 
+    _pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair]
+    _unprotected_candle_repairs: collections.OrderedDict[_CandleRepairKey, None]
+
     _minute_emitter: MinuteCompletionEmitter | None = None
     """Live-evidence gate that completes the base 1m plane, or None.
 
@@ -894,7 +897,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._initialize_completion_state()
         self._candle_flush_loop_task: asyncio.Task[None] | None = None
         self._candle_repair_loop_task: asyncio.Task[None] | None = None
-        self._pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair] = {}
+        self._pending_candle_repairs, self._unprotected_candle_repairs = (
+            collections.OrderedDict(),
+            collections.OrderedDict(),
+        )
         self._pending_late_candle_drops: dict[_LateCandleDropKey, _PendingLateCandleDrop] = {}
         self._repair_drop_key_by_repair_key: dict[_CandleRepairKey, _LateCandleDropKey] = {}
         self._candle_repair_event: asyncio.Event = asyncio.Event()
@@ -2036,7 +2042,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         for key in voided:
             minutes = _window_minutes(key.window_begin, window_seconds(key.timeframe))
             self._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
-            pending = self._pending_candle_repairs[key]
+            pending = self._pending_candle_repairs.get(key)
+            if pending is None:
+                self._voided_candle_windows.discard(key)
+                continue
             settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
             pending.retry_at = max(pending.retry_at, settles_at)
 
@@ -3720,14 +3729,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 )
             self._candle_repair_event.set()
             return
-        if len(self._pending_candle_repairs) >= _CANDLE_REPAIR_PENDING_MAX:
-            dropped = next(iter(self._pending_candle_repairs))
-            self._drop_pending_candle_repair(dropped)
-            logger.error(
-                f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX}; "
-                f"dropped oldest key symbol={dropped.symbol} "
-                f"timeframe={dropped.timeframe} window={dropped.window_begin.isoformat()}"
-            )
+        if not self._make_room_for_candle_repair(key):
+            return
         self._set_pending_candle_repair(
             key,
             _PendingCandleRepair(
@@ -3761,17 +3764,75 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 self._link_repair_to_late_drop(key, late_key)
             self._candle_repair_event.set()
             return
-        if len(self._pending_candle_repairs) >= _CANDLE_REPAIR_PENDING_MAX:
-            dropped = next(iter(self._pending_candle_repairs))
-            self._drop_pending_candle_repair(dropped)
-            logger.error(
-                f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX}; "
-                f"dropped oldest key symbol={dropped.symbol} "
-                f"timeframe={dropped.timeframe} window={dropped.window_begin.isoformat()}"
-            )
+        if not self._make_room_for_candle_repair(key):
+            return
         self._set_pending_candle_repair(key, _PendingCandleRepair(required_sequence))
         self._link_repair_to_late_drop(key, late_key)
         self._candle_repair_event.set()
+
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Return whether a full repair queue must keep this key over unprotected ones.
+
+        Nothing is protected here. A venue whose strategies read some symbols
+        overrides it, so a burst of repairs for other symbols cannot evict theirs.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            False.
+        """
+        return False
+
+    def _reclassify_candle_repair_protection(self) -> None:
+        """Rebuild the unprotected-key index after the protection rule changed.
+
+        Protection is decided at enqueue, so a key queued before a strategy
+        started reading its symbol would otherwise stay evictable. The rebuild
+        keeps queue order and runs once per roster refresh, not per key.
+        """
+        protected = self._candle_repair_key_protected
+        self._unprotected_candle_repairs = collections.OrderedDict(
+            (key, None) for key in self._pending_candle_repairs if not protected(key)
+        )
+
+    def _make_room_for_candle_repair(self, key: _CandleRepairKey) -> bool:
+        """Free one slot for a new repair key when the queue is full.
+
+        The victim is the oldest unprotected key, read in constant time from an
+        ``OrderedDict`` index of the keys that were unprotected when queued (a
+        plain dict's first key costs a walk over the slots its FIFO churn left
+        behind),
+        so admission stays cheap during a burst. Protection is decided once, at
+        enqueue. When no unprotected key is queued, a protected new key evicts the oldest one, and an
+        unprotected new key is refused instead, so a feed break that voids
+        windows for every symbol can never push out the windows strategies read.
+
+        Args:
+            key: New repair key that needs a slot.
+
+        Returns:
+            True when the key may be queued.
+        """
+        if len(self._pending_candle_repairs) < _CANDLE_REPAIR_PENDING_MAX:
+            return True
+        victim = next(iter(self._unprotected_candle_repairs), None)
+        if victim is None and not self._candle_repair_key_protected(key):
+            logger.error(
+                f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX} with protected keys only; "
+                f"refused key symbol={key.symbol} timeframe={key.timeframe} "
+                f"window={key.window_begin.isoformat()}"
+            )
+            return False
+        dropped = next(iter(self._pending_candle_repairs)) if victim is None else victim
+        self._drop_pending_candle_repair(dropped)
+        logger.error(
+            f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX}; "
+            f"dropped oldest {'protected' if victim is None else 'unprotected'} key "
+            f"symbol={dropped.symbol} timeframe={dropped.timeframe} "
+            f"window={dropped.window_begin.isoformat()}"
+        )
+        return True
 
     def _link_repair_to_late_drop(
         self, key: _CandleRepairKey, late_key: _LateCandleDropKey
@@ -3861,10 +3922,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             None if previous is None else previous.required_sequence, pending.required_sequence
         )
         self._pending_candle_repairs[key] = pending
+        if previous is None and not self._candle_repair_key_protected(key):
+            self._unprotected_candle_repairs[key] = None
 
     def _pop_pending_candle_repair(self, key: _CandleRepairKey) -> _PendingCandleRepair | None:
         """Remove a repair and release its exact input dependency."""
         pending = self._pending_candle_repairs.pop(key, None)
+        self._unprotected_candle_repairs.pop(key, None)
         if pending is not None:
             self._replace_candle_write_sequence_reference(pending.required_sequence, None)
         return pending
@@ -4232,6 +4296,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "and higher-timeframe rows resync on the next correction or manual backfill"
         )
         self._pending_candle_repairs.clear()
+        self._unprotected_candle_repairs.clear()
         self._pending_late_candle_drops.clear()
         self._repair_drop_key_by_repair_key.clear()
         self._committed_candle_write_sequences.clear()
