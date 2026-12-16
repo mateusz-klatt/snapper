@@ -1671,7 +1671,7 @@ class BaseStrategy(ABC):
             replay_window_end=frame_window_end,
         )
 
-        needs_proof = self.exchange != ExchangeEnum.PAPER and signal.strength != 0.0
+        needs_proof = self.exchange != ExchangeEnum.PAPER and signal.strength > 0
         signal_id = signal_envelope.public_id
         if needs_proof and await self._store_signal(signal, signal_envelope) != signal_id:
             raise RuntimeError(

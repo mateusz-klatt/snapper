@@ -17,6 +17,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import ColumnElement
+from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import or_
@@ -143,22 +144,22 @@ def _rank_versions(model: type[Instrument] | type[Symbol]) -> Subquery:
     return select(model, rank.label("version_rank")).subquery()
 
 
-def _ownership_proof(scope: StrategyInventoryScope) -> tuple[ColumnElement[bool], ...]:
+def _ownership_proof(scope: StrategyInventoryScope) -> ColumnElement[bool]:
     """Select what links a trade command to the strategy in the scope.
 
     Args:
         scope: Strategy, wallet and instrument.
 
     Returns:
-        Conditions on the command and on its review or its stored signal. The
+        A condition on the command and on its review or its stored signal. The
         signal must name the instrument of the order itself.
     """
     if scope.strategy_name is None:
-        return (
+        return and_(
             AiReview.public_id == TradeCommand.ai_review_public_id,
             AiReview.strategy_public_id == scope.strategy_public_id,
         )
-    return (
+    return and_(
         TradeCommand.source_surface == "strategy",
         TradeCommand.exchange == scope.exchange,
         TradeCommand.instrument == scope.instrument,
@@ -212,7 +213,7 @@ async def load_open_owned_quantity(
             TradeCommand.client_order_id == Order.client_order_id,
             TradeCommand.wallet_public_id == scope.wallet_public_id,
             TradeCommand.mode == "live",
-            *_ownership_proof(scope),
+            _ownership_proof(scope),
         )
         .correlate(Order)
     )
