@@ -1058,6 +1058,12 @@ fall through to persisted rows because the cache does not serve them.
 
 Fetch orders with optional filtering. Requires `read:orders` permission.
 
+During the rolling upgrade, use `GET /api/orders?order_terms=1` and connect
+to `/api/ws?order_terms=1` to receive `post_only` and `inert_flags`. Without
+this opt-in, history and WebSocket order status frames keep their previous
+fields so that existing strict clients continue to read orders. The option
+does not affect executions, other event types or order submission.
+
 The order fields `leverage`, `post_only` and `reduce_only` record requests.
 For paper orders, `inert_flags` lists the requested terms that the simulator
 ignored. Order status events carry the same fields. A paper order with
@@ -1069,7 +1075,7 @@ such a row cannot establish what the caller originally requested.
 **Request:**
 
 ```http
-GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0
+GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0&order_terms=1
 ```
 
 **Parameters:**
@@ -1078,6 +1084,7 @@ GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0
 | --------- | ---- | -------- | ----------- |
 | `symbol` | string | no | Filter by instrument symbol |
 | `exchange` | string | no | Filter by exchange (`paper`, `kraken`, `kraken_futures`, `walutomat`) |
+| `order_terms` | string | no | Set to `1` for the additional order terms |
 | `limit` | int | no | Number of orders, 1-1000 (default 100) |
 | `offset` | int | no | Number of orders to skip (default 0) |
 | `as_of` | datetime | no | Point-in-time query, UTC (default: current time) |

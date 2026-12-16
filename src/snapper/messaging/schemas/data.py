@@ -459,6 +459,10 @@ class ExecutionData(StrictDataSchema[Literal["execution"]]):
     paired_group_policy: PairedExecutionPolicy | None = None
 
 
+ORDER_TERM_FIELDS = frozenset({"post_only", "inert_flags"})
+"""Additional order fields that strict web clients must opt into during rollout."""
+
+
 class OrderData(StrictDataSchema[Literal["order"]]):
     """Current state of an order.
 
