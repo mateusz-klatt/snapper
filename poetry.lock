@@ -5535,14 +5535,14 @@ files = [
 
 [[package]]
 name = "pyroute2"
-version = "0.9.7"
+version = "0.9.8"
 description = "Python Netlink library"
 optional = false
 python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "pyroute2-0.9.7-py3-none-any.whl", hash = "sha256:01a2a3afe565a6acb0a0d5d8ac86c9682b6564407e3d9589070191ae94b737e8"},
-    {file = "pyroute2-0.9.7.tar.gz", hash = "sha256:a678b098478c46ec51d6bf9a03c3cd2ac0172dffa590e9e8c1eeab633d0c17c6"},
+    {file = "pyroute2-0.9.8-py3-none-any.whl", hash = "sha256:4da73bd27ac317f482571fb5a88efd7ce8d7b5a823b0c7d405147d8d3d347458"},
+    {file = "pyroute2-0.9.8.tar.gz", hash = "sha256:ceaf4a5920a9fa8052195a714013c5920ba7644c43c99c5be665891837c8ce2c"},
 ]
 
 [package.dependencies]
@@ -8284,4 +8284,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "f20d4851c54ab34a7ec3415090af9dd585af0cc21d900722910d3104976a540c"
+content-hash = "681fcf4c56f6a6cef7f73298479da3bf96bb63c371524f8d1fe6dfab3fc98761"
