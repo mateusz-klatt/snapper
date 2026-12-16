@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import ccxt
 import pytest
 
 from snapper.application.trade.trade_service import TradeService
@@ -1849,3 +1850,200 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
     assert base_module._proven_cancelled_fill(replace(base_snap, remaining=float("inf"))) is None
     assert base_module._proven_cancelled_fill(replace(base_snap, remaining=-0.1)) is None
     assert base_module._proven_cancelled_fill(replace(base_snap, remaining=0.5)) is None
+
+
+def _parse_ccxt_kraken_order(raw_payload: dict[str, object]) -> dict[str, object]:
+    """Parse a raw Kraken Spot QueryOrders entry through the pinned CCXT parser offline."""
+    ccxt_client = ccxt.kraken()
+    ccxt_client.set_markets(
+        [
+            {
+                "id": "XBTEUR",
+                "symbol": "BTC/EUR",
+                "base": "BTC",
+                "quote": "EUR",
+                "spot": True,
+                "active": True,
+            }
+        ]
+    )
+    return cast(dict[str, object], ccxt_client.parse_order(raw_payload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_vol_exec", [_ABSENT, None, ""], ids=["absent", "none", "empty"])
+@pytest.mark.parametrize("trades", [[], ["T1"]], ids=["no-trades", "with-trades"])
+@pytest.mark.parametrize("path", ["cancel", "reconcile-canceled", "reconcile-expired"])
+async def test_ccxt_kraken_missing_vol_exec_leaves_terminal_total_none(
+    raw_vol_exec: object, trades: list[str], path: str
+) -> None:
+    """Reject missing or blank raw info.vol_exec through the real CCXT Kraken parser.
+
+    Given: A raw Kraken Spot QueryOrders payload with positive vol="2", optional trade IDs, and
+        absent, null, or empty vol_exec parsed by the pinned CCXT Kraken parser,
+    When: Converted via KrakenExchangeClient._convert_ccxt_order and handled by either REST
+        cancel read-back or Spot disappeared-order reconciliation (canceled or expired),
+    Then: Even when CCXT synthesizes filled=0.0 alongside trade IDs, filled_reported is False
+        and order_terminal records cum_fill_size=None.
+    """
+    executor, order, pending, _, _ = _setup_durable_witness_executor()
+    status_wire = "expired" if path == "reconcile-expired" else "canceled"
+    raw_payload: dict[str, object] = {
+        "id": "ex-1",
+        "status": status_wire,
+        "vol": "2",
+        "opentm": 1700000000.0,
+        "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
+    }
+    if trades:
+        raw_payload["trades"] = trades
+    if raw_vol_exec is not _ABSENT:
+        raw_payload["vol_exec"] = raw_vol_exec
+
+    parsed = _parse_ccxt_kraken_order(raw_payload)
+    if trades:
+        assert parsed["filled"] == 0.0
+        assert parsed["remaining"] == pytest.approx(2.0)
+
+    converter_client = KrakenExchangeClient()
+    snapshot = converter_client._convert_ccxt_order(parsed)
+    assert snapshot.amount == pytest.approx(2.0)
+    assert snapshot.filled == 0.0
+    assert snapshot.filled_reported is False
+    assert base_module._proven_cancelled_fill(snapshot) is None
+
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = AsyncMock()
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    if path == "cancel":
+        cancel = OrderCancelData(
+            public_id="cancel-ccxt-missing-exec",
+            timestamp=datetime.now(UTC),
+            session_id="s1",
+            sequence_id=8,
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=order.instrument,
+            client_order_id=order.client_order_id,
+            exchange_order_id="ex-1",
+        )
+        await executor._handle_cancel_result(cancel, snapshot, ExchangeEnum.KRAKEN)
+    else:
+        assert executor.exchange_client is not None
+        executor.exchange_client.get_order = AsyncMock(return_value=snapshot)
+        await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] is None
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trades", [[], ["T1"]], ids=["no-trades", "with-trades"])
+@pytest.mark.parametrize(
+    ("raw_vol_exec", "expected_fill"),
+    [("0", 0.0), ("0.5", 0.5)],
+    ids=["explicit-zero", "partial-half"],
+)
+@pytest.mark.parametrize("path", ["cancel", "reconcile-canceled"])
+async def test_ccxt_kraken_explicit_vol_exec_proves_terminal_total(
+    trades: list[str], raw_vol_exec: str, expected_fill: float, path: str
+) -> None:
+    """Admit explicit raw info.vol and info.vol_exec through the real CCXT Kraken parser.
+
+    Given: A raw Kraken Spot QueryOrders payload with vol="2" and explicit vol_exec="0" or "0.5"
+        (with or without trade IDs) parsed by the pinned CCXT Kraken parser,
+    When: Converted via KrakenExchangeClient._convert_ccxt_order and finalized via REST cancel
+        read-back or disappeared-order reconciliation with matching booked fills,
+    Then: filled_reported is True and order_terminal records the exact venue-reported cum_fill_size.
+    """
+    executor, order, pending, _, _ = _setup_durable_witness_executor()
+    pending.last_seen_cum_qty = expected_fill
+    pending.last_recorded_cum_qty = expected_fill
+    raw_payload: dict[str, object] = {
+        "id": "ex-1",
+        "status": "canceled",
+        "vol": "2",
+        "vol_exec": raw_vol_exec,
+        "opentm": 1700000000.0,
+        "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
+    }
+    if trades:
+        raw_payload["trades"] = trades
+
+    parsed = _parse_ccxt_kraken_order(raw_payload)
+    converter_client = KrakenExchangeClient()
+    snapshot = converter_client._convert_ccxt_order(parsed)
+    assert snapshot.filled_reported is True
+    assert base_module._proven_cancelled_fill(snapshot) == pytest.approx(expected_fill)
+
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = AsyncMock()
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    if path == "cancel":
+        cancel = OrderCancelData(
+            public_id="cancel-ccxt-explicit-exec",
+            timestamp=datetime.now(UTC),
+            session_id="s1",
+            sequence_id=9,
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=order.instrument,
+            client_order_id=order.client_order_id,
+            exchange_order_id="ex-1",
+        )
+        await executor._handle_cancel_result(cancel, snapshot, ExchangeEnum.KRAKEN)
+    else:
+        assert executor.exchange_client is not None
+        executor.exchange_client.get_order = AsyncMock(return_value=snapshot)
+        await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(expected_fill)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="missing-info"),
+        pytest.param({"info": "not-a-dict"}, id="non-dict-info"),
+        pytest.param({"info": {"vol_exec": "0"}}, id="missing-info-vol"),
+        pytest.param({"info": {"vol": "2", "vol_exec": "   "}}, id="blank-info-vol-exec"),
+        pytest.param({"info": {"vol": "2", "vol_exec": "nan"}}, id="nan-info-vol-exec"),
+        pytest.param({"info": {"vol": "2", "vol_exec": "-0.5"}}, id="negative-info-vol-exec"),
+        pytest.param({"info": {"vol": "2", "vol_exec": True}}, id="bool-info-vol-exec"),
+        pytest.param({"info": {"vol": "3", "vol_exec": "0"}}, id="amount-mismatch"),
+        pytest.param({"info": {"vol": "2", "vol_exec": "0.5"}}, id="filled-mismatch"),
+        pytest.param(
+            {"filled": 0.5, "remaining": 1.0, "info": {"vol": "2", "vol_exec": "0.5"}},
+            id="normalized-sum-mismatch",
+        ),
+    ],
+)
+def test_ccxt_order_missing_info_or_mismatched_raw_quantities_rejected(
+    overrides: dict[str, object],
+) -> None:
+    """Reject CCXT orders lacking raw info provenance or disagreeing with normalized totals.
+
+    Given: A normalized CCXT order dict missing info, carrying invalid info.vol/vol_exec, or
+        disagreeing between raw info and normalized amount/filled/remaining,
+    When: Converted through KrakenExchangeClient._convert_ccxt_order,
+    Then: filled_reported is False and _proven_cancelled_fill returns None.
+    """
+    ccxt_order: dict[str, object] = {
+        "id": "ex-ccxt-guard",
+        "symbol": "BTC/EUR",
+        "side": "buy",
+        "type": "limit",
+        "status": "canceled",
+        "amount": 2.0,
+        "filled": 0.0,
+        "remaining": 2.0,
+        "timestamp": 1700000000000,
+    }
+    ccxt_order.update(overrides)
+    snapshot = KrakenExchangeClient()._convert_ccxt_order(ccxt_order)
+    assert snapshot.filled_reported is False
+    assert base_module._proven_cancelled_fill(snapshot) is None

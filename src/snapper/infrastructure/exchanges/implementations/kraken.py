@@ -611,6 +611,36 @@ def _reported_float(value: float | None) -> float:
     return 0.0 if value is None else value
 
 
+def _ccxt_order_fill_reported(
+    ccxt_order: dict[str, Any],
+    raw_amount: float | None,
+    raw_filled: float | None,
+    raw_remaining: float | None,
+) -> bool:
+    """Return whether a CCXT Kraken order carries raw venue quantity provenance.
+
+    CCXT's ``safe_order`` can synthesize ``filled = 0.0`` and
+    ``remaining = amount`` when Kraken's raw ``QueryOrders`` payload carries
+    trade IDs alongside an absent, null, or blank ``vol_exec``. Require both
+    explicit raw Kraken ``info.vol`` and ``info.vol_exec`` and agreement with
+    the normalized CCXT quantities before treating the fill total as proven.
+    """
+    if raw_amount is None or raw_filled is None or raw_remaining is None:
+        return False
+    info = ccxt_order.get("info")
+    if not isinstance(info, dict):
+        return False
+    info_amount = _mapping_nonneg_finite_float(info, "vol")
+    info_filled = _mapping_nonneg_finite_float(info, "vol_exec")
+    if info_amount is None or info_filled is None:
+        return False
+    return (
+        math.isclose(raw_amount, info_amount)
+        and math.isclose(raw_filled, info_filled)
+        and math.isclose(raw_filled + raw_remaining, raw_amount)
+    )
+
+
 def _mapping_float_value(mapping: dict[str, Any], key: str) -> float:
     """Return a float field value, treating missing or blank values as zero."""
     value = mapping.get(key)
@@ -5105,8 +5135,8 @@ class KrakenExchangeClient(ExchangeClientBase):
                 if ccxt_order.get("fee") and ccxt_order["fee"].get("currency")
                 else None
             ),
-            filled_reported=(
-                raw_amount is not None and raw_filled is not None and raw_remaining is not None
+            filled_reported=_ccxt_order_fill_reported(
+                ccxt_order, raw_amount, raw_filled, raw_remaining
             ),
         )
 
