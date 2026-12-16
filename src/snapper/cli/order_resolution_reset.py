@@ -44,6 +44,7 @@ from snapper.data.models import Control
 from snapper.data.models import User
 from snapper.data.order_locks import begin_serialised
 from snapper.data.order_locks import lock_orders
+from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.order_resolution_store import release_by_owner
@@ -133,6 +134,7 @@ async def _reset(repository: SQLAlchemyRepository, request: _Request) -> JsonObj
     async with repository.session() as session:
         await begin_serialised(session, dialect)
         operator = await _require_operator(session, request)
+        await lock_wallet_fence(session, dialect, request.wallet_id)
         candidates = await _matching_guards(session, request)
         await lock_orders(
             session,

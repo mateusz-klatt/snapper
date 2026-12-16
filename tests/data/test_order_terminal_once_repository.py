@@ -230,7 +230,7 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
         ("order_terminal", "kraken", "paper", False),
         ("order_terminal", "kraken-futures", "live", False),
         ("order_accepted", "kraken", "live", False),
-        ("fill_observed", "kraken-futures", "live", False),
+        ("fill_observed", "kraken_futures", "live", True),
         ("fill_observed", "kraken", "paper", False),
     ],
 )
@@ -241,6 +241,7 @@ async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
     repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
     session = AsyncMock(spec=AsyncSession, add=MagicMock())
     session.execute.return_value.first = MagicMock(return_value=None)
+    session.scalar.return_value = None
 
     @asynccontextmanager
     async def open_session() -> AsyncIterator[AsyncSession]:
@@ -274,9 +275,29 @@ async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
         wallet_index = wallet_locks[0]
         assert session.execute.await_args_list[wallet_index].args[1] == {"wid": _WALLET}
         assert [call[0] for call in calls.mock_calls].index("add") > wallet_index
-    if event_type == "order_terminal":
+    if event_type == "order_terminal" or (event_type == "fill_observed" and mode == "live"):
         assert sql[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
         assert "hashtextextended(:name, 0)" in sql[1 + int(fenced)]
+
+
+async def test_live_fill_without_client_id_still_fences_kraken_inventory() -> None:
+    """Preserve wallet serialization for fills without an order identity.
+
+    Given: a live Kraken observation with a wallet but no client order ID,
+    When: the writer cannot choose an order lock,
+    Then: it still takes the original wallet fence before the insert.
+    """
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    session = AsyncMock(spec=AsyncSession, add=MagicMock())
+    row = _event(event_type="fill_observed", client_order_id=None)
+    with patch.object(
+        SQLAlchemyRepository, "dialect_name", new_callable=PropertyMock, return_value="postgresql"
+    ):
+        await repository._stage_venue_event(session, row, caller_fenced=False)
+    session.execute.assert_awaited_once()
+    assert "execution_fence" in str(session.execute.await_args.args[0])
+    session.scalar.assert_not_awaited()
+    session.add.assert_called_once()
 
 
 @pytest.mark.asyncio

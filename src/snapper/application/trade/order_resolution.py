@@ -273,9 +273,10 @@ class OrderResolutionGuard:
             True when the guard was reopened.
         """
         reopened = await self._store.reopen_after_late_fill(key, self._clock())
+        if reopened is not None or self._lookup(key) is None:
+            await self.refresh()
         if reopened is None:
             return False
-        await self.refresh()
         logger.warning(
             "Fill for {} arrived after its guard was released; the guard reopened as "
             "generation {} and new exposure is refused until proof",

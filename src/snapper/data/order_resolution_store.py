@@ -39,7 +39,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import OrderResolutionFact
@@ -969,6 +971,47 @@ async def _open_generation(
     return key, {}
 
 
+async def reopen_released_guard(
+    session: AsyncSession, key: GuardKey, now: datetime, *, check_replay: bool
+) -> GuardKey | None:
+    """Reopen under the caller's wallet fence and order lock before either can be released.
+
+    The writer has already flushed the source event. Replay must agree with the
+    booked identities, scope, economics and totals. A later coordinator frame
+    has already passed its own dedupe check and may lack durable source evidence.
+
+    Args:
+        session: Locked transaction containing the fill or its coordinator fallback.
+        key: Order identity, independent of the last known generation.
+        now: Time the fill was observed.
+        check_replay: Verify a flushed event against existing booked executions.
+
+    Returns:
+        The new generation, or None when no transition is required.
+    """
+    guard = await _latest_guard(session, key.wallet_public_id, key.exchange, key.client_order_id)
+    if guard is None or RELEASED not in await _guard_facts(session, _key(guard)):
+        return None
+    if check_replay:
+        evidence = await read_venue_evidence(session, _key(guard))
+        booked, valid = await _booked_summary(session, key, evidence.executions)
+        if not evidence.conflicting and valid and quantities_match(booked, evidence.venue_cum):
+            return None
+    reopened, _ = await _open_generation(session, guard, now)
+    if key.exchange == ExchangeEnum.KRAKEN:
+        session.add(
+            LiveWalletObservation(
+                wallet_id=key.wallet_public_id,
+                observed_at=now,
+                account_id=None,
+                evidence=None,
+                spent=False,
+            )
+        )
+        await session.flush()
+    return reopened
+
+
 async def _hold_open_generation(
     session: AsyncSession,
     guard: OrderResolutionGuard,
@@ -1253,13 +1296,7 @@ class OrderResolutionStore:
         """
         async with self._repository.session() as session:
             await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
-            guard = await _latest_guard(
-                session, key.wallet_public_id, key.exchange, key.client_order_id
-            )
-            if guard is None or RELEASED not in await _guard_facts(session, _key(guard)):
-                await session.commit()
-                return None
-            reopened, _ = await _open_generation(session, guard, now)
+            reopened = await reopen_released_guard(session, key, now, check_replay=False)
             await session.commit()
             return reopened
 

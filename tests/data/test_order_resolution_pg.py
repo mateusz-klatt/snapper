@@ -15,14 +15,17 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data import repository as repository_module
 from snapper.data.models import OrderBookedFill
+from snapper.data.models import OrderResolutionFact
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.order_locks import begin_order_transaction
+from snapper.data.order_locks import lock_orders
 from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -40,6 +43,7 @@ from tests.helpers.order_resolution import add_event
 from tests.helpers.order_resolution import booked_row
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import guard_row
+from tests.helpers.order_resolution import key
 
 _PARK_SECONDS: Final = 0.5
 _WAIT_SECONDS: Final = 10.0
@@ -219,6 +223,132 @@ async def test_pg_late_fill_reopen_waits_for_the_wallet_fence(
     reopened = await _waits_while_held(pg_repository, fence=True, cids=[], writer=writer)
 
     assert reopened == GuardKey(WALLET, "kraken", "cid-1", 1)
+
+
+def _late_fill_row() -> VenueEventInsertRow:
+    """Build new execution evidence for the same live order as the zero terminal."""
+    later = NOW + timedelta(seconds=1)
+    return {
+        **_terminal_row(WALLET),
+        "event_type": "fill_observed",
+        "status": "partial",
+        "side": "buy",
+        "exec_id": "late-1",
+        "fill_size": 0.25,
+        "cum_fill_size": 0.25,
+        "fill_price": 100.0,
+        "received_at": later,
+        "timestamp": later,
+    }
+
+
+async def _wait_for_writers(holder: AsyncSession, expected: int) -> None:
+    """Observe the competing writers queued on the holder's advisory lock.
+
+    The holder takes just one lock. Wait for PostgreSQL to confirm each arrival
+    before starting the next writer, so scheduling cannot reverse the two writes.
+    """
+    query = text(
+        "SELECT count(*) FROM pg_locks AS held JOIN pg_locks AS waiting "
+        "USING (locktype, database, classid, objid, objsubid) "
+        "WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory' "
+        "AND held.granted AND NOT waiting.granted"
+    )
+    while await holder.scalar(query) != expected:
+        await asyncio.sleep(0.01)
+
+
+async def _assert_atomic_reopen(
+    repository: SQLAlchemyRepository, event_id: int, release_kind: str
+) -> None:
+    """Check that the original release survives and one transaction wrote both new rows."""
+    store = OrderResolutionStore(repository)
+    assert [guard.key for guard in await store.list_open()] == [key(generation=1)]
+    async with repository.session() as session:
+        releases = await session.execute(
+            select(OrderResolutionFact.generation, OrderResolutionFact.kind).where(
+                OrderResolutionFact.fact == "released"
+            )
+        )
+        assert releases.all() == [(0, release_kind)]
+        assert await session.scalar(
+            text(
+                "SELECT (SELECT xmin FROM venue_events WHERE id = :event_id "
+                "AND event_type = 'fill_observed' AND exec_id = 'late-1') "
+                "= (SELECT xmin FROM order_resolution_guards WHERE generation = 1)"
+            ),
+            {"event_id": event_id},
+        )
+
+
+async def test_pg_fill_before_proof_prevents_stale_release(
+    pg_repository: SQLAlchemyRepository,
+) -> None:
+    """A proof queued behind a fill must read the new evidence after its lock wait.
+
+    Given: an open guard and a canceled terminal reporting zero executed,
+    When: a new unbooked fill and then proof queue behind the same order lock,
+    Then: proof sees the fill and generation zero remains open without a release.
+    """
+    store = OrderResolutionStore(pg_repository)
+    await store.open_guard(guard_row())
+    assert await pg_repository.insert_order_terminal_once(_terminal_row(WALLET))
+    async with asyncio.timeout(_WAIT_SECONDS), pg_repository.session() as holder:
+        await begin_order_transaction(holder, "postgresql", WALLET, ["cid-1"])
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(pg_repository.insert_venue_event(_late_fill_row()))
+            await _wait_for_writers(holder, 1)
+            proof = tasks.create_task(store.prove_and_release(key(), NOW + timedelta(seconds=2)))
+            await _wait_for_writers(holder, 2)
+            await holder.commit()
+    assert not proof.result().released
+    assert proof.result().venue_cum == 0.25
+    assert [guard.key for guard in await store.list_open()] == [key()]
+
+
+async def test_pg_fill_after_proof_reopens_in_same_transaction(
+    pg_repository: SQLAlchemyRepository,
+) -> None:
+    """Proof may commit first, but the waiting fill must reopen the released guard.
+
+    Given: the same open guard and zero terminal,
+    When: proof queues first and the live fill writer queues second,
+    Then: proof releases generation zero and the fill commits with generation one.
+    """
+    store = OrderResolutionStore(pg_repository)
+    await store.open_guard(guard_row())
+    assert await pg_repository.insert_order_terminal_once(_terminal_row(WALLET))
+    async with asyncio.timeout(_WAIT_SECONDS), pg_repository.session() as holder:
+        await begin_order_transaction(holder, "postgresql", WALLET, ["cid-1"])
+        async with asyncio.TaskGroup() as tasks:
+            proof = tasks.create_task(store.prove_and_release(key(), NOW))
+            await _wait_for_writers(holder, 1)
+            fill = tasks.create_task(pg_repository.insert_venue_event(_late_fill_row()))
+            await _wait_for_writers(holder, 2)
+            await holder.commit()
+    assert proof.result().outcome == "released"
+    await _assert_atomic_reopen(pg_repository, fill.result(), "proof")
+
+
+async def test_pg_fill_after_owner_reset_reopens_in_same_transaction(
+    pg_repository: SQLAlchemyRepository,
+) -> None:
+    """A fill waiting on the wallet fence must respect a committed owner reset.
+
+    Given: an open guard and an owner holding just the wallet fence,
+    When: the live fill waits and the owner locks the order and releases the guard,
+    Then: the owner audit survives and the fill commits with generation one.
+    """
+    await OrderResolutionStore(pg_repository).open_guard(guard_row())
+    async with asyncio.timeout(_WAIT_SECONDS), pg_repository.session() as owner:
+        await begin_order_transaction(owner, "postgresql", WALLET, [], fence=True)
+        async with asyncio.TaskGroup() as tasks:
+            fill = tasks.create_task(pg_repository.insert_venue_event(_late_fill_row()))
+            await _wait_for_writers(owner, 1)
+            await lock_orders(owner, "postgresql", WALLET, ["cid-1"])
+            await release_by_owner(owner, await list_open_guards(owner), ("op", "reviewed"), NOW)
+            await owner.commit()
+    await _assert_atomic_reopen(pg_repository, fill.result(), "owner_reset")
 
 
 @pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
