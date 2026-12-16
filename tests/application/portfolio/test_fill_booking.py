@@ -1,6 +1,7 @@
 """Tests for caller-side position quantity booking rules."""
 
 import pytest
+from loguru import logger
 
 from snapper.application.portfolio.fill_booking import FillBooking
 from snapper.application.portfolio.fill_booking import FillBookingInput
@@ -8,6 +9,7 @@ from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import native_quote_asset
+from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 
@@ -258,7 +260,14 @@ def test_resolve_fill_booking_quote_base_and_third_currency_fees() -> None:
     third_booking = resolve_fill_booking(
         FillBookingInput("BTC-EUR", "kraken", "buy", 1.0, 100.0, 100.0, "KFEE")
     )
-    assert third_booking == FillBooking(signed_quantity=1.0, cash_fee=0.0, realized_fee=0.0)
+    assert third_booking == FillBooking(
+        signed_quantity=1.0,
+        cash_fee=0.0,
+        realized_fee=0.0,
+        fee_unpriced=True,
+        unpriced_fee_amount=100.0,
+        unpriced_fee_asset="KFEE",
+    )
 
 
 @pytest.mark.parametrize(
@@ -280,10 +289,123 @@ def test_resolve_fill_booking_base_fee_non_positive_or_overflow_price_fails_clos
 
     Given: A spot base-fee fill with zero, negative, non-finite, or overflowing quote product,
     When: resolve_fill_booking computes the realized fee in quote currency,
-    Then: realized_fee falls back to zero instead of poisoning realized PnL.
+    Then: realized_fee falls back to zero and fee_unpriced is flagged for operator visibility.
     """
     booking = resolve_fill_booking(
         FillBookingInput("BTC-EUR", "kraken", "buy", fill_size, fill_price, fee, "BTC")
     )
     assert booking.cash_fee == pytest.approx(0.0)
     assert booking.realized_fee == pytest.approx(0.0)
+    assert booking.fee_unpriced is True
+    assert booking.unpriced_fee_amount == pytest.approx(fee)
+    assert booking.unpriced_fee_asset == "BTC"
+
+
+@pytest.mark.parametrize("fee_asset", ["", None, "USD", "EUR", "BTC"])
+def test_resolve_fill_booking_exact_zero_fee_is_not_unpriced(fee_asset: str | None) -> None:
+    """Exact zero fees never raise an unpriced-fee warning marker.
+
+    Given: A BTC-EUR fill with an exact zero fee and any reported fee asset,
+    When: resolve_fill_booking resolves the fill,
+    Then: cash_fee and realized_fee are zero and fee_unpriced stays False.
+    """
+    booking = resolve_fill_booking(
+        FillBookingInput("BTC-EUR", "kraken", "buy", 1.0, 100.0, 0.0, fee_asset)
+    )
+    assert booking == FillBooking(signed_quantity=1.0, cash_fee=0.0, realized_fee=0.0)
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset", "expected_asset"),
+    [
+        (0.70, "USD", "USD"),
+        (-0.44, "USD", "USD"),
+        (0.50, "", ""),
+        (0.50, None, ""),
+        (float("nan"), "EUR", "EUR"),
+        (float("inf"), "EUR", "EUR"),
+    ],
+)
+def test_resolve_fill_booking_marks_non_quote_or_non_finite_fees_unpriced(
+    fee: float,
+    fee_asset: str | None,
+    expected_asset: str,
+) -> None:
+    """Unpriced third-currency, missing-asset, or non-finite fees stay visibly flagged.
+
+    Given: A BTC-EUR fill with a USD, missing-asset, or non-finite fee,
+    When: resolve_fill_booking resolves the fill,
+    Then: cash_fee and realized_fee are 0.0 and fee_unpriced carries the raw fee metadata.
+    """
+    booking = resolve_fill_booking(
+        FillBookingInput("BTC-EUR", "kraken", "buy", 1.0, 100.0, fee, fee_asset)
+    )
+    assert booking.cash_fee == pytest.approx(0.0)
+    assert booking.realized_fee == pytest.approx(0.0)
+    assert booking.fee_unpriced is True
+    assert booking.unpriced_fee_asset == expected_asset
+
+
+def test_record_unpriced_fee_logs_warning_and_accumulates_finite_amounts() -> None:
+    """Unpriced fees emit a warning with instrument, asset, and amount and accumulate safely.
+
+    Given: Priced, finite-unpriced, empty-asset-unpriced, and non-finite-unpriced bookings,
+    When: record_unpriced_fee processes each booking,
+    Then: Priced bookings stay silent while unpriced bookings warn and accumulate only finite values.
+    """
+    messages: list[str] = []
+    sink_id = logger.add(lambda msg: messages.append(str(msg)), level="WARNING")
+    accumulator: dict[str, float] = {}
+    try:
+        assert not record_unpriced_fee(
+            "BTC-EUR",
+            FillBooking(signed_quantity=1.0, cash_fee=0.8, realized_fee=0.8),
+            accumulator,
+        )
+        assert accumulator == {}
+        assert messages == []
+
+        assert record_unpriced_fee(
+            "BTC-EUR",
+            FillBooking(
+                signed_quantity=1.0,
+                cash_fee=0.0,
+                realized_fee=0.0,
+                fee_unpriced=True,
+                unpriced_fee_amount=0.7,
+                unpriced_fee_asset="USD",
+            ),
+            accumulator,
+        )
+        assert record_unpriced_fee(
+            "BTC-EUR",
+            FillBooking(
+                signed_quantity=1.0,
+                cash_fee=0.0,
+                realized_fee=0.0,
+                fee_unpriced=True,
+                unpriced_fee_amount=0.3,
+                unpriced_fee_asset="",
+            ),
+            accumulator,
+        )
+        assert record_unpriced_fee(
+            "BTC-EUR",
+            FillBooking(
+                signed_quantity=1.0,
+                cash_fee=0.0,
+                realized_fee=0.0,
+                fee_unpriced=True,
+                unpriced_fee_amount=float("nan"),
+                unpriced_fee_asset="USD",
+            ),
+            accumulator,
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert accumulator == {"USD": pytest.approx(0.7), "UNKNOWN": pytest.approx(0.3)}
+    assert len(messages) == 3
+    assert "BTC-EUR" in messages[0] and "USD" in messages[0] and "0.7" in messages[0]
+    assert "BTC-EUR" in messages[1] and "0.3" in messages[1]
+    assert "BTC-EUR" in messages[2] and "nan" in messages[2]

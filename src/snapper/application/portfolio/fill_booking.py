@@ -11,6 +11,8 @@ import math
 from dataclasses import dataclass
 from decimal import Decimal
 
+from loguru import logger
+
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -46,7 +48,7 @@ class FillBookingInput:
 
 @dataclass(frozen=True)
 class FillBooking:
-    """Resolved position, cash-fee, and realized-fee effects of one fill.
+    """Resolved position, cash-fee, realized-fee, and unpriced-fee effects of one fill.
 
     Attributes:
         signed_quantity: Signed inventory or contract delta booked to the
@@ -57,11 +59,20 @@ class FillBooking:
             ``cash_fee`` for quote-denominated fees, ``fee * fill_price`` when
             a spot base-asset fee reduced booked inventory, and ``0.0`` when
             denominated in an unpriced third currency or non-quote collateral.
+        fee_unpriced: True when the fill carried a non-zero or non-finite fee
+            that could not be booked in either the base or quote asset.
+        unpriced_fee_amount: Raw reported fee quantity when ``fee_unpriced``
+            is True, otherwise ``0.0``.
+        unpriced_fee_asset: Reported fee asset when ``fee_unpriced`` is True,
+            otherwise an empty string.
     """
 
     signed_quantity: float
     cash_fee: float
     realized_fee: float
+    fee_unpriced: bool = False
+    unpriced_fee_amount: float = 0.0
+    unpriced_fee_asset: str = ""
 
 
 def linear_contract_size(
@@ -275,6 +286,49 @@ def cash_fee(
     return 0.0
 
 
+def _fee_requires_booking(fee: float) -> bool:
+    """Return whether a reported fill fee is non-zero or non-finite.
+
+    Args:
+        fee: Raw fee quantity reported by the venue.
+
+    Returns:
+        True when the fee is non-finite or non-zero, False for an exact zero
+        fee.
+    """
+    return not math.isfinite(fee) or fee != 0.0
+
+
+def record_unpriced_fee(
+    instrument: str,
+    booking: FillBooking,
+    unpriced_fees: dict[str, float],
+) -> bool:
+    """Log an unpriced fill fee and accumulate it on the position map.
+
+    Args:
+        instrument: Canonical native instrument symbol of the fill.
+        booking: Resolved fill booking from :func:`resolve_fill_booking`.
+        unpriced_fees: Mutable per-position accumulator keyed by fee asset.
+
+    Returns:
+        True when ``booking`` carried an unpriced fee, False otherwise.
+    """
+    if not booking.fee_unpriced:
+        return False
+    asset_key = booking.unpriced_fee_asset or "UNKNOWN"
+    if math.isfinite(booking.unpriced_fee_amount):
+        unpriced_fees[asset_key] = unpriced_fees.get(asset_key, 0.0) + booking.unpriced_fee_amount
+    logger.warning(
+        "Unpriced fill fee on {}: amount={} fee_asset={!r}; "
+        "position fee accounting marked incomplete",
+        instrument,
+        booking.unpriced_fee_amount,
+        booking.unpriced_fee_asset,
+    )
+    return True
+
+
 def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
     """Resolve signed position delta, quote cash fee, and realized fee together.
 
@@ -282,19 +336,22 @@ def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
     consistent for every fill:
 
     - Spot base-asset fees that reduce booked base inventory charge ``0.0`` to
-      quote cash and realize ``fee * fill_price`` in quote realized P&L.
+      quote cash and realize ``fee * fill_price`` in quote realized P&L (or
+      flag ``fee_unpriced=True`` when the quote valuation cannot be computed).
     - Quote-asset fees leave booked quantity gross and charge ``fee`` to both
       quote cash and quote realized P&L.
     - Third-currency, missing-asset, non-finite, or non-quote collateral fees
       charge ``0.0`` to both quote cash and quote realized P&L so foreign units
-      are never mixed 1:1 with quote currency.
+      are never mixed 1:1 with quote currency, and set ``fee_unpriced=True``
+      so callers log and mark the position's fee accounting incomplete instead
+      of silently treating the charge as zero.
 
     Args:
         fill: Normalized fill inputs for booking resolution.
 
     Returns:
         A :class:`FillBooking` carrying the resolved signed quantity delta,
-        quote cash fee, and quote realized fee.
+        quote cash fee, quote realized fee, and unpriced-fee metadata.
     """
     base_asset = native_base_asset(fill.instrument)
     quantity_unit = resolve_position_quantity_unit(fill.exchange)
@@ -309,20 +366,39 @@ def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
     if _base_fee_reduces_quantity(
         fill.fill_size, fill.fee, fill.fee_asset, base_asset, quantity_unit
     ):
+        realized = _base_fee_in_quote(fill.fill_price, fill.fee)
+        if _fee_requires_booking(fill.fee) and realized == 0.0:
+            return FillBooking(
+                signed_quantity=signed_qty,
+                cash_fee=0.0,
+                realized_fee=0.0,
+                fee_unpriced=True,
+                unpriced_fee_amount=fill.fee,
+                unpriced_fee_asset=fill.fee_asset or "",
+            )
         return FillBooking(
             signed_quantity=signed_qty,
             cash_fee=0.0,
-            realized_fee=_base_fee_in_quote(fill.fill_price, fill.fee),
+            realized_fee=realized,
         )
-    charged_cash = cash_fee(
-        fill.fill_size,
-        fill.fee,
-        fill.fee_asset,
-        fill.instrument,
-        quantity_unit,
-    )
+    quote_asset = native_quote_asset(fill.instrument)
+    if _quote_fee_applies_to_cash(fill.fee, fill.fee_asset, quote_asset):
+        return FillBooking(
+            signed_quantity=signed_qty,
+            cash_fee=fill.fee,
+            realized_fee=fill.fee,
+        )
+    if _fee_requires_booking(fill.fee):
+        return FillBooking(
+            signed_quantity=signed_qty,
+            cash_fee=0.0,
+            realized_fee=0.0,
+            fee_unpriced=True,
+            unpriced_fee_amount=fill.fee,
+            unpriced_fee_asset=fill.fee_asset or "",
+        )
     return FillBooking(
         signed_quantity=signed_qty,
-        cash_fee=charged_cash,
-        realized_fee=charged_cash,
+        cash_fee=0.0,
+        realized_fee=0.0,
     )

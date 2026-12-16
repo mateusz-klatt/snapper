@@ -18,6 +18,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import NotRequired
 from typing import TypedDict
 
 from loguru import logger
@@ -26,6 +27,7 @@ from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
@@ -68,6 +70,8 @@ class PositionProjection:
     entry_price: float | None = None
     realized_pnl: float = 0.0
     position_opened_at: datetime | None = None
+    fee_accounting_incomplete: bool = False
+    unpriced_fees: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -129,6 +133,8 @@ class FillProjection(TypedDict):
     turnover: float
     seen_exec_ids: OrderedDict[str, None]
     last_venue_event_id: int
+    fee_accounting_incomplete: NotRequired[bool]
+    unpriced_fees: NotRequired[dict[str, float]]
 
 
 class TradeService:
@@ -408,6 +414,8 @@ class TradeService:
             "turnover": temp.turnover,
             "seen_exec_ids": temp.seen_exec_ids,
             "last_venue_event_id": temp.last_venue_event_id,
+            "fee_accounting_incomplete": temp.position.fee_accounting_incomplete,
+            "unpriced_fees": dict(temp.position.unpriced_fees),
         }
 
     def overlay_fill_state(self, shard_key: str, projection: FillProjection) -> None:
@@ -434,6 +442,10 @@ class TradeService:
         shard.turnover = projection["turnover"]
         shard.seen_exec_ids = projection["seen_exec_ids"]
         shard.last_venue_event_id = projection["last_venue_event_id"]
+        shard.position.fee_accounting_incomplete = projection.get(
+            "fee_accounting_incomplete", False
+        )
+        shard.position.unpriced_fees = dict(projection.get("unpriced_fees", {}))
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
         """Update command state on venue acceptance."""
@@ -496,6 +508,8 @@ class TradeService:
                 multiplier,
             )
             shard.position.realized_pnl -= booking.realized_fee
+            if record_unpriced_fee(event["instrument"], booking, shard.position.unpriced_fees):
+                shard.position.fee_accounting_incomplete = True
             self._update_cash(
                 shard,
                 side_lower,

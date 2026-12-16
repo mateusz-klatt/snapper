@@ -5,9 +5,11 @@ It maintains cash balances, position states, and calculates realized PnL.
 """
 
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Final
 
 from snapper.application.portfolio.fill_booking import FillBooking
+from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.core.types import TradeSideEnum
 
 EPSILON_MICRO: Final[float] = 1e-6
@@ -30,11 +32,18 @@ class PositionStateModel:
         quantity: Current position size (positive = long, negative = short).
         average_price: Volume-weighted average entry price.
         realized_pnl: Total realized profit/loss from closed trades.
+        fee_accounting_incomplete: True when at least one fill carried an
+            unpriced non-quote/non-base fee that could not be deducted in quote
+            currency.
+        unpriced_fees: Cumulative unpriced fee amounts keyed by reported asset
+            (or ``"UNKNOWN"`` when the fee asset was empty).
     """
 
     quantity: float = 0.0
     average_price: float = 0.0
     realized_pnl: float = 0.0
+    fee_accounting_incomplete: bool = False
+    unpriced_fees: dict[str, float] = field(default_factory=dict)
 
 
 class PortfolioTracker:
@@ -184,6 +193,8 @@ class PortfolioTracker:
             signed_delta = booking.signed_quantity
             charged_fee = booking.cash_fee
             realized_fee = booking.realized_fee
+            if record_unpriced_fee(instrument, booking, pos.unpriced_fees):
+                pos.fee_accounting_incomplete = True
         else:
             signed_delta = size if side == TradeSideEnum.BUY else -size
             charged_fee = fee

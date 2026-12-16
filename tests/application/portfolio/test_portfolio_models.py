@@ -508,3 +508,44 @@ class TestAccrueFunding:
         tracker = PortfolioTracker(cash=1e-7)
         tracker.accrue_funding("BTC-USD", 0.0)
         assert tracker.cash == pytest.approx(1e-6)
+
+
+def test_update_fill_marks_position_incomplete_on_unpriced_booking() -> None:
+    """PortfolioTracker flags unpriced non-quote fees without subtracting them 1:1.
+
+    Given: A PortfolioTracker receiving a priced quote booking and an unpriced USD booking on BTC-EUR,
+    When: update_fill applies both bookings,
+    Then: Only the unpriced booking marks fee_accounting_incomplete and records the USD amount.
+    """
+    tracker = PortfolioTracker(cash=10_000.0)
+    tracker.update_fill(
+        "BTC-EUR",
+        "buy",
+        size=1.0,
+        price=100.0,
+        fee=0.80,
+        booking=FillBooking(signed_quantity=1.0, cash_fee=0.80, realized_fee=0.80),
+    )
+    pos = tracker.positions["BTC-EUR"]
+    assert pos.fee_accounting_incomplete is False
+    assert pos.unpriced_fees == {}
+
+    tracker.update_fill(
+        "BTC-EUR",
+        "sell",
+        size=1.0,
+        price=101.0,
+        fee=0.70,
+        booking=FillBooking(
+            signed_quantity=-1.0,
+            cash_fee=0.0,
+            realized_fee=0.0,
+            fee_unpriced=True,
+            unpriced_fee_amount=0.70,
+            unpriced_fee_asset="USD",
+        ),
+    )
+    assert pos.fee_accounting_incomplete is True
+    assert pos.unpriced_fees == {"USD": pytest.approx(0.70)}
+    assert pos.realized_pnl == pytest.approx(0.20)
+    assert tracker.cash == pytest.approx(10_000.20)
