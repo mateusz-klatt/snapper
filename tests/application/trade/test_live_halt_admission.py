@@ -21,6 +21,7 @@ from snapper.application.trade.live_halt_admission import require_fenced_live_ha
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_admission import wallet_limit_price
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
@@ -29,11 +30,14 @@ from snapper.core.live_halt_risk import PositionProduct
 from snapper.core.live_halt_risk import ReductionEvidence
 from snapper.core.live_halt_risk import reduction_verdict
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.data.live_halt_store import LiveHaltEvidenceError
 from snapper.data.live_halt_store import live_position_quantity
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Position
+from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
@@ -262,7 +266,7 @@ async def test_filled_sibling_blocks_before_and_after_fill_booking(
     await seed_position(halt_repo, 2)
     sibling = halt_order("sibling", status="filled")
     await add_rows(halt_repo, sibling)
-    await _reserve_sibling(halt_repo, "sibling")
+    await _reserve_sibling(halt_repo, sibling)
     await stop(halt_repo)
     assert await _refusal(halt_repo, replace(_SELL, quantity=2)) == LIVE_HALT_REDUCTION_UNPROVEN
     fill = halt_event("sibling", side="sell", size=0.5)
@@ -274,12 +278,24 @@ async def test_filled_sibling_blocks_before_and_after_fill_booking(
     assert await _refusal(halt_repo, replace(_SELL, quantity=0.481)) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
-async def _reserve_sibling(repository: SQLAlchemyRepository, client_id: str) -> None:
-    """Leave a wallet reservation open for a stored sibling command."""
+async def _reserve_sibling(repository: SQLAlchemyRepository, sibling: TradeCommand) -> None:
+    """Leave an open wallet reservation for the sibling's exact executable terms."""
+    terms = WalletOrderTerms(
+        sibling.instrument,
+        sibling.side,
+        sibling.order_type,
+        wallet_decimal(sibling.quantity),
+        wallet_limit_price(sibling.order_type, sibling.price),
+        sibling.leverage,
+        sibling.reduce_only,
+    )
     async with repository.session() as session:
         session.add(
             LiveWalletReservation(
-                wallet_id=HALT_WALLET, client_id=client_id, intent={}, upper_eur="1"
+                wallet_id=sibling.wallet_public_id,
+                client_id=sibling.client_order_id,
+                intent=terms.document(),
+                upper_eur="1",
             )
         )
         await session.commit()
@@ -295,10 +311,11 @@ async def test_refused_sibling_without_venue_evidence_claims_nothing(
     Then: It passes while the sibling has no active reservation.
     """
     await seed_position(halt_repo, 1)
-    await add_rows(halt_repo, halt_order("sibling", status="rejected", age=timedelta(seconds=1)))
+    sibling = halt_order("sibling", status="rejected", age=timedelta(seconds=1))
+    await add_rows(halt_repo, sibling)
     await stop(halt_repo)
     assert await _refusal(halt_repo, _SELL) is None
-    await _reserve_sibling(halt_repo, "sibling")
+    await _reserve_sibling(halt_repo, sibling)
     assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
@@ -422,9 +439,10 @@ async def test_pending_sale_claims_only_its_gross_size(
     await seed_position(halt_repo, 2)
     await seed_cap_reduction_exemption(halt_repo, "true")
     await stop(halt_repo)
-    await add_rows(halt_repo, halt_order("pending", status=status, quantity=0.5))
+    sibling = halt_order("pending", status=status, quantity=0.5)
+    await add_rows(halt_repo, sibling)
     if status == "cancelled":
-        await _reserve_sibling(halt_repo, "pending")
+        await _reserve_sibling(halt_repo, sibling)
     close = replace(_SELL, quantity=1.5)
     refusal = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
     assert await _refusal(halt_repo, close) is None
@@ -444,14 +462,15 @@ async def test_filled_sibling_crossed_watermark(halt_repo: SQLAlchemyRepository)
     """
     await seed_position(halt_repo, 1)
     later = halt_event("later", size=1)
+    missing = halt_order("missing", status="filled")
     await add_rows(
         halt_repo,
-        halt_order("missing", status="filled"),
+        missing,
         halt_event("missing", side="sell", event_type="order_terminal", total=1),
         halt_order("later", status="filled", side="buy"),
         later,
     )
-    await _reserve_sibling(halt_repo, "missing")
+    await _reserve_sibling(halt_repo, missing)
     assert await _book_fills(halt_repo, later.shard_key) == 2
     await stop(halt_repo)
     assert await _refusal(halt_repo, replace(_SELL, quantity=2)) == LIVE_HALT_REDUCTION_UNPROVEN
@@ -560,8 +579,9 @@ async def test_redelivered_fill_counts_once(halt_repo: SQLAlchemyRepository, sta
     await seed_position(halt_repo, 2)
     first, again = (halt_event("sibling", side="sell", size=0.5) for _ in range(2))
     first.exec_id = again.exec_id = "E1"
-    await add_rows(halt_repo, halt_order("sibling", status=status), first, again)
-    await _reserve_sibling(halt_repo, "sibling")
+    sibling = halt_order("sibling", status=status)
+    await add_rows(halt_repo, sibling, first, again)
+    await _reserve_sibling(halt_repo, sibling)
     assert await _book_fills(halt_repo, first.shard_key) == pytest.approx(1.5)
     await _project(halt_repo, 1.5, again.id)
     await stop(halt_repo)
@@ -580,7 +600,7 @@ async def test_unknown_terminal_total_never_expires(halt_repo: SQLAlchemyReposit
     terminal = halt_event("sibling", side="sell", event_type="order_terminal")
     sibling = halt_order("sibling", status="cancelled", age=timedelta(days=2))
     await add_rows(halt_repo, sibling, terminal)
-    await _reserve_sibling(halt_repo, "sibling")
+    await _reserve_sibling(halt_repo, sibling)
     await stop(halt_repo)
     assert await _refusal(halt_repo, _SELL) is None
     assert await _refusal(halt_repo, replace(_SELL, quantity=1.01)) == LIVE_HALT_REDUCTION_UNPROVEN

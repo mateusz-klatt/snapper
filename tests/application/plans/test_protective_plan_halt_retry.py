@@ -29,9 +29,11 @@ from snapper.application.plans.trailing_stop import TrailingStopEvaluator
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
+from snapper.application.trade import outbox as outbox_module
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.credentials import CredentialVersion
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
@@ -341,6 +343,15 @@ class _FiredExit:
         self.service.settings.plan_recovery_auto_settle_enabled = True
         await self.service._recover_plans()
 
+    def restart_executor(self) -> None:
+        """Construct an executor with the same wallet but no pending state."""
+        previous = self.executor
+        self.executor = _HaltExecutor(self.repo, previous._require_exchange_client())
+        self.executor._credential_version = previous._credential_version
+        self.executor.settings.trade_command_dispatch_ttl_s = 30.0
+        self.executor.running = True
+        self.executor.msg_publisher = MagicMock(send=AsyncMock(side_effect=self.publish))
+
     async def publish(self, topic: str, message: OrderData) -> None:
         """Deliver the executor's actual status payload to the current plan consumer."""
         await self.service._handle_order_status(message)
@@ -387,6 +398,7 @@ async def fired_exit(
         live_wallet_reconciliation,
         live_wallet_admission,
         live_wallet_store,
+        outbox_module,
         plan_service,
     ):
         monkeypatch.setattr(module, "datetime", _ExitClock)
@@ -397,23 +409,23 @@ async def fired_exit(
     blocked_plan_type: str | None = getattr(request, "param", None)
     sibling_id = await _place_sibling(wallet, venue) if blocked_plan_type else None
     venue.create_order.return_value = _snapshot("protective")
-    plan_id = await _insert_protective_plan(
-        repo, plan_type=blocked_plan_type or "bracket", side="sell"
-    )
+    plan_type = "bracket" if blocked_plan_type in (None, "outbox") else blocked_plan_type
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
     service = _build_service(repo)
     await service._recover_plans()
     await service._handle_tick(
         f"market.kraken.{HALT_MARKET}.ticks", _tick(106.0, datetime.now(UTC))
     )
     [child] = await _plan_commands(repo, plan_id)
-    assert await repo.advance_trade_command_lifecycle(
-        public_id=child.public_id,
-        expected_status=TradeCommandStatusEnum.CREATED,
-        new_status=TradeCommandStatusEnum.DISPATCHED,
-        bus_time=datetime.now(UTC),
-        session_id=child.session_id,
-        sequence_id=child.sequence_id,
-    )
+    if blocked_plan_type != "outbox":
+        assert await repo.advance_trade_command_lifecycle(
+            public_id=child.public_id,
+            expected_status=TradeCommandStatusEnum.CREATED,
+            new_status=TradeCommandStatusEnum.DISPATCHED,
+            bus_time=datetime.now(UTC),
+            session_id=child.session_id,
+            sequence_id=child.sequence_id,
+        )
     command = await repo.get_active_create_command_by_client_order_id(
         child.client_order_id, "kraken"
     )
@@ -521,6 +533,11 @@ async def test_fired_protective_exit_retries_after_restart_and_ttl(
     await fired_exit.submit_frame(fired_exit.frame)
     fired_exit.venue.create_order.assert_not_awaited()
     assert not await fired_exit.has_send_claim()
+    await _assert_single_replacement(fired_exit)
+
+
+async def _assert_single_replacement(fired_exit: _FiredExit) -> None:
+    """Dispatch only the new child through the real repository and executor paths."""
     await fired_exit.recover_at_market_price()
     candidates = [
         command
@@ -531,16 +548,71 @@ async def test_fired_protective_exit_retries_after_restart_and_ttl(
     [candidate] = candidates
     assert candidate.created_at > fired_exit.command["created_at"]
     assert candidate.idempotency_key != fired_exit.command["idempotency_key"]
+    assert candidate.supersedes_command_id == fired_exit.command["public_id"]
     current = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert current is not None
     assert current["params"]["child_client_order_ids"] == [candidate.client_order_id]
-    request = await fired_exit.repo.get_active_create_command_by_client_order_id(
-        candidate.client_order_id, "kraken"
-    )
-    assert request is not None
+    await fired_exit.restart_plans()
+    await fired_exit.recover_at_market_price()
+    requests = await fired_exit.repo.get_undispatched_commands(_ExitClock.now(UTC))
+    [request] = [row for row in requests if row.get("plan_public_id") == fired_exit.plan_id]
+    assert request["client_order_id"] == candidate.client_order_id
     await fired_exit.submit_frame(order_request_from_command(request))
     fired_exit.venue.create_order.assert_awaited_once()
     assert fired_exit.venue.sent().client_order_id == candidate.client_order_id
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+@pytest.mark.parametrize("via_reconcile", [False, True], ids=["stale_frame", "reconcile"])
+async def test_fired_protection_survives_executor_restart(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch, via_reconcile: bool
+) -> None:
+    """Recover a fired protective close without the original executor's memory.
+
+    Given: The first child parks behind a competing reservation at send time.
+    When: Both processes restart and find the expired child absent at Kraken.
+    Then: Only one newly linked child is allowed to place the close.
+    """
+    settled = Event()
+    await _park_exit(fired_exit, settled, monkeypatch)
+    [retry] = fired_exit.executor._live_halt_retry_tasks
+    retry.cancel()
+    with pytest.raises(CancelledError):
+        await retry
+    fired_exit.restart_executor()
+    await fired_exit.restart_plans()
+    await _settle_sibling(fired_exit)
+    if via_reconcile:
+        for _ in range(2):
+            await fired_exit.executor._verify_one_dispatched_command(fired_exit.command)
+    else:
+        await fired_exit.submit_frame(fired_exit.frame)
+    fired_exit.venue.create_order.assert_not_awaited()
+    assert not await fired_exit.has_send_claim()
+    await _assert_single_replacement(fired_exit)
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["outbox"], indirect=True)
+async def test_fired_protection_recovers_outbox_expiry(fired_exit: _FiredExit) -> None:
+    """Recover the protective intent after the outbox retires a stale command.
+
+    Given: An expired child with a reservation and no venue history or send claim.
+    When: Plan recovery reads the outbox's persistent expiry disposition.
+    Then: A freshly timed child carries the same fired exit to the venue.
+    """
+    await _settle_sibling(fired_exit)
+    publish = AsyncMock()
+    dispatcher = OutboxDispatcher(fired_exit.repo, publish_fn=publish, dispatch_ttl_s=30.0)
+    await dispatcher._dispatch_batch()
+    publish.assert_not_awaited()
+    expired = await fired_exit.repo.get_current_trade_command_status(
+        fired_exit.command["public_id"]
+    )
+    assert expired == TradeCommandStatusEnum.EXPIRED
+    await fired_exit.restart_plans()
+    await _assert_single_replacement(fired_exit)
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)

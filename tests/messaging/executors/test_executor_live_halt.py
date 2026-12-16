@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -21,9 +22,13 @@ from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import ExecutionPlan
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
@@ -39,6 +44,7 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
+from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
@@ -147,6 +153,53 @@ async def _queued(repository: SQLAlchemyRepository, order: TradeCommand) -> Orde
     )
     assert row is not None
     return order_request_from_command(row)
+
+
+@pytest.fixture
+async def stale_protective_order(
+    halt_repo: SQLAlchemyRepository,
+) -> tuple[TradeCommand, OrderRequestData]:
+    """Provide an expired dispatch for a reserved and linked bracket close."""
+    command = halt_order("protective", status="dispatched", leverage=2)
+    command.strategy_id = "bracket"
+    command.reduce_only = True
+    command.order_type = "market"
+    command.price = None
+    _, command.plan_public_id = await halt_repo.insert_execution_plan(
+        {
+            "plan_type": "bracket",
+            "created_via": "strategy",
+            "instrument_public_id": HALT_INSTRUMENT,
+            "exchange": "kraken",
+            "mode": "live",
+            "shard_key": command.shard_key,
+            "wallet_public_id": HALT_WALLET,
+            "total_quantity": 1.0,
+            "side": "buy",
+            "params": {
+                "native_instrument": HALT_MARKET,
+                "child_client_order_ids": [command.client_order_id],
+            },
+            "status": "active",
+            "created_at": command.created_at,
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "timestamp": command.created_at,
+        }
+    )
+    order = await _queued(halt_repo, command)
+    terms = WalletOrderTerms(HALT_MARKET, "sell", "market", Decimal("1"), None, 2, reduce_only=True)
+    async with halt_repo.session() as session:
+        session.add(
+            LiveWalletReservation(
+                wallet_id=HALT_WALLET,
+                client_id=command.client_order_id,
+                intent=terms.document(),
+                upper_eur="0",
+            )
+        )
+        await session.commit()
+    return command, order
 
 
 async def _stopped_cancel(repository: SQLAlchemyRepository, client_id: str) -> OrderCancelData:
@@ -514,6 +567,115 @@ async def test_deferred_stale_reduction_retains_adopted_order(
     venue.create_order.assert_not_awaited()
     assert executor.pending_orders["order"].exchange_order_id == "venue-order"
     assert executor.client_by_exchange["venue-order"] == "order"
+
+
+@pytest.mark.parametrize("found", [False, True], ids=["adopted_in_place", "replaced"])
+async def test_protective_retry_preserves_adoption_during_stale_lookup(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+    found: bool,
+) -> None:
+    """Preserve the newly adopted order when an older lookup returns.
+
+    Given: The executor has deferred a protective child past the dispatch TTL.
+    When: Another path adopts the order while the original lookup is in flight.
+    Then: The deferred task leaves the adopted order and durable dispatch intact.
+    """
+    command, order = stale_protective_order
+    client_id = order.client_order_id
+    pending = PendingOrderState(request=order)
+    executor.pending_orders[client_id] = pending
+    adopted = PendingOrderState(request=order) if found else pending
+    snapshot = _snapshot(client_id)
+    publish = executor._publish_order_status
+    assert isinstance(publish, AsyncMock)
+
+    async def lookup(_: str, __: str) -> ExchangeOrderSnapshot | None:
+        """Complete another adoption before returning the stale lookup's answer."""
+        adopted.exchange_order_id = snapshot.id
+        executor.pending_orders[client_id] = adopted
+        executor.client_by_exchange[snapshot.id] = client_id
+        return snapshot if found else None
+
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    venue.find_order_by_client_id = AsyncMock(side_effect=lookup)
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    await _drain(executor)
+
+    venue.find_order_by_client_id.assert_awaited_once_with(client_id, HALT_MARKET)
+    venue.create_order.assert_not_awaited()
+    publish.assert_not_awaited()
+    assert executor.pending_orders[client_id] is adopted
+    assert executor.client_by_exchange[snapshot.id] == client_id
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+
+
+@pytest.mark.parametrize("blocker", ["send_claim", "changed_plan_child"])
+async def test_absence_does_not_retire_protective_child_after_fence_changes(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+    blocker: str,
+) -> None:
+    """Keep the original dispatch when absence alone cannot prove safe retirement.
+
+    Given: The venue reports an expired protective child absent by client ID.
+    When: A send claim or a different linked child is committed during the lookup.
+    Then: Both recovery paths retain the command and publish no false refusal.
+    """
+    command, order = stale_protective_order
+    client_id = order.client_order_id
+    publish = executor._publish_order_status
+    assert isinstance(publish, AsyncMock)
+
+    async def lookup(_: str, __: str) -> None:
+        """Change durable wallet or plan ownership before the first absence returns."""
+        if venue.find_order_by_client_id.await_count != 1:
+            return
+        async with halt_repo.live_wallet_writer(HALT_WALLET) as session:
+            if blocker == "send_claim":
+                deadline = datetime.now(UTC) + timedelta(seconds=30)
+                LiveWalletStore(session, HALT_WALLET).record_fact(
+                    client_id,
+                    "started",
+                    {
+                        "account_id": "test-account",
+                        "quantity": "1",
+                        "deadline": deadline.isoformat(),
+                    },
+                )
+            else:
+                await session.execute(
+                    update(ExecutionPlan)
+                    .where(ExecutionPlan.public_id == command.plan_public_id)
+                    .values(
+                        params={
+                            "native_instrument": HALT_MARKET,
+                            "child_client_order_ids": ["new-child"],
+                        }
+                    )
+                )
+            await session.commit()
+
+    executor.settings.trade_command_dispatch_ttl_s = 1.0
+    venue.find_order_by_client_id = AsyncMock(side_effect=lookup)
+    await executor._process_order(order)
+    await executor._verify_unresolved_dispatched(set())
+    await executor._verify_unresolved_dispatched(set())
+
+    assert venue.find_order_by_client_id.await_count == 3
+    venue.create_order.assert_not_awaited()
+    publish.assert_not_awaited()
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+    async with halt_repo.session() as session:
+        store = LiveWalletStore(session, HALT_WALLET)
+        assert client_id in await store.reservations()
+        assert await store.has_send_claim(client_id) is (blocker == "send_claim")
 
 
 @pytest.mark.parametrize("status", ["cancelled", "filled", "failed", "accepted"])

@@ -530,7 +530,7 @@ async def contradicted_orders(
 async def _terminal_reports(
     session: AsyncSession, wallet_id: str | None
 ) -> list[tuple[LiveWalletReservationFact, str | None]]:
-    """Read usable and unusable terminal reports, including old operator close evidence."""
+    """Read terminal evidence, preserving an unstated total until another report states it."""
     fact = LiveWalletReservationFact
     closed, started, later_report = aliased(fact), aliased(fact), aliased(fact)
     unresolved_unusable = and_(
@@ -538,7 +538,14 @@ async def _terminal_reports(
         ~exists().where(
             later_report.wallet_id == fact.wallet_id,
             later_report.client_id == fact.client_id,
-            later_report.fact.in_(("terminal", "closed")),
+            or_(
+                later_report.fact == "terminal",
+                and_(
+                    later_report.fact == "closed",
+                    later_report.detail["basis"].as_string() == "operator",
+                    later_report.detail["filled"].as_string().is_not(None),
+                ),
+            ),
         ),
     )
     query = (

@@ -345,6 +345,43 @@ async def test_operator_close_keeps_an_unusable_terminal_total(
     assert await _claim(halt_repo) == Decimal("0.2")
 
 
+@pytest.mark.parametrize(
+    ("close", "pages"),
+    [
+        ({"venue": "terminal", "filled": None}, True),
+        ({"venue": "absent"}, True),
+        ({"venue": "terminal", "filled": "0"}, False),
+        ({"venue": "account_unreachable"}, False),
+    ],
+)
+async def test_operator_close_without_a_total_preserves_an_unusable_report(
+    halt_repo: SQLAlchemyRepository, close: JsonObject, pages: bool
+) -> None:
+    """Keep the unresolved report page and claim despite confirmed ordinary releases.
+
+    Given: A terminal report without a total, an operator close before the scan,
+        and two later account observations confirming an ordinary release.
+    When: The scan checks contradictions and the admission gate counts claims.
+    Then: The report still blocks capacity unless a total is supplied or the
+        operator explicitly overrides the claim for an unreachable account.
+    """
+    await _reserve(
+        halt_repo,
+        "unstated",
+        _sell(HALT_MARKET, "0.2"),
+        _Facts((("unusable_report", None), ("closed", {"basis": "operator", **close}))),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1))
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    if pages:
+        assert [order.client_order_id for order in orders] == ["unstated"]
+        assert orders[0].reported.is_nan()
+    else:
+        assert orders == []
+    assert await _claim(halt_repo) == (Decimal("0.2") if pages else Decimal(0))
+
+
 @pytest.mark.parametrize("report", [{"filled": "bad total"}, {}])
 async def test_malformed_terminal_total_keeps_the_claim_and_is_reported(
     halt_repo: SQLAlchemyRepository, report: JsonObject
@@ -362,6 +399,14 @@ async def test_malformed_terminal_total_keeps_the_claim_and_is_reported(
     assert orders[0].client_order_id == "malformed"
     assert orders[0].reported.is_nan()
     assert await _claim(halt_repo) == Decimal("0.2")
+
+
+async def test_ended_executions_without_client_ids_is_empty(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Return no execution evidence when the caller has no ended order IDs."""
+    async with halt_repo.session() as session:
+        assert await ended_executions(session, HALT_WALLET, []) == {}
 
 
 @pytest.mark.parametrize("low_first", [False, True])

@@ -13,6 +13,7 @@ from decimal import localcontext
 from uuid import UUID
 
 from loguru import logger
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -26,6 +27,7 @@ from snapper.application.trade.live_notional import marked_kraken_notional
 from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -44,10 +46,20 @@ from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
+from snapper.data.live_halt_store import ORDER_COMMAND_TYPES
 from snapper.data.live_halt_store import wallet_reservation_claims
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
+from snapper.data.models import TradeCommand
+from snapper.data.plan_settlement_reads import lock_active_execution_plans
+from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
+from snapper.data.protective_plan_recovery import _is_current_child
+from snapper.data.protective_plan_recovery import _is_live_protective_plan
+from snapper.data.protective_plan_recovery import _matches_unacknowledged_child
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import where_open_version
 from snapper.data.repository_types import TradeCommandInsertRow
 
 _VALUATION_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
@@ -251,6 +263,8 @@ async def claim_wallet_send(
     reservation = reservations.pop(client_id, None)
     if reservation is None or not reservation.terms.covers(terms):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+    if terms.reduce_only:
+        await _require_current_protective_replacement(store, client_id)
     episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
     claims = await _reservation_claims(store, reservations, client_id)
     _require_covered_exit(terms, snapshot.evidence, claims, latched=episode is not None)
@@ -266,6 +280,50 @@ async def claim_wallet_send(
         },
     )
     return deadline
+
+
+async def _require_current_protective_replacement(store: LiveWalletStore, client_id: str) -> None:
+    """Keep a cancelled or superseded replacement from taking its first send claim.
+
+    The wallet fence serializes a cancellation transition with this check.
+    Take the command and plan row locks in the same order as recovery, so
+    other durable revisions are excluded until the claim commits as well.
+    Initial protective dispatch can still precede its parent's activation.
+    """
+    command = (
+        await store.session.execute(
+            select(TradeCommand)
+            .where(
+                TradeCommand.wallet_public_id == store.wallet_id,
+                TradeCommand.client_order_id == client_id,
+                TradeCommand.exchange == ExchangeEnum.KRAKEN,
+                TradeCommand.mode == ExecutionModeEnum.LIVE,
+                TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
+                TradeCommand.strategy_id.in_(PROTECTIVE_PLAN_TYPES),
+                TradeCommand.reduce_only.is_(True),
+                TradeCommand.supersedes_command_id.is_not(None),
+                where_open_version(TradeCommand),
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if command is None:
+        return
+    plan_id = command.plan_public_id
+    if plan_id is None:
+        raise LiveSubmitRefusalError(LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT)
+    parent = (await lock_active_execution_plans(store.session, plan_public_ids=[plan_id])).get(
+        plan_id
+    )
+    if parent is None:
+        raise LiveSubmitRefusalError(LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT)
+    plan = SQLAlchemyRepository._plan_row_to_dict(parent)
+    if not (
+        _is_live_protective_plan(plan)
+        and _is_current_child(plan, client_id)
+        and _matches_unacknowledged_child(plan, SQLAlchemyRepository._trade_command_to_row(command))
+    ):
+        raise LiveSubmitRefusalError(LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT)
 
 
 def _require_covered_exit(

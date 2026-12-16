@@ -1820,8 +1820,11 @@ downgrade is refused with the latch intact and only the two indexes gone.
     under normal operation. It depends on when reconciliation sees the report,
     the configured settlement delay and when two complete snapshots agree.
     Failed reads, changing balances and several pending fills can extend it.
-    The executor retries within the original dispatch TTL. A protective order
-    already dispatched when settlement started may expire before the claim clears.
+    The executor retries within the original dispatch TTL. If a fired bracket
+    or trailing-stop child expires first, the plan can create a fresh child
+    once the previous command is durably proven unplaced and the exit passes
+    current admission. The plan retains the fired close across restarts. A
+    child with a send claim or ambiguous venue evidence stays in reconciliation.
 3. If contradictory or incomplete evidence keeps an urgent exit waiting, use
     the existing owner manual stop path. Keep the latch set, confirm the
     sibling orders and position at Kraken, and close the remaining position

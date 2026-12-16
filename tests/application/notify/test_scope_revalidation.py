@@ -12,6 +12,7 @@ import pytest
 
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.auth.domain.permissions import Permission
+from snapper.core.json_types import JsonObject
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventRow
@@ -410,17 +411,27 @@ class TestShouldSkipSend:
         )
 
     @pytest.mark.asyncio
-    async def test_active_membership_without_wallet_scope_sends(self) -> None:
-        """A desk-scoped alert without a wallet only needs the membership check."""
+    @pytest.mark.parametrize("alert_type", ["order_fill_full", "live_halt_latched"])
+    async def test_active_membership_without_wallet_scope_sends(self, alert_type: str) -> None:
+        """Deliver a desk-scoped alert when the recipient still belongs to the desk.
+
+        Given: An alert with a desk scope and no wallet details.
+        When: Send-time revalidation reads an active membership.
+        Then: Delivery proceeds without checking wallet grants or reset permission.
+        """
         rev = ScopeRevalidator(SequenceTracker())
         repo = MagicMock()
         repo.is_operator_membership_active = AsyncMock(return_value=True)
         repo.is_scope_grant_active = AsyncMock()
+        repo.list_users_with_permission = AsyncMock()
+        alert = _alert(wallet=None)
+        alert["alert_type"] = alert_type
 
-        skip = await rev.should_skip_send(_alert(wallet=None), repo, _now())
+        skip = await rev.should_skip_send(alert, repo, _now())
 
         assert skip is False
         repo.is_scope_grant_active.assert_not_called()
+        repo.list_users_with_permission.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_membership_fallback_uses_fresh_pre_send_time(
@@ -484,3 +495,70 @@ async def test_live_halt_detail_rechecks_current_wallets_and_reset_authority(
 
     repo.list_active_scope_grants_for_wallet.side_effect = current_grants
     assert await rev.should_skip_send(alert, repo, _now())
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"reason": "manual halt"}, id="unscoped-reason"),
+        pytest.param({"client_order_id": "order-a"}, id="order-without-wallet"),
+        pytest.param({"live_wallet_public_id": ""}, id="empty-direct-wallet"),
+        pytest.param({"live_wallet_public_id": 42}, id="non-string-direct-wallet"),
+        pytest.param({"open_positions": "position-a"}, id="invalid-detail-collection"),
+        pytest.param({"cancelled_protective_orders": ["order-a"]}, id="invalid-detail-row"),
+        pytest.param(
+            {"cancelled_protective_orders": [{"client_order_id": "order-a"}]},
+            id="detail-row-without-wallet",
+        ),
+    ],
+)
+async def test_live_halt_detail_without_resolvable_wallets_requires_reset_authority(
+    payload: JsonObject,
+) -> None:
+    """Require reset permission to deliver a halt page with unscoped detail.
+
+    Given: A delayed halt page whose details do not identify all disclosed wallets.
+    When: Send-time revalidation checks a recipient with or without reset permission.
+    Then: Delivery is skipped without reset permission and allowed with it.
+    """
+    repo = AsyncMock(spec=Repository)
+    alert = _alert(safety_critical=True)
+    alert["alert_type"] = "live_halt_latched"
+    alert["payload"] = payload
+    rev = ScopeRevalidator(SequenceTracker())
+
+    repo.list_users_with_permission.return_value = []
+    assert await rev.should_skip_send(alert, repo, _now())
+
+    repo.list_users_with_permission.return_value = ["user-1"]
+    assert not await rev.should_skip_send(alert, repo, _now())
+
+    repo.list_active_scope_grants_for_wallet.assert_not_awaited()
+
+
+async def test_live_wallet_detail_rechecks_explicit_alert_wallet() -> None:
+    """Revalidate the alert wallet as well as wallets embedded in the details.
+
+    Given: A delayed wallet page with its own wallet and a second wallet in the details.
+    When: The recipient keeps both grants and then loses the grant for the alert wallet.
+    Then: The complete page is delivered only while both wallets remain accessible.
+    """
+    repo = AsyncMock(spec=Repository)
+    alert = _alert(operator=None, wallet="wallet-a", safety_critical=True)
+    alert["alert_type"] = "order_unknown"
+    alert["dedup_key"] = "live_wallet_fill.order-a"
+    alert["payload"] = {"cancelled_protective_orders": [{"wallet_public_id": "wallet-b"}]}
+    rev = ScopeRevalidator(SequenceTracker())
+    repo.list_users_with_permission.return_value = []
+    repo.list_active_scope_grants_for_wallet.return_value = [{"operator_public_id": "desk"}]
+    repo.list_users_with_operator_membership.return_value = ["user-1"]
+
+    assert not await rev.should_skip_send(alert, repo, _now())
+    assert [
+        entry.args[0] for entry in repo.list_active_scope_grants_for_wallet.await_args_list
+    ] == ["wallet-a", "wallet-b"]
+    repo.list_active_scope_grants_for_wallet.reset_mock()
+    repo.list_active_scope_grants_for_wallet.return_value = []
+
+    assert await rev.should_skip_send(alert, repo, _now())
+    assert repo.list_active_scope_grants_for_wallet.await_args.args[0] == "wallet-a"

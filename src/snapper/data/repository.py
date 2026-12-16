@@ -309,6 +309,8 @@ from snapper.data.models import InstrumentFeedHealth
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import MarketView
 from snapper.data.models import MarketViewSource
@@ -593,6 +595,7 @@ from snapper.data.repository_types import VenueFeeScheduleRow
 from snapper.data.repository_types import WalletCredentialRow
 from snapper.data.repository_types import WalletRow
 from snapper.data.repository_types import WalletUserReadGrantRow
+from snapper.data.repository_types import protective_plan_cancel_child
 from snapper.data.trade_integrity import TradeIntegrityPassRequest
 from snapper.data.trade_integrity import (
     run_trade_integrity_monitor as run_trade_integrity_monitor_pass,
@@ -37978,14 +37981,21 @@ class SQLAlchemyRepository(Repository):
         cancel_requested_at: datetime,
     ) -> CancelClaimResult:
         """Atomically claim the cancel transition under FOR UPDATE lock."""
-        async with self.session() as s:
+        wallet_id = await self._live_protective_cancel_wallet(public_id)
+        writer = self.live_wallet_writer(wallet_id) if wallet_id is not None else self.session()
+        async with writer as s:
+            revision = (
+                (where_current_revision(ExecutionPlan.known_to),)
+                if wallet_id is not None
+                else where_active(ExecutionPlan, bus_time)
+            )
             existing = (
                 (
                     await s.execute(
                         select(ExecutionPlan)
                         .where(
                             ExecutionPlan.public_id == public_id,
-                            *where_active(ExecutionPlan, bus_time),
+                            *revision,
                         )
                         .with_for_update()
                     )
@@ -38009,6 +38019,10 @@ class SQLAlchemyRepository(Repository):
                 return CancelClaimResult(outcome="terminal", plan=existing_dict)
             if existing.status == "cancel_requested":
                 return CancelClaimResult(outcome="in_progress", plan=existing_dict)
+            protective_child_unsent = False
+            if wallet_id is not None:
+                bus_time = max(bus_time, datetime.now(UTC), existing.timestamp)
+                protective_child_unsent = await self._replacement_child_unsent(s, existing)
             await s.execute(
                 update(ExecutionPlan)
                 .where(ExecutionPlan.id == existing.id)
@@ -38032,10 +38046,10 @@ class SQLAlchemyRepository(Repository):
                 parent_plan_public_id=existing.parent_plan_public_id,
                 position_cycle_public_id=existing.position_cycle_public_id,
                 params=existing.params,
-                status="cancel_requested",
+                status="cancelled" if protective_child_unsent else "cancel_requested",
                 created_at=existing.created_at,
                 started_at=existing.started_at,
-                completed_at=existing.completed_at,
+                completed_at=bus_time if protective_child_unsent else existing.completed_at,
                 expires_at=existing.expires_at,
                 cancel_requested_at=cancel_requested_at,
                 last_evaluated_at=existing.last_evaluated_at,
@@ -38049,7 +38063,67 @@ class SQLAlchemyRepository(Repository):
             s.add(new_plan)
             await s.commit()
             await s.refresh(new_plan)
-            return CancelClaimResult(outcome="claimed", plan=self._plan_row_to_dict(new_plan))
+            return CancelClaimResult(
+                outcome="claimed",
+                plan=self._plan_row_to_dict(new_plan),
+                protective_child_unsent=protective_child_unsent,
+            )
+
+    async def _live_protective_cancel_wallet(self, public_id: str) -> str | None:
+        """Identify the immutable wallet scope before taking its execution fence."""
+        async with self.session() as session:
+            return await session.scalar(
+                select(ExecutionPlan.wallet_public_id).where(
+                    ExecutionPlan.public_id == public_id,
+                    where_current_revision(ExecutionPlan.known_to),
+                    ExecutionPlan.plan_type.in_(("bracket", "trailing_stop")),
+                    ExecutionPlan.exchange == ExchangeEnum.KRAKEN,
+                    ExecutionPlan.mode == ExecutionModeEnum.LIVE,
+                )
+            )
+
+    @staticmethod
+    async def _replacement_child_unsent(session: AsyncSession, plan: ExecutionPlan) -> bool:
+        """Prove that the current replacement is local while the send fence is held."""
+        child_id = protective_plan_cancel_child(plan.params)
+        instrument = plan.params.get("native_instrument")
+        if child_id is None or not isinstance(instrument, str):
+            return False
+        wallet_id = plan.wallet_public_id
+        reserved = await session.get(LiveWalletReservation, (wallet_id, child_id))
+        if reserved is None:
+            return False
+        command = exists().where(
+            TradeCommand.wallet_public_id == wallet_id,
+            TradeCommand.exchange == plan.exchange,
+            TradeCommand.mode == plan.mode,
+            TradeCommand.client_order_id == child_id,
+            TradeCommand.plan_public_id == plan.public_id,
+            TradeCommand.shard_key == plan.shard_key,
+            TradeCommand.strategy_id == plan.plan_type,
+            TradeCommand.instrument == instrument,
+            TradeCommand.command_type == "create",
+            TradeCommand.reduce_only.is_(True),
+            TradeCommand.origin == "live",
+            TradeCommand.supersedes_command_id.is_not(None),
+            where_current_revision(TradeCommand.known_to),
+        )
+        fact = exists().where(
+            LiveWalletReservationFact.wallet_id == wallet_id,
+            LiveWalletReservationFact.client_id == child_id,
+            LiveWalletReservationFact.fact.in_(("started", "accepted", "terminal")),
+        )
+        venue_order = or_(
+            *(
+                exists().where(
+                    model.wallet_public_id == wallet_id,
+                    model.client_order_id == child_id,
+                    model.exchange_order_id.is_not(None),
+                )
+                for model in (Order, TradeCommand, VenueEvent)
+            )
+        )
+        return bool(await session.scalar(select(command & ~fact & ~venue_order)))
 
     async def get_active_execution_plans(
         self,

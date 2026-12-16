@@ -79,6 +79,7 @@ from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -1162,6 +1163,34 @@ async def test_filled_order_that_does_not_close_is_paged_once(
         assert await stalled_wallet_fills(session, reported + timedelta(days=1)) == []
 
 
+@pytest.mark.parametrize("legacy_is_newer", [False, True])
+async def test_malformed_terminal_total_preserves_latest_evidence(
+    wallet_case: WalletCase, legacy_is_newer: bool
+) -> None:
+    """Keep the freshest unusable evidence without claiming a positive execution.
+
+    Given: A malformed legacy terminal total and an explicit unusable report.
+    When: The store reconstructs the reservation and the stalled-fill scan runs.
+    Then: The later report sets the settlement boundary and no stalled fill is reported.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await wallet_case.command(request)
+    client_id = request.client_order_id
+    latest = _Clock.now(UTC)
+    earlier = latest - timedelta(seconds=1)
+    legacy, unusable = (latest, earlier) if legacy_is_newer else (earlier, latest)
+    async with wallet_case.primary.session() as session:
+        store = LiveWalletStore(session, request.wallet_public_id)
+        store.record_fact(client_id, "terminal", {"filled": "bad total"}, recorded_at=legacy)
+        store.record_fact(client_id, "unusable_report", recorded_at=unusable)
+        await session.commit()
+        reservation = (await store.reservations())[client_id]
+        assert reservation.terminal is None
+        assert reservation.unusable_report_at == latest
+        assert await stalled_wallet_fills(session, latest) == []
+
+
 async def test_absence_counts_no_sooner_than_thirty_seconds_after_the_deadline(
     wallet_case: WalletCase,
 ) -> None:
@@ -1398,6 +1427,91 @@ async def test_margin_order_without_reduce_only_is_never_an_exit(wallet_case: Wa
     await wallet_case.command(closing)
     await wallet_case.gate().submit(closing)
     assert wallet_case.venue.sent().client_order_id == closing.client_order_id
+
+
+async def _store_protective_send_candidate(
+    wallet_case: WalletCase, request: ExchangeOrderRequest, plan_type: str, state: str
+) -> str | None:
+    """Reserve a marked replacement or initial child against the chosen plan revision."""
+    row = wallet_case.command_row(request)
+    row["strategy_id"] = plan_type
+    row["supersedes_command_id"] = None if state == "initial" else str(uuid7())
+    plan_id = str(uuid7()) if state == "missing" else None
+    if state not in {"missing", "unowned"}:
+        now = datetime.now(UTC)
+        params: JsonObject = {"native_instrument": request.symbol}
+        if state == "legacy":
+            params["child_client_order_id"] = request.client_order_id
+        else:
+            current = str(uuid7()) if state == "replaced" else request.client_order_id
+            params["child_client_order_ids"] = [current]
+        _, plan_id = await wallet_case.primary.insert_execution_plan(
+            {
+                "plan_type": plan_type,
+                "created_via": "api",
+                "instrument_public_id": wallet_case.instrument_id,
+                "exchange": "kraken",
+                "mode": "live",
+                "shard_key": row["shard_key"],
+                "wallet_public_id": request.wallet_public_id,
+                "total_quantity": request.amount,
+                "side": "buy",
+                "params": params,
+                "status": "armed" if state == "initial" else "active",
+                "created_at": now,
+                "session_id": str(uuid7()),
+                "sequence_id": 1,
+                "timestamp": now,
+            }
+        )
+    row["plan_public_id"] = plan_id
+    await insert_wallet_admitted_command(wallet_case.primary, row)
+    return plan_id
+
+
+@pytest.mark.parametrize(
+    ("plan_type", "state", "send"),
+    [
+        ("bracket", "current", True),
+        ("trailing_stop", "legacy", True),
+        ("bracket", "cancel_requested", False),
+        ("trailing_stop", "replaced", False),
+        ("bracket", "missing", False),
+        ("bracket", "unowned", False),
+        ("trailing_stop", "initial", True),
+        ("manual_once", "cancel_requested", True),
+    ],
+)
+async def test_protective_replacement_rechecks_its_plan_before_send(
+    wallet_case: WalletCase, plan_type: str, state: str, send: bool
+) -> None:
+    """Fence a replacement's first venue send against its latest parent revision.
+
+    Given: A durable reduce-only command and a current, changed or absent parent.
+    When: The already queued command reaches the wallet send boundary.
+    Then: A replacement needs the exact active child link before it can record
+        a send claim. Initial protective children and other plan types keep
+        their ordinary send behavior.
+    """
+    await wallet_case.observation("0", long="1")
+    request = _margin(wallet_case.request(0.2, OrderSideEnum.SELL), 2)
+    plan_id = await _store_protective_send_candidate(wallet_case, request, plan_type, state)
+    if state == "cancel_requested":
+        assert plan_id is not None
+        now = datetime.now(UTC)
+        cancel = await wallet_case.primary.claim_execution_plan_cancel(
+            plan_id, None, now, str(uuid7()), 2, now
+        )
+        assert cancel["outcome"] == "claimed"
+    if send:
+        await wallet_case.gate().submit(request)
+        assert wallet_case.venue.sent().client_order_id == request.client_order_id
+    else:
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT):
+            await wallet_case.gate().submit(request)
+        wallet_case.venue.create_order.assert_not_awaited()
+    facts = await wallet_case.facts(request.client_order_id)
+    assert ("started" in facts) is send
 
 
 @pytest.mark.parametrize("first", ["working", "unknown", "foreign"])
