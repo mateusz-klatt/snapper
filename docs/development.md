@@ -243,7 +243,7 @@ Executes the complete quality gate:
 | `make test` | Tests (parallel) |
 | `make test-serial` | Tests (sequential, debug) |
 | `make test-integration` | Paper-mode E2E tests (`tests/integration/`) |
-| `make test-paper-short` | Paper positions, closing to flat and reversals |
+| `make test-coordinators` | Paper fills, closing to flat, reversals, partitioning and restart recovery |
 | `make cov` | Tests with coverage |
 | `make cov-xml` | Export coverage XML for SonarCloud (after `make cov`) |
 | `make check-egress-compose` | Reject unsafe snapper-egress compose wiring |
@@ -457,11 +457,16 @@ without touching a live venue. These tests carry the `integration`
 pytest marker and are excluded from `make test` / `make cov` (the
 default `addopts` select `-m 'not integration'`).
 
-CI also runs `make test-paper-short` in a separate step. This target selects
-`tests/integration/test_short_selling_e2e.py` explicitly and uses the same
-isolated test database as the full integration suite. It checks the side
-and quantity of each paper fill, fees and the ending position. A close
-must end flat. A reversal must leave inventory on the opposite side.
+CI also runs `make test-coordinators` in a separate step. On an isolated SQLite
+database, the paper tests check fill side and quantity, fees and the ending
+position. A close must end flat. A reversal must leave inventory on the
+opposite side.
+
+The partitioning tests check that each coordinator handles only its own
+shards and restores the correct checkpoints after a restart. They first
+verify that production code rejects multiple coordinators on SQLite.
+The test then assigns shards in memory to exercise routing over local ZMQ
+without an order executor. PostgreSQL row locking needs separate testing.
 
 ### 100% Coverage
 

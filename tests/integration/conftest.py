@@ -1,13 +1,8 @@
-"""Fixtures for paper-mode E2E integration tests.
+"""Isolated coordinator stacks using local ZMQ and SQLite.
 
-Spins up a real ZmqBrokerThread, PaperOrderExecutor, and TraderCoordinator
-in-process and connects them via random TCP loopback ports. The
-mock_settings_for_tests autouse fixture from the root conftest.py is
-extended here with broker endpoint overrides.
-
-The fixture is function-scoped (not session-scoped) so each test gets a
-clean broker, executor, trader, and SQLite DB. ZMQ contexts are torn down
-by the cleanup_zmq_sockets autouse fixture in the root conftest.
+The paper stack runs a real paper executor. The partitioning stack runs two
+coordinators without any executor and observes how they divide the shards.
+Each test owns its broker and background tasks for the lifetime of the fixture.
 """
 
 import asyncio
@@ -21,7 +16,6 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from typing import cast
 from uuid import uuid7
 
@@ -35,12 +29,14 @@ import snapper.config.settings as snapper_settings
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.config.app import AppSettings
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.partitioning import ShardOwnership
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.infrastructure.security.encryption import get_encryption_service
 from snapper.messaging.executors.paper import PaperOrderExecutor
 from snapper.messaging.infrastructure.broker import ZmqBrokerThread
+from snapper.messaging.schemas.data import SignalData
 
 _SIGNAL_TOPIC_PREFIX = "signals."
 
@@ -157,24 +153,6 @@ def _patch_settings_for_e2e(
             }
         ),
     )
-
-
-async def _wait_for_executor_subscription(stack_xsub: str, instrument: str) -> None:
-    """Best-effort wait for ZMQ slow-joiner stabilization.
-
-    XPUB/XSUB does not synchronously confirm a subscription has propagated
-    to the broker before the publisher's first send. Tests that publish
-    immediately after stack startup may lose messages. A short asyncio
-    sleep gives the proxy thread + executor subscriber loop time to
-    establish the subscription before the test publishes.
-
-    Args:
-        stack_xsub: Broker XSUB endpoint (unused; kept for future
-            handshake-based readiness check).
-        instrument: Instrument symbol the test will publish for.
-    """
-    del stack_xsub, instrument
-    await asyncio.sleep(0.5)
 
 
 async def _stop_background_process(
@@ -301,133 +279,138 @@ async def paper_e2e_stack(
         )
 
 
-def _per_coordinator_settings(
-    base: Any,
-    instance_id: int,
-    instance_count: int = 2,
-) -> SimpleNamespace:
-    """Copy every attribute from ``base`` and overlay coordinator identity.
+class _PartitionCoordinator(TraderCoordinator):
+    """Observe completed routing on SQLite without claiming row-lock coverage.
 
-    Used by :func:`two_coordinator_stack` to produce per-instance
-    settings that differ ONLY on ``coordinator_instance_id`` while
-    sharing ``coordinator_instance_count``. All other fields
-    (db_url, zmq endpoints, risk_*, etc.) come from the autouse mock
-    so the two coordinators land in the same broker + DB.
+    This test-only coordinator verifies the production startup refusal before
+    supplying static ownership for routing and recovery. No exchange clients
+    or order executors are started. Every repository operation uses SQLite.
     """
-    fields: dict[str, Any] = {k: getattr(base, k) for k in dir(base) if not k.startswith("_")}
-    fields["coordinator_instance_id"] = instance_id
-    fields["coordinator_instance_count"] = instance_count
-    return SimpleNamespace(**fields)
+
+    def __init__(self, base: AppSettings, instance: int) -> None:
+        """Add a distinct subscription so XPUB can prove both routes are ready."""
+        fields = {k: getattr(base, k) for k in dir(base) if not k.startswith("_")}
+        fields.update(coordinator_instance_id=instance, coordinator_instance_count=2)
+        self.ready_topic = f"signals.paper.BTC-USD.ready{instance}"
+        self.processed: list[str] = []
+        super().__init__(
+            signal_topics=[_SIGNAL_TOPIC_PREFIX, self.ready_topic],
+            settings=cast(AppSettings, SimpleNamespace(**fields)),
+        )
+
+    def _build_ownership(self) -> ShardOwnership:
+        """Check the real deployment guard and inject only the routing identity."""
+        assert self.repository.dialect_name == "sqlite"
+        with pytest.raises(ValueError, match="unsupported on a SQLite"):
+            super()._build_ownership()
+        return ShardOwnership(
+            self.settings.coordinator_instance_id, self.settings.coordinator_instance_count
+        )
+
+    async def _on_signal(self, signal: SignalData) -> None:
+        """Record receipt only after the actual coordinator finishes routing."""
+        await super()._on_signal(signal)
+        self.processed.append(signal.public_id)
 
 
 @dataclass
 class TwoCoordinatorStack:
-    """Container for the N=2 partitioning integration stack.
+    """Own both coordinator lifetimes, a loopback signal publisher and a single ledger."""
 
-    Attributes:
-        broker: Running ZmqBrokerThread shared by both coordinators.
-        executor: Running PaperOrderExecutor (background task).
-        traders: Tuple of the two running TraderCoordinator instances
-            (trader_0 at instance_id=0, trader_1 at instance_id=1).
-        trader_tasks: Background tasks for each ``trader.start()`` loop.
-        executor_task: Background task for ``executor.start()``.
-        xsub_endpoint: Broker XSUB endpoint (publishers connect here).
-        xpub_endpoint: Broker XPUB endpoint (subscribers connect here).
-        client_context: zmq.asyncio.Context owned by the test for
-            signal injection / event observation.
-        base_mock: Raw autouse mock settings object — scenario tests
-            can build a third coordinator via
-            :func:`_per_coordinator_settings` for restart scenarios.
-    """
+    settings: AppSettings
+    repository: SQLAlchemyRepository
+    publisher: zmq.asyncio.Socket
+    traders: list[_PartitionCoordinator]
+    tasks: list[asyncio.Task[None]]
 
-    broker: ZmqBrokerThread
-    executor: PaperOrderExecutor
-    traders: tuple[TraderCoordinator, TraderCoordinator]
-    trader_tasks: tuple[asyncio.Task[None], asyncio.Task[None]]
-    executor_task: asyncio.Task[None]
-    xsub_endpoint: str
-    xpub_endpoint: str
-    client_context: zmq.asyncio.Context
-    base_mock: Any
+    def assert_running(self) -> None:
+        """Surface failed startup and supervision errors before testing negative outcomes."""
+        for task in self.tasks:
+            if task.done():
+                task.result()
+                pytest.fail(f"{task.get_name()} exited early")
+
+    async def wait_ready(self) -> None:
+        """Wait for recovery and the real signal subscriptions of both instances."""
+        waiting = {trader.ready_topic.encode() for trader in self.traders}
+        async with asyncio.timeout(10):
+            while waiting or not all(trader._lifetime.workers for trader in self.traders):
+                self.assert_running()
+                if await self.publisher.poll(timeout=50):
+                    frame = await self.publisher.recv()
+                    if frame.startswith(b"\x01"):
+                        waiting.discard(frame[1:])
+        self.assert_running()
+        for trader in self.traders:
+            assert trader.repository is self.repository
+            assert not trader._recovery_certification_failed
+
+    async def publish(self, signals: list[SignalData]) -> None:
+        """Synchronize on both listeners finishing the same ordered batch."""
+        self.assert_running()
+        for trader in self.traders:
+            trader.processed.clear()
+        for signal in signals:
+            topic = f"signals.{signal.exchange}.{signal.instrument}.live"
+            await self.publisher.send_multipart([topic.encode(), signal.to_json().encode()])
+        expected = [signal.public_id for signal in signals]
+        async with asyncio.timeout(5):
+            while any(len(trader.processed) < len(expected) for trader in self.traders):
+                self.assert_running()
+                await asyncio.sleep(0.01)
+        self.assert_running()
+        for trader in self.traders:
+            assert trader.processed == expected
+            assert not trader._recovery_certification_failed
+
+    async def stop(self, index: int) -> None:
+        """Join the instance currently occupying the slot, including any replacement."""
+        await _stop_paper_service(self.traders[index], self.tasks[index])
+
+    async def restart_second(self) -> None:
+        """Replace only instance one and await the end of its full recovery pass."""
+        self.assert_running()
+        await self.stop(1)
+        self.traders[1] = _PartitionCoordinator(self.settings, 1)
+        self.tasks[1] = asyncio.create_task(self.traders[1].start(), name="restarted coordinator 1")
+        async with asyncio.timeout(10):
+            while not self.traders[1]._lifetime.workers:
+                self.assert_running()
+                await asyncio.sleep(0.01)
+        self.assert_running()
+        assert self.traders[1].repository is self.repository
+        assert not self.traders[1]._recovery_certification_failed
 
 
 @pytest_asyncio.fixture
 async def two_coordinator_stack(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> AsyncIterator[TwoCoordinatorStack]:
-    """Spin up broker + paper executor + TWO TraderCoordinator instances.
-
-    The dialect override is local to this partitioning fixture. SQLite
-    cannot prove PostgreSQL row locking, which is outside these scenarios.
-    Both coordinators share the same ZMQ broker + SQLite DB. Each is
-    constructed with its own ``coordinator_instance_id`` (0, 1) via
-    the ``settings=`` kwarg on ``TraderCoordinator.__init__``.
-    The fixture reuses :func:`_patch_settings_for_e2e` for broker +
-    executor + module-level ``_bootstrap_settings`` patching
-    (essential — ``_setup_signal_subscriber`` reads the module-level
-    variable), then threads per-coordinator ownership via
-    ``settings=``.
-
-    Readiness: gives the broker proxy thread + both coordinator
-    subscribers time to establish subscriptions before yielding.
-    The ``_wait_for_executor_subscription`` sleep-based approach works
-    for these integration tests because they publish after the
-    yield (giving the subscribers extra time beyond the initial
-    sleep).
-    """
-    xsub_port = _free_tcp_port()
-    xpub_port = _free_tcp_port()
-    xsub_endpoint = f"tcp://127.0.0.1:{xsub_port}"
-    xpub_endpoint = f"tcp://127.0.0.1:{xpub_port}"
-    _patch_settings_for_e2e(monkeypatch, xsub_endpoint, xpub_endpoint)
-
-    monkeypatch.setattr(
-        "snapper.data.repository.SQLAlchemyRepository.dialect_name",
-        property(lambda _self: "postgresql"),
-    )
-    base_mock = snapper_settings.get_settings()
-
-    broker = ZmqBrokerThread(xsub_endpoint=xsub_endpoint, xpub_endpoint=xpub_endpoint)
-    broker.start()
-
-    executor = PaperOrderExecutor()
-    executor._credentials = {"initial_balance": "1000000"}
-    executor_task = asyncio.create_task(executor.start())
-
-    trader_0 = TraderCoordinator(
-        signal_topics=[_SIGNAL_TOPIC_PREFIX],
-        settings=cast(AppSettings, _per_coordinator_settings(base_mock, 0)),
-    )
-    trader_1 = TraderCoordinator(
-        signal_topics=[_SIGNAL_TOPIC_PREFIX],
-        settings=cast(AppSettings, _per_coordinator_settings(base_mock, 1)),
-    )
-    trader_0_task = asyncio.create_task(trader_0.start())
-    trader_1_task = asyncio.create_task(trader_1.start())
-
-    client_context = zmq.asyncio.Context()
-
-    await _wait_for_executor_subscription(xsub_endpoint, "BTC-USD")
-    await asyncio.sleep(0.3)
-
-    stack = TwoCoordinatorStack(
-        broker=broker,
-        executor=executor,
-        traders=(trader_0, trader_1),
-        trader_tasks=(trader_0_task, trader_1_task),
-        executor_task=executor_task,
-        xsub_endpoint=xsub_endpoint,
-        xpub_endpoint=xpub_endpoint,
-        client_context=client_context,
-        base_mock=base_mock,
-    )
-    try:
+    """Exercise partitioning on a private ledger without starting any executor."""
+    async with AsyncExitStack() as cleanup:
+        broker = ZmqBrokerThread(
+            xsub_endpoint="tcp://127.0.0.1:*", xpub_endpoint="tcp://127.0.0.1:*"
+        )
+        broker.start()
+        cleanup.callback(broker.stop)
+        _patch_settings_for_e2e(monkeypatch, broker.xsub_endpoint, broker.xpub_endpoint)
+        settings = snapper_settings.get_settings()
+        db_url = f"sqlite+aiosqlite:///{tmp_path}/partition.db"
+        monkeypatch.setattr(settings, "db_url", db_url)
+        repository = get_repository(db_url)
+        assert isinstance(repository, SQLAlchemyRepository)
+        cleanup.push_async_callback(repository.engine.dispose)
+        await repository.create_all()
+        context = zmq.asyncio.Context()
+        cleanup.callback(context.destroy, linger=0)
+        publisher = context.socket(zmq.XPUB)
+        publisher.connect(broker.xsub_endpoint)
+        stack = TwoCoordinatorStack(settings, repository, publisher, [], [])
+        for instance in range(2):
+            trader = _PartitionCoordinator(settings, instance)
+            stack.traders.append(trader)
+            stack.tasks.append(asyncio.create_task(trader.start(), name=f"coordinator {instance}"))
+            cleanup.push_async_callback(stack.stop, instance)
+        await stack.wait_ready()
         yield stack
-    finally:
-        for trader, task in zip(stack.traders, stack.trader_tasks, strict=True):
-            await _stop_background_process(trader.stop(), task)
-        await _stop_background_process(executor.stop(), executor_task)
-        with contextlib.suppress(Exception):
-            broker.stop()
-        with contextlib.suppress(Exception):
-            client_context.term()

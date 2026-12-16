@@ -6,5 +6,5 @@ executor -> DB -> ZMQ event flow without mocked transports. They are
 intentionally excluded from the default `make test` / `make check-all`
 run via the `integration` pytest marker (configured in pyproject.toml
 [tool.pytest.ini_options]). Run the suite with `make test-integration`
-or the short-selling cases alone with `make test-paper-short`.
+or the paper position and partitioning cases with `make test-coordinators`.
 """

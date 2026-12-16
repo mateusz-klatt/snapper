@@ -51,8 +51,8 @@ jobs:
       - name: Check for type drift
         run: make ui-check-types
 
-      - name: Verify paper fills, position closes and reversals
-        run: make test-paper-short
+      - name: Verify paper positions, shard ownership and restart recovery
+        run: make test-coordinators
 
       - name: Report runner storage before quality gate
         continue-on-error: true
