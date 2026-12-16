@@ -849,3 +849,26 @@ def test_a_trade_payload_that_is_not_a_list_ends_every_trade_stream() -> None:
         client._handle_trade_data({"symbol": "ETH/EUR"})
     snapshot = client._health_tracker.snapshot()
     assert all(entry.awaiting_replay for entry in snapshot.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [None, {"symbol": "ETH/EUR"}], ids=["null", "object"])
+async def test_a_routed_trade_update_whose_data_is_not_a_list_ends_every_stream(
+    data: object,
+) -> None:
+    """A trade update routed from the socket with malformed data fails closed.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: The channel router receives a trade update whose data is null or an object.
+    Then: Both streams await their next frame.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+        lambda symbol: symbol.replace("/", "-"),
+    ):
+        await client._handle_channel_data({"channel": "trade", "type": "update", "data": data})
+    snapshot = client._health_tracker.snapshot()
+    assert all(entry.awaiting_replay for entry in snapshot.values())
