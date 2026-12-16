@@ -3595,17 +3595,24 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return []
 
     def _drain_aggregator_repair_signals(self) -> None:
-        """Drain pure aggregator repair signals into publisher repair queues."""
+        """Drain pure aggregator repair signals into publisher repair queues.
+
+        A live window withheld for lack of a full minute grid is queued for
+        repair only when its key is protected, which on Kraken means a symbol
+        the native catchup reconciles. Any other symbol never receives the
+        missing minutes, so its repair could only sit in the bounded queue and
+        crowd out repairs that can finish; its window stays missing instead.
+        """
         self._record_late_candle_drops(self._pop_aggregator_late_drops())
         self._record_seeded_incomplete_window_repairs(
             self._pop_aggregator_seeded_incomplete_windows()
         )
         aggregator = self._candle_aggregator
         voids = aggregator.pop_grid_voids() if isinstance(aggregator, CandleAggregator) else []
-        if voids:
-            self._recover_voided_candle_windows(
-                [_CandleRepairKey(symbol, timeframe, begin) for symbol, timeframe, begin in voids]
-            )
+        keys = [_CandleRepairKey(symbol, timeframe, begin) for symbol, timeframe, begin in voids]
+        repairable = [key for key in keys if self._candle_repair_key_protected(key)]
+        if repairable:
+            self._recover_voided_candle_windows(repairable)
 
     def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
         """Switch the aggregator to full-grid mode where the 1m plane states quiet minutes.

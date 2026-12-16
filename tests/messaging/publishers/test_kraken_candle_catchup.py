@@ -37,6 +37,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_current_revision
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
@@ -5266,3 +5267,85 @@ def test_kraken_routes_grid_voids_to_voided_recovery() -> None:
 def _minute_bar(begin: datetime) -> CandleUpdate:
     """Build one complete BTC-EUR 1m bar starting at ``begin``."""
     return CandleUpdate("BTC-EUR", 10.0, 12.0, 9.0, 11.0, 10.5, 7, 3.25, begin, 60)
+
+
+def test_kraken_does_not_queue_grid_voids_that_catchup_cannot_repair() -> None:
+    """A withheld window of a symbol outside the catchup is left missing, not queued.
+
+    Given: A full-grid aggregator whose 10:00 hour misses a minute for a thin pair.
+    When: The aggregator's repair signals are drained.
+    Then: Nothing is handed to voided-window recovery.
+    """
+    publisher, _send = _live_hour_publisher()
+    aggregator = CandleAggregator(["1h"], live_epoch=HOUR)
+    aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+    publisher._candle_aggregator = aggregator
+    for minute in [*range(37), *range(38, 62)]:
+        aggregator.fold(replace(_minute_bar(HOUR + timedelta(minutes=minute)), symbol="FWOG-EUR"))
+    recover = MagicMock()
+    publisher._recover_voided_candle_windows = recover
+    publisher._drain_aggregator_repair_signals()
+    recover.assert_not_called()
+
+
+def test_kraken_dark_resubscribe_without_a_reconnect_withholds_only_the_dark_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 11:48 case end to end: a dark re-subscribe on a live socket.
+
+    Given: ETH-EUR live and trading every minute from 11:40 on a real tracker,
+        claimed for dark recovery at 11:48:10 and ACKed again at 11:52:30.
+    When: Its minutes are folded into a full-grid 5m aggregator through the publisher.
+    Then: 11:40 closes complete, 11:45 and 11:50 are withheld for repair, and
+        11:55 closes complete again; nothing else is published.
+    """
+    clock = {"wall": 0.0}
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges._subscription_health.time.time", lambda: clock["wall"]
+    )
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges._subscription_health.time.monotonic",
+        lambda: clock["wall"],
+    )
+    publisher, _send = _live_hour_publisher()
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker = SubscriptionHealthTracker(
+        data_stale_threshold_s=60.0,
+        dark_recovery_threshold_multiplier=1.0,
+        dark_recovery_channels=frozenset({"trade"}),
+    )
+    tracker = client._health_tracker
+    publisher._exchange_client = client
+    start = HOUR.replace(hour=11, minute=40)
+    clock["wall"] = start.timestamp() - 30.0
+    tracker.mark_confirmed("trade", "ETH/EUR")
+    aggregator = CandleAggregator(["5m"], live_epoch=HOUR)
+    aggregator.require_full_grid(publisher._trade_minute_is_live, lambda: True)
+    published: list[str] = []
+
+    def fold(minute: int) -> None:
+        """Fold one ETH-EUR minute at its own wall time."""
+        begin = start + timedelta(minutes=minute)
+        clock["wall"] = begin.timestamp() + 5.0
+        if minute <= 7 or minute >= 13:
+            tracker.mark_data_seen("trade", "ETH/EUR")
+        bar = replace(_minute_bar(begin), symbol="ETH-EUR")
+        for label, closed in aggregator.fold(bar):
+            published.append(f"{label} {closed.interval_begin:%H:%M}")
+
+    with patch(
+        "snapper.messaging.publishers.kraken.native_to_kraken_websocket",
+        lambda symbol: symbol.replace("-", "/"),
+    ):
+        for minute in range(8):
+            fold(minute)
+        clock["wall"] = (start + timedelta(minutes=8, seconds=10)).timestamp()
+        entry = next(e for e in tracker.list_due_dark_recovery() if e.symbol == "ETH/EUR")
+        assert tracker.mark_dark_recovery("trade", "ETH/EUR", expected=entry)
+        clock["wall"] = (start + timedelta(minutes=12, seconds=30)).timestamp()
+        tracker.mark_confirmed("trade", "ETH/EUR")
+        for minute in range(13, 22):
+            fold(minute)
+    voids = [f"{tf} {begin:%H:%M}" for _symbol, tf, begin in aggregator.pop_grid_voids()]
+    assert published == ["5m 11:40", "5m 11:55"]
+    assert voids == ["5m 11:45", "5m 11:50"]
