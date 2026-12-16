@@ -428,7 +428,11 @@ class CandleAggregator:
 
         The same two steps as :meth:`flush`, at ``through`` itself: the mark
         already accounts for the producer's grace and the consumer's progress, so
-        no grace is subtracted. A no-op unless forward-fill is enabled.
+        no grace is subtracted. A no-op unless forward-fill is enabled or the
+        full grid is active. In grid mode nothing is filled, but sealing at the
+        mark reports a window that cannot be complete as soon as its minutes are
+        final, rather than only when the symbol next trades, so its repair can
+        still be announced in time.
 
         Args:
             through: Boundary the handled completion mark certifies.
@@ -438,7 +442,7 @@ class CandleAggregator:
         Returns:
             Closed and forward-filled bars as ``(timeframe_label, candle)`` pairs.
         """
-        if not self._forward_fill:
+        if not self._forward_fill and not self._grid_active():
             return []
         return self._seal_through(through, fill_at=produced_at)
 

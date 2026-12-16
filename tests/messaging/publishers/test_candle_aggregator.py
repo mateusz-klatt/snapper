@@ -1518,3 +1518,20 @@ class TestFullGrid:
         ]
         aggregator.flush(_at(10, 15) + timedelta(days=30))
         assert aggregator.pop_grid_voids() == []
+
+    def test_a_mark_seals_a_partial_window_in_grid_mode_without_forward_fill(self) -> None:
+        """A completion mark reports a window that cannot complete before the symbol trades again.
+
+        Given: A full-grid aggregator without forward-fill holding 10:20 to 10:22 for ETH-EUR,
+        When: A mark certifies every minute through 10:26, first with the grid off, then on,
+        Then: The grid-off mark seals nothing, and the grid-on mark reports 10:20 at once.
+        """
+        active = {"on": False}
+        aggregator = CandleAggregator(["5m"], live_epoch=_at(10, 0))
+        aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: active["on"])
+        for minute in (20, 21, 22):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        assert aggregator.flush_through(_at(10, 26), _at(10, 26)) == []
+        active["on"] = True
+        assert aggregator.flush_through(_at(10, 26), _at(10, 26)) == []
+        assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]
