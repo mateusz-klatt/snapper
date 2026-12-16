@@ -318,6 +318,12 @@ frame replayed after the mode later flips to `enabled` can never
 execute; if the disposition cannot complete, the entry is parked for
 the reconciliation loop to rerun.
 
+The [wallet-wide live halt](docs/operations.md#wallet-wide-live-halt) gives
+the owner one stop for every live wallet and venue. The stop commits first, then
+cancels working orders, including resting stop-loss and take-profit orders. It
+never closes a position. While latched, the live order gates admit only proven
+reductions, subject to the live mode interlock and existing caps.
+
 Private fill streams are supervised: a dead venue execution stream is
 respawned with capped backoff, each respawn reconciles fills missed
 during the dark window before resubscribing, and executor startup

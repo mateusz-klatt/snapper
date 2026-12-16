@@ -448,6 +448,7 @@ class ExchangeOrderSnapshot:
     counter_filled: float | None = None
     counter_filled_decimal: str | None = None
     amount_is_order_size: bool = True
+    reduce_only: bool = False
 
 
 @dataclass

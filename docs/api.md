@@ -4922,3 +4922,31 @@ triage, manual venue resolution, attestation — is documented in
 | ----- | ----------- |
 | `GET /api/paired-execution/incidents` | Per-scope incidents: active halts ∪ exposed groups with per-leg signed exposure (`READ_POSITIONS`, wallet-scoped) |
 | `POST /api/paired-execution/groups/{group_public_id}/terminalize` | Attest a `manual_intervention` group resolved at the venue (`MANAGE_PAIRED_EXECUTION`, CSRF; 404 also covers out-of-scope wallets, 409 when not attestable) |
+
+## Live halt
+
+One durable latch stops live trading on every wallet and venue. The operator
+workflow is documented in
+[operations.md](operations.md#wallet-wide-live-halt).
+
+| Route | Description |
+| ----- | ----------- |
+| `GET /api/live-halt/status` | Latch state, episode, and the latest cancel of every working live order (`stop:live_trading`) |
+| `POST /api/live-halt/stop` | Commit the stop with a `reason`, then request cancels for all working live orders (`stop:live_trading`, CSRF) |
+| `POST /api/live-halt/reset` | Release the stop with a `reason` and the reviewed `episode_id` (`reset:live_halt`, CSRF; 409 when the episode differs, no stop is set, `live_trading_mode` is not `halted`, or stop targets remain unresolved) |
+
+For unresolved orders, reset returns HTTP 409 with `live_halt_unresolved_orders`.
+After review, a caller with reset permission can include the optional boolean
+`override_unresolved` set to `true`. The audit records the flag and unresolved
+command or venue order identities. Episode and mode checks still apply.
+
+The protection report remains pending or unknown until all exposed wallets
+have a successful venue inventory after the stop and protective outcomes are
+final. A failed cancel attempt can still have a confirmed cancelled target.
+The follow-up reports outstanding uncertainty after five minutes.
+
+Walutomat and Kraken Futures refuse live submits with `live_halt_unfenced_venue`.
+Cancels remain available. Restart the executor after key rotation. A revoked
+old key prevents cancels until restart. With an open position, stop first and
+wait until the wallet is flat before setting `live_trading_mode=halted`,
+which also blocks sells.

@@ -1,0 +1,376 @@
+"""Prove that only a proven reduction passes a live size cap."""
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.engine.service import TradingEngineService
+from snapper.application.engine.service import prepare_configured_strategy_order
+from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.live_cap_exemption import LIVE_CAP_EXEMPT_REDUCTION
+from snapper.application.trade.live_cap_exemption import commit_exemption
+from snapper.application.trade.live_cap_exemption import read_reduction_cap_exemption
+from snapper.application.trade.live_cap_exemption import reduction_cap_exemption_enabled
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
+from snapper.application.trade.live_notional import LiveOrderTerms
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.core.types import ExchangeEnum
+from snapper.data.models import Control
+from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.messaging.infrastructure.publisher import MessagePublisher
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.helpers.live_halt import HALT_INSTRUMENT
+from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import seed_cap_reduction_exemption
+from tests.helpers.live_halt import seed_position
+from tests.helpers.live_halt import set_live_mode
+from tests.helpers.live_halt import stop
+from tests.strategies import test_heartbeat_consult_live as heartbeat
+from tests.strategies.test_heartbeat_consult_live import _approved_outcome
+from tests.strategies.test_heartbeat_consult_live import _Harness
+
+_SELL = LiveHaltOrder("kraken", HALT_WALLET, "sell", 1, instrument_public_id=HALT_INSTRUMENT)
+_REFUSAL = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+
+
+@pytest.fixture
+async def halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide an isolated schema without any cap settings, so every cap refuses."""
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'caps.db'}")
+    await repository.create_all()
+    try:
+        yield repository
+    finally:
+        await repository.engine.dispose()
+
+
+async def _audits(repository: SQLAlchemyRepository) -> list[dict[str, str]]:
+    """Return the payloads of all stored exemptions."""
+    async with repository.session() as session:
+        rows = await session.scalars(
+            select(Control.payload).where(Control.message_type == "live-cap-exemption")
+        )
+        return [json.loads(payload) for payload in rows if payload is not None]
+
+
+@pytest.mark.parametrize(
+    ("order", "sibling", "exempt"),
+    [
+        (_SELL, 0.0, True),
+        (_SELL, 0.5, False),
+        (replace(_SELL, quantity=1.5), 0.0, False),
+        (replace(_SELL, side="buy"), 0.0, False),
+        (replace(_SELL, leverage=2, reduce_only=True), 0.0, False),
+        (replace(_SELL, wallet_public_id="other"), 0.0, False),
+    ],
+)
+async def test_only_a_proven_reduction_is_exempt(
+    halt_repo: SQLAlchemyRepository, order: LiveHaltOrder, sibling: float, exempt: bool
+) -> None:
+    """Replace a cap refusal only with the proof the halt uses, and audit it.
+
+    Given: A cash position of one unit, with or without a resting sell.
+    When: A cap refused an order and the exemption is asked for.
+    Then: Only a sell that fits the unclaimed position passes, with one audit row.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    if sibling:
+        await add_rows(halt_repo, halt_order("resting", quantity=sibling))
+    if exempt:
+        await commit_exemption(halt_repo, order, _REFUSAL)
+    else:
+        with pytest.raises(LiveSubmitRefusalError) as caught:
+            await commit_exemption(halt_repo, order, _REFUSAL)
+        assert caught.value is _REFUSAL
+    audits = await _audits(halt_repo)
+    assert [(a["reason_code"], a["cap"], a["quantity"]) for a in audits] == (
+        [(LIVE_CAP_EXEMPT_REDUCTION, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, "1")] if exempt else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("quantity", "committed", "exempt"),
+    [(1.0, 0.0, True), (0.6, 0.4, True), (1.01, 0.0, False), (1.0, 0.1, False)],
+)
+async def test_short_cover_exemption_respects_unclaimed_quantity(
+    halt_repo: SQLAlchemyRepository, quantity: float, committed: float, exempt: bool
+) -> None:
+    """Apply the same position and sibling proof to a short cover at both gates.
+
+    Given: A latched margin short and the reduction exemption enabled.
+    When: A reduce-only buy exceeds the cap and another buy may claim part of the short.
+    Then: Both gates admit only the quantity still available, and only exemptions are audited.
+    """
+    await seed_position(halt_repo, -1, leverage=2)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await stop(halt_repo)
+    if committed:
+        await add_rows(halt_repo, halt_order("sibling", side="buy", leverage=2, quantity=committed))
+    cover = replace(_SELL, side="buy", quantity=quantity, leverage=2, reduce_only=True)
+    if exempt:
+        assert await require_live_halt_admission(halt_repo, cover)
+        await commit_exemption(halt_repo, cover, _REFUSAL)
+        assert [(a["side"], a["quantity"]) for a in await _audits(halt_repo)] == [
+            ("buy", str(quantity))
+        ]
+        return
+    with pytest.raises(LiveSubmitRefusalError):
+        await require_live_halt_admission(halt_repo, cover)
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await commit_exemption(halt_repo, cover, _REFUSAL)
+    assert await _audits(halt_repo) == []
+
+
+async def test_exemption_that_cannot_be_stored_keeps_the_cap() -> None:
+    """Keep the refusal when the proof or its audit row cannot be handled.
+
+    Given: A repository whose session fails.
+    When: The exemption is asked for.
+    Then: The cap's own refusal is raised.
+    """
+    repository = MagicMock(spec=Repository)
+    repository.session.side_effect = RuntimeError("offline")
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        await commit_exemption(repository, _SELL, _REFUSAL)
+
+
+@pytest.mark.parametrize(("side", "quantity"), [("sell", 1.0), ("sell", 1.1), ("buy", 1.0)])
+@pytest.mark.parametrize("setting", ["true", "false", None, "invalid", "encrypted"])
+async def test_admission_lets_a_reduction_past_the_order_cap(
+    halt_repo: SQLAlchemyRepository, side: str, quantity: float, setting: str | None
+) -> None:
+    """Admit a full close through the real caps guard while the EUR cap refuses.
+
+    Given: A held unit and an EUR cap that no order can meet.
+    When: A strategy submits an order through the enforcer.
+    Then: Only the close that fits the position is admitted.
+    """
+    await seed_position(halt_repo, 1.0)
+    if setting is not None:
+        await seed_cap_reduction_exemption(
+            halt_repo,
+            "true" if setting == "encrypted" else setting,
+            encrypted=setting == "encrypted",
+        )
+    enforcer = TradingCapsEnforcer(halt_repo, USDConverter(halt_repo))
+    submission = TradeCommandSubmission(
+        user_public_id=None,
+        operator_public_id=None,
+        wallet_public_id=HALT_WALLET,
+        instrument_public_id=HALT_INSTRUMENT,
+        command_type="submit",
+        side=side,
+        order_type="market",
+        quantity=quantity,
+        price=None,
+        source_surface="strategy",
+        idempotency_key=None,
+        execution_exchange="kraken",
+    )
+    if setting == "true" and (side, quantity) == ("sell", 1.0):
+        async with enforcer.guard_service_principal(submission) as guard:
+            assert guard.submission.quantity == quantity
+        assert len(await _audits(halt_repo)) == 1
+        return
+    with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        async with enforcer.guard_service_principal(submission):
+            pytest.fail("The capped order was admitted")
+    assert await _audits(halt_repo) == []
+
+
+async def test_unreadable_opt_in_is_off() -> None:
+    """Keep admission fail-closed when policy reads fail.
+
+    Given: A setting query and a repository session that each raise an error.
+    When: The transaction and the strategy preview check the opt-in.
+    Then: Both readers return false.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.execute.side_effect = OSError
+    assert not await reduction_cap_exemption_enabled(session)
+    repository = MagicMock(spec=Repository)
+    repository.session.side_effect = OSError
+    assert not await read_reduction_cap_exemption(repository)
+
+
+async def test_order_cap_exemption_uses_the_callers_transaction(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep admission and its audit in the existing write transaction.
+
+    Given: The opt-in is true and the order only reduces a durable position.
+    When: A caller checks the EUR cap with its own session.
+    Then: The audit becomes visible to other sessions only when the caller commits.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    terms = LiveOrderTerms("kraken", HALT_INSTRUMENT, "market", 1.0, None, "sell")
+    async with halt_repo.session() as session:
+        await require_live_notional_or_reduction(halt_repo, terms, _SELL, session)
+        await session.flush()
+        assert await _audits(halt_repo) == []
+        await session.commit()
+    assert [audit["cap"] for audit in await _audits(halt_repo)] == [
+        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+    ]
+
+
+@pytest.mark.parametrize(
+    ("durable_position", "target", "setting", "command"),
+    [
+        (1.0, 0.0, "true", "close-1"),
+        (0.5, 0.0, "true", None),
+        (1.0, 2.0, "true", None),
+        (1.0, 0.0, "false", None),
+        (1.0, 0.0, None, None),
+        (1.0, 0.0, "invalid", None),
+        (-1.0, 0.0, "true", "close-1"),
+        (-0.5, 0.0, "true", None),
+        (-1.0, 0.0, "false", None),
+    ],
+)
+async def test_strategy_close_may_exceed_its_quantity_cap(
+    halt_repo: SQLAlchemyRepository,
+    durable_position: float,
+    target: float,
+    setting: str | None,
+    command: str | None,
+) -> None:
+    """Size a full close above ``max_order_base_qty`` only with the durable proof.
+
+    Given: An engine with a one-unit long or short under a cap of 0.4.
+    When: It closes with and without a matching stored position, or adds to it.
+    Then: Only the proven close is written, and the others report the cap.
+    """
+    leverage = 2 if durable_position < 0 else None
+    await seed_position(halt_repo, durable_position, leverage=leverage)
+    if setting is not None:
+        await seed_cap_reduction_exemption(halt_repo, setting)
+    engine = _cap_engine(halt_repo)
+    engine.cfg.leverage = leverage
+    engine.position_qty = -1.0 if leverage else 1.0
+    policy = LiveStrategyOrderPolicy(
+        strategy_name="trend",
+        wallet_public_id=HALT_WALLET,
+        operator_public_id="operator",
+        max_order_base_qty=Decimal("0.4"),
+        registry_name="trend",
+        order_base_qty=Decimal("0.4"),
+    )
+    with patch.object(
+        engine, "_persist_strategy_order", AsyncMock(return_value="close-1")
+    ) as write:
+        assert await engine.execute_desired_units(target, 100.0, policy=policy) == command
+    audits = await _audits(halt_repo)
+    if command is None:
+        write.assert_not_awaited()
+        assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
+        assert audits == []
+        return
+    (call,) = write.await_args_list
+    intent = call.args[0]
+    assert intent.options["reduce_only"] is (leverage is not None)
+    assert intent.options["leverage"] == leverage
+    side = "buy" if leverage else "sell"
+    assert intent.side == side
+    assert [(a["cap"], a["side"], a["quantity"]) for a in audits] == [
+        ("quantity exceeds live strategy cap", side, "1.0")
+    ]
+
+
+def _cap_engine(halt_repo: SQLAlchemyRepository) -> TradingEngineService:
+    """Bind the engine to the same live instrument as the durable proof."""
+    publisher = MagicMock(spec=MessagePublisher)
+    publisher.tracker = MagicMock(spec=SequenceTracker)
+    return TradingEngineService(
+        HALT_MARKET,
+        publisher,
+        exchange=ExchangeEnum.KRAKEN,
+        wallet_public_id=HALT_WALLET,
+        repository=halt_repo,
+        outbox=MagicMock(spec=OutboxDispatcher),
+        instrument_specs={
+            HALT_MARKET: {
+                "public_id": HALT_INSTRUMENT,
+                "lot_size": 1e-8,
+                "quantity_unit": "base_asset",
+                "native_order_quantity_unit": "base_asset",
+            }
+        },
+    )
+
+
+async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 3% exit closes the recorded lot even if another lot arrives before sizing.
+
+    Given: A recorded lot, enabled live mode and a latched halt.
+    When: Price falls by 3% and the wallet grows before sizing.
+    Then: The admitted and audited exit covers only the recorded lot.
+    """
+    monkeypatch.setattr(heartbeat, "_OPEN_AT", datetime.now(UTC) - timedelta(hours=1))
+    monkeypatch.setattr(heartbeat, "_INSTRUMENT", HALT_MARKET)
+    harness = _Harness(monkeypatch, _approved_outcome(), heartbeat._config(outputs=[HALT_MARKET]))
+    await harness.enter(fill=False)
+    harness.wallet.hold(average_price=51000.0, instrument=HALT_MARKET)
+    await seed_position(halt_repo, 0.0008)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    await set_live_mode(halt_repo, "enabled")
+    assert (await stop(halt_repo)).state.latched
+    harness.wallet.price = 49470.0
+    await harness.check()
+    assert harness.emit.await_args is not None
+    signal = harness.emit.await_args.args[0]
+    assert signal.strength == 0 and signal.max_close_base_qty == Decimal("0.0004")
+    engine = _cap_engine(halt_repo)
+    engine.position_qty = 0.0008
+    policy = LiveStrategyOrderPolicy(
+        strategy_name="heartbeat",
+        wallet_public_id=HALT_WALLET,
+        operator_public_id="operator",
+        max_order_base_qty=Decimal("0.0002"),
+        registry_name="heartbeat_consult_live",
+        order_base_qty=Decimal("0.0002"),
+    )
+    prepared = await prepare_configured_strategy_order(
+        engine, signal.strength, signal.price, policy, signal.max_close_base_qty
+    )
+    assert prepared is not None and not isinstance(prepared.quantity, float)
+    assert prepared.quantity.base_amount == signal.max_close_base_qty
+    order = replace(_SELL, quantity=prepared.quantity.serialized, side=prepared.side)
+    assert await require_live_halt_admission(halt_repo, order)
+    async with halt_repo.session() as session:
+        await require_fenced_live_halt_admission(session, order)
+    with patch.object(engine, "_persist_strategy_order", AsyncMock(return_value="exit")):
+        assert (
+            await engine.execute_desired_units(0, signal.price, policy=policy, prepared=prepared)
+            == "exit"
+        )
+    assert [row["quantity"] for row in await _audits(halt_repo)] == ["0.0004"]

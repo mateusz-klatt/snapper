@@ -32,6 +32,7 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
+from snapper.application.notify import live_halt_paging
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import _map_result
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
@@ -50,9 +51,12 @@ from snapper.application.notify.sidecar import _is_pg_serialization_failure
 from snapper.application.notify.sidecar import _OutageDelay
 from snapper.application.notify.sidecar import _PrefetchedBatchCaches
 from snapper.application.notify.sidecar import _priority_to_apns
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
 from snapper.core.json_types import JsonObject
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
+from snapper.data.models import AlertEvent
 from snapper.data.models import NotificationDevice
 from snapper.data.models import User
 from snapper.data.repository import Repository
@@ -1660,6 +1664,53 @@ class TestSidecarStart:
 
         scanner.start.assert_awaited_once()
         assert scanner.stop.await_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_live_halt_page_is_stored_by_the_running_sidecar(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stop from any source reaches the owner through the normal alert path.
+
+        Given: A trigger that only committed the latch, and one recipient.
+        When: The sidecar starts.
+        Then: It stores one safety-critical alert and stops the scanner on exit.
+        """
+        async with repo.session() as session:
+            await latch_live_halt(session, "Drawdown", LiveHaltActor("system", "dd", "system"))
+            await session.commit()
+        monkeypatch.setattr(
+            live_halt_paging,
+            "resolve_live_halt_recipients",
+            AsyncMock(return_value={"user-1": None}),
+        )
+        sidecar, _ = _make_sidecar(repo)
+        stored = asyncio.Event()
+        persist = sidecar._live_halt_paging_scanner._emit_alert_row
+
+        async def observed(row: AlertEventInsertRow, now: datetime) -> None:
+            """Run the real persistence path and signal its completion."""
+            await persist(row, now)
+            stored.set()
+
+        async def _blocks_forever() -> tuple[str, bytes]:
+            """Keep the receive loop alive until the test stops the process."""
+            await asyncio.sleep(3600)
+            return ("", b"")
+
+        monkeypatch.setattr(sidecar._live_halt_paging_scanner, "_emit_alert_row", observed)
+        sidecar._subscriber.recv_multipart = _blocks_forever
+        task = asyncio.create_task(sidecar.start())
+        await asyncio.wait_for(stored.wait(), timeout=5.0)
+        await sidecar.stop()
+        await asyncio.wait_for(task, timeout=2.0)
+        async with repo.session() as session:
+            alert = (
+                await session.scalars(
+                    select(AlertEvent).where(AlertEvent.alert_type == "live_halt_latched")
+                )
+            ).one()
+        assert alert.is_safety_critical and alert.user_public_id == "user-1"
+        assert sidecar._live_halt_paging_scanner._loop_task is None
 
     @pytest.mark.asyncio
     async def test_start_subscribes_registry_prefixes(
@@ -5392,3 +5443,51 @@ class TestQueuedAdmissionRecheckAndPrefetch:
         assert final_row["error_reason"] == "expired during outage"
         assert final_row["attempt_count"] == 1
         assert final_row["timestamp"] == _ts(6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [
+        ("live_halt_latched", "live_halt.crash"),
+        ("critical_system_error", "live_wallet_credential.crash"),
+        ("order_unknown", "live_wallet_fill.crash"),
+        ("drift", "drift.crash"),
+    ],
+)
+async def test_crash_after_safety_alert_commit_leaves_queued_delivery(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, kind: str, key: str
+) -> None:
+    """A crash at the first publish must leave a durable push for the restart drain.
+
+    Given: A safety page has an eligible device.
+    When: Publishing fails and a duplicate page arrives.
+    Then: One committed delivery remains ready for the outbox drain.
+    """
+    user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+    await _seed_user(repo, user)
+    await _seed_device(repo, user)
+    sidecar, apns = _make_sidecar(repo)
+    row = AlertEventInsertRow(
+        user_public_id=user,
+        alert_type=kind,
+        priority="high",
+        is_safety_critical=True,
+        title="Stop",
+        body="Stop",
+        dedup_key=key,
+    )
+    monkeypatch.setattr(
+        sidecar, "_publish_alert_event_frame", AsyncMock(side_effect=RuntimeError("crash"))
+    )
+    with pytest.raises(RuntimeError, match="crash"):
+        await sidecar._persist_and_fanout_row(row, _ts())
+    await sidecar._persist_and_fanout_row(row, _ts(1))
+    queued = await repo.list_queued_deliveries_all()
+    assert len(queued) == 1
+    assert queued[0]["user_public_id"] == user
+    apns.send.assert_not_awaited()
+    restarted, provider = _make_sidecar(repo, clock=lambda: _ts(2))
+    await restarted._drain_outbox(_ts(2))
+    provider.send.assert_awaited_once()
+    assert not await repo.list_queued_deliveries_all()

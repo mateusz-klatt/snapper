@@ -1489,6 +1489,12 @@ deadline. The sweep keeps moving while the minute is open, the refresh is in
 progress, or the cache is empty. An empty roster or a due replay with no
 eligible strategy symbols clears the pending replay, so the next break can
 refresh again. A failed refresh keeps the previous cache.
+When the Kraken SDK reconnects, it re-sends its cached public subscriptions
+one at a time, paced to stay under Kraken's message-rate limit. With a large
+roster this replay takes many minutes, and each stream stays dark until its
+own subscribe is re-sent. The replay therefore re-sends the streams of the
+priority symbols and of the symbols running strategies read exactly first;
+the rest keep their cached order.
 A deferred or transiently failed replay request gets one paced retry after
 the first attempts. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same
