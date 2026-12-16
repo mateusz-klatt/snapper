@@ -16,6 +16,9 @@ major only when that major's newest final release is itself mature, because the
 floating tag resolves to it. A SHA pin moves only when its comment names its
 exact version (``# v6.0.2``, anywhere in the comment); a missing, major-only or
 minor-only comment cannot prove the new tag is not older, so such a pin stays.
+An exact pin, a SHA pin or a full version tag, only ever moves to a
+version-shaped tag that orders above it. A floating major is adopted only when
+it resolves to the same commit as the mature release chosen for it.
 
 Three pinning styles are recognised and preserved:
 
@@ -224,7 +227,8 @@ def newest_mature_tag(
     The highest version-shaped tag wins, so a later backport release of an
     older major line never displaces the current one. When no eligible tag is
     version-shaped, the most recently created eligible release wins, matching
-    GitHub's own ordering of the releases list.
+    GitHub's own ordering of the releases list. A versioned tag that was
+    filtered out is never used as that fallback.
 
     Args:
         releases: The GitHub releases list, newest first.
@@ -242,7 +246,8 @@ def newest_mature_tag(
     ]
     if versioned:
         return max(versioned)[1]
-    return tags[0] if tags else None
+    unversioned = [tag for tag in tags if version_key(tag) is None]
+    return unversioned[0] if unversioned else None
 
 
 def latest_release_tag(owner: str, repo: str, *, whole_major: bool = False) -> str | None:
@@ -357,6 +362,8 @@ def compute_new_tag_ref(current_ref: str, latest_tag: str) -> str | None:
         if new_major == current_ref or _is_older(new_major, current_ref):
             return None
         return new_major
+    if version_key(latest_tag) is None:
+        return None
     if current_ref == latest_tag or _is_older(latest_tag, current_ref):
         return None
     return latest_tag
@@ -370,22 +377,16 @@ def update_trailer_for_sha(trailer: str, latest_tag: str) -> str:
         latest_tag: New release tag to record in the comment.
 
     Returns:
-        Trailer with the version comment refreshed; original trailer if no
-        recognisable ``# vX`` style comment was present.
+        Trailer with the full version the comment names replaced by the new
+        tag, every other word kept. A trailer whose comment names no full
+        version comes back unchanged.
     """
-    stripped = trailer.lstrip()
-    leading_whitespace = trailer[: len(trailer) - len(stripped)]
-    if not stripped.startswith("#"):
+    recorded = pinned_version(trailer)
+    if recorded is None:
         return trailer
-    tag_and_rest = stripped[1:].lstrip()
-    if not tag_and_rest:
-        return trailer
-    token_end = next(
-        (index for index, character in enumerate(tag_and_rest) if character.isspace()),
-        len(tag_and_rest),
-    )
-    rest = tag_and_rest[token_end:]
-    return f"{leading_whitespace}# {latest_tag}{rest}"
+    head, _, comment = trailer.partition("#")
+    token = re.compile(rf"(?<!\S){re.escape(recorded)}(?!\S)")
+    return f"{head}#{token.sub(latest_tag, comment, count=1)}"
 
 
 def pinned_version(trailer: str) -> str | None:
@@ -429,12 +430,52 @@ def sha_replacement(match: re.Match[str], latest_tag: str) -> tuple[str, str] | 
             "no full version comment to compare against"
         )
         return None
-    if _is_older(latest_tag, recorded):
+    if version_key(latest_tag) is None or _is_older(latest_tag, recorded):
         return None
     new_sha = resolve_tag_to_sha(match.group("owner"), match.group("repo"), latest_tag)
     if new_sha is None or new_sha == match.group("ref"):
         return None
     return new_sha, update_trailer_for_sha(trailer, latest_tag)
+
+
+def alias_matches_release(owner: str, repo: str, alias: str, release_tag: str) -> bool:
+    """Report whether a floating major tag points at the chosen mature release.
+
+    Args:
+        owner: GitHub repository owner.
+        repo: GitHub repository name.
+        alias: The floating major tag, such as ``v7``.
+        release_tag: The mature release chosen for it, such as ``v7.0.0``.
+
+    Returns:
+        ``True`` only when both tags resolve to the same commit.
+    """
+    alias_sha = resolve_tag_to_sha(owner, repo, alias)
+    if alias_sha is not None and alias_sha == resolve_tag_to_sha(owner, repo, release_tag):
+        return True
+    print(f"Leaving {owner}/{repo}: {alias} does not point at {release_tag}")
+    return False
+
+
+def tag_replacement(match: re.Match[str], latest_tag: str) -> tuple[str, str] | None:
+    """Return the new ref and trailer for a tag-pinned ``uses:`` line.
+
+    Args:
+        match: The ``USES_RE`` match of the line.
+        latest_tag: The release tag the refresh would move to.
+
+    Returns:
+        ``(new_ref, trailer)``, or ``None`` when the pin stays.
+    """
+    current_ref = match.group("ref")
+    candidate = compute_new_tag_ref(current_ref, latest_tag)
+    if candidate is None:
+        return None
+    if MAJOR_TAG_RE.match(current_ref) and not alias_matches_release(
+        match.group("owner"), match.group("repo"), candidate, latest_tag
+    ):
+        return None
+    return candidate, match.group("trailer")
 
 
 def process_line(line: str) -> tuple[str, bool]:
@@ -454,8 +495,6 @@ def process_line(line: str) -> tuple[str, bool]:
     owner = match.group("owner")
     repo = match.group("repo")
     current_ref = match.group("ref")
-    trailer = match.group("trailer")
-
     is_sha = bool(SHA_RE.match(current_ref))
     is_tag = bool(TAG_REF_RE.match(current_ref))
     if not (is_sha or is_tag):
@@ -468,8 +507,7 @@ def process_line(line: str) -> tuple[str, bool]:
     if is_sha:
         replacement = sha_replacement(match, latest_tag)
     else:
-        candidate = compute_new_tag_ref(current_ref, latest_tag)
-        replacement = (candidate, trailer) if candidate is not None else None
+        replacement = tag_replacement(match, latest_tag)
     if replacement is None:
         return line, False
     new_ref, new_trailer = replacement
