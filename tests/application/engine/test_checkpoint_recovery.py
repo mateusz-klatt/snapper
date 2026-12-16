@@ -4266,16 +4266,16 @@ class TestUnpricedFeeAndFlatRestartRecovery:
     @classmethod
     def _btc_eur_event(
         cls,
-        *,
         event_id: int,
         side: str,
-        fill_price: float,
-        fill_size: float,
-        fee: float,
-        fee_asset: str,
-        exec_id: str,
+        *,
+        fill: tuple[float, float],
+        fee: tuple[float, str],
     ) -> VenueEventRow:
         """Build an attributed BTC-EUR fill event for checkpoint recovery tests."""
+        fill_price, fill_size = fill
+        fee_amount, fee_asset = fee
+        exec_id = f"e-{event_id}"
         event = _make_venue_event(
             event_id=event_id,
             shard_key=cls._SHARD,
@@ -4288,7 +4288,7 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         event.update(
             {
                 "instrument": "BTC-EUR",
-                "fee": fee,
+                "fee": fee_amount,
                 "fee_asset": fee_asset,
                 "wallet_public_id": cls._WALLET,
             }
@@ -4355,15 +4355,7 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         Then: both TradeService and TradingEngineService.portfolio preserve
             fee_accounting_incomplete=True and the exact unpriced fee map.
         """
-        buy = self._btc_eur_event(
-            event_id=1,
-            side="buy",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=fee,
-            fee_asset=fee_asset,
-            exec_id="e-buy",
-        )
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(fee, fee_asset))
         checkpoint = self._checkpoint_from_events([buy])
         coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[buy])
 
@@ -4395,24 +4387,8 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         Then: both TradeService and TradingEngineService.portfolio preserve
             fee_accounting_incomplete=True and both USD and KFEE amounts.
         """
-        buy = self._btc_eur_event(
-            event_id=1,
-            side="buy",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=0.70,
-            fee_asset="USD",
-            exec_id="e-1",
-        )
-        delta_sell = self._btc_eur_event(
-            event_id=2,
-            side="sell",
-            fill_price=110.0,
-            fill_size=0.4,
-            fee=100.0,
-            fee_asset="KFEE",
-            exec_id="e-2",
-        )
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(0.70, "USD"))
+        delta_sell = self._btc_eur_event(2, "sell", fill=(110.0, 0.4), fee=(100.0, "KFEE"))
         checkpoint = self._checkpoint_from_events([buy])
         coord = self._configure_coord(
             monkeypatch, delta_events=[delta_sell], all_events=[buy, delta_sell]
@@ -4446,15 +4422,7 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         When: _recover_checkpoint_row runs,
         Then: the shard is never added to _trusted_recovery_shards.
         """
-        buy = self._btc_eur_event(
-            event_id=1,
-            side="buy",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=0.70,
-            fee_asset="USD",
-            exec_id="e-missing",
-        )
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(0.70, "USD"))
         checkpoint = self._checkpoint_from_events([buy])
         coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[])
 
@@ -4477,24 +4445,8 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         Then: PortfolioTracker and TradeService stay bit-for-bit aligned at
             realized_pnl=-2.0 rather than resetting PortfolioTracker to 0.0.
         """
-        buy = self._btc_eur_event(
-            event_id=1,
-            side="buy",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=1.0,
-            fee_asset="EUR",
-            exec_id="e-open",
-        )
-        sell = self._btc_eur_event(
-            event_id=2,
-            side="sell",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=1.0,
-            fee_asset="EUR",
-            exec_id="e-close",
-        )
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(1.0, "EUR"))
+        sell = self._btc_eur_event(2, "sell", fill=(100.0, 1.0), fee=(1.0, "EUR"))
         checkpoint = self._checkpoint_from_events([buy, sell])
         coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[buy, sell])
 
@@ -4508,15 +4460,7 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         assert engine.portfolio.positions["BTC-EUR"].quantity == pytest.approx(0.0)
         assert engine.portfolio.positions["BTC-EUR"].realized_pnl == pytest.approx(-2.0)
 
-        reentry = self._btc_eur_event(
-            event_id=3,
-            side="buy",
-            fill_price=105.0,
-            fill_size=1.0,
-            fee=0.0,
-            fee_asset="EUR",
-            exec_id="e-reentry",
-        )
+        reentry = self._btc_eur_event(3, "buy", fill=(105.0, 1.0), fee=(0.0, "EUR"))
         coord.trade_service.apply_venue_event(reentry)
         engine.portfolio.update_fill("BTC-EUR", "buy", 1.0, 105.0, 0.0)
         assert coord.trade_service.get_position(self._SHARD).realized_pnl == pytest.approx(-2.0)
@@ -4535,24 +4479,8 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         Then: both TradeService and TradingEngineService.portfolio keep
             fee_accounting_incomplete=True and unpriced_fees={"USD": 0.70}.
         """
-        buy = self._btc_eur_event(
-            event_id=1,
-            side="buy",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=0.70,
-            fee_asset="USD",
-            exec_id="e-u-open",
-        )
-        sell = self._btc_eur_event(
-            event_id=2,
-            side="sell",
-            fill_price=100.0,
-            fill_size=1.0,
-            fee=0.0,
-            fee_asset="EUR",
-            exec_id="e-u-close",
-        )
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(0.70, "USD"))
+        sell = self._btc_eur_event(2, "sell", fill=(100.0, 1.0), fee=(0.0, "EUR"))
         checkpoint = self._checkpoint_from_events([buy, sell])
         coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[buy, sell])
 

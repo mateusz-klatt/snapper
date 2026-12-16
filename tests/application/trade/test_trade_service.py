@@ -2368,14 +2368,7 @@ def test_stale_awaiting_target_counts_track_per_exchange_and_total() -> None:
 
 
 @pytest.mark.parametrize(
-    (
-        "fee",
-        "fee_asset",
-        "expected_incomplete",
-        "expected_unpriced",
-        "expected_cash",
-        "expected_pnl",
-    ),
+    "case",
     [
         (0.70, "USD", True, {"USD": 0.70}, 9900.0, 0.0),
         (100.0, "KFEE", True, {"KFEE": 100.0}, 9900.0, 0.0),
@@ -2383,12 +2376,7 @@ def test_stale_awaiting_target_counts_track_per_exchange_and_total() -> None:
     ],
 )
 def test_snapshot_for_checkpoint_preserves_and_restores_unpriced_fees(
-    fee: float,
-    fee_asset: str,
-    expected_incomplete: bool,
-    expected_unpriced: dict[str, float],
-    expected_cash: float,
-    expected_pnl: float,
+    case: tuple[float, str, bool, dict[str, float], float, float],
 ) -> None:
     """Checkpoint snapshot serializes unpriced-fee evidence for recovery.
 
@@ -2399,6 +2387,7 @@ def test_snapshot_for_checkpoint_preserves_and_restores_unpriced_fees(
         preserved end to end and restore_from_checkpoint clears prior stale
         incompleteness markers.
     """
+    fee, fee_asset, expected_incomplete, expected_unpriced, expected_cash, expected_pnl = case
     shard_key = "kraken.BTC-EUR.live"
     source = TradeService()
     source.apply_venue_event(
