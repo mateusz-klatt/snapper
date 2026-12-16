@@ -44,6 +44,7 @@ _NON_CREATORS: Final = frozenset(
         "select_from",
         "update",
         "where_active",
+        "where_open_version",
     }
 )
 _SQL_INSERT: Final = re.compile(
@@ -69,6 +70,11 @@ entry here needs a review that the function cannot create a new command.
 """
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
+_PROTECTIVE_REVISIONS: Final = {
+    ("src/snapper/data/protective_plan_recovery.py", "_write_expired_protective_refusal"),
+    ("src/snapper/data/repository.py", "_retire_cancelled_protective_replacement"),
+}
+_HALT_CANCEL: Final = ("src/snapper/application/trade/live_halt_sweep.py", "_command")
 Scope = ast.Module | ast.ClassDef | FunctionNode | ast.Lambda
 
 
@@ -155,6 +161,67 @@ def _revision_constructor(nodes: list[ast.AST]) -> ast.Call | None:
     return None
 
 
+def _protective_revision(function: FunctionNode) -> ast.Call | None:
+    """Recognize the adjacent carry, failure update and exact-id revision of a fired exit."""
+    body = function.body
+    for carry, update, write in zip(body, body[1:], body[2:], strict=False):
+        if ast.unparse(carry) not in {
+            "values = self._trade_command_carry_kwargs(command)",
+            "values = repository._trade_command_carry_kwargs(command)",
+        }:
+            continue
+        if not isinstance(update, ast.Expr) or not isinstance(update.value, ast.Call):
+            continue
+        change = update.value
+        if ast.unparse(change.func) != "values.update" or change.args:
+            continue
+        terms = {item.arg: ast.unparse(item.value) for item in change.keywords}
+        if (
+            set(terms)
+            != {
+                "status",
+                "last_error",
+                "attempt_count",
+                "dispatched_at",
+                "terminal_at",
+                "session_id",
+                "sequence_id",
+            }
+            or terms["status"] != "TradeCommandStatusEnum.FAILED"
+        ):
+            continue
+        if not isinstance(write, ast.Expr) or not isinstance(write.value, ast.Await):
+            continue
+        call = write.value.value
+        if isinstance(call, ast.Call) and ast.unparse(call) in {
+            "close_and_insert_existing(session, TradeCommand, [TradeCommand.id == command.id], values, now)",
+            "close_and_insert_existing(session, TradeCommand, [TradeCommand.id == command.id], values, plan.timestamp)",
+        }:
+            return call
+    return None
+
+
+def _non_create(scope: Scope, key: tuple[str, str], nodes: list[ast.AST]) -> ast.Call | None:
+    """Pin one lifecycle successor or one literal system cancel in its exact writer."""
+    if key in REVISION_WRITERS:
+        return _revision_constructor(nodes)
+    if isinstance(scope, FunctionNode) and key in _PROTECTIVE_REVISIONS:
+        return _protective_revision(scope)
+    if key == _HALT_CANCEL:
+        for node in nodes:
+            if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Call):
+                continue
+            call = node.value
+            if _call_name(call) == WRITER_MODEL and any(
+                item.arg == "command_type"
+                and isinstance(item.value, ast.Constant)
+                and item.value.value == "cancel"
+                for item in call.keywords
+            ):
+                return call
+    return None
+
+
 def _scope_violations(scope: Scope, rel: str, inherited: frozenset[str]) -> Iterator[str]:
     """Check each scope independently and forbid raw SQL even after admission."""
     name = (
@@ -164,7 +231,7 @@ def _scope_violations(scope: Scope, rel: str, inherited: frozenset[str]) -> Iter
     )
     nodes = list(_own_nodes(scope))
     aliases = _model_aliases(nodes, inherited)
-    revision = _revision_constructor(nodes) if (rel, name) in REVISION_WRITERS else None
+    revision = _non_create(scope, (rel, name), nodes)
     admitted = [
         node.lineno
         for node in nodes
@@ -266,13 +333,17 @@ def test_revision_writer_allowlist_is_not_stale() -> None:
         so an exemption cannot outlive the code it covers.
     """
     found: set[tuple[str, str]] = set()
-    for rel, name in REVISION_WRITERS:
+    pinned = REVISION_WRITERS | _PROTECTIVE_REVISIONS | {_HALT_CANCEL}
+    for rel, name in pinned:
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
         for function in _functions(tree):
-            if function.name == name and any(map(_is_command_write, _own_calls(function))):
+            if (
+                function.name == name
+                and _non_create(function, (rel, name), list(_own_nodes(function))) is not None
+            ):
                 found.add((rel, name))
 
-    assert found == REVISION_WRITERS
+    assert found == pinned
 
 
 def test_central_writers_are_discovered() -> None:
@@ -280,14 +351,15 @@ def test_central_writers_are_discovered() -> None:
 
     Given: The repository, and the one-shot journal.
     When: Their command writes are located.
-    Then: The repository's three creating writers and the one-shot journal
-        writer are each found, preceded by the admission call.
+    Then: The repository, one-shot journal and protective replacement
+        writers are each found, preceded by the admission call.
     """
     expected = {
         ("src/snapper/data/repository.py", "insert_trade_command"),
         ("src/snapper/data/repository.py", "insert_paired_compensation_command"),
         ("src/snapper/data/repository.py", "claim_leg_and_insert_flatten_command"),
         ("src/snapper/application/oneshot_roundtrip/workflow.py", "_insert_admitted_command"),
+        ("src/snapper/data/protective_plan_recovery.py", "replace_refused_protective_child"),
     }
     seen: set[tuple[str, str]] = set()
     for rel in {rel for rel, _ in expected}:
@@ -485,3 +557,24 @@ def test_revision_exception_only_covers_one_successor(tmp_path: Path) -> None:
         f"{rel}:2:update_trade_command_status",
         f"{rel}:4:update_trade_command_status",
     ]
+
+
+def test_protective_writers_cannot_insert_fresh_commands(tmp_path: Path) -> None:
+    """Fail closed on a changed halt cancel or a replacement disguised as a revision.
+
+    Given: The exact protective writer functions from the backend.
+    When: A cancel becomes a submit or the failed revision changes the client id.
+    Then: The audit flags each modified writer.
+    """
+    for rel, name in _PROTECTIVE_REVISIONS | {_HALT_CANCEL}:
+        source = tmp_path / Path(rel).name
+        original = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        if (rel, name) == _HALT_CANCEL:
+            modified = original.replace('command_type="cancel"', 'command_type="submit"')
+        else:
+            modified = original.replace(
+                "status=TradeCommandStatusEnum.FAILED,",
+                "status=TradeCommandStatusEnum.FAILED, client_order_id='new',",
+            )
+        source.write_text(modified, encoding="utf-8")
+        assert any(item.endswith(f":{name}") for item in admission_violations(source, rel))

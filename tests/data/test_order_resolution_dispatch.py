@@ -42,6 +42,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _event_matches_create
 from snapper.data.repository_types import VenueEventInsertRow
 from tests.data.test_order_resolution_store import _started
+from tests.helpers.live_loss import seed_loss_anchor
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import SHARD
@@ -254,6 +255,7 @@ async def test_reopened_guard_blocks_a_queued_increase_at_the_final_claim(
     Then: the fresh guard check prevents the send and records no claim.
     """
     terms = WalletOrderTerms("BTC-USD", side, "market", Decimal(1), None, leverage)
+    await seed_loss_anchor(repository, WALLET, account_id="account")
     await _queue_before_reopen(repository, terms)
     monkeypatch.setattr(
         live_wallet_admission, "_require_exposure", AsyncMock(return_value=Decimal(1))
@@ -286,6 +288,7 @@ async def test_reopened_guard_allows_only_the_freshly_covered_wire_exit(
     Then: a fresh 1.29 BTC is insufficient and 1.3 BTC covers the exact wire sale.
     """
     terms = WalletOrderTerms("BTC-USD", "sell", "market", Decimal(1), None, None)
+    await seed_loss_anchor(repository, WALLET, account_id="account")
     await _queue_before_reopen(repository, terms)
     await require_dispatch_guard(repository, key(), "BTC-USD", "sell", 1.0)
     monkeypatch.setattr(

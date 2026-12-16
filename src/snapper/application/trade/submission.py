@@ -68,6 +68,11 @@ class TradeCommandSubmission:
     """Resolved execution venue supplied by all order producers."""
     round_to_lot: bool = False
     """Manual and plan producers delegate live lot sizing to admission."""
+    leverage: int | None = None
+    """Margin leverage of the order, or ``None`` for a cash or futures order."""
+    reduce_only: bool = False
+    """Whether the order carries the venue's reduce-only flag. A latched live
+    halt admits a margin or futures order only when it does."""
     ai_review_public_id: str | None = None
     """UUID7 of the ``ai_reviews`` row that AI-approved
     this trade, or ``None`` for non-AI-mediated submissions. When set,

@@ -27,6 +27,7 @@ flag, under the same persist policy as the native 1m path; the
 ``candle_query`` single-source read cutover remains a later slice.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -50,6 +51,15 @@ SUPPORTED_SYNTHESIS_TIMEFRAMES: frozenset[str] = frozenset(_TF_SECONDS)
 _WARNED_LATE_CAP: int = 4096
 
 _FORWARD_FILL_MAX_WINDOWS: int = 2000
+
+
+def _never() -> bool:
+    """Return False: full-grid mode is off until a venue requires it.
+
+    Returns:
+        Always False.
+    """
+    return False
 
 
 def _later(first: datetime | None, second: datetime | None) -> datetime | None:
@@ -256,6 +266,7 @@ class CandleAggregator:
         self._forward_fill = forward_fill
         self._flush_grace_s = flush_grace_seconds
         self._buckets: dict[tuple[str, str, int], _HtfBucket] = {}
+        self._earliest_ended: dict[tuple[str, str], int] = {}
         self._open_minutes: dict[str, dict[int, CandleUpdate]] = {}
         self._folded_minute: dict[str, int] = {}
         self._watermark: dict[str, datetime] = {}
@@ -271,6 +282,9 @@ class CandleAggregator:
         self._held_certifications: dict[tuple[str, str, int], datetime] = {}
         self._certified_through_ts: int | None = None
         self._last_close_author: dict[tuple[str, str], datetime | None] = {}
+        self._live_minute: Callable[[str, int], bool] | None = None
+        self._grid_active: Callable[[], bool] = _never
+        self._grid_voids: list[tuple[str, str, datetime]] = []
 
     @staticmethod
     def _floor(ts: datetime, tf_seconds: int) -> datetime:
@@ -379,7 +393,8 @@ class CandleAggregator:
 
         The time-driven counterpart to :meth:`fold`, for instruments too thin for
         a later 1m to advance the watermark across a boundary. A no-op unless
-        forward-fill is enabled (the default), so the Phase-1 data path is left
+        forward-fill is enabled (the default) or the full grid is active, in
+        which case it seals without filling, so the Phase-1 data path is left
         byte-for-byte unchanged. Two steps:
 
         1. Finalize every held minute that has GENUINELY ended
@@ -404,7 +419,7 @@ class CandleAggregator:
         Returns:
             Closed and forward-filled bars as ``(timeframe_label, candle)`` pairs.
         """
-        if not self._forward_fill:
+        if not self._forward_fill and not self._grid_active():
             return []
         return self._seal_through(now - timedelta(seconds=self._flush_grace_s), fill_at=None)
 
@@ -415,7 +430,11 @@ class CandleAggregator:
 
         The same two steps as :meth:`flush`, at ``through`` itself: the mark
         already accounts for the producer's grace and the consumer's progress, so
-        no grace is subtracted. A no-op unless forward-fill is enabled.
+        no grace is subtracted. A no-op unless forward-fill is enabled or the
+        full grid is active. In grid mode nothing is filled, but sealing at the
+        mark reports a window that cannot be complete as soon as its minutes are
+        final, rather than only when the symbol next trades, so its repair can
+        still be announced in time.
 
         Args:
             through: Boundary the handled completion mark certifies.
@@ -425,7 +444,7 @@ class CandleAggregator:
         Returns:
             Closed and forward-filled bars as ``(timeframe_label, candle)`` pairs.
         """
-        if not self._forward_fill:
+        if not self._forward_fill and not self._grid_active():
             return []
         return self._seal_through(through, fill_at=produced_at)
 
@@ -502,10 +521,39 @@ class CandleAggregator:
                 self._finalize_minute(open_minutes.pop(minute))
             if to_finalize:
                 out += self._emit_closed(sym)
+        self._earliest_ended = self._index_earliest_ended(effective)
         for sym in self._symbols_with_state():
             for tf, tf_seconds in self._tf_seconds.items():
                 out += self._flush_timeframe(sym, tf, tf_seconds, effective, fill_at)
         return out
+
+    def _index_earliest_ended(self, effective: datetime) -> dict[tuple[str, str], int]:
+        """Index the earliest live-region, fully-ended bucket of every lane in one pass.
+
+        A lane without a frontier starts its walk there. Building the index once
+        per seal keeps a seal linear in the number of buckets, however many
+        symbols and timeframes have no frontier yet, as after a restart.
+
+        Args:
+            effective: Boundary up to which windows have ended.
+
+        Returns:
+            The earliest qualifying window start per ``(symbol, timeframe)``.
+        """
+        current = {
+            tf: int(self._floor(effective, tf_seconds).timestamp())
+            for tf, tf_seconds in self._tf_seconds.items()
+        }
+        earliest: dict[tuple[str, str], int] = {}
+        for sym, tf, begin_ts in self._buckets:
+            tf_seconds = self._tf_seconds.get(tf)
+            if tf_seconds is None or begin_ts < self._live_epoch_ts:
+                continue
+            if begin_ts + tf_seconds > current[tf]:
+                continue
+            lane = (sym, tf)
+            earliest[lane] = min(begin_ts, earliest.get(lane, begin_ts))
+        return earliest
 
     def window_start(self, timeframe: str, now: datetime) -> datetime | None:
         """Return the canonical UTC window start for a timeframe at ``now``.
@@ -525,6 +573,30 @@ class CandleAggregator:
         if tf_seconds is None:
             return None
         return self._floor(now, tf_seconds)
+
+    def require_full_grid(
+        self, live_minute: Callable[[str, int], bool], active: Callable[[], bool]
+    ) -> None:
+        """Switch to full-grid mode, for a venue whose 1m plane states every tradeless minute.
+
+        A live minute counts toward its windows only when ``live_minute`` says
+        the symbol's stream was live for the whole of it. A window then closes
+        ``complete`` only when every one of its minutes was counted, and any
+        other closed window is reported for repair instead
+        (:meth:`pop_grid_voids`). An empty window is never forward-filled,
+        because a live window always holds the plane's own flat minutes.
+        Without this the trust-on-open rule applies.
+
+        Args:
+            live_minute: Called with a symbol and a minute's UNIX start when a
+                live minute is folded; True when the symbol's stream was live
+                for that whole minute.
+            active: Whether the 1m plane is stating tradeless minutes right
+                now. While it is not, the trust-on-open rule applies again, so
+                switching minute completion off never suppresses quiet bars.
+        """
+        self._live_minute = live_minute
+        self._grid_active = active
 
     def set_live_epoch(self, epoch: datetime) -> None:
         """Set the live epoch to the moment live consumption actually begins.
@@ -723,12 +795,16 @@ class CandleAggregator:
             final_1m: The 1m candle whose minute can no longer change.
         """
         sym = final_1m.symbol
-        self._folded_minute[sym] = int(final_1m.interval_begin.timestamp())
+        minute_ts = int(final_1m.interval_begin.timestamp())
+        self._folded_minute[sym] = minute_ts
         self._watermark[sym] = final_1m.interval_begin
+        live = self._live_minute is None or self._live_minute(sym, minute_ts)
         for tf in self._tf_seconds:
-            self._fold_into_bucket(tf, final_1m, seeded=False)
+            self._fold_into_bucket(tf, final_1m, seeded=False, live=live)
 
-    def _fold_into_bucket(self, tf: str, candle: CandleUpdate, *, seeded: bool) -> None:
+    def _fold_into_bucket(
+        self, tf: str, candle: CandleUpdate, *, seeded: bool, live: bool = True
+    ) -> None:
         """Create or extend the ``(symbol, tf, window)`` bucket for a 1m candle.
 
         A newly-created bucket is ``complete`` only if its first folded minute is
@@ -750,6 +826,8 @@ class CandleAggregator:
             candle: A finalized 1m candle to fold into the bucket.
             seeded: Whether this fold comes from the restart seed (durable plane)
                 rather than the live stream.
+            live: Whether the symbol's stream was live for the whole minute. A
+                minute that was not is folded but never counted.
         """
         tf_seconds = self._tf_seconds[tf]
         begin = self._floor(candle.interval_begin, tf_seconds)
@@ -762,7 +840,8 @@ class CandleAggregator:
                 self._record_late(candle.symbol, int(candle.interval_begin.timestamp()))
                 return
         bucket = self._buckets.get(key)
-        counted_minutes = {candle.interval_begin} if candle.complete else set()
+        counts = candle.complete and live
+        counted_minutes = {candle.interval_begin} if counts else set()
         if bucket is None:
             certified_at, late_created = self._creation_certification(
                 key, tf_seconds, seeded=seeded
@@ -792,7 +871,7 @@ class CandleAggregator:
         bucket.acquired_at = _later(bucket.acquired_at, candle.acquired_at)
         if seeded:
             bucket.seeded = True
-        if candle.complete and candle.interval_begin not in bucket.counted_minutes:
+        if counts and candle.interval_begin not in bucket.counted_minutes:
             bucket.counted_minutes.add(candle.interval_begin)
             bucket.expected_minute_count += 1
         bucket.high = max(bucket.high, candle.high)
@@ -892,6 +971,86 @@ class CandleAggregator:
             return True
         return int(first_minute.timestamp()) == begin_ts
 
+    def _closes_complete(self, bucket: _HtfBucket) -> bool:
+        """Return whether a closed bucket may be published as a complete bar.
+
+        Args:
+            bucket: A bucket whose window has closed.
+
+        Returns:
+            Its open-time verdict, and in full-grid mode also whether every
+            minute of its window was counted.
+        """
+        if not bucket.complete:
+            return False
+        if not self._grid_active():
+            return True
+        return len(bucket.counted_minutes) * 60 == self._tf_seconds[bucket.timeframe]
+
+    def _report_incomplete(self, bucket: _HtfBucket) -> None:
+        """Hand a closed bucket that is not complete to the repair path that fits it.
+
+        A seeded bucket is reported with the minutes it holds, as before. In
+        full-grid mode a live one is reported too, so its window can be
+        repaired once the durable plane holds every minute; otherwise it is
+        dropped, which an open-time verdict has always done.
+
+        Args:
+            bucket: A closed bucket that will not be published.
+        """
+        if bucket.seeded:
+            self._seeded_incomplete_windows.append(
+                SeededIncompleteWindow(
+                    bucket.symbol,
+                    bucket.timeframe,
+                    bucket.interval_begin,
+                    bucket.expected_minute_count,
+                    frozenset(bucket.counted_minutes),
+                )
+            )
+        elif self._grid_active():
+            self._grid_voids.append((bucket.symbol, bucket.timeframe, bucket.interval_begin))
+
+    def _report_empty_window(
+        self, sym: str, tf: str, begin_ts: int, latest: bool, last_real: int | None
+    ) -> None:
+        """Report the newest empty window of a traded symbol in full-grid mode.
+
+        A window with no minute at all may still be repaired once the native
+        catchup stores its minutes, but only a window that has just ended can
+        be announced. Older empties after a stall, and the empties of a symbol
+        silent for longer than the forward-fill horizon, are not reported, so a
+        long dark stretch adds at most one repair per window as it ends and
+        stops adding them once the symbol is plainly gone.
+
+        Args:
+            sym: Symbol.
+            tf: Timeframe label.
+            begin_ts: Window open, epoch seconds.
+            latest: Whether this is the window that has just ended.
+            last_real: Open of the symbol's last published window, if any.
+        """
+        horizon = _FORWARD_FILL_MAX_WINDOWS * _TF_SECONDS[tf]
+        if latest and last_real is not None and begin_ts - last_real <= horizon:
+            self._grid_voids.append((sym, tf, datetime.fromtimestamp(begin_ts, UTC)))
+
+    def requires_full_grid(self) -> bool:
+        """Return whether full-grid mode is required and active right now.
+
+        Returns:
+            True while a window closes complete only on a full minute grid.
+        """
+        return self._grid_active()
+
+    def pop_grid_voids(self) -> list[tuple[str, str, datetime]]:
+        """Drain the live windows that closed without a full minute grid.
+
+        Returns:
+            ``(symbol, timeframe, window_begin)`` of each such window, in close order.
+        """
+        voids, self._grid_voids = self._grid_voids, []
+        return voids
+
     def _emit_closed(self, sym: str) -> list[tuple[str, CandleUpdate]]:
         """Emit and remove every closed bucket for one symbol.
 
@@ -934,17 +1093,8 @@ class CandleAggregator:
             if frontier is not None and begin_ts <= frontier:
                 continue
             self._closed_window[fkey] = begin_ts
-            if not bucket.complete:
-                if bucket.seeded:
-                    self._seeded_incomplete_windows.append(
-                        SeededIncompleteWindow(
-                            bucket.symbol,
-                            bucket.timeframe,
-                            bucket.interval_begin,
-                            bucket.expected_minute_count,
-                            frozenset(bucket.counted_minutes),
-                        )
-                    )
+            if not self._closes_complete(bucket):
+                self._report_incomplete(bucket)
                 continue
             author = self._bucket_author(bucket)
             self._last_close[fkey] = bucket.close
@@ -972,35 +1122,6 @@ class CandleAggregator:
         symbols = {bucket.symbol for bucket in self._buckets.values()}
         symbols.update(sym for sym, _tf in self._last_close)
         return symbols
-
-    def _earliest_ended_live_bucket(
-        self, sym: str, tf: str, tf_seconds: int, current_begin_ts: int
-    ) -> int | None:
-        """Return the earliest live-region, fully-ended real bucket window start.
-
-        Seeds the first forward-fill walk when no frontier exists yet. Only
-        buckets that opened at or after the live epoch and whose window ended
-        before the current open window count; an incomplete pre-epoch bucket is
-        excluded — the data path owns that region.
-
-        Args:
-            sym: Symbol.
-            tf: Timeframe label.
-            tf_seconds: Timeframe width in seconds.
-            current_begin_ts: Start of the current open window (UNIX seconds).
-
-        Returns:
-            The earliest qualifying window-start UNIX timestamp, or ``None``.
-        """
-        candidates = [
-            begin_ts
-            for (bucket_sym, bucket_tf, begin_ts) in self._buckets
-            if bucket_sym == sym
-            and bucket_tf == tf
-            and begin_ts >= self._live_epoch_ts
-            and begin_ts + tf_seconds <= current_begin_ts
-        ]
-        return min(candidates, default=None)
 
     def _flush_timeframe(
         self, sym: str, tf: str, tf_seconds: int, now: datetime, fill_at: datetime | None
@@ -1035,7 +1156,7 @@ class CandleAggregator:
         if frontier is not None:
             w = frontier + tf_seconds
         else:
-            earliest = self._earliest_ended_live_bucket(sym, tf, tf_seconds, current_begin_ts)
+            earliest = self._earliest_ended.get((sym, tf))
             if earliest is None:
                 return []
             w = earliest
@@ -1048,18 +1169,17 @@ class CandleAggregator:
         out: list[tuple[str, CandleUpdate]] = []
         while w < current_begin_ts:
             bucket = self._buckets.pop((sym, tf, w), None)
-            if bucket is not None and bucket.complete:
+            if bucket is not None and self._closes_complete(bucket):
                 last_author = self._bucket_author(bucket)
                 out.append((tf, self._to_candle_update(bucket, last_author)))
                 last_close = bucket.close
                 last_real = w
                 self._last_real_window[(sym, tf)] = w
-            elif (
-                bucket is None
-                and last_close is not None
-                and last_real is not None
-                and w - last_real <= horizon
-            ):
+            elif bucket is not None:
+                self._report_incomplete(bucket)
+            elif self._grid_active():
+                self._report_empty_window(sym, tf, w, current_begin_ts - w <= tf_seconds, last_real)
+            elif last_close is not None and last_real is not None and w - last_real <= horizon:
                 fill_author = _later(fill_at, last_author)
                 out.append((tf, self._flat_fill(sym, tf_seconds, w, last_close, fill_author)))
             self._closed_window[(sym, tf)] = w

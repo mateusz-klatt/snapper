@@ -95,6 +95,12 @@ category = "risk"
 description = "Live-trading interlock: halted|reduce_only|enabled. Seeded halted; only enabled admits non-paper submits. Read fresh from DB on every non-paper submit; paper is exempt. Flipping to enabled is an explicit operator money-risk action."
 
 [[settings]]
+key = "live_cap_reduction_exemption_enabled"
+value = "false"
+category = "risk"
+description = "Allow proven position reductions to exceed live size caps."
+
+[[settings]]
 key = "live_max_order_notional_eur"
 value = "25"
 category = "risk"
@@ -159,3 +165,9 @@ key = "live_wallet_settlement_delay_seconds"
 value = "60"
 category = "risk"
 description = "Seconds after a Kraken order report before an account snapshot can confirm it."
+
+[[settings]]
+key = "live_wallet_loss_limit_eur"
+value = "50"
+category = "risk"
+description = "EUR loss since the sealed anchor that latches the live halt, above 0 and at most 50."

@@ -206,6 +206,7 @@ async def _higher_rows(repository: SQLAlchemyRepository) -> list[CandleVersionRo
 @pytest.mark.asyncio
 async def test_actual_repair_vote_write_resume_and_coherent_verification(
     recorded_repair: _Run,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Rebuild all six sparse windows in plan order and verify the first write's full scope.
 
@@ -214,6 +215,7 @@ async def test_actual_repair_vote_write_resume_and_coherent_verification(
     Then: Verification covers the scope and the resumed write applies the remaining windows.
     """
     run = recorded_repair
+    exclusive = install_exclusive_file_spy(monkeypatch)
     dry = run.request("voted")
     voted = await rebuild.plan_rebuild(run.context, dry)
     repeat = await rebuild.plan_rebuild(run.context, run.request("repeat"))
@@ -227,7 +229,8 @@ async def test_actual_repair_vote_write_resume_and_coherent_verification(
     assert [row["absent_minutes"] for row in preview] == ["3", "13", "28", "58", "238", "1438"]
     assert {row["new_complete"] for row in preview} == {"true"}
     assert await _higher_rows(run.repository) == []
-    assert all(path.stat().st_mode & 0o777 == 0o600 for path in dry.output_dir.iterdir())
+    for artifact in dry.output_dir.iterdir():
+        exclusive(artifact)
 
     write = run.request("write")
     first = await rebuild.write_rebuild(run.context, write, _vote(dry.output_dir, voted.digest, 5))
@@ -2324,6 +2327,7 @@ async def test_reconciliation_proceeds_while_the_unacknowledged_transaction_is_o
 
 async def test_failure_between_chunks_keeps_the_committed_chunk_and_final_receipt(
     recorded_repair: _Run,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Persist the first chunk, then raise during the pause before the daily window.
 
@@ -2332,6 +2336,7 @@ async def test_failure_between_chunks_keeps_the_committed_chunk_and_final_receip
     Then: The committed chunk and the final error receipt remain on disk.
     """
     run = recorded_repair
+    exclusive = install_exclusive_file_spy(monkeypatch)
     dry = run.request("pause-vote")
     approved = await rebuild.plan_rebuild(run.context, dry)
     context = replace(run.context, sleep=AsyncMock(side_effect=RuntimeError("pause interrupted")))
@@ -2344,7 +2349,7 @@ async def test_failure_between_chunks_keeps_the_committed_chunk_and_final_receip
     assert cast(JsonObject, receipt["totals"])["applied"] == 5
     assert len(await _higher_rows(run.repository)) == 5
     for artifact in write.output_dir.iterdir():
-        assert artifact.stat().st_mode & 0o777 == 0o600
+        exclusive(artifact)
 
 
 @pytest.mark.parametrize(

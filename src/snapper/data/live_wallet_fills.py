@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import InvalidOperation
 
 from sqlalchemy import and_
 from sqlalchemy import exists
@@ -62,5 +63,13 @@ async def stalled_wallet_fills(
             fact.wallet_id, fact.client_id, str(intent["instrument"]), fact.recorded_at
         )
         for fact, intent in rows
-        if wallet_decimal((fact.detail or {})["filled"])
+        if _has_filled_quantity(fact)
     ]
+
+
+def _has_filled_quantity(fact: LiveWalletReservationFact) -> bool:
+    """Select positive usable totals for the stalled-fill page."""
+    try:
+        return bool(wallet_decimal((fact.detail or {}).get("filled")))
+    except (InvalidOperation, ValueError):
+        return False

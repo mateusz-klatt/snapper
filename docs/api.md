@@ -3579,6 +3579,9 @@ config row. Concrete adapter policy rejects unsupported methods, and paper
 credentials require ``unclassified``. Returns 409 if ``(wallet, exchange)``
 already exists or durable reconciliation history conflicts.
 
+For `exchange="kraken"` live wallet keys, see
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
+
 ### PUT /api/wallets/{wallet_public_id}/credentials/{credential_public_id}/reconciliation-method
 
 Idempotently classify an existing active live credential. Requires
@@ -4919,3 +4922,85 @@ triage, manual venue resolution, attestation — is documented in
 | ----- | ----------- |
 | `GET /api/paired-execution/incidents` | Per-scope incidents: active halts ∪ exposed groups with per-leg signed exposure (`READ_POSITIONS`, wallet-scoped) |
 | `POST /api/paired-execution/groups/{group_public_id}/terminalize` | Attest a `manual_intervention` group resolved at the venue (`MANAGE_PAIRED_EXECUTION`, CSRF; 404 also covers out-of-scope wallets, 409 when not attestable) |
+
+## Live loss status and administration
+
+| Method and route | Required permission | Request or result |
+| --- | --- | --- |
+| `GET /api/live-loss/status` | `stop:live_trading` | Array of wallet statuses |
+| `POST /api/live-loss/seal` | `reset:live_halt` | `wallet_public_id` (UUID), `reason` (1–256 characters) and `confirm_no_pending_withdrawals` set to `true` |
+| `POST /api/live-loss/confirm-funding` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id` (UUID) and `ledger_ids` with 1–100 pending Kraken ledger IDs, each 1–64 characters |
+| `POST /api/live-loss/re-anchor` | `reset:live_halt` | `wallet_public_id`, `reason`, current `anchor_id`, `confirm_no_pending_withdrawals` and `confirm_new_budget` both set to `true` |
+
+Writes require an active human administrator and CSRF validation for cookie
+sessions. They return the updated wallet status and commit the control audit
+with the change. Invalid bodies return 422, stale approvals and operational
+refusals return 409, and unavailable storage returns 503.
+
+Status includes `wallet_public_id`, `account_id`, `anchor`, `limit_eur`,
+`loss_eur`, `breach`, `blindness`, `exposure_block` and `pending_funding`.
+Compare `newest_sample` and `last_valid_sample` for validity, age in seconds,
+`kraken_eur`, `own_eur`, `equity_eur`, exposure and holdings. An unknown
+loss is null. A sample with `invalid_reason` set to `funding_unvalued` can
+still show `breach: true` based on the priced inflows alone. Disputed fresh
+valuations must both support a breach. Only Kraken counts if local marks
+are stale. An invalid sample showing a possible or corroborated breach,
+or an unvalued incoming payment, blocks increased
+exposure and reset immediately. If priced pending Earn credits could bring an
+apparent breach below the limit, the sample records a possible breach and the
+watch latches after two minutes without a valid recovery sample, even if the
+account was flat. Unpriced Earn credits provide zero cover. A breach
+that still reaches the limit after allowing for priced Earn credits can count
+toward the normal two-sample latch.
+
+Before seal or re-anchor, check Kraken for pending withdrawals. Both requests
+require `"confirm_no_pending_withdrawals": true`. Omitting the field or using
+a string or number returns 422. A visible pending withdrawal, an unidentified
+latest attempt or missing ledger coverage returns 409. Re-anchoring requires
+a new sample. Each funding item includes a ledger-derived `proposed_eur`
+adjustment and its conservative `minimum_eur`. A credit awaiting a usable
+price reports both fields as null and stays pending. Confirmation uses
+the ledger units and stored prices for every selected entry. An unknown,
+duplicate or already confirmed ID, or a credit without a usable price,
+causes an atomic refusal and a `live-loss-funding-refused` control audit.
+An authenticated, validated funding request refused with HTTP 403 for
+insufficient permission or an inactive or delegated principal writes the
+same audit. The latch
+remains set until a separate owner reset passes the usual loss and order
+checks. See [Confirming ledger funding](operations.md#confirming-ledger-funding).
+
+## Live halt
+
+One durable latch stops live trading on every wallet and venue. The operator
+workflow is documented in
+[operations.md](operations.md#wallet-wide-live-halt).
+
+| Route | Description |
+| ----- | ----------- |
+| `GET /api/live-halt/status` | Latch state, episode, and the latest cancel of every working live order (`stop:live_trading`) |
+| `POST /api/live-halt/stop` | Commit the stop with a `reason`, then request cancels for all working live orders (`stop:live_trading`, CSRF) |
+| `POST /api/live-halt/reset` | Release the stop with a `reason` and the reviewed `episode_id` (`reset:live_halt`, CSRF; 409 when the episode differs, no stop is set, `live_trading_mode` is not `halted`, or stop targets remain unresolved) |
+
+For unresolved orders, reset returns HTTP 409 with `live_halt_unresolved_orders`.
+After review, a caller with reset permission can include the optional boolean
+`override_unresolved` set to `true`. The audit records the flag and unresolved
+command or venue order identities. Episode, mode and loss checks still apply. A stale
+sample or a loss at the limit returns HTTP 409 even with this override.
+
+A successful reset by an active human administrator closes any orphaned Kraken
+loss budget whose wallet is no longer live on that account. The
+`live-loss-orphan-closed` audit records the old anchor, last measurable loss,
+and any pending ledger IDs moved to baseline. Funding stays pending if a
+current anchor still guards the account. A replacement wallet needs a fresh
+seal in halted mode. See [Releasing the latch](operations.md#releasing-the-latch).
+
+The protection report remains pending or unknown until all exposed wallets
+have a successful venue inventory after the stop and protective outcomes are
+final. A failed cancel attempt can still have a confirmed cancelled target.
+The follow-up reports outstanding uncertainty after five minutes.
+
+Walutomat and Kraken Futures refuse live submits with `live_halt_unfenced_venue`.
+Cancels remain available. Restart the executor after key rotation. A revoked
+old key prevents cancels until restart. With an open position, stop first and
+wait until the wallet is flat before setting `live_trading_mode=halted`,
+which also blocks sells.

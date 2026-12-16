@@ -2,11 +2,13 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import PropertyMock
 from unittest.mock import patch
 
@@ -127,9 +129,11 @@ async def test_independent_engines_race_on_one_file(
     release = asyncio.Event()
     begin = repository._begin_order_terminal_transaction
 
-    async def held_begin(session: AsyncSession, wallet: str, client_order_id: str) -> None:
+    async def held_begin(
+        session: AsyncSession, wallet: str, client_order_id: str, *, fence: bool
+    ) -> None:
         """Open the transaction, then wait inside it until released."""
-        await begin(session, wallet, client_order_id)
+        await begin(session, wallet, client_order_id, fence=fence)
         entered.set()
         await release.wait()
 
@@ -216,6 +220,63 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
     assert statements[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
     assert "hashtextextended(:name, 0)" in statements[1]
     assert session.execute.await_args_list[1].args[1] == {"name": "order_resolution:wallet-1:cid-7"}
+
+
+@pytest.mark.parametrize(
+    ("event_type", "exchange", "mode", "fenced"),
+    [
+        ("fill_observed", "kraken", "live", True),
+        ("order_terminal", "kraken", "live", True),
+        ("order_terminal", "kraken", "paper", False),
+        ("order_terminal", "kraken-futures", "live", False),
+        ("order_accepted", "kraken", "live", False),
+        ("fill_observed", "kraken-futures", "live", False),
+        ("fill_observed", "kraken", "paper", False),
+    ],
+)
+async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
+    event_type: str, exchange: str, mode: str, fenced: bool
+) -> None:
+    """Acquire the wallet fence before publishing evidence that can restore a claim."""
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    session = AsyncMock(spec=AsyncSession, add=MagicMock())
+    session.execute.return_value.first = MagicMock(return_value=None)
+
+    @asynccontextmanager
+    async def open_session() -> AsyncIterator[AsyncSession]:
+        """Return the captured transaction without opening a PostgreSQL connection."""
+        yield session
+
+    calls = MagicMock()
+    calls.attach_mock(session.execute, "execute")
+    calls.attach_mock(session.add, "add")
+    row = _event(event_type=event_type)
+    row["exchange"] = exchange
+    row["mode"] = mode
+    with (
+        patch.object(
+            SQLAlchemyRepository,
+            "dialect_name",
+            new_callable=PropertyMock,
+            return_value="postgresql",
+        ),
+        patch.object(repository, "session", open_session),
+    ):
+        if event_type == "order_terminal":
+            await repository.insert_order_terminal_once(row)
+        else:
+            await repository.insert_venue_event(row)
+
+    sql = [str(call.args[0]) for call in session.execute.await_args_list]
+    wallet_locks = [i for i, statement in enumerate(sql) if "execution_fence" in statement]
+    assert len(wallet_locks) == int(fenced)
+    if fenced:
+        wallet_index = wallet_locks[0]
+        assert session.execute.await_args_list[wallet_index].args[1] == {"wid": _WALLET}
+        assert [call[0] for call in calls.mock_calls].index("add") > wallet_index
+    if event_type == "order_terminal":
+        assert sql[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+        assert "hashtextextended(:name, 0)" in sql[1 + int(fenced)]
 
 
 @pytest.mark.asyncio

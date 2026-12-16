@@ -120,6 +120,9 @@ def _spot_engine(spec_override: dict[str, object] | None = None) -> TradingEngin
     publisher.send = AsyncMock()
     repository = MagicMock(spec=SQLAlchemyRepository)
     repository.insert_trade_command = AsyncMock(return_value=(1, "spot-cmd-1"))
+    repository.session.return_value.__aenter__.return_value.execute = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[]))
+    )
     base_spec: dict[str, object] = {
         "public_id": _SPOT_INSTRUMENT_ID,
         "lot_size": 1e-8,
@@ -1336,7 +1339,11 @@ async def test_rsi_reversal_signal_closes_short_through_live_coordinator(
     assert Decimal(str(signal.strength)) == Decimal("0.004")
     publisher = MagicMock(spec=MessagePublisher, tracker=SequenceTracker(), send=AsyncMock())
     strategy.msg_publisher = publisher
-    monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        signal_service,
+        "store_signal",
+        AsyncMock(side_effect=lambda *_args, public_id, **_kwargs: public_id),
+    )
     await strategy.emit_signal(signal)
     topic, envelope = publisher.send.call_args.args
     await trader._handle_signal_message(topic, envelope.publish_to(topic))

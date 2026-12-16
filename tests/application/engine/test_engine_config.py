@@ -2106,6 +2106,7 @@ async def test_outbox_publish_cancel_sends_order_cancel_data() -> None:
     assert isinstance(sent_msg, OrderCancelData)
     assert sent_msg.client_order_id == "cid-cancel"
     assert sent_msg.exchange_order_id == "ex-1"
+    assert sent_msg.command_public_id == "cmd-cancel"
     assert coord._order_shard_keys == {}
 
 
@@ -2353,6 +2354,24 @@ async def test_create_guard_scanner_task_with_sql_repo_and_ownership() -> None:
 
 
 @pytest.mark.asyncio
+async def test_live_halt_sweeper_task_needs_a_sql_repository() -> None:
+    """The trader repeats the halt sweep only where the latch is stored.
+
+    Given: A coordinator with and without a SQL repository.
+    When: The live halt sweeper task is created.
+    Then: Only the SQL repository gets a running sweeper.
+    """
+    coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.repository = MagicMock()
+    assert coord._create_live_halt_sweeper_task() is None
+    coord.repository = MagicMock(spec=SQLAlchemyRepository)
+    task = coord._create_live_halt_sweeper_task()
+    assert task is not None
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
 async def test_create_guard_scanner_task_none_without_sql_repo() -> None:
     """No guard scanner task is created without a SQL repository.
 
@@ -2768,6 +2787,7 @@ async def test_run_trading_loop_with_recon_task() -> None:
     coord.outbox = None
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     coord.repository = mock_repo
+    coord._create_live_halt_sweeper_task = MagicMock(return_value=None)
     coord.settings = MagicMock()
     coord.trade_service = TradeService()
     coord._ownership = None

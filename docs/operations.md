@@ -432,7 +432,8 @@ execution subscriptions, or account channels in Snapper. To enable it:
 
 1. Seed or select a wallet credential row with `exchange='kraken'`,
     `credential_type='api_key_secret'`, and Kraken's WebSocket interface
-    permission.
+    permission. See the token endpoint in
+    [Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 2. Optionally set
     `kraken_equities_realtime_wallet_public_id` to pin a specific wallet —
     either `<wallet_public_id>` used verbatim, or `label:<wallet-label>`
@@ -1110,16 +1111,161 @@ planes per order — the durable `venue_events` fill rows and the
 seeds the committed and durable watermarks from what each plane proves,
 republishes recorded-but-unpublished fills through the normal pipeline
 under their original exec ids (every consumer dedupes by exec id, so
-this is idempotent), and emits the remaining venue-ahead gap as a recon
+this is idempotent; when the published plane cannot be proven by exec id
+the order is blocked instead, see below), and emits the remaining venue-ahead gap as a recon
 corrective with a deterministic id (`recon-{order}-c{cum}`), so repeated
 restarts and publish retries converge instead of double-applying.
 Orders that went terminal during the downtime get their fill gap healed
 BEFORE the terminal event is projected. Orders the venue cannot verify
 at startup are parked in tracking with DB-derived seeds — the 60s recon
 loop retries them every cycle instead of dropping them. If the durable
-plane is unreadable for an order, recovery degrades to the legacy
-venue-truth seeding for that order only and logs an ERROR (the downtime
-gap for it stays unhealed — fix the DB and restart).
+`venue_events` plane is unreadable for an order, recovery blocks the order
+instead of seeding from a venue snapshot (a stale snapshot would re-book
+already-published fills) and retries the proof each reconciliation cycle.
+
+#### Blocked fill recovery
+
+Republishing a recorded fill is exact only because consumers dedupe it by
+its own exec id. Recovery therefore republishes only when every published
+quantity in `executions` is explained by the `venue_events` fill row with
+the same exec id. At startup recovery and at ghost adoption, the executor
+blocks the order instead when any of these holds:
+
+- the `venue_events` read failed;
+- the `executions` read failed (the recovery read is clock-free, so venue
+    timestamps ahead of the local clock do not cause false blocks);
+- an execution row has no exec id (legacy history);
+- an execution published more than its own fill row, or has no fill row at
+    all. A cumulative poll or a reconciliation corrective absorbed an
+    earlier fill's quantity under another id;
+- at startup recovery or ghost adoption, the order row's `filled_size` is
+    larger than the sum of the order's `executions`. Only a successful
+    publish writes `filled_size`, so the difference was published, for
+    example by a corrective that absorbed a recorded fill and then lost its
+    execution insert. Replaying that recorded fill would book it twice.
+
+A blocked order publishes nothing more: no replay, no corrective, and no
+terminal. Live fills for it are written to `venue_events` without
+publishing when the fill carries an exec id, the recorded plane was readable,
+and the fill's cumulative is provable; duplicate exec ids already in
+`venue_events` are skipped, and id-less live fills, fills arriving while
+`venue_events` was unread, or delta-only fills arriving behind a `recon-*`
+or id-less durable row are kept in unresolved fill frames instead of being
+recorded against an unproven watermark. Duplicate bookings cannot
+happen; the cost is a stalled order. The executor logs
+`Fill recovery BLOCKED for <client_order_id>` at CRITICAL. While the order
+stays blocked, its heartbeat is WARNING with the reason
+`fill recovery blocked orders: N`, and each 60 s reconciliation pass logs
+`Fill recovery still BLOCKED` at ERROR. A confirmed cancel or a stream
+terminal is held as well, so the engine's in-flight guard for the order
+stays held.
+
+Each reconciliation pass retries the proof. The pre-check reads both durable
+planes outside the order's fill lock within a 10 s timeout so a degraded
+database cannot stall live fills; only a passing pre-check acquires the fill
+lock and re-checks the proof. The block lifts by itself only when that fresh
+read proves the prefix by exec id and the `executions` explain the
+`filled_size` read at startup or adoption. A venue snapshot never lifts a
+block, so a stale or zero snapshot cannot clear it and then let a corrective
+book a published fill again. A transient `venue_events` or `executions` read
+failure usually clears this way. Recovery then replays the unpublished rows
+under their own ids while holding the fill lock, drains any retained
+cumulative frames for that order, and only then lets the gap corrective book
+the remaining venue-ahead delta once under its stable `recon-{order}-c{cum}`
+id.
+
+To clear a block that does not lift by itself:
+
+1. Compare the order's `executions` rows, its `venue_events` fill rows and
+    the venue's own fill history. Work out which fills reached the engine.
+2. Repair the `executions` plane until each published fill has a row with
+    its exec id and the size of its own fill row. Insert the row of a fill
+    that published but lost its insert. Re-attribute an absorbing
+    corrective or poll to the fills it covered. Book any fill that never
+    reached the engine through the usual manual-correction path.
+3. Leave the executor running for the next reconciliation pass, or restart
+    it only after checking the heartbeat for `unresolved fill frames: N`
+    (retained frames live in memory only, so a restart discards any that have
+    not yet written to `venue_events`; reconcile them from the venue's fill
+    history if a restart is unavoidable). Once the proof holds, the block
+    lifts and the log shows `Fill recovery unblocked for <client_order_id>`.
+
+#### Confirmed cancels with unbooked fills
+
+A venue-confirmed cancel or a stream `canceled` / `expired` terminal ends
+tracking only when every queued fill has published, no unresolved fill frames
+remain for the order, and the booked quantity
+covers the highest filled quantity reported by the cancel response or stream
+frame. While fills remain unbooked, unresolved fill frames remain, or recovery
+is blocked, the executor logs
+`Cancel for <client_order_id> HELD: the cancel reports ...` at ERROR (or holds
+the stream terminal), withholds the `CANCELLED` / `EXPIRED` event, and keeps
+the order tracked so reconciliation books the remainder first. Once the
+booked cumulative covers what the venue reported, the `order_terminal` row
+records the venue-proven `cum_fill_size` (or `NULL` when the venue reported no
+proven final total) and the terminal publishes. If draining
+queued fills completes the order before the terminal runs, the order closes
+as filled and no cancel terminal is recorded or published.
+
+#### Unbookable cancel fill
+
+On native Kraken Futures inventory reconciliation, no synthetic corrective
+fill exists to book a remainder reported only in a cancel response or stream
+cancel. When `cancel_reported_filled` stays above the booked quantity on
+that path, the executor logs a CRITICAL alert once
+(`Native reconciliation cannot book the cancel fill of <client_order_id>`),
+keeps the order tracked, and holds its terminal so the reported fill is not
+silently dropped. Reconcile the venue fill history manually (or wait for the
+venue fill frame to arrive and book); once the booked cumulative catches up,
+the next reconciliation pass publishes the withheld `CANCELLED` event and
+ends tracking.
+
+#### Unresolved fill frames
+
+Fill frames are never dropped when correlation cannot book them safely:
+
+- a frame whose holder changed across all fill-lock correlation attempts;
+- a frame with unbooked quantity whose tracking ended while it waited on the
+    fill lock (frames already covered by the former holder's published exec
+    id or cumulative are discarded as duplicates);
+- a live fill arriving while fill recovery is blocked without an exec id,
+    with an unread `venue_events` plane, or as a delta-only fill behind
+    a `recon-*` or id-less durable row.
+
+Such frames are kept in `_unresolved_fill_frames` in memory with no TTL while
+the executor process lives (they are NOT persisted to disk, so restarting the
+executor discards them — inspect heartbeat warnings before restarting), logged
+at CRITICAL (`kept as an unresolved fill`), and surface in executor heartbeat
+warnings as `unresolved fill frames: N`. Reconciliation drains kept frames
+that carry an absolute `cum_qty` under the order's fill lock once the order is
+tracked and unblocked (immediately upon unblock, before any subsequent live
+fill can book ahead of them, and on each reconciliation pass), keeping each
+frame retained until its durable write and booking settle so a transient
+database or publish failure never loses its original exec id or fee. While any
+unresolved fill frame remains for an order, live fills are retained behind it
+instead of overtaking it, fill-gap reconciliation defers without emitting a
+synthetic `recon-*` corrective, and cancel or disappeared-order terminals stay
+held so the retained frame is never overwritten or orphaned. A retained
+delta-only head (`cum_qty is None`) retires automatically once its exact
+`exec_id` is proven published (draining `unpublished_fills` first when that
+same `exec_id` is queued). Any remaining unproven delta-only head — for
+example behind a `recon-*` corrective that does not carry the venue trade's
+`exec_id` — stays fail-closed so the executor can neither double-book nor
+silently drop a distinct fill of the same size.
+
+To release an order held by an unproven delta-only frame:
+
+1. Inspect the CRITICAL `kept as an unresolved fill` log lines for the order
+    and compare them with `executions`, `venue_events`, and the venue's own
+    fill history.
+2. Confirm whether an existing `recon-*` corrective already covers each
+    retained frame, and book any genuinely missing fill through the manual
+    reconciliation path.
+3. Once every retained frame for the executor's tracked orders is accounted
+    for, restart the executor. Startup recovery re-seeds tracking from
+    durable database rows and live venue state with a clean in-memory
+    `_unresolved_fill_frames` map, allowing reconciliation and terminal
+    projection to resume.
 
 ### Executor task supervision and service restarts
 
@@ -1364,6 +1510,9 @@ At runtime, `ProcessLauncherService` spawns one instance per active
 Those instances load credentials through `CredentialResolver` and ignore
 commands for other wallets. Operators should start/stop the generated
 wallet instances, not the bare templates.
+
+When provisioning or rotating a live Kraken Spot wallet key, use the
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 
 ## Persistent process control across containers
 
@@ -1772,3 +1921,520 @@ and candle regeneration remain separate operations.
 `PNL_SAMPLE_CALC_VERSION` sample rows without `require_reconciled`. After a
 sample-version bump, the minimum-activation report counts as evidence only once
 the new version's correction frontier has passed the entire report window.
+
+## Live caps and closing orders
+
+The per-order EUR cap and strategy `max_order_base_qty` apply by default.
+The [wallet exposure rules](configuration.md#live-trading-interlock-kill-switch) already
+allow a Kraken exit fully covered by venue inventory to pass the wallet cap.
+To allow a proven reduction to exceed a cap that would otherwise refuse it,
+an administrator with `configure:system` can set
+`live_cap_reduction_exemption_enabled` to `"true"` through
+`POST /api/settings/live_cap_reduction_exemption_enabled/set`. Set it back
+to `"false"` to restore the default. Missing, invalid and unreadable values
+keep the caps in force. Each setting change records the administrator and the
+previous and new values in a `live-cap-reduction-exemption-set` audit row.
+
+The opt-in covers proven sells and reduce-only buys that close an existing
+short. For example, a bracket or trailing stop can buy back a short that
+has grown beyond the default EUR 25 order or EUR 100 wallet cap. A spot
+buy that adds exposure never qualifies.
+
+To qualify at admission and again at the send claim, the entire order
+must fit the current position after booking base-asset fees and accounting
+for other orders on the same side. An oversized order keeps the cap on its
+full quantity. Missing or stale position evidence also leaves the cap in
+force. The [reduction proof](#orders-while-the-latch-is-set) applies even
+when the latch is released.
+
+Each exemption adds a `live-cap-exemption` control audit row with reason
+code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
+reduce-only orders still require full coverage from a fresh venue snapshot
+at the send claim. For a fully covered limit sell, the exemption allows the
+reservation to use an aged mark with the usual buffer. New exposure still
+requires fresh marks for all pending orders. FX must always be fresh.
+
+## Automatic live loss halt
+
+Treat this as a cumulative loss budget for a dedicated Kraken account.
+A 50 EUR loss on a 100 EUR anchor reaches the default limit. A recovery in
+market value can reduce the measured loss. Restarting and rotating a key on
+the same account preserve the anchor. Releasing the halt preserves each
+anchor whose wallet still guards the account.
+
+Use one live wallet per Kraken account. If wallet reconciliation assigns the
+account to another wallet, or another wallet holds an open loss anchor for
+it, the executor logs an error and discards the duplicate wallet's
+observations and funding. Resolve the duplicate configuration and verify
+that the wallet holding the budget produces fresh samples before enabling
+live trading.
+
+### Before first use
+
+1. Migrate through 0085 after 0083. Keep `live_trading_mode` halted. The
+    credentialed executor needs account identity, balance, trade balance and
+    ledger reads in addition to the wallet's existing order and position reads.
+2. Inspect `GET /api/live-loss/status` or `snapper live-loss status`. Check the
+    wallet and account IDs, holdings, marks, both EUR valuations and ledger
+    activity against independent account records. Resolve unexpected balances
+    or transfers before sealing. Verify margin currency, ledger lag, withdrawal
+    reversals and private request limits on the intended account before use.
+    Real-account validation is still required for balance and ledger precision.
+    Check running balances and fees across partial fills, buys and sales above
+    5 EUR, especially when a transfer and a fill share a timestamp.
+3. With no working orders, unresolved sends or pending confirmations, seal a
+    valid reading at most 60 seconds old covered by a complete ledger read.
+    The wallet snapshot must be fresh and agree on the account. A send or
+    newly detected funding since the reading requires new evidence. Before
+    sealing or re-anchoring, independently check Kraken for pending withdrawals.
+    Balance already deducts them, and a later cancellation could mask a loss.
+    The ledger has no reliable clearance signal. Set the JSON boolean
+    `confirm_no_pending_withdrawals` to `true` or pass the CLI flag
+    `--confirm-no-pending-withdrawals` only after that check. Both actions
+    refuse a visible pending withdrawal. The newest attempt must identify the
+    account and have a valid reading with complete ledger coverage. After a
+    failed attempt, wait for a new one. Re-anchoring requires a different
+    sample from the one that started the current budget.
+4. Save the returned anchor ID for review. A second seal for the same Kraken
+    account is refused. A new Kraken account requires its own seal. A surviving
+    `enabled` setting alone cannot authorize an exposure increase.
+
+### What the stop measures
+
+The supervised executor samples about every 20 seconds, even while halted.
+It brackets `TradeBalance(asset=ZEUR)` with two balance reads, retrying a
+split reading once. It compares `eb + n` with balances at local EUR marks
+plus the same unrealized margin result `n`. Cash held for orders counts once.
+Realized fills, fees and rollover affect balances. The lower reading wins.
+A difference above 3 EUR invalidates the sample. Stale marks are allowed
+only below 0.50 EUR combined. An unmarked positive balance contributes zero
+locally and must still fit the 3 EUR comparison.
+
+A sample with stale marks, conflicting readings, stale ledger evidence or
+an unexplained inflow cannot refresh visibility or authorize a new budget.
+It can still prove a loss. If these checks fail but both valuations are fresh,
+subtract pending inflows from the higher equity, then subtract that result
+from the anchor. With a 100 EUR anchor and no funding, 40 and 50 EUR prove
+at least 50 EUR of loss. If local marks are known to be stale above the dust
+allowance, only Kraken's valuation counts toward the two required breaches.
+A split account read cannot prove a loss.
+
+With fresh readings of 40 and 90 EUR, only one valuation breaches. The
+executor immediately blocks new exposure and reset. It schedules a retake
+four seconds from the first uncertain sample in each run. An invalid read
+between disputes lets the next dispute get its own fast retake.
+Proven reductions and cancels stay available.
+
+The first valid breach, invalid sample showing a possible breach or
+unvalued incoming payment starts a shared two-minute deadline. This includes
+an invalid sample on which both readings breach. Only a valid sample below
+the limit clears the deadline. If retakes fail after a valid breach, the
+two minutes run from the start of that breach sample. A split or unreadable
+account cannot postpone the halt.
+The trader checks stored evidence every five seconds and latches at the
+deadline even if the last valid sample showed no exposure. Repeated
+attempts and restarts cannot extend it. The `live_halt_latched` alert
+reports that no valid sample resolved the possible loss.
+
+New exposure stays blocked until a valid sample clears the deadline, even
+after the 60-second breach confirmation window expires or a funding
+confirmation brings the last measured loss below the limit.
+
+A first breach blocks new exposure and schedules a retake four seconds from
+the start of the sample. If a pass takes longer, the next starts immediately
+after commit. A second breach within 60 seconds commits the
+[wallet-wide halt](#wallet-wide-live-halt) with that sample, even after an
+intervening recovery. Sampling and confirmation use the executor's monotonic
+clock. Across restarts only a nonnegative UTC interval can confirm a breach.
+The existing sweep and `live_halt_latched` alert follow. Short dips can escape
+detection. Private reads yield to orders between calls. An in-flight private
+call can still delay an order. The executor checks its credential revision
+under the halt writer lock and discards results from a superseded key.
+
+### Funding and outages
+
+The ledger reader normally runs every second sample, overlapping 30 minutes
+and deduplicating by ledger ID. A full page requires another page. Only a
+complete walk advances coverage. The overlap starts from the earlier of
+the last complete read and the last valid sample, even after a long outage.
+Gross increases above 5 EUR require matching ledger balances for the changed
+assets. Trace every grown balance, including EUR sale proceeds, back to
+the last valid sample. Each trade credit needs a matching debit on the
+payment asset's running balance chain, even if a deposit left that asset
+unchanged. Freshly priced quantities allow up to one cent of EUR rounding.
+An increase with a missing or stale mark triggers an immediate ledger read,
+even below the 5 EUR threshold. These quantities must match exactly.
+A ledger position more than three minutes old invalidates a reading.
+
+Trace Kraken collateral conversions like trades. A Spot/Earn allocation,
+return or staking migration counts as internal only when both legs share a
+nonempty reference, move equal units of the same underlying asset and
+reconcile back to the last valid sample in one complete ledger walk.
+Both legs must follow that sample's balance read. The executor finds that
+point in the ledger by its running balances: the latest posting time between
+the sample's start and its commit, each widened by five seconds of clock
+skew, at which every walked balance equals the sample. Clock skew therefore
+neither admits an earlier debit nor drops a later move. A round trip back to
+the same balances within those few seconds stays pending.
+Keep seen debit IDs throughout the 30-minute ledger overlap, with allowance
+for clock skew. A debit read by the reference sample's own ledger walk stays
+ineligible because it may already be reflected in the reference balances.
+A leg that shares its posting time with another entry inside the read
+bounds also stays pending.
+An incomplete walk cannot prove a move, so its Earn credits are stored as
+pending. Each pass advances an unfinished walk or checks for evidence of
+pending Earn moves, even when balances have returned to their prior values.
+A complete walk reviews each credit against the valid sample recorded when
+it was detected, never one older than the budget, and returns proven internal
+credits to baseline. A legacy credit without a reference stays pending for
+owner review. An apparent breach defers to the two-minute watch only when
+allowing for the priced pending Earn credits would put the loss below the
+limit. Otherwise it counts toward the normal two-sample latch. Unpriced
+Earn credits provide zero cover. A complete walk can lack the evidence
+needed to prove a pair, so walk completeness alone does not decide the latch.
+A walk is complete only at a short page and with at least as many distinct
+entries as Kraken's reported `count`. Otherwise it starts over and coverage
+does not advance.
+Keep each `.F`, `.S`, `.M` and bonded `.B` balance separate and use its
+underlying asset's price. A suffix alone never exempts a transfer.
+Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
+when distinguishing an internal move from a reward or airdrop.
+
+If a valid sample falls between the legs or the debit has left the overlap,
+the credit becomes pending funding. The debit remains in the measured loss.
+Check both postings and confirm the credit by ledger ID once a price is
+available. Confirmation preserves the loss and the latch. If the transfer
+caused a false breach, reconcile the account, wait for a fresh ledger-covered
+sample and explicitly re-anchor while halted
+before requesting a separate reset. Record the transfer references and the
+reason for the new budget.
+
+Deposits, withdrawals, rewards, other transfers and unfamiliar types require
+review. A trade or collateral conversion credit without a reference also
+requires review because its payment cannot be traced. Other trades, fees,
+margin, rollover and settled entries are trading results. New funding
+alerts the owner and blocks increased exposure. Pending inflows are subtracted
+and outflows receive no credit. The executor prices newly detected funding
+even if the asset has already been sold. Stale marks cannot value funding
+or authorize a withdrawal adjustment, even below the dust allowance.
+
+If a pending credit has never had a fresh price since detection, the
+executor still subtracts every priced inflow. It applies
+the usual valuation checks and uses zero for the unknown
+credit only to test for a breach. For example, with a 100 EUR anchor,
+60 EUR of equity and a known 20 EUR deposit, the loss is at least 60 EUR
+even alongside an unpriced reward. Two supported breaches within 60 seconds
+still latch. The sample stays invalid (`funding_unvalued`) and cannot
+refresh visibility, permit a reset or start a budget.
+
+Even apparently unchanged equity may include proceeds from selling an
+unpriced deposit. Every such unvalued sample therefore counts toward the
+two-minute deadline above, including the first breach. This can stop a
+flat account over a small reward even if no money was lost. Check the
+ledger and restore pricing where possible. A failed or split account read
+or negative non-EUR balance preserves any existing deadline without
+starting a new funding dispute.
+
+Check settlement and cancellations before confirming funding. Review the
+ledger ID, asset, units and direction of each deposit, withdrawal or transfer
+you select. Snapper computes signed EUR adjustments from Kraken ledger units
+and stored prices. For a non-EUR credit it retains the highest fresh valuation
+since detection, even from an invalid sample. If a selected credit has no
+usable price, it stays pending and the whole confirmation is refused.
+Both `proposed_eur` and `minimum_eur` are null until a price is available.
+Restore pricing and retry with the current anchor ID.
+
+A withdrawal or transfer out can reduce the anchor only when it was posted
+after the sealed sample's read window, including clock skew, and has a usable
+valuation. An earlier or unpriced outflow can be confirmed with a zero
+adjustment. Confirmation versions the anchor and preserves the original budget
+start. Funding still pending after 15 minutes with possible exposure triggers
+a stop and can trigger another after release.
+
+The trader checks durable samples every five seconds, independently of the
+executor. At two minutes without a valid sample, new exposure is blocked and
+one outage alert is due. At 15 minutes, the trader latches if inventory above
+dust, margin, a working order, a newer send claim or missing evidence means
+exposure is possible. Claims for the current account count from five seconds
+before the sample. An unresolved send counts regardless of age. Watch and
+paging follow the active wallet and its latest identified account. A
+demonstrably flat account with no disputed loss stays blocked without a new stop. Restore the
+executor and reconcile the account before recovery.
+
+Automatic and manual purges keep 30 days of samples, the latest identified
+account per wallet, the latest valid sample per account, both readings behind
+each loss latch, and every sample cited by an anchor version or outage. An
+isolated breach can age out. All funding and anchor versions remain.
+Outage steps belong to the budget, so a re-anchor on the outage's own sample
+starts with none consumed. A host clock more than five seconds behind a stored
+funding or anchor version fails closed: the sample is not stored and admin
+actions answer 503. Funding values use 50 digits, rounded towards a larger loss.
+Downgrade locks the loss tables before checking and refuses even a closed
+anchor. Do not remove history to force a downgrade.
+
+### Confirming ledger funding
+
+1. Read `GET /api/live-loss/status` or `snapper live-loss status`. Verify
+    the wallet, account, anchor and pending ledger IDs against Kraken.
+    `proposed_eur` shows the computed adjustment. For a credit awaiting a
+    price it is null. Restore the price feed and wait for a fresh sample.
+2. With the human owner permission `reset:live_halt`, send an authenticated
+    `POST /api/live-loss/confirm-funding` with the usual CSRF token for a
+    browser session. Supply the reviewed ledger IDs, each once.
+
+    ```json
+    {
+      "wallet_public_id": "WALLET_UUID",
+      "anchor_id": "ANCHOR_UUID",
+      "ledger_ids": ["LEDGER_ID"],
+      "reason": "Reviewed settled account funding in Kraken"
+    }
+    ```
+
+    In the CLI, run `snapper live-loss confirm-funding` with `--wallet`,
+    `--anchor-id`, `--operator`, `--reason` and one `--ledger-id` per entry.
+
+3. Verify the new anchor and the `live-loss-funding` control audit. It records
+    the owner, reason, ledger IDs, adjustments and both anchor versions. A
+    refused confirmation, including an unknown or already confirmed ID,
+    writes `live-loss-funding-refused`. CLI operator authorization refusals
+    and REST funding authorization refusals with a validated request also
+    write this audit. The budget start and latch state stay
+    in effect.
+    Wait for a new valid sample and reconcile the reported loss. Resolve any
+    remaining disagreement between Kraken and local holdings first. If the loss
+    reaches the limit, reset remains blocked. Only a separately approved
+    re-anchor grants a new budget. Follow [Releasing the latch](#releasing-the-latch)
+    for the separate owner reset. Live mode stays halted after reset.
+
+## Wallet-wide live halt
+
+One durable latch stops live trading on every wallet and venue. Three sources
+can set it: `POST /api/live-halt/stop`, the CLI, and automatic triggers that
+call `latch_live_halt`.
+
+| Action | Permission | Roles |
+| ------ | ---------- | ----- |
+| `GET /api/live-halt/status` | `stop:live_trading` | `admin` |
+| `POST /api/live-halt/stop` | `stop:live_trading` | `admin` |
+| `POST /api/live-halt/reset` | `reset:live_halt` | `admin`, never an AI, delegate or service principal |
+
+Both `POST` routes take a JSON `reason`. Browser sessions use the normal CSRF
+token. From the application host, run
+`snapper stop-live-trading --operator NAME --reason REASON` against the
+configured database.
+
+### What a stop does
+
+1. The latch and its audit row commit first. From then on live orders are
+    refused unless they are proven to only reduce a position.
+2. The sweep then requests a cancel for every live order that was working or
+    being sent, on every wallet and venue. If the sweep fails, the latch stays.
+3. The trader repeats the sweep every five seconds while the latch is set. It
+    retries a refused cancel after 30 seconds. Repeating the stop retries at
+    once.
+4. Each live executor compares the venue's open orders with the latch in every
+    reconciliation cycle (60 seconds). It cancels an open order that no working
+    Snapper command explains. **This includes orders placed by hand at the
+    venue.** A cancel sent more than 90 seconds ago whose order is still open
+    counts as failed and is retried.
+5. Every owner of an active live wallet and every user with `reset:live_halt`
+    gets a safety-critical `live_halt_latched` alert on the next notification scan.
+    The first alert reports that cancels are pending and position details are
+    unknown. The scanner sends at most one follow-up per recipient and
+    episode, including across restarts. It waits for final protective cancel
+    outcomes and a successful post-stop inventory of open venue orders for
+    every exposed wallet. After five minutes it reports available facts and
+    what remains unknown, even if the venue is unreachable. Wallet owners see
+    their wallets. Reset permission holders see all available details.
+
+A Kraken close can be placed as soon as the unclaimed position covers it.
+When the wallet reserves a proven reduction under the latch, it records the
+episode in the same transaction.
+The sweep leaves that order alone for this episode only. The send claim
+checks the proof again. An earlier order, including a protective order, stays
+a target even if its host clock was fast. A later stop after reset covers
+orders admitted during the previous episode.
+
+For a missing acknowledgement, the sweep holds the cancel until the command,
+the order projection, a venue event or the open-order scan identifies the
+venue order. Check the wallet, venue, instrument and order identifiers if a
+cancel stays pending. Conflicting evidence needs reconciliation. An inventory
+scan cannot authorize a new venue-only cancel after its episode ends.
+
+**The stop never closes a position, and it cancels protective orders.** Resting
+stop-loss, take-profit and reduce-only orders are included in the sweep.
+The stop and status responses return `protection` with confirmed protective
+cancels and the available live position projection by wallet, instrument, side
+and quantity. A cancel request or refusal does not count as a cancellation.
+An empty `open_positions` list means the live projection is flat.
+`null` means the projection is unavailable. `protective_cancels_state`
+distinguishes pending and unknown evidence
+from known results. Refresh status for results recorded after the follow-up.
+A venue-confirmed cancellation of the order counts even when an earlier
+cancel request failed. Open positions may be without venue protection until
+you act.
+
+**With an open position, use the stop first.** Keep live mode enabled while
+closing the position. Set `live_trading_mode=halted` only once the wallet is
+flat. It blocks every live submit, including sells. After a key rotation
+restart the executor. If the old key was revoked, cancels cannot work until
+the executor loads the new key.
+When the stop cancels or refuses one leg of a paired trade, the other leg is
+not flattened automatically, also not after a reset. The group moves to
+`manual_intervention`. A leg refused by the loss limit counts the same way,
+even when the refusal came before the latch was set.
+
+### Orders while the latch is set
+
+Only Kraken spot checks the stop in the transaction that claims a send.
+Walutomat and Kraken Futures refuse live submits, including probes, even
+with the latch released. Cancels and paper trading remain available.
+
+A Kraken spot order passes a set latch only when durable evidence proves all of the following:
+
+- it trades the product that holds the position: an unlevered sell against
+    owned inventory other than the wallet's EUR settlement balance, or a
+    `reduce_only` order against a margin position
+- its quantity, plus every other active claim on that side for the same
+    base asset, fits inside the position
+- the position already contains every stored fill for that pair
+
+An active sibling claims its full sent quantity across all pairs of the base
+asset. A BTC-USD sell can therefore hold back a BTC-EUR sell. Partial fills,
+terminal reports and reported cumulative quantities leave the claim in place.
+For example, with 1.0 BTC held and a sibling sale of 0.6 BTC, up to 0.4 BTC
+remains available to another sale. An exit of 0.9 BTC waits and can retry as
+`live_halt_reduction_unproven` when settlement releases the claim.
+
+The claim ends when wallet reconciliation closes the reservation. That
+requires two complete account snapshots that agree after the settlement delay
+and durable fills that account for Kraken's reported execution. Terminal
+quantities, including an explicit zero, must agree on the market's quantity
+step. A contradiction keeps the full claim or restores it if the reservation
+already closed. The next notification scan sends a
+safety-critical `live_halt_latched` alert at ERROR severity to the order's
+wallet owners and users with `reset:live_halt`. Each recipient sees one
+contradiction alert per order per episode.
+
+Trading mode still applies, and so do the caps as described under
+[Live caps and closing orders](#live-caps-and-closing-orders).
+
+| Reason code | Meaning | System reductions |
+| ----------- | ------- | ----------------- |
+| `live_halt_unfenced_venue` | The venue cannot check the latch while claiming the send | refused |
+| `live_halt_latched` | The order does not only reduce a position | refused |
+| `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late, or an unsettled sibling still claims what the wallet holds | retried |
+| `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
+
+An empty latch table reads as unavailable, never as released. Migration 0083
+seeds a release only when creating the table. Replaying the migration
+preserves a missing current row. A stop repairs it into a latched episode.
+Downgrade requires exactly one current row in the released state.
+
+The same migration adds a partial index over the current live create and
+submit commands, by wallet, market, side and id, so the sibling scan never
+reads closed revisions, paper orders or other wallets, and a partial lookup
+index on `control`. On PostgreSQL both are built `CONCURRENTLY` after the
+latch table change commits, with a 5 second lock timeout and a 15 minute
+statement timeout. An interrupted concurrent build can leave an INVALID index.
+Rerunning the upgrade drops such an index concurrently and builds it again,
+and the upgrade fails unless both indexes are valid afterwards. The check finds
+each index through its table, in that table's schema, and requires it to be
+valid, ready and live. An index of the same name in another schema on the
+search path is never probed or dropped.
+
+Downgrade first checks the release without a lock, then drops both indexes the
+same way, and only then locks the latch table, waiting at most 5 seconds,
+checks again and drops it. A timed out index drop leaves the latch and the revision in place, so the
+downgrade can simply be rerun. If a stop is set between the two checks, the
+downgrade is refused with the latch intact and only the two indexes gone.
+
+### Exits waiting for settlement
+
+1. Check the order and remaining position at Kraken. A sibling can hold back
+    a larger exit even after Kraken reports it terminal. A smaller exit can
+    proceed if the remaining quantity covers it.
+2. If the reported execution and durable fills agree, allow wallet
+    reconciliation to confirm the order. The observed wait is 60–300 seconds
+    under normal operation. It depends on when reconciliation sees the report,
+    the configured settlement delay and when two complete snapshots agree.
+    Failed reads, changing balances and several pending fills can extend it.
+    The executor retries within the original dispatch TTL. If a fired bracket
+    or trailing-stop child expires first, the plan can create a fresh child
+    once the previous command is durably proven unplaced and the exit passes
+    current admission. The plan retains the fired close across restarts. A
+    child with a send claim or ambiguous venue evidence stays in reconciliation.
+3. If contradictory or incomplete evidence keeps an urgent exit waiting, use
+    the existing owner manual stop path. Keep the latch set, confirm the
+    sibling orders and position at Kraken, and close the remaining position
+    by hand there. The latch sweep can cancel resting venue orders, including
+    orders placed by hand. Verify the fill and remaining position directly at
+    Kraken.
+4. Once the wallet is flat, follow [Releasing the latch](#releasing-the-latch).
+    An unresolved order requires the documented
+    `"override_unresolved": true`, which the reset audit records.
+
+Use [`live-wallet-release`](cli.md#live-wallet-release) for the documented
+operator release cases. The claim stays in place until two consecutive,
+unused account snapshots taken after the operator close agree on the position
+at the account that sent the order. The explicit
+old-account-unreachable override releases that account's claims. Contradictory
+fills keep an ordinary release claimed and remain visible to the halt pager.
+
+### Releasing the latch
+
+1. Read `GET /api/live-halt/status`. It lists the episode, the working orders
+    and their last cancel attempt. `pending` means the venue has not confirmed
+    yet. `failed` and `unrequested` need another sweep.
+2. Confirm the wallet is flat and set `live_trading_mode` to `halted`.
+3. Send `POST /api/live-halt/reset` with `reason` and the `episode_id` from
+    status. The reset is refused with `live_halt_episode_mismatch` when another
+    stop has happened since. Unresolved orders, including unconfirmed
+    venue-only cancellations, cause `live_halt_unresolved_orders`. Review
+    the orders at the venue. An administrator with reset permission can
+    explicitly send `"override_unresolved": true`. The reset audit records
+    the flag and the outstanding order identities.
+
+For every stop, reset requires each current anchored account to have a valid
+sample less than two minutes old with measurable loss below the limit.
+A breach, possible breach or unvalued credit since the last valid sample below
+the limit also refuses reset with `live_loss_limit_reached`, even after a
+confirmation or a higher limit brings the measured loss below it. Wait for the
+next valid sample. Otherwise the watch would latch again on the same deadline.
+`override_unresolved` cannot bypass this check. Reset preserves current anchors
+and leaves the mode halted. A reviewed `re-anchor` with a reason, the current
+anchor ID and explicit confirmation starts a new budget for a current wallet.
+It requires the same halted, settled state as sealing.
+
+An anchor stays open when its wallet is deactivated or identified on a
+different Kraken account. It blocks other wallets from starting a budget on
+the original account until an active human administrator resets the halt.
+Review the old account and record the reason in the reset. A successful reset
+closes the budgets of deactivated wallets and keeps their history.
+
+A wallet that is still live but whose newest sample names another account
+keeps its budget, because one sample from a key that was replaced by mistake
+must not end it. Status lists such a budget in `other_account_budgets`. The
+reset is refused with `live_loss_budget_displaced` until the wallet samples its
+original account again, or until the owner names the budget in
+`"release_anchor_ids": ["ANCHOR_UUID"]`. Naming any other anchor is refused with
+`live_loss_release_invalid`. The reset audit records the named IDs, and the
+named budgets close like those of deactivated wallets. The `live-loss-orphan-closed`
+audit records the prior anchor, its last measurable loss, and the ledger IDs
+recorded as baseline. Baseline entries retain their IDs so the next ledger
+walk cannot count them twice. Pending funding stays with the account if a
+current anchor still guards it. After closure, the replacement wallet must
+pass the normal fresh-sample, settlement and seal checks before it receives a
+new budget. See the [loss commands](cli.md#live-loss).
+
+Closing an old budget needs a latched halt. If the halt is already released,
+the reset answers `live_halt_not_latched`, so stop live trading first and then
+reset with the new episode.
+
+If a live wallet and a deactivated wallet both still hold a budget on one
+account, which supported steps don't produce, the executor discards the live
+wallet's samples and every reset is refused as stale. Trading stays blocked.
+Keep `live_trading_mode` halted and close the deactivated wallet's anchor
+version in a reviewed database maintenance step, then wait for a fresh sample
+of the live wallet before resetting.

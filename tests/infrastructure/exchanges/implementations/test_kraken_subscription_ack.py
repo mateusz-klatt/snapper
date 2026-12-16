@@ -11,6 +11,7 @@ from kraken.spot import SpotWSClient
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
+from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 
 
@@ -527,7 +528,7 @@ class TestKrakenSpotSubscribeHealthMarks:
     def test_data_seen_uses_wire_symbols_before_parse(self) -> None:
         """Data observer uses raw wire symbols.
 
-        Given: Raw ticker, trade, and OHLC frames,
+        Given: Raw ticker, trade, and OHLC frames, the trade row decoding,
         When: Handlers process them,
         Then: mark_data_seen receives WS-format symbols.
         """
@@ -540,7 +541,7 @@ class TestKrakenSpotSubscribeHealthMarks:
             ),
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_trade_list",
-                return_value=[],
+                return_value=[MagicMock(spec=TradeUpdate)],
             ),
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_candle_list",
@@ -574,11 +575,11 @@ class TestKrakenSpotSubscribeHealthMarks:
         client._health_tracker.mark_data_seen.assert_not_called()
 
     def test_trade_data_with_non_list_and_malformed_items_still_parses(self) -> None:
-        """Trade data health marker tolerates non-symbol payloads.
+        """Trade data without a trade row is ignored.
 
         Given: Non-list trade data and a list with a malformed item,
         When: _handle_trade_data processes them,
-        Then: Parsing runs without marking data seen.
+        Then: Nothing is parsed and no data is marked seen.
         """
         client = KrakenExchangeClient(api_key="k", api_secret="s")
         client._health_tracker = MagicMock()
@@ -588,7 +589,7 @@ class TestKrakenSpotSubscribeHealthMarks:
         ) as parse_trades:
             client._handle_trade_data({"symbol": "BTC/USD"})
             client._handle_trade_data(["malformed"])
-        assert parse_trades.call_count == 2
+        parse_trades.assert_not_called()
         client._health_tracker.mark_data_seen.assert_not_called()
 
     @pytest.mark.asyncio
@@ -676,3 +677,222 @@ class TestKrakenSpotSubscribeHealthMarks:
         assert snapshot[("ticker", "ETH/USD")].status == "confirmed"
         assert ("ticker", "*") not in snapshot
         assert client._health_tracker.list_overdue_pending(now=1e12) == []
+
+
+def test_await_trade_replay_flags_only_the_named_trade_streams() -> None:
+    """The client forwards a broken connection's trade symbols to its tracker.
+
+    Given: A Spot client with BTC/EUR and ETH/EUR trade streams confirmed.
+    When: ETH/EUR's connection breaks and its stream awaits the replay.
+    Then: One entry is flagged and BTC/EUR keeps counting as live.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    assert client.await_trade_replay(["ETH/EUR"]) == 1
+    snapshot = client._health_tracker.snapshot()
+    assert snapshot[("trade", "ETH/EUR")].awaiting_replay
+    assert not snapshot[("trade", "BTC/EUR")].awaiting_replay
+
+
+def test_trade_live_since_reads_the_tracker() -> None:
+    """The client exposes a trade stream's live start from its tracker.
+
+    Given: A Spot client with BTC/EUR confirmed and ETH/EUR unknown.
+    When: Their live starts are read.
+    Then: BTC/EUR has one and ETH/EUR has none.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    assert client.trade_live_since("BTC/EUR") is not None
+    assert client.trade_live_since("ETH/EUR") is None
+
+
+def test_await_trade_replay_forgets_each_symbols_trade_history() -> None:
+    """A broken connection's streams get the trade builder's cold-start guard back.
+
+    Given: A Spot client whose trade builder is observed.
+    When: Two of its trade streams await the replay.
+    Then: The builder forgets both native symbols' histories.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    forget = MagicMock()
+    with (
+        patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+            lambda symbol: symbol.replace("/", "-"),
+        ),
+    ):
+        client.await_trade_replay(["BTC/EUR", "ETH/EUR"])
+    assert [call.args[0] for call in forget.call_args_list] == ["BTC-EUR", "ETH-EUR"]
+
+
+def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
+    """A row whose trade is lost cannot certify its minute as tradeless.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: A frame holds a valid BTC/EUR trade and an ETH/EUR row the real
+        adapter cannot parse.
+    Then: Only ETH/EUR awaits its next frame and has its history forgotten,
+        and the BTC/EUR trade is still delivered.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    forget = MagicMock()
+    valid = {
+        "symbol": "BTC/EUR",
+        "side": "buy",
+        "price": 90000.0,
+        "qty": 0.01,
+        "ord_type": "market",
+        "trade_id": 7,
+        "timestamp": "2026-12-16T11:48:30.000000Z",
+    }
+    with (
+        patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+            lambda symbol: symbol.replace("/", "-"),
+        ),
+    ):
+        client._handle_trade_data([valid, {"symbol": "ETH/EUR", "side": "sideways"}])
+    snapshot = client._health_tracker.snapshot()
+    assert snapshot[("trade", "ETH/EUR")].awaiting_replay
+    assert not snapshot[("trade", "BTC/EUR")].awaiting_replay
+    forget.assert_called_once_with("ETH-EUR")
+    assert client._trade_queue.qsize() == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "affected"),
+    [
+        pytest.param(["eth_bad", "eth_good"], ["ETH-EUR"], id="eth-bad-with-eth-good"),
+        pytest.param(["eth_bad"], ["ETH-EUR"], id="only-bad-rows"),
+        pytest.param(["btc_good"], [], id="only-good-rows"),
+        pytest.param(["no_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="row-without-symbol"),
+        pytest.param(["blank_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="blank-symbol"),
+        pytest.param(["space_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="space-symbol"),
+        pytest.param(["untracked_bad", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="untracked-bad"),
+        pytest.param(["null_row", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="null-row"),
+        pytest.param(["string_row", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="string-row"),
+        pytest.param(["number_row", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="number-row"),
+    ],
+)
+def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
+    rows: list[str], affected: list[str]
+) -> None:
+    """One undecodable row ends its symbol's live stretch, even beside valid rows.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: A frame of the given rows is handled by the real adapter.
+    Then: Exactly the affected symbols await their next frame and lose their history.
+    """
+    good = {
+        "side": "buy",
+        "price": 100.0,
+        "qty": 0.5,
+        "ord_type": "market",
+        "trade_id": 9,
+        "timestamp": "2026-12-16T11:48:30.000000Z",
+    }
+    frames: dict[str, object] = {
+        "null_row": None,
+        "string_row": "noise",
+        "number_row": 7,
+        "eth_bad": {"symbol": "ETH/EUR", "side": "sideways"},
+        "eth_good": {**good, "symbol": "ETH/EUR"},
+        "btc_good": {**good, "symbol": "BTC/EUR", "trade_id": 10},
+        "no_symbol": {"side": "buy"},
+        "blank_symbol": {"symbol": "", "side": "buy"},
+        "space_symbol": {"symbol": "   ", "side": "buy"},
+        "untracked_bad": {"symbol": "ETH/BAD", "side": "sideways"},
+    }
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    forget = MagicMock()
+    with (
+        patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+            lambda symbol: symbol.replace("/", "-"),
+        ),
+    ):
+        client._handle_trade_data([frames[row] for row in rows])
+    snapshot = client._health_tracker.snapshot()
+    waiting = sorted(
+        symbol.replace("/", "-")
+        for (_ch, symbol), entry in snapshot.items()
+        if entry.awaiting_replay
+    )
+    assert waiting == affected
+    assert sorted(call.args[0] for call in forget.call_args_list) == affected
+    assert {symbol for _channel, symbol in snapshot} == {"BTC/EUR", "ETH/EUR"}
+
+
+def test_a_trade_payload_that_is_not_a_list_ends_every_trade_stream() -> None:
+    """A malformed trade payload could have carried any stream's trades.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: The trade handler receives a payload that is a single object, not a list.
+    Then: Both streams await their next frame.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+        lambda symbol: symbol.replace("/", "-"),
+    ):
+        client._handle_trade_data({"symbol": "ETH/EUR"})
+    snapshot = client._health_tracker.snapshot()
+    assert all(entry.awaiting_replay for entry in snapshot.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [None, {"symbol": "ETH/EUR"}], ids=["null", "object"])
+async def test_a_routed_trade_update_whose_data_is_not_a_list_ends_every_stream(
+    data: object,
+) -> None:
+    """A trade update routed from the socket with malformed data fails closed.
+
+    Given: A Spot client with live ETH/EUR and BTC/EUR trade streams.
+    When: The channel router receives a trade update whose data is null or an object.
+    Then: Both streams await their next frame.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+        lambda symbol: symbol.replace("/", "-"),
+    ):
+        await client._handle_channel_data({"channel": "trade", "type": "update", "data": data})
+    snapshot = client._health_tracker.snapshot()
+    assert all(entry.awaiting_replay for entry in snapshot.values())
+
+
+def test_fast_trade_dark_recovery_maps_known_symbols_and_skips_unknown() -> None:
+    """Native symbols become wire names for early trade recovery; unknown ones are skipped.
+
+    Given: A Spot client and one known and one unknown native symbol,
+    When: Early trade dark recovery is set for both,
+    Then: The tracker lists only the known symbol's wire name for the trade channel.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    known = {"BTC-EUR": "BTC/EUR"}
+
+    def to_wire(native: str) -> str:
+        """Map the test's known symbol and reject any other."""
+        if native not in known:
+            raise ValueError(native)
+        return known[native]
+
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.native_to_kraken_websocket",
+        to_wire,
+    ):
+        client.set_fast_trade_dark_recovery(frozenset({"BTC-EUR", "NOPE-EUR"}))
+    assert client._health_tracker._fast_dark_symbols == {"trade": frozenset({"BTC/EUR"})}

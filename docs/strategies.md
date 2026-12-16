@@ -79,7 +79,9 @@ The trading engine reads the persisted policy (`order_base_qty` and
 - A signal that only reduces or closes an existing position toward flat (never
   crossing zero) is admitted even when `order_base_qty` is omitted. Its order size is
   derived strictly from the current position (never exceeding it). The independent
-  `max_order_base_qty` applies to the submitted reduction, and any configured
+  `max_order_base_qty` applies to the submitted reduction by default. An
+  administrator can opt in to an exemption for proven position reductions. See
+  [Live caps and closing orders](operations.md#live-caps-and-closing-orders). Any configured
   `order_base_qty` must still be valid
   and `<= max_order_base_qty`.
 - On spot `base_asset` venues, the engine floors the order quantity to the venue lot.
@@ -513,6 +515,11 @@ coordination, and a flat paired group every bar would churn broken
 zero-leg groups). Re-assertions are repriced to each leg's current close
 and never overwrite the standing decision. Direct `emit_signal` callers
 (e.g. an AI-consult heartbeat) bypass the bar-driven re-assert by design.
+
+On a live venue, a target other than flat is stored before it is published,
+because the stored row proves which fills belong to the strategy. If it can't be
+stored, it raises and is not published. A flat target is published first, so a
+failed or hung write never blocks an exit. Paper always publishes first.
 
 ## Built-in Strategies
 
@@ -1286,6 +1293,13 @@ the stop is breached. Attach a trailing stop to an open
     trailing-stop order on the exchange — the evaluator is server-side.
 
 ### Interaction with brackets
+
+After a bracket or trailing stop commits its closing command, the executor
+activates the plan and links the child order in one database revision. If
+that write fails, the next breach retries the link using the original close.
+Startup checks the committed command before evaluating another tick. It can
+also activate an older armed plan that already links to its own closing
+command. A linked plan never enqueues a second close.
 
 A position cycle may carry both a `bracket` and a `trailing_stop`
 plan at the same time (the two partial unique indexes are disjoint

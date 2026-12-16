@@ -62,6 +62,8 @@ from uuid import uuid7
 from loguru import logger
 
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade.live_halt_admission import require_fenced_venue
+from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
@@ -132,7 +134,16 @@ class LiveOrderProbe:
         *,
         credential: CredentialVersion | None = None,
     ) -> ExchangeOrderSnapshot:
-        """Use fresh EUR notional and mode evidence before submitting this request.
+        """Use fresh EUR notional, mode and halt latch evidence before submitting this request.
+
+        The released-latch read here is an early refusal only and takes no
+        fence. The fence protects admission, not execution: the Kraken gate
+        reserves and claims the send in one wallet transaction, and both steps
+        prove the order against the latch under the shared latch lock, as for
+        an executor order. A stop that commits after the claim does not stop
+        the order on the wire. :meth:`_cancel_if_stopped` then cancels it on a
+        best-effort basis. An aggressive probe can fill before that cancel
+        lands, so a probe sent across a stop may trade.
 
         Args:
             exchange: Venue selected by the scenario runner.
@@ -143,8 +154,7 @@ class LiveOrderProbe:
         Returns:
             The venue's response to the admitted order.
         """
-        if exchange != "kraken":
-            raise LiveSubmitRefusalError("order_resolution_guard_required")
+        require_fenced_venue(exchange)
         try:
             async with asyncio.timeout(5):
                 instrument_id = await self.repository.get_instrument_public_id_by_symbol(
@@ -163,13 +173,41 @@ class LiveOrderProbe:
         quantity = await executable_live_quantity(self.repository, terms)
         await require_live_order_notional(self.repository, replace(terms, quantity=quantity))
         await self.require_enabled()
-        prepared = replace(request, amount=float(quantity), enforce_notional_bound=True)
+        await require_live_halt_released(self.repository)
+        prepared = replace(
+            request, amount=float(quantity), enforce_notional_bound=exchange == "kraken"
+        )
         try:
-            return await self._submit_kraken(client, prepared, credential)
+            placed = await self._submit_kraken(client, prepared, credential)
         except (DispatchGuardUnavailableError, DispatchRejectedError) as exc:
             raise LiveSubmitRefusalError("order_resolution_guard_required") from exc
         except OrderLimitPriceUnconfirmedError as exc:
             raise OrderNotionalWireBoundError(str(exc)) from exc
+        await self._cancel_if_stopped(client, placed)
+        return placed
+
+    async def _cancel_if_stopped(
+        self, client: ExchangeClientBase, placed: ExchangeOrderSnapshot
+    ) -> None:
+        """Try to cancel a probe order when a stop landed while it was being sent.
+
+        A probe has no order command, so the halt sweep cannot see it. The
+        cancel is best effort. An order that already filled, or a cancel that
+        fails, is logged, and the stop is still reported. The executor's venue
+        check is the second line for a resting order.
+        """
+        try:
+            await require_live_halt_released(self.repository)
+        except LiveSubmitRefusalError:
+            try:
+                await client.cancel_order(placed.id, placed.symbol)
+            except Exception as exc:
+                logger.critical(
+                    "Probe order {} may have traded across a stop: cancel failed ({})",
+                    placed.id,
+                    type(exc).__name__,
+                )
+            raise
 
     async def _submit_kraken(
         self,

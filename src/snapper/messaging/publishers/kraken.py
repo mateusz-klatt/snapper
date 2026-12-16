@@ -60,6 +60,7 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
@@ -83,15 +84,19 @@ from snapper.messaging.publishers.base import _WRITER_RECONNECT_INITIAL_BACKOFF_
 from snapper.messaging.publishers.base import MarketDataPublisherService
 from snapper.messaging.publishers.base import VenueFeedHealth
 from snapper.messaging.publishers.base import _CandleRepairKey
+from snapper.messaging.publishers.base import _commit_historical_rows
 from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
+from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
+from snapper.messaging.publishers.minute_completion import live_from_minute
 from snapper.messaging.topics.builders import parse_market_topic
 
 apply_kraken_retry_after_honoring()
@@ -422,7 +427,54 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """
         return float(self.settings.trade_built_finalize_grace_seconds) + MINUTE_SWEEP_MARGIN_S
 
-    def _confirmed_trade_roster(self) -> set[str]:
+    def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
+        """Require a full minute grid for higher-timeframe bars built from Spot trades.
+
+        In ``trade_built`` mode the minute-completion emitter states every
+        tradeless minute of a live trade stream, so a window that misses a
+        minute was not observed whole. Futures keeps the trust-on-open rule:
+        it has no history repair for a window this would withhold.
+
+        Args:
+            aggregator: The freshly built aggregator.
+        """
+        if self.settings.spot_candle_source != "trade_built":
+            return
+        aggregator.require_full_grid(self._trade_minute_is_live, self._minute_grid_active)
+
+    def _minute_grid_active(self) -> bool:
+        """Return whether flat minute bars are actually being produced right now.
+
+        The emitter is created at startup only when minute completion is on, so
+        switching the setting on later must not turn on a grid that no flat bar
+        could ever fill.
+
+        Returns:
+            Whether minute completion is on and its emitter exists.
+        """
+        return self._minute_emitter is not None and self._minute_completion_active()
+
+    def _trade_minute_is_live(self, symbol: str, minute_ts: int) -> bool:
+        """Return whether a symbol's trade stream was live for a whole minute.
+
+        Args:
+            symbol: Native Spot symbol.
+            minute_ts: UNIX start of the minute.
+
+        Returns:
+            True when the stream's current live stretch began before the minute.
+        """
+        client = self._exchange_client
+        if client is None:
+            return False
+        try:
+            wire = native_to_kraken_websocket(symbol)
+        except ValueError:
+            return False
+        since = client.trade_live_since(wire)
+        return since is not None and minute_ts >= live_from_minute(since)
+
+    def _confirmed_trade_roster(self) -> dict[str, int]:
         """Return Spot symbols whose ``trade`` subscription is confirmed now.
 
         Read from the exchange client's subscription-health tracker rather than
@@ -431,11 +483,12 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         on a channel nobody was listening to.
 
         Returns:
-            Confirmed native Spot symbols; empty before the client exists.
+            Live native Spot symbols mapped to the first whole minute their
+            current live stretch covers; empty before the client exists.
         """
         client = self._exchange_client
         if client is None:
-            return set()
+            return {}
         return confirmed_trade_symbols(
             client.subscription_health_snapshot(), kraken_websocket_to_native
         )
@@ -1236,17 +1289,24 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 f"backoff_s={self._candle_writer_backoff_s}"
             )
 
-    async def _persist_historical_candle_rows(self, rows: list[CandleUpsertRow]) -> None:
+    async def _persist_historical_candle_rows(
+        self, rows: list[CandleUpsertRow], *, sources: frozenset[RepairSourceVersion] | None = None
+    ) -> bool:
         """Serialize quiet synthesized commits without touching current-window identity.
 
         Args:
             rows: Full historically derived synthesized candidate rows.
+            sources: For one repaired row, the 1m versions it was derived from.
+
+        Returns:
+            False only when a repaired row's sources changed and nothing was written.
         """
         async with self._candle_identity_gate:
             self._drop_identity_snapshots(rows)
             prepared = self._bind_pending_candle_identities(rows)
-            await self._require_repository().upsert_historical_synthesized_candles(prepared)
+            committed = await _commit_historical_rows(self._require_repository(), prepared, sources)
             await self._retire_acknowledged_candle_identities(prepared)
+            return committed
 
     async def _retire_acknowledged_candle_identities(self, rows: list[CandleUpsertRow]) -> None:
         """Retire only affected reservations whose acknowledged stored UUID is proven.
@@ -1289,7 +1349,9 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         The catchup requested by the same break supplies the missing minutes.
         Symbols without candle persistence are skipped: their repair has no
-        stored minutes to read.
+        stored minutes to read. Products without a REST history identity are
+        skipped too: the catchup cannot fetch their minutes, so their repair
+        could only occupy the bounded queue.
 
         Args:
             voided: Windows the live path can no longer emit.
@@ -1301,10 +1363,27 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             [
                 key
                 for key in voided
-                if policy is None
-                or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
+                if has_kraken_candle_history_identity(key.symbol)
+                and (
+                    policy is None
+                    or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
+                )
             ]
         )
+
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Protect the windows of strategy symbols and of the catchup's priority symbols.
+
+        Reads only the cached strategy roster, so a full queue never waits on
+        or triggers a lookup.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            True for a symbol a running strategy reads or a catchup priority symbol.
+        """
+        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
 
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
@@ -1360,7 +1439,11 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN
             )
             prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
-            self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
+            refreshed = _KrakenStrategySymbols(symbols, prefixes)
+            if refreshed != self._strategy_symbols:
+                self._strategy_symbols = refreshed
+                self._reclassify_candle_repair_protection()
+                self._apply_fast_dark_recovery()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
@@ -1492,6 +1575,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             Supervised bounded catchup in trade-built mode, or the optional
             shadow task in native mode; empty without an applicable client.
         """
+        self._apply_fast_dark_recovery()
         if self.settings.spot_candle_source == "trade_built":
             client = self._exchange_client
             if client is None:
@@ -1598,6 +1682,78 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             await super().start()
         finally:
             _CURRENT_PUBLISHER.reset(token)
+
+    def _await_subscription_replay(self, subscriptions: list[dict[str, object]]) -> None:
+        """Withdraw liveness from a broken connection's trade streams until each is replayed.
+
+        The minute-completion emitter certifies a tradeless minute only for a
+        trade stream that is confirmed, and an entry still reads confirmed from
+        the connection that just broke. Without this, once the venue-wide
+        resubscribe settle ran out, flat bars would be certified for symbols the
+        paced replay had not re-sent yet.
+
+        Args:
+            subscriptions: Snapshot of the broken connector's subscription cache.
+        """
+        client = self._exchange_client
+        if client is None:
+            return
+        symbols = [
+            str(wire)
+            for subscription in subscriptions
+            if subscription.get("channel") == "trade"
+            and isinstance(listed := subscription.get("symbol"), list)
+            for wire in listed
+        ]
+        count = client.await_trade_replay(symbols)
+        logger.info(f"kraken: {count} trade streams await their reconnect replay")
+
+    def _apply_fast_dark_recovery(self) -> None:
+        """Offer the priority and strategy trade streams for early dark recovery.
+
+        The catchup's priority symbols and the symbols running strategies read
+        exactly are listed; broad prefixes do not count. The tracker still
+        recovers a listed stream early only while its own data arrives
+        in most recent minutes, so a listed but quiet or never-streaming symbol keeps the
+        long threshold. The list is set when background tasks start and again
+        on each strategy roster refresh; in native candle mode the roster is
+        refreshed only by the trade-built catchup, so there the list normally
+        holds the static priority symbols.
+        """
+        client = self._exchange_client
+        if client is None:
+            return
+        client.set_fast_trade_dark_recovery(
+            frozenset(CatchupPolicy.priority_symbols) | self._strategy_symbols.symbols
+        )
+
+    def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
+        """Return True when a reconnect replay must re-send this subscription first.
+
+        The streams of the catchup's priority symbols and of the symbols that
+        running strategies read exactly go first, so their bars resume within
+        seconds of a reconnect instead of after the whole paced replay. A broad
+        topic prefix would match every symbol and order nothing, so prefixes do
+        not count.
+
+        Args:
+            subscription: One cached SDK subscription, with a ``symbol`` list.
+
+        Returns:
+            True when any of its wire symbols maps to a protected native symbol.
+        """
+        symbols = subscription.get("symbol")
+        if not isinstance(symbols, list):
+            return False
+        exact = self._strategy_symbols.symbols
+        for wire in symbols:
+            try:
+                native = kraken_websocket_to_native(str(wire))
+            except ValueError:
+                continue
+            if native in CatchupPolicy.priority_symbols or native in exact:
+                return True
+        return False
 
     def _on_sdk_reconnect_wait(self) -> None:
         """Fence candle completion as soon as the SDK starts waiting to reconnect."""

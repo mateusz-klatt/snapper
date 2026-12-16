@@ -30,12 +30,20 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
 from snapper.data.models import Order
 from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import Symbol
 from snapper.data.models import Tick
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import ExecutionPhysicalMutationError
+from tests.helpers.live_halt import HALT_WALLET
+from tests.helpers.live_loss import loss_anchor
+from tests.helpers.live_loss import loss_funding
+from tests.helpers.live_loss import loss_sample
 
 
 def test_format_value_none() -> None:
@@ -233,13 +241,21 @@ def test_resolve_event_path_flat() -> None:
 
 
 def test_event_table_specs_cover_all_tables() -> None:
-    """EVENT_TABLES dict contains all six append-only tables.
+    """EVENT_TABLES dict contains all seven append-only tables.
 
     Given: EVENT_TABLES configuration,
     When: Keys are inspected,
-    Then: All six event tables are present.
+    Then: All seven event tables are present.
     """
-    expected = {"ticks", "trades", "signals", "executions", "telemetry", "control"}
+    expected = {
+        "ticks",
+        "trades",
+        "signals",
+        "executions",
+        "telemetry",
+        "control",
+        "live_loss_samples",
+    }
     assert set(EVENT_TABLES.keys()) == expected
 
 
@@ -1938,3 +1954,103 @@ def test_cli_archive_execution_purge_rejected() -> None:
     )
     assert result.exit_code == 1
     assert "not supported for executions" in result.output
+
+
+def test_loss_purge_keeps_closed_anchor_breach_and_outage(tmp_path: Path) -> None:
+    """Every cited row and all funding history survive.
+
+    Given old samples,
+    When the archive purges them,
+    Then every cited row and all funding history survive.
+    """
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'loss.db'}")
+    Base.metadata.create_all(repo.engine)
+    sealed, breach, confirmed, blind, ordinary, referenced, recent = [
+        loss_sample(HALT_WALLET, age=days * 86400) for days in (32, 32, 32, 32, 32, 32, 1)
+    ]
+    anchor = loss_anchor(sealed)
+    anchor.known_to = recent.timestamp
+    breach.breach = True
+    confirmed.breach = True
+    confirmed.evidence = {**(confirmed.evidence or {}), "confirms_breach": breach.public_id}
+    outage = LiveLossOutage(
+        wallet_id=HALT_WALLET,
+        sample_id=blind.public_id,
+        budget_id=sealed.public_id,
+        step="blind",
+        recorded_at=recent.timestamp,
+    )
+    funding = loss_funding(HALT_WALLET)
+    funding.reference_sample_id = referenced.public_id
+    expected = {row.public_id for row in (sealed, breach, confirmed, blind, referenced, recent)}
+    day = sealed.timestamp.date()
+    try:
+        with repo.get_session() as session:
+            session.add_all(
+                (
+                    sealed,
+                    breach,
+                    confirmed,
+                    blind,
+                    ordinary,
+                    referenced,
+                    recent,
+                    anchor,
+                    outage,
+                    funding,
+                )
+            )
+            session.commit()
+        result = EventArchiver(repo, tmp_path).export(
+            table="live_loss_samples", day_start=day, day_end=day, purge=True
+        )
+        assert result.rows_purged == 1
+        with repo.get_session() as session:
+            assert set(session.scalars(select(LiveLossSample.public_id))) == expected
+            assert session.scalar(select(LiveLossAnchor)) is not None
+            assert session.scalar(select(LiveLossFunding)) is not None
+    finally:
+        repo.engine.dispose()
+
+
+@pytest.mark.parametrize("scenario", ["orphan_breach", "last_valid", "recent", "race"])
+def test_loss_purge_protection_at_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Check references at deletion even during a manual purge.
+
+    Given exported samples,
+    When the retain set changes,
+    Then delete only expired uncited rows.
+    """
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'loss.db'}")
+    Base.metadata.create_all(repo.engine)
+    target = loss_sample(HALT_WALLET, age=(3 if scenario == "recent" else 32) * 86400)
+    target.breach = scenario == "orphan_breach"
+    latest = loss_sample(HALT_WALLET)
+    latest.valid = scenario != "last_valid"
+    day = target.timestamp.date()
+    anchor = loss_anchor(target)
+    try:
+        with repo.get_session() as session:
+            session.add_all((target, latest))
+            session.commit()
+        if scenario == "race":
+            original = _write_event_csv
+
+            def seal_during_export(
+                path: Path, columns: tuple[str, ...], rows: list[tuple[str, ...]]
+            ) -> None:
+                """Commit a reference after the archive has read the exported IDs."""
+                original(path, columns, rows)
+                with repo.get_session() as session:
+                    session.add(anchor)
+                    session.commit()
+
+            monkeypatch.setattr("snapper.data.archiver._write_event_csv", seal_during_export)
+        result = EventArchiver(repo, tmp_path).export(
+            table="live_loss_samples", day_start=day, day_end=day, purge=True
+        )
+        assert result.rows_purged == int(scenario == "orphan_breach")
+    finally:
+        repo.engine.dispose()

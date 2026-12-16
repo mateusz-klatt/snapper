@@ -2,7 +2,7 @@
 
 The SQLite tests show the write reservation serialising two engines. This
 module shows the PostgreSQL guarantee on the production dialect, with genuinely
-overlapping connections: a second writer parked on the per-order advisory lock,
+overlapping connections: a second writer parked on the wallet fence before the order lock,
 running on an engine whose sessions inherit ``REPEATABLE READ``, still finds
 the row the first writer committed, because the record-once transaction forces
 ``READ COMMITTED`` before the lock. One row exists afterwards.
@@ -63,12 +63,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _terminal(client_order_id: str, sequence_id: int) -> VenueEventInsertRow:
+def _terminal(client_order_id: str, sequence_id: int, wallet_id: str) -> VenueEventInsertRow:
     """Build one order_terminal row for a random test order.
 
     Args:
         client_order_id: Order the terminal belongs to.
         sequence_id: Provenance sequence of the row.
+        wallet_id: Shared wallet for the two attempts on the same order.
 
     Returns:
         The insert row.
@@ -86,7 +87,7 @@ def _terminal(client_order_id: str, sequence_id: int) -> VenueEventInsertRow:
         client_order_id=client_order_id,
         exchange_order_id="ex-witness",
         status="canceled",
-        wallet_public_id=str(uuid4()),
+        wallet_public_id=wallet_id,
         liquidity_role="unknown",
     )
 
@@ -208,26 +209,27 @@ async def test_parked_repeatable_read_writer_finds_the_first_terminal(
         statement is still the lock, so its existence check has not run; it
         finds the first writer's row once that commits; and one row exists.
     """
+    wallet_id = str(uuid4())
     client_order_id = f"witness-{uuid4()}"
     entered = asyncio.Event()
     release = asyncio.Event()
     begin = repository._begin_order_terminal_transaction
 
-    async def held_begin(session: AsyncSession, wallet: str, cid: str) -> None:
+    async def held_begin(session: AsyncSession, wallet: str, cid: str, *, fence: bool) -> None:
         """Take the lock, then wait inside the transaction until released."""
-        await begin(session, wallet, cid)
+        await begin(session, wallet, cid, fence=fence)
         entered.set()
         await release.wait()
 
     second_pid = await _backend_pid(inherited_repeatable_read_repository)
     with patch.object(repository, "_begin_order_terminal_transaction", side_effect=held_begin):
         first = asyncio.create_task(
-            repository.insert_order_terminal_once(_terminal(client_order_id, 1))
+            repository.insert_order_terminal_once(_terminal(client_order_id, 1, wallet_id))
         )
         await asyncio.wait_for(entered.wait(), timeout=_RACE_TIMEOUT_SECONDS)
         second = asyncio.create_task(
             inherited_repeatable_read_repository.insert_order_terminal_once(
-                _terminal(client_order_id, 2)
+                _terminal(client_order_id, 2, wallet_id)
             )
         )
         statement = await _wait_until_parked_on_the_advisory_lock(repository, second_pid)

@@ -48,6 +48,8 @@ from collections import Counter
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
 from collections.abc import Generator
+from datetime import UTC
+from datetime import datetime
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -55,6 +57,7 @@ from typing import Any
 from typing import cast
 from unittest import mock
 from unittest.mock import Mock
+from uuid import uuid7
 
 import bcrypt
 import pytest
@@ -65,11 +68,15 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy import insert
+from sqlalchemy import select
 from sqlalchemy.engine import URL
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade import live_halt_admission
 from snapper.auth.dependencies import CSRFManager
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import WebSocketTokenRotator
@@ -79,12 +86,19 @@ from snapper.config import settings
 from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
+from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_DESCRIPTION
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
+from snapper.data.models import LiveHaltLatch
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _repository_cache
@@ -96,6 +110,7 @@ from snapper.infrastructure.security.encryption import get_encryption_service
 from snapper.infrastructure.symbols.mapper import CapabilityInfo
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.server.rate_limiting import limiter
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 
 
 def _install_windows_pyroute2_stub() -> None:
@@ -250,6 +265,18 @@ def block_external_requests(monkeypatch: pytest.MonkeyPatch) -> None:
         return original_getaddrinfo(host, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", assert_only_localhost)
+
+
+@pytest.fixture(autouse=True)
+def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every halt latch read a generous bound unless the test checks the bound.
+
+    Production keeps :data:`live_halt_admission._ADMISSION_TIMEOUT_SECONDS`.
+    """
+    if request.node.get_closest_marker("halt_read_bound") is None:
+        monkeypatch.setattr(
+            live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", HALT_READ_TEST_BOUND_SECONDS
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -492,12 +519,15 @@ def _sqlite_contract_rows(
 def _require_fresh_seed_fixture(db_path: Path) -> None:
     """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
 
-    Migrations 0078, 0079 and 0082 insert the notional, AI and wallet limits before the
-    profile runs. The seed loader keeps them if the profile repeats their keys.
+    Migrations 0078, 0079 and 0082 to 0084 insert the notional, AI, wallet, halt and
+    loss settings before the profile runs. The seed loader keeps those rows.
     """
     profile = load_seed_profile("dev")
     migrated_setting_keys = (
-        AI_PRINCIPAL_LIMIT_KEYS | LIVE_NOTIONAL_DEFAULTS.keys() | LIVE_WALLET_DEFAULTS.keys()
+        AI_PRINCIPAL_LIMIT_KEYS
+        | LIVE_NOTIONAL_DEFAULTS.keys()
+        | LIVE_WALLET_DEFAULTS.keys()
+        | {LIVE_CAP_REDUCTION_EXEMPTION, LIVE_WALLET_LOSS_LIMIT_EUR}
     )
     declared_wallets = profile.wallets
     expected_wallets = Counter(
@@ -769,6 +799,22 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                     0,
                     1,
                 ): 1,
+                (
+                    LIVE_CAP_REDUCTION_EXEMPTION,
+                    "false",
+                    "risk",
+                    LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
+                    0,
+                    1,
+                ): 1,
+                (
+                    LIVE_WALLET_LOSS_LIMIT_EUR,
+                    "50",
+                    "risk",
+                    LIVE_WALLET_LOSS_LIMIT_DESCRIPTION,
+                    0,
+                    1,
+                ): 1,
             }
         ),
         "grants": Counter({(0, 0): 1}),
@@ -787,6 +833,30 @@ def _clear_lru_cache(func: object) -> None:
     cache_clear = getattr(func, "cache_clear", None)
     if callable(cache_clear):
         cache_clear()
+
+
+def _seed_released_live_halt(connection: Connection) -> None:
+    """Insert the released live halt row that migration 0083 seeds.
+
+    ``create_all`` builds only the schema. Without this row the latch state is
+    unavailable and every live order is refused.
+    """
+    if connection.scalar(select(LiveHaltLatch.id).limit(1)) is not None:
+        return
+    connection.execute(
+        insert(LiveHaltLatch).values(
+            public_id=str(uuid7()),
+            session_id=str(uuid7()),
+            sequence_id=0,
+            timestamp=datetime(2020, 1, 1, tzinfo=UTC),
+            known_to=KNOWN_TO_MAX,
+            scope=LIVE_HALT_SCOPE,
+            state=LIVE_HALT_STATE_RELEASED,
+            reason="Initial state",
+            actor_kind="system",
+            actor="test schema",
+        )
+    )
 
 
 _db_template_state: dict[str, Path | None] = {"path": None}
@@ -813,6 +883,7 @@ def db_template_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     with engine.begin() as connection:
         connection.exec_driver_sql("BEGIN")
         Base.metadata.create_all(connection, checkfirst=False)
+        _seed_released_live_halt(connection)
     with engine.connect() as connection:
         journal_mode: str = connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one()
     engine.dispose()
@@ -843,6 +914,7 @@ async def _patched_create_all_async(self: SQLAlchemyRepository) -> None:
         return
     async with self.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_seed_released_live_halt)
 
 
 def _patched_create_all_sync(self: DatabaseRepository) -> None:
@@ -850,6 +922,8 @@ def _patched_create_all_sync(self: DatabaseRepository) -> None:
     if _try_copy_template(self.engine.url):
         return
     Base.metadata.create_all(self.engine)
+    with self.engine.begin() as connection:
+        _seed_released_live_halt(connection)
 
 
 _patched_create_all_async.__wrapped__ = _ORIGINAL_SQLALCHEMY_CREATE_ALL
@@ -943,7 +1017,7 @@ def pytest_configure(config: pytest.Config) -> None:
             pass
 
         zmq.Context.__del__ = safe_del
-    except (ImportError, AttributeError):
+    except ImportError, AttributeError:
         """Intentionally suppressed: zmq may not be installed."""
 
 

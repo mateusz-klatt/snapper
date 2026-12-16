@@ -35,6 +35,7 @@ was per-transport in the legacy REST code).
 """
 
 import datetime as dt
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from typing import cast
@@ -43,6 +44,8 @@ from loguru import logger
 from sqlalchemy.exc import IntegrityError
 
 from snapper.application.plans.params import core_order_type_from_plan_params
+from snapper.application.trade.cancel_target import CancelTargetIdentityReader
+from snapper.application.trade.cancel_target import cancel_target_exchange_order_id
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -51,11 +54,15 @@ from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.json_types import JsonObject
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.repository import Repository
 from snapper.data.repository_types import CancelClaimResult
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.data.repository_types import protective_plan_cancel_child
 from snapper.data.unique_violations import is_unique_violation_of
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
@@ -167,7 +174,7 @@ class PlanConcurrentChangeError(PlanCancelError):
 
 
 class PlanCancelEmitError(PlanCancelError):
-    """Cancel TradeCommand insert failed; plan compensated to ``failed``."""
+    """Cancel TradeCommand could not be persisted."""
 
     def __init__(self, plan_public_id: str, cause: BaseException) -> None:
         """Build the error wrapping the underlying insert failure cause."""
@@ -295,6 +302,20 @@ def _build_cancel_trade_command(
         exchange_order_id=exchange_order_id,
         source_surface=source_surface,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ProtectiveCancelRequest:
+    """Request and provenance for canceling a live Kraken protective child."""
+
+    plan: ExecutionPlanRow
+    idempotency_key: str | None
+    principal: AuthPrincipal
+    repo: Repository
+    tracker: SequenceTracker
+    caps_enforcer: TradingCapsEnforcer
+    now: datetime
+    source_surface: str
 
 
 async def _enforce_scope(
@@ -441,6 +462,23 @@ class PlansCancelService:
         source_surface: str,
     ) -> ExecutionPlanRow:
         """Run the SCD2 transition + (conditional) cancel command emit."""
+        if (
+            plan["plan_type"] in PROTECTIVE_PLAN_TYPES
+            and plan["exchange"] == ExchangeEnum.KRAKEN
+            and plan["mode"] == ExecutionModeEnum.LIVE
+        ):
+            return await PlansCancelService._execute_protective_cancel(
+                _ProtectiveCancelRequest(
+                    plan=plan,
+                    idempotency_key=idempotency_key,
+                    principal=principal,
+                    repo=repo,
+                    tracker=tracker,
+                    caps_enforcer=caps_enforcer,
+                    now=now,
+                    source_surface=source_surface,
+                )
+            )
         params = plan["params"]
         child_client_order_id = _json_str_param(params, "child_client_order_id")
         native_instrument = _json_str_param(params, "native_instrument")
@@ -456,7 +494,7 @@ class PlansCancelService:
                     plan, principal, source_surface=source_surface
                 )
                 async with caps_enforcer.guard(submission):
-                    replay = await PlansCancelService._claim_cancel_transition(
+                    claim = await PlansCancelService._claim_cancel_transition(
                         repo=repo,
                         plan_public_id=plan_public_id,
                         bus_time=bus_time,
@@ -465,8 +503,9 @@ class PlansCancelService:
                         cancel_requested_at=now,
                         idempotency_key=idempotency_key,
                     )
-                    if replay is not None:
-                        return replay
+                    if claim["outcome"] == "replay":
+                        assert claim["plan"] is not None
+                        return claim["plan"]
                     cancel_cmd = _build_cancel_trade_command(
                         plan=plan,
                         principal=principal,
@@ -501,7 +540,7 @@ class PlansCancelService:
                     return replay_on_caps
                 raise
         else:
-            replay = await PlansCancelService._claim_cancel_transition(
+            claim = await PlansCancelService._claim_cancel_transition(
                 repo=repo,
                 plan_public_id=plan_public_id,
                 bus_time=bus_time,
@@ -510,12 +549,76 @@ class PlansCancelService:
                 cancel_requested_at=now,
                 idempotency_key=idempotency_key,
             )
-            if replay is not None:
-                return replay
+            if claim["outcome"] == "replay":
+                assert claim["plan"] is not None
+                return claim["plan"]
         updated = await repo.get_execution_plan(plan_public_id, as_of=bus_time)
         if updated is None:
             raise PlanPostCancelReloadError(plan_public_id)
         return updated
+
+    @staticmethod
+    async def _execute_protective_cancel(request: _ProtectiveCancelRequest) -> ExecutionPlanRow:
+        """Claim and cancel the child carried by the winning protective plan revision."""
+        plan_id = request.plan["public_id"]
+        submission = _build_cancel_submission(
+            request.plan, request.principal, source_surface=request.source_surface
+        )
+        try:
+            async with request.caps_enforcer.guard(submission):
+                claim = await PlansCancelService._claim_cancel_transition(
+                    repo=request.repo,
+                    plan_public_id=plan_id,
+                    bus_time=dt.datetime.now(dt.UTC),
+                    session_id=request.tracker.session_id,
+                    tracker=request.tracker,
+                    cancel_requested_at=request.now,
+                    idempotency_key=request.idempotency_key,
+                )
+                claimed_plan = claim["plan"]
+                assert claimed_plan is not None
+                if claim["outcome"] == "claimed" and not claim.get("protective_child_unsent"):
+                    await PlansCancelService._emit_protective_cancel(request, claimed_plan)
+                return claimed_plan
+        except CapsViolationError:
+            replay = await PlansCancelService._reclassify_post_caps_rejection(
+                repo=request.repo, plan_public_id=plan_id, idempotency_key=request.idempotency_key
+            )
+            if replay is not None:
+                return replay
+            raise
+
+    @staticmethod
+    async def _emit_protective_cancel(
+        request: _ProtectiveCancelRequest, plan: ExecutionPlanRow
+    ) -> None:
+        """Stage a cancel that waits for Kraken identity when the send is in flight."""
+        child_id = protective_plan_cancel_child(plan["params"])
+        native_instrument = _json_str_param(plan["params"], "native_instrument")
+        if child_id is None or native_instrument is None:
+            return
+        bus_time = max(dt.datetime.now(dt.UTC), plan["timestamp"])
+        try:
+            exchange_order_id = await cancel_target_exchange_order_id(
+                cast(CancelTargetIdentityReader, request.repo), child_id, plan["exchange"], bus_time
+            )
+            command = _build_cancel_trade_command(
+                plan=plan,
+                principal=request.principal,
+                child_client_order_id=child_id,
+                native_instrument=native_instrument,
+                exchange_order_id=exchange_order_id,
+                bus_time=bus_time,
+                now=request.now,
+                session_id=request.tracker.session_id,
+                sequence_id=request.tracker.next_sequence(_CANCEL_STREAM),
+                source_surface=request.source_surface,
+            )
+            if not exchange_order_id:
+                command["status"] = TradeCommandStatusEnum.AWAITING_TARGET
+            await request.repo.insert_trade_command(command, ownership=None)
+        except Exception as exc:
+            raise PlanCancelEmitError(plan["public_id"], exc) from exc
 
     @staticmethod
     async def _claim_cancel_transition(
@@ -527,7 +630,7 @@ class PlansCancelService:
         tracker: SequenceTracker,
         cancel_requested_at: datetime,
         idempotency_key: str | None,
-    ) -> ExecutionPlanRow | None:
+    ) -> CancelClaimResult:
         """Run the CAS-style cancel claim and translate outcomes.
 
         Delegates to :meth:`Repository.claim_execution_plan_cancel`
@@ -539,10 +642,7 @@ class PlansCancelService:
         A's just-claimed row because B's pre-condition check sees A's
         key already persisted under the FOR UPDATE lock.
 
-        Returns ``None`` when the caller is the CAS winner and should
-        proceed to emit the cancel command; returns the existing plan
-        row when the outcome is an idempotent replay (caller
-        short-circuits without emitting another cancel command).
+        Returns the winning claim or idempotent replay with the exact plan row.
 
         Maps CAS outcomes to domain exceptions where appropriate:
 
@@ -577,7 +677,7 @@ class PlansCancelService:
                 cause=exc,
             )
             if replay is not None:
-                return replay
+                return CancelClaimResult(outcome="replay", plan=replay)
             raise PlanConcurrentChangeError(plan_public_id) from exc
         return PlansCancelService._dispatch_cancel_claim(
             plan_public_id=plan_public_id, result=result
@@ -586,15 +686,13 @@ class PlansCancelService:
     @staticmethod
     def _dispatch_cancel_claim(
         *, plan_public_id: str, result: CancelClaimResult
-    ) -> ExecutionPlanRow | None:
+    ) -> CancelClaimResult:
         """Map a :class:`CancelClaimResult` to the service's contract."""
         outcome = result["outcome"]
         plan = result["plan"]
-        if outcome == "claimed":
-            return None
-        if outcome == "replay":
+        if outcome in ("claimed", "replay"):
             assert plan is not None
-            return plan
+            return result
         if outcome == "key_mismatch":
             raise PlanCancelIdempotencyKeyMismatchError(plan_public_id)
         if outcome == "terminal":
