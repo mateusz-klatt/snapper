@@ -899,8 +899,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "trade": 0,
             "feed_health": 0,
         }
-        self._candle_rows_lost: int = 0
-        self._candle_timeout_retries: int = 0
         self._candle_batch_max_rows: int = 100
         self._tick_batch_max_rows: int = 500
         self._trade_batch_max_rows: int = 500
@@ -940,7 +938,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._egress_snapshot_publisher: EgressSnapshotPublisher | None = None
 
     def _initialize_candle_write_tracking(self) -> None:
-        """Initialize exact candle write identities, repair acknowledgements, and retry timing."""
+        """Initialize exact candle write identities, repair acknowledgements, retry timing and loss counts."""
         self._candle_writer_backoff_s: float = _WRITER_RECONNECT_INITIAL_BACKOFF_S
         self._next_candle_write_sequence: int = 0
         self._candle_write_sequence_by_row_id: dict[int, _TrackedCandleWrite] = {}
@@ -950,6 +948,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._next_candle_repair_at: float = math.inf
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
+        self._candle_rows_lost: int = 0
+        self._candle_timeout_retries: int = 0
 
     def _initialize_completion_state(self) -> None:
         """Initialize the aggregator slot and the state of consumer-driven completion.
