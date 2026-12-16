@@ -1375,7 +1375,12 @@ async def test_listen_loop_credits_only_accepted_feed_heartbeats(
 
 @pytest.mark.asyncio
 async def test_strategy_health_tracks_expected_publishers_by_exact_topic() -> None:
-    """Keep prefix collisions out and identify a configured publisher with no receipt."""
+    """Keep prefix collisions out and identify a configured publisher with no receipt.
+
+    Given: A strategy configured for spot and futures publishers,
+    When: Matching, unrelated, and component-mismatched feed heartbeats arrive,
+    Then: Only the exact spot publisher has a receipt and futures remains expected.
+    """
     first = "market.kraken.BTC-USD.candles.1h"
     second = "market.kraken.ETH-USD.candles.5m"
     other_venue = "market.kraken_futures.BTC-USD.ticks"
@@ -1408,7 +1413,12 @@ async def test_strategy_health_tracks_expected_publishers_by_exact_topic() -> No
 async def test_strategy_health_observes_only_exact_closed_live_candles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Measure by candle close time and keep the latest eligible receipt per input."""
+    """Measure by candle close time and keep the latest eligible receipt per input.
+
+    Given: Two configured candle inputs and a warmed candle buffer,
+    When: Exact closed live candles and ineligible frames arrive for one input,
+    Then: Its age uses the latest eligible close while the quiet input stays unknown.
+    """
     topic = "market.kraken.BTC-USD.candles.1h"
     quiet = "market.kraken.ETH-USD.candles.1h"
     strategy = FakeStrategy(_strategy_config(inputs=[topic, quiet]))
@@ -1450,7 +1460,12 @@ async def test_strategy_health_observes_only_exact_closed_live_candles(
 async def test_strategy_health_starts_without_previous_receipts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An in-process lifecycle restart clears the previous run's observations."""
+    """An in-process lifecycle restart clears the previous run's observations.
+
+    Given: A strategy instance with prior feed and closed-candle receipts,
+    When: The instance starts a new run,
+    Then: The configured input still appears with no publisher or candle receipt.
+    """
     topic = "market.kraken.BTC-USD.candles.1h"
     heartbeat_topic = "system.heartbeats.strategy.test"
     strategy = FakeStrategy(_strategy_config())
