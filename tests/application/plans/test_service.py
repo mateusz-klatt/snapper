@@ -5667,7 +5667,11 @@ class TestStrandedCancelNeverPlacedTarget:
             pending = await repo.get_pending_cancel_command_for_client_order_id(
                 "cid-1", datetime.now(UTC)
             )
-            assert pending is None
+            if reload_state == "no_native":
+                assert pending is not None
+                assert pending["instrument"] == "BTC-USD"
+            else:
+                assert pending is None
         finally:
             await repo.engine.dispose()
 

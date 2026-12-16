@@ -31,7 +31,6 @@ from snapper.application.plans.routing import validate_plan_mode_venue
 from snapper.application.plans.service import PlanExecutorService
 from snapper.application.plans.trailing_stop import TrailingStopEvaluator
 from snapper.core.types import ExecutionPlanStatusEnum
-from snapper.core.types import FrameOrigin
 from snapper.core.types import MarketDataExchange
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Instrument
@@ -1224,7 +1223,7 @@ class TestPlanExecutorPaperRouting:
         assert live_tick_route_key("market.kraken.ETH-USD.ticks", live_tick) is None
         assert live_tick_route_key("market.kraken.BTC-USD.candles.1m", live_tick) is None
 
-        replay_tick = live_tick.model_copy(update={"origin": cast(FrameOrigin, "replay")})
+        replay_tick = live_tick.model_copy(update={"origin": "replay"})
         assert live_tick_route_key("market.paper.kraken.BTC-USD.ticks", replay_tick) is None
         assert live_tick_route_key("market.kraken.BTC-USD.ticks", replay_tick) is None
 
@@ -1272,10 +1271,10 @@ class TestPlanExecutorPaperRouting:
         assert plan["public_id"] in service.plans
 
         replay_high = _make_tick(exchange="kraken", instrument="BTC-USD", last=200.0).model_copy(
-            update={"origin": cast(FrameOrigin, "replay")}
+            update={"origin": "replay"}
         )
         replay_breach = _make_tick(exchange="kraken", instrument="BTC-USD", last=50.0).model_copy(
-            update={"origin": cast(FrameOrigin, "replay")}
+            update={"origin": "replay"}
         )
         forged_paper_topic = _make_tick(exchange="kraken", instrument="BTC-USD", last=50.0)
 
@@ -1669,3 +1668,96 @@ class TestPlanExecutorPaperRouting:
         )
         with pytest.raises(ValueError, match="invalid_plan_native_instrument"):
             service._register_plan(plan, BracketEvaluator(), tick_route=route)
+
+    async def test_recover_cancel_requested_refused_settlement_reload_without_native_recovers_child(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Refused settlement fallback reloads unstamped CANCEL_REQUESTED and recovers child cancel.
+
+        Given: an unstamped cancel_requested paper bracket whose preliminary safe-unplaced check
+            passes, locked settlement declines, and the still-cancel_requested reload has no
+            params.native_instrument while its durable child create command reached the venue
+            with instrument BTC-USD and no pending cancel exists,
+        When: PlanExecutorService._recover_plans runs,
+        Then: fallback clears stale candidates, normalizes reloaded native_instrument to None,
+            resolves BTC-USD from the durable linked create command, and emits one venue cancel.
+        """
+        seeded = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(
+                native_symbol="BTC-USD",
+                source_exchange="kraken",
+                create_source_twin=False,
+            ),
+        )
+        child_cid = f"child-reload-{uuid7().hex[:8]}"
+        plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                plan_type="bracket",
+                status="cancel_requested",
+                params={
+                    "native_instrument": None,
+                    "sl_price": 95.0,
+                    "child_client_order_ids": [child_cid],
+                },
+            ),
+        )
+        now = _now()
+        await routing_repo.insert_trade_command(
+            {
+                "command_type": "create",
+                "shard_key": plan["shard_key"],
+                "exchange": "paper",
+                "instrument": "BTC-USD",
+                "mode": "paper",
+                "strategy_id": "bracket",
+                "client_order_id": child_cid,
+                "venue_client_id": child_cid,
+                "side": "sell",
+                "order_type": "market",
+                "quantity": 1.0,
+                "price": None,
+                "leverage": None,
+                "reduce_only": True,
+                "status": TradeCommandStatusEnum.DISPATCHED,
+                "created_at": now,
+                "correlation_id": plan["public_id"],
+                "session_id": f"sess-{uuid7().hex[:8]}",
+                "sequence_id": 1,
+                "timestamp": now,
+                "wallet_public_id": plan["wallet_public_id"] or "",
+                "operator_public_id": plan["operator_public_id"],
+                "user_public_id": None,
+                "plan_public_id": plan["public_id"],
+                "exchange_order_id": "paper-venue-99",
+                "idempotency_key": f"idem-create-{uuid7().hex}",
+                "supersedes_command_id": None,
+                "source_surface": "strategy",
+            }
+        )
+        service = _make_service(routing_repo)
+        with (
+            patch.object(
+                service,
+                "_safe_unplaced_stranded_candidates",
+                AsyncMock(return_value={child_cid: MagicMock()}),
+            ),
+            patch.object(service, "_settle_safe_unplaced_plan", AsyncMock(return_value=False)),
+        ):
+            await service._recover_plans()
+
+        pending_cancel = await routing_repo.get_pending_cancel_command_for_client_order_id(
+            child_cid, _now()
+        )
+        assert pending_cancel is not None
+        assert pending_cancel["command_type"] == "cancel"
+        assert pending_cancel["exchange"] == "paper"
+        assert pending_cancel["mode"] == "paper"
+        assert pending_cancel["instrument"] == "BTC-USD"
+        assert pending_cancel["exchange_order_id"] == "paper-venue-99"
+        assert pending_cancel["status"] == TradeCommandStatusEnum.CREATED
+        assert pending_cancel["plan_public_id"] == plan["public_id"]

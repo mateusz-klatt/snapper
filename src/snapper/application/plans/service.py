@@ -739,13 +739,15 @@ class PlanExecutorService(RegisterableProcess):
                 return
             plan = reloaded
             params = plan.get("params") or {}
-            reloaded_native = params.get("native_instrument")
-            if not isinstance(reloaded_native, str) or not reloaded_native.strip():
-                return
-            native_instrument = reloaded_native
             child_order_ids = self._extract_child_ids(params)
             if not child_order_ids:
                 return
+            reloaded_native = params.get("native_instrument")
+            native_instrument = (
+                reloaded_native
+                if isinstance(reloaded_native, str) and reloaded_native.strip()
+                else None
+            )
             candidates = {}
             now = datetime.now(UTC)
         safe_unplaced = (
