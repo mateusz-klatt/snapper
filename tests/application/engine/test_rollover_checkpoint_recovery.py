@@ -30,6 +30,7 @@ from tests.application.engine.test_engine_trader import _make_spec
 _SHARD = "kraken.XRP-EUR.live"
 _WALLET = "w-1"
 _OPENED = datetime(2026, 11, 8, 20, 10, tzinfo=UTC)
+_FILL_FEE = 0.03281039
 _CHARGE = 0.001025324575
 _FIRST_LEDGER_SESSION = "01a1bda8-6be9-70ab-aab4-da4b9a7a8dbe"
 _SECOND_LEDGER_SESSION = "01a1bdca-bd78-7344-80f2-9c0f30515a25"
@@ -52,7 +53,7 @@ def _rollover_case(
         {
             "instrument": "XRP-EUR",
             "wallet_public_id": _WALLET,
-            "fee": 0.03281039,
+            "fee": _FILL_FEE,
             "fee_asset": "EUR",
             "venue_timestamp": _OPENED,
             "timestamp": _OPENED,
@@ -160,9 +161,9 @@ async def test_checkpoint_229_identical_charges_certify_at_startup(
         realized -= row["amount"]
         assert struct.pack(">d", row["amount"]).hex() == "3f50cc85e11d3f40"
     assert checkpoint["cash"] == cash == 9995.862815336277
-    assert checkpoint["realized_pnl"] == realized == -0.003075973725
+    assert checkpoint["realized_pnl"] == realized == -0.035886363725
     assert struct.pack(">d", cash).hex() == "40c385ee70bba1e6"
-    assert struct.pack(">d", realized).hex() == "bf6932c8d1abdee0"
+    assert struct.pack(">d", realized).hex() == "bfa25fb28d247903"
     assert checkpoint["position_qty"] == 4.07
     assert checkpoint["turnover"] == 4.1012983
     repository.get_venue_events_after = AsyncMock(side_effect=[[], events])
@@ -222,7 +223,7 @@ async def test_multisession_rollover_invalid_ledger_refuses(
         rows[-1]["rate"] = math.nextafter(rows[-1]["rate"], math.inf)
         rows[-1]["amount"] = rows[-1]["notional"] * rows[-1]["rate"]
         assert struct.pack(">d", rows[-1]["amount"]).hex() == "3f50cc85e11d3f41"
-        checkpoint["realized_pnl"] = 0.0
+        checkpoint["realized_pnl"] = -_FILL_FEE
         for row in rows:
             checkpoint["realized_pnl"] -= row["amount"]
     elif problem == "duplicate-boundary":
@@ -276,7 +277,7 @@ async def test_exact_rollover_certifies_at_startup(monkeypatch: pytest.MonkeyPat
     events = cast(list[VenueEventRow], await repository.get_venue_events_after(_SHARD, 0))
     repository.get_venue_events_after = AsyncMock(side_effect=[[], events])
     assert checkpoint["cash"] == 9995.864865985426
-    assert checkpoint["realized_pnl"] == -_CHARGE
+    assert checkpoint["realized_pnl"] == -_FILL_FEE - _CHARGE
 
     engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
 
@@ -312,7 +313,7 @@ async def test_refreshed_checkpoint_can_certify_on_next_restart(
     ("field", "value"),
     [
         ("cash", math.nextafter(9995.864865985426, math.inf)),
-        ("realized_pnl", math.nextafter(-_CHARGE, math.inf)),
+        ("realized_pnl", math.nextafter(-_FILL_FEE - _CHARGE, math.inf)),
         ("position_qty", math.nextafter(4.07, math.inf)),
         ("entry_price", math.nextafter(1.00769, math.inf)),
         ("turnover", math.nextafter(4.1012983, math.inf)),

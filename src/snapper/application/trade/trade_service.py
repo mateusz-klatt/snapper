@@ -25,10 +25,8 @@ from loguru import logger
 from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
-from snapper.application.portfolio.fill_booking import booked_signed_quantity
-from snapper.application.portfolio.fill_booking import cash_fee
-from snapper.application.portfolio.fill_booking import native_base_asset
-from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -479,29 +477,30 @@ class TradeService:
         event_time = event.get("venue_timestamp") or event["received_at"]
 
         if side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL):
-            fee_asset = event.get("fee_asset")
-            base_asset = native_base_asset(event["instrument"])
-            quantity_unit = resolve_position_quantity_unit(event["exchange"])
-            signed_qty = booked_signed_quantity(
-                side_lower,
-                fill_size,
-                fee,
-                fee_asset,
-                base_asset,
-                quantity_unit,
+            booking = resolve_fill_booking(
+                FillBookingInput(
+                    instrument=event["instrument"],
+                    exchange=event["exchange"],
+                    side=side_lower,
+                    fill_size=fill_size,
+                    fill_price=fill_price,
+                    fee=fee,
+                    fee_asset=event.get("fee_asset"),
+                )
             )
             self._update_position(
                 shard.position,
-                signed_qty,
+                booking.signed_quantity,
                 fill_price,
                 event_time,
                 multiplier,
             )
+            shard.position.realized_pnl -= booking.realized_fee
             self._update_cash(
                 shard,
                 side_lower,
                 notional,
-                cash_fee(fill_size, fee, fee_asset, base_asset, quantity_unit),
+                booking.cash_fee,
             )
 
         shard.turnover += notional

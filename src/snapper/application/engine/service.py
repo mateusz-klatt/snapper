@@ -31,11 +31,9 @@ from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
-from snapper.application.portfolio.fill_booking import booked_signed_quantity
-from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import linear_contract_size
-from snapper.application.portfolio.fill_booking import native_base_asset
-from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
@@ -593,16 +591,18 @@ class TradingEngineService:
         self.seen_exec_ids[guard_key] = None
         if len(self.seen_exec_ids) > 10_000:
             self.seen_exec_ids.popitem(last=False)
-        base_asset = native_base_asset(self.instrument)
-        quantity_unit = resolve_position_quantity_unit(self.exchange)
-        position_delta = booked_signed_quantity(
-            fill.side,
-            fill.last_size,
-            fill.fee,
-            fill.fee_asset,
-            base_asset,
-            quantity_unit,
+        booking = resolve_fill_booking(
+            FillBookingInput(
+                instrument=self.instrument,
+                exchange=self.exchange,
+                side=fill.side,
+                fill_size=fill.last_size,
+                fill_price=fill.last_price,
+                fee=fill.fee,
+                fee_asset=fill.fee_asset,
+            )
         )
+        position_delta = booking.signed_quantity
         position_size = abs(position_delta)
         self.portfolio.update_fill(
             self.instrument,
@@ -610,8 +610,7 @@ class TradingEngineService:
             fill.last_size,
             fill.last_price,
             fill.fee,
-            position_delta=position_delta,
-            cash_fee=cash_fee(fill.last_size, fill.fee, fill.fee_asset, base_asset, quantity_unit),
+            booking=booking,
         )
         old_qty = self.position_qty
         self.position_qty += position_delta
