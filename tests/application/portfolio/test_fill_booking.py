@@ -2,11 +2,14 @@
 
 import pytest
 
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import clamp_signed_quantity
 from snapper.application.portfolio.fill_booking import fill_allows_short
 from snapper.application.portfolio.fill_booking import native_base_asset
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 
 
@@ -235,3 +238,47 @@ def test_clamp_signed_quantity_bounds_unleveraged_spot_sells() -> None:
     assert clamp_signed_quantity(0.04, -0.10, allow_short=False) == pytest.approx(-0.04)
     assert clamp_signed_quantity(0.10, -0.04, allow_short=False) == pytest.approx(-0.04)
     assert clamp_signed_quantity(0.10, -0.10, allow_short=False) == pytest.approx(-0.10)
+
+
+@pytest.mark.parametrize(
+    ("spot_financing", "expected"),
+    [
+        ("spot", False),
+        ("margin", True),
+        ("unknown", False),
+    ],
+)
+def test_fill_allows_short_respects_durable_spot_financing(
+    spot_financing: SpotFillFinancing,
+    expected: bool,
+) -> None:
+    """Durable spot financing takes precedence over in-memory leverage on Kraken Spot."""
+    assert fill_allows_short("kraken", spot_financing=spot_financing, leverage=2) is expected
+
+
+def test_resolve_effective_signed_quantity_clamps_cash_and_raises_on_ambiguous_short() -> None:
+    """Proven cash clamps at flat, proven margin shorts, and unknown short-crossing sells raise."""
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, -0.10, spot_financing="spot"
+    ) == pytest.approx(0.0)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.04, -0.10, spot_financing="spot"
+    ) == pytest.approx(-0.04)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, -0.10, spot_financing="margin"
+    ) == pytest.approx(-0.10)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.5, -0.2, spot_financing="unknown"
+    ) == pytest.approx(-0.2)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, 0.2, spot_financing="unknown"
+    ) == pytest.approx(0.2)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, float("-inf"), spot_financing="unknown"
+    ) == float("-inf")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", 0.0, -0.10, spot_financing="unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", 0.04, -0.10, spot_financing="unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", -0.10, -0.05, spot_financing="unknown")

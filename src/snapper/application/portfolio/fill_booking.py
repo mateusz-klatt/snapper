@@ -9,10 +9,19 @@ as output from the current rules.
 
 import math
 from decimal import Decimal
+from typing import Literal
 
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+
+type SpotFillFinancing = Literal["spot", "margin", "unknown"]
+"""Durable financing classification for a Kraken Spot fill."""
+
+
+class AmbiguousSpotFinancingError(ValueError):
+    """Raised when a Kraken Spot sell exceeding recorded inventory lacks proven financing."""
+
 
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
@@ -53,19 +62,28 @@ def resolve_position_quantity_unit(exchange: str) -> str:
     return _BASE_ASSET_QUANTITY_UNIT
 
 
-def fill_allows_short(exchange: str, *, leverage: int | None = None) -> bool:
-    """Return whether a fill on this venue and leverage may open or deepen a short.
+def fill_allows_short(
+    exchange: str,
+    *,
+    spot_financing: SpotFillFinancing | None = None,
+    leverage: int | None = None,
+) -> bool:
+    """Return whether a fill on this venue and financing may open or deepen a short.
 
     Derivative venues (Kraken Futures) and practice venues (Paper) allow short
     positions without a per-order leverage parameter. Kraken Spot allows a
-    short only when the fill's order carries an explicit positive integer
-    margin leverage; an unleveraged spot sale delivers pre-existing cash
+    short only when durable financing is proven ``"margin"`` (or, for direct
+    in-memory calls without durable financing, an explicit positive integer
+    margin leverage); an unleveraged spot sale delivers pre-existing cash
     inventory and cannot establish a short. Pure cash venues (Walutomat,
     Kraken Equities, or any unknown venue) never allow shorts.
 
     Args:
         exchange: Immutable execution venue identity.
-        leverage: Order margin leverage, or ``None`` for cash/unleveraged fills.
+        spot_financing: Durable scoped financing classification when resolved
+            from persistence (``"spot"``, ``"margin"``, or ``"unknown"``).
+        leverage: Direct in-memory order margin leverage when ``spot_financing``
+            is omitted.
 
     Returns:
         ``True`` when the fill may open or deepen a negative position,
@@ -74,6 +92,8 @@ def fill_allows_short(exchange: str, *, leverage: int | None = None) -> bool:
     if exchange in (ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.PAPER):
         return True
     if exchange == ExchangeEnum.KRAKEN:
+        if spot_financing is not None:
+            return spot_financing == "margin"
         return type(leverage) is int and leverage > 0
     return False
 
@@ -113,6 +133,57 @@ def clamp_signed_quantity(
     if position_qty + signed_qty < 0.0:
         return -position_qty
     return signed_qty
+
+
+def resolve_effective_signed_quantity(
+    exchange: str,
+    position_qty: float,
+    signed_qty: float,
+    *,
+    spot_financing: SpotFillFinancing | None = None,
+    leverage: int | None = None,
+) -> float:
+    """Resolve effective signed delta while failing closed on ambiguous spot sells.
+
+    Proven cash spot sales exceeding recorded inventory clamp at flat so
+    unrecorded holdings never open a phantom short. Proven margin spot sales,
+    futures fills, and paper fills pass through unchanged. When durable
+    financing evidence for a Kraken Spot sale is missing or contradictory
+    (``spot_financing == "unknown"``) and the sale would cross below zero,
+    raises :class:`AmbiguousSpotFinancingError` so the caller holds the shard
+    or timeline for reconciliation instead of guessing cash or margin.
+
+    Args:
+        exchange: Immutable execution venue identity.
+        position_qty: Signed position quantity before the fill.
+        signed_qty: Booked signed quantity delta before short-capability clamping.
+        spot_financing: Durable scoped financing classification when available.
+        leverage: Direct in-memory margin leverage when ``spot_financing`` is omitted.
+
+    Returns:
+        Effective signed quantity delta safe to apply to the position pool.
+
+    Raises:
+        AmbiguousSpotFinancingError: If a Kraken Spot sale with unproven
+            financing would create or deepen a negative position.
+    """
+    if (
+        exchange == ExchangeEnum.KRAKEN
+        and spot_financing == "unknown"
+        and math.isfinite(position_qty)
+        and math.isfinite(signed_qty)
+        and signed_qty < 0.0
+        and position_qty + signed_qty < 0.0
+    ):
+        raise AmbiguousSpotFinancingError(
+            "Kraken Spot sell exceeding recorded inventory has unproven financing"
+        )
+    allow_short = fill_allows_short(
+        exchange,
+        spot_financing=spot_financing,
+        leverage=leverage,
+    )
+    return clamp_signed_quantity(position_qty, signed_qty, allow_short=allow_short)
 
 
 def native_base_asset(instrument: str) -> str:

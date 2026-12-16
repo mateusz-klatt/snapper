@@ -17605,7 +17605,6 @@ class SQLAlchemyRepository(Repository):
                     "fee_decimal": exe.fee_decimal,
                     "counter_amount_decimal": exe.counter_amount_decimal,
                     "numeric_provenance": exe.numeric_provenance,
-                    "leverage": order.leverage,
                 }
                 for exe, order, inst, sym in result.all()
             ]
@@ -17674,7 +17673,6 @@ class SQLAlchemyRepository(Repository):
                     "fee_decimal": exe.fee_decimal,
                     "counter_amount_decimal": exe.counter_amount_decimal,
                     "numeric_provenance": exe.numeric_provenance,
-                    "leverage": order.leverage,
                 }
                 for exe, order, inst, sym in result.all()
             ]
@@ -17862,7 +17860,6 @@ class SQLAlchemyRepository(Repository):
                     "fee_decimal": exe.fee_decimal,
                     "counter_amount_decimal": exe.counter_amount_decimal,
                     "numeric_provenance": exe.numeric_provenance,
-                    "leverage": order.leverage,
                 }
                 for exe, order, inst, sym in result.all()
                 if exe.public_id not in annulled
@@ -24117,7 +24114,6 @@ class SQLAlchemyRepository(Repository):
             "timestamp": execution.timestamp,
             "exec_id": execution.exec_id,
             "trade_id": execution.trade_id,
-            "leverage": candidate.order.leverage,
         }
 
     @staticmethod
@@ -24998,19 +24994,19 @@ class SQLAlchemyRepository(Repository):
             s,
             [annulment.target_execution_public_id for annulment in annulment_rows],
         )
-        executions, annulments = self._validate_pnl_timeline_execution_prefix(
-            _PnlTimelineExecutionPrefixSource(
-                wallet_public_id=wallet_public_id,
-                mode=mode,
-                watermarks=watermarks,
-                source_rows=source_rows,
-                fill_rows=fill_rows,
-                native_symbols_by_symbol_public_id=native_symbols_by_symbol_public_id,
-                order_instrument_ids_by_scope=order_instrument_ids_by_scope,
-                annulment_rows=annulment_rows,
-                annulment_witnesses=annulment_witnesses,
-            )
+        prefix_source = _PnlTimelineExecutionPrefixSource(
+            wallet_public_id=wallet_public_id,
+            mode=mode,
+            watermarks=watermarks,
+            source_rows=source_rows,
+            fill_rows=fill_rows,
+            native_symbols_by_symbol_public_id=native_symbols_by_symbol_public_id,
+            order_instrument_ids_by_scope=order_instrument_ids_by_scope,
+            annulment_rows=annulment_rows,
+            annulment_witnesses=annulment_witnesses,
         )
+        executions, annulments = self._validate_pnl_timeline_execution_prefix(prefix_source)
+        await self._attach_pnl_timeline_spot_financing(s, prefix_source, executions)
         prefix = PnlTimelineExecutionPrefix(
             watermarks=watermarks, executions=executions, annulments=annulments
         )
@@ -25255,20 +25251,20 @@ class SQLAlchemyRepository(Repository):
             s,
             [row.target_execution_public_id for row in annulment_rows],
         )
-        return self._validate_pnl_timeline_execution_suffix(
-            _PnlTimelineExecutionPrefixSource(
-                wallet_public_id=request.wallet_public_id,
-                mode=request.mode,
-                watermarks=dict(request.generation_watermarks),
-                source_rows=source_rows,
-                fill_rows=fill_rows,
-                native_symbols_by_symbol_public_id=native_symbols,
-                order_instrument_ids_by_scope=order_instrument_ids_by_scope,
-                annulment_rows=annulment_rows,
-                annulment_witnesses=witnesses,
-            ),
-            request,
+        suffix_source = _PnlTimelineExecutionPrefixSource(
+            wallet_public_id=request.wallet_public_id,
+            mode=request.mode,
+            watermarks=dict(request.generation_watermarks),
+            source_rows=source_rows,
+            fill_rows=fill_rows,
+            native_symbols_by_symbol_public_id=native_symbols,
+            order_instrument_ids_by_scope=order_instrument_ids_by_scope,
+            annulment_rows=annulment_rows,
+            annulment_witnesses=witnesses,
         )
+        suffix = self._validate_pnl_timeline_execution_suffix(suffix_source, request)
+        await self._attach_pnl_timeline_spot_financing(s, suffix_source, suffix["executions"])
+        return suffix
 
     async def get_pnl_timeline_execution_suffix_at_watermarks(
         self,
@@ -25530,7 +25526,7 @@ class SQLAlchemyRepository(Repository):
                 wallet_public_id,
             )
             query = (
-                select(Execution, Order.instrument_public_id, Order.leverage)
+                select(Execution, Order.instrument_public_id)
                 .join(
                     watermark_map,
                     and_(
@@ -25572,9 +25568,8 @@ class SQLAlchemyRepository(Repository):
                     "timestamp": exe.timestamp,
                     "exec_id": exe.exec_id,
                     "trade_id": exe.trade_id,
-                    "leverage": order_leverage,
                 }
-                for exe, instrument_public_id, order_leverage in result.all()
+                for exe, instrument_public_id in result.all()
                 if exe.public_id not in annulled
             ]
 
@@ -31958,18 +31953,20 @@ class SQLAlchemyRepository(Repository):
             event.shard_key,
         ) == scope and (since is None or event.venue_timestamp is not None)
 
-    async def get_fill_leverages(
+    async def get_fill_financing(
         self,
         events: Sequence[VenueEventRow],
-    ) -> dict[int, int | None]:
-        """Resolve per-order margin leverage for fill venue events.
+    ) -> dict[int, Literal["spot", "margin", "unknown"]]:
+        """Classify durable scoped cash/margin financing for fill venue events.
 
         Matches each fill against current ``Order`` and ``TradeCommand`` rows
-        within the exact ``(wallet, exchange, instrument, mode)`` scope. Only a
-        unanimous positive integer leverage across all matching witnesses is
-        returned; missing, cash (``None``), foreign, or conflicting witnesses
-        fail closed to ``None``.
+        within the exact ``(wallet, exchange, instrument, mode, shard_key)``
+        scope. Unanimous ``None`` leverage yields ``"spot"``, unanimous positive
+        integer leverage yields ``"margin"``, and missing, foreign, zero, or
+        conflicting witnesses fail closed to ``"unknown"``.
         """
+        if not events:
+            return {}
         client_ids = {
             cid for event in events if (cid := event.get("client_order_id")) is not None and cid
         }
@@ -31977,23 +31974,117 @@ class SQLAlchemyRepository(Repository):
             cmd for event in events if (cmd := event.get("command_public_id")) is not None and cmd
         }
         if not client_ids and not command_ids:
-            return {}
+            return {event["id"]: "unknown" for event in events}
         async with self.session() as session:
             evidence = await self._get_fill_financing_orders_by_ids(session, client_ids)
             evidence.extend(
                 await self._get_fill_financing_commands_by_ids(session, client_ids, command_ids)
             )
-        return {event["id"]: self._fill_leverage_from_evidence(event, evidence) for event in events}
+        return {
+            event["id"]: self._venue_event_financing_from_evidence(event, evidence)
+            for event in events
+        }
+
+    async def _attach_pnl_timeline_spot_financing(
+        self,
+        session: AsyncSession,
+        source: _PnlTimelineExecutionPrefixSource,
+        executions: list[PnlTimelineOpeningExecutionRow],
+    ) -> None:
+        """Attach scoped cash/margin financing onto Kraken Spot timeline executions."""
+        spot_rows = [row for row in executions if row["exchange"] == ExchangeEnum.KRAKEN]
+        if not spot_rows:
+            return
+        symbols_by_exec = self._pnl_timeline_symbols_by_execution(source)
+        commands_by_key = self._pnl_timeline_commands_by_fill_key(source.fill_rows)
+        client_ids = {cid for row in spot_rows if (cid := row.get("client_order_id"))}
+        command_ids = {
+            cmd
+            for row in spot_rows
+            for cmd in commands_by_key.get((row["client_order_id"], row["shard_key"]), set())
+        }
+        evidence: list[_FillFinancingEvidence] = []
+        if client_ids or command_ids:
+            evidence = await self._get_fill_financing_orders_by_ids(session, client_ids)
+            evidence.extend(
+                await self._get_fill_financing_commands_by_ids(session, client_ids, command_ids)
+            )
+        for row in spot_rows:
+            row["spot_financing"] = self._classify_pnl_timeline_spot_row(
+                row,
+                source=source,
+                native_symbol=symbols_by_exec.get(row["public_id"]),
+                witness_commands=commands_by_key.get(
+                    (row["client_order_id"], row["shard_key"]),
+                    set(),
+                ),
+                evidence=evidence,
+            )
 
     @staticmethod
-    def _fill_leverage_from_evidence(
+    def _pnl_timeline_symbols_by_execution(
+        source: _PnlTimelineExecutionPrefixSource,
+    ) -> dict[str, str]:
+        """Map each certified execution to its unique native symbol when proven."""
+        symbols: dict[str, str] = {}
+        for execution, _order, instrument in source.source_rows:
+            if instrument is None:
+                continue
+            names = source.native_symbols_by_symbol_public_id.get(instrument.symbol_public_id, ())
+            if len(names) == 1:
+                symbols[execution.public_id] = next(iter(names))
+        return symbols
+
+    @staticmethod
+    def _pnl_timeline_commands_by_fill_key(
+        fill_rows: Sequence[VenueEvent],
+    ) -> dict[tuple[str | None, str], set[str]]:
+        """Group durable witness command identifiers by ``(client_order_id, shard_key)``."""
+        commands: dict[tuple[str | None, str], set[str]] = {}
+        for witness in fill_rows:
+            if witness.command_public_id:
+                commands.setdefault((witness.client_order_id, witness.shard_key), set()).add(
+                    witness.command_public_id
+                )
+        return commands
+
+    @staticmethod
+    def _classify_pnl_timeline_spot_row(
+        row: PnlTimelineOpeningExecutionRow,
+        *,
+        source: _PnlTimelineExecutionPrefixSource,
+        native_symbol: str | None,
+        witness_commands: set[str],
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown"]:
+        """Classify one Kraken Spot timeline execution using the shared financing rules."""
+        if native_symbol is None or len(witness_commands) > 1 or not source.wallet_public_id:
+            return "unknown"
+        command_id = next(iter(witness_commands)) if witness_commands else None
+        scope = (
+            source.wallet_public_id,
+            row["exchange"],
+            native_symbol,
+            source.mode,
+            row["shard_key"],
+        )
+        classified = SQLAlchemyRepository._classify_fill_financing(
+            client_id=row["client_order_id"],
+            command_id=command_id,
+            scope=scope,
+            evidence=evidence,
+        )
+        return classified or "unknown"
+
+    @staticmethod
+    def _venue_event_financing_from_evidence(
         event: VenueEventRow,
-        evidence: list[_FillFinancingEvidence],
-    ) -> int | None:
-        """Return a unanimous positive integer leverage for one fill event, else None."""
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown"]:
+        """Classify one fill VenueEventRow using the shared scoped financing rules."""
         wallet_public_id = event.get("wallet_public_id") or ""
         if not wallet_public_id:
-            return None
+            return "unknown"
         scope = (
             wallet_public_id,
             event["exchange"],
@@ -32001,8 +32092,23 @@ class SQLAlchemyRepository(Repository):
             event["mode"],
             event["shard_key"],
         )
-        client_id = event.get("client_order_id")
-        command_id = event.get("command_public_id")
+        classified = SQLAlchemyRepository._classify_fill_financing(
+            client_id=event.get("client_order_id"),
+            command_id=event.get("command_public_id"),
+            scope=scope,
+            evidence=evidence,
+        )
+        return classified or "unknown"
+
+    @staticmethod
+    def _classify_fill_financing(
+        *,
+        client_id: str | None,
+        command_id: str | None,
+        scope: tuple[str, str, str, str, str],
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin"] | None:
+        """Require every matching witness to agree on scope and exact leverage."""
         matches = [
             item
             for item in evidence
@@ -32018,10 +32124,12 @@ class SQLAlchemyRepository(Repository):
         if len(command_ids) > 1 or (command_id and not command_ids):
             return None
         leverages = {item.leverage for item in matches}
+        if leverages == {None}:
+            return "spot"
         if len(leverages) != 1:
             return None
         leverage = next(iter(leverages))
-        return leverage if type(leverage) is int and leverage > 0 else None
+        return "margin" if type(leverage) is int and leverage > 0 else None
 
     @staticmethod
     async def _get_fill_financing_orders(
@@ -32120,29 +32228,12 @@ class SQLAlchemyRepository(Repository):
         scope: tuple[str, str, str, str, str],
     ) -> Literal["spot", "margin"] | None:
         """Require every matching witness to agree on identity and exact leverage."""
-        matches = [
-            item
-            for item in evidence
-            if (event.client_order_id and item.client_order_id == event.client_order_id)
-            or (event.command_public_id and item.command_public_id == event.command_public_id)
-        ]
-        if not matches or not all(
-            SQLAlchemyRepository._financing_intent_scope_matches(item, event, scope)
-            for item in matches
-        ):
-            return None
-        command_ids = {item.command_public_id for item in matches if item.command_public_id}
-        if len(command_ids) > 1 or (event.command_public_id and not command_ids):
-            return None
-        leverages = {item.leverage for item in matches}
-        if leverages == {None}:
-            return "spot"
-        if len(leverages) != 1:
-            return None
-        leverage = next(iter(leverages))
-        if type(leverage) is int and leverage > 0:
-            return "margin"
-        return None
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=event.client_order_id,
+            command_id=event.command_public_id,
+            scope=scope,
+            evidence=evidence,
+        )
 
     @staticmethod
     def _financing_row_scope_matches(
@@ -32161,17 +32252,6 @@ class SQLAlchemyRepository(Repository):
                 or item.command_public_id is None
                 or item.command_public_id == command_id
             )
-        )
-
-    @staticmethod
-    def _financing_intent_scope_matches(
-        item: _FillFinancingEvidence,
-        event: VenueEvent,
-        scope: tuple[str, str, str, str, str],
-    ) -> bool:
-        """Reject foreign witnesses and conflicting explicit command identifiers."""
-        return SQLAlchemyRepository._financing_row_scope_matches(
-            item, event.client_order_id, event.command_public_id, scope
         )
 
     async def shard_has_fill_gap(self, shard_key: str, as_of: datetime) -> bool:

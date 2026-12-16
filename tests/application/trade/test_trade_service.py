@@ -69,8 +69,8 @@ def _make_venue_event(
 
 
 def _with_leverage(event: VenueEventRow, leverage: int | None) -> VenueEventRow:
-    """Return a venue event with explicit per-order margin leverage attached."""
-    event["leverage"] = leverage
+    """Return a venue event with explicit durable spot financing attached."""
+    event["spot_financing"] = "margin" if leverage else "spot"
     return event
 
 

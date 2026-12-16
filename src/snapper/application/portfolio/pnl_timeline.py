@@ -161,8 +161,9 @@ from snapper.application.portfolio.exact_sum import ExactSum
 from snapper.application.portfolio.exact_sum import exact_units_of
 from snapper.application.portfolio.exact_sum import faithful_roundings
 from snapper.application.portfolio.exact_sum import project_units
-from snapper.application.portfolio.fill_booking import clamp_signed_quantity
-from snapper.application.portfolio.fill_booking import fill_allows_short
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.pnl_adjusted_total import AdjustedFlowProjection
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEY_VISITS
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEYS
@@ -382,7 +383,9 @@ class TimelineExecution:
         carried_inputs: Rates this fill's price or fee reached back for.
         conversion_uses_mark_evidence: Whether converting this fill relied on
             mark-evidence fallbacks incompatible with checkpointing.
-        leverage: Order margin leverage, or ``None`` for cash/unleveraged fills.
+        spot_financing: Durable scoped financing classification for Kraken Spot
+            fills (``"spot"``, ``"margin"``, or ``"unknown"``), or ``None`` for
+            direct unit tests without persistence.
     """
 
     instrument_public_id: str
@@ -401,7 +404,7 @@ class TimelineExecution:
     fee_incompleteness_reason: PnlIncompletenessReason | None = None
     carried_inputs: tuple[PnlCarriedInput, ...] = ()
     conversion_uses_mark_evidence: bool = False
-    leverage: int | None = None
+    spot_financing: SpotFillFinancing | None = None
 
 
 @dataclass(frozen=True)
@@ -1110,17 +1113,20 @@ def _apply_opening_execution(
     """Replay one validated non-zero prefix execution through average cost."""
     if _is_exactly_zero(execution.position_delta):
         return
+    pool_key = (execution.instrument_public_id, execution.shard_key)
+    pool = state.pools.get(pool_key, _Pool(0.0, None))
+    effective_delta = resolve_effective_signed_quantity(
+        execution.exchange,
+        pool.position_qty,
+        execution.position_delta,
+        spot_financing=execution.spot_financing,
+    )
+    if _is_exactly_zero(effective_delta):
+        return
     if execution.price_incompleteness_reason is not None:
         raise ValueError("opening execution price provenance must be trusted")
     if not is_positive_finite(execution.price):
         raise ValueError("opening execution price must be positive and finite")
-    pool_key = (execution.instrument_public_id, execution.shard_key)
-    pool = state.pools.get(pool_key, _Pool(0.0, None))
-    effective_delta = clamp_signed_quantity(
-        pool.position_qty,
-        execution.position_delta,
-        allow_short=fill_allows_short(execution.exchange, leverage=execution.leverage),
-    )
     outcome = apply_fill(
         pool.position_qty,
         pool.entry_price,
@@ -3303,6 +3309,7 @@ class _ExecutionApplication:
     pre_fill_weights: Mapping[AttributionKey, float]
     pre_fill_basis_reasons: Collection[PnlIncompletenessReason]
     position_size: float
+    raw_position_size: float
     price_is_trusted: bool
     outcome: PoolFillOutcome
 
@@ -3684,11 +3691,21 @@ def _begin_execution_application(
         )
         return None
     pool = state.pools.get(pool_key, _Pool(0.0, None))
-    effective_delta = clamp_signed_quantity(
-        pool.position_qty,
-        execution.position_delta,
-        allow_short=fill_allows_short(execution.exchange, leverage=execution.leverage),
-    )
+    try:
+        effective_delta = resolve_effective_signed_quantity(
+            execution.exchange,
+            pool.position_qty,
+            execution.position_delta,
+            spot_financing=execution.spot_financing,
+        )
+    except AmbiguousSpotFinancingError:
+        _add_instrument_untrusted_reason(
+            state.untrusted_reasons_by_instrument,
+            instrument_public_id,
+            "fill_evidence_gap",
+        )
+        return None
+    raw_position_size = abs(execution.position_delta)
     position_size = abs(effective_delta)
     pre_fill_weights = dict(state.weights_by_pool.get(pool_key, {}))
     pre_fill_basis_reasons = set(state.basis_reasons_by_pool.get(pool_key, ()))
@@ -3711,6 +3728,7 @@ def _begin_execution_application(
         pre_fill_weights=pre_fill_weights,
         pre_fill_basis_reasons=pre_fill_basis_reasons,
         position_size=position_size,
+        raw_position_size=raw_position_size,
         price_is_trusted=price_is_trusted,
         outcome=outcome,
     )
@@ -3773,9 +3791,12 @@ def _record_execution_fee(
     fee_pnl = 0.0 if execution.fee_incompleteness_reason is not None else -execution.fee
     state.fee_by_instrument[application.instrument_public_id].add(fee_pnl)
     state.fee_total.add(fee_pnl)
-    opened_opposite_side = outcome.closed_qty > 0.0 and outcome.opened_new_side
-    if opened_opposite_side:
-        closing_fee_pnl = fee_pnl * (outcome.closed_qty / application.position_size)
+    overshoot_clamped = application.raw_position_size - application.position_size >= FLAT_EPSILON
+    split_fee_across_lineages = outcome.closed_qty > 0.0 and (
+        outcome.opened_new_side or overshoot_clamped
+    )
+    if split_fee_across_lineages:
+        closing_fee_pnl = fee_pnl * (outcome.closed_qty / application.raw_position_size)
         allocation = _allocate_flow(
             state.fee_by_attribution,
             closing_fee_pnl,

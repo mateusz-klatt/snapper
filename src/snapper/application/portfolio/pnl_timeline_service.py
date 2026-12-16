@@ -85,9 +85,10 @@ from snapper.application.portfolio.basket_valuation import CandleVersionIdentity
 from snapper.application.portfolio.basket_valuation import FiatVenuesByMinute
 from snapper.application.portfolio.basket_valuation import FiatVersionMap
 from snapper.application.portfolio.execution_chain import ExecutionChainError
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
-from snapper.application.portfolio.fill_booking import clamp_signed_quantity
-from snapper.application.portfolio.fill_booking import fill_allows_short
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.application.portfolio.fx_conversion_shadow import FxShadowEvaluation
 from snapper.application.portfolio.fx_conversion_shadow import PointwiseFxShadowRequirement
@@ -2240,7 +2241,7 @@ def _to_timeline_execution(
         price_incompleteness_reason=price_incompleteness_reason,
         fee_incompleteness_reason=fee_incompleteness_reason,
         carried_inputs=canonical_carried_inputs(carried_inputs),
-        leverage=row.get("leverage"),
+        spot_financing=row.get("spot_financing"),
     )
 
 
@@ -3212,18 +3213,24 @@ def _add_execution_fx_requirements(
         state.untrusted_at[instrument_public_id] = effective_time
         return
     old_qty = state.position_qty.get(pool_key, 0.0)
-    signed_size = clamp_signed_quantity(
-        old_qty,
-        booked_signed_quantity(
-            row["side"],
-            size,
-            row["fee"],
-            row["fee_asset"],
-            context.base_by_instrument[instrument_public_id],
-            resolve_position_quantity_unit(row["exchange"]),
-        ),
-        allow_short=fill_allows_short(row["exchange"], leverage=row.get("leverage")),
+    raw_signed_size = booked_signed_quantity(
+        row["side"],
+        size,
+        row["fee"],
+        row["fee_asset"],
+        context.base_by_instrument[instrument_public_id],
+        resolve_position_quantity_unit(row["exchange"]),
     )
+    try:
+        signed_size = resolve_effective_signed_quantity(
+            row["exchange"],
+            old_qty,
+            raw_signed_size,
+            spot_financing=row.get("spot_financing"),
+        )
+    except AmbiguousSpotFinancingError:
+        state.untrusted_at[instrument_public_id] = effective_time
+        return
     position_size = abs(signed_size)
     is_increasing = (old_qty >= 0.0 and signed_size > 0.0) or (old_qty <= 0.0 and signed_size < 0.0)
     closed_qty = 0.0 if is_increasing else min(position_size, abs(old_qty))
@@ -3422,8 +3429,8 @@ def _conversion_fx_minutes(
     return requirements
 
 
-type _EffectiveMarkEvent = tuple[datetime, str, int, str, float, bool, bool]
-"""Monotone event time, ordering lineage, quantity delta, invalidity, and short allowance."""
+type _EffectiveMarkEvent = tuple[datetime, str, int, str, float, bool, SpotFillFinancing | None]
+"""Monotone event time, ordering lineage, quantity delta, invalidity, and spot financing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3488,7 +3495,7 @@ def _effective_mark_events(
                 row["shard_key"],
                 signed_size,
                 invalid_event,
-                fill_allows_short(row["exchange"], leverage=row.get("leverage")),
+                row.get("spot_financing"),
             )
         )
     return effective_events, regression_shadows
@@ -3514,7 +3521,17 @@ def _advance_mark_replay(
         event = events[state.event_index]
         shard_key = event[3]
         old_quantity = state.pool_quantities.get(shard_key, 0.0)
-        effective_delta = clamp_signed_quantity(old_quantity, event[4], allow_short=event[6])
+        try:
+            effective_delta = resolve_effective_signed_quantity(
+                event[1],
+                old_quantity,
+                event[4],
+                spot_financing=event[6],
+            )
+        except AmbiguousSpotFinancingError:
+            state.mark_eligible = False
+            state.event_index += 1
+            continue
         pool_quantity = old_quantity + effective_delta
         if abs(pool_quantity) < FLAT_EPSILON:
             pool_quantity = 0.0
@@ -6105,11 +6122,15 @@ def _opening_nonflat_instruments(
         if not math.isfinite(delta):
             raise PnlAnchorEvidenceError("opening execution quantity arithmetic is invalid")
         old_quantity = quantities.get(pool_key, 0.0)
-        effective_delta = clamp_signed_quantity(
-            old_quantity,
-            delta,
-            allow_short=fill_allows_short(row["exchange"], leverage=row.get("leverage")),
-        )
+        try:
+            effective_delta = resolve_effective_signed_quantity(
+                row["exchange"],
+                old_quantity,
+                delta,
+                spot_financing=row.get("spot_financing"),
+            )
+        except AmbiguousSpotFinancingError as exc:
+            raise PnlAnchorEvidenceError("opening execution spot financing is unproven") from exc
         quantity = old_quantity + effective_delta
         if not math.isfinite(quantity):
             raise PnlAnchorEvidenceError("opening pool quantity arithmetic overflowed")

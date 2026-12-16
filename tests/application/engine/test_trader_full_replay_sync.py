@@ -302,7 +302,6 @@ class TestFullReplaySync:
                         size=1.0,
                         price=100.0,
                         timestamp_minute=0,
-                        leverage=2,
                     ),
                     dict(
                         trade_id="s2",
@@ -310,7 +309,6 @@ class TestFullReplaySync:
                         size=1.0,
                         price=90.0,
                         timestamp_minute=1,
-                        leverage=2,
                     ),
                 ],
                 -2.0,
@@ -348,13 +346,12 @@ class TestFullReplaySync:
             silently violated.
         """
         coord = _make_coord(monkeypatch)
-        built_rows: list[ExecutionRow] = []
-        for row in executions:
-            built = _make_execution(**{k: v for k, v in row.items() if k != "leverage"})
-            if "leverage" in row:
-                built["leverage"] = row["leverage"]
-            built_rows.append(built)
-        _stub_repo(coord, built_rows)
+        built_rows = [_make_execution(**row) for row in executions]
+        repo = _stub_repo(coord, built_rows)
+        if scenario == "short_only":
+            repo.get_fill_financing = AsyncMock(
+                side_effect=lambda events: {event["id"]: "margin" for event in events}
+            )
 
         await coord._recover_engine_state()
 

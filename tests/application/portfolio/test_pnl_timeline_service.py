@@ -5271,7 +5271,7 @@ class TestDurableActivationAnchor:
                         "USD",
                         shard_key="short-shard",
                     ),
-                    "leverage": 2,
+                    "spot_financing": "margin",
                 },
             ],
             refs=[_ref(_I1, "BTC-USD", "USD")],
