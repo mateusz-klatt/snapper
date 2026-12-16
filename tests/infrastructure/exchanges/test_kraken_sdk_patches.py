@@ -3385,6 +3385,63 @@ class TestKrakenResubscribePacing:
         sent = [call.kwargs["params"] for call in fake.client.subscribe.await_args_list]
         assert sent == [subs[2], subs[0], subs[1]]
 
+    def test_recover_keeps_cache_order_when_the_priority_hook_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failing priority hook never stops the replay.
+
+        Given: A connector whose publisher's priority hook raises,
+        When: the patched _recover_subscriptions runs,
+        Then: every subscription is re-sent in cached order.
+        """
+        subs: list[Any] = [
+            {"channel": "trade", "symbol": ["B"]},
+            {"channel": "trade", "symbol": ["A"]},
+        ]
+        fake = self._connector(subs)
+        publisher = MagicMock(spec=["_replay_subscription_first"])
+        publisher._replay_subscription_first.side_effect = RuntimeError("roster")
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+        event = asyncio.Event()
+        event.set()
+        asyncio.run(_patched_recover_subscriptions(fake, event))
+        sent = [call.kwargs["params"] for call in fake.client.subscribe.await_args_list]
+        assert sent == subs
+
+    def test_recover_orders_by_the_roster_known_once_the_socket_is_ready(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Priority is read after readiness, so a roster refreshed during the handshake counts.
+
+        Given: A publisher that learns its first stream only while the replay waits for the socket,
+        When: the patched _recover_subscriptions runs and the socket becomes ready,
+        Then: the newly learned stream is re-sent first.
+        """
+        subs: list[Any] = [
+            {"channel": "trade", "symbol": ["A"]},
+            {"channel": "trade", "symbol": ["B"]},
+        ]
+        fake = self._connector(subs)
+        wanted: set[str] = set()
+        publisher = MagicMock(spec=["_replay_subscription_first"])
+        publisher._replay_subscription_first.side_effect = lambda sub: sub["symbol"][0] in wanted
+        monkeypatch.setitem(kraken_sdk_patches._CONNECTOR_PUBLISHERS, id(fake), publisher)
+        monkeypatch.setattr(kraken_sdk_patches.asyncio, "sleep", AsyncMock())
+
+        async def run() -> None:
+            """Refresh the roster before the socket becomes ready."""
+            event = asyncio.Event()
+            replay = asyncio.create_task(_patched_recover_subscriptions(fake, event))
+            await asyncio.sleep(0)
+            wanted.add("B")
+            event.set()
+            await replay
+
+        asyncio.run(run())
+        sent = [call.kwargs["params"] for call in fake.client.subscribe.await_args_list]
+        assert sent == [subs[1], subs[0]]
+
     def test_recover_keeps_cache_order_for_a_publisher_without_priorities(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

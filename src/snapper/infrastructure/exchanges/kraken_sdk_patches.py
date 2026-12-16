@@ -1547,7 +1547,8 @@ def _replay_order(
     stays dark until its own subscribe is re-sent. A publisher that implements
     ``_replay_subscription_first`` names the subscriptions to re-send first;
     both groups keep their cached order. Without such a publisher the order is
-    unchanged.
+    unchanged, and so it is when the hook raises. The caller orders after the
+    socket is ready, so a roster refreshed during the handshake counts.
 
     Args:
         connector: The connector being recovered.
@@ -1560,7 +1561,13 @@ def _replay_order(
     first_hook = getattr(publisher, "_replay_subscription_first", None)
     if first_hook is None:
         return subscriptions, 0
-    flags = [bool(first_hook(subscription)) for subscription in subscriptions]
+    try:
+        flags = [bool(first_hook(subscription)) for subscription in subscriptions]
+    except Exception as error:
+        logger.warning(
+            "kraken-sdk replay priority failed ({}); keeping cached order", type(error).__name__
+        )
+        return subscriptions, 0
     first = [sub for sub, flag in zip(subscriptions, flags, strict=True) if flag]
     rest = [sub for sub, flag in zip(subscriptions, flags, strict=True) if not flag]
     return first + rest, len(first)
@@ -1603,10 +1610,13 @@ async def _patched_recover_subscriptions(self: ConnectSpotWebsocket, event: asyn
         None.
     """
     scope = "authenticated" if self.is_auth else "public"
-    subscriptions, first = _replay_order(self, list(self._subscriptions))
+    subscriptions = list(self._subscriptions)
     total = len(subscriptions)
-    logger.info("kraken-sdk recover {} subscriptions ({}, {} first): waiting", scope, total, first)
+    logger.info("kraken-sdk recover {} subscriptions ({}): waiting", scope, total)
     await event.wait()
+    subscriptions, first = _replay_order(self, subscriptions)
+    if first:
+        logger.info("kraken-sdk recover {} subscriptions: {} sent first", scope, first)
     for index, subscription in enumerate(subscriptions):
         await self.client.subscribe(params=subscription)
         if index < total - 1:
