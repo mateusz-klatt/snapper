@@ -168,6 +168,13 @@ _ALL_WORKFLOWS = tuple(
     for workflow_path in sorted((project_root / ".github" / "workflows").iterdir())
     if workflow_path.is_file()
 )
+"""Every regular file under each project's ``.github/workflows`` directory.
+
+Enumerating with ``iterdir()`` rather than a case-sensitive ``*.yml`` glob is deliberate
+fail-closed policy so dot-prefixed, uppercase-extension, or stray non-YAML files cannot
+hide from the workflow security and spoofing guards."""
+_FORBIDDEN_WRITE_PERMISSIONS = frozenset({"checks", "statuses"})
+"""Job permissions that would let ``GITHUB_TOKEN`` post a forged ``SonarCloud scan`` check."""
 _SCAN_ACTION_PREFIX = "SonarSource/sonarqube-scan-action@"
 _SECRET_SONAR_TOKEN = "${{ secrets.SONAR_TOKEN }}"
 _SUBMODULE_SCAN_ENV = {
@@ -531,7 +538,7 @@ def _scan_trigger_and_identity_violations(
     """Verify exact workflow triggers, scan job name, and absence of strategy matrix."""
     violations: list[str] = []
     expected_triggers = _PINNED_SCAN_WORKFLOW_TRIGGERS.get(relative_path)
-    actual_triggers = document.get(True, document.get("on"))
+    actual_triggers = document.get("on")
     if actual_triggers != expected_triggers:
         violations.append(f"{job_name}: scan workflow triggers differ from the pinned contract")
     if job.get("name") != _PINNED_SCAN_JOB_NAMES.get(relative_path):
@@ -542,7 +549,21 @@ def _scan_trigger_and_identity_violations(
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate mapping keys and merge keys."""
+    """Safe YAML 1.2-bool loader rejecting duplicate, merge, and non-string mapping keys."""
+
+    yaml_implicit_resolvers = {
+        first_char: [
+            (tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:bool"
+        ]
+        for first_char, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+_UniqueKeySafeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
 
 
 def _construct_unique_mapping(
@@ -550,7 +571,7 @@ def _construct_unique_mapping(
     node: yaml.MappingNode,
     deep: bool = False,
 ) -> dict[object, object]:
-    """Construct a YAML mapping while refusing duplicate keys or merge keys.
+    """Construct a YAML mapping while refusing duplicate, merge, or non-string keys.
 
     Args:
         loader: Active safe YAML loader instance.
@@ -558,16 +579,18 @@ def _construct_unique_mapping(
         deep: Whether to construct nested nodes eagerly.
 
     Returns:
-        Decoded mapping dictionary with strictly unique keys.
+        Decoded mapping dictionary with strictly unique string keys.
 
     Raises:
-        ValueError: When a mapping contains duplicate keys or a ``<<`` merge key.
+        ValueError: When a mapping contains duplicate, merge (``<<``), or non-string keys.
     """
     mapping: dict[object, object] = {}
     for key_node, value_node in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
             raise ValueError("duplicate or merge YAML key: '<<'")
         key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str):
+            raise ValueError(f"non-string YAML mapping key: {key!r}")
         if key == "<<" or key in mapping:
             raise ValueError(f"duplicate or merge YAML key: {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
@@ -581,7 +604,7 @@ _UniqueKeySafeLoader.add_constructor(
 
 
 def _load_unique_yaml(text: str) -> object:
-    """Decode one YAML document while rejecting duplicate mapping keys and merges.
+    """Decode one YAML document while rejecting duplicate, merge, and non-string keys.
 
     Args:
         text: Raw YAML document text.
@@ -601,19 +624,29 @@ def _non_scan_spoofing_violations(
     job_name: str,
     job: dict[str, object],
 ) -> list[str]:
-    """Refuse non-scanner jobs that mimic or dynamically generate a Sonar required check name."""
-    if job_name == "SonarCloud scan":
-        return [f"{job_name}: non-scan job id must not reuse the SonarCloud scan check name"]
+    """Refuse non-scanner jobs that call reusable workflows or spoof a Sonar check name."""
+    violations: list[str] = []
+    if "uses" in job:
+        violations.append(f"{job_name}: non-scan job must not call a reusable workflow")
+    if job_name.strip().casefold() == "sonarcloud scan":
+        violations.append(
+            f"{job_name}: non-scan job id must not reuse the SonarCloud scan check name"
+        )
+    if "name" not in job:
+        return violations
     display_name = job.get("name")
     if not isinstance(display_name, str):
-        return []
-    if display_name == "SonarCloud scan":
-        return [f"{job_name}: non-scan job must not reuse the SonarCloud scan check name"]
+        violations.append(f"{job_name}: non-scan job name must be a string")
+        return violations
+    if display_name.strip().casefold() == "sonarcloud scan":
+        violations.append(f"{job_name}: non-scan job must not reuse the SonarCloud scan check name")
     if "${{" in display_name and display_name not in _ALLOWED_DYNAMIC_JOB_NAMES.get(
         relative_path, frozenset()
     ):
-        return [f"{job_name}: unpinned dynamic job name could spoof a required Sonar check"]
-    return []
+        violations.append(
+            f"{job_name}: unpinned dynamic job name could spoof a required Sonar check"
+        )
+    return violations
 
 
 def _scan_job_violations(
@@ -1416,72 +1449,218 @@ def test_parent_sonar_scan_has_explicit_heap_for_declared_source_analysis() -> N
     assert "SONAR_SCANNER_OPTS" not in environment
 
 
+def _hardened_step_violations(job_name: str, index: int, step: dict[str, object]) -> list[str]:
+    """List immutable-action, shell-interpolation, and npm-ci violations for one step."""
+    violations: list[str] = []
+    action = step.get("uses")
+    if isinstance(action, str) and not action.startswith("./"):
+        if _PINNED_ACTION_PATTERN.fullmatch(action) is None:
+            violations.append(f"{job_name}[{index}]: mutable action {action}")
+    command = step.get("run")
+    if not isinstance(command, str):
+        return violations
+    if _UNTRUSTED_SHELL_CONTEXT_PATTERN.search(command):
+        violations.append(f"{job_name}[{index}]: untrusted context interpolated in shell")
+    if _NPM_CI_PATTERN.search(command) and "--ignore-scripts" not in command:
+        violations.append(f"{job_name}[{index}]: npm ci executes lifecycle scripts")
+    return violations
+
+
+def _hardened_job_violations(job_name: str, raw_job: dict[str, object]) -> list[str]:
+    """List permission, reusable-workflow, and step-hardening violations for one job."""
+    violations: list[str] = []
+    permissions = raw_job.get("permissions")
+    if not isinstance(permissions, dict) or not permissions:
+        violations.append(f"{job_name}: missing job-level permissions")
+    else:
+        for scope in sorted(_FORBIDDEN_WRITE_PERMISSIONS):
+            if permissions.get(scope) == "write":
+                violations.append(f"{job_name}: forbidden {scope}: write permission")
+    if "uses" in raw_job:
+        violations.append(f"{job_name}: job-level reusable workflow uses is forbidden")
+    steps = raw_job.get("steps", [])
+    assert isinstance(steps, list)
+    for index, raw_step in enumerate(steps):
+        assert isinstance(raw_step, dict)
+        violations.extend(
+            _hardened_step_violations(job_name, index, cast(dict[str, object], raw_step))
+        )
+    return violations
+
+
+def _hardened_workflow_violations(workflow_text: str) -> list[str]:
+    """Decode one workflow and list every execution-hardening or permission violation."""
+    document: object = _load_unique_yaml(workflow_text)
+    assert isinstance(document, dict)
+    violations: list[str] = []
+    if "permissions" in document:
+        violations.append("workflow-level permissions are forbidden")
+    jobs = document.get("jobs")
+    assert isinstance(jobs, dict)
+    for job_name, raw_job in jobs.items():
+        assert isinstance(job_name, str)
+        assert isinstance(raw_job, dict)
+        violations.extend(_hardened_job_violations(job_name, cast(dict[str, object], raw_job)))
+    return violations
+
+
 @pytest.mark.parametrize("relative_path", _ALL_WORKFLOWS)
 def test_full_scope_workflows_use_hardened_execution(relative_path: Path) -> None:
     """Keep workflow findings out of every full-source Sonar project.
 
-    Given: A tracked workflow analyzed by one of the Sonar projects,
-    When: Its jobs, actions, and shell commands are inspected,
-    Then: Permissions are job-local, actions are immutable, and untrusted values use env.
+    Given: A tracked file inside one of the Sonar projects' workflow directories,
+    When: Its extension, jobs, permissions, actions, and shell commands are inspected,
+    Then: It is YAML, permissions are job-local without check/status writes, reusable
+        workflows are absent, actions are immutable, and untrusted values use env.
     """
+    assert relative_path.suffix.casefold() in {
+        ".yml",
+        ".yaml",
+    }, f"unexpected non-YAML file in workflow directory: {relative_path}"
     workflow_path = _REPO_ROOT / relative_path
-    document: object = _load_unique_yaml(workflow_path.read_text(encoding="utf-8"))
-    assert isinstance(document, dict)
-    assert "permissions" not in document
-    jobs = document.get("jobs")
-    assert isinstance(jobs, dict)
-    violations: list[str] = []
-    for job_name, raw_job in jobs.items():
-        assert isinstance(job_name, str)
-        assert isinstance(raw_job, dict)
-        permissions = raw_job.get("permissions")
-        if not isinstance(permissions, dict) or not permissions:
-            violations.append(f"{job_name}: missing job-level permissions")
-        steps = raw_job.get("steps", [])
-        assert isinstance(steps, list)
-        for index, raw_step in enumerate(steps):
-            assert isinstance(raw_step, dict)
-            step = cast(dict[str, object], raw_step)
-            action = step.get("uses")
-            if isinstance(action, str) and not action.startswith("./"):
-                if _PINNED_ACTION_PATTERN.fullmatch(action) is None:
-                    violations.append(f"{job_name}[{index}]: mutable action {action}")
-            command = step.get("run")
-            if not isinstance(command, str):
-                continue
-            if _UNTRUSTED_SHELL_CONTEXT_PATTERN.search(command):
-                violations.append(f"{job_name}[{index}]: untrusted context interpolated in shell")
-            if _NPM_CI_PATTERN.search(command) and "--ignore-scripts" not in command:
-                violations.append(f"{job_name}[{index}]: npm ci executes lifecycle scripts")
-    assert violations == []
+    assert _hardened_workflow_violations(workflow_path.read_text(encoding="utf-8")) == []
 
 
-def test_unique_yaml_loader_rejects_duplicate_and_merge_keys() -> None:
-    """Refuse duplicate YAML keys and ``<<`` merges that could override workflow guards.
+def test_unique_yaml_loader_rejects_duplicate_merge_and_non_string_keys() -> None:
+    """Refuse duplicate, merge, and non-string YAML keys including YAML 1.1 bool traps.
 
-    Given: A workflow snippet containing a duplicate mapping key or a ``<<`` merge key,
-    When: ``_load_unique_yaml`` decodes the YAML document,
-    Then: It raises ``ValueError`` instead of silently keeping the later key.
+    Given: Workflow snippets with duplicate keys, ``on`` plus ``"on"``, ``<<`` merges,
+        or YAML 1.1 boolean / integer keys such as ``True:`` or ``1:``,
+    When: ``_load_unique_yaml`` decodes each snippet,
+    Then: It raises ``ValueError`` instead of silently overriding or diverging from YAML 1.2.
     """
     with pytest.raises(ValueError, match="duplicate or merge YAML key"):
         _load_unique_yaml("jobs:\n  scan:\n    if: false\n    if: true\n")
     with pytest.raises(ValueError, match="duplicate or merge YAML key"):
         _load_unique_yaml(
+            'on:\n  push:\n    branches: [master]\n"on":\n  pull_request:\n    branches: [master]\n'
+        )
+    with pytest.raises(ValueError, match="duplicate or merge YAML key"):
+        _load_unique_yaml(
             "base: &b\n  if: false\njobs:\n  scan:\n    <<: *b\n    runs-on: ubuntu-latest\n"
         )
+    with pytest.raises(ValueError, match="non-string YAML mapping key"):
+        _load_unique_yaml("True:\n  push:\n    branches: [master]\n")
+    with pytest.raises(ValueError, match="non-string YAML mapping key"):
+        _load_unique_yaml("1: value\n")
 
 
-def test_non_scan_job_id_cannot_spoof_sonarcloud_check_name() -> None:
-    """Refuse a non-scanner workflow whose job id itself equals ``SonarCloud scan``.
+def test_scan_contract_rejects_yaml11_yes_trigger_key() -> None:
+    """Refuse a YAML 1.1 ``yes:`` key masquerading as the workflow ``on:`` trigger.
 
-    Given: A non-scanner workflow defining a job id ``SonarCloud scan`` without a ``name`` field,
+    Given: The frontend scan workflow with ``on:`` replaced by ``yes:``,
     When: ``_scan_contract_violations`` evaluates the decoded workflow,
-    Then: The check-name spoofing violation is reported.
+    Then: The missing ``on`` trigger is reported instead of matching YAML 1.1 ``True``.
     """
-    spoofed = (
-        "name: spoof\non:\n  pull_request:\n    branches: [master]\n"
-        "jobs:\n  SonarCloud scan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
-    )
-    assert _scan_contract_violations(Path("frontend/.github/workflows/gitleaks.yml"), spoofed) == [
-        "SonarCloud scan: non-scan job id must not reuse the SonarCloud scan check name"
+    original = (_REPO_ROOT / _FRONTEND_SCAN_WORKFLOW).read_text(encoding="utf-8")
+    mutated = original.replace("\non:\n", "\nyes:\n", 1)
+    assert mutated != original
+    assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) == [
+        "scan: scan workflow triggers differ from the pinned contract"
     ]
+
+
+@pytest.mark.parametrize(
+    ("mutated_job", "expected_fragment"),
+    [
+        pytest.param(
+            "  spoof:\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "    uses: evil/repo/.github/workflows/y.yml@main\n",
+            "reusable workflow",
+            id="remote-reusable-workflow-job",
+        ),
+        pytest.param(
+            "  spoof:\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "    uses: ./.github/workflows/local.yml\n",
+            "reusable workflow",
+            id="local-reusable-workflow-job",
+        ),
+        pytest.param(
+            "  spoof:\n"
+            "    permissions:\n"
+            "      checks: write\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo ok\n",
+            "forbidden checks: write permission",
+            id="checks-write-permission",
+        ),
+        pytest.param(
+            "  spoof:\n"
+            "    permissions:\n"
+            "      statuses: write\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo ok\n",
+            "forbidden statuses: write permission",
+            id="statuses-write-permission",
+        ),
+        pytest.param(
+            "  spoof:\n"
+            "    permissions: write-all\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo ok\n",
+            "missing job-level permissions",
+            id="write-all-permission-scalar",
+        ),
+    ],
+)
+def test_hardened_workflow_rejects_reusable_jobs_and_check_status_writes(
+    mutated_job: str,
+    expected_fragment: str,
+) -> None:
+    """Refuse job-level reusable workflows and ``checks``/``statuses`` write permissions.
+
+    Given: A workflow containing a job-level ``uses`` call or check/status write permission,
+    When: ``_hardened_workflow_violations`` inspects the decoded workflow,
+    Then: The corresponding violation is reported.
+    """
+    workflow = f"name: spoof\non:\n  pull_request:\n    branches: [master]\njobs:\n{mutated_job}"
+    violations = _hardened_workflow_violations(workflow)
+    assert any(expected_fragment in item for item in violations), violations
+
+
+@pytest.mark.parametrize(
+    "job_block",
+    [
+        pytest.param(
+            "  SonarCloud scan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            id="job-id-exact",
+        ),
+        pytest.param(
+            "  spoof:\n    name: 'SonarCloud scan '\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: echo ok\n",
+            id="trailing-space-name",
+        ),
+        pytest.param(
+            "  spoof:\n    name: sonarcloud scan\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: echo ok\n",
+            id="lowercase-name",
+        ),
+        pytest.param(
+            "  spoof:\n    name: !!binary U29uYXJDbG91ZCBzY2Fu\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: echo ok\n",
+            id="binary-tagged-name",
+        ),
+        pytest.param(
+            "  spoof:\n    uses: evil/repo/.github/workflows/y.yml@main\n",
+            id="reusable-workflow-in-non-scan",
+        ),
+    ],
+)
+def test_non_scan_jobs_cannot_spoof_sonarcloud_check_or_call_reusable_workflows(
+    job_block: str,
+) -> None:
+    """Refuse spoofed job ids, near-miss/binary names, and reusable-workflow jobs.
+
+    Given: A non-scanner workflow attempting check-name spoofing or a job-level ``uses``,
+    When: ``_scan_contract_violations`` evaluates the decoded workflow,
+    Then: At least one contract violation is reported.
+    """
+    spoofed = f"name: spoof\non:\n  pull_request:\n    branches: [master]\njobs:\n{job_block}"
+    assert _scan_contract_violations(Path("frontend/.github/workflows/gitleaks.yml"), spoofed) != []
