@@ -740,9 +740,18 @@ async def test_trading_loop_supervises_order_resolution_sweep(
     """
     coord = coordinator(monkeypatch, repository)
     supervised: list[asyncio.Task[None]] = []
+    sweeps: list[asyncio.Task[None]] = []
+    create_sweep = coord._create_order_resolution_task
 
     async def idle() -> None:
         """Do nothing."""
+
+    def capture_sweep() -> asyncio.Task[None]:
+        """Capture the real order-resolution task for the supervision assertion."""
+        sweep = create_sweep()
+        assert sweep is not None
+        sweeps.append(sweep)
+        return sweep
 
     async def supervise(workers: list[asyncio.Task[None]]) -> None:
         """Record the workers and stop them."""
@@ -755,10 +764,12 @@ async def test_trading_loop_supervises_order_resolution_sweep(
         monkeypatch.setattr(coord, name, idle)
     coord.outbox = None
     monkeypatch.setattr(coord, "_create_guard_scanner_task", lambda: None)
+    monkeypatch.setattr(coord, "_create_order_resolution_task", capture_sweep)
     monkeypatch.setattr(coord, "_create_reconciliation_tasks", lambda: [])
     monkeypatch.setattr(trader_module, "supervise_workers", supervise)
     await coord._run_trading_loop()
-    assert len(supervised) == 4
+    assert len(sweeps) == 1
+    assert sweeps[0] in supervised
 
 
 @pytest.mark.parametrize(
