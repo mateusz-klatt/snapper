@@ -1,22 +1,56 @@
 """Tests for the GitHub Actions refresh script."""
 
 import subprocess
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
+from typing import Final
 from unittest.mock import patch
 
 import pytest
 
+from scripts.refresh_github_actions import USES_RE
 from scripts.refresh_github_actions import _gh_api
+from scripts.refresh_github_actions import _is_newer
 from scripts.refresh_github_actions import compute_new_tag_ref
 from scripts.refresh_github_actions import ensure_gh_authenticated
 from scripts.refresh_github_actions import find_workflow_files
 from scripts.refresh_github_actions import latest_release_tag
 from scripts.refresh_github_actions import main
+from scripts.refresh_github_actions import mature_release_tag
+from scripts.refresh_github_actions import newest_mature_tag
+from scripts.refresh_github_actions import pinned_version
 from scripts.refresh_github_actions import process_line
 from scripts.refresh_github_actions import refresh_github_actions
 from scripts.refresh_github_actions import refresh_workflow_file
 from scripts.refresh_github_actions import resolve_tag_to_sha
+from scripts.refresh_github_actions import sha_replacement
 from scripts.refresh_github_actions import update_trailer_for_sha
+from scripts.refresh_github_actions import version_key
+from scripts.release_age import MIN_RELEASE_AGE_DAYS
+from snapper.core.json_types import JsonValue
+
+_NOW: Final = datetime(2026, 12, 15, 21, 0, tzinfo=UTC)
+_CUTOFF: Final = _NOW - timedelta(days=MIN_RELEASE_AGE_DAYS)
+
+
+def _release(
+    tag: str, age_days: float, *, draft: bool = False, prerelease: bool = False
+) -> JsonValue:
+    """Build one GitHub releases-list entry.
+
+    Args:
+        tag: The release tag.
+        age_days: Days between publication and the fixed test clock.
+        draft: Whether the release is a draft.
+        prerelease: Whether the release is a prerelease.
+
+    Returns:
+        A releases-list entry as the GitHub API returns it.
+    """
+    published = (_NOW - timedelta(days=age_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"tag_name": tag, "published_at": published, "draft": draft, "prerelease": prerelease}
 
 
 class TestEnsureGhAuthenticated:
@@ -77,23 +111,25 @@ class TestEnsureGhAuthenticated:
 class TestLatestReleaseTag:
     """Test suite for latest_release_tag."""
 
-    def test_returns_tag_on_success(self) -> None:
-        """Verify latest_release_tag returns ``tag_name`` from a successful API response.
+    def test_returns_the_newest_release_old_enough(self) -> None:
+        """Verify latest_release_tag skips a release published inside the window.
 
-        Given: gh api returns a JSON object with tag_name,
+        Given: gh api lists a release published hours ago and one published a week ago,
         When: latest_release_tag is called,
-        Then: The tag string is returned.
+        Then: The week-old tag is returned, and the releases list is requested.
         """
-        with patch(
-            "scripts.refresh_github_actions._gh_api",
-            return_value={"tag_name": "v6.0.3", "name": "v6.0.3"},
+        releases = [_release("v6.0.4", 0.2), _release("v6.0.3", 7)]
+        with (
+            patch("scripts.refresh_github_actions._gh_api", return_value=releases) as api,
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
         ):
             assert latest_release_tag("actions", "checkout") == "v6.0.3"
+        api.assert_called_once_with("repos/actions/checkout/releases?per_page=30&page=1")
 
     def test_returns_none_on_api_failure(self) -> None:
         """Verify latest_release_tag returns None when the API call fails.
 
-        Given: gh api raises CalledProcessError (e.g. 404 for a missing release),
+        Given: gh api raises CalledProcessError (e.g. 404 for a missing repo),
         When: latest_release_tag is called,
         Then: None is returned.
         """
@@ -103,45 +139,207 @@ class TestLatestReleaseTag:
         ):
             assert latest_release_tag("actions", "checkout") is None
 
-    def test_returns_none_when_response_is_not_object(self) -> None:
-        """Verify latest_release_tag returns None when API returns a non-object payload.
+    def test_returns_none_when_response_is_not_a_list(self) -> None:
+        """Verify latest_release_tag returns None when the API returns a non-list payload.
 
-        Given: gh api returns a JSON array,
+        Given: gh api returns a JSON object instead of the releases list,
         When: latest_release_tag is called,
         Then: None is returned.
         """
-        with patch("scripts.refresh_github_actions._gh_api", return_value=[]):
+        with patch("scripts.refresh_github_actions._gh_api", return_value={"tag_name": "v6.0.3"}):
             assert latest_release_tag("actions", "checkout") is None
 
-    def test_returns_none_when_tag_name_missing(self) -> None:
-        """Verify latest_release_tag returns None when tag_name is absent.
 
-        Given: gh api returns a JSON object without tag_name,
-        When: latest_release_tag is called,
+class TestMatureReleaseTag:
+    """Test suite for deciding whether one release may be adopted."""
+
+    def test_final_release_older_than_the_window_is_eligible(self) -> None:
+        """Verify a published final release older than the window yields its tag.
+
+        Given: A non-draft, non-prerelease release published a week ago,
+        When: mature_release_tag is called,
+        Then: Its tag is returned.
+        """
+        assert mature_release_tag(_release("v6.0.3", 7), _CUTOFF) == "v6.0.3"
+
+    @pytest.mark.parametrize(
+        "release",
+        [
+            pytest.param(_release("v6.0.4", 0.5), id="too_young"),
+            pytest.param(_release("v6.0.4", 7, draft=True), id="draft"),
+            pytest.param(_release("v7.0.0-rc.1", 7, prerelease=True), id="prerelease"),
+            pytest.param(
+                {"tag_name": "v6.0.4", "published_at": None, "draft": False, "prerelease": False},
+                id="unpublished",
+            ),
+            pytest.param(
+                {
+                    "tag_name": "",
+                    "published_at": "2026-12-01T00:00:00Z",
+                    "draft": False,
+                    "prerelease": False,
+                },
+                id="empty_tag",
+            ),
+            pytest.param(
+                {
+                    "tag_name": 6,
+                    "published_at": "2026-12-01T00:00:00Z",
+                    "draft": False,
+                    "prerelease": False,
+                },
+                id="tag_not_string",
+            ),
+            pytest.param(
+                {"tag_name": "v6", "published_at": "soon", "draft": False, "prerelease": False},
+                id="bad_timestamp",
+            ),
+            pytest.param(
+                {"tag_name": "v6", "published_at": "2026-12-01T00:00:00Z"}, id="flags_missing"
+            ),
+            pytest.param("not-a-release", id="not_an_object"),
+        ],
+    )
+    def test_ineligible_releases_yield_none(self, release: JsonValue) -> None:
+        """Verify young, draft, prerelease and malformed releases are never adopted.
+
+        Given: A release that is too young, unfinished or malformed,
+        When: mature_release_tag is called,
         Then: None is returned.
         """
-        with patch("scripts.refresh_github_actions._gh_api", return_value={"name": "release"}):
-            assert latest_release_tag("actions", "checkout") is None
+        assert mature_release_tag(release, _CUTOFF) is None
 
-    def test_returns_none_when_tag_name_is_empty(self) -> None:
-        """Verify latest_release_tag returns None for an empty tag_name string.
 
-        Given: gh api returns a JSON object with an empty tag_name,
-        When: latest_release_tag is called,
+class TestNewestMatureTag:
+    """Test suite for choosing among eligible releases."""
+
+    def test_falls_back_past_a_young_latest_release(self) -> None:
+        """Verify a young latest release falls back to the newest mature one, never freezing.
+
+        Given: v6.1.0 published hours ago and v6.0.5 and v6.0.2 published earlier,
+        When: newest_mature_tag is called,
+        Then: v6.0.5 is chosen.
+        """
+        releases = [_release("v6.1.0", 0.1), _release("v6.0.5", 4), _release("v6.0.2", 30)]
+        assert newest_mature_tag(releases, _CUTOFF) == "v6.0.5"
+
+    def test_highest_version_beats_a_later_backport(self) -> None:
+        """Verify a backport published later does not displace the newest line.
+
+        Given: A v5.0.9 backport published after v6.0.1,
+        When: newest_mature_tag is called,
+        Then: v6.0.1 is chosen.
+        """
+        releases = [_release("v5.0.9", 3), _release("v6.0.1", 10)]
+        assert newest_mature_tag(releases, _CUTOFF) == "v6.0.1"
+
+    def test_unversioned_tags_fall_back_to_list_order(self) -> None:
+        """Verify that without version-shaped tags the most recent eligible release wins.
+
+        Given: Two eligible releases with date-style tags,
+        When: newest_mature_tag is called,
+        Then: The first one in GitHub's newest-first order is chosen.
+        """
+        releases = [_release("release-2026-12", 3), _release("release-2026-11", 30)]
+        assert newest_mature_tag(releases, _CUTOFF) == "release-2026-12"
+
+    def test_no_eligible_release_yields_none(self) -> None:
+        """Verify None when every release is inside the window.
+
+        Given: Only releases published within the window,
+        When: newest_mature_tag is called,
         Then: None is returned.
         """
-        with patch("scripts.refresh_github_actions._gh_api", return_value={"tag_name": ""}):
-            assert latest_release_tag("actions", "checkout") is None
+        assert newest_mature_tag([_release("v6.0.4", 0.5)], _CUTOFF) is None
 
-    def test_returns_none_when_tag_name_wrong_type(self) -> None:
-        """Verify latest_release_tag rejects non-string tag_name values.
 
-        Given: gh api returns tag_name as a non-string,
-        When: latest_release_tag is called,
-        Then: None is returned.
+class TestVersionKey:
+    """Test suite for reading version-shaped tags."""
+
+    def test_reads_tags_with_and_without_prefix(self) -> None:
+        """Verify ``v6.0.2`` and ``6.0.2`` read the same, and other tags do not parse.
+
+        Given: Version-shaped and other tags,
+        When: version_key is called,
+        Then: Release tuples are returned only for version-shaped tags.
         """
-        with patch("scripts.refresh_github_actions._gh_api", return_value={"tag_name": 6}):
-            assert latest_release_tag("actions", "checkout") is None
+        assert version_key("v6.0.2") == (6, 0, 2)
+        assert version_key("6.0.2") == (6, 0, 2)
+        assert version_key("release-2026-01") is None
+
+
+class TestPinnedVersion:
+    """Test suite for reading the version a SHA pin's comment records."""
+
+    def test_reads_the_first_token_after_the_hash(self) -> None:
+        """Verify the recorded version is the first token of the comment.
+
+        Given: Trailers with a version comment, an empty comment and no comment,
+        When: pinned_version is called,
+        Then: Only the commented version is returned.
+        """
+        assert pinned_version(" # v6.0.2 pinned") == "v6.0.2"
+        assert pinned_version(" # pin 6.1.0") == "6.1.0"
+        assert pinned_version(" # v6") is None
+        assert pinned_version(" #") is None
+        assert pinned_version("") is None
+
+
+class TestShaReplacement:
+    """Test suite for the never-backwards rule on SHA pins."""
+
+    def test_never_moves_a_sha_pin_to_an_older_version(self) -> None:
+        """Verify a SHA pin recording a newer version than the chosen tag stays.
+
+        Given: A pin recording v6.0.4, adopted by hand inside the window, and a
+            chosen mature tag v6.0.3,
+        When: sha_replacement is called,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.4")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v6.0.3") is None
+        resolve.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "trailer",
+        [
+            pytest.param("", id="no_comment"),
+            pytest.param(" # v7", id="major_only"),
+            pytest.param(" # v7.0", id="minor_only"),
+            pytest.param(" # pinned by hand", id="no_version"),
+        ],
+    )
+    def test_leaves_a_sha_pin_without_a_full_version_comment(
+        self, trailer: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Verify a SHA pin whose comment does not name its exact version stays.
+
+        Given: A SHA pin whose comment is missing, major-only, minor-only or
+            names no version, so a mature v7.0.0 could be older than the pin,
+        When: sha_replacement is called,
+        Then: None is returned, the tag is never resolved, and the pin is named.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40}{trailer}")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v7.0.0") is None
+        resolve.assert_not_called()
+        assert "no full version comment" in capsys.readouterr().out
+
+    def test_reads_a_version_that_is_not_the_first_token(self) -> None:
+        """Verify ``# pin v6.1.0`` protects the pin from a downgrade to v6.0.2.
+
+        Given: A SHA pin whose comment names v6.1.0 after other text,
+        When: sha_replacement is called with the older v6.0.2,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # pin v6.1.0")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v6.0.2") is None
+        resolve.assert_not_called()
 
 
 class TestResolveTagToSha:
@@ -291,6 +489,18 @@ class TestComputeNewTagRef:
         """Verify compute_new_tag_ref returns the latest tag for full-version pins."""
         assert compute_new_tag_ref("v6.0.2", "v6.0.5") == "v6.0.5"
 
+    def test_unversioned_latest_tag_never_replaces_a_full_tag(self) -> None:
+        """Verify a tag that cannot be ordered never replaces an exact version pin."""
+        assert compute_new_tag_ref("v6.0.2", "release-2026-01") is None
+
+    def test_never_moves_a_full_tag_backwards(self) -> None:
+        """Verify a full-version pin newer than the chosen tag is kept."""
+        assert compute_new_tag_ref("v6.0.5", "v6.0.2") is None
+
+    def test_never_moves_a_major_tag_backwards(self) -> None:
+        """Verify a major-only pin newer than the chosen tag's major is kept."""
+        assert compute_new_tag_ref("v7", "v6.9.0") is None
+
     def test_returns_none_when_full_tag_already_latest(self) -> None:
         """Verify compute_new_tag_ref returns None when full tag already matches latest."""
         assert compute_new_tag_ref("v6.0.5", "v6.0.5") is None
@@ -364,7 +574,10 @@ class TestProcessLine:
     def test_bumps_major_only_tag_when_new_major_available(self) -> None:
         """Verify process_line bumps a major-only tag when a newer major is released."""
         line = "      uses: actions/checkout@v6\n"
-        with patch("scripts.refresh_github_actions.latest_release_tag", return_value="v7.1.0"):
+        with (
+            patch("scripts.refresh_github_actions.latest_release_tag", return_value="v7.1.0"),
+            patch("scripts.refresh_github_actions.resolve_tag_to_sha", return_value="e" * 40),
+        ):
             new_line, changed = process_line(line)
 
         assert changed is True
@@ -577,3 +790,304 @@ class TestMain:
             assert main() == 0
 
             mock_refresh.assert_called_once_with()
+
+
+class TestReleaseAgeRoundTwo:
+    """Cover the r2 findings on floating majors and release paging."""
+
+    def test_major_alias_skips_a_major_whose_newest_release_is_young(self) -> None:
+        """Verify ``@v6`` does not move to ``@v7`` while v7 points at a young release.
+
+        Given: v7.0.1 published hours ago, a mature v7.0.0, and a mature v6.5.0,
+        When: latest_release_tag is asked for a whole-major candidate,
+        Then: v6.5.0 is returned, because the floating v7 tag would resolve
+            to the young v7.0.1.
+        """
+        releases = [_release("v7.0.1", 0.2), _release("v7.0.0", 5), _release("v6.5.0", 9)]
+        with (
+            patch("scripts.refresh_github_actions._gh_api", return_value=releases),
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
+        ):
+            assert latest_release_tag("actions", "checkout", whole_major=True) == "v6.5.0"
+            assert latest_release_tag("actions", "checkout") == "v7.0.0"
+
+    def test_major_pins_ask_for_a_whole_major(self) -> None:
+        """Verify process_line asks for a whole-major candidate only for ``@vN`` pins.
+
+        Given: A major-only pin and a full-version pin,
+        When: process_line looks up their candidates,
+        Then: Only the major-only pin asks for a whole major.
+        """
+        with patch(
+            "scripts.refresh_github_actions.latest_release_tag", return_value=None
+        ) as lookup:
+            process_line("      uses: actions/checkout@v6\n")
+            process_line("      uses: actions/checkout@v6.0.2\n")
+        assert [recorded.kwargs for recorded in lookup.call_args_list] == [
+            {"whole_major": True},
+            {"whole_major": False},
+        ]
+
+    def test_reads_a_later_page_when_the_first_is_all_young(self) -> None:
+        """Verify a full page of young releases does not hide an older mature one.
+
+        Given: A first page of 30 young releases and a second page with a mature one,
+        When: latest_release_tag is called,
+        Then: The mature tag from the second page is returned.
+        """
+        first = [_release(f"v6.1.{index}", 0.5) for index in range(30, 0, -1)]
+        second = [_release("v6.0.9", 20)]
+        with (
+            patch("scripts.refresh_github_actions._gh_api", side_effect=[first, second]) as api,
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
+        ):
+            assert latest_release_tag("actions", "checkout") == "v6.0.9"
+        assert api.call_args.args[0] == "repos/actions/checkout/releases?per_page=30&page=2"
+
+    def test_stops_after_the_last_page(self) -> None:
+        """Verify paging stops at a short page and at the page limit.
+
+        Given: A short page of young releases, and separately three full young pages,
+        When: latest_release_tag is called,
+        Then: None is returned after one and three requests respectively.
+        """
+        young_page = [_release(f"v6.1.{index}", 0.5) for index in range(30, 0, -1)]
+        with (
+            patch("scripts.refresh_github_actions._gh_api", return_value=young_page[:3]) as short,
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
+        ):
+            assert latest_release_tag("actions", "checkout") is None
+        assert short.call_count == 1
+        with (
+            patch("scripts.refresh_github_actions._gh_api", return_value=young_page) as full,
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
+        ):
+            assert latest_release_tag("actions", "checkout") is None
+        assert full.call_count == 3
+
+    def test_a_failed_later_page_keeps_what_was_read(self) -> None:
+        """Verify a failing second page ends paging without discarding the first.
+
+        Given: A full young first page and a second page that fails,
+        When: latest_release_tag is called,
+        Then: None is returned without raising.
+        """
+        young_page = [_release(f"v6.1.{index}", 0.5) for index in range(30, 0, -1)]
+        with (
+            patch(
+                "scripts.refresh_github_actions._gh_api",
+                side_effect=[young_page, subprocess.CalledProcessError(1, ["gh"])],
+            ),
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
+        ):
+            assert latest_release_tag("actions", "checkout") is None
+
+    def test_whole_major_ignores_unversioned_and_unfinished_releases(self) -> None:
+        """Verify drafts, prereleases and odd tags never decide a major's age.
+
+        Given: A young draft v7.1.0, a young prerelease v7.2.0-rc.1, an odd young
+            tag, a non-object entry, and a mature v7.0.0,
+        When: newest_mature_tag picks a whole-major candidate,
+        Then: v7.0.0 is returned.
+        """
+        releases: list[JsonValue] = [
+            _release("v7.1.0", 0.1, draft=True),
+            _release("v7.2.0-rc.1", 0.1, prerelease=True),
+            _release("nightly", 0.1),
+            {"tag_name": 7, "draft": False, "prerelease": False},
+            "not-a-release",
+            _release("v7.0.0", 6),
+            _release("v6.9.0", 3),
+        ]
+        assert newest_mature_tag(releases, _CUTOFF, whole_major=True) == "v7.0.0"
+
+
+class TestRoundThreeFindings:
+    """Cover the r3 findings: verify the floating major's commit and order exact versions."""
+
+    def test_major_alias_must_point_at_the_chosen_release(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Verify ``@v6`` moves to ``@v7`` only when ``v7`` is the chosen mature release's commit.
+
+        Given: The mature candidate v7.0.0, while the floating v7 tag points elsewhere,
+        When: process_line is called for a ``@v6`` pin,
+        Then: The pin stays and the mismatch is printed.
+        """
+        line = "      uses: actions/checkout@v6\n"
+        shas = {"v7": "c" * 40, "v7.0.0": "d" * 40}
+        with (
+            patch("scripts.refresh_github_actions.latest_release_tag", return_value="v7.0.0"),
+            patch(
+                "scripts.refresh_github_actions.resolve_tag_to_sha",
+                side_effect=lambda owner, repo, tag: shas[tag],
+            ),
+        ):
+            assert process_line(line) == (line, False)
+        assert "v7 does not point at v7.0.0" in capsys.readouterr().out
+
+    def test_major_alias_that_matches_is_adopted(self) -> None:
+        """Verify ``@v6`` moves to ``@v7`` when ``v7`` and v7.0.0 are the same commit.
+
+        Given: The floating v7 tag and v7.0.0 resolve to one commit,
+        When: process_line is called for a ``@v6`` pin,
+        Then: The pin becomes ``@v7``.
+        """
+        with (
+            patch("scripts.refresh_github_actions.latest_release_tag", return_value="v7.0.0"),
+            patch("scripts.refresh_github_actions.resolve_tag_to_sha", return_value="d" * 40),
+        ):
+            assert process_line("      uses: actions/checkout@v6\n") == (
+                "      uses: actions/checkout@v7\n",
+                True,
+            )
+
+    def test_unresolvable_major_alias_is_not_adopted(self) -> None:
+        """Verify an alias that cannot be resolved is never adopted.
+
+        Given: The floating v7 tag cannot be resolved,
+        When: process_line is called for a ``@v6`` pin,
+        Then: The pin stays.
+        """
+        line = "      uses: actions/checkout@v6\n"
+        with (
+            patch("scripts.refresh_github_actions.latest_release_tag", return_value="v7.0.0"),
+            patch("scripts.refresh_github_actions.resolve_tag_to_sha", return_value=None),
+        ):
+            assert process_line(line) == (line, False)
+
+    def test_sha_pin_never_moves_to_an_unversioned_tag(self) -> None:
+        """Verify a SHA pin recording v7.0.1 never moves to a mature ``nightly``.
+
+        Given: A SHA pin commented v7.0.1 and ``nightly`` as the only candidate,
+        When: sha_replacement is called,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v7.0.1")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "nightly") is None
+        resolve.assert_not_called()
+
+
+class TestGeminiRoundTwoFindings:
+    """Cover Gemini's r2 findings: the whole-major fallback and the trailer rewrite."""
+
+    def test_whole_major_never_falls_back_to_a_filtered_out_tag(self) -> None:
+        """Verify a page holding only a young major yields no whole-major candidate.
+
+        Given: v7.0.1 published hours ago and a mature v7.0.0, and nothing else,
+        When: newest_mature_tag picks a whole-major candidate,
+        Then: None is returned, not v7.0.0.
+        """
+        releases = [_release("v7.0.1", 0.1), _release("v7.0.0", 30)]
+        assert newest_mature_tag(releases, _CUTOFF, whole_major=True) is None
+
+    def test_whole_major_reads_on_to_the_next_page(self) -> None:
+        """Verify paging continues past a page whose only mature tags are in a young major.
+
+        Given: A full first page of v7 releases led by a young v7.0.30, and v6.5.0 on page 2,
+        When: latest_release_tag asks for a whole-major candidate,
+        Then: v6.5.0 is returned.
+        """
+        first = [_release("v7.0.30", 0.1)] + [
+            _release(f"v7.0.{index}", 30) for index in range(29, 0, -1)
+        ]
+        with (
+            patch(
+                "scripts.refresh_github_actions._gh_api",
+                side_effect=[first, [_release("v6.5.0", 60)]],
+            ),
+            patch("scripts.refresh_github_actions.release_cutoff", return_value=_CUTOFF),
+        ):
+            assert latest_release_tag("actions", "checkout", whole_major=True) == "v6.5.0"
+
+    def test_unversioned_fallback_skips_versioned_tags(self) -> None:
+        """Verify the unversioned fallback never returns a versioned tag it filtered out.
+
+        Given: A young major's mature v7.0.0 and a mature ``nightly``,
+        When: newest_mature_tag picks a whole-major candidate,
+        Then: ``nightly`` is returned.
+        """
+        releases = [_release("v7.0.1", 0.1), _release("v7.0.0", 30), _release("nightly", 5)]
+        assert newest_mature_tag(releases, _CUTOFF, whole_major=True) == "nightly"
+
+    def test_trailer_rewrites_the_matched_version_token(self) -> None:
+        """Verify ``# pin v6.1.0`` becomes ``# pin v6.2.0``, keeping the other words.
+
+        Given: Comments whose version is not the first word,
+        When: update_trailer_for_sha records v6.2.0,
+        Then: Only the version token changes.
+        """
+        assert update_trailer_for_sha(" # pin v6.1.0", "v6.2.0") == " # pin v6.2.0"
+        assert update_trailer_for_sha("  # v6.1.0 (stable)", "v6.2.0") == "  # v6.2.0 (stable)"
+
+    def test_unorderable_tags_are_never_older(self) -> None:
+        """Verify ``_is_newer`` reports False when either tag cannot be ordered."""
+        assert _is_newer("nightly", "v1.0.0") is False
+        assert _is_newer("v1.0.0", "nightly") is False
+
+
+class TestRoundFourFindings:
+    """Cover the r4 finding: exact pins need a strictly higher full-version successor."""
+
+    def test_sha_pin_keeps_its_commit_when_the_same_version_tag_moves(self) -> None:
+        """Verify a SHA pin is never repointed to a moved tag of the same version.
+
+        Given: A SHA pin commented v6.0.3 and a candidate tag v6.0.3 the vendor moved,
+        When: sha_replacement is called,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.3")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v6.0.3") is None
+            assert sha_replacement(match, "6.0.3.0") is None
+        resolve.assert_not_called()
+
+    def test_sha_pin_moves_to_a_higher_full_version(self) -> None:
+        """Verify a SHA pin follows a strictly higher full version.
+
+        Given: A SHA pin commented v6.0.3 and a candidate v6.0.4,
+        When: sha_replacement is called,
+        Then: The new SHA and comment are returned.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.3")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha", return_value="b" * 40):
+            assert sha_replacement(match, "v6.0.4") == ("b" * 40, " # v6.0.4")
+
+    def test_sha_pin_never_moves_to_a_major_only_tag(self) -> None:
+        """Verify a SHA pin never follows a floating major, even a higher one.
+
+        Given: A SHA pin commented v6.0.3 and a candidate v7,
+        When: sha_replacement is called,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.3")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v7") is None
+        resolve.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("current", "candidate", "expected"),
+        [
+            pytest.param("v6.0", "v6.0.0", None, id="equal_numeric_alias"),
+            pytest.param("v6.0.2", "6.0.2", None, id="equal_without_prefix"),
+            pytest.param("v6.0.2", "v7", None, id="higher_major_only"),
+            pytest.param("v6.0.2", "v6.1", None, id="higher_minor_only"),
+            pytest.param("v6.0.2", "v6.0.3", "v6.0.3", id="higher_full"),
+            pytest.param("v6", "v6.0.0", None, id="major_pin_same_major"),
+        ],
+    )
+    def test_full_tags_need_a_strictly_higher_full_version(
+        self, current: str, candidate: str, expected: str | None
+    ) -> None:
+        """Verify a full tag pin moves only to a strictly higher full version.
+
+        Given: A tag pin and a candidate that is equal, major-only, minor-only or higher,
+        When: compute_new_tag_ref is called,
+        Then: Only the strictly higher full version is adopted.
+        """
+        assert compute_new_tag_ref(current, candidate) == expected

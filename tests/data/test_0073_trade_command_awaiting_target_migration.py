@@ -144,7 +144,8 @@ def test_0073_round_trip_and_schema_parity(
 
     Given: The migrated head database and an isolated copy moved to 0072,
     When: Migration 0073 upgrades, downgrades, and re-upgrades on SQLite,
-    Then: Head matches ORM TradeCommand metadata and empty downgrade succeeds.
+    Then: Head matches ORM metadata, and the historical versions retain exactly
+        the indexes predating 0083.
     """
     db_path = tmp_path / "roundtrip_0073.sqlite3"
     shutil.copyfile(migrated_db_path, db_path)
@@ -163,6 +164,15 @@ def test_0073_round_trip_and_schema_parity(
     assert head_checks["ck_trade_commands_status"] == model_checks["ck_trade_commands_status"]
     assert "'awaiting_target'" in (head_checks["ck_trade_commands_status"] or "")
 
+    columns, pk, indexes, checks = head_fp
+    historical_fp = (
+        columns,
+        pk,
+        [index for index in indexes if index[0] != "ix_trade_commands_wallet_market_side"],
+        checks,
+    )
+    assert len(historical_fp[2]) == len(indexes) - 1
+
     command.downgrade(cfg, "0072")
     assert _current_revision(db_path) == "0072"
     engine_0072 = create_engine(f"sqlite:///{db_path}", poolclass=NullPool)
@@ -171,7 +181,7 @@ def test_0073_round_trip_and_schema_parity(
             pre_fp = _schema_fingerprint(conn)
     finally:
         engine_0072.dispose()
-    assert pre_fp[:3] == head_fp[:3]
+    assert pre_fp[:3] == historical_fp[:3]
     pre_checks = dict(pre_fp[3])
     assert pre_checks.keys() == head_checks.keys()
     for name, expr in head_checks.items():
@@ -187,7 +197,7 @@ def test_0073_round_trip_and_schema_parity(
             reupgraded_fp = _schema_fingerprint(conn)
     finally:
         engine_after.dispose()
-    assert reupgraded_fp == head_fp
+    assert reupgraded_fp == historical_fp
 
 
 def test_0073_check_constraint_enforces_status_and_blocks_populated_downgrade(

@@ -23,6 +23,7 @@ from snapper.application.trade.live_notional import executable_live_quantity
 from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
@@ -35,6 +36,7 @@ from snapper.data.repository_types import ActiveCandlePriceRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import UsdFxCandleCandidateRow
 from snapper.data.repository_types import UserTradingCapsRow
+from tests.helpers.live_admission import live_halt_row
 
 _LIMIT = LiveOrderTerms("kraken", "btc", "limit", Decimal("0.001"), Decimal("25000"), "buy")
 _NULL_CAPS = UserTradingCapsRow(
@@ -88,6 +90,11 @@ def risk_repository() -> AsyncMock:
     repo.get_active_latest_1m_candle_price.return_value = _mark()
     repo.get_instrument_spec.return_value = {"lot_size": 0.00000001}
     repo.get_active_usd_fx_candle_candidates.return_value = []
+    session = repo.session.return_value.__aenter__.return_value
+    session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+    session.scalars = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[live_halt_row(latched=False)]))
+    )
     return repo
 
 
@@ -194,6 +201,35 @@ async def test_live_market_refuses_unusable_mark(
     risk_repository.get_active_latest_1m_candle_price.return_value = candle
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
         await require_live_order_notional(risk_repository, replace(_LIMIT, order_type="market"))
+
+
+async def test_covered_limit_valuation_keeps_buffer_and_fresh_fx(
+    risk_repository: AsyncMock,
+) -> None:
+    """Keep the age exception local to the sell limit's instrument mark.
+
+    Given: A stale EUR 24.80 mark above the limit, then stale FX and an invalid mark.
+    When: Valuing a fully covered sale after an exemption.
+    Then: The reservation retains the buffer, while markets, stale FX and bad marks fail.
+    """
+    terms = replace(_LIMIT, side="sell", price=Decimal(24000))
+    age = timedelta(minutes=10)
+    risk_repository.get_active_latest_1m_candle_price.return_value = _mark(24800, age)
+    assert await current_live_notional_eur(
+        risk_repository, terms, covered_limit_exit=True
+    ) == Decimal("25.048")
+    market = replace(terms, order_type="market", price=None)
+    with pytest.raises(ValueError, match="stale"):
+        await current_live_notional_eur(risk_repository, market, covered_limit_exit=True)
+    risk_repository.get_active_instrument_valuation_metadata.return_value["quote"] = "USD"
+    risk_repository.get_active_usd_fx_candle_candidates.return_value = [
+        _fx("USD", "EUR", 1, age=age)
+    ]
+    with pytest.raises(ValueError, match="FX"):
+        await current_live_notional_eur(risk_repository, terms, covered_limit_exit=True)
+    risk_repository.get_active_latest_1m_candle_price.return_value = _mark(0, age)
+    with pytest.raises(ValueError, match="invalid"):
+        await current_live_notional_eur(risk_repository, terms, covered_limit_exit=True)
 
 
 async def test_live_usd_converts_both_orientations_conservatively(
@@ -432,6 +468,32 @@ async def test_live_guard_refuses_missing_attribution_or_venue(
     with pytest.raises(CapsViolationError, match=reason):
         async with context:
             pytest.fail("Guard admitted a submission with missing context")
+
+
+@pytest.mark.parametrize("surface", ["rest", "mcp", "strategy"])
+async def test_live_guards_share_latch_refusal(risk_repository: AsyncMock, surface: str) -> None:
+    """Apply the same live latch refusal to user and service principal submissions.
+
+    Given: A stored latch and a live buy with no position reduction evidence.
+    When: REST, MCP, or a strategy asks for admission.
+    Then: The common caps guard returns the stable latch code.
+    """
+    session = risk_repository.session.return_value.__aenter__.return_value
+    session.scalars.return_value.all.side_effect = [[live_halt_row(latched=True)], []]
+    session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+    risk_repository.get_user_trading_caps.return_value = {**_NULL_CAPS, "max_open_orders": 2}
+    guard = TradingCapsEnforcer(risk_repository, USDConverter(risk_repository))
+    submission = replace(
+        _strategy_submit(), side="buy", source_surface=surface, user_public_id="person"
+    )
+    context = (
+        guard.guard_service_principal(submission)
+        if surface == "strategy"
+        else guard.guard(submission)
+    )
+    with pytest.raises(CapsViolationError, match=LIVE_HALT_LATCHED):
+        async with context:
+            pytest.fail("Latched guard admitted a live buy")
 
 
 @pytest.mark.parametrize("price", [25_000.0, 25_001.0])

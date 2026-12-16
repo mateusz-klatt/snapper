@@ -26,6 +26,7 @@ from snapper.auth.dependencies import require_any_permission
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
+from snapper.auth.domain.permissions import HUMAN_OWNER_PERMISSIONS
 from snapper.auth.domain.permissions import RESOURCE_PERMISSIONS
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
@@ -49,6 +50,8 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.market_data.walutomat import WalutomatSnapshotUpdaterService
 from snapper.interface.websocket.dispatcher import dispatch_messages
 from snapper.interface.websocket.helpers import build_allowed_origins
+from snapper.mcp.oauth.scopes import VALID_OAUTH_SCOPES
+from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
 from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.base import StrategyConfig
@@ -2208,10 +2211,29 @@ class TestCapabilityPermissionSets:
             Permission.READ_ALL_SCOPES,
             Permission.READ_POSITION_CYCLES,
             Permission.INITIALIZE_PNL_ANCHORS,
+            Permission.STOP_LIVE_TRADING,
+            Permission.RESET_LIVE_HALT,
         }
         if role == UserRole.OPERATOR:
             version_three_additions.add(Permission.CONFIGURE_STRATEGIES)
         return ROLE_PERMISSIONS[role] - version_three_additions
+
+    def test_owner_permissions_never_reach_an_ai_or_service_grant(self) -> None:
+        """Only a human owner role can reset the live halt.
+
+        Given: Every role, every OAuth scope and forged claims of any version.
+        When: The owner-only permissions are looked up.
+        Then: Administrators alone hold them.
+        """
+        assert Permission.RESET_LIVE_HALT in HUMAN_OWNER_PERMISSIONS
+        for role in UserRole:
+            holds = bool(HUMAN_OWNER_PERMISSIONS & ROLE_PERMISSIONS[role])
+            assert holds is (role == UserRole.ADMIN)
+            assert (Permission.STOP_LIVE_TRADING in ROLE_PERMISSIONS[role]) is holds
+            for version in (None, 1, 2, 3, 4):
+                forged = get_effective_permissions(role, [p.value for p in Permission], version)
+                assert bool(HUMAN_OWNER_PERMISSIONS & forged) is holds
+        assert not HUMAN_OWNER_PERMISSIONS & permissions_for_oauth_scopes(VALID_OAUTH_SCOPES)
 
     def test_permission_values_are_dedicated_to_their_capabilities(self) -> None:
         """The new read and management permissions have stable wire values."""
