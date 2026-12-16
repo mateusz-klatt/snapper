@@ -64,6 +64,7 @@ class RetentionPolicy:
 
 RETENTION_POLICIES: tuple[RetentionPolicy, ...] = (
     RetentionPolicy(table="telemetry", retain_days=1, backlog_lookback_days=30),
+    RetentionPolicy(table="live_loss_samples", retain_days=30, backlog_lookback_days=30),
 )
 
 
@@ -165,6 +166,25 @@ def resolve_dry_run(env_value: str | None) -> bool:
     if env_value is None:
         return False
     return env_value.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def resolve_wallet_observations_enabled(env_value: str | None) -> bool:
+    """Parse ``RETENTION_WALLET_OBSERVATIONS_ENABLED``, enabling only on ``true``.
+
+    Wallet observation deletion is opt-in. Only ``"true"`` enables it,
+    ignoring case and surrounding whitespace. Every other value, including
+    ``None``, an empty string, ``"1"``, ``"yes"`` and a misspelling, leaves it
+    off, so a missing or mistyped value can never turn deletion on. In
+    ``.env``, python-dotenv removes ordinary quoting first, so
+    ``RETENTION_WALLET_OBSERVATIONS_ENABLED="true"`` arrives here as ``true``.
+
+    Args:
+        env_value: Raw value, or ``None`` when unset.
+
+    Returns:
+        ``True`` iff the wallet observation cleanup may run.
+    """
+    return env_value is not None and env_value.strip().lower() == "true"
 
 
 def resolve_output_dir(env_value: str | None) -> str:

@@ -1,10 +1,12 @@
 """Read the wallet inventory and all outstanding claims inside one fenced transaction."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from decimal import InvalidOperation
 
 from sqlalchemy import exists
 from sqlalchemy import select
@@ -83,6 +85,26 @@ class WalletInventory:
                 ),
             )
         )
+        return await self._decode_reservations(rows.all())
+
+    async def reservations_by_client(
+        self, client_ids: Sequence[str]
+    ) -> dict[str, WalletReservation]:
+        """Load the selected reservations, including those with a close fact."""
+        if not client_ids:
+            return {}
+        rows = await self.session.scalars(
+            select(LiveWalletReservation).where(
+                LiveWalletReservation.wallet_id == self.wallet_id,
+                LiveWalletReservation.client_id.in_(client_ids),
+            )
+        )
+        return await self._decode_reservations(rows.all())
+
+    async def _decode_reservations(
+        self, rows: Sequence[LiveWalletReservation]
+    ) -> dict[str, WalletReservation]:
+        """Load each selected reservation's facts and reconstruct its state."""
         reserved = {row.client_id: row for row in rows}
         facts: dict[str, dict[str, LiveWalletReservationFact]] = {key: {} for key in reserved}
         for fact in await self.session.scalars(
@@ -141,8 +163,13 @@ def _reservation(
             datetime.fromisoformat(str(detail["deadline"])),
         )
     if terminal is not None:
-        filled = wallet_decimal((terminal.detail or {})["filled"])
-        report = WalletTerminal(terminal.recorded_at, filled)
+        try:
+            filled = wallet_decimal((terminal.detail or {}).get("filled"))
+        except InvalidOperation, ValueError:
+            if unusable is None or terminal.recorded_at > unusable.recorded_at:
+                unusable = terminal
+        else:
+            report = WalletTerminal(terminal.recorded_at, filled)
     return WalletReservation(
         row.client_id,
         WalletOrderTerms.from_document(row.intent),
@@ -150,6 +177,6 @@ def _reservation(
         send,
         report,
         "settled" in facts,
-        "accepted" in facts,
+        "accepted" in facts or terminal is not None or unusable is not None,
         None if unusable is None else unusable.recorded_at,
     )

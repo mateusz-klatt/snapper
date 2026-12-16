@@ -588,6 +588,59 @@ def _kraken_user_order_descr(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _mapping_nonneg_finite_float(mapping: dict[str, Any], key: str) -> float | None:
+    """Return a non-negative finite float field value, or None when absent or invalid."""
+    raw = mapping.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _reported_float(value: float | None) -> float:
+    """Return a parsed non-negative float or zero when absent."""
+    return 0.0 if value is None else value
+
+
+def _ccxt_order_fill_reported(
+    ccxt_order: dict[str, Any],
+    raw_amount: float | None,
+    raw_filled: float | None,
+    raw_remaining: float | None,
+) -> bool:
+    """Return whether a CCXT Kraken order carries raw venue quantity provenance.
+
+    CCXT's ``safe_order`` can synthesize ``filled = 0.0`` and
+    ``remaining = amount`` when Kraken's raw ``QueryOrders`` payload carries
+    trade IDs alongside an absent, null, or blank ``vol_exec``. Require both
+    explicit raw Kraken ``info.vol`` and ``info.vol_exec`` and agreement with
+    the normalized CCXT quantities before treating the fill total as proven.
+    """
+    if raw_amount is None or raw_filled is None or raw_remaining is None:
+        return False
+    info = ccxt_order.get("info")
+    if not isinstance(info, dict):
+        return False
+    info_amount = _mapping_nonneg_finite_float(info, "vol")
+    info_filled = _mapping_nonneg_finite_float(info, "vol_exec")
+    if info_amount is None or info_filled is None:
+        return False
+    return (
+        math.isclose(raw_amount, info_amount)
+        and math.isclose(raw_filled, info_filled)
+        and math.isclose(raw_filled + raw_remaining, raw_amount)
+    )
+
+
 def _mapping_float_value(mapping: dict[str, Any], key: str) -> float:
     """Return a float field value, treating missing or blank values as zero."""
     value = mapping.get(key)
@@ -2835,6 +2888,41 @@ class KrakenExchangeClient(ExchangeClientBase):
             balances[asset] = wallet_decimal(raw_amount)
         return balances
 
+    async def read_account_balances(self) -> dict[str, Decimal]:
+        """Read every account balance, with EUR and the amounts held by open orders.
+
+        Kraken documents Balance as "all cash balances, net of pending
+        withdrawals". It does not subtract amounts that open orders hold.
+
+        Returns:
+            Signed units by canonical asset.
+
+        Raises:
+            ValueError: When two entries name one asset or an amount is no number.
+        """
+        result = await self._read_oneshot_private_result("Balance", {})
+        balances: dict[str, Decimal] = {}
+        for raw_asset, raw_amount in result.items():
+            asset = self._oneshot_currency_code(raw_asset)
+            if not asset or asset in balances:
+                raise ValueError("Ambiguous Kraken balance asset")
+            amount = Decimal(str(raw_amount))
+            if not amount.is_finite():
+                raise ValueError("Nonfinite Kraken balance")
+            balances[asset] = amount
+        return balances
+
+    def ledger_asset(self, asset: str) -> str:
+        """Decode the asset of a ledger entry like the asset of a balance.
+
+        Args:
+            asset: Kraken asset code.
+
+        Returns:
+            Canonical asset code.
+        """
+        return self._oneshot_currency_code(asset)
+
     async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
         """Read the gross long and short size of every open margin pair.
 
@@ -2983,6 +3071,24 @@ class KrakenExchangeClient(ExchangeClientBase):
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostTradeBalance,
             {},
+            "privatePostTradeBalance",
+            parse_trade_balance_payload,
+        )
+
+    async def read_eur_trade_balance(self) -> KrakenTradeBalance:
+        """Read TradeBalance valued in EUR.
+
+        Returns:
+            Evidence fields, with every amount in EUR.
+
+        Raises:
+            RuntimeError: When API credentials are missing.
+            KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
+            ValueError: When the envelope is malformed.
+        """
+        return await self._read_private_ledger_payload(
+            self._get_ledger_ccxt_client().privatePostTradeBalance,
+            {"asset": "ZEUR"},
             "privatePostTradeBalance",
             parse_trade_balance_payload,
         )
@@ -4664,6 +4770,23 @@ class KrakenExchangeClient(ExchangeClientBase):
             )
         await client.subscribe(params=params)
 
+    def set_fast_trade_dark_recovery(self, native_symbols: frozenset[str]) -> None:
+        """Recover the trade streams of these symbols early when they go dark.
+
+        Symbols without a known WebSocket name are skipped.
+
+        Args:
+            native_symbols: Native Spot symbols whose trade streams trade
+                often enough that a silence of the stale threshold means dark.
+        """
+        wire: set[str] = set()
+        for symbol in native_symbols:
+            try:
+                wire.add(native_to_kraken_websocket(symbol))
+            except ValueError:
+                continue
+        self._health_tracker.set_fast_dark_recovery("trade", frozenset(wire))
+
     async def _retry_subscribe(self, channel: str, symbol: str) -> None:
         """Retry a single Spot subscription without updating replay cache.
 
@@ -5056,17 +5179,23 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         ccxt_symbol = ccxt_order.get("symbol")
         native_symbol = ccxt_to_native(ccxt_symbol) if ccxt_symbol else ""
+        info = ccxt_order.get("info")
+        raw_amount = _mapping_nonneg_finite_float(ccxt_order, "amount")
+        raw_filled = _mapping_nonneg_finite_float(ccxt_order, "filled")
+        raw_remaining = _mapping_nonneg_finite_float(ccxt_order, "remaining")
         return ExchangeOrderSnapshot(
             id=ccxt_order["id"],
+            reduce_only=ccxt_order.get("reduceOnly") is True
+            or (isinstance(info, dict) and info.get("reduce_only") is True),
             client_order_id=ccxt_order.get("clientOrderId"),
             symbol=native_symbol,
             side=_CCXT_SIDE_MAP.get(ccxt_order.get("side", ""), OrderSideEnum.BUY),
             type=_resolve_ccxt_order_type(ccxt_order),
-            amount=float(ccxt_order.get("amount") or 0),
+            amount=_reported_float(raw_amount),
             price=_resolve_ccxt_fill_price(ccxt_order),
             status=_CCXT_STATUS_MAP[ccxt_order["status"]],
-            filled=float(ccxt_order.get("filled") or 0),
-            remaining=float(ccxt_order.get("remaining") or 0),
+            filled=_reported_float(raw_filled),
+            remaining=_reported_float(raw_remaining),
             timestamp=(
                 ccxt_order["timestamp"] / 1000.0 if ccxt_order.get("timestamp") else time.time()
             ),
@@ -5075,6 +5204,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 str(ccxt_order["fee"]["currency"])
                 if ccxt_order.get("fee") and ccxt_order["fee"].get("currency")
                 else None
+            ),
+            filled_reported=_ccxt_order_fill_reported(
+                ccxt_order, raw_amount, raw_filled, raw_remaining
             ),
         )
 
@@ -5109,8 +5241,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             KeyError: If the order ``status`` is missing or unknown.
         """
         descr = _kraken_user_order_descr(payload)
-        amount = _mapping_float_value(payload, "vol")
-        filled = _mapping_float_value(payload, "vol_exec")
+        raw_amount = _mapping_nonneg_finite_float(payload, "vol")
+        raw_filled = _mapping_nonneg_finite_float(payload, "vol_exec")
+        amount = _reported_float(raw_amount)
+        filled = _reported_float(raw_filled)
         order_type = _resolve_kraken_user_order_type(_mapping_string_value(descr, "ordertype"))
         limit_price = _resolve_kraken_user_limit_price(descr, order_type)
         average_price = _mapping_float_value(payload, "price")
@@ -5132,6 +5266,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             fee_currency=_resolve_kraken_user_fee_currency(
                 native_symbol, _mapping_string_value(payload, "oflags"), fee
             ),
+            filled_reported=raw_amount is not None and raw_filled is not None,
+            reduce_only=payload.get("reduce_only") is True,
         )
 
     def _convert_kraken_native_order(

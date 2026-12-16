@@ -749,7 +749,15 @@ class HeartbeatConsultLive(HeartbeatConsult):
             f"Strategy {self.name}: flat target for {instrument} — {entry.exit_reason} "
             f"(attempt {entry.exit_attempts})"
         )
-        await self.emit_signal(self.emit_flat(instrument, entry.exit_reason, price, now))
+        await self.emit_signal(
+            self.emit_flat(
+                instrument,
+                entry.exit_reason,
+                price,
+                now,
+                max_close_base_qty=min(self.lot, inventory.owned),
+            )
+        )
         if entry.exit_attempts > EXIT_ALERT_ATTEMPTS:
             return Degradation(
                 DEGRADED_EXIT_UNSETTLED,

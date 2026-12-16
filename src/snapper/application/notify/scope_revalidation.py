@@ -18,6 +18,8 @@ call in the sidecar's ``_attempt_once``. Policy:
   — no cache shortcut. The round-trip is cheap and the alerting cost
   of paging someone whose scope was just revoked is worse than a
   small extra DB read.
+- **Detailed live halt and live wallet alerts**: check access to every
+  disclosed wallet or current ``RESET_LIVE_HALT`` permission.
 - **Non-safety-critical alerts**: use the in-memory cache of
   ``(operator_public_id, wallet_public_id)`` wake-up timestamps.
   If the cache flags the scope as stale within the TTL, re-validate
@@ -36,7 +38,13 @@ from datetime import timedelta
 
 from loguru import logger
 
+from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
+from snapper.application.notify.portfolio_drift_paging import (
+    resolve_portfolio_drift_recipient_operators,
+)
 from snapper.auth.domain.permissions import Permission
+from snapper.core.json_types import JsonObject
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -62,6 +70,65 @@ async def _has_global_operator_authority(
         Permission.IMPERSONATE_OPERATOR.value
     )
     return user_public_id in globally_authorized_users
+
+
+def _detail_wallets(payload: JsonObject) -> set[str] | None:
+    """Extract all wallet identities, requiring reset authority for unscoped detail."""
+    if {"reason", "actor", "actor_kind"}.intersection(payload):
+        return None
+    if "client_order_id" in payload and "live_wallet_public_id" not in payload:
+        return None
+    wallets: set[str] = set()
+    if "live_wallet_public_id" in payload:
+        wallet = payload["live_wallet_public_id"]
+        if not isinstance(wallet, str) or not wallet:
+            return None
+        wallets.add(wallet)
+    for key in ("open_positions", "cancelled_protective_orders"):
+        rows = payload.get(key)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            wallet = row.get("wallet_public_id") if isinstance(row, dict) else None
+            if not isinstance(wallet, str) or not wallet:
+                return None
+            wallets.add(wallet)
+    return wallets
+
+
+async def _skip_wallet_detail(
+    alert: AlertEventRow, repo: Repository, wallets: set[str] | None
+) -> bool:
+    """Revalidate current authority over every wallet shown in a delayed page."""
+    user = alert["user_public_id"]
+    if user in await repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value):
+        return False
+    if wallets is None:
+        return True
+    as_of = _authority_now()
+    for wallet in sorted(wallets):
+        owners = await resolve_portfolio_drift_recipient_operators(
+            repo=repo, wallet_public_id=wallet, now=as_of
+        )
+        if user not in owners:
+            return True
+    return False
+
+
+async def _detail_scope_revoked(alert: AlertEventRow, repo: Repository) -> bool | None:
+    """Revalidate wallet detail, leaving ordinary alerts to the regular scope check."""
+    key = alert.get("dedup_key") or ""
+    if alert["alert_type"] != LIVE_HALT_ALERT_TYPE and not key.startswith(LIVE_WALLET_PAGE_PREFIX):
+        return None
+    wallets = _detail_wallets(alert.get("payload") or {})
+    wallet = alert.get("wallet_public_id")
+    if wallets is not None and wallet:
+        wallets.add(wallet)
+    if wallets is None or wallets:
+        return await _skip_wallet_detail(alert, repo, wallets)
+    return None
 
 
 class ScopeRevalidator:
@@ -229,6 +296,9 @@ class ScopeRevalidator:
             (scope is no longer active); False when it should
             proceed to the APNs send.
         """
+        detail_revoked = await _detail_scope_revoked(alert, repo)
+        if detail_revoked is not None:
+            return detail_revoked
         operator = alert.get("operator_public_id")
         if operator is None:
             return False

@@ -53,6 +53,7 @@ from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import StrategySignalOrderOptions
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
@@ -77,6 +78,7 @@ from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
 from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
+from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.order_resolution import (
     SWEEP_SECONDS as ORDER_RESOLUTION_SWEEP_SECONDS,
 )
@@ -112,6 +114,7 @@ from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedFillProjection
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_legacy_wallet_short
 from snapper.core.wallet_short import compute_wallet_short
@@ -304,6 +307,25 @@ class SignalRoutingContext:
     operator_public_id: str
     engine_key: str
     shard_key: str
+
+
+_UNFILLED_END_STATUSES: frozenset[str] = frozenset(
+    {
+        TradeCommandStatusEnum.REJECTED,
+        TradeCommandStatusEnum.CANCELLED,
+        TradeCommandStatusEnum.EXPIRED,
+        TradeCommandStatusEnum.FAILED,
+    }
+)
+"""Command statuses that end an order the venue never accepted."""
+
+_ORDER_COMMAND_TYPES: frozenset[str] = frozenset({"create", "submit"})
+"""Command types that send an order."""
+
+_SUBMIT_EVENTS: frozenset[str] = frozenset(
+    {"order_accepted", "order_rejected", "order_submit_unknown", "order_terminal"}
+)
+"""Venue events that show what a submit led to, the newest one last."""
 
 
 @dataclass(frozen=True)
@@ -7024,6 +7046,16 @@ class TraderCoordinator(RegisterableProcess):
         )
         return asyncio.create_task(self.guard_scanner.run())
 
+    def _create_live_halt_sweeper_task(self) -> asyncio.Task[None] | None:
+        """Create the task that repeats the live halt sweep while the latch is set.
+
+        Every trader instance runs one. The writer lock and the per-attempt
+        idempotency keys make concurrent sweeps safe.
+        """
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return None
+        return asyncio.create_task(LiveHaltSweeper(self.repository).run())
+
     def _awaiting_target_stale_threshold_s(self) -> float:
         """Resolve stale awaiting_target threshold with MagicMock-safe default."""
         raw = getattr(self.settings, "awaiting_target_stale_threshold_s", None)
@@ -7250,6 +7282,7 @@ class TraderCoordinator(RegisterableProcess):
                 instrument=cmd["instrument"],
                 exchange_order_id=resolved_venue_id,
                 client_order_id=cmd["client_order_id"],
+                command_public_id=cmd["public_id"],
                 wallet_public_id=cmd.get("wallet_public_id") or "",
                 operator_public_id=cmd.get("operator_public_id"),
                 user_public_id=cmd.get("user_public_id"),
@@ -7485,6 +7518,9 @@ class TraderCoordinator(RegisterableProcess):
             sweep = self._create_order_resolution_task()
             if sweep is not None:
                 workers.append(sweep)
+            sweeper = self._create_live_halt_sweeper_task()
+            if sweeper is not None:
+                workers.append(sweeper)
             workers.extend(self._create_reconciliation_tasks())
             await supervise_workers(workers)
         except BaseException as primary:
@@ -7669,6 +7705,160 @@ class TraderCoordinator(RegisterableProcess):
             policy = await resolve_live_signal_policy(self.repository, signal)
         await self._execute_routed_signal(signal, context, policy)
 
+    @staticmethod
+    def _has_fill(events: list[VenueEventRow]) -> bool:
+        """Return whether any event of an order reports an executed quantity."""
+        return any(
+            event["event_type"] == "fill_observed" or (event["cum_fill_size"] or 0.0) > 0.0
+            for event in events
+        )
+
+    @staticmethod
+    def _own_paper_events(
+        engine: TradingEngineService, events: list[VenueEventRow]
+    ) -> list[VenueEventRow]:
+        """Return the paper events of the engine's own instrument and wallet."""
+        scope = (ExchangeEnum.PAPER, engine.instrument, engine.wallet_public_id or "")
+        return [
+            event
+            for event in events
+            if (event["exchange"], event["instrument"], event["wallet_public_id"]) == scope
+        ]
+
+    async def _paper_order_ended_unfilled(
+        self, engine: TradingEngineService, client_order_id: str
+    ) -> bool:
+        """Return whether stored evidence proves that a paper order ended without a fill.
+
+        A stored fill is no such proof: the engine still waits for this order, so it
+        has not booked that fill, and its position is too small or too large until
+        recovery books it. Otherwise the newest event about the submit decides: an end
+        at the venue, or a rejection of an order that was never accepted. Without such
+        an event the command must have been rejected, cancelled, expired or failed,
+        and must not carry an order ID of the venue.
+
+        Only the paper venue, the engine's instrument and its own wallet can prove the
+        end of its order. A fill counts against the proof wherever it was stored.
+
+        Args:
+            engine: The paper engine that waits for the order.
+            client_order_id: The pending order's client id.
+
+        Returns:
+            True when a new order cannot add to anything that this one bought or sold.
+        """
+        repository = cast(SQLAlchemyRepository, self.repository)
+        wallet_public_id = engine.wallet_public_id or ""
+        events = await repository.get_order_lifecycle_events([client_order_id])
+        if self._has_fill(events):
+            return False
+        submit = [
+            event["event_type"]
+            for event in self._own_paper_events(engine, events)
+            if event["event_type"] in _SUBMIT_EVENTS
+        ]
+        if submit:
+            return submit[-1] == "order_terminal" or (
+                submit[-1] == "order_rejected" and "order_accepted" not in submit
+            )
+        command = await repository.get_active_create_command_by_client_order_id(
+            client_order_id, ExchangeEnum.PAPER
+        )
+        return (
+            command is not None
+            and (command["wallet_public_id"] or "") == wallet_public_id
+            and command["exchange_order_id"] is None
+            and command["status"] in _UNFILLED_END_STATUSES
+        )
+
+    async def _recall_open_paper_order(self, engine: TradingEngineService) -> None:
+        """Give an idle paper engine back an accepted order that recovery missed.
+
+        Recovery after a restart finds open orders by their rows, and the paper venue
+        stores such a row on a best-effort basis. The command and the acceptance event
+        are stored apart from it. An unfinished command of this engine that was
+        accepted, but has neither a fill nor an end, is still open at the venue.
+        Recovery books stored fills, so a filled order needs no recall.
+
+        Args:
+            engine: A paper engine that waits for no order.
+
+        Raises:
+            RuntimeError: When another shard already owns the order's fill route. The
+                engine stays untouched, and the caller refuses the signal.
+        """
+        repository = cast(SQLAlchemyRepository, self.repository)
+        commands = await repository.get_active_commands_for_exchange(
+            ExchangeEnum.PAPER, datetime.now(UTC)
+        )
+        for command in commands:
+            if (
+                command["command_type"] not in _ORDER_COMMAND_TYPES
+                or command["shard_key"] != engine._shard_key
+                or (command["wallet_public_id"] or "") != (engine.wallet_public_id or "")
+            ):
+                continue
+            client_order_id = command["client_order_id"]
+            events = self._own_paper_events(
+                engine, await repository.get_order_lifecycle_events([client_order_id])
+            )
+            accepted = any(event["event_type"] == "order_accepted" for event in events)
+            if not accepted or self._has_fill(events):
+                continue
+            if await self._paper_order_ended_unfilled(engine, client_order_id):
+                continue
+            if not self._mark_order_in_flight(engine, client_order_id):
+                raise RuntimeError(f"open paper order {client_order_id} is routed to another shard")
+            engine.rearm_pending_intent(client_order_id)
+            return
+
+    @staticmethod
+    def _refresh_pending_guard(engine: TradingEngineService, client_order_id: str) -> bool:
+        """Give an order a fresh timeout window if the engine still waits for it.
+
+        Args:
+            engine: The engine whose guard is refreshed.
+            client_order_id: The order that the engine waited for before a read.
+
+        Returns:
+            False when a fill or a cancellation has released the engine meanwhile.
+        """
+        if engine.pending_client_order_id != client_order_id:
+            return False
+        return engine.rearm_pending_intent(client_order_id)
+
+    async def _hold_guard_of_unsettled_paper_order(self, engine: TradingEngineService) -> None:
+        """Keep the in-flight guard of a paper order until it is known to be settled.
+
+        The engine clears a guard after ``IN_FLIGHT_TIMEOUT`` without asking what
+        became of the order, so the next target would repeat an order that is still
+        open, or one whose fill never reached the engine. Unless the order is proven
+        to have ended without a fill, it gets a fresh timeout window instead, and the
+        engine refuses the signal. The guard then ends with the order's own fill or
+        cancellation, or with a restart, whose recovery books stored fills. A failed
+        read raises, and the caller refuses the signal with the guard in place.
+
+        The read does not wait for the timeout, because the timeout could
+        otherwise elapse between this check and the engine's own. The pending
+        order is compared again after the read, because a fill or a cancellation
+        that arrives meanwhile has already released the engine.
+
+        Args:
+            engine: The paper engine that is about to size a signal.
+        """
+        if not engine.order_in_flight:
+            await self._recall_open_paper_order(engine)
+        client_order_id = engine.pending_client_order_id
+        if client_order_id is None:
+            return
+        if await self._paper_order_ended_unfilled(engine, client_order_id):
+            return
+        if self._refresh_pending_guard(engine, client_order_id):
+            logger.warning(
+                f"ZMQTrader: paper order {client_order_id} for {engine.instrument} is not "
+                f"settled, refusing new orders until its fill or cancellation arrives"
+            )
+
     async def _execute_routed_signal(
         self,
         signal: SignalData,
@@ -7695,18 +7885,17 @@ class TraderCoordinator(RegisterableProcess):
             options["signal_strength"] = signal.strength
         if context.exchange != ExchangeEnum.PAPER:
             engine._check_in_flight_timeout()
-            if signal.max_close_base_qty is None:
-                prepared = engine.prepare_desired_units(desired_units, price, policy)
-            else:
-                prepared = engine.prepare_desired_units(
-                    desired_units, price, policy, max_close_base_qty=signal.max_close_base_qty
-                )
+            prepared = await prepare_configured_strategy_order(
+                engine, desired_units, price, policy, signal.max_close_base_qty
+            )
             if prepared is None:
                 reason = getattr(engine, "last_sizing_refusal_reason", None) or "sizing"
                 await self._refuse_claimed_oneshot_signal(signal, reason, context.shard_key)
                 return
             options["policy"] = policy
             options["prepared"] = prepared
+        else:
+            await self._hold_guard_of_unsettled_paper_order(engine)
         self.last_signal_time[context.engine_key] = time.time()
         strategy_name = signal.strategy_name or "unknown"
         logger.info(

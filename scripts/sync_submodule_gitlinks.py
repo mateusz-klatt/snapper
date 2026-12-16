@@ -1,31 +1,29 @@
-"""Point every submodule gitlink at its reviewed ``origin/master``.
+"""Track reviewed origin/master commits in submodules and stage their gitlinks.
 
-Submodule changes land through pull requests, and those PRs are SQUASH-merged.
-That leaves the parent repository pointing at the pre-merge commit, which exists
-only on the mirror remote and is NOT an ancestor of ``origin/master``. It keeps
-resolving right up until the merged branch is pruned, and then an ``origin``
-clone cannot initialise the submodule at all. Bumping the gitlink by hand after
-every auto-merge is exactly the step that gets forgotten.
+The parent index and each checkout are independent. A clean checkout may
+already have the reviewed commit while the index still pins an older one.
+Only advance a safe local master and leave any feature branch, unique
+commit or conflicting staged pin for its owner to resolve.
 
-This target makes the reviewed history authoritative:
-
-1. Fetch each submodule's ``origin`` and read its ``origin/master`` commit.
-2. Stage the gitlink at that commit when it differs.
-3. Align every OTHER remote's ``master`` to the same commit — but ONLY when the
-   two trees are byte-identical. Divergent content means somebody pushed work
-   that never went through review, and force-aligning would destroy it, so the
-   script refuses and reports instead of guessing.
-
-Nothing is committed or pushed here; the caller reviews `git status` and commits.
+The parent commit remains a separate review step. Only the owner can
+request mirror synchronization explicitly through --align-mirrors.
 """
 
+import argparse
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
 _GITMODULES: Final = ".gitmodules"
 _CANONICAL_REMOTE: Final = "origin"
 _BRANCH: Final = "master"
+_LOCAL_REF: Final = f"refs/heads/{_BRANCH}"
+_REMOTE_REF: Final = f"refs/remotes/{_CANONICAL_REMOTE}/{_BRANCH}"
+
+
+class SyncError(RuntimeError):
+    """A module could not be aligned safely or its final state could not be verified."""
 
 
 def _default_root() -> Path:
@@ -47,6 +45,14 @@ def _git(root: Path, *args: str) -> tuple[int, str]:
         ["git", *args], cwd=root, check=False, capture_output=True, text=True
     )
     return completed.returncode, completed.stdout.strip()
+
+
+def _checked(root: Path, *args: str) -> str:
+    """Require a successful command without printing arbitrary remote diagnostics."""
+    status, output = _git(root, *args)
+    if status:
+        raise SyncError(f"git {args[0]} failed (exit {status})")
+    return output
 
 
 def submodule_paths(gitmodules_text: str) -> list[str]:
@@ -93,110 +99,231 @@ def mirror_remotes(root: Path) -> list[str]:
     Returns:
         Sorted mirror remote names.
     """
-    _, output = _git(root, "remote")
+    output = _checked(root, "remote")
     return sorted(name for name in output.splitlines() if name and name != _CANONICAL_REMOTE)
 
 
+def _align_one_mirror(root: Path, remote: str, target: str) -> None:
+    """Fast-forward a mirror or use a pinned lease for an equivalent squash only."""
+    ref = f"refs/remotes/{remote}/{_BRANCH}"
+    _checked(
+        root,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        remote,
+        f"{_LOCAL_REF}:{ref}",
+    )
+    head = _commit(root, ref)
+    if head == target:
+        return
+    options: list[str] = []
+    if not _is_ancestor(root, head, target):
+        if _is_ancestor(root, target, head) or not trees_match(root, head, target):
+            raise SyncError("mirror has newer or divergent content")
+        options.append(f"--force-with-lease={_LOCAL_REF}:{head}")
+    _checked(root, "push", "--quiet", *options, "--", remote, f"{target}:{_LOCAL_REF}")
+
+
 def _align_mirrors(root: Path, path: str, target: str) -> None:
-    """Fast-forward or refuse each mirror remote onto the canonical commit."""
+    """Report each configured mirror that could not be aligned at the owner's request."""
+    failed: list[str] = []
     for remote in mirror_remotes(root):
-        status, _ = _git(root, "fetch", "--quiet", remote)
-        if status != 0:
-            print(f"  {path}: cannot reach {remote}; skipped")
-            continue
-        _, head = _git(root, "rev-parse", f"{remote}/{_BRANCH}")
-        if head == target:
-            continue
-        if not trees_match(root, f"{remote}/{_BRANCH}", target):
-            print(
-                f"  {path}: {remote}/{_BRANCH} has content that is NOT on "
-                f"{_CANONICAL_REMOTE}/{_BRANCH}; refusing to force-align"
-            )
-            continue
-        push_status, _ = _git(
-            root, "push", "--quiet", "--force-with-lease", remote, f"{target}:{_BRANCH}"
-        )
-        verb = "aligned" if push_status == 0 else "FAILED to align"
-        print(f"  {path}: {verb} {remote}/{_BRANCH} (identical tree)")
+        try:
+            _align_one_mirror(root, remote, target)
+        except SyncError as exc:
+            print(f"  {path}: {remote}: {exc}")
+            failed.append(remote)
+    if failed:
+        raise SyncError(f"unresolved mirrors: {', '.join(failed)}")
+
+
+def _commit(root: Path, ref: str) -> str:
+    """Resolve a commit and reject an empty result."""
+    commit = _checked(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if not commit:
+        raise SyncError(f"cannot resolve {ref}")
+    return commit
+
+
+def _is_ancestor(root: Path, left: str, right: str) -> bool:
+    """Distinguish a negative ancestry check from missing or unreadable history."""
+    status, _ = _git(root, "merge-base", "--is-ancestor", left, right)
+    if status not in (0, 1):
+        raise SyncError(f"cannot verify ancestry of {left[:12]} and {right[:12]}")
+    return status == 0
+
+
+def _require_clean(root: Path) -> None:
+    """Check tracked changes, letting Git preserve unrelated untracked files."""
+    if _checked(root, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"):
+        raise SyncError("submodule has local changes")
+
+
+def _on_master(root: Path) -> bool:
+    """Return False for detached HEAD and refuse any active feature branch."""
+    status, branch = _git(root, "symbolic-ref", "--quiet", "HEAD")
+    if status == 1:
+        return False
+    if status or branch != _LOCAL_REF:
+        raise SyncError(f"cannot move active branch {branch or 'unknown'}")
+    return True
+
+
+def _attach_master(root: Path, target: str) -> None:
+    """Attach an existing fast-forwardable master or create it at the fetched commit."""
+    status, master = _git(root, "rev-parse", "--verify", "--quiet", _LOCAL_REF)
+    if status == 1:
+        _checked(root, "switch", "--quiet", "--no-overwrite-ignore", "--create", _BRANCH, target)
+        return
+    if status or not _is_ancestor(root, master, target):
+        raise SyncError("local master has unmerged or unreadable work")
+    _checked(root, "switch", "--quiet", "--no-overwrite-ignore", "--no-guess", _BRANCH)
+
+
+def _upstream(root: Path) -> str:
+    """Read the full upstream ref, including an empty value for an untracked master."""
+    return _checked(root, "for-each-ref", "--format=%(upstream)", _LOCAL_REF)
+
+
+def _verify_checkout(root: Path, target: str) -> None:
+    """Verify the actual branch, tip, tracking configuration and fetched ref."""
+    _require_clean(root)
+    if not _on_master(root) or _commit(root, "HEAD") != target:
+        raise SyncError("checkout did not reach master at the fetched commit")
+    if _upstream(root) != _REMOTE_REF or _commit(root, _REMOTE_REF) != target:
+        raise SyncError("origin/master moved or upstream configuration is incorrect")
 
 
 def _checkout_target(root: Path, target: str) -> None:
-    """Move the submodule to the canonical commit, staying on its branch if safe.
+    """Keep local work intact and finish on a tracking master even at the same SHA."""
+    _require_clean(root)
+    attached = _on_master(root)
+    current = _commit(root, "HEAD")
+    if not _is_ancestor(root, current, target):
+        raise SyncError("HEAD contains commits absent from origin/master")
+    if not attached:
+        _attach_master(root, target)
+    if _commit(root, "HEAD") != target:
+        _checked(
+            root, "merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target
+        )
+    if _upstream(root) != _REMOTE_REF:
+        _checked(root, "branch", f"--set-upstream-to={_REMOTE_REF}", _BRANCH)
+    _verify_checkout(root, target)
 
-    A bare ``checkout --detach`` is the conventional submodule state, but it is
-    hostile in a submodule people actually commit in: the next commit lands on a
-    detached HEAD and ``git push <remote> HEAD`` then fails outright, needing a
-    fully-qualified refspec. So when the local branch can simply fast-forward onto
-    the target it is moved there and kept checked out; only a branch carrying work
-    the canonical commit does not contain falls back to detaching, which preserves
-    that work rather than silently discarding it.
 
-    Args:
-        root: Submodule working directory.
-        target: Canonical commit to land on.
-    """
-    status, branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
-    if status == 0 and branch == _BRANCH:
-        ancestor, _ = _git(root, "merge-base", "--is-ancestor", "HEAD", target)
-        if ancestor == 0:
-            _git(root, "merge", "--quiet", "--ff-only", target)
-            return
-    _git(root, "checkout", "--quiet", "--detach", target)
+def _parent_pins(root: Path, path: str) -> tuple[str, str]:
+    """Read exactly one committed gitlink and one unconflicted stage-zero gitlink."""
+    committed = _checked(root, "ls-tree", "-z", "HEAD", "--", path)
+    staged = _checked(root, "ls-files", "--stage", "-z", "--", path)
+    head, _, head_path = committed.partition("\t")
+    index, _, staged_path = staged.partition("\t")
+    if head_path != path + "\0" or not head.startswith("160000 commit "):
+        raise SyncError("missing or invalid gitlink in parent HEAD")
+    if staged_path != path + "\0" or not index.startswith("160000 ") or not index.endswith(" 0"):
+        raise SyncError("missing, unmerged or invalid gitlink in parent index")
+    return head.removeprefix("160000 commit "), index.removeprefix("160000 ").removesuffix(" 0")
+
+
+def _require_safe_pin(root: Path, pins: tuple[str, str], target: str) -> None:
+    """Allow a committed ancestor or equivalent squash, never a newer or staged pin."""
+    committed, staged = pins
+    if staged not in {committed, target}:
+        raise SyncError("parent index contains a different staged gitlink")
+    if committed == target or _is_ancestor(root, committed, target):
+        return
+    if _is_ancestor(root, target, committed) or not trees_match(root, committed, target):
+        raise SyncError("parent pin is newer than or diverges from origin/master")
 
 
 def sync_submodule(root: Path, path: str) -> bool:
-    """Sync one submodule's gitlink and mirrors to its canonical commit.
+    """Sync one clean submodule and its parent gitlink to reviewed master.
 
     Args:
         root: Parent repository root.
         path: Submodule path relative to the root.
 
     Returns:
-        ``True`` when the parent's gitlink was restaged.
+        True only when this call staged a different gitlink.
+
+    Raises:
+        SyncError: A local change, ambiguous state or failed Git operation blocked sync.
     """
     sub_root = root / path
     if not (sub_root / ".git").exists():
-        print(f"  {path}: not initialised; skipped")
-        return False
-    status, _ = _git(sub_root, "fetch", "--quiet", _CANONICAL_REMOTE)
-    if status != 0:
-        print(f"  {path}: cannot reach {_CANONICAL_REMOTE}; skipped")
-        return False
-    rev_status, target = _git(sub_root, "rev-parse", f"{_CANONICAL_REMOTE}/{_BRANCH}")
-    if rev_status != 0 or not target:
-        print(f"  {path}: no {_CANONICAL_REMOTE}/{_BRANCH}; skipped")
-        return False
-    _, current = _git(sub_root, "rev-parse", "HEAD")
-    _align_mirrors(sub_root, path, target)
-    if current == target:
-        print(f"  {path}: already at {target[:7]}")
-        return False
+        raise SyncError("submodule is not initialised")
+    pins = _parent_pins(root, path)
+    _checked(
+        sub_root,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        _CANONICAL_REMOTE,
+        f"{_LOCAL_REF}:{_REMOTE_REF}",
+    )
+    target = _commit(sub_root, _REMOTE_REF)
+    _require_safe_pin(sub_root, pins, target)
     _checkout_target(sub_root, target)
-    _git(root, "add", path)
-    print(f"  {path}: gitlink {current[:7]} -> {target[:7]}")
+    _verify_checkout(sub_root, target)
+    if _parent_pins(root, path) != pins:
+        raise SyncError("parent gitlink moved during sync")
+    if pins[1] == target:
+        print(f"  {path}: master tracks origin/master at {target[:12]}, gitlink current")
+        return False
+    _checked(root, "add", "--", path)
+    if _parent_pins(root, path) != (pins[0], target):
+        raise SyncError("parent gitlink changed or was not staged at the fetched commit")
+    _verify_checkout(sub_root, target)
+    print(f"  {path}: gitlink {pins[1][:12]} -> {target[:12]}")
     return True
 
 
-def main() -> int:
-    """Sync every submodule gitlink to its reviewed canonical commit.
+def main(argv: Sequence[str] | None = None) -> int:
+    """Sync every declared module and report an incomplete sweep to the caller.
+
+    Args:
+        argv: Optional command line arguments for an isolated invocation.
 
     Returns:
-        Zero on success; one when ``.gitmodules`` is missing.
+        Zero if all requested operations succeeded, otherwise one.
     """
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--align-mirrors",
+        action="store_true",
+        help="Owner only. Fetch and push configured mirrors, which may use SSH.",
+    )
+    options = parser.parse_args(argv)
     root = _default_root()
     gitmodules = root / _GITMODULES
     if not gitmodules.is_file():
-        print("sync-gitlinks: no .gitmodules; nothing to do")
+        print("sync-gitlinks: no .gitmodules")
         return 1
     print("sync-gitlinks: pointing submodule gitlinks at origin/master")
     changed = 0
+    unresolved = 0
     for path in submodule_paths(gitmodules.read_text(encoding="utf-8")):
-        if sync_submodule(root, path):
-            changed += 1
+        try:
+            if sync_submodule(root, path):
+                changed += 1
+            if options.align_mirrors:
+                sub_root = root / path
+                target = _parent_pins(root, path)[1]
+                _verify_checkout(sub_root, target)
+                _align_mirrors(sub_root, path, target)
+        except (SyncError, OSError) as exc:
+            unresolved += 1
+            print(f"  {path}: unresolved ({exc})")
     if changed:
-        print(f"sync-gitlinks: {changed} gitlink(s) restaged; review and commit")
-    else:
-        print("sync-gitlinks: all gitlinks already canonical")
+        print(f"sync-gitlinks: {changed} gitlink(s) restaged for review")
+    if unresolved:
+        print(f"sync-gitlinks: {unresolved} unresolved module(s), review git status")
+        return 1
+    print("sync-gitlinks: all gitlinks and tracking branches verified")
     return 0
 
 

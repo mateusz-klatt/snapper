@@ -42,6 +42,9 @@ import snapper.data.repository as repo
 import snapper.data.repository as repository
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.trade.command_request import order_request_from_command
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.data import repository as repo_module
@@ -51,6 +54,8 @@ from snapper.data.models import ExecutionPlan
 from snapper.data.models import ExecutionPlanCheckpoint
 from snapper.data.models import ExecutionPlanDecisionOutbox
 from snapper.data.models import InstrumentOrderCapability
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import Position
 from snapper.data.models import PositionCycle
@@ -64,6 +69,9 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueFeeSchedule
 from snapper.data.models import Wallet
+from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
+from snapper.data.protective_plan_recovery import load_protective_retry_source
+from snapper.data.protective_plan_recovery import release_refused_protective_reservation
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
 from snapper.data.repository import Repository
@@ -78,6 +86,8 @@ from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import CandleWindowQuery
 from snapper.data.repository_types import ExecutionInsertRow
+from snapper.data.repository_types import ExecutionPlanInsertRow
+from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import FundingRateInsertRow
 from snapper.data.repository_types import MarketSnapshotRow
 from snapper.data.repository_types import OrderInsertRow
@@ -90,6 +100,7 @@ from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import TradeRow
 from snapper.data.repository_types import TradeUpsertRow
 from snapper.data.repository_types import VenueEventInsertRow
+from snapper.data.repository_types import protective_plan_cancel_child
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 from tests.helpers.order_resolution import skip_resolution_admission
 
@@ -8898,7 +8909,7 @@ async def test_update_execution_plan_status_not_found(tmp_path: Path) -> None:
     assert result is None
 
 
-def _claim_cancel_plan_payload(now: datetime, status: str = "active") -> dict[str, Any]:
+def _claim_cancel_plan_payload(now: datetime, status: str = "active") -> ExecutionPlanInsertRow:
     """Insert payload for the cancel-claim repo tests."""
     return {
         "plan_type": "manual_once",
@@ -8922,6 +8933,63 @@ def _claim_cancel_plan_payload(now: datetime, status: str = "active") -> dict[st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expected_child", "cancelled"),
+    [("obsolete", False), ("replacement", True), ("replacement", False)],
+)
+async def test_guarded_plan_status_requires_current_nonterminal_child(
+    tmp_path: Path, expected_child: str, cancelled: bool
+) -> None:
+    """Apply a protective order-status event to its current parent only.
+
+    Given a replacement or cancellation committed after the event's timestamp,
+    When the callback attempts a child-guarded plan status update,
+    Then only the current child of a nonterminal plan can advance that revision.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'guarded-plan.db'}")
+    await repo.create_all()
+    replacement_at = datetime.now(UTC)
+    event_at = replacement_at - timedelta(seconds=1)
+    payload = _claim_cancel_plan_payload(event_at - timedelta(seconds=1))
+    payload["plan_type"] = "bracket"
+    payload["params"] = {"child_client_order_id": "obsolete"}
+    _, plan_id = await repo.insert_execution_plan(payload)
+    await repo.revise_execution_plan_params(
+        plan_id,
+        {"child_client_order_id": None, "child_client_order_ids": ["replacement"]},
+        replacement_at,
+        "replace",
+        2,
+    )
+    if cancelled:
+        assert await repo.update_execution_plan_status(
+            plan_id, "cancelled", replacement_at, "cancel", 3
+        )
+
+    updated = await repo.update_execution_plan_status(
+        plan_id,
+        "failed",
+        event_at,
+        "status-event",
+        4,
+        expected_child_client_order_id=expected_child,
+    )
+
+    current_plan = await repo.get_execution_plan(plan_id, as_of=None)
+    assert current_plan is not None
+    assert current_plan["timestamp"] >= replacement_at
+    if cancelled:
+        assert updated is None
+        assert current_plan["status"] == "cancelled"
+    elif expected_child == "obsolete":
+        assert updated is None
+        assert current_plan["status"] == "active"
+    else:
+        assert updated is not None
+        assert current_plan["status"] == "failed"
+
+
+@pytest.mark.asyncio
 async def test_claim_execution_plan_cancel_claims_when_actionable(tmp_path: Path) -> None:
     """Given an active plan, When claiming, Then outcome=claimed + key persisted."""
     db_path = tmp_path / "claim_cancel.db"
@@ -8942,6 +9010,362 @@ async def test_claim_execution_plan_cancel_claims_when_actionable(tmp_path: Path
     assert result["plan"] is not None
     assert result["plan"]["status"] == "cancel_requested"
     assert result["plan"]["cancel_idempotency_key"] == "key-A"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "send_evidence",
+    [
+        "unsent",
+        "closed",
+        "failed",
+        "started",
+        "unreserved",
+        "unlinked",
+        "initial",
+        "venue_id",
+        "acked",
+    ],
+)
+async def test_protective_cancel_claim_reads_current_replacement(
+    tmp_path: Path, send_evidence: str
+) -> None:
+    """Claim the latest protective plan revision under the wallet fence.
+
+    Given: A replacement revision newer than the caller's cancel timestamp.
+    When: The cancel transaction claims the plan and checks durable evidence.
+    Then: Only the proven unsent replacement releases its reservation and cannot dispatch.
+    """
+    db_path = tmp_path / "protective_cancel.db"
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    await repo.create_all()
+    replacement_at = datetime.now(UTC)
+    requested_at = replacement_at - timedelta(seconds=1)
+    _, plan_id = await repo.insert_execution_plan(
+        {
+            **_claim_cancel_plan_payload(replacement_at - timedelta(seconds=2)),
+            "plan_type": "bracket",
+            "wallet_public_id": _TEST_WALLET_A,
+            "params": {"child_client_order_id": "previous", "native_instrument": "BTC-USD"},
+        }
+    )
+    child_ids: list[JsonValue] = [] if send_evidence == "unlinked" else ["replacement"]
+    await repo.revise_execution_plan_params(
+        public_id=plan_id,
+        param_updates={"child_client_order_id": None, "child_client_order_ids": child_ids},
+        bus_time=replacement_at,
+        session_id="s2",
+        sequence_id=2,
+    )
+    _, replacement_id = await repo.insert_trade_command(
+        {
+            "command_type": "create",
+            "shard_key": "kraken:BTC-USD:live",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "strategy_id": "bracket",
+            "client_order_id": "replacement",
+            "venue_client_id": "replacement",
+            "side": "sell",
+            "order_type": "market",
+            "quantity": 1,
+            "reduce_only": True,
+            "status": "failed" if send_evidence == "failed" else "dispatched",
+            "created_at": replacement_at,
+            "session_id": "s2",
+            "sequence_id": 2,
+            "timestamp": replacement_at,
+            "plan_public_id": plan_id,
+            "wallet_public_id": _TEST_WALLET_A,
+            "supersedes_command_id": (
+                None if send_evidence == "initial" else "00000000-0000-4000-8000-0000000f0003"
+            ),
+            "exchange_order_id": "known-order-id" if send_evidence == "venue_id" else None,
+        }
+    )
+    if send_evidence == "acked":
+        await repo.update_trade_command_status(
+            replacement_id, "accepted", datetime.now(UTC), "s2", 3, acked_at=replacement_at
+        )
+    async with repo.live_wallet_writer(_TEST_WALLET_A) as session:
+        if send_evidence != "unreserved":
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=_TEST_WALLET_A, client_id="replacement", intent={}, upper_eur="1"
+                )
+            )
+        if send_evidence in ("started", "closed"):
+            await session.flush()
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=_TEST_WALLET_A,
+                    client_id="replacement",
+                    fact=send_evidence,
+                    recorded_at=replacement_at,
+                    detail={"basis": "never_sent"} if send_evidence == "closed" else None,
+                )
+            )
+        await session.commit()
+
+    claimed = await repo.claim_execution_plan_cancel(
+        public_id=plan_id,
+        idempotency_key="cancel-key",
+        bus_time=requested_at,
+        session_id="s3",
+        sequence_id=3,
+        cancel_requested_at=requested_at,
+    )
+
+    assert claimed["outcome"] == "claimed"
+    unsent = send_evidence in ("unsent", "closed", "failed")
+    assert claimed["protective_child_unsent"] is unsent
+    current_plan = claimed["plan"]
+    assert current_plan is not None
+    assert current_plan["timestamp"] >= replacement_at
+    assert current_plan["params"]["child_client_order_ids"] == child_ids
+    expected_status = "cancelled" if unsent else "cancel_requested"
+    assert current_plan["status"] == expected_status
+    assert current_plan["completed_at"] == (current_plan["timestamp"] if unsent else None)
+    assert await repo.get_execution_plan(plan_id, as_of=current_plan["timestamp"]) == current_plan
+    await _assert_protective_cancel_command(repo, current_plan, replacement_id, send_evidence)
+
+
+async def _assert_protective_cancel_command(
+    repo: SQLAlchemyRepository, plan: ExecutionPlanRow, replacement_id: str, send_evidence: str
+) -> None:
+    """Check the replacement outcome without running an executor or reconciler.
+
+    Args:
+        repo: Repository backed by this test's pristine database clone.
+        plan: Plan revision returned by the cancellation transaction.
+        replacement_id: Durable identity of the replacement command.
+        send_evidence: Evidence present before the cancellation raced the send.
+    """
+    bus_time = plan["timestamp"]
+    command = await repo.get_trade_command_by_public_id(replacement_id, as_of=bus_time)
+    assert command is not None
+    events = await repo.get_order_lifecycle_events(["replacement"])
+    async with repo.session() as session:
+        key = (_TEST_WALLET_A, "replacement")
+        closed = await session.get(LiveWalletReservationFact, (*key, "closed"))
+        started = await session.get(LiveWalletReservationFact, (*key, "started"))
+        assert (started is not None) == (send_evidence == "started")
+    if plan["status"] != "cancelled":
+        assert command["status"] == ("accepted" if send_evidence == "acked" else "dispatched")
+        if send_evidence == "acked":
+            assert command["acked_at"] is not None and command["exchange_order_id"] is None
+        assert closed is None
+        assert not events
+        return
+    assert closed is not None
+    assert closed.detail == {"basis": "never_sent"}
+    assert command["status"] == "failed"
+    if send_evidence == "failed":
+        assert command["terminal_at"] is None
+        assert not events
+        return
+    assert command["last_error"] == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+    assert command["terminal_at"] == bus_time
+    historical = await repo.get_trade_command_by_public_id(
+        replacement_id, as_of=bus_time - timedelta(microseconds=1)
+    )
+    assert historical is not None and historical["status"] == "dispatched"
+    assert len(events) == 1
+    assert events[0]["command_public_id"] == replacement_id
+    assert events[0]["event_type"] == "order_interlock_blocked"
+    assert events[0]["error"] == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+
+    replay = await repo.claim_execution_plan_cancel(
+        plan["public_id"], "cancel-key", bus_time, "s3", 4, bus_time
+    )
+    assert replay["outcome"] == "replay"
+    assert replay["plan"] == plan
+    assert await repo.get_order_lifecycle_events(["replacement"]) == events
+
+
+@pytest.mark.asyncio
+async def test_protective_cancel_requires_plan_to_still_exist_under_wallet_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archived plan must not be recreated by a pending cancellation.
+
+    Given: The cancellation request scoped a live protective plan to its wallet.
+    When: The plan stops being current before cancellation acquires the wallet fence.
+    Then: There is no cancel transition and the previous revision remains historical.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'archived-plan.db'}")
+    await repo.create_all()
+    now = datetime.now(UTC)
+    created_at = now - timedelta(seconds=1)
+    payload = _claim_cancel_plan_payload(created_at)
+    payload["plan_type"] = "bracket"
+    payload["wallet_public_id"] = _TEST_WALLET_A
+    _, plan_id = await repo.insert_execution_plan(payload)
+    find_wallet = repo._live_protective_cancel_wallet
+
+    async def archive_after_wallet_read(public_id: str) -> str | None:
+        """Retire the plan after its scope is read, through a competing transaction.
+
+        Args:
+            public_id: Protective plan scoping the pending cancel request.
+
+        Returns:
+            The wallet observed before the plan was archived.
+        """
+        wallet_id = await find_wallet(public_id)
+        assert wallet_id == _TEST_WALLET_A
+        async with repo.live_wallet_writer(wallet_id) as session:
+            await session.execute(
+                sqlalchemy_update(ExecutionPlan)
+                .where(ExecutionPlan.public_id == public_id, ExecutionPlan.known_to == KNOWN_TO_MAX)
+                .values(known_to=now)
+            )
+            await session.commit()
+        return wallet_id
+
+    monkeypatch.setattr(repo, "_live_protective_cancel_wallet", archive_after_wallet_read)
+    result = await repo.claim_execution_plan_cancel(plan_id, "key", now, "s2", 2, now)
+
+    assert result == {"outcome": "not_found", "plan": None}
+    assert await repo.get_execution_plan(plan_id, as_of=None) is None
+    historic = await repo.get_execution_plan(plan_id, as_of=created_at)
+    assert historic is not None and historic["status"] == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_child", [False, True], ids=["conflicting-evidence", "stale-child"])
+async def test_protective_retry_keeps_reservation_without_current_refusal_proof(
+    tmp_path: Path, stale_child: bool
+) -> None:
+    """Refuse to release a protective reservation on stale or conflicting evidence.
+
+    Given: A fired protective child has a retryable failure and a retained reservation.
+    When: Its command stops being current or conflicting lifecycle evidence arrives.
+    Then: The fenced retry check preserves the reservation and the plan's child link.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'protective-retry.db'}")
+    await repo.create_all()
+    happened_at = datetime.now(UTC) - timedelta(seconds=2)
+    payload = _claim_cancel_plan_payload(happened_at)
+    payload["plan_type"] = "bracket"
+    payload["wallet_public_id"] = _TEST_WALLET_A
+    payload["params"] = {"child_client_order_ids": ["previous"], "native_instrument": "BTC-USD"}
+    _, plan_id = await repo.insert_execution_plan(payload)
+    _, command_id = await repo.insert_trade_command(
+        {
+            "command_type": "create",
+            "shard_key": "kraken:BTC-USD:live",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "strategy_id": "bracket",
+            "client_order_id": "previous",
+            "venue_client_id": "previous",
+            "side": "sell",
+            "order_type": "market",
+            "quantity": 1,
+            "reduce_only": True,
+            "status": "dispatched",
+            "created_at": happened_at,
+            "timestamp": happened_at,
+            "session_id": "first-send",
+            "sequence_id": 1,
+            "plan_public_id": plan_id,
+            "wallet_public_id": _TEST_WALLET_A,
+        }
+    )
+    await repo.update_trade_command_status(
+        command_id,
+        "failed",
+        happened_at + timedelta(seconds=1),
+        "retire",
+        2,
+        last_error=PROTECTIVE_DISPATCH_EXPIRED,
+    )
+    plan = await repo.get_execution_plan(plan_id, as_of=None)
+    assert plan is not None
+    previous = await load_protective_retry_source(repo, plan, "previous")
+    assert previous is not None and previous["public_id"] == command_id
+    await _invalidate_protective_retry(repo, command_id, stale_child)
+
+    assert not await release_refused_protective_reservation(repo, plan, previous)
+
+    async with repo.session() as session:
+        key = (_TEST_WALLET_A, "previous")
+        assert await session.get(LiveWalletReservation, key) is not None
+        assert await session.get(LiveWalletReservationFact, (*key, "closed")) is None
+    assert await repo.get_execution_plan(plan_id, as_of=None) == plan
+
+
+async def _invalidate_protective_retry(
+    repo: SQLAlchemyRepository, command_id: str, stale_child: bool
+) -> None:
+    """Insert the retained reservation and change the observed retry evidence.
+
+    Args:
+        repo: Repository for the fired protective child.
+        command_id: Durable identity read by the preliminary retry lookup.
+        stale_child: Whether the command was retired before the fenced read.
+    """
+    now = datetime.now(UTC)
+    async with repo.live_wallet_writer(_TEST_WALLET_A) as session:
+        session.add(
+            LiveWalletReservation(
+                wallet_id=_TEST_WALLET_A, client_id="previous", intent={}, upper_eur="1"
+            )
+        )
+        if stale_child:
+            await session.execute(
+                sqlalchemy_update(TradeCommand)
+                .where(TradeCommand.public_id == command_id, TradeCommand.known_to == KNOWN_TO_MAX)
+                .values(known_to=now)
+            )
+        else:
+            await repo.insert_venue_event_in_transaction(
+                session,
+                {
+                    "event_type": "order_rejected",
+                    "wallet_public_id": _TEST_WALLET_A,
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "shard_key": "kraken:BTC-USD:live",
+                    "client_order_id": "previous",
+                    "command_public_id": command_id,
+                    "side": "sell",
+                    "session_id": "late-refusal",
+                    "sequence_id": 3,
+                    "received_at": now,
+                    "timestamp": now,
+                },
+            )
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"child_client_order_id": "legacy"}, "legacy"),
+        ({"child_client_order_ids": [], "child_client_order_id": "legacy"}, "legacy"),
+        ({"child_client_order_ids": ["current"], "child_client_order_id": "current"}, "current"),
+        ({"child_client_order_ids": ["current"], "child_client_order_id": "different"}, None),
+        ({"child_client_order_ids": ["current", "other"]}, None),
+        ({"child_client_order_ids": "current", "child_client_order_id": "legacy"}, None),
+        ({"child_client_order_ids": [None]}, None),
+        ({"child_client_order_id": ""}, None),
+    ],
+)
+def test_protective_cancel_child_requires_unambiguous_identity(
+    params: JsonObject, expected: str | None
+) -> None:
+    """Read an exact current or legacy protective child for cancellation.
+
+    Given persisted plan params in current, legacy, or malformed form,
+    When cancellation looks for exactly one child,
+    Then ambiguous or malformed identities never become venue targets.
+    """
+    assert protective_plan_cancel_child(params) == expected
 
 
 @pytest.mark.asyncio
@@ -12147,6 +12571,15 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(
     await r.create_all()
     old = datetime.now(UTC) - timedelta(seconds=600)
     await r.insert_trade_command(_phase_e_command("cmd-bare", "cid-bare", created_at=old))
+    foreign = _phase_e_event("cid-bare", "order_accepted", 4)
+    foreign["wallet_public_id"] = "wallet-2"
+    await r.insert_venue_event(foreign)
+    stale = _phase_e_event("cid-bare", "fill_observed", 5)
+    stale["received_at"] = old - timedelta(seconds=1)
+    await r.insert_venue_event(stale)
+    superseded = _phase_e_event("cid-bare", "order_accepted", 6)
+    superseded["command_public_id"] = "different-command"
+    await r.insert_venue_event(superseded)
     await r.insert_trade_command(
         _phase_e_command("cmd-unknown", "cid-unknown", created_at=old + timedelta(seconds=1))
     )
@@ -12258,11 +12691,11 @@ async def test_get_rejected_commands_with_later_live_evidence(
 
 @pytest.mark.asyncio
 async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
-    """The identity lookup returns the newest active row's triple.
+    """The identity lookup returns the newest active row's identity and filled size.
 
     Given: an active orders row for the cid,
     When: get_order_identity_for_client_order_id runs,
-    Then: (id, public_id, exchange_order_id) returns; an unknown cid
+    Then: (id, public_id, exchange_order_id, filled_size) returns; an unknown cid
         returns None.
     """
     db_path = tmp_path / "order_identity.db"
@@ -12305,8 +12738,41 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident")
+    assert identity == (oid, opid, "ex-ident", 0.0)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
+    ahead = now + timedelta(hours=1)
+    oid_ahead, opid_ahead = await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-ahead",
+        exchange_order_id="ex-ahead",
+        created_at=ahead,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="open",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=4,
+        timestamp=ahead,
+        wallet_public_id="wallet-1",
+    )
+    oid_ahead_v2 = await r.update_order(
+        order_id=oid_ahead,
+        status="partially_filled",
+        updated_at=ahead,
+        session_id="s1",
+        sequence_id=5,
+        timestamp=ahead,
+        filled_size=0.4,
+        average_price=100.0,
+    )
+    assert await r.get_order_identity_for_client_order_id("cid-ahead", now) == (
+        oid_ahead_v2,
+        opid_ahead,
+        "ex-ahead",
+        0.4,
+    )
 
 
 @pytest.mark.asyncio

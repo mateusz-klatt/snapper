@@ -49,7 +49,7 @@ def test_order_resolution_migration_cycles_and_guards_evidence(
     url = f"sqlite:///{migrated_db_path}"
     config.set_main_option("sqlalchemy.url", url)
     revision = ScriptDirectory.from_config(config).get_revision("0086")
-    assert revision is not None and isinstance(revision.down_revision, str)
+    assert revision is not None and revision.down_revision == "0085"
     parent = revision.down_revision
     engine = create_engine(url)
     try:

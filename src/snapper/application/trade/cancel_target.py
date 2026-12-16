@@ -15,7 +15,9 @@ from typing import Protocol
 
 from loguru import logger
 
+from snapper.core.live_halt_risk import live_halt_cancel_attempt
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_store import halt_target_id
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
@@ -256,13 +258,17 @@ async def resolve_and_hydrate_awaiting_target_cancel(
         ``"hydrated"``, ``"unresolved"``, ``"race_lost"``, or ``"error"``.
     """
     try:
-        exchange_order_id = await cancel_target_exchange_order_id(
-            store,
-            cancel["client_order_id"],
-            cancel["exchange"],
-            stamp.bus_time,
-            scope=cancel,
-        )
+        if live_halt_cancel_attempt(cancel.get("idempotency_key")) is not None:
+            async with store.session() as session:
+                exchange_order_id = await halt_target_id(session, cancel)
+        else:
+            exchange_order_id = await cancel_target_exchange_order_id(
+                store,
+                cancel["client_order_id"],
+                cancel["exchange"],
+                stamp.bus_time,
+                scope=cancel,
+            )
     except Exception as exc:
         if log_error:
             logger.error(

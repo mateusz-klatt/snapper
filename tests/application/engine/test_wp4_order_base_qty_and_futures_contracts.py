@@ -120,6 +120,9 @@ def _spot_engine(spec_override: dict[str, object] | None = None) -> TradingEngin
     publisher.send = AsyncMock()
     repository = MagicMock(spec=SQLAlchemyRepository)
     repository.insert_trade_command = AsyncMock(return_value=(1, "spot-cmd-1"))
+    repository.session.return_value.__aenter__.return_value.execute = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[]))
+    )
     base_spec: dict[str, object] = {
         "public_id": _SPOT_INSTRUMENT_ID,
         "lot_size": 1e-8,

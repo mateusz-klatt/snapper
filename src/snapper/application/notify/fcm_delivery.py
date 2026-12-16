@@ -55,10 +55,39 @@ class FcmDeliveryService:
             now: UTC allocation boundary for the immutable hint expiry.
             beta: Current rollout policy, or None when no gate is supplied.
         """
+        for delivery in await self.prepare_deliveries(event, now, beta):
+            public_id = await self.repo.insert_alert_delivery(delivery)
+            await self.attempt_queued(public_id, now)
+
+    async def attempt_queued(self, public_id: str, now: datetime) -> None:
+        """Read a committed Android hint before its first provider attempt.
+
+        Args:
+            public_id: Delivery identity.
+            now: Time of the attempt.
+        """
+        row = await self.repo.get_delivery_by_public_id(public_id)
+        if row is not None:
+            await self.attempt(row, now)
+
+    async def prepare_deliveries(
+        self, event: AlertEventRow, now: datetime, beta: PushBetaConfig | None
+    ) -> list[AlertDeliveryInsertRow]:
+        """Resolve Android targets before committing the alert and its outbox.
+
+        Args:
+            event: Alert with its captured authority scope.
+            now: Queue time.
+            beta: Rollout policy.
+
+        Returns:
+            Immutable device bindings for the initial delivery attempts.
+        """
+        deliveries: list[AlertDeliveryInsertRow] = []
         if beta is not None and not beta.includes(event["user_public_id"]):
-            return
+            return deliveries
         if not await AndroidConfigurationStore(self.repo).matches(self.sender.configuration):
-            return
+            return deliveries
         devices = await AndroidDeviceStore(self.repo).list_owned(event["user_public_id"])
         prefs = await self.repo.list_device_alert_prefs_for_user(event["user_public_id"])
         defaults = await self.repo.list_user_alert_defaults(event["user_public_id"])
@@ -68,7 +97,7 @@ class FcmDeliveryService:
             if not allows_device_alert(device.public_id, event, prefs, defaults, now):
                 continue
             write = self._write(now)
-            public_id = await self.repo.insert_alert_delivery(
+            deliveries.append(
                 AlertDeliveryInsertRow(
                     public_id=str(uuid7()),
                     session_id=write.session_id,
@@ -88,9 +117,7 @@ class FcmDeliveryService:
                     expires_at=now + timedelta(hours=24),
                 )
             )
-            row = await self.repo.get_delivery_by_public_id(public_id)
-            if row is not None:
-                await self.attempt(row, now)
+        return deliveries
 
     async def attempt(self, row: AlertDeliveryRow, now: datetime) -> None:
         """Claim a durable attempt, then repeat binding/scope checks after OAuth acquisition.

@@ -135,12 +135,16 @@ async def _setting(repository: Repository, key: str) -> Decimal:
     return parse_live_risk_setting(key, decrypt_if_encrypted(*row))
 
 
-async def current_live_notional_eur(repository: Repository, terms: LiveOrderTerms) -> Decimal:
+async def current_live_notional_eur(
+    repository: Repository, terms: LiveOrderTerms, *, covered_limit_exit: bool = False
+) -> Decimal:
     """Resolve execution identity and price the order without enforcing the per-order cap.
 
     Args:
         repository: Current market and instrument evidence.
         terms: Executable order terms known at admission or retained in a reservation.
+        covered_limit_exit: Permit an aged mark only for the reservation of an
+            audited, fully covered limit sale. FX must still be fresh.
 
     Returns:
         The EUR upper bound using current FX and applicable market marks.
@@ -158,7 +162,7 @@ async def current_live_notional_eur(repository: Repository, terms: LiveOrderTerm
     fx_rows = (
         await repository.get_active_usd_fx_candle_candidates("EUR") if currency == "USD" else []
     )
-    price, buffer = await _order_price(repository, terms, instrument_id)
+    price, buffer = await _order_price(repository, terms, instrument_id, covered_limit_exit)
     now = datetime.now(UTC)
     with localcontext(_UPPER_BOUND_CONTEXT):
         model = _contract_model(metadata, now, instrument_id)
@@ -168,7 +172,7 @@ async def current_live_notional_eur(repository: Repository, terms: LiveOrderTerm
 
 
 async def _order_price(
-    repository: Repository, terms: LiveOrderTerms, instrument_id: str
+    repository: Repository, terms: LiveOrderTerms, instrument_id: str, covered_limit_exit: bool
 ) -> tuple[Decimal, Decimal]:
     """Use the executable limit, or the latest fresh mark and configured buffer."""
     if terms.order_type == "limit":
@@ -178,7 +182,7 @@ async def _order_price(
         if terms.side == "buy":
             return limit, Decimal(0)
         buffer = await _setting(repository, LIVE_MARKET_ORDER_NOTIONAL_BUFFER)
-        mark = await _mark(repository, instrument_id)
+        mark = await _mark(repository, instrument_id, allow_stale=covered_limit_exit)
         with localcontext(_UPPER_BOUND_CONTEXT):
             return max(limit, mark * (1 + buffer)), Decimal(0)
     if terms.order_type != "market":
@@ -222,19 +226,23 @@ async def marked_usd_cash_eur(repository: Repository, quantity: Decimal) -> Deci
         return _usd_to_eur(quantity, rows, datetime.now(UTC))
 
 
-async def _mark(repository: Repository, instrument_id: str) -> Decimal:
-    """Load the current instrument close and reject absent or stale evidence."""
+async def _mark(
+    repository: Repository, instrument_id: str, *, allow_stale: bool = False
+) -> Decimal:
+    """Load the latest valid close, requiring freshness for exposure decisions."""
     candle = await repository.get_active_latest_1m_candle_price(instrument_id)
     now = datetime.now(UTC)
     if candle is None:
         raise ValueError("Market order lacks a mark")
-    return _fresh_close(candle["close"], candle["open_at"], now)
+    return _validated_close(candle["close"], candle["open_at"], now, allow_stale=allow_stale)
 
 
-def _fresh_close(close: float | None, open_at: datetime, now: datetime) -> Decimal:
-    """Require a positive close with a current, non-future market timestamp."""
+def _validated_close(
+    close: float | None, open_at: datetime, now: datetime, *, allow_stale: bool = False
+) -> Decimal:
+    """Require a positive close with a non-future timestamp and enforce freshness by default."""
     mark = candle_mark(close, open_at, now)
-    if mark is None or mark_is_stale(mark[1], now):
+    if mark is None or (not allow_stale and mark_is_stale(mark[1], now)):
         raise ValueError("Candle evidence is absent, invalid or stale")
     return Decimal(str(mark[0]))
 
@@ -247,7 +255,7 @@ def _usd_to_eur(amount: Decimal, rows: list[UsdFxCandleCandidateRow], now: datet
         if pair not in {("USD", "EUR"), ("EUR", "USD")}:
             continue
         try:
-            close = _fresh_close(row["close"], row["open_at"], now)
+            close = _validated_close(row["close"], row["open_at"], now)
         except ValueError:
             continue
         converted.append(amount * close if pair == ("USD", "EUR") else amount / close)

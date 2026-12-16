@@ -699,3 +699,17 @@ def test_invalid_numeric_position_evidence_is_absent(value: object) -> None:
     Then no evidence string is invented.
     """
     assert _optional_position_text({"rollovertm": value}, "rollovertm") is None
+
+
+async def test_equity_uses_eur_on_the_private_ledger_client() -> None:
+    """Request the entire equivalent balance in settlement currency.
+
+    Given an isolated ledger client and a separate order client,
+    When the sampler requests its equity evidence,
+    Then the private ledger client sends ZEUR explicitly and keeps the margin result.
+    """
+    client, ledger, _ = _client(_ledger_body(), _trade_body())
+    balance = await client.read_eur_trade_balance()
+    assert ledger.trade_params == [{"asset": "ZEUR"}]
+    assert balance.eb == "1"
+    assert client._ccxt_client.trade_params == []

@@ -1,6 +1,7 @@
 """Tests for the P&L engine valuation options resolver and single-producer AST guard."""
 
 import ast
+import unicodedata
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -14,7 +15,10 @@ from snapper.application.portfolio.pnl_engine_options import pnl_engine_options_
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SRC_ROOT = _REPO_ROOT / "src"
 _RESOLVER_PATH = _SRC_ROOT / "snapper" / "application" / "portfolio" / "pnl_engine_options.py"
-_OPTIONS_MODULE = "snapper.application.portfolio.pnl_engine_options"
+_OPTIONS_PACKAGE = "snapper.application.portfolio"
+_OPTIONS_MODULE = f"{_OPTIONS_PACKAGE}.pnl_engine_options"
+_PRIVATE_TABLE_NAMES = frozenset({"_engine_options_table", "_ENGINE_OPTIONS_BY_CALC_VERSION"})
+_GUARDED_NAMES = frozenset({"PnlEngineOptions", *_PRIVATE_TABLE_NAMES})
 
 
 def _imported_option_aliases(tree: ast.Module) -> set[str]:
@@ -112,20 +116,39 @@ def _find_private_table_references(source: str) -> list[str]:
     Returns:
         Human-readable reference descriptions with line numbers.
     """
-    private_names = {"_engine_options_table", "_ENGINE_OPTIONS_BY_CALC_VERSION"}
     violations: list[str] = []
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Name) and node.id in private_names:
+        if isinstance(node, ast.Name) and node.id in _PRIVATE_TABLE_NAMES:
             violations.append(f"line {node.lineno}: private table reference {node.id}")
-        elif isinstance(node, ast.Attribute) and node.attr in private_names:
+        elif isinstance(node, ast.Attribute) and node.attr in _PRIVATE_TABLE_NAMES:
             violations.append(f"line {node.lineno}: private table attribute {node.attr}")
         elif isinstance(node, ast.ImportFrom) and node.module == _OPTIONS_MODULE:
             violations.extend(
                 f"line {node.lineno}: private table import {alias.name}"
                 for alias in node.names
-                if alias.name in private_names
+                if alias.name in _PRIVATE_TABLE_NAMES
             )
     return violations
+
+
+def _find_guard_violations(source: str) -> list[str]:
+    """Run both guards on one file, parsing it only when it names a guarded symbol.
+
+    Every violation, aliased ones included, spells a guarded name somewhere in
+    the source. Python compares identifiers in NFKC form, so the text is
+    normalized the same way before the search. Skipping all other files keeps
+    the scan of ``src/`` well inside the per-test timeout on a loaded runner.
+
+    Args:
+        source: Python source text to inspect.
+
+    Returns:
+        Human-readable violation descriptions with line numbers.
+    """
+    normalized = unicodedata.normalize("NFKC", source)
+    if not any(name in normalized for name in _GUARDED_NAMES):
+        return []
+    return [*_find_engine_options_violations(source), *_find_private_table_references(source)]
 
 
 def test_pnl_engine_options_for_5c5_returns_expected_flags() -> None:
@@ -220,13 +243,63 @@ def test_ast_guard_forbids_direct_construction_outside_resolver() -> None:
         if py_file == _RESOLVER_PATH:
             continue
         source = py_file.read_text(encoding="utf-8")
-        found = [
-            *_find_engine_options_violations(source),
-            *_find_private_table_references(source),
-        ]
+        found = _find_guard_violations(source)
         if found:
             violations[str(py_file.relative_to(_REPO_ROOT))] = found
     assert violations == {}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"from {_OPTIONS_MODULE} import PnlEngineOptions as Opts\nvalue = Opts()\n",
+        f"from {_OPTIONS_PACKAGE} import pnl_engine_options as m\nvalue = m.PnlEngineOptions()\n",
+        f"from {_OPTIONS_MODULE} import _engine_options_table as table\nvalue = table()\n",
+        f"from {_OPTIONS_MODULE} import _ENGINE_OPTIONS_BY_CALC_VERSION as rows\n",
+        f"from {_OPTIONS_PACKAGE} import pnl_engine_options as m\nvalue = m._ENGINE_OPTIONS_BY_CALC_VERSION\n",
+        "value = \uff30nlEngineOptions()\n",
+        "value = m.\uff30nlEngineOptions()\n",
+        f"def make():\n    return Opts()\n\nfrom {_OPTIONS_MODULE} import PnlEngineOptions as Opts\n",
+    ],
+    ids=[
+        "alias",
+        "attribute",
+        "table-alias",
+        "rows-import",
+        "rows-attribute",
+        "full-width-name",
+        "full-width-attribute",
+        "late-alias",
+    ],
+)
+def test_tree_scan_prefilter_keeps_every_kind_of_violation(source: str) -> None:
+    """Keep violations visible through the filter used for the whole tree.
+
+    Given: A module breaking the guard once, through an alias, an attribute, or
+        a name that equals a guarded one only after NFKC normalization.
+    When: ``_find_guard_violations`` inspects it as the ``src/`` scan does.
+    Then: The violation is reported.
+    """
+    assert _find_guard_violations(source)
+
+
+def test_tree_scan_prefilter_skips_files_without_a_guarded_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip parsing for a file that can't break the guard.
+
+    Given: A module that names no guarded symbol, and a parser that always fails.
+    When: ``_find_guard_violations`` inspects it.
+    Then: It returns no violations without parsing the file.
+    """
+
+    def refuse_parse(source: str) -> ast.Module:
+        """Fail if the file is parsed."""
+        raise AssertionError(source)
+
+    monkeypatch.setattr(ast, "parse", refuse_parse)
+
+    assert _find_guard_violations("value = 1\n") == []
 
 
 def test_ast_guard_catches_planted_violations_and_allows_type_annotations() -> None:

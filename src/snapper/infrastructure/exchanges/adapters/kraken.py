@@ -41,6 +41,8 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TimeInForceEnum
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.contracts import normalize_order_status
+from snapper.infrastructure.exchanges.contracts import order_status_is_terminal
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenCandleSchema
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenExecutionSchema
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenInstrumentPairSchema
@@ -419,15 +421,17 @@ def parse_kraken_execution(data: dict[str, Any]) -> ExecutionUpdate:
     if not schema.timestamp:
         raise ValueError("Execution data missing required 'timestamp' field")
     timestamp = normalize_kraken_timestamp(schema.timestamp)
+    status = _parse_order_status(schema.order_status)
+    terminal = order_status_is_terminal(normalize_order_status(status))
     return ExecutionUpdate(
         order_id=schema.order_id or "",
         exec_type=cast(ExecType, schema.exec_type) if schema.exec_type else None,
         symbol=kraken_websocket_to_native(schema.symbol) if schema.symbol else "",
         side=_parse_order_side(schema.side),
         order_type=_parse_order_type(schema.order_type),
-        order_status=_parse_order_status(schema.order_status),
+        order_status=status,
         timestamp=timestamp,
-        cum_qty=_optional_float(schema.cum_qty),
+        cum_qty=schema.cum_qty if terminal else _optional_float(schema.cum_qty),
         cum_cost=_optional_float(schema.cum_cost),
         order_userref=schema.order_userref,
         exec_id=schema.exec_id,

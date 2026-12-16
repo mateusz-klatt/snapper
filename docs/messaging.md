@@ -234,6 +234,14 @@ attempts to update that row skip the publish. After a restart that loses the
 in-memory retry map, the still-active `Order` row remains eligible for startup
 recovery.
 
+Before a stream cancellation, an expiry or a venue-confirmed cancel request
+ends tracking, the executor publishes the order's recorded but unpublished
+fills in order. If one still cannot publish, or the order's fill recovery is
+blocked, the terminal is held the same way: the `Order` row stays
+non-terminal, the order stays tracked, and reconciliation replays the fills
+before it projects the terminal. A confirmed cancel request still answers
+with `cancelled`, as it does for held terminal evidence.
+
 After three consecutive venue reconciliation failures, the coordinator
 uses the heartbeat to halt known real shard keys for the matching
 exchange/wallet scope and to drop new cold-path signals for that scope.
@@ -328,6 +336,12 @@ resolution, alert-row builder, and `drift.<episode_public_id>` identity as
 the bus rule; the insert claim is transaction-serialized so the two paths
 cannot double-page.
 
+The sidecar also scans the live halt latch every five seconds and pages each
+latched episode once, whatever triggered it. No bus event is involved, so a
+lost frame cannot hide a stop. Recipients are the owners of every active live
+wallet and every user with `reset:live_halt`. The identity is
+`live_halt.<episode_id>`.
+
 Android provider messages are separate data-only hints containing opaque configuration,
 binding, registration and alert IDs plus a fixed expiry. They do not forward the
 private `AlertEventData` payload. The client fetches authorized details in the
@@ -343,6 +357,7 @@ content remain unchanged.
 | `alerts.<user_public_id>.margin_warning` | Margin warning |
 | `alerts.<user_public_id>.critical_system_error` | Critical system error |
 | `alerts.<user_public_id>.drift` | Portfolio drift episode opened or resolved; open pages are safety-critical and deduplicated by episode public ID |
+| `alerts.<user_public_id>.live_halt_latched` | Wallet-wide live halt (safety-critical initial page and at most one protection follow-up per recipient and episode) |
 
 Shape: `alerts.{user_public_id}.{alert_type}` (3 segments). `user_public_id`
 must be a UUID7; `alert_type` is the discriminated union in the
@@ -1164,7 +1179,14 @@ Key properties:
     from durable 1m rows. Pending repair clears only after that synthesized
     output's exact writer acknowledgement. Queue eviction or a failed write
     re-arms bounded retries; an older output acknowledgement cannot clear a
-    newer correction or expanded source gate. The in-memory repair queue does
+    newer correction or expanded source gate. When the bounded in-memory
+    repair queue is full, it evicts the oldest key of a symbol no running
+    strategy reads and that is not a Kraken catchup priority symbol, so a feed
+    break that voids windows for every symbol cannot push out a strategy's
+    windows; with only such protected keys queued, a new unprotected key is
+    refused instead. A changed strategy roster reclassifies the queued keys,
+    so a window queued before its strategy started becomes protected. The
+    in-memory repair queue does
     not survive a hard restart, and exhausted or abandoned work still requires
     an explicit bounded recovery. Each SCD2 version keeps its own knowledge
     timestamp; corrections do not rewrite what an older horizon knew.
@@ -1628,7 +1650,9 @@ the durable recovery and reconciliation backbone. At startup the
 executor recovers open orders from those rows and the `executions` log
 (rows exist only for successfully published fills):
 recorded-but-unpublished fills are republished under their original
-exec ids (every consumer dedupes by exec id), and the remaining
+exec ids (every consumer dedupes by exec id; an order whose published
+fills cannot be proven by exec id is blocked instead, see
+docs/operations.md → Blocked fill recovery), and the remaining
 venue-ahead gap is emitted as corrective fills with deterministic
 synthetic ids — fills that landed while the executor was down are
 projected instead of being silently re-baselined away (see
