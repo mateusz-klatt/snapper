@@ -894,8 +894,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._initialize_completion_state()
         self._candle_flush_loop_task: asyncio.Task[None] | None = None
         self._candle_repair_loop_task: asyncio.Task[None] | None = None
-        self._pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair] = {}
-        self._unprotected_candle_repairs: dict[_CandleRepairKey, None] = {}
+        self._pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair] = (
+            collections.OrderedDict()
+        )
+        self._unprotected_candle_repairs: collections.OrderedDict[_CandleRepairKey, None] = (
+            collections.OrderedDict()
+        )
         self._pending_late_candle_drops: dict[_LateCandleDropKey, _PendingLateCandleDrop] = {}
         self._repair_drop_key_by_repair_key: dict[_CandleRepairKey, _LateCandleDropKey] = {}
         self._candle_repair_event: asyncio.Event = asyncio.Event()
@@ -3783,7 +3787,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """Free one slot for a new repair key when the queue is full.
 
         The victim is the oldest unprotected key, read in constant time from an
-        insertion-ordered index of the keys that were unprotected when queued,
+        ``OrderedDict`` index of the keys that were unprotected when queued (a
+        plain dict's first key costs a walk over the slots its FIFO churn left
+        behind),
         so admission stays cheap during a burst. Protection is decided once, at
         enqueue. When no unprotected key is queued, a protected new key evicts the oldest one, and an
         unprotected new key is refused instead, so a feed break that voids
