@@ -217,6 +217,36 @@ an earlier completion from changing a reopened ticket. Confirmation amounts use
 the selected quote currency. Supported maker-only and reduce-only controls are
 shown according to the selected execution route.
 
+## Fee currency on Kraken spot sells
+
+Kraken charges a spot sell in the sold asset by default, so selling a whole
+position leaves nothing to pay the fee with. The trading engine therefore
+requests a quote-currency fee (`fciq`) on unleveraged spot sells. Kraken can
+override this preference. Manual and plan orders keep the venue default.
+
+For ordinary spot orders, including manual and plan orders, Snapper books a
+streamed quote fee in the quote currency. It uses the USD equivalent when
+Kraken charges the traded coin or splits the fee across assets. After a
+publish failure, restart or adoption, the executor retries recorded fills
+in order before publishing a later stream fill or correcting a gap. Each
+retry keeps the recorded execution ID, fee amount and fee currency, even
+when a cumulative fee adjustment is tiny or zero. If a later trade has no
+execution ID and an earlier fill still cannot publish, the executor leaves
+the gap for reconciliation. It needs an ID to retry the trade in order.
+
+**Known limitation for missing trades.** Both the CCXT and native Kraken
+spot snapshot parsers infer the cumulative commission's currency from
+`oflags`. They use the quote currency for `fciq` and the base currency for
+`fcib`. With neither flag, the currency is unknown and a gap correction
+books no fee.
+
+If every trade was missed and Kraken overrode the preference or split the
+fee, a correction can book the commission in the wrong currency. If earlier
+streamed fills booked a USD equivalent, a correction in a different currency
+can count those fees again. This can happen with `fcib`, with one-shot orders,
+or when the one-shot lookup failed. Check Kraken's trades and ledger entries
+for the amounts charged in each currency.
+
 ## Durable request consistency
 
 The outbox and the final executor creation boundary verify that a durable
