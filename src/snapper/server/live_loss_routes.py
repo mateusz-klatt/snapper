@@ -6,6 +6,7 @@ Status requires ``stop:live_trading``. Every action requires
 
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from typing import Annotated
 from typing import Literal
@@ -37,6 +38,7 @@ from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import LIVE_LOSS_STATE_UNAVAILABLE
 from snapper.data.live_loss_store import LiveLossClockError
 from snapper.data.repository import Repository
@@ -108,6 +110,13 @@ def _require_active_admin(principal: AuthPrincipal) -> None:
         )
 
 
+def _refused_caller(principal: AuthPrincipal) -> JsonObject:
+    """Attribute a refused funding request to what the caller really is."""
+    if principal.delegate_public_id is not None:
+        return {"actor_kind": "delegate", "delegate_public_id": principal.delegate_public_id}
+    return {"actor_kind": "user" if principal.is_active else "inactive_user"}
+
+
 async def _authorize_funding(
     repository: Repository,
     request: LossAdminRequest,
@@ -123,7 +132,7 @@ async def _authorize_funding(
             repository,
             partial(
                 audit_funding_refusal,
-                request=request,
+                request=replace(request, refused_caller=_refused_caller(principal)),
                 ledger_ids=body.ledger_ids,
                 anchor_id=str(body.anchor_id),
                 error=LiveHaltRequestError("live_loss_human_only", str(exc.detail)),

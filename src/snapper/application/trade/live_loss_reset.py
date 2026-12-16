@@ -7,8 +7,15 @@ unresolved deadline at once. After a successful owner review, the same
 transaction closes budgets whose wallet left the account. The old loss
 stays in history and the reset records the closure. A replacement wallet
 needs a fresh seal while trading is still halted.
+
+A wallet that is still live but whose newest sample names another account
+keeps its budget open. That sample can come from a key that was replaced by
+mistake, and closing the budget would let a later seal grant a second limit.
+The reset refuses until the owner names the budget's anchor ID, or until the
+wallet samples its own account again.
 """
 
+from collections.abc import Collection
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
@@ -16,12 +23,46 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.json_types import JsonObject
+from snapper.core.live_loss_risk import LIVE_LOSS_BUDGET_DISPLACED
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
+from snapper.core.live_loss_risk import LIVE_LOSS_RELEASE_INVALID
 from snapper.core.live_loss_risk import LIVE_LOSS_SAMPLE_STALE
 from snapper.core.live_loss_risk import outage_stage
+from snapper.data.live_loss_store import AnchorPartition
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.models import LiveLossAnchor
+
+
+def reset_release_refusal(
+    partition: AnchorPartition, release: Collection[str]
+) -> tuple[str, str] | None:
+    """Refuse a reset that would keep a displaced budget unreviewed or close the wrong one.
+
+    Args:
+        partition: Open budgets, split with the anchor IDs the owner named.
+        release: Anchor IDs the owner named in the reset request.
+
+    Returns:
+        A stable code and an explanation, or None when the named budgets may close.
+    """
+    if partition.displaced:
+        named = ", ".join(anchor.anchor_id for anchor in partition.displaced)
+        return (
+            LIVE_LOSS_BUDGET_DISPLACED,
+            (
+                f"A live wallet's newest sample names another Kraken account, so budget {named} "
+                "stays open. Restore the wallet's key and wait for a sample, or name the anchor "
+                "ID to close the budget"
+            ),
+        )
+    closable = {anchor.anchor_id for anchor in partition.orphaned}
+    if unknown := sorted(set(release) - closable):
+        return (
+            LIVE_LOSS_RELEASE_INVALID,
+            f"Anchor {', '.join(unknown)} is not a budget this reset may close",
+        )
+    return None
 
 
 async def live_loss_reset_refusal(

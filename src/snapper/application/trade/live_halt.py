@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.trade.live_halt_protection import unresolved_halt_orders
 from snapper.application.trade.live_loss_reset import close_orphan_loss_budgets
 from snapper.application.trade.live_loss_reset import live_loss_reset_refusal
+from snapper.application.trade.live_loss_reset import reset_release_refusal
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
@@ -114,6 +115,21 @@ class LiveHaltActor:
     kind: LiveHaltActorKind
     name: str
     transport: LiveHaltTransport
+
+
+@dataclass(frozen=True, slots=True)
+class LiveHaltResetAcknowledgement:
+    """What the owner explicitly accepts with a reset.
+
+    Attributes:
+        override_unresolved: Accept and audit unresolved stop targets.
+        release_anchor_ids: Anchor IDs of loss budgets that a live wallet still
+            holds on an account its newest sample doesn't name. The owner
+            reviewed them, and the reset closes them.
+    """
+
+    override_unresolved: bool = False
+    release_anchor_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,11 +270,13 @@ async def reset_live_halt(
     actor: LiveHaltActor,
     *,
     episode_id: str,
-    override_unresolved: bool = False,
+    acknowledged: LiveHaltResetAcknowledgement | None = None,
 ) -> LiveHaltState:
     """Release one latch episode for the owner while live mode stays halted.
 
-    Close orphaned loss budgets and audit them in the caller's transaction.
+    Close orphaned loss budgets and audit them in the caller's transaction. A
+    live wallet's budget on an account that its newest sample doesn't name
+    closes only when the owner names its anchor ID.
 
     Args:
         session: Caller-owned session.
@@ -267,7 +285,8 @@ async def reset_live_halt(
         episode_id: Episode the owner reviewed, as returned by status. It is
             compared under the writer lock, so a stale reset never clears a
             newer stop.
-        override_unresolved: Explicitly accept and audit unresolved orders.
+        acknowledged: Unresolved orders and displaced budgets the owner accepts.
+            None accepts neither.
 
     Returns:
         The released state.
@@ -281,6 +300,7 @@ async def reset_live_halt(
         raise LiveHaltRequestError(
             "live_halt_reset_owner_only", "Only the owner can reset the live halt latch"
         )
+    accepted = acknowledged or LiveHaltResetAcknowledgement()
     reason = _require_text("reason", reason, _MAX_REASON_LENGTH)
     await reserve_live_halt_write(session)
     write = HaltWrite(actor, datetime.now(UTC), SequenceTracker())
@@ -292,19 +312,20 @@ async def reset_live_halt(
             "live_halt_episode_mismatch", "A different stop is active. Read its status first"
         )
     await _require_halted_mode(session)
-    current, orphaned = await partition_anchors(session)
-    if refusal := await live_loss_reset_refusal(session, current):
+    anchors = await partition_anchors(session, accepted.release_anchor_ids)
+    refusal = reset_release_refusal(anchors, accepted.release_anchor_ids)
+    if refusal or (refusal := await live_loss_reset_refusal(session, anchors.current)):
         raise LiveHaltRequestError(*refusal)
     assert previous.latched_at is not None
     unresolved = await unresolved_halt_orders(session, episode_id, previous.latched_at)
-    if unresolved and not override_unresolved:
+    if unresolved and not accepted.override_unresolved:
         raise LiveHaltRequestError(
             "live_halt_unresolved_orders",
             "Stop targets remain unresolved. Review the orders before overriding.",
         )
     try:
         closed = await close_orphan_loss_budgets(
-            session, orphaned, current, StoreClock(write.now, write.tracker)
+            session, anchors.orphaned, anchors.current, StoreClock(write.now, write.tracker)
         )
     except LiveLossClockError as exc:
         raise LiveHaltStateError("Orphaned loss budget is ahead of this host") from exc
@@ -323,7 +344,8 @@ async def reset_live_halt(
             "reason": reason,
             "episode_id": episode_id,
             "latched_at": iso_time(previous.latched_at),
-            "override_unresolved": override_unresolved,
+            "override_unresolved": accepted.override_unresolved,
+            "released_anchor_ids": [*sorted(accepted.release_anchor_ids)],
             "unresolved_orders": [*unresolved],
         },
         write,

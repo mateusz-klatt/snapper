@@ -23,7 +23,10 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade import live_loss_admin
 from snapper.application.trade.live_halt import LiveHaltRequestError
+from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
+from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import reserve_live_halt_write
@@ -104,6 +107,22 @@ async def _status(case: WalletCase) -> LiveLossStatus:
     """Read the status outside the writer transaction."""
     async with case.primary.session() as session:
         return await wallet_loss_status(session, _request(case).wallet_id)
+
+
+async def _reset_releasing(
+    repository: SQLAlchemyRepository, episode_id: str | None, release: list[str]
+) -> LiveHaltState:
+    """Reset one episode and close the displaced budgets the owner named."""
+    return await commit_live_halt_write(
+        repository,
+        partial(
+            reset_live_halt,
+            reason="Reviewed",
+            actor=OWNER_ACTOR,
+            episode_id=str(episode_id),
+            acknowledged=LiveHaltResetAcknowledgement(release_anchor_ids=frozenset(release)),
+        ),
+    )
 
 
 def _client(
@@ -392,6 +411,34 @@ async def test_only_humans_write(
         payload = json.loads(audit.payload or "{}")
         assert payload["actor"] == principal.user_public_id
         assert payload["reviewed_anchor_id"] == reviewed and payload["ledger_ids"] == ["d"]
+        if principal.delegate_public_id is not None:
+            expected = "delegate"
+            assert payload["delegate_public_id"] == principal.delegate_public_id
+        else:
+            expected = "user" if principal.is_active else "inactive_user"
+        assert payload["actor_kind"] == expected
+
+
+async def test_funding_refusal_needs_no_halt_reservation(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit a denied request without the lock that guards stops and seals.
+
+    Given an AI delegate and a halt writer reservation that must not be taken,
+    When the delegate asks to confirm funding,
+    Then the request is refused and the refusal is still audited as the delegate's.
+    """
+    reserve = AsyncMock(side_effect=AssertionError("the refusal took the halt reservation"))
+    monkeypatch.setattr(live_loss_admin, "reserve_live_halt_write", reserve)
+    delegate = _OWNER.model_copy(update={"delegate_public_id": str(uuid7())})
+    body = {"wallet_public_id": HALT_WALLET, "reason": "audit", "ledger_ids": ["d"]}
+    async with _client(halt_repo, delegate) as client:
+        response = await client.post("confirm-funding", json={**body, "anchor_id": str(uuid7())})
+    assert response.status_code == 403
+    reserve.assert_not_awaited()
+    async with halt_repo.session() as session:
+        payload = await session.scalar(select(Control.payload))
+    assert json.loads(payload or "{}")["actor_kind"] == "delegate"
 
 
 @pytest.mark.parametrize("ids", [[], [""], ["x" * 65], ["x"] * 101])
@@ -475,7 +522,7 @@ async def test_reset_veto_even_with_override(
         reason="review",
         actor=OWNER_ACTOR,
         episode_id=str(episode),
-        override_unresolved=True,
+        acknowledged=LiveHaltResetAcknowledgement(override_unresolved=True),
     )
     with pytest.raises(LiveHaltRequestError) as raised:
         await commit_live_halt_write(case.primary, action)
@@ -505,8 +552,71 @@ async def test_rotation_and_changed_account(wallet_case: WalletCase) -> None:
     async with case.primary.session() as session:
         session.add(other)
         await session.commit()
-    assert (await _status(case)).exposure_block == "live_loss_anchor_missing"
+    moved = await _status(case)
+    assert moved.exposure_block == "live_loss_anchor_missing"
+    assert [budget.account_id for budget in moved.other_account_budgets] == [ACCOUNT_A]
+    with pytest.raises(LiveHaltRequestError) as raised:
+        await _reset(case.primary, episode)
+    assert raised.value.code == "live_loss_budget_displaced"
+    assert original.anchor is not None
+    released = await _reset_releasing(case.primary, episode, [original.anchor.anchor_id])
+    assert not released.latched
+    assert not (await _status(case)).other_account_budgets
+    async with case.primary.session() as session:
+        assert await LiveLossStore(session, _request(case).wallet_id).anchor(ACCOUNT_A) is None
+
+
+async def test_reset_keeps_a_live_budget_after_a_mistaken_key(wallet_case: WalletCase) -> None:
+    """Keep a live wallet's budget open when one sample names another account.
+
+    Given a wallet that lost 45 EUR on its account while the halt is latched,
+    When a wrong key stores one sample of another account and the right key comes back,
+    Then the reset refuses, the status lists the budget, and the 45 EUR still count afterwards.
+    """
+    case = wallet_case
+    await case.set_value("live_trading_mode", "halted")
+    wallet = _request(case).wallet_id
+    original = (await _status(case)).anchor
+    assert original is not None
+    async with case.primary.session() as session:
+        session.add(loss_sample(wallet, "55"))
+        await session.commit()
+    episode = (await _latch(case.primary)).state.episode_id
+    wrong = loss_sample(wallet)
+    wrong.account_id = ACCOUNT_B
+    async with case.primary.session() as session:
+        session.add(wrong)
+        await session.commit()
+    with pytest.raises(LiveHaltRequestError) as raised:
+        await _reset(case.primary, episode)
+    assert raised.value.code == "live_loss_budget_displaced"
+    displaced = await _status(case)
+    assert displaced.account_id == ACCOUNT_B and displaced.anchor is None
+    assert [(row.account_id, row.anchor) for row in displaced.other_account_budgets] == [
+        (ACCOUNT_A, original)
+    ]
+    async with case.primary.session() as session:
+        session.add(loss_sample(wallet, "55"))
+        await session.commit()
+    restored = await _status(case)
+    assert restored.anchor == original and restored.loss_eur == "45"
+    assert not restored.other_account_budgets
+    with pytest.raises(LiveHaltRequestError) as raised:
+        await _reset_releasing(case.primary, episode, [original.anchor_id])
+    assert raised.value.code == "live_loss_release_invalid"
     assert not (await _reset(case.primary, episode)).latched
+    assert (await _status(case)).anchor == original
+
+
+async def _reset_after_move(case: WalletCase, episode: str | None, *, moved: bool) -> LiveHaltState:
+    """Reset, naming the old budget when its live wallet sampled another account."""
+    if not moved:
+        return await _reset(case.primary, episode)
+    with pytest.raises(LiveHaltRequestError) as raised:
+        await _reset(case.primary, episode)
+    assert raised.value.code == "live_loss_budget_displaced"
+    (displaced,) = (await _status(case)).other_account_budgets
+    return await _reset_releasing(case.primary, episode, [displaced.anchor.anchor_id])
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -545,7 +655,7 @@ async def test_owner_reset_closes_orphaned_budget(wallet_case: WalletCase, moved
     with pytest.raises(LiveHaltRequestError, match="Only the owner"):
         await _reset(case.primary, episode, SYSTEM_ACTOR)
     assert await _record(case.primary, seen, replacement) == "invalid"
-    assert not (await _reset(case.primary, episode)).latched
+    assert not (await _reset_after_move(case, episode, moved=moved)).latched
     assert await _record(case.primary, _seen("40", entry), replacement) == "valid"
     request = replace(_request(case), wallet_id=replacement.wallet_public_id)
     sealed = await commit_live_halt_write(case.primary, partial(seal_anchor, request=request))
@@ -587,10 +697,19 @@ async def test_owner_reset_preserves_funding_for_a_current_budget(wallet_case: W
     orphan = await seed_loss_anchor(case.primary, str(uuid7()))
     pending = loss_funding(orphan.wallet_id, "20")
     async with case.primary.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(requested_at=datetime.now(UTC) - timedelta(minutes=10))
+        )
         session.add(pending)
         await session.commit()
-    before = await _status(case)
     episode = (await _latch(case.primary)).state.episode_id
+    with pytest.raises(LiveHaltRequestError) as raised:
+        await _reset(case.primary, episode)
+    assert raised.value.code == "live_loss_sample_stale"
+    async with case.primary.session() as session:
+        session.add(loss_sample(case.credential.wallet_public_id))
+        await session.commit()
+    before = await _status(case)
     assert not (await _reset(case.primary, episode)).latched
     after = await _status(case)
     assert after.anchor == before.anchor
@@ -658,6 +777,37 @@ async def test_pg_null_earn_reference_keeps_pending_funding(
         status = await _status(case)
         assert [row.ledger_id for row in status.pending_funding] == ["legacy"]
         assert status.loss_eur == "20"
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_funding_refusal_does_not_wait_for_the_halt_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit a denied request while another connection holds the halt writer lock.
+
+    Given one PostgreSQL connection that holds the halt writer reservation,
+    When an AI delegate's funding request is refused on another connection,
+    Then the refusal is committed and attributed without waiting for the lock.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        delegate = _OWNER.model_copy(update={"delegate_public_id": str(uuid7())})
+        body = {
+            "wallet_public_id": HALT_WALLET,
+            "reason": "audit",
+            "ledger_ids": ["d"],
+            "anchor_id": str(uuid7()),
+        }
+        async with case.primary.session() as holder:
+            await reserve_live_halt_write(holder)
+            async with asyncio.timeout(5), _client(case.rival, delegate) as client:
+                response = await client.post("confirm-funding", json=body)
+            await holder.rollback()
+        assert response.status_code == 403
+        async with case.primary.session() as session:
+            payload = await session.scalar(
+                select(Control.payload).where(Control.message_type == "live-loss-funding-refused")
+            )
+        assert json.loads(payload or "{}")["actor_kind"] == "delegate"
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)

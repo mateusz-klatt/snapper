@@ -11,6 +11,7 @@ wallet guarding the account even if another wallet originally observed it.
 The recorded wallet is provenance for the funding, never its lookup scope.
 """
 
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -322,27 +323,54 @@ async def current_anchors(session: AsyncSession) -> list[LiveLossAnchor]:
     Returns:
         Current anchors, retaining an active wallet when its sample evidence is missing.
     """
-    current, _ = await partition_anchors(session)
-    return current
+    return (await partition_anchors(session)).current
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorPartition:
+    """Open budgets as an owner reset sees them.
+
+    Attributes:
+        current: Budgets of live wallets on the account of their newest sample.
+        orphaned: Budgets a reset closes: those of wallets that are no longer live, and
+            displaced budgets that the owner named.
+        displaced: Budgets of live wallets whose newest sample names another account. That
+            sample can come from a key that was replaced by mistake, so a reset closes such a
+            budget only when the owner names its anchor ID.
+    """
+
+    current: list[LiveLossAnchor]
+    orphaned: list[LiveLossAnchor]
+    displaced: list[LiveLossAnchor]
 
 
 async def partition_anchors(
-    session: AsyncSession,
-) -> tuple[list[LiveLossAnchor], list[LiveLossAnchor]]:
-    """Split open budgets into current and orphaned budgets for an owner reset."""
+    session: AsyncSession, release: Collection[str] = ()
+) -> AnchorPartition:
+    """Split open budgets into current, orphaned and displaced budgets for an owner reset.
+
+    Args:
+        session: Caller-owned session.
+        release: Anchor IDs of displaced budgets that the owner asked to close.
+
+    Returns:
+        The partition, each list oldest first.
+    """
     anchors = await open_anchors(session)
     active = set(await live_kraken_wallet_ids(session)) if anchors else set()
-    current = []
-    orphaned = []
+    partition = AnchorPartition([], [], [])
     for anchor in anchors:
+        if anchor.wallet_id not in active:
+            partition.orphaned.append(anchor)
+            continue
         newest = await LiveLossStore(session, anchor.wallet_id).newest_sample()
-        if anchor.wallet_id in active and (
-            newest is None or newest.account_id == anchor.account_id
-        ):
-            current.append(anchor)
+        if newest is None or newest.account_id == anchor.account_id:
+            partition.current.append(anchor)
+        elif anchor.anchor_id in release:
+            partition.orphaned.append(anchor)
         else:
-            orphaned.append(anchor)
-    return current, orphaned
+            partition.displaced.append(anchor)
+    return partition
 
 
 @dataclass(frozen=True, slots=True)

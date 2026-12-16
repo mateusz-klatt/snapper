@@ -69,12 +69,15 @@ class LossAdminRequest:
         reason: Why, at most 256 characters.
         actor: Authenticated human.
         confirm_no_pending_withdrawals: Human verification of settlement before starting a budget.
+        refused_caller: Attribution of a refused caller from its effective permissions. Its
+            ``actor_kind`` replaces the actor's kind in the refusal audit.
     """
 
     wallet_id: str
     reason: str
     actor: LiveHaltActor
     confirm_no_pending_withdrawals: bool = False
+    refused_caller: JsonObject | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +122,17 @@ class LossAnchorStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class OtherAccountBudget:
+    """An open budget of the wallet on an account that its newest sample doesn't name.
+
+    It still counts. Only a reset that names its anchor ID closes it.
+    """
+
+    account_id: str
+    anchor: LossAnchorStatus
+
+
+@dataclass(frozen=True, slots=True)
 class LossSampleStatus:
     """One stored sample."""
 
@@ -150,6 +164,7 @@ class LiveLossStatus:
         blindness: Outage stage: ``none``, ``block`` or ``latch``.
         exposure_block: Code that refuses new exposure now, or None.
         pending_funding: Entries that wait for confirmation.
+        other_account_budgets: Open budgets of this wallet on other Kraken accounts.
     """
 
     wallet_public_id: str
@@ -163,6 +178,7 @@ class LiveLossStatus:
     blindness: OutageStage
     exposure_block: str | None
     pending_funding: list[LossFundingStatus]
+    other_account_budgets: list[OtherAccountBudget]
 
 
 async def seal_anchor(session: AsyncSession, request: LossAdminRequest) -> LiveLossStatus:
@@ -268,6 +284,10 @@ async def audit_funding_refusal(
 ) -> None:
     """Record a funding refusal before any action has loaded the account.
 
+    The request is already refused and only a control row is appended, so this
+    takes no halt writer reservation. A refusal inside a write that already holds
+    the reservation stays inside that transaction.
+
     Args:
         session: Caller-owned audit transaction.
         request: Wallet, actor and reason.
@@ -275,7 +295,6 @@ async def audit_funding_refusal(
         anchor_id: Anchor the caller reviewed.
         error: Refusal code and message to record.
     """
-    await reserve_live_halt_write(session)
     audit_live_halt(
         session,
         "live-loss-funding-refused",
@@ -283,6 +302,7 @@ async def audit_funding_refusal(
             "wallet_public_id": request.wallet_id,
             "reason": request.reason.strip(),
             **_funding_refusal(ledger_ids, anchor_id, error),
+            **(request.refused_caller or {}),
         },
         HaltWrite(request.actor, datetime.now(UTC), SequenceTracker()),
     )
@@ -379,6 +399,11 @@ async def wallet_loss_status(session: AsyncSession, wallet_id: str) -> LiveLossS
             LIVE_LOSS_ANCHOR_MISSING if position is None else exposure_block(position, now)
         ),
         pending_funding=funding,
+        other_account_budgets=[
+            OtherAccountBudget(row.account_id, _anchor_status(row))
+            for row in await open_anchors(session)
+            if row.wallet_id == wallet_id and row.account_id != account_id
+        ],
     )
 
 

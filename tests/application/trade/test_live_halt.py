@@ -166,6 +166,7 @@ async def test_reset_needs_owner_episode_and_halted_mode(
         "episode_id": first.episode_id,
         "latched_at": iso_time(first.latched_at),
         "override_unresolved": False,
+        "released_anchor_ids": [],
         "unresolved_orders": [],
     }
 

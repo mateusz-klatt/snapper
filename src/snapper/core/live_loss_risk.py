@@ -44,6 +44,10 @@ LIVE_LOSS_LIMIT_REACHED: Final[str] = "live_loss_limit_reached"
 LIVE_LOSS_FUNDING_UNCONFIRMED: Final[str] = "live_loss_funding_unconfirmed"
 LIVE_LOSS_SAMPLE_STALE: Final[str] = "live_loss_sample_stale"
 LIVE_LOSS_STATE_UNAVAILABLE: Final[str] = "live_loss_state_unavailable"
+LIVE_LOSS_BUDGET_DISPLACED: Final[str] = "live_loss_budget_displaced"
+"""Reset refusal: a live wallet still holds a budget on an account its newest sample does not name."""
+LIVE_LOSS_RELEASE_INVALID: Final[str] = "live_loss_release_invalid"
+"""Reset refusal: a named anchor is not a budget that the reset may close."""
 LIVE_LOSS_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
     {
         LIVE_LOSS_ANCHOR_MISSING,
