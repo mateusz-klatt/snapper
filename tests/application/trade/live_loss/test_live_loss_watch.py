@@ -547,7 +547,8 @@ async def test_straddle_deadline_latches_and_pages(
 
     Given last known flat and no sends,
     When readings straddle the limit for two minutes,
-    Then latch once and issue the high priority live halt alert.
+    Then latch once with the loss reason and issue the high priority live halt alert,
+    whose body leaves the reason out as every halt page does.
     """
     case = wallet_case
     uncertain = await _freeze(case)
@@ -568,7 +569,8 @@ async def test_straddle_deadline_latches_and_pages(
     await halt_paging.LiveHaltPagingScanner(repo=case.primary, emit_alert_row=emit).run_once()
     alert = emit.await_args_list[0].args[0]
     assert alert["alert_type"] == "live_halt_latched" and alert["is_safety_critical"]
-    assert "possible loss" in alert["body"]
+    assert "possible loss" in (await _state(case.primary)).reason
+    assert "possible loss" not in alert["body"]
 
 
 @pytest.mark.parametrize("kraken", [40, 100])
