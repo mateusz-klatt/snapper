@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 
 from scripts.ui_refresh import _current_corepack_version
-from scripts.ui_refresh import _mature_npm_version
 from scripts.ui_refresh import _version_sort_key
 from scripts.ui_refresh import collect_dependency_specs
 from scripts.ui_refresh import ensure_corepack_installed
@@ -21,6 +20,7 @@ from scripts.ui_refresh import get_dependency_spec
 from scripts.ui_refresh import guard_against_downgrades
 from scripts.ui_refresh import install_dependencies
 from scripts.ui_refresh import main
+from scripts.ui_refresh import mature_npm_version
 from scripts.ui_refresh import read_package_json
 from scripts.ui_refresh import refresh_ui
 from scripts.ui_refresh import remove_lock_file
@@ -232,12 +232,18 @@ class TestEnsureCorepackInstalled:
                 raise FileNotFoundError()
             return subprocess.CompletedProcess(args, 0)
 
-        with patch("scripts.ui_refresh.run_cmd", side_effect=side_effect):
+        with (
+            patch("scripts.ui_refresh.run_cmd", side_effect=side_effect) as mock_run,
+            patch("scripts.ui_refresh.mature_npm_version", return_value="0.34.0"),
+        ):
             ensure_corepack_installed()
 
         captured = capsys.readouterr()
-        assert "Installing corepack" in captured.out
+        assert "Installing corepack 0.34.0" in captured.out
         assert call_count == 3
+        assert mock_run.call_args_list[1] == call(
+            ["npm", "install", "-g", "--ignore-scripts", "corepack@0.34.0"], check=True
+        )
 
     def test_installs_corepack_on_called_process_error(self) -> None:
         """Verify ensure_corepack_installed triggers npm install on CalledProcessError.
@@ -255,10 +261,34 @@ class TestEnsureCorepackInstalled:
                 raise subprocess.CalledProcessError(1, args)
             return subprocess.CompletedProcess(args, 0)
 
-        with patch("scripts.ui_refresh.run_cmd", side_effect=side_effect):
+        with (
+            patch("scripts.ui_refresh.run_cmd", side_effect=side_effect),
+            patch("scripts.ui_refresh.mature_npm_version", return_value="0.34.0"),
+        ):
             ensure_corepack_installed()
 
         assert call_count == 3
+
+    def test_refuses_to_bootstrap_without_a_mature_version(self) -> None:
+        """Verify a missing corepack is never installed from the unfiltered latest tag.
+
+        Given: corepack is missing and npm dates no version old enough,
+        When: ensure_corepack_installed is called,
+        Then: It exits without running any npm install.
+        """
+        calls: list[list[str]] = []
+
+        def side_effect(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            raise FileNotFoundError()
+
+        with (
+            patch("scripts.ui_refresh.run_cmd", side_effect=side_effect),
+            patch("scripts.ui_refresh.mature_npm_version", return_value=None),
+            pytest.raises(SystemExit, match="no corepack release"),
+        ):
+            ensure_corepack_installed()
+        assert calls == [["corepack", "--version"]]
 
 
 class TestUpgradePackageManager:
@@ -1045,4 +1075,4 @@ class TestMatureToolVersions:
             "scripts.ui_refresh.run_cmd",
             return_value=subprocess.CompletedProcess([], 0, stdout=stdout),
         ):
-            assert _mature_npm_version("pnpm") is None
+            assert mature_npm_version("pnpm") is None

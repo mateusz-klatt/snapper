@@ -73,20 +73,23 @@ value, and each tool applies it as follows:
 - Poetry resolves with `POETRY_SOLVER_MIN_RELEASE_AGE=2`, and a missing
     `poetry.lock` is created the same way.
 - The Poetry tool is upgraded with `pip install --uploaded-prior-to P2D`.
-- npm-check-updates runs with `--cooldown 2`, and the MCP's `npm install` runs
+- npm-check-updates itself is the newest release at least two days old, runs
+    with `--cooldown 2`, and the MCP's `npm install` runs
     with `--before=<cutoff>`, so transitive packages obey the window too.
 - The frontend's `packageManager` pnpm pin and the global corepack take the
-    newest stable version published at least two days ago.
+    newest stable version published at least two days ago, including when
+    corepack is first installed.
 - A GitHub Action moves only to a release published at least two days ago. A
     major-only pin (`@v6`) moves to a newer major only when that major's newest
-    release is old enough, and a SHA pin moves only when its comment names its
-    exact version (`# v6.0.2`).
+    release is old enough and the floating tag points at that release's commit.
+    A SHA pin moves only when its comment names its exact version (`# v6.0.2`),
+    and an exact pin only ever moves to a higher version-shaped tag.
 
 When the newest release is still too young, the newest eligible release is
 taken instead, so a dependency is never frozen. A package whose locked version
 is itself younger than two days, for example one taken in by an owner waiver
 or a security update, stays exactly where it is: a Python lock that would move
-it is rejected. A pin is never moved backwards.
+it, or change the groups or markers its row applies to, is rejected. A pin is never moved backwards.
 
 If a raised Python constraint cannot be locked, for example a new major that
 another package caps, the lock is refreshed again with the original

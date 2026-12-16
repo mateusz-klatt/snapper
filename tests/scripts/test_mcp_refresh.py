@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import call
@@ -15,6 +16,17 @@ from scripts.mcp_refresh import main
 from scripts.mcp_refresh import refresh_mcp
 from scripts.mcp_refresh import upgrade_dependencies_npm
 from scripts.release_age import MIN_RELEASE_AGE_DAYS
+
+
+@pytest.fixture(autouse=True)
+def _mature_ncu() -> Iterator[None]:
+    """Resolve npm-check-updates to a fixed mature version in every test.
+
+    Yields:
+        Nothing; the patch is active for the test's duration.
+    """
+    with patch("scripts.mcp_refresh.mature_npm_version", return_value="23.1.1"):
+        yield
 
 
 class TestUpgradeDependenciesNpm:
@@ -58,7 +70,7 @@ class TestUpgradeDependenciesNpm:
                 [
                     "npx",
                     "--yes",
-                    "npm-check-updates",
+                    "npm-check-updates@23.1.1",
                     "-u",
                     "--cooldown",
                     str(MIN_RELEASE_AGE_DAYS),
@@ -98,7 +110,7 @@ class TestUpgradeDependenciesNpm:
             [
                 "npx",
                 "--yes",
-                "npm-check-updates",
+                "npm-check-updates@23.1.1",
                 "-u",
                 "--cooldown",
                 str(MIN_RELEASE_AGE_DAYS),
@@ -220,7 +232,7 @@ class TestRefreshMcp:
                     [
                         "npx",
                         "--yes",
-                        "npm-check-updates",
+                        "npm-check-updates@23.1.1",
                         "-u",
                         "--cooldown",
                         str(MIN_RELEASE_AGE_DAYS),
@@ -262,3 +274,25 @@ class TestMain:
             result = main()
 
         assert result == 0
+
+
+class TestMatureNcu:
+    """Cover running a mature npm-check-updates instead of whatever npx finds."""
+
+    def test_skips_the_upgrade_without_a_mature_ncu(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Verify the upgrade is skipped when no npm-check-updates release is old enough.
+
+        Given: A package.json and no npm-check-updates release npm can date,
+        When: upgrade_dependencies_npm is called,
+        Then: npx is never run and the skip is printed.
+        """
+        (tmp_path / "package.json").write_text("{}")
+        with (
+            patch("scripts.mcp_refresh.mature_npm_version", return_value=None),
+            patch("scripts.mcp_refresh.run_cmd") as mock_run,
+        ):
+            upgrade_dependencies_npm(tmp_path)
+        mock_run.assert_not_called()
+        assert "no npm-check-updates release" in capsys.readouterr().out

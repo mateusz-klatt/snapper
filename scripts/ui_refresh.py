@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from typing import cast
 
+from scripts.release_age import MIN_RELEASE_AGE_DAYS
 from scripts.release_age import parse_timestamp
 from scripts.release_age import release_cutoff
 
@@ -176,19 +177,33 @@ def remove_node_modules(ui_dir: Path) -> bool:
 
 
 def ensure_corepack_installed() -> None:
-    """Ensure corepack is available, installing via npm if needed."""
+    """Ensure corepack is available, installing a mature release via npm if needed.
+
+    The bootstrap installs the newest stable corepack at least
+    ``MIN_RELEASE_AGE_DAYS`` old, never the unfiltered ``latest`` tag, so the
+    no-downgrade rule in ``upgrade_corepack`` never has to keep a young one.
+
+    Raises:
+        SystemExit: When corepack is missing and no release is old enough.
+    """
     try:
         run_cmd(["corepack", "--version"], capture_output=True, check=True)
     except (subprocess.CalledProcessError, FileNotFoundError):
-        print("Installing corepack...")
+        version = mature_npm_version(COREPACK_PACKAGE)
+        if version is None:
+            raise SystemExit(
+                f"no corepack release at least {MIN_RELEASE_AGE_DAYS} days old was found; "
+                "install corepack by hand"
+            ) from None
+        print(f"Installing corepack {version}...")
         run_cmd(
-            ["npm", "install", "-g", "--ignore-scripts", "corepack"],
+            ["npm", "install", "-g", "--ignore-scripts", f"{COREPACK_PACKAGE}@{version}"],
             check=True,
         )
     run_cmd(["corepack", "enable"], check=True)
 
 
-def _mature_npm_version(package_name: str) -> str | None:
+def mature_npm_version(package_name: str) -> str | None:
     """Return the newest stable npm version published before the release-age cutoff.
 
     Args:
@@ -259,7 +274,7 @@ def upgrade_corepack() -> None:
     logs a warning and continues with the current corepack so the broader
     refresh pipeline is not blocked on tooling already capable of running.
     """
-    latest = _mature_npm_version(COREPACK_PACKAGE)
+    latest = mature_npm_version(COREPACK_PACKAGE)
     if latest is None:
         print("Could not determine latest corepack version, skipping upgrade")
         run_cmd(["corepack", "enable"], check=True)
@@ -294,7 +309,7 @@ def upgrade_package_manager(ui_dir: Path) -> None:
     Args:
         ui_dir: Path to the UI directory containing package.json.
     """
-    latest = _mature_npm_version(PNPM_PACKAGE)
+    latest = mature_npm_version(PNPM_PACKAGE)
     if latest is None:
         print("Could not determine latest pnpm version, skipping packageManager update")
         return

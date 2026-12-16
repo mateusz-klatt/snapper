@@ -41,19 +41,23 @@ from scripts.release_age import MIN_RELEASE_AGE_DAYS
 from scripts.release_age import npm_before
 from scripts.ui_refresh import collect_dependency_specs
 from scripts.ui_refresh import guard_against_downgrades
+from scripts.ui_refresh import mature_npm_version
 from scripts.ui_refresh import read_package_json
 from scripts.ui_refresh import remove_node_modules
 from scripts.ui_refresh import run_cmd
 from scripts.ui_refresh import write_package_json
 
 MCP_DIR_NAME = "integrations/snapper-mcp"
+NCU_PACKAGE = "npm-check-updates"
 PROTECTED_DEPENDENCIES: tuple[str, ...] = ("eslint", "@eslint/js", "typescript")
 
 
 def upgrade_dependencies_npm(mcp_dir: Path) -> None:
     """Upgrade direct snapper-mcp dependencies to latest versions, never regressing.
 
-    Runs ``npx --yes npm-check-updates -u --cooldown <days>`` excluding
+    Runs ``npx --yes npm-check-updates@<version> -u --cooldown <days>``, where
+    the version is the newest npm-check-updates release at least
+    ``MIN_RELEASE_AGE_DAYS`` old, so npx never fetches a young tool. Excludes
     protected dependency names, so the bumped package.json keeps the protected
     entries at their current major range while every other dependency is
     rewritten to the newest version at least ``MIN_RELEASE_AGE_DAYS`` old.
@@ -73,6 +77,14 @@ def upgrade_dependencies_npm(mcp_dir: Path) -> None:
         print(f"Skipping dependency upgrade (missing {package_json})")
         return
 
+    ncu_version = mature_npm_version(NCU_PACKAGE)
+    if ncu_version is None:
+        print(
+            f"Skipping dependency upgrade (no npm-check-updates release at least "
+            f"{MIN_RELEASE_AGE_DAYS} days old was found)"
+        )
+        return
+
     specs_before = collect_dependency_specs(read_package_json(package_json))
 
     print(
@@ -82,7 +94,7 @@ def upgrade_dependencies_npm(mcp_dir: Path) -> None:
         [
             "npx",
             "--yes",
-            "npm-check-updates",
+            f"{NCU_PACKAGE}@{ncu_version}",
             "-u",
             "--cooldown",
             str(MIN_RELEASE_AGE_DAYS),
