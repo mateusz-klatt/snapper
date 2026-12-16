@@ -487,6 +487,7 @@ from snapper.data.repository_types import InstrumentSpecObservationSpanRow
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import InstrumentSymbolRefRow
 from snapper.data.repository_types import InstrumentSymbolRow
+from snapper.data.repository_types import InstrumentTickRouteRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import MarketDataCoverageRow
@@ -5277,6 +5278,29 @@ class Repository(ABC):
             source-keyed caps for unmapped paper identities.
         """
         ...
+
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Default implementation returns ``None`` so test doubles that do not
+        override this method fail closed. Concrete SQL repositories resolve the
+        active ``Instrument`` + ``Symbol`` rows (and active source twin for
+        paper instruments) atomically at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        del instrument_public_id, as_of
+        return None
 
     @abstractmethod
     async def get_fill_venue_events_for_order_identity(
@@ -13346,6 +13370,76 @@ class SQLAlchemyRepository(Repository):
                 "valuation_public_id": source_pid,
                 "is_paper": True,
                 "mapped": True,
+            }
+
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Joins the active ``Instrument`` and ``Symbol`` rows at ``as_of`` in one
+        session. For paper instruments carrying ``source_exchange``, also
+        verifies that an active source twin ``Instrument`` row exists for the
+        same ``symbol_public_id`` on ``source_exchange`` at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        async with self.session() as s:
+            i_ts, i_kt = where_active(Instrument, as_of)
+            s_ts, s_kt = where_active(Symbol, as_of)
+            row = (
+                await s.execute(
+                    select(
+                        Instrument.symbol_public_id,
+                        Instrument.exchange,
+                        Instrument.source_exchange,
+                        Symbol.native_symbol,
+                    )
+                    .select_from(Instrument)
+                    .join(Symbol, Instrument.symbol_public_id == Symbol.public_id)
+                    .where(
+                        Instrument.public_id == instrument_public_id,
+                        i_ts,
+                        i_kt,
+                        s_ts,
+                        s_kt,
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            symbol_public_id, exchange, source_exchange, native_symbol = row
+            source_instrument_public_id: str | None
+            if exchange == ExchangeEnum.PAPER.value:
+                if source_exchange:
+                    source_instrument_public_id = (
+                        await s.execute(
+                            select(Instrument.public_id).where(
+                                Instrument.symbol_public_id == symbol_public_id,
+                                Instrument.exchange == source_exchange,
+                                i_ts,
+                                i_kt,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                else:
+                    source_instrument_public_id = None
+            else:
+                source_instrument_public_id = instrument_public_id
+            return {
+                "instrument_public_id": instrument_public_id,
+                "exchange": exchange,
+                "source_exchange": source_exchange,
+                "native_symbol": native_symbol,
+                "source_instrument_public_id": source_instrument_public_id,
             }
 
     async def get_fill_venue_events_for_order_identity(
