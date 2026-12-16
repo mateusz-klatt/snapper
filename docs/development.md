@@ -243,6 +243,7 @@ Executes the complete quality gate:
 | `make test` | Tests (parallel) |
 | `make test-serial` | Tests (sequential, debug) |
 | `make test-integration` | Paper-mode E2E tests (`tests/integration/`) |
+| `make test-paper-short` | Paper positions, closing to flat and reversals |
 | `make cov` | Tests with coverage |
 | `make cov-xml` | Export coverage XML for SonarCloud (after `make cov`) |
 | `make check-egress-compose` | Reject unsafe snapper-egress compose wiring |
@@ -455,6 +456,12 @@ against the SQLite test fixture, so the full order path is exercised
 without touching a live venue. These tests carry the `integration`
 pytest marker and are excluded from `make test` / `make cov` (the
 default `addopts` select `-m 'not integration'`).
+
+CI also runs `make test-paper-short` in a separate step. This target selects
+`tests/integration/test_short_selling_e2e.py` explicitly and uses the same
+isolated test database as the full integration suite. It checks the side
+and quantity of each paper fill, fees and the ending position. A close
+must end flat. A reversal must leave inventory on the opposite side.
 
 ### 100% Coverage
 
