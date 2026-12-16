@@ -725,3 +725,31 @@ def test_await_trade_replay_forgets_each_symbols_trade_history() -> None:
     ):
         client.await_trade_replay(["BTC/EUR", "ETH/EUR"])
     assert [call.args[0] for call in forget.call_args_list] == ["BTC-EUR", "ETH-EUR"]
+
+
+def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
+    """A frame whose trades are lost cannot certify its minute as tradeless.
+
+    Given: A Spot client with a live ETH/EUR trade stream.
+    When: A trade frame for ETH/EUR fails to parse.
+    Then: The stream awaits its next frame, and its trade history is forgotten.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    forget = MagicMock()
+    with (
+        patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_trade_list",
+            side_effect=ValueError("bad row"),
+        ),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+            lambda symbol: symbol.replace("/", "-"),
+        ),
+    ):
+        client._handle_trade_data([{"symbol": "ETH/EUR"}, "noise"])
+    entry = client._health_tracker.snapshot()[("trade", "ETH/EUR")]
+    assert entry.awaiting_replay
+    assert client._health_tracker.live_since("trade", "ETH/EUR") is None
+    forget.assert_called_once_with("ETH-EUR")

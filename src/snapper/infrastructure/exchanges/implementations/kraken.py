@@ -4422,9 +4422,16 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _handle_trade_data(self, data: Any) -> None:
         """Parse and enqueue trade data.
 
+        A frame counts as evidence that its symbols' streams are live before it
+        is parsed. When the parse fails, its trades are lost, so those streams
+        stop counting as live until their next frame, and the trade builder
+        forgets their history: no flat bar and no real bar is published for a
+        minute that may lack the lost trades.
+
         Args:
             data: Raw trade data from WebSocket.
         """
+        wire_symbols: list[str] = []
         try:
             if isinstance(data, list):
                 for item in data:
@@ -4433,6 +4440,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                     wire_symbol = item.get("symbol")
                     if isinstance(wire_symbol, str):
                         self._health_tracker.mark_data_seen("trade", wire_symbol)
+                        wire_symbols.append(wire_symbol)
             trade_list = parse_kraken_trade_list(data)
             for trade_data in trade_list:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
@@ -4440,6 +4448,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                     self._fold_observed_trade_candle(trade_data)
         except ValueError as e:
             logger.warning(f"Failed to parse trade data: {e}")
+            self.await_trade_replay(wire_symbols)
 
     async def _handle_executions_data(self, message: dict[str, Any]) -> None:
         """Persist full private message selectors before parsing and await execution backpressure.

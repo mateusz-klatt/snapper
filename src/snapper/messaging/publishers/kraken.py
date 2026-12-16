@@ -438,7 +438,19 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """
         if self.settings.spot_candle_source != "trade_built":
             return
-        aggregator.require_full_grid(self._trade_minute_is_live, self._minute_completion_active)
+        aggregator.require_full_grid(self._trade_minute_is_live, self._minute_grid_active)
+
+    def _minute_grid_active(self) -> bool:
+        """Return whether flat minute bars are actually being produced right now.
+
+        The emitter is created at startup only when minute completion is on, so
+        switching the setting on later must not turn on a grid that no flat bar
+        could ever fill.
+
+        Returns:
+            Whether minute completion is on and its emitter exists.
+        """
+        return self._minute_emitter is not None and self._minute_completion_active()
 
     def _trade_minute_is_live(self, symbol: str, minute_ts: int) -> bool:
         """Return whether a symbol's trade stream was live for a whole minute.

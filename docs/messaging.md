@@ -1290,9 +1290,13 @@ Key properties:
     awaits its replay or is claimed for dark recovery, the trade builder forgets
     the symbol's history, so the first minute that streams again, which may lack
     earlier trades, is withheld exactly as after a cold start and left for the
-    native catchup to insert. A trade frame that carries the symbol counts as
-    evidence that the stream is live before it is parsed, so a row lost in
-    parsing is not detected by this rule. Without minute completion, and on Kraken futures, the older
+    native catchup to insert; the minute that was open when the stream broke is
+    dropped as well, because it lacks the trades that followed. A trade frame
+    that fails to parse is handled the same way: its streams stop counting as
+    live until their next frame and their open minutes are dropped, so no flat
+    and no real bar is published for a minute that may lack the lost trades.
+    Grid mode also needs the flat-bar emitter to be running, so switching minute
+    completion on after startup does not turn it on. Without minute completion, and on Kraken futures, the older
     rule stays: a window that opened after the live epoch is trusted and a
     missing minute is read as a minute without trades. The cost is that after a
     restart or a break a symbol's first longer bars stay incomplete until it

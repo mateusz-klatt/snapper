@@ -5353,3 +5353,18 @@ def test_kraken_dark_resubscribe_without_a_reconnect_withholds_only_the_dark_win
     voids = [f"{tf} {begin:%H:%M}" for _symbol, tf, begin in aggregator.pop_grid_voids()]
     assert published == ["5m 11:40", "5m 11:55"]
     assert voids == ["5m 11:45", "5m 11:50"]
+
+
+def test_kraken_grid_needs_a_running_flat_emitter() -> None:
+    """Switching minute completion on after startup does not turn on an unfillable grid.
+
+    Given: A trade_built publisher with minute completion switched on.
+    When: The grid predicate is read without an emitter, then with one.
+    Then: It is off without the emitter and on with it.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._minute_completion_active = lambda: True
+    publisher._minute_emitter = None
+    assert not publisher._minute_grid_active()
+    publisher._minute_emitter = MagicMock()
+    assert publisher._minute_grid_active()

@@ -1185,3 +1185,19 @@ def test_forgetting_a_symbol_withholds_its_first_minute_again() -> None:
     ]
     assert before == [1, 2]
     assert after == [6, 7]
+
+
+def test_forgetting_a_symbol_drops_its_open_minute() -> None:
+    """The minute open when a stream broke is not emitted without its later trades.
+
+    Given: A live builder holding an open 11:03 minute for BTC-USD and one for ETH-USD,
+    When: BTC-USD's history is forgotten and the minute closes,
+    Then: Only ETH-USD's 11:03 minute is emitted.
+    """
+    builder = _builder()
+    minute = datetime(2026, 12, 16, 11, 3, 10, tzinfo=UTC)
+    builder.update(_trade("BTC-USD", 100.0, 1.0, minute))
+    builder.update(_trade("ETH-USD", 10.0, 1.0, minute))
+    builder.forget_symbol_history("BTC-USD")
+    bars = builder.pop_completed(minute + timedelta(minutes=1))
+    assert [bar.symbol for bar in bars] == ["ETH-USD"]
