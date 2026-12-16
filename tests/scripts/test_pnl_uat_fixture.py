@@ -1102,7 +1102,7 @@ async def test_seed_rejects_semantically_mutated_oss_baselines(
 )
 @pytest.mark.asyncio
 async def test_pytest_fixture_freshness_requires_each_migrated_setting(
-    oss_seeded_db_url: URL, setting_key: str
+    oss_seeded_db_url: URL, setting_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify the shared pytest guard rejects missing migration-owned settings.
 
@@ -1112,6 +1112,7 @@ async def test_pytest_fixture_freshness_requires_each_migrated_setting(
     """
     assert oss_seeded_db_url.database is not None
     database_path = Path(oss_seeded_db_url.database)
+    monkeypatch.chdir(database_path.parent)
     _require_fresh_seed_fixture(database_path)
     await _execute_sql(oss_seeded_db_url, f"DELETE FROM settings WHERE key = '{setting_key}'")
     with pytest.raises(RuntimeError, match="stale or partial for settings"):
