@@ -8958,15 +8958,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id: str,
         *,
         stop_after_exec_id: str | None = None,
-        max_cum_qty: float | None = None,
     ) -> bool:
         """Publish queued fills in order under the caller's fill lock.
 
         When ``stop_after_exec_id`` is set, stop as soon as that exact entry
         leaves ``pending.unpublished_fills`` so later queued fills cannot
-        overtake retained unresolved frames behind it. When ``max_cum_qty`` is
-        set, stop before any queued fill whose known cumulative exceeds that
-        bound.
+        overtake retained unresolved frames behind it.
 
         Returns:
             True when the requested prefix or full queue drained, or tracking
@@ -8979,12 +8976,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             retry = self._unpublished_fill_update(
                 entry, exchange_order_id, pending.request, exchange_name
             )
-            if (
-                max_cum_qty is not None
-                and retry.cum_qty is not None
-                and retry.cum_qty > max_cum_qty + 1e-12
-            ):
-                return True
             await self._book_single_fill(retry, exchange_order_id, pending.request, exchange_name)
             if self.pending_orders.get(client_order_id) is not pending:
                 return True
@@ -9628,10 +9619,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id: str,
         exchange_name: OrderExchange,
     ) -> bool:
-        """Publish any earlier queued prefix and book one retained cumulative frame."""
-        if not await self._publish_queued_fills(
-            pending, exchange_order_id, max_cum_qty=frame.cum_qty
-        ):
+        """Publish already-durable queued fills before booking one retained cumulative frame."""
+        if not await self._publish_queued_fills(pending, exchange_order_id):
             return False
         if self.pending_orders.get(pending.request.client_order_id) is not pending:
             return True
@@ -9825,12 +9814,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id: str,
     ) -> bool:
         """Return True when a blocked fill cannot safely anchor to a durable cumulative."""
-        return pending.recorded_plane_unread or (
-            execution.cum_qty is None
-            and (
-                pending.has_idless_recorded_fills
-                or self._has_unresolved_fill_frames(exchange_order_id)
-                or any(recorded.startswith("recon-") for recorded in pending.recorded_exec_ids)
+        return (
+            pending.recorded_plane_unread
+            or self._has_unresolved_fill_frames(exchange_order_id)
+            or (
+                execution.cum_qty is None
+                and (
+                    pending.has_idless_recorded_fills
+                    or any(recorded.startswith("recon-") for recorded in pending.recorded_exec_ids)
+                )
             )
         )
 
@@ -9850,10 +9842,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         recovered cumulative. An id-less fill cannot be deduped or queued for
         ordered replay, so it is kept as an unresolved frame instead of
         recorded. When the durable rows were unread, the recorded cumulative is
-        unknown, so the fill is kept as an unresolved frame as well. A
-        delta-only fill gets an additive cumulative, which a recorded recon
-        corrective, id-less row, or earlier unresolved frame may already cover,
-        so it is kept too.
+        unknown, so the fill is kept as an unresolved frame as well. While
+        earlier unresolved frames remain for the order, later blocked fills
+        (both delta-only and cumulative) are retained behind them so a later
+        cumulative fill cannot durably absorb an earlier unresolved frame's
+        quantity at the wrong price or fee. A delta-only fill gets an additive
+        cumulative, which a recorded recon corrective or id-less row may
+        already cover, so it is kept too.
         """
         if execution.last_qty is None and execution.cum_qty is None:
             return

@@ -1,6 +1,7 @@
 """Focused witness tests for executor fill recovery and unresolved-frame retention."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import cast
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderExchange
@@ -17,6 +19,7 @@ from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import VenueEventInsertRow
+from snapper.data.repository_types import VenueEventRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
@@ -830,6 +833,15 @@ async def test_retry_unresolved_frames_noops_when_empty_or_holder_changed_under_
 
     assert ledger == []
     assert executor._unresolved_fill_frames == {"ex-1": [frame]}
+    assert await executor._replay_before_correction(pending, "ex-1") is True
+    executor._unresolved_fill_frames.clear()
+    async with pending.fill_lock:
+        assert (
+            await executor._drain_unresolved_fill_frames_locked(
+                pending, "ex-1", ExchangeEnum.KRAKEN
+            )
+            is True
+        )
 
 
 @pytest.mark.asyncio
@@ -1213,55 +1225,202 @@ async def test_retiring_delta_head_publishes_only_prefix_and_blocks_live_resend_
     assert sum(fill.fee for fill in ledger) == pytest.approx(0.08)
 
 
+def _as_venue_event_row(row: VenueEventInsertRow, event_id: int) -> VenueEventRow:
+    """Project an inserted venue-event row into a typed VenueEventRow for restart replay."""
+    now = datetime.now(UTC)
+    return {
+        "id": event_id,
+        "public_id": f"ve-{event_id}",
+        "timestamp": now,
+        "session_id": "s1",
+        "sequence_id": event_id,
+        "event_type": row.get("event_type", "fill_observed"),
+        "shard_key": row.get("shard_key", "strat-1:BTC-EUR"),
+        "command_public_id": None,
+        "exchange": str(row.get("exchange", ExchangeEnum.KRAKEN)),
+        "instrument": row.get("instrument", "BTC-EUR"),
+        "mode": row.get("mode", "live"),
+        "exchange_order_id": row.get("exchange_order_id"),
+        "client_order_id": row.get("client_order_id"),
+        "venue_client_id": None,
+        "side": row.get("side"),
+        "status": row.get("status"),
+        "fill_price": row.get("fill_price"),
+        "fill_size": row.get("fill_size"),
+        "cum_fill_size": row.get("cum_fill_size"),
+        "fee": row.get("fee"),
+        "fee_asset": row.get("fee_asset"),
+        "exec_id": row.get("exec_id"),
+        "trade_id": row.get("trade_id"),
+        "error": None,
+        "venue_timestamp": row.get("venue_timestamp") or now,
+        "received_at": now,
+    }
+
+
 @pytest.mark.asyncio
-async def test_cumulative_retained_frame_books_before_later_queued_fill_after_delta_head_retires() -> (
+async def test_blocked_cumulative_fill_behind_retained_frame_keeps_durable_live_and_restart_aligned() -> (
     None
 ):
-    """Book a retained cumulative R2 ahead of a later queued fill Y once H(X) retires.
+    """Retain blocked cumulative fills behind an unresolved frame so durable, live, and restart agree.
 
-    Given: An order with unresolved [H(exec_id=X, cum=None), R2(exec_id=None, cum=0.5, fee=0.02)]
-        and queued unpublished_fills [X(0.3, fee=0.03), Y(0.8, fee=0.05)],
-    When: _reconcile_fill_gap runs against a venue snapshot filled=0.8,
-    Then: X (0.3), R2 (0.2), and Y (0.3) publish in exact cumulative order with their own fees
-        (total qty 0.8, total fee 0.10) and both queues empty.
+    Given: A recovery-blocked Kraken order where durable X (0.3 @ 100, fee 0.03) already recorded,
+        and id-less R2 (0.2 @ 110, cum 0.5, fee 0.02) arrives while blocked,
+    When: Cumulative Y (0.3 @ 150, cum 0.8, fee 0.05) arrives while still blocked, recovery heals,
+        and a restarted TradeService replays the resulting durable venue_events,
+    Then: Y is retained behind R2 instead of recording a 0.5 gap at 150; after unblock all three
+        rows persist with exact size/price/fee, live bus and durable rows match (qty 0.8,
+        notional 97.0, fee 0.10), and TradeService restart projection matches identically.
     """
-    executor, order, pending, _, ledger = _setup_durable_witness_executor()
-    x_fill = _witness_fill("X", 0.3, 0.3, fee=0.03)
-    y_fill = _witness_fill("Y", 0.3, 0.8, fee=0.05)
-    pending.recorded_exec_ids.update({"X", "Y"})
-    pending.unpublished_fills["X"] = x_fill
-    pending.unpublished_fills["Y"] = y_fill
-    pending.unpublished_fees["X"] = (0.03, "EUR")
-    pending.unpublished_fees["Y"] = (0.05, "EUR")
-    pending.last_recorded_cum_qty = 0.8
-    head_x = _witness_fill("X", 0.3, None, fee=0.03)
-    r2 = _witness_fill(None, 0.2, 0.5, fee=0.02)
-    executor._unresolved_fill_frames["ex-1"] = [head_x, r2]
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "executions unreadable"
+    x_fill = replace(_witness_fill("X", 0.3, 0.3, fee=0.03), last_price=100.0)
+    r2 = replace(_witness_fill(None, 0.2, 0.5, fee=0.02), last_price=110.0)
+    y_fill = replace(_witness_fill("Y", 0.3, 0.8, fee=0.05), last_price=150.0)
+
+    await executor._process_execution(x_fill)
+    assert [row["exec_id"] for row in inserted] == ["X"]
+
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._process_execution(r2)
+        await executor._process_execution(y_fill)
+
+    assert critical.call_count == 2
+    assert [row["exec_id"] for row in inserted] == ["X"]
+    assert executor._unresolved_fill_frames == {"ex-1": [r2, y_fill]}
+    assert ledger == []
+
+    repo = cast(AsyncMock, executor.repository)
+    repo.get_fill_venue_events_for_order.return_value = [_as_venue_event_row(inserted[0], 1)]
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
+    )
+
+    assert result == "no_gap"
+    assert pending.recovery_blocked is None
+    assert executor._unresolved_fill_frames == {}
+    assert pending.unpublished_fills == {}
+    expected = [
+        ("X", pytest.approx(0.3), pytest.approx(100.0), pytest.approx(0.03)),
+        (None, pytest.approx(0.2), pytest.approx(110.0), pytest.approx(0.02)),
+        ("Y", pytest.approx(0.3), pytest.approx(150.0), pytest.approx(0.05)),
+    ]
+    assert [
+        (row["exec_id"], row["fill_size"], row["fill_price"], row["fee"]) for row in inserted
+    ] == expected
+    assert [(fill.trade_id, fill.last_size, fill.last_price, fill.fee) for fill in ledger] == (
+        expected
+    )
+    durable_events = [_as_venue_event_row(row, idx) for idx, row in enumerate(inserted, start=1)]
+    projection = TradeService(initial_cash=1000.0).project_fill_state_from_events(durable_events)
+    live_notional = sum(fill.last_size * fill.last_price for fill in ledger)
+    live_fee = sum(fill.fee for fill in ledger)
+    assert live_notional == pytest.approx(97.0)
+    assert live_fee == pytest.approx(0.10)
+    assert projection["position_qty"] == pytest.approx(0.8)
+    assert projection["turnover"] == pytest.approx(live_notional)
+    assert projection["entry_price"] == pytest.approx(live_notional / 0.8)
+    assert projection["cash"] == pytest.approx(1000.0 - live_notional - live_fee)
+
+
+@pytest.mark.asyncio
+async def test_preexisting_durable_fills_and_delayed_retained_frame_keep_planes_aligned() -> None:
+    """Drain already-durable fills before a covered delayed frame so live and durable planes match.
+
+    Given: A blocked order whose durable venue_events already committed X (0.3 @ 100, fee 0.03)
+        and Y (0.5 @ 150, cum 0.8, fee 0.05) before restart, while a delayed id-less R2 (0.2 @ 110,
+        cum 0.5, fee 0.02) arrived during an unreadable-plane window,
+    When: venue_events heals and _reconcile_fill_gap unblocks and drains the order,
+    Then: Live bus publishes only X and Y, R2 retires as durably covered without diverging live
+        economics, and live bus matches the TradeService restart projection (notional 105, fee 0.08).
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "the venue_events read failed"
+    pending.recorded_plane_unread = True
+    r2 = replace(_witness_fill(None, 0.2, 0.5, fee=0.02), last_price=110.0)
+    with patch.object(base_module.logger, "critical"):
+        await executor._process_execution(r2)
+    durable_events: list[VenueEventRow] = [
+        _as_venue_event_row(
+            {
+                "event_type": "fill_observed",
+                "exchange": ExchangeEnum.KRAKEN,
+                "instrument": "BTC-EUR",
+                "exchange_order_id": "ex-1",
+                "client_order_id": "c1",
+                "side": "buy",
+                "status": "open",
+                "fill_price": 100.0,
+                "fill_size": 0.3,
+                "cum_fill_size": 0.3,
+                "fee": 0.03,
+                "fee_asset": "EUR",
+                "exec_id": "X",
+                "trade_id": None,
+                "payload_json": None,
+                "venue_timestamp": datetime.now(UTC),
+                "liquidity_role": "taker",
+            },
+            1,
+        ),
+        _as_venue_event_row(
+            {
+                "event_type": "fill_observed",
+                "exchange": ExchangeEnum.KRAKEN,
+                "instrument": "BTC-EUR",
+                "exchange_order_id": "ex-1",
+                "client_order_id": "c1",
+                "side": "buy",
+                "status": "open",
+                "fill_price": 150.0,
+                "fill_size": 0.5,
+                "cum_fill_size": 0.8,
+                "fee": 0.05,
+                "fee_asset": "EUR",
+                "exec_id": "Y",
+                "trade_id": None,
+                "payload_json": None,
+                "venue_timestamp": datetime.now(UTC),
+                "liquidity_role": "taker",
+            },
+            2,
+        ),
+    ]
+    repo = cast(AsyncMock, executor.repository)
+    repo.get_fill_venue_events_for_order.return_value = durable_events
 
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
     )
 
-    assert result == "emitted"
-    assert [(fill.trade_id, fill.last_size, fill.fee) for fill in ledger] == [
-        ("X", pytest.approx(0.3), pytest.approx(0.03)),
-        (None, pytest.approx(0.2), pytest.approx(0.02)),
-        ("Y", pytest.approx(0.3), pytest.approx(0.05)),
-    ]
-    assert pending.unpublished_fills == {}
+    assert result == "no_gap"
+    assert inserted == []
     assert executor._unresolved_fill_frames == {}
+    assert pending.unpublished_fills == {}
+    assert [(fill.trade_id, fill.last_size, fill.last_price, fill.fee) for fill in ledger] == [
+        ("X", pytest.approx(0.3), pytest.approx(100.0), pytest.approx(0.03)),
+        ("Y", pytest.approx(0.5), pytest.approx(150.0), pytest.approx(0.05)),
+    ]
+    projection = TradeService(initial_cash=1000.0).project_fill_state_from_events(durable_events)
+    live_notional = sum(fill.last_size * fill.last_price for fill in ledger)
+    live_fee = sum(fill.fee for fill in ledger)
+    assert live_notional == pytest.approx(105.0)
+    assert live_fee == pytest.approx(0.08)
+    assert projection["position_qty"] == pytest.approx(0.8)
+    assert projection["turnover"] == pytest.approx(live_notional)
+    assert projection["entry_price"] == pytest.approx(live_notional / 0.8)
+    assert projection["cash"] == pytest.approx(1000.0 - live_notional - live_fee)
 
 
 @pytest.mark.asyncio
 async def test_blocked_delta_fill_behind_unresolved_frame_retains_instead_of_recording() -> None:
-    """Retain a blocked delta-only fill behind an unresolved frame while cumulative fills record.
+    """Retain both delta-only and cumulative blocked fills once an unresolved frame waits.
 
     Given: A recovery-blocked order with readable venue_events and a retained id-less frame R2
         already in _unresolved_fill_frames,
     When: A delta-only fill D1 (cum_qty=None) and a cumulative fill Y1 (cum_qty=0.8) arrive while
         blocked,
-    Then: D1 is retained behind R2 instead of recording an unanchored total, while cumulative Y1
-        still records durably without booking.
+    Then: Both D1 and Y1 are retained behind R2 instead of recording ahead of R2.
     """
     executor, _, pending, inserted, ledger = _setup_durable_witness_executor()
     pending.recovery_blocked = "executions unreadable"
@@ -1274,11 +1433,11 @@ async def test_blocked_delta_fill_behind_unresolved_frame_retains_instead_of_rec
         await executor._process_execution(d1)
         await executor._process_execution(y1)
 
-    critical.assert_called_once()
-    assert [row["exec_id"] for row in inserted] == ["Y1"]
-    assert list(pending.unpublished_fills) == ["Y1"]
+    assert critical.call_count == 2
+    assert inserted == []
+    assert pending.unpublished_fills == {}
     assert ledger == []
-    assert executor._unresolved_fill_frames == {"ex-1": [r2, d1]}
+    assert executor._unresolved_fill_frames == {"ex-1": [r2, d1, y1]}
 
 
 @pytest.mark.asyncio
