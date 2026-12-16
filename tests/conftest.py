@@ -87,6 +87,8 @@ from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_DESCRIPTION
+from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
 from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
@@ -503,15 +505,15 @@ def _sqlite_contract_rows(
 def _require_fresh_seed_fixture(db_path: Path) -> None:
     """Verify the SQLite copy matches the current Alembic head and fresh dev seed.
 
-    Migrations 0078, 0079, 0082 and 0083 insert the notional, AI, wallet and halt
-    settings before the profile runs. The seed loader keeps those rows.
+    Migrations 0078, 0079 and 0082 to 0084 insert the notional, AI, wallet, halt and
+    loss settings before the profile runs. The seed loader keeps those rows.
     """
     profile = load_seed_profile("dev")
     migrated_setting_keys = (
         AI_PRINCIPAL_LIMIT_KEYS
         | LIVE_NOTIONAL_DEFAULTS.keys()
         | LIVE_WALLET_DEFAULTS.keys()
-        | {LIVE_CAP_REDUCTION_EXEMPTION}
+        | {LIVE_CAP_REDUCTION_EXEMPTION, LIVE_WALLET_LOSS_LIMIT_EUR}
     )
     declared_wallets = profile.wallets
     expected_wallets = Counter(
@@ -788,6 +790,14 @@ def _require_fresh_seed_fixture(db_path: Path) -> None:
                     "false",
                     "risk",
                     LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION,
+                    0,
+                    1,
+                ): 1,
+                (
+                    LIVE_WALLET_LOSS_LIMIT_EUR,
+                    "50",
+                    "risk",
+                    LIVE_WALLET_LOSS_LIMIT_DESCRIPTION,
                     0,
                     1,
                 ): 1,

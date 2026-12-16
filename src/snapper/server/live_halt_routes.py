@@ -6,6 +6,7 @@ Stop and status require ``stop:live_trading``. Reset requires
 
 from functools import partial
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter
 from fastapi import Depends
@@ -16,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from snapper.api.schemas.base import StrictBody
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltRequestError
+from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import commit_live_halt_write
@@ -53,6 +55,15 @@ class LiveHaltResetRequest(StrictBody):
     )
     episode_id: str = Field(
         min_length=1, max_length=64, description="Episode returned by the live halt status"
+    )
+    release_anchor_ids: list[UUID] = Field(
+        default_factory=list,
+        max_length=16,
+        strict=False,
+        description=(
+            "Anchor IDs of loss budgets that a live wallet still holds on another Kraken "
+            "account, reviewed by the owner and to be closed by this reset"
+        ),
     )
 
 
@@ -125,6 +136,8 @@ async def reset_live_trading(
     Returns:
         The committed released latch state.
     """
+    if not principal.is_active or principal.delegate_public_id is not None:
+        raise HTTPException(403, detail="Only an active human administrator can reset the halt")
     try:
         return await commit_live_halt_write(
             repository,
@@ -133,7 +146,10 @@ async def reset_live_trading(
                 reason=body.reason,
                 actor=_actor(principal),
                 episode_id=body.episode_id,
-                override_unresolved=body.override_unresolved,
+                acknowledged=LiveHaltResetAcknowledgement(
+                    body.override_unresolved,
+                    frozenset(str(anchor_id) for anchor_id in body.release_anchor_ids),
+                ),
             ),
         )
     except LiveHaltRequestError as exc:

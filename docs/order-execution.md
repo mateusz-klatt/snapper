@@ -217,6 +217,48 @@ an earlier completion from changing a reopened ticket. Confirmation amounts use
 the selected quote currency. Supported maker-only and reduce-only controls are
 shown according to the selected execution route.
 
+## Live Kraken loss checks
+
+The wallet checks the account's loss both when reserving an order and when
+claiming its send. A spot buy reserved before a breach can still be refused before
+it reaches Kraken. The reservation, the send claim and the automatic stop share
+the live halt transaction lock, and both checks read the loss only while they
+hold it. A loss block defers an exit as a retryable unproven reduction when
+the held quantity covers it but another order still claims part of it, as the
+latch does. It never refuses that exit for good. The executor reads the account outside the wallet fence
+and verifies the loaded credential under that lock before storing a sample.
+When an invalid sample shows a possible breach, even on both readings,
+or an incoming payment cannot be valued, new exposure and reset freeze
+at once. Cancels and proven reductions remain available. After two minutes
+without a valid sample from the first such event, the trader latches and
+alerts the owner, even on a flat account.
+
+An unpriced credit cannot clear a loss. The executor deducts all priced
+credits and applies the usual reading checks to prove a breach. Disputed
+fresh valuations must both support the breach. If local marks are known
+to be stale, only Kraken counts. Two breaches within 60 seconds still
+latch immediately.
+
+| Refusal | Evidence required before adding exposure |
+| --- | --- |
+| `live_loss_anchor_missing` | A seal for this wallet and this account |
+| `live_loss_sample_stale` | A valid sample less than two minutes old and a measurable loss |
+| `live_loss_funding_unconfirmed` | Admin confirmation of all pending funding |
+| `live_loss_limit_reached` | Loss below the limit and no breach in the last 60 seconds |
+| `live_loss_state_unavailable` | Readable loss records |
+
+The loss checks allow cancels and proven reductions, including a reduce-only
+buy that covers an existing short. The entire buy must fit the remaining
+short after fees and other commitments, both at reservation and at the send
+claim. An exit above a size cap also requires the separate
+[cap exemption](operations.md#live-caps-and-closing-orders), which defaults
+to off. A possible reduction without sufficient evidence can return
+`live_halt_reduction_unproven`.
+
+Independent mode, venue and position checks still apply. A latch
+also initiates cancellation of working orders, including protective orders.
+See [operator recovery](operations.md#automatic-live-loss-halt).
+
 ## Durable request consistency
 
 The outbox and the final executor creation boundary verify that a durable

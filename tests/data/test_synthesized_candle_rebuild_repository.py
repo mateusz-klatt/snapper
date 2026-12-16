@@ -165,11 +165,10 @@ def test_fingerprint_keeps_the_digest_for_aware_timestamps() -> None:
     )
 
 
-@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires process-wide timezone changes")
 def test_fingerprint_treats_naive_timestamps_as_utc(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the same fingerprint for naive UTC and timezone-aware timestamps.
 
-    Given: The same instants as aware UTC and naive SQLite timestamps on a non-UTC host.
+    Given: The same instants as aware UTC and naive SQLite timestamps on the host.
     When: Fingerprint each representation.
     Then: Both hashes match regardless of the host time zone.
     """
@@ -178,6 +177,9 @@ def test_fingerprint_treats_naive_timestamps_as_utc(monkeypatch: pytest.MonkeyPa
     naive["open_at"] = aware["open_at"].replace(tzinfo=None)
     naive["timestamp"] = aware["timestamp"].replace(tzinfo=None)
 
+    assert synthesis_inputs_sha256([naive]) == synthesis_inputs_sha256([aware])
+    if not hasattr(time, "tzset"):
+        return
     try:
         with monkeypatch.context() as patch:
             patch.setenv("TZ", "EST5")

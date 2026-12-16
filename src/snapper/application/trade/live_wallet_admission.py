@@ -20,6 +20,8 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_cap_exemption import exempt_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
+from snapper.application.trade.live_loss_gate import live_loss_refusal
+from snapper.application.trade.live_loss_gate import require_live_loss_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
@@ -160,7 +162,7 @@ def wallet_command_admission(
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
                 await reserve_wallet_order(
-                    repository, store, row["client_order_id"], terms, snapshot.evidence
+                    repository, store, row["client_order_id"], terms, snapshot
                 )
         except LiveSubmitRefusalError:
             raise
@@ -191,7 +193,7 @@ async def reserve_wallet_order(
     store: LiveWalletStore,
     client_id: str,
     terms: WalletOrderTerms,
-    evidence: WalletEvidence,
+    snapshot: WalletSnapshot,
 ) -> None:
     """Check and reserve an order without leaving the caller's wallet transaction.
 
@@ -201,21 +203,31 @@ async def reserve_wallet_order(
     and the command commit with the episode that admitted this reduction.
     Its sweep can then distinguish the order from earlier in-flight sends.
 
+    The loss rules are read only after the shared halt fence is held. A loss
+    sample takes the writer side of that fence, so a first blocking sample
+    either commits before this read and refuses the reservation, or waits
+    until the reservation has committed and the send claim checks it again.
+
     Args:
         repository: Market and instrument evidence for EUR valuation.
         store: Fenced wallet transaction.
         client_id: Client order ID that identifies the reservation.
         terms: Exact material to reserve.
-        evidence: Account quantities to check against.
+        snapshot: Account quantities to check against, with their account.
     """
     reservations = await store.reservations()
     request = WalletSendRequest(client_id, terms)
-    episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
+    halt_order = _halt_order(store, request)
+    episode = await require_fenced_live_halt_admission(store.session, halt_order)
+    await require_live_loss_admission(store.session, halt_order, snapshot.account_id)
+    evidence = snapshot.evidence
     intent = terms.document()
     if episode is not None:
         intent["halt_episode_id"] = episode
     claims = await _reservation_claims(store, reservations, client_id)
-    if episode is not None:
+    if episode is not None or await _loss_stops_contested_exit(
+        store, halt_order, snapshot, terms, claims
+    ):
         _require_covered_exit(terms, evidence, claims, latched=True, contested_only=True)
     upper_eur = await _require_exposure(repository, store, request, evidence, claims)
     store.session.add(
@@ -265,9 +277,14 @@ async def claim_wallet_send(
     reservation = reservations.pop(client_id, None)
     if reservation is None or not reservation.terms.covers(terms):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
-    episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
+    halt_order = _halt_order(store, request)
+    episode = await require_fenced_live_halt_admission(store.session, halt_order)
+    await require_live_loss_admission(store.session, halt_order, snapshot.account_id)
     claims = await _reservation_claims(store, reservations, client_id)
-    _require_covered_exit(terms, snapshot.evidence, claims, latched=episode is not None)
+    stopped = episode is not None or await _loss_stops_contested_exit(
+        store, halt_order, snapshot, terms, claims
+    )
+    _require_covered_exit(terms, snapshot.evidence, claims, latched=stopped)
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
@@ -326,6 +343,47 @@ async def _require_current_protective_replacement(store: LiveWalletStore, client
         raise LiveSubmitRefusalError(LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT)
 
 
+def _closes_only(terms: WalletOrderTerms) -> bool:
+    """Return whether the order can only close: a reduce-only order or a cash sell."""
+    return terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
+
+
+async def _loss_stops_contested_exit(
+    store: LiveWalletStore,
+    order: LiveHaltOrder,
+    snapshot: WalletSnapshot,
+    terms: WalletOrderTerms,
+    claims: _ReservationClaims,
+) -> bool:
+    """Treat a contested exit as stopped while the loss rules forbid new exposure.
+
+    The loss gate lets a proven reduction through without reading loss state.
+    When that exit is fully held but another reservation still claims part of
+    it, the loss stop must defer it like the latch does, as a retryable
+    unproven reduction, instead of failing the only way out for good. Only a
+    contested exit reads loss state here.
+
+    Args:
+        store: Fenced wallet transaction.
+        order: Order about to be reserved or claimed, with its wallet.
+        snapshot: Account snapshot read under the caller's fence.
+        terms: Exact order terms.
+        claims: What every other reservation of the wallet claims.
+
+    Returns:
+        Whether the exit is contested while the loss rules refuse new exposure.
+    """
+    evidence = snapshot.evidence
+    contested = (
+        _closes_only(terms)
+        and bool(uncovered_quantity(evidence, terms, claims.exits(evidence)))
+        and not uncovered_quantity(evidence, terms, [])
+    )
+    if not contested:
+        return False
+    return await live_loss_refusal(store.session, order, snapshot.account_id) is not None
+
+
 def _require_covered_exit(
     terms: WalletOrderTerms,
     evidence: WalletEvidence,
@@ -335,8 +393,7 @@ def _require_covered_exit(
     contested_only: bool = False,
 ) -> None:
     """Defer a fully held latched exit when competing orders claim its inventory."""
-    closing = terms.reduce_only or (terms.leverage is None and terms.reduces is not None)
-    if not closing or not uncovered_quantity(evidence, terms, claims.exits(evidence)):
+    if not _closes_only(terms) or not uncovered_quantity(evidence, terms, claims.exits(evidence)):
         return
     if latched and not uncovered_quantity(evidence, terms, []):
         raise LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN)

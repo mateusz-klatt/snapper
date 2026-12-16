@@ -399,11 +399,12 @@ async def _assert_checkpoints_and_fills(repo: SQLAlchemyRepository) -> None:
 async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Schedule the evidence loop only for an executor with a witnessed credential.
+    """Schedule evidence and loss samples only for an executor with a witnessed credential.
 
     Given: A Kraken executor with a repository and its loaded credential.
     When: The executor creates its supervised tasks.
-    Then: The worker invokes the collector on that client and exits when stopped.
+    Then: The evidence worker invokes the collector on that client, and the loss worker
+        exits with it when stopped.
     """
     run = await _roundtrip(repo, monkeypatch)
     monkeypatch.setattr(
@@ -425,7 +426,7 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     proof = AsyncMock(side_effect=collect)
     monkeypatch.setattr("snapper.messaging.executors.kraken.refresh_venue_evidence", proof)
     tasks = run.executor._create_supervised_tasks(False)
-    assert len(tasks) == 1
+    assert len(tasks) == 2
     await asyncio.gather(*tasks)
     proof.assert_awaited_once()
     run.executor._credential_version = None

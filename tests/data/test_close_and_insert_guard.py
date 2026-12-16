@@ -6,6 +6,7 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import Table
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 from snapper.data.repository import TemporalVersionConflictError
+from snapper.data.repository import assert_scd2_write_reserved
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import begin_scd2_write_sync
 from snapper.data.repository import close_and_insert
@@ -367,3 +369,18 @@ def test_close_and_insert_sync_refreshes_stale_identity(sync_session: Session) -
     assert sync_session.execute(_HISTORY).all() == [
         (original_id, _PUBLIC_ID, _START, _CLOSED_AT, "original")
     ]
+
+
+def test_generic_sync_reservation_needs_no_dialect_sql() -> None:
+    """Reserve the outer write on a dialect without a special transaction command.
+
+    Given: A synchronous session with a generic dialect.
+    When: A writer reserves the transaction before reading.
+    Then: The reservation is visible without SQLite or PostgreSQL commands.
+    """
+    session = MagicMock(spec=Session)
+    session.get_bind.return_value.dialect.name = "default"
+    session.info = {}
+    begin_scd2_write_sync(session)
+    assert_scd2_write_reserved(session)
+    session.execute.assert_not_called()

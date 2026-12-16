@@ -150,6 +150,7 @@ class TestPoliciesModuleValidation:
         default_policies = RETENTION_POLICIES
         assert default_policies == (
             RetentionPolicy(table="telemetry", retain_days=1, backlog_lookback_days=30),
+            RetentionPolicy(table="live_loss_samples", retain_days=30, backlog_lookback_days=30),
         )
 
     def test_validate_policies_raises_for_unknown_table(self) -> None:

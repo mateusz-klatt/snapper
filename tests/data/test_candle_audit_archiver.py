@@ -1403,14 +1403,16 @@ def test_candle_audit_dir_fsync_failure_then_retry_with_purge_fsyncs_full_chain_
     When: The first ``export(purge=True)`` raises ``OSError`` during ancestor directory
         fsync, and a second ``export(purge=True)`` retries without fault injection.
     Then: The first run skips the DB purge, and the retry fsyncs the entire chain
-        from CSV parent through ``base_dir.parent`` and purges the DB row once.
+        from the CSV parent to the filesystem root and purges the DB row once.
     """
     repo, instrument_id = _make_db_with_candle_versions(tmp_path)
     day = date(2024, 1, 1)
     csv_dir = tmp_path / "archive" / "candles" / "polygon" / "BTC-USD" / "2024"
     failing_ancestor = tmp_path / "archive"
-    dir_sentinels = _candle_dir_sentinels(csv_dir, tmp_path)
-    expected_dirs = list(dir_sentinels.keys())
+    expected_dirs = list(_candle_dir_sentinels(csv_dir, tmp_path))
+    dir_sentinels = _candle_dir_sentinels(
+        csv_dir, tmp_path, extra_ancestors=tuple(tmp_path.resolve().parents[1:])
+    )
     try:
         pending = repo.get_candle_versions_for_archive(
             instrument_id, "1m", day, day, closed_only=True
@@ -1442,7 +1444,7 @@ def test_candle_audit_dir_fsync_failure_then_retry_with_purge_fsyncs_full_chain_
         )
 
         assert retried == ExportResult(files_written=1, rows_exported=1, rows_purged=1)
-        retry_dirs = [*expected_dirs, tmp_path, tmp_path.parent]
+        retry_dirs = [*expected_dirs, tmp_path.resolve(), *tmp_path.resolve().parents]
         assert opened_retry == retry_dirs
         assert synced_retry == retry_dirs
         assert closed_retry == retry_dirs

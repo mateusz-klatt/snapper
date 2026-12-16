@@ -96,7 +96,13 @@ class LiveWalletStore:
         return store
 
     async def _require_credential(self, credential: CredentialVersion) -> None:
-        """Lock the matching revision so rotation cannot commit before the guarded write."""
+        """Pin the matching revision until the guarded transaction ends.
+
+        A send checks its credential before taking the shared halt lock. A
+        sample takes the exclusive halt lock first. PostgreSQL FOR SHARE lets
+        both readers pin the same revision without a lock cycle, while an
+        update that retires the revision still has to wait.
+        """
         matching = await self.session.scalar(
             select(WalletCredential.public_id)
             .where(
@@ -104,7 +110,7 @@ class LiveWalletStore:
                 WalletCredential.public_id == credential.public_id,
                 WalletCredential.timestamp == credential.timestamp,
             )
-            .with_for_update()
+            .with_for_update(read=True)
         )
         if matching is None:
             raise WalletCredentialChangedError(
@@ -417,6 +423,31 @@ class LiveWalletStore:
             (instrument_id, native, base, str(quote))
             for instrument_id, native, base, quote in result
         ]
+
+
+async def live_kraken_wallet_ids(session: AsyncSession) -> list[str]:
+    """List every active live wallet with an active Kraken credential.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        Wallet public IDs in a stable order.
+    """
+    rows = await session.scalars(
+        select(Wallet.public_id)
+        .join(WalletCredential, WalletCredential.wallet_public_id == Wallet.public_id)
+        .where(
+            where_current_revision(Wallet.known_to),
+            Wallet.is_paper.is_(False),
+            WalletCredential.exchange == _VENUE,
+            where_current_revision(WalletCredential.known_to),
+            WalletCredential.credential_type == "api_key_secret",
+        )
+        .distinct()
+        .order_by(Wallet.public_id)
+    )
+    return list(rows)
 
 
 def _live_kraken_wallet(wallet_id: str) -> ColumnElement[bool]:
