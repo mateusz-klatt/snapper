@@ -217,17 +217,19 @@ async def _historical_repair(
     key = _CandleRepairKey(_SYMBOL, timeframe, _DAY)
     pending = _PendingCandleRepair(expected_source_minutes=expected_minutes, historical_only=True)
     publisher._set_pending_candle_repair(key, pending)
-    result = await publisher._derive_repaired_synthesized_candle(key, expected_minutes)
+    result, sources = await publisher._derive_repair_with_sources(key, expected_minutes)
     if shape != "full":
         assert result is None
         return
     assert result is not None
     repository = publisher._require_repository()
-    persist = AsyncMock(wraps=repository.upsert_historical_synthesized_candles)
-    monkeypatch.setattr(repository, "upsert_historical_synthesized_candles", persist)
-    assert await publisher._commit_historical_candle_repair(result, ExchangeEnum.KRAKEN, timeframe)
+    persist = AsyncMock(wraps=repository.commit_repaired_synthesized_candle)
+    monkeypatch.setattr(repository, "commit_repaired_synthesized_candle", persist)
+    assert await publisher._commit_historical_candle_repair(
+        result, ExchangeEnum.KRAKEN, timeframe, sources
+    )
     persist.assert_awaited_once()
-    assert _payload(persist.call_args.args[0][0]) == _payload(expected_row)
+    assert _payload(persist.call_args.args[0]) == _payload(expected_row)
 
 
 @pytest.mark.parametrize("timeframe", rebuild.TIMEFRAMES)

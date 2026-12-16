@@ -1182,6 +1182,14 @@ Key properties:
     not survive a hard restart, and exhausted or abandoned work still requires
     an explicit bounded recovery. Each SCD2 version keeps its own knowledge
     timestamp; corrections do not rewrite what an older horizon knew.
+- **Historical repairs recheck their sources** — a historical-only repair
+    reads its 1m minutes without the candle writer fence, so it keeps the
+    identity and payload of every minute it derived from. Its commit takes the
+    fence, reads the window's current 1m versions again and writes only if
+    they are the same. If a minute was added, removed or revised in between,
+    the commit writes nothing and nothing is announced. The repair stays
+    pending, and its next attempt derives from the new grid, so a stale
+    derivation can never replace a bar rebuilt from newer minutes.
 - **Forward-fill (opt-in, default off)** — with `candle_forward_fill` enabled, a
     time-driven flush (every 30s) seals a wall-clock-ended window that no later
     1m arrived to close, and forward-fills empty windows with a flat bar

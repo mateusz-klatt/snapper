@@ -44,6 +44,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.data.repository_types import TickUpsertRow
 from snapper.data.repository_types import TradeUpsertRow
@@ -12251,6 +12252,18 @@ def test_uncommitted_and_late_drop_cleanup_accepts_already_removed_repair_keys()
     assert pub._candle_write_sequence_references == {}
 
 
+def _sourced(derive: AsyncMock) -> AsyncMock:
+    """Wrap a candle-only derivation mock so it also reports no source versions."""
+
+    async def _with_sources(
+        *args: object,
+    ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
+        """Forward to the candle mock and pair its result with empty sources."""
+        return await derive(*args), frozenset()
+
+    return AsyncMock(side_effect=_with_sources)
+
+
 @pytest.mark.asyncio
 async def test_repair_candle_key_publishes_and_handles_failures() -> None:
     """A repair key publishes derived output and keeps failed keys retryable.
@@ -12262,14 +12275,14 @@ async def test_repair_candle_key_publishes_and_handles_failures() -> None:
     pub = DummyPublisher(symbols=["BTC-USD"])
     key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
     pub._publish_synthesized_candle = AsyncMock()
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        return_value=_candle_update(begin=_candle_minute(10, 0), close=22.0)
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(return_value=_candle_update(begin=_candle_minute(10, 0), close=22.0))
     )
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is True
     pub._publish_synthesized_candle.assert_awaited_once()
-    pub._derive_repaired_synthesized_candle = AsyncMock(return_value=None)
+    pub._derive_repair_with_sources = _sourced(AsyncMock(return_value=None))
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is False
-    pub._derive_repaired_synthesized_candle = AsyncMock(side_effect=RuntimeError("db"))
+    pub._derive_repair_with_sources = _sourced(AsyncMock(side_effect=RuntimeError("db")))
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is False
 
 
@@ -12339,7 +12352,7 @@ async def test_candle_repair_lock_deferrals_back_off_without_spending_attempts(
     monkeypatch.setattr(base_module.logger, "warning", warning)
     monkeypatch.setattr(base_module.logger, "error", error)
     derive = AsyncMock(side_effect=DBAPIError("SELECT", {}, _FakeTradePgError(sqlstate)))
-    pub._derive_repaired_synthesized_candle = derive
+    pub._derive_repair_with_sources = _sourced(derive)
 
     for count, delay in enumerate((2, 4, 8, 16, 30, 30), start=1):
         now = clock.return_value
@@ -12392,7 +12405,7 @@ async def test_candle_repair_loop_wakes_at_earliest_lock_deadline(
         return _candle_update(begin=repair_key.window_begin)
 
     derive = AsyncMock(side_effect=_derive)
-    pub._derive_repaired_synthesized_candle = derive
+    pub._derive_repair_with_sources = _sourced(derive)
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
     pub.running = True
     clock.return_value = 102.0
@@ -12420,8 +12433,8 @@ async def test_candle_repair_lock_deferral_ceiling_uses_existing_retry_budget(
     pending.lock_deferrals = 39
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        side_effect=DBAPIError("SELECT", {}, _FakeTradePgError("55P03"))
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(side_effect=DBAPIError("SELECT", {}, _FakeTradePgError("55P03")))
     )
 
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
@@ -12452,7 +12465,7 @@ async def test_candle_repair_nontransient_database_error_keeps_existing_retry_an
     pub, key = _publisher_with_due_candle_repair()
     pending = pub._pending_candle_repairs[key]
     exc = DBAPIError("SELECT", {}, _FakeTradePgError("57014"))
-    pub._derive_repaired_synthesized_candle = AsyncMock(side_effect=exc)
+    pub._derive_repair_with_sources = _sourced(AsyncMock(side_effect=exc))
     error = Mock()
     warning = Mock()
     monkeypatch.setattr(base_module.logger, "error", error)
@@ -12490,8 +12503,8 @@ async def test_committed_candle_repair_resets_lock_backoff(monkeypatch: pytest.M
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
     locked = DBAPIError("SELECT", {}, _FakeTradePgError("55P03"))
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        side_effect=[locked, locked, _candle_update(begin=key.window_begin), locked]
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(side_effect=[locked, locked, _candle_update(begin=key.window_begin), locked])
     )
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
 
@@ -12531,11 +12544,11 @@ async def test_historical_candle_repair_defers_a_rolled_back_commit(
     )
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        return_value=_candle_update(begin=key.window_begin)
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(return_value=_candle_update(begin=key.window_begin))
     )
     pub._ensure_instrument = AsyncMock(return_value="instrument-id")
-    persist = AsyncMock(side_effect=[DBAPIError("INSERT", {}, _FakeTradePgError("40P01")), None])
+    persist = AsyncMock(side_effect=[DBAPIError("INSERT", {}, _FakeTradePgError("40P01")), True])
     pub._persist_historical_candle_rows = persist
     publish = AsyncMock()
     pub._publish_synthesized_candle = publish
@@ -13600,7 +13613,7 @@ class TestAcquisitionAuthorship:
         """
         pub = _consumer_driven()
         window = replace(_candle_update(begin=_MARK_THROUGH), interval=300)
-        pub._derive_repaired_synthesized_candle = AsyncMock(return_value=window)
+        pub._derive_repair_with_sources = _sourced(AsyncMock(return_value=window))
         published: list[CandleUpdate] = []
 
         async def _record(candle: CandleUpdate, *_args: object) -> int:
@@ -13641,20 +13654,29 @@ class TestAcquisitionAuthorship:
         pub = _consumer_driven()
         persisted: list[list[CandleUpsertRow]] = []
 
-        async def _persist(rows: list[CandleUpsertRow]) -> None:
+        async def _persist(
+            rows: list[CandleUpsertRow], *, sources: frozenset[RepairSourceVersion] | None = None
+        ) -> bool:
             """Record the committed rows.
 
             Args:
                 rows: Rows committed by the historical path.
+                sources: Source versions the commit rechecks.
+
+            Returns:
+                That the sources were unchanged.
             """
             persisted.append(rows)
+            return True
 
         pub._persist_historical_candle_rows = _persist
         window = replace(
             _candle_update(begin=_MARK_THROUGH), interval=300, acquired_at=_MARK_PRODUCED
         )
 
-        assert await pub._commit_historical_candle_repair(window, ExchangeEnum.KRAKEN, "5m")
+        assert await pub._commit_historical_candle_repair(
+            window, ExchangeEnum.KRAKEN, "5m", frozenset()
+        )
 
         assert persisted[0][0]["timestamp"] == _MARK_PRODUCED
 
