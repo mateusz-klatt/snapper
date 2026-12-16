@@ -6709,6 +6709,7 @@ class TraderCoordinator(RegisterableProcess):
             created_at=cmd["created_at"],
             leverage=request.leverage,
             reduce_only=request.reduce_only,
+            post_only=request.post_only,
             wallet_public_id=request.wallet_public_id,
             operator_public_id=request.operator_public_id,
             user_public_id=request.user_public_id,
