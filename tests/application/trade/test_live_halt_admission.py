@@ -43,6 +43,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
@@ -349,6 +350,7 @@ async def test_duplicate_position_rows_are_unproven() -> None:
         await live_position_quantity(session, HALT_WALLET, HALT_INSTRUMENT, ("kraken", "BTC-USD"))
 
 
+@pytest.mark.halt_read_bound
 async def test_hung_latch_read_is_refused_at_the_bound(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -376,6 +378,18 @@ async def test_hung_latch_read_is_refused_at_the_bound(
         with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_STATE_UNAVAILABLE):
             await require_live_halt_released(halt_repo)
     assert len(cancelled) == 2
+
+
+async def test_other_tests_read_the_latch_under_the_relaxed_bound() -> None:
+    """A test that does not check the bound gets the relaxed one.
+
+    Given: The root conftest's halt read fixture.
+    When: An unmarked test reads the admission bound.
+    Then: It is the relaxed test bound, not the production two seconds.
+    """
+    assert pytest.approx(HALT_READ_TEST_BOUND_SECONDS) == (
+        live_halt_admission._ADMISSION_TIMEOUT_SECONDS
+    )
 
 
 async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyRepository) -> None:

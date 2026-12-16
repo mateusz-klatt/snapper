@@ -91,6 +91,7 @@ from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import FundingRateInsertRow
 from snapper.data.repository_types import MarketSnapshotRow
 from snapper.data.repository_types import OrderInsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceRow
 from snapper.data.repository_types import SpotAssetPrecisionEvidenceUpsertRow
@@ -1929,6 +1930,13 @@ class DummyRepository(Repository):
         del rows
         return 0
 
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Report unchanged sources without writing for the dummy repository."""
+        del row, sources
+        return True
+
     async def upsert_shadow_candles(
         self, rows: list[ShadowCandleUpsertRow], session: AsyncSession | None = None
     ) -> int:
@@ -3117,6 +3125,13 @@ class _MinimalRepository(Repository):
         """Return no historical changes for the minimal repository."""
         del rows
         return 0
+
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Report unchanged sources without writing for the minimal repository."""
+        del row, sources
+        return True
 
     async def upsert_candles(
         self, rows: list[dict[str, Any]], session: AsyncSession | None = None

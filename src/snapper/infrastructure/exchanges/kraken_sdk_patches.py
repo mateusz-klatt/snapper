@@ -1538,6 +1538,28 @@ def apply_kraken_already_subscribed_filter() -> None:
     log_kraken_sdk_patches_status()
 
 
+def _await_replay(connector: ConnectSpotWebsocket, subscriptions: list[dict[str, Any]]) -> None:
+    """Tell the owning publisher which subscriptions the broken connection carried.
+
+    Runs before the socket is ready, so the streams stop counting as live as
+    soon as the connection is lost. Only a public connector carries market-data
+    streams, so an authenticated one is never passed here. A raising hook is
+    logged and the replay goes on.
+
+    Args:
+        connector: The connector being recovered.
+        subscriptions: Snapshot of the connector's subscription cache.
+    """
+    publisher = _CONNECTOR_PUBLISHERS.get(id(connector))
+    hook = getattr(publisher, "_await_subscription_replay", None)
+    if hook is None:
+        return
+    try:
+        hook(subscriptions)
+    except Exception as error:
+        logger.warning("kraken-sdk replay await failed ({})", type(error).__name__)
+
+
 def _replay_order(
     connector: ConnectSpotWebsocket, subscriptions: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], int]:
@@ -1613,6 +1635,8 @@ async def _patched_recover_subscriptions(self: ConnectSpotWebsocket, event: asyn
     subscriptions = list(self._subscriptions)
     total = len(subscriptions)
     logger.info("kraken-sdk recover {} subscriptions ({}): waiting", scope, total)
+    if not self.is_auth:
+        _await_replay(self, subscriptions)
     await event.wait()
     subscriptions, first = _replay_order(self, subscriptions)
     if first:

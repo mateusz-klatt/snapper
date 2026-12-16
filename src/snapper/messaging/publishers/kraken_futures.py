@@ -162,15 +162,16 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
         """
         return True
 
-    def _confirmed_trade_roster(self) -> set[str]:
+    def _confirmed_trade_roster(self) -> dict[str, int]:
         """Return Futures symbols whose ``trade`` subscription is confirmed now.
 
         Returns:
-            Confirmed native Futures symbols; empty before the client exists.
+            Live native Futures symbols mapped to the first whole minute their
+            current live stretch covers; empty before the client exists.
         """
         client = self._exchange_client
         if client is None:
-            return set()
+            return {}
         return confirmed_trade_symbols(
             client.subscription_health_snapshot(), kraken_futures_ws_to_native
         )

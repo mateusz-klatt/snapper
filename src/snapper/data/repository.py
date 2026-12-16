@@ -76,6 +76,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Collection
+from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -561,6 +562,7 @@ from snapper.data.repository_types import PositionCycleScopeRow
 from snapper.data.repository_types import PositionDisplayFactRow
 from snapper.data.repository_types import PositionProjectionUpsertRow
 from snapper.data.repository_types import PositionRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ScopeGrantRow
 from snapper.data.repository_types import SettingRow
 from snapper.data.repository_types import ShadowCandleUpsertRow
@@ -1786,6 +1788,35 @@ def synthesis_inputs_sha256(versions: Sequence[CandleVersionRow]) -> str:
             document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def repair_source_versions(
+    rows: Iterable[Mapping[str, object]],
+) -> frozenset[RepairSourceVersion]:
+    """Return the identity and payload of each 1m version a repair reads or rechecks.
+
+    Accepts both reader rows and stored versions, which share these fields.
+
+    Args:
+        rows: Current 1m versions of one window.
+
+    Returns:
+        One comparable entry per version.
+    """
+    return frozenset(
+        RepairSourceVersion(
+            open_at=cast(datetime, row["open_at"]),
+            public_id=str(row["public_id"]),
+            timestamp=cast(datetime, row["timestamp"]),
+            source=str(row["source"]),
+            complete=bool(row["complete"]),
+            payload=tuple(
+                cast(float | int | None, row[name])
+                for name in ("open", "high", "low", "close", "volume", "vwap", "trades")
+            ),
+        )
+        for row in rows
+    )
 
 
 def synthesized_observation_loss(current: CandleVersionRow, row: CandleUpsertRow) -> str | None:
@@ -4819,6 +4850,20 @@ type _UsdFxCandleProjection = tuple[
 ]
 
 
+def _active_known_to_literal() -> ColumnElement[datetime]:
+    """Build an inlined ``KNOWN_TO_MAX`` SQL literal for partial-index probes.
+
+    Using ``literal_execute=True`` emits the active sentinel directly into SQL
+    text rather than as a bound parameter so PostgreSQL generic prepared plans
+    and SQLite query plans can prove predicate equivalence with partial
+    active-row unique indexes (such as ``uq_candle_itf_open``).
+
+    Returns:
+        SQLAlchemy literal column element representing ``KNOWN_TO_MAX``.
+    """
+    return literal(KNOWN_TO_MAX, type_=TZDateTime(), literal_execute=True)
+
+
 def _latest_active_1m_candle_query(
     instrument_public_id: str | ColumnElement[str],
 ) -> Select[str, str, float, datetime, datetime]:
@@ -5787,6 +5832,17 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Commit one repaired bar only if its 1m sources are unchanged under the writer fence.
+
+        Returns False, writing nothing, when a source minute was added, removed
+        or revised after the repair read it.
+        """
+        ...
+
+    @abstractmethod
     async def upsert_candles(
         self, rows: list[CandleUpsertRow], session: AsyncSession | None = None
     ) -> int:
@@ -5968,7 +6024,7 @@ class Repository(ABC):
         start: datetime | None,
         end: datetime | None,
         exchange: AllExchange,
-        as_of: datetime,
+        as_of: datetime | None,
         limit: int | None = None,
         order: str = "asc",
         complete: bool | None = None,
@@ -5979,10 +6035,32 @@ class Repository(ABC):
         - Range: start and end both provided.
         - Latest-as-of: start and end are None, limit provided.
 
+        When ``as_of`` is ``None``, reads active current-head rows via the
+        ``known_to == KNOWN_TO_MAX`` partial index (``uq_candle_itf_open``)
+        without a client-clock ``timestamp <= as_of`` ceiling, so concurrent
+        revisions cannot silently drop bars. When ``as_of`` is provided,
+        executes a pinned SCD2 point-in-time read
+        (``timestamp <= as_of`` and ``known_to > as_of``).
+
         ``complete=True`` restricts rows to final bars (excludes
         provisional intermediate persists), so latest-N reads return
         an exact count of complete bars; ``None`` applies no
         completeness predicate (legacy behavior).
+
+        Args:
+            instrument: Native symbol string (e.g. ``"BTC-USD"``).
+            timeframe: Candle timeframe (e.g. ``"1m"``, ``"1h"``).
+            start: Inclusive market-time start bound, or ``None`` for latest-N.
+            end: Inclusive market-time end bound, or ``None`` for latest-N.
+            exchange: Exchange identifier.
+            as_of: Optional SCD2 point-in-time horizon. Pass ``None`` for
+                unpinned live current-head reads.
+            limit: Maximum number of rows to return, or ``None`` for unbounded.
+            order: Sort direction on ``open_at`` (``"asc"`` or ``"desc"``).
+            complete: Optional completeness filter (``True``/``False``/``None``).
+
+        Returns:
+            List of matching candle rows ordered by ``open_at``.
         """
         ...
 
@@ -15445,6 +15523,38 @@ class SQLAlchemyRepository(Repository):
             await session.commit()
             return changed
 
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Commit one repaired bar only if its source minutes are still the ones it was built from.
+
+        The current 1m versions of the window are read again under the same
+        writer fence as the write. If a minute was added, removed or revised
+        after the repair read them, nothing is written, so an older derivation
+        can never replace a bar rebuilt from the newer grid.
+
+        Args:
+            row: One complete synthesized higher-timeframe candidate.
+            sources: The 1m versions the candidate was derived from.
+
+        Returns:
+            False when the sources changed and nothing was written; True after
+            an acknowledged commit, including a guarded no-op.
+        """
+        (normalized,) = self._normalize_reconciled_candle_rows(
+            [row], "synthesized", allow_unknown_statistics=True
+        )
+        key = self._candle_natural_key(normalized)
+        async with self.session() as session:
+            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            inputs = await self._synthesized_rebuild_inputs(session, [key])
+            if repair_source_versions(inputs[key]) != sources:
+                await session.rollback()
+                return False
+            await self._upsert_historical_synthesized_row(session, normalized)
+            await session.commit()
+            return True
+
     @staticmethod
     async def _upsert_historical_synthesized_row(
         session: AsyncSession, row: CandleUpsertRow
@@ -16409,7 +16519,7 @@ class SQLAlchemyRepository(Repository):
         session: AsyncSession,
         native_symbol: str,
         exchange: str,
-        as_of: datetime,
+        as_of: datetime | None,
     ) -> Instrument | None:
         """Resolve active Instrument from native symbol and exchange.
 
@@ -16425,23 +16535,31 @@ class SQLAlchemyRepository(Repository):
             session: Active database session.
             native_symbol: Canonical symbol string (e.g. 'BTC-USD').
             exchange: Exchange name.
-            as_of: Point-in-time for temporal query.
+            as_of: Point-in-time for temporal query, or ``None`` for
+                clock-free current-head resolution via the active partial
+                unique indexes.
 
         Returns:
             Active Instrument or None if symbol/instrument not found.
         """
-        s_ts, s_kt = where_active(Symbol, as_of)
-        i_ts, i_kt = where_active(Instrument, as_of)
+        symbol_predicates: tuple[ColumnElement[bool], ...] = (
+            (Symbol.known_to == _active_known_to_literal(),)
+            if as_of is None
+            else where_active(Symbol, as_of)
+        )
+        instrument_predicates: tuple[ColumnElement[bool], ...] = (
+            (Instrument.known_to == _active_known_to_literal(),)
+            if as_of is None
+            else where_active(Instrument, as_of)
+        )
         q_inst = await session.execute(
             select(Instrument)
             .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
             .where(
                 Symbol.native_symbol == native_symbol,
-                s_ts,
-                s_kt,
+                *symbol_predicates,
                 Instrument.exchange == exchange,
-                i_ts,
-                i_kt,
+                *instrument_predicates,
             )
         )
         return q_inst.scalars().first()
@@ -16453,7 +16571,7 @@ class SQLAlchemyRepository(Repository):
         start: datetime | None,
         end: datetime | None,
         exchange: AllExchange,
-        as_of: datetime,
+        as_of: datetime | None,
         limit: int | None = None,
         order: str = "asc",
         complete: bool | None = None,
@@ -16464,15 +16582,43 @@ class SQLAlchemyRepository(Repository):
         - Range mode: start and end both provided.
         - Latest-as-of mode: start/end are None, limit provided.
 
+        When ``as_of`` is ``None``, filters solely on
+        ``known_to == KNOWN_TO_MAX`` (inlined via ``literal_execute=True``) so
+        PostgreSQL generic plans and SQLite query plans use the partial unique
+        index ``uq_candle_itf_open (instrument_public_id, timeframe, open_at)``
+        without a client-clock ``timestamp <= as_of`` ceiling that could drop
+        bars during concurrent revisions. When ``as_of`` is provided, preserves
+        the pinned SCD2 predicate ``timestamp <= as_of AND known_to > as_of``.
+
         ``complete=True`` adds the final-bar predicate so latest-N
         reads return an exact count of complete bars even when
         intermediate persists left provisional rows; ``None`` keeps
         the legacy unfiltered read.
+
+        Args:
+            instrument: Native symbol string (e.g. ``"BTC-USD"``).
+            timeframe: Candle timeframe (e.g. ``"1m"``, ``"1h"``).
+            start: Inclusive market-time start bound, or ``None`` for latest-N.
+            end: Inclusive market-time end bound, or ``None`` for latest-N.
+            exchange: Exchange identifier.
+            as_of: Optional SCD2 point-in-time horizon. Pass ``None`` for
+                unpinned live current-head reads.
+            limit: Maximum number of rows to return, or ``None`` for unbounded.
+            order: Sort direction on ``open_at`` (``"asc"`` or ``"desc"``).
+            complete: Optional completeness filter (``True``/``False``/``None``).
+
+        Returns:
+            List of matching candle rows ordered by ``open_at``.
         """
         async with self.session() as s:
             inst = await self._resolve_active_instrument(s, instrument, exchange, as_of)
             if inst is None:
                 return []
+            temporal_predicates: tuple[ColumnElement[bool], ...] = (
+                (Candle.known_to == _active_known_to_literal(),)
+                if as_of is None
+                else (Candle.timestamp <= as_of, Candle.known_to > as_of)
+            )
             q = select(
                 Candle.open_at,
                 Candle.timeframe,
@@ -16492,8 +16638,7 @@ class SQLAlchemyRepository(Repository):
             ).where(
                 Candle.instrument_public_id == inst.public_id,
                 Candle.timeframe == timeframe,
-                Candle.timestamp <= as_of,
-                Candle.known_to > as_of,
+                *temporal_predicates,
             )
             if start is not None and end is not None:
                 q = q.where(Candle.open_at >= start, Candle.open_at <= end)

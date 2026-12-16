@@ -34,6 +34,7 @@ from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import PairedExecutionPolicyEnum
+from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
 from snapper.infrastructure.historical.polygon.loader import GroupedDailyRow
 from snapper.messaging.executors.base import ExchangeExecutorService
@@ -73,12 +74,16 @@ from snapper.strategies.rsi import RSIReversion
 
 @pytest.fixture(autouse=True)
 def mock_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace signal_service.store_signal with a no-op for all strategy tests.
+    """Replace signal_service.store_signal with a successful no-op for all strategy tests.
 
     All emit_signal tests use mock publishers; calling real store_signal would
     attempt a live database write that is out of scope for unit tests.
     """
-    monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        signal_service,
+        "store_signal",
+        AsyncMock(side_effect=lambda *_args, public_id, **_kwargs: public_id),
+    )
 
 
 def make_candle_envelope(
@@ -979,6 +984,108 @@ async def test_emit_signal_persists_with_stamped_provenance(
     assert captured[0]["public_id"] is not None
     assert captured[0]["timestamp"] is not None
     assert captured[0]["tracker"] is strategy._tracker
+
+
+def _record_signal_steps(
+    monkeypatch: pytest.MonkeyPatch, exchange: str, *, is_stored: bool
+) -> tuple[FakeStrategy, list[str]]:
+    """Build a strategy that records when it stores and when it publishes.
+
+    Args:
+        monkeypatch: Fixture that replaces the signal store.
+        exchange: Venue of the strategy.
+        is_stored: Whether the store confirms the write.
+
+    Returns:
+        The strategy and the steps it has taken so far.
+    """
+    steps: list[str] = []
+
+    async def store(*_args: object, public_id: str, **_kwargs: object) -> str:
+        steps.append("store")
+        return public_id if is_stored else ""
+
+    async def send(_topic: str, _envelope: SignalData) -> None:
+        steps.append("send")
+
+    monkeypatch.setattr(signal_service, "store_signal", store)
+    strategy = FakeStrategy(_strategy_config(exchange=exchange))
+    strategy.msg_publisher = MagicMock(send=send, tracker=SequenceTracker())
+    return strategy, steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exchange", "strength", "is_stored", "expected"),
+    [
+        ("kraken", 0.5, True, ["store", "send"]),
+        ("kraken", 0.0, True, ["send", "store"]),
+        ("kraken", 0.0, False, ["send", "store"]),
+        ("paper", 0.5, True, ["send", "store"]),
+        ("paper", 0.5, False, ["send", "store"]),
+    ],
+)
+async def test_live_signal_is_stored_before_it_is_published(
+    monkeypatch: pytest.MonkeyPatch,
+    exchange: str,
+    strength: float,
+    is_stored: bool,
+    expected: list[str],
+) -> None:
+    """Verify the order of storing and publishing.
+
+    Given: A live or paper target, and a store that confirms the write or not,
+    When: The signal is emitted,
+    Then: A live one is stored first, while a flat one and paper go out first and
+        whether or not they are stored.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, exchange, is_stored=is_stored)
+    await strategy.emit_signal(
+        StrategySignal(
+            instrument="BTC-USD", side="buy", strength=strength, reason="test", price=1.0
+        )
+    )
+    assert steps == expected
+
+
+@pytest.mark.asyncio
+async def test_hung_store_does_not_hold_back_a_live_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an exit doesn't wait for the database.
+
+    Given: A live flat target and a store that never returns,
+    When: The signal is emitted and its caller gives up,
+    Then: The target has already been published.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, "kraken", is_stored=True)
+
+    async def hang(*_args: object, **_kwargs: object) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr(signal_service, "store_signal", hang)
+    flat = StrategySignal(instrument="BTC-USD", side="buy", strength=0.0, reason="t", price=1.0)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(strategy.emit_signal(flat), timeout=0.05)
+    assert steps == ["send"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", [TradeSideEnum.BUY, TradeSideEnum.SELL])
+async def test_unstored_live_target_is_not_published(
+    monkeypatch: pytest.MonkeyPatch, side: TradeSide
+) -> None:
+    """Verify a live position can't be opened without its proof of ownership.
+
+    Given: A live target other than flat and a store that fails,
+    When: The signal is emitted,
+    Then: It raises and nothing is published.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, "kraken", is_stored=False)
+    with pytest.raises(RuntimeError, match="was not stored, so it is not published"):
+        await strategy.emit_signal(
+            StrategySignal(instrument="BTC-USD", side=side, strength=0.5, reason="t", price=1.0)
+        )
+    assert steps == ["store"]
 
 
 @pytest.mark.asyncio
