@@ -29,6 +29,12 @@ from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.evaluator import PlanEvaluator
 from snapper.application.plans.manual_once import ManualOnceEvaluator
 from snapper.application.plans.params import core_order_type_from_plan_params
+from snapper.application.plans.routing import PlanRouteRefusal
+from snapper.application.plans.routing import PlanTickRouteQuery
+from snapper.application.plans.routing import ResolvedPlanTickRoute
+from snapper.application.plans.routing import is_tick_routed_plan_type
+from snapper.application.plans.routing import resolve_plan_tick_route
+from snapper.application.plans.routing import validate_plan_mode_venue
 from snapper.application.plans.settlement import PlanSettlementCandidate
 from snapper.application.plans.settlement import PlanSettlementSkipped
 from snapper.application.plans.settlement import extract_plan_child_ids
@@ -199,6 +205,8 @@ class PlanExecutorService(RegisterableProcess):
         self._last_checkpoint_signatures: dict[str, tuple[JsonObject, int]] = {}
         self._client_order_id_index: dict[str, str] = {}
         self._runtime_symbol_index: dict[str, set[str]] = {}
+        self._registered_symbol_keys: dict[str, str] = {}
+        self._registered_route_bindings: dict[str, ResolvedPlanTickRoute] = {}
         self._plan_locks: dict[str, asyncio.Lock] = {}
         self._running = False
         self._zmq_context: zmq.asyncio.Context | None = None
@@ -548,6 +556,7 @@ class PlanExecutorService(RegisterableProcess):
         checkpoints_by_pid = await self.repository.get_latest_checkpoints_for_plans(
             recoverable_pids
         )
+        recovery_time = datetime.now(UTC)
         for row in unsettled_rows:
             evaluator = _EVALUATOR_REGISTRY[row["plan_type"]]()
             checkpoint = checkpoints_by_pid.get(row["public_id"])
@@ -559,7 +568,13 @@ class PlanExecutorService(RegisterableProcess):
                 evaluator.restore_from_checkpoint(row, checkpoint["state"])
                 self._watermarks[row["public_id"]] = checkpoint["last_venue_event_id"]
                 self._last_tick_timestamps[row["public_id"]] = checkpoint["last_tick_timestamp"]
-            self._register_plan(row, evaluator)
+            if not await self.register_plan_verified(
+                row,
+                evaluator,
+                as_of=recovery_time,
+                trigger="recovery",
+            ):
+                continue
             if row["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED:
                 await self._reemit_stranded_cancel(row)
         logger.info("Recovered {} plans from DB", len(self.plans))
@@ -1185,24 +1200,180 @@ class PlanExecutorService(RegisterableProcess):
         except Exception as exc:
             logger.error("Stranded cancel re-emit failed for plan {}: {}", plan["public_id"], exc)
 
-    def _register_plan(self, row: ExecutionPlanRow, evaluator: PlanEvaluator) -> None:
-        """Install ``row``/``evaluator`` in memory and index by child order id.
+    @staticmethod
+    def _plan_tick_route_query(row: ExecutionPlanRow, as_of: datetime) -> PlanTickRouteQuery:
+        """Build a tick-route verification query from one execution plan row."""
+        params = row.get("params") or {}
+        raw_native = params.get("native_instrument")
+        raw_source = params.get("source_exchange")
+        return PlanTickRouteQuery(
+            instrument_public_id=row["instrument_public_id"],
+            exchange=row["exchange"],
+            mode=row["mode"],
+            as_of=as_of,
+            native_instrument=raw_native if isinstance(raw_native, str) else None,
+            params_source_exchange=raw_source if isinstance(raw_source, str) else None,
+        )
+
+    async def _resolve_and_verify_plan_route(
+        self,
+        row: ExecutionPlanRow,
+        *,
+        as_of: datetime,
+    ) -> ResolvedPlanTickRoute | PlanRouteRefusal | None:
+        """Verify mode/venue consistency and authoritative tick routing at ``as_of``."""
+        mode_refusal = validate_plan_mode_venue(row["mode"], row["exchange"])
+        if mode_refusal is not None:
+            return mode_refusal
+        if not is_tick_routed_plan_type(row["plan_type"]):
+            return None
+        return await resolve_plan_tick_route(
+            self.repository,
+            self._plan_tick_route_query(row, as_of),
+        )
+
+    async def _fail_unroutable_plan(
+        self,
+        row: ExecutionPlanRow,
+        refusal: PlanRouteRefusal,
+        *,
+        trigger: str,
+    ) -> None:
+        """Fail a plan explicitly when its mode/venue, feed source, or product is unsafe."""
+        public_id = row["public_id"]
+        error_text = refusal.format_error()
+        logger.error(
+            "PlanExecutorService: failing unroutable plan {} on {}: {}",
+            public_id,
+            trigger,
+            error_text,
+        )
+        self._unregister_plan(public_id)
+        now = datetime.now(UTC)
+        try:
+            await self.repository.update_execution_plan_status(
+                public_id=public_id,
+                new_status=ExecutionPlanStatusEnum.FAILED,
+                bus_time=now,
+                session_id=self.tracker.session_id,
+                sequence_id=self.tracker.next_sequence("plan_status"),
+                last_error=error_text,
+                completed_at=now,
+                last_evaluated_at=now,
+            )
+        except Exception as exc:
+            logger.error(
+                "PlanExecutorService: failed to persist FAILED status for unroutable plan {}: {}",
+                public_id,
+                exc,
+            )
+            return
+        await self._log_decision(
+            plan_public_id=public_id,
+            decision_type="plan_route_failed",
+            trigger_type=trigger,
+            reason=error_text,
+            importance="action",
+            evidence=refusal.to_http_detail(),
+            new_status=ExecutionPlanStatusEnum.FAILED,
+        )
+
+    async def register_plan_verified(
+        self,
+        row: ExecutionPlanRow,
+        evaluator: PlanEvaluator,
+        *,
+        as_of: datetime | None = None,
+        trigger: str = "registration",
+    ) -> bool:
+        """Verify authoritative feed routing and product safety before registering a plan.
+
+        Args:
+            row: Execution plan row to register.
+            evaluator: Evaluator instance for this plan.
+            as_of: Snapshot time for active instrument/source resolution; defaults
+                to current UTC time.
+            trigger: Audit trigger label (e.g. ``"recovery"``, ``"registration"``).
+
+        Returns:
+            True when the plan was safely registered; False when it failed
+            verification and was transitioned to ``failed``.
+        """
+        check_time = as_of or datetime.now(UTC)
+        outcome = await self._resolve_and_verify_plan_route(row, as_of=check_time)
+        if isinstance(outcome, PlanRouteRefusal):
+            await self._fail_unroutable_plan(row, outcome, trigger=trigger)
+            return False
+        self._register_plan(row, evaluator, tick_route=outcome)
+        return True
+
+    @staticmethod
+    def _validate_register_plan_inputs(
+        row: ExecutionPlanRow,
+        tick_route: ResolvedPlanTickRoute | None,
+    ) -> None:
+        """Enforce mode/venue and paper feed-route preconditions before in-memory install."""
+        mode_refusal = validate_plan_mode_venue(row["mode"], row["exchange"])
+        if mode_refusal is not None:
+            raise ValueError(mode_refusal.format_error())
+        if tick_route is None:
+            if is_tick_routed_plan_type(row["plan_type"]) and row["exchange"] == ExchangeEnum.PAPER:
+                raise ValueError(
+                    "paper_source_feed_unavailable: paper tick-routed plans require a verified tick_route"
+                )
+            return
+        if tick_route.execution_exchange != row["exchange"] or tick_route.mode != row["mode"]:
+            raise ValueError(
+                "inconsistent_mode_venue: tick_route execution target disagrees with plan row"
+            )
+
+    def _register_plan(
+        self,
+        row: ExecutionPlanRow,
+        evaluator: PlanEvaluator,
+        *,
+        tick_route: ResolvedPlanTickRoute | None = None,
+    ) -> None:
+        """Install ``row``/``evaluator`` in memory and index by child order id and feed key.
 
         Args:
             row: Plan row to register.
             evaluator: Evaluator instance for this plan.
+            tick_route: Pre-verified authoritative feed route for tick-driven plans.
+
+        Raises:
+            ValueError: If mode/venue are inconsistent or a paper tick-routed plan
+                is registered without a verified ``tick_route``.
         """
+        self._validate_register_plan_inputs(row, tick_route)
         public_id = row["public_id"]
+        if public_id in self._registered_symbol_keys:
+            self._remove_symbol_index_entry(public_id, self._registered_symbol_keys.pop(public_id))
         self.plans[public_id] = row
         self.evaluators[public_id] = evaluator
         self._plan_locks[public_id] = asyncio.Lock()
         params = row.get("params") or {}
         for cid in self._extract_child_ids(params):
             self._client_order_id_index[cid] = public_id
+        if tick_route is not None:
+            self._runtime_symbol_index.setdefault(tick_route.route_key, set()).add(public_id)
+            self._registered_symbol_keys[public_id] = tick_route.route_key
+            self._registered_route_bindings[public_id] = tick_route
+            return
+        self._registered_route_bindings.pop(public_id, None)
         native_instrument = params.get("native_instrument")
-        if isinstance(native_instrument, str):
+        if isinstance(native_instrument, str) and row["exchange"] != ExchangeEnum.PAPER:
             key = f"{row['exchange']}:{native_instrument}"
             self._runtime_symbol_index.setdefault(key, set()).add(public_id)
+            self._registered_symbol_keys[public_id] = key
+
+    def _remove_symbol_index_entry(self, public_id: str, key: str) -> None:
+        """Remove one plan id from ``_runtime_symbol_index`` and prune empty buckets."""
+        plan_ids = self._runtime_symbol_index.get(key)
+        if plan_ids is not None:
+            plan_ids.discard(public_id)
+            if not plan_ids:
+                del self._runtime_symbol_index[key]
 
     def _unregister_plan(self, public_id: str) -> None:
         """Drop a plan from the in-memory registry and its indexes."""
@@ -1213,18 +1384,14 @@ class PlanExecutorService(RegisterableProcess):
         self._last_checkpoint_signatures.pop(public_id, None)
         self._plan_locks.pop(public_id, None)
         self._halt_retry_state.pop(public_id, None)
+        self._registered_route_bindings.pop(public_id, None)
+        registered_key = self._registered_symbol_keys.pop(public_id, None)
+        if registered_key is not None:
+            self._remove_symbol_index_entry(public_id, registered_key)
         if row is not None:
             params = row.get("params") or {}
             for cid in self._extract_child_ids(params):
                 self._client_order_id_index.pop(cid, None)
-            native_instrument = params.get("native_instrument")
-            if isinstance(native_instrument, str):
-                key = f"{row['exchange']}:{native_instrument}"
-                plan_ids = self._runtime_symbol_index.get(key)
-                if plan_ids is not None:
-                    plan_ids.discard(public_id)
-                    if not plan_ids:
-                        del self._runtime_symbol_index[key]
 
     def _get_plan_lock(self, public_id: str) -> asyncio.Lock:
         """Return the per-plan asyncio.Lock, creating it if needed."""
@@ -1592,6 +1759,8 @@ class PlanExecutorService(RegisterableProcess):
         if not activate and (children := self._extract_child_ids(plan["params"])):
             await self._activate_protective_close(plan, children[0])
             return None
+        if await self._fail_dispatch_for_invalid_route(plan_public_id, plan):
+            return None
         if await self._fail_dispatch_for_missing_capabilities(plan_public_id, plan):
             return None
         if await self._cancel_dispatch_for_closed_cycle(plan_public_id, plan):
@@ -1645,6 +1814,35 @@ class PlanExecutorService(RegisterableProcess):
         ):
             return raw_leverage
         return None
+
+    async def _fail_dispatch_for_invalid_route(
+        self,
+        plan_public_id: str,
+        plan: ExecutionPlanRow,
+    ) -> bool:
+        """Fail the plan if mode/venue, feed source, or live product support is no longer valid."""
+        outcome = await self._resolve_and_verify_plan_route(plan, as_of=datetime.now(UTC))
+        if isinstance(outcome, PlanRouteRefusal):
+            await self._fail_unroutable_plan(plan, outcome, trigger="dispatch")
+            return True
+        if outcome is None:
+            return False
+        bound_key = self._registered_symbol_keys.get(plan_public_id)
+        if bound_key is not None and bound_key != outcome.route_key:
+            drift = PlanRouteRefusal(
+                error_code="plan_route_drifted",
+                message=(
+                    f"Plan {plan_public_id} was bound to {bound_key!r} but current "
+                    f"authoritative route is {outcome.route_key!r}."
+                ),
+                details={
+                    "bound_route_key": bound_key,
+                    "current_route_key": outcome.route_key,
+                },
+            )
+            await self._fail_unroutable_plan(plan, drift, trigger="dispatch")
+            return True
+        return False
 
     async def _fail_dispatch_for_missing_capabilities(
         self,
@@ -2437,6 +2635,8 @@ class PlanExecutorService(RegisterableProcess):
             return
         previous = await load_protective_retry_source(self.repository, plan, children[0])
         if previous is None:
+            return
+        if await self._fail_dispatch_for_invalid_route(public_id, plan):
             return
         if await self._fail_dispatch_for_missing_capabilities(public_id, plan):
             return
