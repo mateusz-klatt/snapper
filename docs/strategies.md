@@ -516,6 +516,11 @@ zero-leg groups). Re-assertions are repriced to each leg's current close
 and never overwrite the standing decision. Direct `emit_signal` callers
 (e.g. an AI-consult heartbeat) bypass the bar-driven re-assert by design.
 
+On a live venue, a signal is stored before it is published, because the stored
+row proves which fills belong to the strategy. A target other than flat that
+can't be stored raises and is not published. A flat target is published even
+then, so a failed write never blocks an exit. Paper publishes first.
+
 ## Built-in Strategies
 
 ### RSIReversion
