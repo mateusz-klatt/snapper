@@ -12,7 +12,7 @@ import pytest
 
 from scripts.refresh_github_actions import USES_RE
 from scripts.refresh_github_actions import _gh_api
-from scripts.refresh_github_actions import _is_older
+from scripts.refresh_github_actions import _is_newer
 from scripts.refresh_github_actions import compute_new_tag_ref
 from scripts.refresh_github_actions import ensure_gh_authenticated
 from scripts.refresh_github_actions import find_workflow_files
@@ -1023,6 +1023,71 @@ class TestGeminiRoundTwoFindings:
         assert update_trailer_for_sha("  # v6.1.0 (stable)", "v6.2.0") == "  # v6.2.0 (stable)"
 
     def test_unorderable_tags_are_never_older(self) -> None:
-        """Verify ``_is_older`` reports False when either tag cannot be ordered."""
-        assert _is_older("nightly", "v1.0.0") is False
-        assert _is_older("v1.0.0", "nightly") is False
+        """Verify ``_is_newer`` reports False when either tag cannot be ordered."""
+        assert _is_newer("nightly", "v1.0.0") is False
+        assert _is_newer("v1.0.0", "nightly") is False
+
+
+class TestRoundFourFindings:
+    """Cover the r4 finding: exact pins need a strictly higher full-version successor."""
+
+    def test_sha_pin_keeps_its_commit_when_the_same_version_tag_moves(self) -> None:
+        """Verify a SHA pin is never repointed to a moved tag of the same version.
+
+        Given: A SHA pin commented v6.0.3 and a candidate tag v6.0.3 the vendor moved,
+        When: sha_replacement is called,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.3")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v6.0.3") is None
+            assert sha_replacement(match, "6.0.3.0") is None
+        resolve.assert_not_called()
+
+    def test_sha_pin_moves_to_a_higher_full_version(self) -> None:
+        """Verify a SHA pin follows a strictly higher full version.
+
+        Given: A SHA pin commented v6.0.3 and a candidate v6.0.4,
+        When: sha_replacement is called,
+        Then: The new SHA and comment are returned.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.3")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha", return_value="b" * 40):
+            assert sha_replacement(match, "v6.0.4") == ("b" * 40, " # v6.0.4")
+
+    def test_sha_pin_never_moves_to_a_major_only_tag(self) -> None:
+        """Verify a SHA pin never follows a floating major, even a higher one.
+
+        Given: A SHA pin commented v6.0.3 and a candidate v7,
+        When: sha_replacement is called,
+        Then: None is returned and the tag is never resolved.
+        """
+        match = USES_RE.match(f"        uses: actions/checkout@{'a' * 40} # v6.0.3")
+        assert match is not None
+        with patch("scripts.refresh_github_actions.resolve_tag_to_sha") as resolve:
+            assert sha_replacement(match, "v7") is None
+        resolve.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("current", "candidate", "expected"),
+        [
+            pytest.param("v6.0", "v6.0.0", None, id="equal_numeric_alias"),
+            pytest.param("v6.0.2", "6.0.2", None, id="equal_without_prefix"),
+            pytest.param("v6.0.2", "v7", None, id="higher_major_only"),
+            pytest.param("v6.0.2", "v6.1", None, id="higher_minor_only"),
+            pytest.param("v6.0.2", "v6.0.3", "v6.0.3", id="higher_full"),
+            pytest.param("v6", "v6.0.0", None, id="major_pin_same_major"),
+        ],
+    )
+    def test_full_tags_need_a_strictly_higher_full_version(
+        self, current: str, candidate: str, expected: str | None
+    ) -> None:
+        """Verify a full tag pin moves only to a strictly higher full version.
+
+        Given: A tag pin and a candidate that is equal, major-only, minor-only or higher,
+        When: compute_new_tag_ref is called,
+        Then: Only the strictly higher full version is adopted.
+        """
+        assert compute_new_tag_ref(current, candidate) == expected

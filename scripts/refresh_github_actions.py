@@ -16,8 +16,10 @@ major only when that major's newest final release is itself mature, because the
 floating tag resolves to it. A SHA pin moves only when its comment names its
 exact version (``# v6.0.2``, anywhere in the comment); a missing, major-only or
 minor-only comment cannot prove the new tag is not older, so such a pin stays.
-An exact pin, a SHA pin or a full version tag, only ever moves to a
-version-shaped tag that orders above it. A floating major is adopted only when
+An exact pin, a SHA pin or a full version tag, only ever moves to a full
+``major.minor.patch`` tag that is strictly higher. The same version keeps the
+pin even when the vendor moved its tag, and a pin never turns into a floating
+major. A floating major is adopted only when
 it resolves to the same commit as the mature release chosen for it.
 
 Three pinning styles are recognised and preserved:
@@ -142,15 +144,18 @@ def version_key(tag: str) -> tuple[int, ...] | None:
     return tuple(int(part) for part in match.group(1).split("."))
 
 
-def _is_older(candidate: str, current: str) -> bool:
-    """Report whether a candidate tag names an older version than the current one.
+def _is_newer(candidate: str, current: str) -> bool:
+    """Report whether a candidate tag names a strictly higher version than the current one.
+
+    Versions are compared as zero-padded release tuples, so ``v6.0`` and
+    ``6.0.0`` are the same version and neither is newer than the other.
 
     Args:
         candidate: The tag a refresh would move to.
         current: The tag or version comment the pin names today.
 
     Returns:
-        ``True`` only when both are version-shaped and the candidate is lower.
+        ``True`` only when both are version-shaped and the candidate is higher.
     """
     candidate_key = version_key(candidate)
     current_key = version_key(current)
@@ -159,7 +164,26 @@ def _is_older(candidate: str, current: str) -> bool:
     width = max(len(candidate_key), len(current_key))
     padded_candidate = candidate_key + (0,) * (width - len(candidate_key))
     padded_current = current_key + (0,) * (width - len(current_key))
-    return padded_candidate < padded_current
+    return padded_candidate > padded_current
+
+
+def _is_full_successor(candidate: str, current: str) -> bool:
+    """Report whether a candidate may replace an exact pin.
+
+    An exact pin, a full version tag or a SHA with its version comment, moves
+    only to a full ``major.minor.patch`` tag that is strictly higher. An equal
+    version, even one whose tag the vendor moved, keeps the pin, and a
+    major-only or minor-only tag would turn it into a floating ref.
+
+    Args:
+        candidate: The tag a refresh would move to.
+        current: The version the pin names today.
+
+    Returns:
+        ``True`` only for a strictly higher full version.
+    """
+    key = version_key(candidate)
+    return key is not None and len(key) >= FULL_VERSION_PARTS and _is_newer(candidate, current)
 
 
 def _is_final_release(release: dict[str, JsonValue]) -> bool:
@@ -351,20 +375,19 @@ def compute_new_tag_ref(current_ref: str, latest_tag: str) -> str | None:
         latest_tag: Latest release tag for the action repo.
 
     Returns:
-        Replacement ref string, or None when no change is needed. A ref is
-        never replaced by an older version.
+        Replacement ref string, or None when no change is needed. A major
+        pin moves only to a higher major; a full tag only to a strictly higher
+        full version.
     """
     if MAJOR_TAG_RE.match(current_ref):
         major_match = EXTRACT_MAJOR_RE.match(latest_tag)
         if major_match is None:
             return None
         new_major = f"v{major_match.group(1)}"
-        if new_major == current_ref or _is_older(new_major, current_ref):
+        if not _is_newer(new_major, current_ref):
             return None
         return new_major
-    if version_key(latest_tag) is None:
-        return None
-    if current_ref == latest_tag or _is_older(latest_tag, current_ref):
+    if not _is_full_successor(latest_tag, current_ref):
         return None
     return latest_tag
 
@@ -418,9 +441,9 @@ def sha_replacement(match: re.Match[str], latest_tag: str) -> tuple[str, str] | 
 
     Returns:
         ``(new_sha, new_trailer)``, or ``None`` when the pin stays. It stays
-        when its comment names no exact version, when the tag is older than
-        that version, when the tag cannot be resolved, or when the SHA would
-        not change.
+        when its comment names no exact version, when the tag is not a
+        strictly higher full version, when the tag cannot be resolved, or when
+        the SHA would not change.
     """
     trailer = match.group("trailer")
     recorded = pinned_version(trailer)
@@ -430,7 +453,7 @@ def sha_replacement(match: re.Match[str], latest_tag: str) -> tuple[str, str] | 
             "no full version comment to compare against"
         )
         return None
-    if version_key(latest_tag) is None or _is_older(latest_tag, recorded):
+    if not _is_full_successor(latest_tag, recorded):
         return None
     new_sha = resolve_tag_to_sha(match.group("owner"), match.group("repo"), latest_tag)
     if new_sha is None or new_sha == match.group("ref"):
