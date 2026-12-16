@@ -395,6 +395,86 @@ def _map_kraken_side(raw: str) -> OrderSideEnum:
     return _SIDE_MAP.get(raw, OrderSideEnum.BUY)
 
 
+def _parse_nonneg_finite_float(raw: object) -> float | None:
+    """Return a non-negative finite float from a raw venue field, or None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+    if not isinstance(raw, int | float | str):
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _resolve_sdk_order_filled(data: dict[str, Any]) -> float | None:
+    """Return a venue-reported filled quantity, or None when absent, invalid, or conflicting."""
+    has_filled_size = "filledSize" in data
+    has_filled = "filled" in data
+    if not has_filled_size and not has_filled:
+        return None
+    if has_filled_size and has_filled:
+        filled_size = _parse_nonneg_finite_float(data["filledSize"])
+        filled = _parse_nonneg_finite_float(data["filled"])
+        if filled_size is None or filled is None or not math.isclose(filled_size, filled):
+            return None
+        return filled_size
+    key = "filledSize" if has_filled_size else "filled"
+    return _parse_nonneg_finite_float(data[key])
+
+
+def _sdk_total_consistent(data: dict[str, Any], amount: float) -> bool:
+    """Verify any present total-size field in a Futures SDK order agrees with amount."""
+    for key in ("size", "qty"):
+        if key in data and data[key] is not None:
+            parsed = _parse_nonneg_finite_float(data[key])
+            if parsed is None or not math.isclose(parsed, amount):
+                return False
+    return True
+
+
+def _resolve_sdk_order_quantities(data: dict[str, Any]) -> tuple[float, float, float, bool]:
+    """Resolve normalized amount, filled, remaining, and venue fill provenance for an SDK order."""
+    raw_filled = _resolve_sdk_order_filled(data)
+    filled = 0.0 if raw_filled is None else raw_filled
+    if data.get("unfilledSize") is not None:
+        raw_unfilled = _parse_nonneg_finite_float(data["unfilledSize"])
+        if raw_unfilled is None:
+            return filled, filled, 0.0, False
+        amount = filled + raw_unfilled
+        reported = raw_filled is not None and _sdk_total_consistent(data, amount)
+        return amount, filled, raw_unfilled, reported
+    if "quantity" in data:
+        raw_quantity = _parse_nonneg_finite_float(data["quantity"])
+        if raw_quantity is None:
+            return filled, filled, 0.0, False
+        amount = filled + raw_quantity
+        reported = raw_filled is not None and _sdk_total_consistent(data, amount)
+        return amount, filled, raw_quantity, reported
+    if "size" in data:
+        raw_size = _parse_nonneg_finite_float(data["size"])
+        if raw_size is None:
+            return filled, filled, 0.0, False
+        reported = (
+            raw_filled is not None
+            and raw_filled <= raw_size
+            and _sdk_total_consistent(data, raw_size)
+        )
+        return raw_size, filled, max(0.0, raw_size - filled), reported
+    raw_qty = _parse_nonneg_finite_float(data.get("qty"))
+    if raw_qty is None:
+        return filled, filled, 0.0, False
+    reported = raw_filled is not None and raw_filled <= raw_qty
+    return raw_qty, filled, max(0.0, raw_qty - filled), reported
+
+
 _MALFORMED_WALLETS_MSG = "Kraken Futures get_wallets returned a malformed accounts envelope"
 _MALFORMED_POSITIONS_MSG = (
     "Kraken Futures get_open_positions returned a malformed openPositions envelope"
@@ -1510,6 +1590,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             filled=0.0,
             remaining=request.amount,
             timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=False,
         )
         db_result = await self._log_order_to_db(request, order)
         if db_result is not None:
@@ -1611,6 +1692,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             filled=0.0,
             remaining=0.0,
             timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=False,
         )
 
     async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
@@ -2500,17 +2582,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             native_symbol = kraken_futures_ws_to_native(kraken_symbol)
         except ValueError:
             native_symbol = kraken_symbol
-        filled = float(data.get("filledSize", data.get("filled", 0)))
-        unfilled = data.get("unfilledSize")
-        if unfilled is not None:
-            qty = filled + float(unfilled)
-        elif "quantity" in data:
-            qty = filled + float(data["quantity"])
-        elif "size" in data:
-            qty = float(data["size"])
-        else:
-            qty_raw = data.get("qty")
-            qty = float(qty_raw) if qty_raw is not None else filled
+        amount, filled, remaining, filled_reported = _resolve_sdk_order_quantities(data)
         order_type_raw = data.get("orderType") or data.get("type", "lmt")
         return ExchangeOrderSnapshot(
             id=order_id,
@@ -2518,12 +2590,13 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             symbol=native_symbol,
             side=_map_kraken_side(data.get("side", "buy")),
             type=_map_kraken_order_type(order_type_raw),
-            amount=qty,
+            amount=amount,
             price=data.get("limitPrice"),
             status=_map_kraken_status(data.get("status", "placed")),
             filled=filled,
-            remaining=qty - filled,
+            remaining=remaining,
             timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=filled_reported,
             reduce_only=data.get("reduceOnly") is True,
         )
 

@@ -7579,6 +7579,262 @@ class TestTriggerOrderTransportContracts:
         record_rest.assert_not_called()
 
 
+class TestConvertSdkOrderFillProvenance:
+    """Verify Kraken Futures SDK order conversion tracks explicit fill provenance (#664)."""
+
+    @pytest.mark.parametrize(
+        "size_fields",
+        [
+            pytest.param({"size": 2}, id="size-only"),
+            pytest.param({"quantity": 2}, id="quantity-only"),
+            pytest.param({"unfilledSize": 1}, id="unfilled-only"),
+            pytest.param({"qty": 2}, id="qty-only"),
+        ],
+    )
+    def test_absent_fill_marks_snapshot_unreported(
+        self, auth_client: KrakenFuturesExchangeClient, size_fields: dict[str, object]
+    ) -> None:
+        """An SDK order without filledSize or filled must never prove zero filled.
+
+        Given: A cancelled Kraken Futures SDK order carrying only a size or remaining field,
+        When: _convert_sdk_order normalizes the payload,
+        Then: filled defaults to 0.0 and filled_reported is False.
+        """
+        data: dict[str, object] = {
+            "order_id": "ord-absent-fill",
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "orderType": "lmt",
+            "status": "cancelled",
+            **size_fields,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_sdk_order(data)
+        assert snap.filled == 0.0
+        assert snap.amount > 0.0
+        assert snap.filled_reported is False
+
+    @pytest.mark.parametrize("fill_key", ["filledSize", "filled"])
+    @pytest.mark.parametrize(
+        "bad_value",
+        [None, "", "   ", True, False, "nan", "inf", "-inf", -0.5, "bad", []],
+        ids=[
+            "none",
+            "empty",
+            "blank",
+            "true",
+            "false",
+            "nan",
+            "inf",
+            "neg-inf",
+            "negative",
+            "unparseable",
+            "list",
+        ],
+    )
+    def test_invalid_fill_values_mark_snapshot_unreported(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        fill_key: str,
+        bad_value: object,
+    ) -> None:
+        """Reject null, blank, boolean, non-finite, negative, and non-numeric fill values.
+
+        Given: A cancelled Kraken Futures SDK order with size=2 and an invalid filledSize/filled,
+        When: _convert_sdk_order normalizes the payload,
+        Then: filled falls back to 0.0 and filled_reported is False.
+        """
+        data: dict[str, object] = {
+            "order_id": "ord-bad-fill",
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "orderType": "lmt",
+            "status": "cancelled",
+            "size": 2,
+            fill_key: bad_value,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_sdk_order(data)
+        assert snap.filled == 0.0
+        assert snap.filled_reported is False
+
+    @pytest.mark.parametrize(
+        ("extra_fields", "expected_reported", "expected_filled"),
+        [
+            pytest.param({"size": 2, "filledSize": 0}, True, 0.0, id="size-explicit-zero"),
+            pytest.param({"quantity": 2, "filled": "0"}, True, 0.0, id="quantity-explicit-zero"),
+            pytest.param(
+                {"unfilledSize": 1.5, "filledSize": 0.5}, True, 0.5, id="unfilled-partial"
+            ),
+            pytest.param({"qty": 2, "filledSize": 0.5}, True, 0.5, id="qty-partial"),
+            pytest.param(
+                {"size": 2, "filledSize": 0.5, "filled": 0.5}, True, 0.5, id="dual-fill-matching"
+            ),
+            pytest.param(
+                {"size": 2, "filledSize": 0.5, "filled": 0.0},
+                False,
+                0.0,
+                id="dual-fill-conflicting",
+            ),
+            pytest.param(
+                {"size": 2, "filledSize": 0.5, "filled": "bad"},
+                False,
+                0.0,
+                id="dual-fill-one-invalid",
+            ),
+            pytest.param({"unfilledSize": "bad", "filledSize": 0}, False, 0.0, id="bad-unfilled"),
+            pytest.param({"quantity": "nan", "filled": 0}, False, 0.0, id="bad-quantity"),
+            pytest.param({"size": -1, "filledSize": 0}, False, 0.0, id="bad-size"),
+            pytest.param({"filledSize": 1}, False, 1.0, id="missing-all-size-fields"),
+            pytest.param({"size": 2, "filledSize": 3}, False, 3.0, id="filled-exceeds-size"),
+            pytest.param({"qty": 2, "filledSize": 3}, False, 3.0, id="filled-exceeds-qty"),
+            pytest.param(
+                {"unfilledSize": 1, "size": 5, "filledSize": 0},
+                False,
+                0.0,
+                id="unfilled-size-mismatch",
+            ),
+            pytest.param(
+                {"size": 2, "qty": 3, "filledSize": 0}, False, 0.0, id="size-qty-mismatch"
+            ),
+            pytest.param({"size": 2, "qty": "bad", "filledSize": 0}, False, 0.0, id="size-bad-qty"),
+        ],
+    )
+    def test_size_and_dual_field_provenance_controls(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        extra_fields: dict[str, object],
+        expected_reported: bool,
+        expected_filled: float,
+    ) -> None:
+        """Verify explicit fills, dual-field consistency, and invalid-size rejection.
+
+        Given: A cancelled Kraken Futures SDK order with explicit, conflicting, or invalid size
+            and fill combinations,
+        When: _convert_sdk_order normalizes the payload,
+        Then: filled_reported is True only when valid fill and size fields agree.
+        """
+        data: dict[str, object] = {
+            "order_id": "ord-controls",
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "orderType": "lmt",
+            "status": "cancelled",
+            **extra_fields,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_sdk_order(data)
+        assert snap.filled_reported is expected_reported
+        assert snap.filled == pytest.approx(expected_filled)
+
+    @pytest.mark.asyncio
+    async def test_cancel_and_get_order_propagate_fill_provenance(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Propagate filled_reported through cancel_order (orderEvents, placeholder, notFound) and get_order.
+
+        Given: Mocked Kraken Futures SDK cancel_order and get_orders_status replies with and
+            without explicit filled quantities,
+        When: cancel_order and get_order execute,
+        Then: Placeholder cancels and missing-fill payloads set filled_reported=False, while
+            explicit filled replies set filled_reported=True.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"cancelStatus": {"status": "cancelled"}}
+        )
+        placeholder = await auth_client.cancel_order("ord-ph", symbol="BTC-USD-PERP")
+        assert placeholder.filled_reported is False
+
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={
+                "cancelStatus": {
+                    "status": "cancelled",
+                    "orderEvents": [
+                        {
+                            "type": "CANCEL",
+                            "order": {
+                                "orderId": "ord-ev-missing",
+                                "symbol": "PF_XBTUSD",
+                                "side": "buy",
+                                "type": "limit",
+                                "quantity": 2.0,
+                            },
+                        }
+                    ],
+                }
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            missing_ev = await auth_client.cancel_order("ord-ev-missing", symbol="BTC-USD-PERP")
+        assert missing_ev.filled_reported is False
+
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"cancelStatus": {"status": "notFound"}}
+        )
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ord-nf",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 2.0,
+                            "filled": 0.0,
+                        },
+                        "status": "cancelled",
+                    }
+                ]
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            not_found_readback = await auth_client.cancel_order("ord-nf", symbol="BTC-USD-PERP")
+        assert not_found_readback.status == ExchangeOrderStatusEnum.CANCELED
+        assert not_found_readback.filled_reported is True
+        assert not_found_readback.filled == 0.0
+
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ord-get-missing",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "unfilledSize": 1.0,
+                        },
+                        "status": "cancelled",
+                    }
+                ]
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            get_missing = await auth_client.get_order("ord-get-missing", symbol="BTC-USD-PERP")
+        assert get_missing.status == ExchangeOrderStatusEnum.CANCELED
+        assert get_missing.filled_reported is False
+
+
 @pytest.fixture(autouse=True)
 def _stub_public_vpn_for_mocked_kraken_rest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give mocked SDK calls a VPN reservation while preserving explicit pool cases."""
