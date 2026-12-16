@@ -129,21 +129,19 @@ class _Execution:
     aliases: frozenset[str]
     shard_key: str
     delta: float
-    cumulative: float
+    cumulative: float | None
 
-    def has_receipt(self, receipts: dict[str, OrderBookedFill]) -> bool:
-        """Check that exactly one alias was booked on the expected shard."""
+    def matched_quantity(self, receipts: dict[str, OrderBookedFill]) -> float | None:
+        """Return the quantity booked for exactly one alias on the expected shard."""
         keys = self.aliases.intersection(receipts)
         if len(keys) != 1:
-            return False
+            return None
         booking = receipts[next(iter(keys))]
         if booking.shard_key != self.shard_key:
-            return False
-        if self.delta:
-            return quantities_match(booking.quantity, self.delta)
-        return booking.quantity < self.cumulative or quantities_match(
-            booking.quantity, self.cumulative
-        )
+            return None
+        expected = self.delta or self.cumulative
+        assert expected is not None
+        return booking.quantity if quantities_match(booking.quantity, expected) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +306,51 @@ async def booked_quantity(session: AsyncSession, key: GuardKey) -> float:
     return total
 
 
+def _consistent_prefixes(
+    executions: tuple[_Execution, ...], receipts: dict[str, OrderBookedFill]
+) -> bool:
+    """Match each delta to one receipt and check both sets against the running totals."""
+    reports: list[tuple[float, float, float]] = []
+    unplaced = unplaced_booked = 0.0
+    for item in executions:
+        quantity = item.matched_quantity(receipts) if item.delta else 0.0
+        if quantity is None:
+            return False
+        if item.cumulative is None:
+            unplaced += item.delta
+            unplaced_booked += quantity
+        else:
+            reports.append((item.cumulative, item.delta, quantity))
+    return _running_totals_match(reports, unplaced, unplaced_booked)
+
+
+def _running_totals_match(
+    reports: list[tuple[float, float, float]], unplaced: float, unplaced_booked: float
+) -> bool:
+    """Check increasing totals with each fill before any status at that total.
+
+    Deltas without a cumulative can form one contiguous block, either in the
+    first gap or at the end. Leave more ambiguous interleavings guarded.
+    """
+    reports.sort(key=lambda row: (row[0], -row[1]))
+    prefix = 0.0
+    booked = 0.0
+    previous = 0.0
+    for cumulative, delta, quantity in reports:
+        if delta and cumulative <= previous:
+            return False
+        prefix += delta
+        booked += quantity
+        if not quantities_match(prefix, cumulative):
+            prefix += unplaced
+            booked += unplaced_booked
+            unplaced = unplaced_booked = 0.0
+        if not quantities_match(prefix, cumulative) or not quantities_match(booked, cumulative):
+            return False
+        previous = cumulative
+    return True
+
+
 async def _booked_summary(
     session: AsyncSession, key: GuardKey, executions: tuple[_Execution, ...] = ()
 ) -> tuple[float, bool]:
@@ -322,16 +365,17 @@ async def _booked_summary(
     receipts = {row.exec_key: row for row in rows}
     quantities = [row.quantity for row in receipts.values()]
     total = sum(quantities, 0.0)
+    if not all(_valid_quantity(q) and q > 0.0 for q in quantities) or not all(
+        execution.aliases for execution in executions
+    ):
+        return total, False
     deltas = [execution for execution in executions if execution.delta]
-    covered = quantities_match(sum(execution.delta for execution in deltas), total)
-    required = deltas if covered else executions
-    valid = (
-        all(_valid_quantity(q) and q > 0.0 for q in quantities)
-        and all(execution.aliases for execution in executions)
-        and len(required) == len(receipts)
-        and all(execution.has_receipt(receipts) for execution in required)
+    if quantities_match(sum(execution.delta for execution in deltas), total):
+        return total, len(deltas) == len(receipts) and _consistent_prefixes(executions, receipts)
+    return total, (
+        len(executions) == len(receipts) == 1
+        and executions[0].matched_quantity(receipts) is not None
     )
-    return total, valid
 
 
 async def current_creates(session: AsyncSession, key: GuardKey) -> list[TradeCommand]:
@@ -537,8 +581,8 @@ def _execution_evidence(rows: list[VenueEvent]) -> _Execution | None:
     ):
         return None
     delta = next(iter(sizes), 0.0)
-    cumulative = next(iter(totals), delta)
-    if delta > cumulative and not quantities_match(delta, cumulative):
+    cumulative = next(iter(totals), None)
+    if cumulative is not None and delta > cumulative and not quantities_match(delta, cumulative):
         return None
     return _Execution(frozenset(exec_ids | trade_ids), rows[0].shard_key, delta, cumulative)
 

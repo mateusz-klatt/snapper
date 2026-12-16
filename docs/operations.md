@@ -979,8 +979,12 @@ Each booking needs a matching native execution or trade identifier on the
 same shard. The guard stays open when a receipt has no matching execution,
 even if the total equals a terminal report. Once the individual deltas
 account for the full quantity, an identified cumulative status report
-needs no separate receipt. A booking supported only by a cumulative
-report cannot exceed that report. Contradictory execution details and
+needs no separate receipt. Each running total must agree directly with
+both the reported and the booked fills up to that point. The proof checks
+totals in increasing order and can place fills that lack a running total
+together in one gap or at the end. More ambiguous sequences stay guarded.
+Without complete deltas, only a single identified execution with one
+receipt matching its cumulative quantity can pass. Contradictory details and
 unidentified positive cumulative fills keep the order guarded.
 
 When a live fill lacks a unique venue execution identifier and

@@ -219,7 +219,37 @@ async def test_proof_requires_one_matching_receipt_per_identified_execution(
         ((("E1", None, 0.25), ("E2", 0.25, None)), (("E1", 0.75), ("E2", 0.25)), False),
         ((("E1", 1.0, None), ("status", None, 1.0)), (("E1", 1.0),), True),
         ((("E1", None, 1.0),), (("E1", 1.0),), True),
-        ((("E1", None, 0.75), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), True),
+        ((("E1", None, 0.75), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), False),
+        ((("E1", None, 0.6), ("E2", None, 1.0)), (("E1", 0.2), ("E2", 0.8)), False),
+        ((("E1", None, 0.5), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), False),
+        ((("E1", None, 0.75),), (("E1", 1.0),), False),
+        ((("E1", None, 1.0),), (("E1", 0.0),), False),
+        ((("E1", 0.5, 0.75), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), False),
+        ((("E1", 0.5, 1.0), ("E2", 0.5, 1.0)), (("E1", 0.5), ("E2", 0.5)), False),
+        (
+            (("E1", 1.0 - 1e-10, 1.0), ("E2", 1e-10, 1.0)),
+            (("E1", 1.0 - 1e-10), ("E2", 1e-10)),
+            False,
+        ),
+        ((("E1", 0.5, 1.0), ("E2", 0.5, 0.5)), (("E1", 0.5), ("E2", 0.5)), True),
+        ((("E1", 0.5, 1.0), ("E2", 0.5, None)), (("E1", 0.5), ("E2", 0.5)), True),
+        ((("E1", 1.0, None), ("status", None, 0.75)), (("E1", 1.0),), False),
+        ((("status", None, 1.0), ("E1", 1.0, 1.0)), (("E1", 1.0),), True),
+        (
+            (("E1", 0.25, None), ("E2", 0.5, 0.75), ("E3", 0.25, None)),
+            (("E1", 0.25), ("E2", 0.5), ("E3", 0.25)),
+            False,
+        ),
+        (
+            (("E1", 0.5, 0.5 - 4e-10), ("E2", 0.5, 1.0)),
+            (("E1", 0.5 + 4e-10), ("E2", 0.5 - 4e-10)),
+            False,
+        ),
+        (
+            (("E1", 0.25, None), ("E2", 0.25, 0.5 - 4e-10), ("E3", 0.5, 1.0)),
+            (("E1", 0.25 + 2e-10), ("E2", 0.25 + 2e-10), ("E3", 0.5 - 4e-10)),
+            False,
+        ),
         ((("E1", 0.25, None), ("E2", 0.75, None)), (("E1", 0.25), ("E2", 0.75), ("X", 0.0)), False),
         ((("E1", 1.0, None), (None, None, 1.0)), (("E1", 1.0),), False),
         ((("E1", None, 1.0),), (("X", 1.0),), False),
@@ -237,8 +267,8 @@ async def test_proof_accounts_for_every_receipt_and_distinguishes_status_reports
 
     Given: a terminal order with a cumulative of one and receipts totaling one,
     When: release proof compares native identities and individual quantities,
-    Then: unrelated or excessive receipts cannot cover the wrong execution and
-        a cumulative status alone adds no extra booking requirement.
+    Then: an unambiguous single receipt or complete deltas must explain every
+        cumulative. A corroborating status adds no extra booking requirement.
     """
     store = OrderResolutionStore(repository)
     await store.open_guard(guard_row())
