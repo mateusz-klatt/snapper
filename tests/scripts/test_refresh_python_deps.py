@@ -19,6 +19,7 @@ forgot to set it would adopt the young releases and fail.
 
 import re
 import subprocess
+import tomllib
 from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
@@ -194,15 +195,27 @@ class _FakePoetry:
     Without ``POETRY_SOLVER_MIN_RELEASE_AGE`` every release counts.
     """
 
-    def __init__(self, root: Path, lock_returncode: int = 0) -> None:
+    def __init__(
+        self,
+        root: Path,
+        lock_returncode: int = 0,
+        reject: str | None = None,
+        drag: str | None = None,
+    ) -> None:
         """Remember the project root and how the lock call should end.
 
         Args:
             root: Directory holding the fake project and lock.
             lock_returncode: Exit status the ``poetry update`` call returns.
+            reject: Project text that makes the lock solve fail, standing in
+                for a bumped constraint another package cannot accept.
+            drag: Package the solver moves to its newest release, of any age,
+                even when it was not named, as a bumped parent can force.
         """
         self.root = root
         self.lock_returncode = lock_returncode
+        self.reject = reject
+        self.drag = drag
         self.bumps: list[list[str]] = []
         self.excluded: list[set[str]] = []
         self.updated: list[list[str]] = []
@@ -275,14 +288,20 @@ class _FakePoetry:
             A result with the configured exit status.
         """
         names = command[command.index("--no-ansi") + 1 :]
+        self.updated.append(names)
+        project = (self.root / "pyproject.toml").read_bytes().decode("utf-8")
+        if self.reject is not None and self.reject in project:
+            return _completed(1, stderr="version solving failed")
         lock_path = self.root / "poetry.lock"
-        locked = locked_versions(lock_path.read_bytes().decode("utf-8"))
+        packages = tomllib.loads(lock_path.read_bytes().decode("utf-8"))["package"]
+        locked = {package["name"]: package["version"] for package in packages}
         refreshed = {
             name: self._eligible(name, env) if name in names else version
             for name, version in locked.items()
         }
+        if self.drag is not None:
+            refreshed[self.drag] = max(_INDEX[self.drag], key=_version_tuple)
         lock_path.write_bytes(_lock_text(refreshed).encode("utf-8"))
-        self.updated.append(names)
         return _completed(self.lock_returncode)
 
 
@@ -499,7 +518,7 @@ class TestLockedVersions:
         Then: Both are returned under normalized names.
         """
         lock = '[[package]]\nname = "My_Pkg"\nversion = "1.0"\n\n[[package]]\nname = "b"\nversion = "2.0"\n'
-        assert locked_versions(lock) == {"my-pkg": "1.0", "b": "2.0"}
+        assert locked_versions(lock) == {"my-pkg": ["1.0"], "b": ["2.0"]}
 
     def test_skips_entries_from_other_sources(self) -> None:
         """A git, path or private-index package has no PyPI release to date.
@@ -620,7 +639,7 @@ class TestHeldPackages:
                 return {"urls": []}
             return _index_fetch(name, version)
 
-        locked = {"tqdm": "4.70.2", "requests": "2.32.0", "broken": "1.0"}
+        locked = {"tqdm": ["4.70.2"], "requests": ["2.32.0"], "broken": ["1.0"]}
         assert held_packages(locked, _CUTOFF, fetch) == ["broken", "tqdm"]
         out = capsys.readouterr().out
         assert f"younger than {MIN_RELEASE_AGE_DAYS} days: tqdm 4.70.2" in out
@@ -633,7 +652,7 @@ class TestHeldPackages:
         When: Computing the held packages,
         Then: Nothing is held and nothing is printed.
         """
-        assert held_packages({"requests": "2.32.0"}, _CUTOFF, _index_fetch) == []
+        assert held_packages({"requests": ["2.32.0"]}, _CUTOFF, _index_fetch) == []
         assert capsys.readouterr().out == ""
 
 
@@ -816,10 +835,9 @@ class TestRefreshFlow:
         _seed_flow(tmp_path)
         assert _run_flow(tmp_path, _FakePoetry(tmp_path)) == 0
         assert 'loguru = "^0.7.3"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
-        assert (
-            locked_versions((tmp_path / "poetry.lock").read_text(encoding="utf-8"))["loguru"]
-            == "0.7.3"
-        )
+        assert locked_versions((tmp_path / "poetry.lock").read_text(encoding="utf-8"))[
+            "loguru"
+        ] == ["0.7.3"]
 
     def test_only_a_young_locked_version_is_held(self, tmp_path: Path) -> None:
         """Holding applies only to a package whose locked version is itself young.
@@ -834,10 +852,9 @@ class TestRefreshFlow:
         assert _run_flow(tmp_path, fake) == 0
         assert "tqdm" in fake.excluded[0]
         assert fake.updated == [["loguru", "requests"]]
-        assert (
-            locked_versions((tmp_path / "poetry.lock").read_text(encoding="utf-8"))["tqdm"]
-            == "4.70.2"
-        )
+        assert locked_versions((tmp_path / "poetry.lock").read_text(encoding="utf-8"))["tqdm"] == [
+            "4.70.2"
+        ]
         assert 'tqdm = "^4.70.2"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
 
     def test_second_run_changes_nothing(self, tmp_path: Path) -> None:
@@ -1058,3 +1075,198 @@ class TestUncoveredEdges:
         ):
             assert main() == 0
         assert "--exclude" not in run.call_args_list[0].args[0]
+
+
+class TestRoundTwoFindings:
+    """Cover the r2 review findings on #644: fallback, held rows, PEP 503 and PEP 440."""
+
+    def test_unlockable_bump_falls_back_to_the_original_constraints(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A bump the solver cannot lock no longer blocks the refresh within today's constraints.
+
+        Given: A bumped loguru floor that another package cannot accept,
+        When: Refreshing,
+        Then: The lock is retried with the original constraints, succeeds,
+            and keeps the original project file.
+        """
+        _seed_flow(tmp_path)
+        project_before = (tmp_path / "pyproject.toml").read_bytes()
+        fake = _FakePoetry(tmp_path, reject='loguru = "^0.7.3"')
+        assert _run_flow(tmp_path, fake) == 0
+        assert (tmp_path / "pyproject.toml").read_bytes() == project_before
+        assert len(fake.updated) == 2
+        assert locked_versions((tmp_path / "poetry.lock").read_text(encoding="utf-8"))[
+            "requests"
+        ] == ["2.32.0"]
+        assert "retrying the lock refresh with the original constraints" in capsys.readouterr().out
+
+    def test_a_held_package_the_solver_moves_is_rolled_back(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A lock that moves a held package is rejected even when Poetry exits 0.
+
+        Given: A solver that drags held tqdm to a newer release on every attempt,
+        When: Refreshing,
+        Then: Both attempts are rejected, both files are restored byte for
+            byte, the exit status is 1, and tqdm is named.
+        """
+        _seed_flow(tmp_path)
+        project_before = (tmp_path / "pyproject.toml").read_bytes()
+        lock_before = (tmp_path / "poetry.lock").read_bytes()
+        fake = _FakePoetry(tmp_path, drag="tqdm")
+        _INDEX["tqdm"]["4.71.0"] = _age(0.01)
+        try:
+            assert _run_flow(tmp_path, fake) == 1
+        finally:
+            del _INDEX["tqdm"]["4.71.0"]
+        assert (tmp_path / "pyproject.toml").read_bytes() == project_before
+        assert (tmp_path / "poetry.lock").read_bytes() == lock_before
+        out = capsys.readouterr().out
+        assert "moved held tqdm 4.70.2" in out
+        assert "restored pyproject.toml and poetry.lock" in out
+
+    def test_an_interrupted_lock_restores_both_files(self, tmp_path: Path) -> None:
+        """An exception during the lock solve still puts both files back.
+
+        Given: A bump that was written, then a lock call that is interrupted,
+        When: Refreshing,
+        Then: The interruption propagates and both files equal their originals.
+        """
+        _seed_flow(tmp_path)
+        project_before = (tmp_path / "pyproject.toml").read_bytes()
+        lock_before = (tmp_path / "poetry.lock").read_bytes()
+        fake = _FakePoetry(tmp_path)
+
+        def interrupted(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            """Run the fake bump, then interrupt the lock call.
+
+            Args:
+                command: The argument vector.
+                **kwargs: Keyword arguments given to ``subprocess.run``.
+
+            Returns:
+                The fake bump result.
+
+            Raises:
+                KeyboardInterrupt: On the lock call.
+            """
+            if "update" in command:
+                raise KeyboardInterrupt
+            return fake(command, **kwargs)
+
+        with (
+            patch("scripts.refresh_python_deps.release_cutoff", return_value=_CUTOFF),
+            patch("scripts.refresh_python_deps.fetch_release", _index_fetch),
+            patch("scripts.refresh_python_deps.subprocess.run", interrupted),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            refresh(tmp_path)
+        assert (tmp_path / "pyproject.toml").read_bytes() == project_before
+        assert (tmp_path / "poetry.lock").read_bytes() == lock_before
+
+    def test_a_lock_call_that_cannot_start_is_a_failure(self, tmp_path: Path) -> None:
+        """An ``OSError`` starting Poetry counts as a failed lock, not a crash.
+
+        Given: A bump that succeeds and a lock call that raises ``OSError``,
+        When: Refreshing,
+        Then: The exit status is 1 and both files are restored.
+        """
+        _seed_flow(tmp_path)
+        project_before = (tmp_path / "pyproject.toml").read_bytes()
+        run = MagicMock(side_effect=[_completed(0), OSError("no poetry"), OSError("no poetry")])
+        with (
+            patch("scripts.refresh_python_deps.release_cutoff", return_value=_CUTOFF),
+            patch("scripts.refresh_python_deps.fetch_release", _index_fetch),
+            patch("scripts.refresh_python_deps.subprocess.run", run),
+        ):
+            assert refresh(tmp_path) == 1
+        assert (tmp_path / "pyproject.toml").read_bytes() == project_before
+
+    def test_duplicate_lock_rows_are_all_kept(self) -> None:
+        """Marker-specific rows of one package all survive.
+
+        Given: A lock with two numpy rows for different Python markers,
+        When: Reading the locked versions,
+        Then: Both versions are returned.
+        """
+        lock = (
+            '[[package]]\nname = "numpy"\nversion = "2.0.2"\n\n'
+            '[[package]]\nname = "numpy"\nversion = "2.2.1"\n'
+        )
+        assert locked_versions(lock) == {"numpy": ["2.0.2", "2.2.1"]}
+        assert locked_versions(lock + '\n[[package]]\nname = "numpy"\nversion = "2.0.2"\n') == {
+            "numpy": ["2.0.2", "2.2.1"]
+        }
+
+    def test_any_young_row_holds_the_package(self) -> None:
+        """A package is held when any of its locked rows is young.
+
+        Given: tqdm locked at a mature 4.70.1 and a young 4.70.2,
+        When: Computing the held packages,
+        Then: tqdm is held.
+        """
+        assert held_packages({"tqdm": ["4.70.1", "4.70.2"]}, _CUTOFF, _index_fetch) == ["tqdm"]
+
+    @pytest.mark.parametrize(
+        ("spelling", "normalized"),
+        [
+            pytest.param("ruamel.yaml", "ruamel-yaml", id="dot"),
+            pytest.param("Zope__Interface", "zope-interface", id="run"),
+            pytest.param("jaraco.text_-x", "jaraco-text-x", id="mixed_run"),
+        ],
+    )
+    def test_names_fold_as_pep_503_requires(self, spelling: str, normalized: str) -> None:
+        """Dots, underscores, dashes and their runs fold to one dash.
+
+        Given: A dependency spelled with dots or separator runs in the lock,
+        When: Matching it against our direct dependency names,
+        Then: The PEP 503 spelling matches.
+        """
+        lock = f'[[package]]\nname = "a"\n\n[package.dependencies]\n"{spelling}" = "1.0"\n'
+        assert exactly_pinned_dependencies(lock, {normalized}) == [normalized]
+
+    @pytest.mark.parametrize(
+        ("old", "new", "raises"),
+        [
+            pytest.param("^1.0.0rc1", "^1.0.0", True, id="prerelease_to_final"),
+            pytest.param("^1.0.0", "^1.0.0.post1", True, id="final_to_post"),
+            pytest.param("^1.0.0", "^1.0.0-1", True, id="implicit_post"),
+            pytest.param("^1.0.0a1", "^1.0.0b1", True, id="alpha_to_beta"),
+            pytest.param("^1.0.0rc1", "^1.0.0rc2", True, id="rc_number"),
+            pytest.param("^1.0.0.dev1", "^1.0.0a1", True, id="dev_to_alpha"),
+            pytest.param("^1.0.0", "^1.0.0rc1", False, id="final_to_prerelease"),
+            pytest.param("^1.0.0.post2", "^1.0.0.post1", False, id="lower_post"),
+            pytest.param("^1.0.0", "^1.0.0.dev1", False, id="final_to_dev"),
+        ],
+    )
+    def test_floors_compare_as_pep_440_versions(self, old: str, new: str, raises: bool) -> None:
+        """Pre-, post- and dev-releases order as PEP 440 says.
+
+        Given: Two constraints whose floors differ only in a release suffix,
+        When: Comparing them,
+        Then: Only a PEP 440 higher floor counts as raised.
+        """
+        assert _raises_floor(old, new) is raises
+
+    def test_missing_lock_is_created_inside_the_window(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A project without a lock gets one locked under the release-age window.
+
+        Given: A project file and no lock,
+        When: Running the entry point,
+        Then: ``poetry lock`` runs with the window set and its status is returned.
+        """
+        (tmp_path / "pyproject.toml").write_text(_PROJECT, encoding="utf-8")
+        run = MagicMock(return_value=_completed(0))
+        with (
+            patch("scripts.refresh_python_deps._default_root", return_value=tmp_path),
+            patch("scripts.refresh_python_deps.subprocess.run", run),
+        ):
+            assert main() == 0
+        assert run.call_args.args[0][1:] == ["-m", "poetry", "lock", "--no-ansi"]
+        assert run.call_args.kwargs["env"]["POETRY_SOLVER_MIN_RELEASE_AGE"] == str(
+            MIN_RELEASE_AGE_DAYS
+        )
+        assert "no lock file; locking" in capsys.readouterr().out

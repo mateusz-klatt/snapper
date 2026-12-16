@@ -48,8 +48,19 @@ The bump runs ``poetry up --latest --dry-run`` and applies only the constraint
 strings that rise. The plugin's own lock step would re-solve every package,
 including held ones, so it is never run. The lock is then refreshed with
 ``poetry update --lock`` for every unheld package. Running the script twice in a
-row therefore changes nothing the second time. If the lock refresh fails, both
-files are restored byte for byte.
+row therefore changes nothing the second time.
+
+A selective update can still move a package it was not asked to move, when a
+bumped parent needs a newer child. Every lock the refresh writes is therefore
+checked: each held row must still be locked at its held version. When the lock
+fails, or moves a held row, the refresh retries with the original constraints,
+so the updates that fit today's constraints still land even if one bumped major
+cannot be locked. Only when that retry fails too, or when anything interrupts
+the run, are both files restored byte for byte.
+
+Names fold as PEP 503 says, and constraint floors compare as PEP 440 versions,
+so a prerelease graduating to its final release, or a post-release, counts as
+a raised floor.
 """
 
 import json
@@ -62,6 +73,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from collections.abc import Mapping
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from enum import StrEnum
@@ -83,7 +95,27 @@ _FETCH_WORKERS: Final = 16
 _USER_AGENT: Final = "snapper-refresh-python-deps"
 _RELEASE_AGE_ENV: Final = "POETRY_SOLVER_MIN_RELEASE_AGE"
 _MAIN_TABLE: Final = "tool.poetry.dependencies"
-_RELEASE_SEGMENT_RE: Final = re.compile(r"\d+(?:\.\d+)*")
+_NAME_SEPARATORS_RE: Final = re.compile(r"[-_.]+")
+_FLOOR_RE: Final = re.compile(
+    r"(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>\d+)?)?"
+    r"(?:-(?P<post_implicit>\d+)|[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n>\d+)?)?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>\d+)?)?",
+    re.IGNORECASE,
+)
+_PRE_RANKS: Final[dict[str, int]] = {
+    "a": 0,
+    "alpha": 0,
+    "b": 1,
+    "beta": 1,
+    "c": 2,
+    "rc": 2,
+    "pre": 2,
+    "preview": 2,
+}
+_DEV_ONLY_RANK: Final = -1
+_FINAL_RANK: Final = 3
+_NO_DEV: Final = sys.maxsize
 _TABLE_HEADER_RE: Final = re.compile(r"^\s*\[\[?(?P<name>[^\[\]]+)\]\]?\s*(?:#.*)?$")
 
 type ReleaseFetcher = Callable[[str, str], JsonValue]
@@ -123,7 +155,10 @@ def _default_root() -> Path:
 
 
 def _normalize(name: str) -> str:
-    """Return the lower-case, dash-separated spelling of a package name.
+    """Return the PEP 503 normalized spelling of a package name.
+
+    Every run of dashes, underscores and dots folds to one dash, and the result
+    is lower case, so ``ruamel.yaml`` and ``Ruamel_YAML`` are the same package.
 
     Args:
         name: A package name as written in a project or lock file.
@@ -131,7 +166,7 @@ def _normalize(name: str) -> str:
     Returns:
         The normalized name.
     """
-    return name.lower().replace("_", "-")
+    return _NAME_SEPARATORS_RE.sub("-", name).lower()
 
 
 def _is_exact(constraint: object) -> bool:
@@ -268,20 +303,22 @@ def exactly_pinned_dependencies(lock_text: str, direct_names: set[str]) -> list[
     return sorted(pinned)
 
 
-def locked_versions(lock_text: str) -> dict[str, str]:
-    """Return the locked version of every package that comes from PyPI.
+def locked_versions(lock_text: str) -> dict[str, list[str]]:
+    """Return every locked version of every package that comes from PyPI.
 
-    A lock entry carrying a ``source`` table (a git, path, URL or private-index
-    package) has no PyPI release to date, so it is left out.
+    A package can be locked more than once, at different versions for different
+    markers, so every row is kept. A lock entry carrying a ``source`` table (a
+    git, path, URL or private-index package) has no PyPI release to date, so it
+    is left out.
 
     Args:
         lock_text: Full text of ``poetry.lock``.
 
     Returns:
-        Normalized package name mapped to its locked version.
+        Normalized package name mapped to its sorted, distinct locked versions.
     """
     packages = tomllib.loads(lock_text).get("package", [])
-    locked: dict[str, str] = {}
+    locked: dict[str, list[str]] = {}
     if not isinstance(packages, list):
         return locked
     for package in packages:
@@ -290,7 +327,10 @@ def locked_versions(lock_text: str) -> dict[str, str]:
         name = package.get("name")
         version = package.get("version")
         if isinstance(name, str) and isinstance(version, str):
-            locked[_normalize(name)] = version
+            versions = locked.setdefault(_normalize(name), [])
+            if version not in versions:
+                versions.append(version)
+                versions.sort()
     return locked
 
 
@@ -379,38 +419,37 @@ def _classify(fetch: ReleaseFetcher, name: str, version: str, cutoff: datetime) 
     return release_status(payload, cutoff)
 
 
-def held_packages(locked: Mapping[str, str], cutoff: datetime, fetch: ReleaseFetcher) -> list[str]:
-    """Return the locked packages whose version must not move, and say why.
+def held_packages(
+    locked: Mapping[str, Sequence[str]], cutoff: datetime, fetch: ReleaseFetcher
+) -> list[str]:
+    """Return the locked packages whose versions must not move, and say why.
+
+    A package is held when any of its locked rows is younger than the window
+    or of unknown age.
 
     Args:
-        locked: Normalized package name mapped to its locked version.
+        locked: Normalized package name mapped to its locked versions.
         cutoff: Latest upload time an eligible release may have.
         fetch: Callable returning a release's PyPI JSON payload.
 
     Returns:
-        Sorted names of packages locked at a release younger than the window,
-        or whose release age could not be read.
+        Sorted names of packages with a row locked at a release younger than
+        the window, or whose release age could not be read.
     """
+    rows = [(name, version) for name, versions in locked.items() for version in versions]
     with ThreadPoolExecutor(max_workers=_FETCH_WORKERS) as executor:
-        statuses = dict(
-            zip(
-                locked,
-                executor.map(
-                    lambda item: _classify(fetch, item[0], item[1], cutoff), locked.items()
-                ),
-                strict=True,
-            )
-        )
-    young = sorted(name for name, status in statuses.items() if status is ReleaseStatus.YOUNG)
-    unknown = sorted(name for name, status in statuses.items() if status is ReleaseStatus.UNKNOWN)
+        statuses = list(executor.map(lambda row: _classify(fetch, row[0], row[1], cutoff), rows))
+    classified = list(zip(rows, statuses, strict=True))
+    young = [row for row, status in classified if status is ReleaseStatus.YOUNG]
+    unknown = sorted({name for (name, _), status in classified if status is ReleaseStatus.UNKNOWN})
     if young:
-        listed = ", ".join(f"{name} {locked[name]}" for name in young)
+        listed = ", ".join(f"{name} {version}" for name, version in sorted(young))
         print(
             f"refresh-python-deps: holding releases younger than {MIN_RELEASE_AGE_DAYS} days: {listed}"
         )
     if unknown:
         print(f"refresh-python-deps: holding releases of unknown age: {', '.join(unknown)}")
-    return sorted(young + unknown)
+    return sorted({name for name, _ in young} | set(unknown))
 
 
 def _release_env() -> dict[str, str]:
@@ -504,21 +543,62 @@ def _constraint_of(spec: object) -> str | None:
     return version if isinstance(version, str) else None
 
 
-def _release_key(constraint: str, width: int) -> tuple[int, ...] | None:
-    """Return a constraint's floor as a zero-padded tuple of release numbers.
+def _optional_number(text: str | None) -> int:
+    """Return a version suffix number, where an omitted number means zero.
 
     Args:
-        constraint: A constraint such as ``^0.168.1`` or ``>=6.0.5``.
-        width: Number of release segments to pad the tuple to.
+        text: The digits after a suffix label, or ``None``.
 
     Returns:
-        The padded release tuple, or ``None`` when the constraint names no version.
+        The number.
     """
-    match = _RELEASE_SEGMENT_RE.search(constraint)
+    return int(text) if text else 0
+
+
+def _suffix_key(match: re.Match[str]) -> tuple[tuple[int, int], int, int]:
+    """Return the PEP 440 ordering key of a version's pre, post and dev parts.
+
+    Args:
+        match: A ``_FLOOR_RE`` match.
+
+    Returns:
+        ``(pre, post, dev)``: a dev-only release sorts before every
+        prerelease, a final release after them, a post-release after its final
+        release, and a dev release before the release it develops.
+    """
+    pre_label = match.group("pre_l")
+    has_post = match.group("post_l") is not None or match.group("post_implicit") is not None
+    has_dev = match.group("dev_l") is not None
+    if pre_label is not None:
+        pre = (_PRE_RANKS[pre_label.lower()], _optional_number(match.group("pre_n")))
+    elif has_dev and not has_post:
+        pre = (_DEV_ONLY_RANK, 0)
+    else:
+        pre = (_FINAL_RANK, 0)
+    post_number = match.group("post_implicit") or match.group("post_n")
+    post = _optional_number(post_number) + 1 if has_post else 0
+    dev = _optional_number(match.group("dev_n")) if has_dev else _NO_DEV
+    return pre, post, dev
+
+
+def _release_key(
+    constraint: str, width: int
+) -> tuple[tuple[int, ...], tuple[tuple[int, int], int, int]] | None:
+    """Return a constraint's floor as a PEP 440 ordering key.
+
+    Args:
+        constraint: A constraint such as ``^0.168.1``, ``>=6.0.5`` or ``^1.0.0rc1``.
+        width: Number of release segments to pad the release part to.
+
+    Returns:
+        The zero-padded release numbers and the suffix key, or ``None`` when the
+        constraint names no version.
+    """
+    match = _FLOOR_RE.search(constraint)
     if match is None:
         return None
-    parts = [int(part) for part in match.group().split(".")]
-    return tuple(parts + [0] * (width - len(parts)))
+    parts = [int(part) for part in match.group("release").split(".")]
+    return tuple(parts + [0] * (width - len(parts))), _suffix_key(match)
 
 
 def _raises_floor(old: str, new: str) -> bool:
@@ -680,10 +760,61 @@ def refresh_lock(root: Path, names: list[str]) -> bool:
         names: Normalized names of every package the lock refresh may move.
 
     Returns:
-        ``True`` when Poetry refreshed the lock.
+        ``True`` when Poetry refreshed the lock. A Poetry that cannot be
+        started counts as a failed refresh.
     """
-    completed = subprocess.run(lock_command(names), cwd=root, check=False, env=_release_env())
+    try:
+        completed = subprocess.run(lock_command(names), cwd=root, check=False, env=_release_env())
+    except OSError as error:
+        print(f"refresh-python-deps: could not run poetry: {error}")
+        return False
     return completed.returncode == 0
+
+
+def _keeps_held_rows(lock_path: Path, held_rows: Sequence[tuple[str, str]]) -> bool:
+    """Report whether a refreshed lock still holds every held row where it was.
+
+    Args:
+        lock_path: Path of the refreshed ``poetry.lock``.
+        held_rows: ``(name, version)`` pairs that must still be locked.
+
+    Returns:
+        ``True`` when every held row is still locked at its version.
+    """
+    locked = locked_versions(lock_path.read_bytes().decode("utf-8"))
+    moved = [(name, version) for name, version in held_rows if version not in locked.get(name, [])]
+    for name, version in moved:
+        print(f"refresh-python-deps: the lock refresh moved held {name} {version}; rejecting it")
+    return not moved
+
+
+def _lock_attempts(
+    root: Path,
+    attempts: Sequence[bytes],
+    lock_bytes: bytes,
+    names: list[str],
+    held_rows: Sequence[tuple[str, str]],
+) -> bool:
+    """Try each project text in turn until one locks without moving a held row.
+
+    Args:
+        root: Repository root holding ``pyproject.toml`` and ``poetry.lock``.
+        attempts: Project file contents to try, the bumped one first.
+        lock_bytes: The original lock, restored before every attempt.
+        names: Normalized names of every package the lock refresh may move.
+        held_rows: ``(name, version)`` pairs that must not move.
+
+    Returns:
+        ``True`` when an attempt succeeded; its files are left in place.
+    """
+    for index, attempt in enumerate(attempts):
+        if index:
+            print("refresh-python-deps: retrying the lock refresh with the original constraints")
+        (root / _PROJECT_FILE_NAME).write_bytes(attempt)
+        (root / _LOCKFILE_NAME).write_bytes(lock_bytes)
+        if refresh_lock(root, names) and _keeps_held_rows(root / _LOCKFILE_NAME, held_rows):
+            return True
+    return False
 
 
 def refresh(root: Path) -> int:
@@ -693,8 +824,8 @@ def refresh(root: Path) -> int:
         root: Repository root holding ``pyproject.toml`` and ``poetry.lock``.
 
     Returns:
-        ``0`` on success, ``1`` when the lock refresh failed and both files
-        were restored.
+        ``0`` on success, ``1`` when neither the bumped nor the original
+        constraints could be locked and both files were restored.
     """
     project_path = root / _PROJECT_FILE_NAME
     lock_path = root / _LOCKFILE_NAME
@@ -708,15 +839,36 @@ def refresh(root: Path) -> int:
     if not names:
         print("refresh-python-deps: no locked package may move; nothing to refresh")
         return 0
+    held_rows = [(name, version) for name in held for version in locked[name]]
     bumped = bump_constraints(root, project_text, _bump_exclusions(project_text, lock_text, held))
-    if bumped != project_text:
-        project_path.write_bytes(bumped.encode("utf-8"))
-    if refresh_lock(root, names):
-        return 0
+    attempts = (
+        [project_bytes] if bumped == project_text else [bumped.encode("utf-8"), project_bytes]
+    )
+    try:
+        if _lock_attempts(root, attempts, lock_bytes, names, held_rows):
+            return 0
+    except BaseException:
+        project_path.write_bytes(project_bytes)
+        lock_path.write_bytes(lock_bytes)
+        raise
     project_path.write_bytes(project_bytes)
     lock_path.write_bytes(lock_bytes)
     print("refresh-python-deps: lock refresh failed; restored pyproject.toml and poetry.lock")
     return 1
+
+
+def lock_missing(root: Path) -> int:
+    """Create a missing lock under the release-age window.
+
+    Args:
+        root: Repository root holding ``pyproject.toml``.
+
+    Returns:
+        Poetry's exit status.
+    """
+    print("refresh-python-deps: no lock file; locking inside the release-age window")
+    command = [sys.executable, "-m", "poetry", "lock", "--no-ansi"]
+    return subprocess.run(command, cwd=root, check=False, env=_release_env()).returncode
 
 
 def main() -> int:
@@ -724,12 +876,15 @@ def main() -> int:
 
     Returns:
         Process exit status: ``0`` on success or when there is nothing to
-        refresh, ``1`` when the lock refresh failed.
+        refresh, ``1`` when the lock refresh failed, or Poetry's status when a
+        missing lock had to be created.
     """
     root = _default_root()
-    if not (root / _LOCKFILE_NAME).is_file() or not (root / _PROJECT_FILE_NAME).is_file():
-        print("refresh-python-deps: no lock or project file; nothing to refresh")
+    if not (root / _PROJECT_FILE_NAME).is_file():
+        print("refresh-python-deps: no project file; nothing to refresh")
         return 0
+    if not (root / _LOCKFILE_NAME).is_file():
+        return lock_missing(root)
     return refresh(root)
 
 
