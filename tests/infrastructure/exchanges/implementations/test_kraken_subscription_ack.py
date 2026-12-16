@@ -11,6 +11,7 @@ from kraken.spot import SpotWSClient
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
+from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 
 
@@ -527,7 +528,7 @@ class TestKrakenSpotSubscribeHealthMarks:
     def test_data_seen_uses_wire_symbols_before_parse(self) -> None:
         """Data observer uses raw wire symbols.
 
-        Given: Raw ticker, trade, and OHLC frames,
+        Given: Raw ticker, trade, and OHLC frames, the trade row decoding,
         When: Handlers process them,
         Then: mark_data_seen receives WS-format symbols.
         """
@@ -540,7 +541,7 @@ class TestKrakenSpotSubscribeHealthMarks:
             ),
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_trade_list",
-                return_value=[],
+                return_value=[MagicMock(spec=TradeUpdate)],
             ),
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_candle_list",
@@ -772,6 +773,8 @@ def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
         pytest.param(["btc_good"], [], id="only-good-rows"),
         pytest.param(["no_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="row-without-symbol"),
         pytest.param(["blank_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="blank-symbol"),
+        pytest.param(["space_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="space-symbol"),
+        pytest.param(["untracked_bad", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="untracked-bad"),
     ],
 )
 def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
@@ -797,6 +800,8 @@ def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
         "btc_good": {**good, "symbol": "BTC/EUR", "trade_id": 10},
         "no_symbol": {"side": "buy"},
         "blank_symbol": {"symbol": "", "side": "buy"},
+        "space_symbol": {"symbol": "   ", "side": "buy"},
+        "untracked_bad": {"symbol": "ETH/BAD", "side": "sideways"},
     }
     client = KrakenExchangeClient(api_key="k", api_secret="s")
     client._health_tracker.mark_confirmed("trade", "BTC/EUR")
@@ -818,3 +823,4 @@ def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
     )
     assert waiting == affected
     assert sorted(call.args[0] for call in forget.call_args_list) == affected
+    assert {symbol for _channel, symbol in snapshot} == {"BTC/EUR", "ETH/EUR"}

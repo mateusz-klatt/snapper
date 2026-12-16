@@ -4422,13 +4422,13 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _handle_trade_data(self, data: Any) -> None:
         """Parse and enqueue trade data.
 
-        Each row counts as evidence that its symbol's stream is live, and is
-        parsed on its own. A row that fails to parse is a lost trade, so after
-        the frame its symbol's stream stops counting as live until its next
-        frame, and the trade builder forgets its history: no flat bar and no
-        real bar is published for a minute that may lack the lost trade. A row
-        that names no symbol, or a blank one, could belong to any stream, so it
-        ends them all.
+        Each row is parsed on its own, and only a decoded row counts as
+        evidence that its symbol's stream is live. A row that fails to parse is
+        a lost trade, so after the frame its symbol's stream stops counting as
+        live until its next frame, and the trade builder forgets its history:
+        no flat bar and no real bar is published for a minute that may lack the
+        lost trade. A failed row whose symbol is blank, missing or not a
+        tracked trade stream could belong to any stream, so it ends them all.
 
         Args:
             data: Raw trade data from WebSocket.
@@ -4438,14 +4438,14 @@ class KrakenExchangeClient(ExchangeClientBase):
             if not isinstance(item, dict):
                 continue
             raw_symbol = item.get("symbol")
-            wire_symbol = raw_symbol if isinstance(raw_symbol, str) and raw_symbol else None
-            if wire_symbol is not None:
-                self._health_tracker.mark_data_seen("trade", wire_symbol)
+            wire_symbol = raw_symbol if isinstance(raw_symbol, str) and raw_symbol.strip() else None
             trades = parse_kraken_trade_list([item])
             if not trades:
-                lost.extend(
-                    [wire_symbol] if wire_symbol is not None else self._trade_stream_symbols()
-                )
+                tracked = self._trade_stream_symbols()
+                lost.extend([wire_symbol] if wire_symbol in tracked else tracked)
+                continue
+            if wire_symbol is not None:
+                self._health_tracker.mark_data_seen("trade", wire_symbol)
             for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:

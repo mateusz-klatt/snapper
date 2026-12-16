@@ -1535,3 +1535,16 @@ class TestFullGrid:
         active["on"] = True
         assert aggregator.flush_through(_at(10, 26), _at(10, 26)) == []
         assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]
+
+    def test_a_wall_clock_flush_seals_a_partial_window_in_grid_mode(self) -> None:
+        """Completion that follows the wall clock seals grid windows like a mark does.
+
+        Given: A full-grid aggregator without forward-fill holding 10:20 to 10:22 for ETH-EUR,
+        When: The wall-clock flush runs at 10:26,
+        Then: Nothing is published and 10:20 is reported at once.
+        """
+        aggregator = self._grid()
+        for minute in (20, 21, 22):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        assert aggregator.flush(_at(10, 26)) == []
+        assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]

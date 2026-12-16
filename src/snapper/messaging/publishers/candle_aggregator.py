@@ -393,7 +393,8 @@ class CandleAggregator:
 
         The time-driven counterpart to :meth:`fold`, for instruments too thin for
         a later 1m to advance the watermark across a boundary. A no-op unless
-        forward-fill is enabled (the default), so the Phase-1 data path is left
+        forward-fill is enabled (the default) or the full grid is active, in
+        which case it seals without filling, so the Phase-1 data path is left
         byte-for-byte unchanged. Two steps:
 
         1. Finalize every held minute that has GENUINELY ended
@@ -418,7 +419,7 @@ class CandleAggregator:
         Returns:
             Closed and forward-filled bars as ``(timeframe_label, candle)`` pairs.
         """
-        if not self._forward_fill:
+        if not self._forward_fill and not self._grid_active():
             return []
         return self._seal_through(now - timedelta(seconds=self._flush_grace_s), fill_at=None)
 
@@ -1178,12 +1179,7 @@ class CandleAggregator:
                 self._report_incomplete(bucket)
             elif self._grid_active():
                 self._report_empty_window(sym, tf, w, current_begin_ts - w <= tf_seconds, last_real)
-            elif (
-                last_close is not None
-                and last_close is not None
-                and last_real is not None
-                and w - last_real <= horizon
-            ):
+            elif last_close is not None and last_real is not None and w - last_real <= horizon:
                 fill_author = _later(fill_at, last_author)
                 out.append((tf, self._flat_fill(sym, tf_seconds, w, last_close, fill_author)))
             self._closed_window[(sym, tf)] = w

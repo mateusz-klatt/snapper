@@ -1295,9 +1295,11 @@ Key properties:
     that fails to parse is handled the same way: its stream stops counting as
     live until their next frame and their open minutes are dropped, so no flat
     and no real bar is published for a minute that may lack the lost trades.
-    The rule is per row: each trade row is decoded on its own, one row that
-    fails ends its symbol's stretch even beside valid rows of the same symbol,
-    and a failed row that names no symbol ends every trade stream's stretch.
+    The rule is per row: each trade row is decoded on its own and only a
+    decoded row counts as evidence that its stream is live; one row that fails
+    ends its symbol's stretch even beside valid rows of the same symbol, and a
+    failed row whose symbol is blank, missing or not a tracked trade stream ends
+    every trade stream's stretch.
     Each completion mark seals every window ending at or before its boundary
     in grid mode as well, though nothing is filled, so a window that cannot be
     complete is reported for repair as soon as its minutes are final, not only
