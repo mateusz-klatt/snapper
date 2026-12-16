@@ -14184,3 +14184,24 @@ def test_full_queue_finds_the_oldest_unprotected_key_behind_protected_ones(
     newer = _seed_repair(pub, "BTC-EUR", 15)
     assert list(pub._pending_candle_repairs) == [first, second, newer]
     assert thin not in pub._unprotected_candle_repairs
+
+
+def test_reclassification_keeps_queue_order_of_still_unprotected_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reclassifying drops newly protected keys and keeps the rest in queue order.
+
+    Given: Three unprotected queued keys.
+    When: The middle symbol becomes protected and the queue is reclassified.
+    Then: Only the outer two stay in the unprotected index, oldest first.
+    """
+    protected: set[str] = set()
+    pub = _protecting_publisher(monkeypatch, frozenset())
+    monkeypatch.setattr(pub, "_candle_repair_key_protected", lambda key: key.symbol in protected)
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 10)
+    first = _seed_repair(pub, "AAA-EUR", 0)
+    _seed_repair(pub, "BBB-EUR", 5)
+    last = _seed_repair(pub, "CCC-EUR", 10)
+    protected.add("BBB-EUR")
+    pub._reclassify_candle_repair_protection()
+    assert list(pub._unprotected_candle_repairs) == [first, last]

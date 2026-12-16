@@ -1290,12 +1290,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         The catchup requested by the same break supplies the missing minutes.
         Symbols without candle persistence are skipped: their repair has no
-        stored minutes to read. Only protected symbols are queued, those that
-        running strategies read and the catchup's priority symbols: a break
-        voids the windows of every symbol, and queueing them all filled the
-        bounded repair queue with windows of thin symbols whose tradeless
-        minutes never get a row, so their repeated reads loaded the database
-        that live bars are written to.
+        stored minutes to read.
 
         Args:
             voided: Windows the live path can no longer emit.
@@ -1307,11 +1302,8 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             [
                 key
                 for key in voided
-                if self._candle_repair_key_protected(key)
-                and (
-                    policy is None
-                    or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
-                )
+                if policy is None
+                or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
             ]
         )
 
@@ -1383,7 +1375,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN
             )
             prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
-            self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
+            refreshed = _KrakenStrategySymbols(symbols, prefixes)
+            if refreshed != self._strategy_symbols:
+                self._strategy_symbols = refreshed
+                self._reclassify_candle_repair_protection()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S

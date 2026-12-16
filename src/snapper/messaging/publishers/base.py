@@ -3783,6 +3783,18 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return False
 
+    def _reclassify_candle_repair_protection(self) -> None:
+        """Rebuild the unprotected-key index after the protection rule changed.
+
+        Protection is decided at enqueue, so a key queued before a strategy
+        started reading its symbol would otherwise stay evictable. The rebuild
+        keeps queue order and runs once per roster refresh, not per key.
+        """
+        protected = self._candle_repair_key_protected
+        self._unprotected_candle_repairs = collections.OrderedDict(
+            (key, None) for key in self._pending_candle_repairs if not protected(key)
+        )
+
     def _make_room_for_candle_repair(self, key: _CandleRepairKey) -> bool:
         """Free one slot for a new repair key when the queue is full.
 

@@ -1169,7 +1169,9 @@ Key properties:
     strategy reads and that is not a Kraken catchup priority symbol, so a feed
     break that voids windows for every symbol cannot push out a strategy's
     windows; with only such protected keys queued, a new unprotected key is
-    refused instead. The in-memory repair queue does
+    refused instead. A changed strategy roster reclassifies the queued keys,
+    so a window queued before its strategy started becomes protected. The
+    in-memory repair queue does
     not survive a hard restart, and exhausted or abandoned work still requires
     an explicit bounded recovery. Each SCD2 version keeps its own knowledge
     timestamp; corrections do not rewrite what an older horizon knew.

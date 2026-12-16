@@ -3997,11 +3997,6 @@ def _live_hour_publisher(
     return publisher, send
 
 
-def _protect_every_symbol(publisher: KrakenMarketDataPublisher) -> None:
-    """Treat every symbol as protected, so ordering tests can queue any symbol's window."""
-    vars(publisher)["_candle_repair_key_protected"] = lambda _key: True
-
-
 def _settled() -> datetime:
     """Return an instant safely after the hour's settled close."""
     return HOUR_END + timedelta(seconds=60)
@@ -4374,7 +4369,6 @@ async def test_running_strategy_leg_is_repaired_and_announced_before_other_symbo
     Then: The stored hour for the late-alphabet Kraken leg commits and is sent first.
     """
     publisher, send = _live_hour_publisher()
-    _protect_every_symbol(publisher)
     candles = publisher.repository
     repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'strategy-runs.db'}")
     await repository.create_all()
@@ -4422,7 +4416,6 @@ async def test_newly_due_strategy_symbol_runs_after_only_the_current_batch() -> 
     Then: The strategy hour starts next and the remaining work drains promptly.
     """
     publisher, _ = _live_hour_publisher()
-    _protect_every_symbol(publisher)
     limit = _CANDLE_REPAIR_MAX_CONCURRENCY
     backlog = [_CandleRepairKey(f"AAA{i}-USD", "1h", HOUR) for i in range(2 * limit + 1)]
     strategy = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
@@ -4600,7 +4593,6 @@ async def test_recent_recoveries_use_expiry_then_keep_other_repairs_in_queue_ord
     Then: Earlier expiry wins, ties are stable, and the ordinary remainder retains its order.
     """
     publisher, _ = _live_hour_publisher()
-    _protect_every_symbol(publisher)
     publisher.running = False
     publisher._candle_aggregator = CandleAggregator(["5m", "15m", "1h"])
     later = HOUR_KEY
@@ -5114,16 +5106,23 @@ def test_kraken_protects_strategy_and_priority_repair_keys(
     assert publisher._candle_repair_key_protected(key) is protected
 
 
-def test_break_queues_voided_windows_of_protected_symbols_only() -> None:
-    """A break voids every symbol's windows, but only protected ones are queued.
+@pytest.mark.asyncio
+async def test_roster_refresh_protects_windows_queued_before_the_strategy_started() -> None:
+    """A roster refresh reclassifies queued repairs, and an unchanged roster leaves the index alone.
 
-    Given: A break that voided an hour of a priority symbol and of a thin symbol.
-    When: The lost windows are handed over for recovery.
-    Then: Only the priority symbol's window is queued and tracked as voided.
+    Given: A voided window of a symbol no strategy reads yet, queued as unprotected.
+    When: The roster refresh finds a strategy reading that symbol, then finds it again.
+    Then: The window leaves the unprotected index, and the repeat refresh keeps the same index.
     """
     publisher, _send = _live_hour_publisher()
-    thin = _CandleRepairKey("FWOG-EUR", "1h", HOUR)
-    priority = _CandleRepairKey("BTC-EUR", "1h", HOUR)
-    publisher._recover_voided_candle_windows([thin, priority])
-    assert list(publisher._pending_candle_repairs) == [priority]
-    assert publisher._voided_candle_windows == {priority}
+    key = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
+    publisher._recover_voided_candle_windows([key])
+    assert key in publisher._unprotected_candle_repairs
+    read = AsyncMock(return_value={"market.kraken.ZZZ-USD.candles.1h"})
+    with patch("snapper.messaging.publishers.kraken.list_running_strategy_inputs", read):
+        await publisher._refresh_strategy_symbols()
+        index = publisher._unprotected_candle_repairs
+        await publisher._refresh_strategy_symbols()
+    assert key in publisher._pending_candle_repairs
+    assert key not in index
+    assert publisher._unprotected_candle_repairs is index
