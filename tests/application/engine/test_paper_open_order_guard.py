@@ -34,22 +34,43 @@ def _engine(age: float) -> TradingEngineService:
     return engine
 
 
+def _event(event_type: str, **changes: str | float | None) -> dict[str, str | float | None]:
+    """Describe a venue event of the order ``first`` with the given changes."""
+    return {
+        "event_type": event_type,
+        "client_order_id": "first",
+        "cum_fill_size": None,
+        "exchange": "paper",
+        "instrument": "BTC-EUR",
+        "wallet_public_id": WALLET,
+    } | changes
+
+
 def _repository(
     status: str | None = None,
     events: tuple[str, ...] = (),
-    exchange: str = "paper",
-    wallet: str = WALLET,
+    venue_id: str | None = None,
+    **changes: str | float | None,
 ) -> MagicMock:
     """Create a repository that knows the order's command status and venue events."""
-    scope = {"exchange": exchange, "wallet_public_id": wallet}
+    command = {"wallet_public_id": WALLET, "status": status, "exchange_order_id": venue_id}
     return MagicMock(
         get_order_lifecycle_events=AsyncMock(
-            return_value=[{"event_type": event_type, **scope} for event_type in events]
+            return_value=[_event(event_type, **changes) for event_type in events]
         ),
+        get_active_commands_for_exchange=AsyncMock(return_value=[]),
         get_active_create_command_by_client_order_id=AsyncMock(
-            return_value=None if status is None else {"status": status, **scope}
+            return_value=None if status is None else command
         ),
     )
+
+
+OTHER_WALLET_COMMAND = _repository("cancelled")
+OTHER_WALLET_COMMAND.get_active_create_command_by_client_order_id.return_value = {
+    "wallet_public_id": "other",
+    "status": "cancelled",
+    "exchange_order_id": None,
+}
 
 
 def _coordinator(repository: MagicMock) -> TraderCoordinator:
@@ -110,15 +131,33 @@ async def _send_target(coordinator: TraderCoordinator, engine: TradingEngineServ
         pytest.param(_repository("dispatched"), id="sent-without-an-answer"),
         pytest.param(_repository("dispatched", ("order_submit_unknown",)), id="unknown"),
         pytest.param(_repository(), id="no-command"),
-        pytest.param(_repository("cancelled", wallet="other"), id="command-of-another-wallet"),
+        pytest.param(OTHER_WALLET_COMMAND, id="command-of-another-wallet"),
         pytest.param(
-            _repository("dispatched", ("order_terminal",), wallet="other"),
+            _repository("dispatched", ("order_terminal",), wallet_public_id="other"),
             id="ended-in-another-wallet",
         ),
         pytest.param(
             _repository("dispatched", ("order_terminal",), exchange="kraken"),
             id="ended-at-another-venue",
         ),
+        pytest.param(
+            _repository("dispatched", ("order_terminal",), instrument="ETH-EUR"),
+            id="ended-on-another-instrument",
+        ),
+        pytest.param(
+            _repository("cancelled", ("order_terminal",), cum_fill_size=0.0001),
+            id="ended-with-a-fill",
+        ),
+        pytest.param(
+            _repository("cancelled", ("order_terminal", "order_accepted")),
+            id="accepted-after-its-end",
+        ),
+        pytest.param(
+            _repository("rejected", ("order_accepted", "order_rejected")),
+            id="rejected-after-its-acceptance",
+        ),
+        pytest.param(_repository("expired", ("order_submit_unknown",)), id="expired-but-unknown"),
+        pytest.param(_repository("failed", venue_id="venue-1"), id="failed-with-a-venue-id"),
     ],
 )
 async def test_unsettled_order_is_not_repeated(repository: MagicMock, age: float) -> None:
@@ -145,6 +184,10 @@ async def test_unsettled_order_is_not_repeated(repository: MagicMock, age: float
             _repository("accepted", ("order_accepted", "order_terminal")), id="cancelled-at-venue"
         ),
         pytest.param(_repository("rejected", ("order_rejected",)), id="rejected"),
+        pytest.param(
+            _repository("rejected", ("order_submit_unknown", "order_rejected")),
+            id="unknown-then-rejected",
+        ),
         pytest.param(_repository("cancelled"), id="cancelled-before-it-was-sent"),
         pytest.param(_repository("expired"), id="expired"),
         pytest.param(_repository("failed", ("order_breaker_open",)), id="failed"),
@@ -202,11 +245,11 @@ async def test_fill_during_the_read_releases_the_engine() -> None:
     engine = _engine(EXPIRED)
     repository = _repository()
 
-    async def _fill_arrives(_: list[str]) -> list[dict[str, str]]:
+    async def _fill_arrives(_: list[str]) -> list[dict[str, str | float | None]]:
         """Release the engine as a fill does, then answer with the older events."""
         engine.order_in_flight = False
         engine.pending_client_order_id = None
-        return [{"event_type": "order_accepted", "exchange": "paper", "wallet_public_id": WALLET}]
+        return [_event("order_accepted")]
 
     repository.get_order_lifecycle_events.side_effect = _fill_arrives
     send = await _send_target(_coordinator(repository), engine)
@@ -229,17 +272,79 @@ async def test_reads_concern_only_the_pending_order() -> None:
     )
 
 
-async def test_idle_engine_reads_nothing() -> None:
-    """Skip the reads when no order is in flight.
-
-    Given: An engine without a pending order,
-    When: A target arrives,
-    Then: The order is sent without any read of older orders.
-    """
-    repository = _repository()
+def _idle_engine() -> TradingEngineService:
+    """Create an engine that waits for no order."""
     engine = _engine(0.0)
     engine.order_in_flight = False
     engine.pending_client_order_id = None
+    engine._in_flight_since = None
+    return engine
+
+
+def _unfinished(engine: TradingEngineService, **changes: str) -> dict[str, str]:
+    """Describe an unfinished command of the engine with the given changes."""
+    return {
+        "client_order_id": "first",
+        "command_type": "create",
+        "shard_key": engine._shard_key,
+        "wallet_public_id": WALLET,
+    } | changes
+
+
+async def test_open_order_that_recovery_missed_is_recalled() -> None:
+    """Find an accepted order by its command when its row was never stored.
+
+    Given: A restarted engine that waits for nothing, and an unfinished command whose only
+        event is an acceptance,
+    When: A target arrives,
+    Then: No order is sent, the engine waits for the old order, and its fill would be routed
+        to this engine.
+    """
+    repository = _repository("accepted", ("order_accepted",))
+    engine = _idle_engine()
+    repository.get_active_commands_for_exchange.return_value = [_unfinished(engine)]
+    coordinator = _coordinator(repository)
+    send = await _send_target(coordinator, engine)
+    send.assert_not_awaited()
+    assert (engine.order_in_flight, engine.pending_client_order_id) == (True, "first")
+    assert coordinator._order_shard_keys == {"first": engine._shard_key}
+
+
+@pytest.mark.parametrize(
+    ("events", "changes"),
+    [
+        pytest.param((), {}, id="not-accepted"),
+        pytest.param(("order_accepted", "fill_observed"), {}, id="filled-and-recovered"),
+        pytest.param(("order_accepted", "order_terminal"), {}, id="ended"),
+        pytest.param(("order_accepted",), {"command_type": "cancel"}, id="cancel-command"),
+        pytest.param(("order_accepted",), {"shard_key": "paper.ETH-EUR.paper"}, id="other-shard"),
+        pytest.param(("order_accepted",), {"wallet_public_id": "other"}, id="other-wallet"),
+    ],
+)
+async def test_idle_engine_trades_when_none_of_its_orders_is_open(
+    events: tuple[str, ...], changes: dict[str, str]
+) -> None:
+    """Send the order when no unfinished command of the engine is open at the venue.
+
+    Given: An engine that waits for nothing, and an unfinished command that is not its own or
+        not simply open,
+    When: A target arrives,
+    Then: The order is sent.
+    """
+    repository = _repository("accepted", events)
+    engine = _idle_engine()
+    command = _unfinished(engine, **changes)
+    repository.get_active_commands_for_exchange.return_value = [command]
+
+    async def _events(client_order_ids: list[str]) -> list[dict[str, str | float | None]]:
+        """Answer for the orders that were asked for."""
+        return [
+            _event(event_type, client_order_id=client_order_id)
+            for client_order_id in client_order_ids
+            for event_type in events
+        ]
+
+    repository.get_order_lifecycle_events.side_effect = _events
     send = await _send_target(_coordinator(repository), engine)
     send.assert_awaited_once()
-    repository.get_order_lifecycle_events.assert_not_awaited()
+    assert engine.pending_client_order_id == "second"

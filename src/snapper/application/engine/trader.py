@@ -305,6 +305,14 @@ _UNFILLED_END_STATUSES: frozenset[str] = frozenset(
 )
 """Command statuses that end an order the venue never accepted."""
 
+_ORDER_COMMAND_TYPES: frozenset[str] = frozenset({"create", "submit"})
+"""Command types that send an order."""
+
+_SUBMIT_EVENTS: frozenset[str] = frozenset(
+    {"order_accepted", "order_rejected", "order_submit_unknown", "order_terminal"}
+)
+"""Venue events that show what a submit led to, the newest one last."""
+
 
 @dataclass(frozen=True)
 class CheckpointRecoveryContext:
@@ -7227,47 +7235,95 @@ class TraderCoordinator(RegisterableProcess):
             policy = await resolve_live_signal_policy(self.repository, signal)
         await self._execute_routed_signal(signal, context, policy)
 
+    @staticmethod
+    def _has_fill(events: list[VenueEventRow]) -> bool:
+        """Return whether any event of an order reports an executed quantity."""
+        return any(
+            event["event_type"] == "fill_observed" or (event["cum_fill_size"] or 0.0) > 0.0
+            for event in events
+        )
+
     async def _paper_order_ended_unfilled(
-        self, client_order_id: str, wallet_public_id: str
+        self, engine: TradingEngineService, client_order_id: str
     ) -> bool:
         """Return whether stored evidence proves that a paper order ended without a fill.
 
         A stored fill is no such proof: the engine still waits for this order, so it
         has not booked that fill, and its position is too small or too large until
-        recovery books it. A missing acceptance is none either, because storing it
-        can fail after the venue took the order. Without an acceptance the command
-        must therefore have been rejected, cancelled, expired or failed. Only the
-        paper venue and the engine's own wallet can prove the end of its order.
+        recovery books it. Otherwise the newest event about the submit decides: an end
+        at the venue, or a rejection of an order that was never accepted. Without such
+        an event the command must have been rejected, cancelled, expired or failed,
+        and must not carry an order ID of the venue.
+
+        Only the paper venue, the engine's instrument and its own wallet can prove the
+        end of its order.
 
         Args:
+            engine: The paper engine that waits for the order.
             client_order_id: The pending order's client id.
-            wallet_public_id: The engine's wallet, or an empty string for none.
 
         Returns:
             True when a new order cannot add to anything that this one bought or sold.
         """
         repository = cast(SQLAlchemyRepository, self.repository)
+        wallet_public_id = engine.wallet_public_id or ""
         events = await repository.get_order_lifecycle_events([client_order_id])
-        if any(event["event_type"] == "fill_observed" for event in events):
+        if self._has_fill(events):
             return False
-        scope = (ExchangeEnum.PAPER, wallet_public_id)
-        observed = {
+        scope = (ExchangeEnum.PAPER, engine.instrument, wallet_public_id)
+        submit = [
             event["event_type"]
             for event in events
-            if (event["exchange"], event["wallet_public_id"]) == scope
-        }
-        if "order_terminal" in observed:
-            return True
-        if "order_accepted" in observed:
-            return False
+            if (event["exchange"], event["instrument"], event["wallet_public_id"]) == scope
+            and event["event_type"] in _SUBMIT_EVENTS
+        ]
+        if submit:
+            return submit[-1] == "order_terminal" or (
+                submit[-1] == "order_rejected" and "order_accepted" not in submit
+            )
         command = await repository.get_active_create_command_by_client_order_id(
             client_order_id, ExchangeEnum.PAPER
         )
         return (
             command is not None
-            and command["wallet_public_id"] == wallet_public_id
+            and (command["wallet_public_id"] or "") == wallet_public_id
+            and command["exchange_order_id"] is None
             and command["status"] in _UNFILLED_END_STATUSES
         )
+
+    async def _recall_open_paper_order(self, engine: TradingEngineService) -> None:
+        """Give an idle paper engine back an accepted order that recovery missed.
+
+        Recovery after a restart finds open orders by their rows, and the paper venue
+        stores such a row on a best-effort basis. The command and the acceptance event
+        are stored apart from it. An unfinished command of this engine that was
+        accepted, but has neither a fill nor an end, is still open at the venue.
+        Recovery books stored fills, so a filled order needs no recall.
+
+        Args:
+            engine: A paper engine that waits for no order.
+        """
+        repository = cast(SQLAlchemyRepository, self.repository)
+        commands = await repository.get_active_commands_for_exchange(
+            ExchangeEnum.PAPER, datetime.now(UTC)
+        )
+        for command in commands:
+            if (
+                command["command_type"] not in _ORDER_COMMAND_TYPES
+                or command["shard_key"] != engine._shard_key
+                or (command["wallet_public_id"] or "") != (engine.wallet_public_id or "")
+            ):
+                continue
+            client_order_id = command["client_order_id"]
+            events = await repository.get_order_lifecycle_events([client_order_id])
+            accepted = any(event["event_type"] == "order_accepted" for event in events)
+            if not accepted or self._has_fill(events):
+                continue
+            if await self._paper_order_ended_unfilled(engine, client_order_id):
+                continue
+            self._mark_order_in_flight(engine, client_order_id)
+            engine.rearm_pending_intent(client_order_id)
+            return
 
     async def _hold_guard_of_unsettled_paper_order(self, engine: TradingEngineService) -> None:
         """Keep the in-flight guard of a paper order until it is known to be settled.
@@ -7288,10 +7344,12 @@ class TraderCoordinator(RegisterableProcess):
         Args:
             engine: The paper engine that is about to size a signal.
         """
+        if not engine.order_in_flight:
+            await self._recall_open_paper_order(engine)
         client_order_id = engine.pending_client_order_id
         if client_order_id is None:
             return
-        if await self._paper_order_ended_unfilled(client_order_id, engine.wallet_public_id or ""):
+        if await self._paper_order_ended_unfilled(engine, client_order_id):
             return
         if engine.pending_client_order_id != client_order_id:
             return
