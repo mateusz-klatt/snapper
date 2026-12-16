@@ -6,6 +6,7 @@ from datetime import datetime
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -33,6 +34,7 @@ from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import _LIVE_TRADING_UNAVAILABLE
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.schemas.data import ExecutionData
 
 
 class _DummyExecutor(ExchangeExecutorService[Any]):
@@ -1597,14 +1599,26 @@ class TestGhostAdoptionHardening:
         )
         ex.repository.get_fill_venue_events_for_order = AsyncMock(
             return_value=[
-                {"cum_fill_size": 0.4, "fee": 0.01, "exec_id": "e-1", "fee_asset": "EUR"},
-                {"cum_fill_size": 0.6, "fee": 0.02, "exec_id": "e-2", "fee_asset": "EUR"},
+                {
+                    "cum_fill_size": 0.4,
+                    "fill_size": 0.4,
+                    "fee": 0.01,
+                    "exec_id": "e-1",
+                    "fee_asset": "EUR",
+                },
+                {
+                    "cum_fill_size": 0.6,
+                    "fill_size": 0.2,
+                    "fee": 0.02,
+                    "exec_id": "e-2",
+                    "fee_asset": "EUR",
+                },
             ]
         )
         ex.repository.get_executions_for_order = AsyncMock(
             return_value=[
-                {"size": 0.4, "fee": 0.01, "fee_asset": "EUR"},
-                {"size": 0.2, "fee": 0.02, "fee_asset": "EUR"},
+                {"size": 0.4, "exec_id": "e-1", "fee": 0.01, "fee_asset": "EUR"},
+                {"size": 0.2, "exec_id": "e-2", "fee": 0.02, "fee_asset": "EUR"},
             ]
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())
@@ -1898,7 +1912,7 @@ class TestAdoptedOrderRowRepair:
             return_value=_make_cmd_row()
         )
         ex.repository.get_order_identity_for_client_order_id = AsyncMock(
-            return_value=(5, "ord-pub-9", "ex-1")
+            return_value=(5, "ord-pub-9", "ex-1", 0.0)
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())
         ex.exchange_client._log_order_to_db.assert_not_awaited()
@@ -2280,9 +2294,8 @@ class TestFeeWatermark:
             whose publish fails, then a second frame with a higher
             cumulative,
         When: both are booked,
-        Then: the second frame's PUBLISHED fee absorbs the unpublished
-            slice (anchored on last_published_fee), while its DURABLE
-            row fee carries only the durable delta.
+        Then: the first frame is retried before the second so each published
+            fee equals its durable delta and the cumulative anchors agree.
         """
         ex = _make_sweep_executor()
         pending = PendingOrderState(request=order_request_from_command(_make_cmd_row()))
@@ -2300,8 +2313,8 @@ class TestFeeWatermark:
         await ex._book_correlated_fill(
             self._execution(0.10, cum_qty=1.0), "ex-1", "cid-1", order, "kraken"
         )
-        published_fill = ex._publish_execution.await_args.args[1]
-        assert published_fill.fee == pytest.approx(0.10)
+        published = [cast(ExecutionData, c.args[1]) for c in ex._publish_execution.await_args_list]
+        assert [fill.fee for fill in published] == pytest.approx([0.05, 0.05])
         second_event = ex._record_venue_event.await_args.args[0]
         assert second_event["fee"] == pytest.approx(0.05)
         assert pending.last_published_fee == {"EUR": pytest.approx(0.10)}
