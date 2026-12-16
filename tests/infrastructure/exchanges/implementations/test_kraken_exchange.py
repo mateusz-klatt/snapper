@@ -11113,3 +11113,59 @@ def _stub_public_vpn_for_mocked_kraken_rest(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(kraken_rest_egress, "public_egress_pool", public_pool)
     monkeypatch.setattr(egress_pool, "public_egress_pool", public_pool)
+
+
+@pytest.mark.asyncio
+async def test_spot_trade_dark_recovery_forgets_the_symbols_trade_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dark trade stream's first minute after its re-subscribe is withheld again.
+
+    Given: A Kraken Spot client with a dark confirmed trade stream for XBT/USD,
+    When: The dark-subscription recovery pass claims it,
+    Then: The trade builder forgets BTC-USD's history before the re-subscribe.
+    """
+    client = _client()
+    client._ws_client = _DummyWs(asyncio.Queue())
+    forget = MagicMock()
+    monkeypatch.setattr(client._trade_built_candle_builder, "forget_symbol_history", forget)
+    tracker = SubscriptionHealthTracker(
+        data_stale_threshold_s=100.0,
+        dark_recovery_threshold_multiplier=3.0,
+        retry_subscribe_spacing_s=0.0,
+        dark_recovery_channels=frozenset({"trade"}),
+    )
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges._subscription_health.time.monotonic", lambda: 0.0
+    )
+    tracker.mark_confirmed("trade", "XBT/USD")
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges._subscription_health.time.monotonic", lambda: 400.0
+    )
+    monkeypatch.setattr(
+        "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+        lambda _symbol: "BTC-USD",
+    )
+    await client._recover_dark_subscriptions(tracker)
+    forget.assert_called_once_with("BTC-USD")
+
+
+def test_only_trade_claims_with_a_known_symbol_forget_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Other channels and unmappable symbols leave the trade builder alone.
+
+    Given: A Kraken Spot client,
+    When: An ohlc stream and an unmappable trade stream are claimed for dark recovery,
+    Then: No trade history is forgotten.
+    """
+    client = _client()
+    forget = MagicMock()
+    monkeypatch.setattr(client._trade_built_candle_builder, "forget_symbol_history", forget)
+    client._on_dark_recovery_claimed("ohlc:1m", "XBT/USD")
+    with patch(
+        "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+        side_effect=ValueError("unknown"),
+    ):
+        client._on_dark_recovery_claimed("trade", "NOPE/XYZ")
+    forget.assert_not_called()

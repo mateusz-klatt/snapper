@@ -11784,6 +11784,31 @@ async def test_derive_repaired_synthesized_candle_rebuilds_from_complete_1m() ->
 
 
 @pytest.mark.asyncio
+async def test_derive_repaired_synthesized_candle_needs_the_full_grid_in_grid_mode() -> None:
+    """In full-grid mode a repair needs every minute, as the live close does.
+
+    Given: An aggregator in active full-grid mode and stored minutes for a 5m window.
+    When: The repair derivation runs on two of five minutes, then on all five.
+    Then: The sparse read yields nothing and the full read rebuilds the bar.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    aggregator = CandleAggregator(["5m"])
+    aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+    pub._candle_aggregator = aggregator
+    rows = [
+        _persisted_candle_row(open_at=_candle_minute(10, minute), close=10.0 + minute)
+        for minute in range(5)
+    ]
+    key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=[rows[0], rows[3]]))
+    assert await pub._derive_repaired_synthesized_candle(key) is None
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=rows))
+    candle = await pub._derive_repaired_synthesized_candle(key)
+    assert candle is not None
+    assert candle.close == 14.0
+
+
+@pytest.mark.asyncio
 async def test_derive_repaired_synthesized_candle_skips_unsafe_sources() -> None:
     """Repair derivation skips missing, incomplete, or unusable source planes.
 

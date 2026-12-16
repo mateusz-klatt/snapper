@@ -5269,23 +5269,27 @@ def _minute_bar(begin: datetime) -> CandleUpdate:
     return CandleUpdate("BTC-EUR", 10.0, 12.0, 9.0, 11.0, 10.5, 7, 3.25, begin, 60)
 
 
-def test_kraken_does_not_queue_grid_voids_that_catchup_cannot_repair() -> None:
-    """A withheld window of a symbol outside the catchup is left missing, not queued.
+def test_kraken_queues_grid_voids_by_history_eligibility_not_priority() -> None:
+    """A withheld window is queued when its minutes can be fetched, priority or not.
 
-    Given: A full-grid aggregator whose 10:00 hour misses a minute for a thin pair.
-    When: The aggregator's repair signals are drained.
-    Then: Nothing is handed to voided-window recovery.
+    Given: A trade_built publisher and grid voids for an ordinary pair with
+        history and for a product without a REST history identity.
+    When: Voided-window recovery admits them.
+    Then: Only the pair with history reaches the repair schedule.
     """
     publisher, _send = _live_hour_publisher()
-    aggregator = CandleAggregator(["1h"], live_epoch=HOUR)
-    aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
-    publisher._candle_aggregator = aggregator
-    for minute in [*range(37), *range(38, 62)]:
-        aggregator.fold(replace(_minute_bar(HOUR + timedelta(minutes=minute)), symbol="FWOG-EUR"))
-    recover = MagicMock()
-    publisher._recover_voided_candle_windows = recover
-    publisher._drain_aggregator_repair_signals()
-    recover.assert_not_called()
+    schedule = MagicMock()
+    publisher._schedule_voided_candle_recoveries = schedule
+    keys = [
+        _CandleRepairKey("ADA-EUR", "1h", HOUR),
+        _CandleRepairKey("NOHIST-EUR", "1h", HOUR),
+    ]
+    with patch(
+        "snapper.messaging.publishers.kraken.has_kraken_candle_history_identity",
+        lambda symbol: symbol != "NOHIST-EUR",
+    ):
+        publisher._recover_voided_candle_windows(keys)
+    schedule.assert_called_once_with([keys[0]])
 
 
 def test_kraken_dark_resubscribe_without_a_reconnect_withholds_only_the_dark_windows(

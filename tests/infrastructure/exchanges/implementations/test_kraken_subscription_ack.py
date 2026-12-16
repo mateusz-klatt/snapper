@@ -705,3 +705,23 @@ def test_trade_live_since_reads_the_tracker() -> None:
     client._health_tracker.mark_confirmed("trade", "BTC/EUR")
     assert client.trade_live_since("BTC/EUR") is not None
     assert client.trade_live_since("ETH/EUR") is None
+
+
+def test_await_trade_replay_forgets_each_symbols_trade_history() -> None:
+    """A broken connection's streams get the trade builder's cold-start guard back.
+
+    Given: A Spot client whose trade builder is observed.
+    When: Two of its trade streams await the replay.
+    Then: The builder forgets both native symbols' histories.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    forget = MagicMock()
+    with (
+        patch.object(client._trade_built_candle_builder, "forget_symbol_history", forget),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.kraken_websocket_to_native",
+            lambda symbol: symbol.replace("/", "-"),
+        ),
+    ):
+        client.await_trade_replay(["BTC/EUR", "ETH/EUR"])
+    assert [call.args[0] for call in forget.call_args_list] == ["BTC-EUR", "ETH-EUR"]

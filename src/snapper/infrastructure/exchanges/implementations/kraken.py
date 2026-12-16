@@ -157,6 +157,7 @@ from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
 from snapper.infrastructure.symbols.functions import kraken_rest_to_native
+from snapper.infrastructure.symbols.functions import kraken_websocket_to_native
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 from snapper.infrastructure.symbols.functions import native_to_kraken_asset_class
 from snapper.infrastructure.symbols.functions import native_to_kraken_rest
@@ -3130,6 +3131,10 @@ class KrakenExchangeClient(ExchangeClientBase):
     def await_trade_replay(self, ws_symbols: list[str]) -> int:
         """Stop treating these trade streams as live until the replay re-confirms them.
 
+        The trade builder also forgets each symbol's history, so the first minute
+        that streams again is withheld rather than emitted without its earlier
+        trades.
+
         Args:
             ws_symbols: Wire-format symbols of the trade subscriptions that a
                 broken connection carried.
@@ -3137,7 +3142,31 @@ class KrakenExchangeClient(ExchangeClientBase):
         Returns:
             How many confirmed trade entries now await their replay.
         """
+        for ws_symbol in ws_symbols:
+            self._forget_trade_history(ws_symbol)
         return self._health_tracker.await_replay("trade", ws_symbols)
+
+    def _on_dark_recovery_claimed(self, channel: str, symbol: str) -> None:
+        """Withhold a dark trade stream's first minute after its re-subscribe.
+
+        Args:
+            channel: Tracker channel key of the claimed stream.
+            symbol: Wire-format symbol of the claimed stream.
+        """
+        if channel == "trade":
+            self._forget_trade_history(symbol)
+
+    def _forget_trade_history(self, ws_symbol: str) -> None:
+        """Reinstate the trade builder's cold-start guard for one interrupted stream.
+
+        Args:
+            ws_symbol: Wire-format symbol of the interrupted trade stream.
+        """
+        try:
+            native = kraken_websocket_to_native(ws_symbol)
+        except ValueError:
+            return
+        self._trade_built_candle_builder.forget_symbol_history(native)
 
     def _seed_ticker_health(self, ws_symbols: list[str]) -> int:
         """Seed ticker health entries for the subscribed universe.

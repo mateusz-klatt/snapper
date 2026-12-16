@@ -976,6 +976,37 @@ class CandleAggregator:
         elif self._grid_active():
             self._grid_voids.append((bucket.symbol, bucket.timeframe, bucket.interval_begin))
 
+    def _report_empty_window(
+        self, sym: str, tf: str, begin_ts: int, latest: bool, last_real: int | None
+    ) -> None:
+        """Report the newest empty window of a traded symbol in full-grid mode.
+
+        A window with no minute at all may still be repaired once the native
+        catchup stores its minutes, but only a window that has just ended can
+        be announced. Older empties after a stall, and the empties of a symbol
+        silent for longer than the forward-fill horizon, are not reported, so a
+        long dark stretch adds at most one repair per window as it ends and
+        stops adding them once the symbol is plainly gone.
+
+        Args:
+            sym: Symbol.
+            tf: Timeframe label.
+            begin_ts: Window open, epoch seconds.
+            latest: Whether this is the window that has just ended.
+            last_real: Open of the symbol's last published window, if any.
+        """
+        horizon = _FORWARD_FILL_MAX_WINDOWS * _TF_SECONDS[tf]
+        if latest and last_real is not None and begin_ts - last_real <= horizon:
+            self._grid_voids.append((sym, tf, datetime.fromtimestamp(begin_ts, UTC)))
+
+    def requires_full_grid(self) -> bool:
+        """Return whether full-grid mode is required and active right now.
+
+        Returns:
+            True while a window closes complete only on a full minute grid.
+        """
+        return self._grid_active()
+
     def pop_grid_voids(self) -> list[tuple[str, str, datetime]]:
         """Drain the live windows that closed without a full minute grid.
 
@@ -1140,8 +1171,10 @@ class CandleAggregator:
                 self._last_real_window[(sym, tf)] = w
             elif bucket is not None:
                 self._report_incomplete(bucket)
+            elif self._grid_active():
+                self._report_empty_window(sym, tf, w, current_begin_ts - w <= tf_seconds, last_real)
             elif (
-                not self._grid_active()
+                last_close is not None
                 and last_close is not None
                 and last_real is not None
                 and w - last_real <= horizon

@@ -1161,3 +1161,27 @@ class TestConflictDiagnostics:
                 complete=True,
             ),
         ]
+
+
+def test_forgetting_a_symbol_withholds_its_first_minute_again() -> None:
+    """An interrupted stream's first minute back is withheld like a cold start.
+
+    Given: A live builder that has emitted BTC-USD's second observed minute,
+    When: The symbol's history is forgotten and trades arrive in two later minutes,
+    Then: The first of those minutes is withheld and the second is emitted.
+    """
+    builder = TradeCandleBuilder()
+    base = datetime(2026, 12, 16, 11, 0, 30, tzinfo=UTC)
+    for minute in (0, 1, 2):
+        builder.update(_trade("BTC-USD", 100.0, 1.0, base + timedelta(minutes=minute)))
+    before = [
+        bar.interval_begin.minute for bar in builder.pop_completed(base + timedelta(minutes=3))
+    ]
+    builder.forget_symbol_history("BTC-USD")
+    for minute in (5, 6, 7):
+        builder.update(_trade("BTC-USD", 100.0, 1.0, base + timedelta(minutes=minute)))
+    after = [
+        bar.interval_begin.minute for bar in builder.pop_completed(base + timedelta(minutes=8))
+    ]
+    assert before == [1, 2]
+    assert after == [6, 7]

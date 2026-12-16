@@ -1444,7 +1444,11 @@ class TestFullGrid:
         aggregator = self._grid()
         closed: list[str] = []
         for minute in (20, 21, 22, 23, 25, 24, 26):
-            for label, bar in aggregator.fold(_candle("ETH-EUR", _at(10, minute))):
+            quiet = minute == 24
+            bar_in = _candle(
+                "ETH-EUR", _at(10, minute), volume=0.0 if quiet else 1.0, trades=0 if quiet else 1
+            )
+            for label, bar in aggregator.fold(bar_in):
                 closed.append(f"{label} {bar.interval_begin:%H:%M}")
         assert closed == ["5m 10:20"]
         assert aggregator.pop_grid_voids() == []
@@ -1490,4 +1494,27 @@ class TestFullGrid:
             f"{label} {bar.interval_begin:%H:%M}" for label, bar in aggregator.flush(_at(10, 35))
         ]
         assert closed == ["5m 10:15"]
-        assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]
+        assert aggregator.pop_grid_voids() == [
+            ("ETH-EUR", "5m", _at(10, 20)),
+            ("ETH-EUR", "5m", _at(10, 30)),
+        ]
+
+    def test_an_empty_window_is_reported_only_while_the_symbol_is_recent(self) -> None:
+        """Only the window that has just ended is reported, and not after the horizon.
+
+        Given: ETH-EUR published 10:15 and then fell silent,
+        When: The flush runs as each later window ends, and once far past the horizon,
+        Then: Each newly ended empty window is reported once, and none after the horizon.
+        """
+        aggregator = self._grid(forward_fill=True)
+        for minute in range(15, 20):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        aggregator.flush(_at(10, 20))
+        aggregator.flush(_at(10, 25))
+        aggregator.flush(_at(10, 30))
+        assert aggregator.pop_grid_voids() == [
+            ("ETH-EUR", "5m", _at(10, 20)),
+            ("ETH-EUR", "5m", _at(10, 25)),
+        ]
+        aggregator.flush(_at(10, 15) + timedelta(days=30))
+        assert aggregator.pop_grid_voids() == []

@@ -236,6 +236,21 @@ class TradeCandleBuilder:
         self._histories[symbol] = history
         return history
 
+    def forget_symbol_history(self, symbol: str) -> None:
+        """Reinstate the cold-start guard for a symbol whose stream was interrupted.
+
+        After a stream goes dark or its connection drops, the first minute in
+        which its trades arrive again may have lost the trades from before the
+        stream came back, exactly like the first minute a fresh builder sees.
+        Forgetting the symbol's history makes that minute, and any older one,
+        withheld again. Minutes already retained keep their state and are
+        still emitted.
+
+        Args:
+            symbol: Native symbol whose stream was interrupted.
+        """
+        self._histories.pop(symbol, None)
+
     def _refuse(self, symbol: str, minute_ts: int, reason: str, detail: str | None = None) -> None:
         """Count every refusal while bounding its warning history to the symbol cap.
 

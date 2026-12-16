@@ -1280,8 +1280,19 @@ Key properties:
     the whole minute. A window that misses a minute is not published; a live one
     is queued for the same full-grid repair from native history as a window lost
     to a feed break, and one rebuilt from the database after a restart goes
-    through the seeded-incomplete repair. An empty window is never forward-filled
-    in this mode. Without minute completion, and on Kraken futures, the older
+    through the seeded-incomplete repair. Either repair, like a late correction,
+    rebuilds the bar only from a stored grid that holds every minute of the
+    window. Only windows of a product whose minutes the REST history can supply
+    are queued. An empty window is never forward-filled in this mode; the empty
+    window that has just ended is queued for the same repair while the symbol
+    traded within the forward-fill horizon, and older or later empties are not.
+    The trade-built 1m plane holds the same line on its own side: when a stream
+    awaits its replay or is claimed for dark recovery, the trade builder forgets
+    the symbol's history, so the first minute that streams again, which may lack
+    earlier trades, is withheld exactly as after a cold start and left for the
+    native catchup to insert. A trade frame that carries the symbol counts as
+    evidence that the stream is live before it is parsed, so a row lost in
+    parsing is not detected by this rule. Without minute completion, and on Kraken futures, the older
     rule stays: a window that opened after the live epoch is trusted and a
     missing minute is read as a minute without trades. The cost is that after a
     restart or a break a symbol's first longer bars stay incomplete until it

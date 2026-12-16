@@ -3597,11 +3597,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _drain_aggregator_repair_signals(self) -> None:
         """Drain pure aggregator repair signals into publisher repair queues.
 
-        A live window withheld for lack of a full minute grid is queued for
-        repair only when its key is protected, which on Kraken means a symbol
-        the native catchup reconciles. Any other symbol never receives the
-        missing minutes, so its repair could only sit in the bounded queue and
-        crowd out repairs that can finish; its window stays missing instead.
+        A live window withheld for lack of a full minute grid goes to the same
+        voided-window recovery as a window lost to a feed break, which admits
+        only windows whose minutes the venue's history can supply.
         """
         self._record_late_candle_drops(self._pop_aggregator_late_drops())
         self._record_seeded_incomplete_window_repairs(
@@ -3610,9 +3608,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         aggregator = self._candle_aggregator
         voids = aggregator.pop_grid_voids() if isinstance(aggregator, CandleAggregator) else []
         keys = [_CandleRepairKey(symbol, timeframe, begin) for symbol, timeframe, begin in voids]
-        repairable = [key for key in keys if self._candle_repair_key_protected(key)]
-        if repairable:
-            self._recover_voided_candle_windows(repairable)
+        if keys:
+            self._recover_voided_candle_windows(keys)
 
     def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
         """Switch the aggregator to full-grid mode where the 1m plane states quiet minutes.
@@ -4673,6 +4670,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     ) -> bool:
         """Require exact full history inputs while preserving normal repair semantics.
 
+        In full-grid mode an ordinary repair, a seeded-incomplete one as much
+        as a late correction, also needs every minute of its window.
+
         Args:
             key: Repair whose pending policy selects exact historical evidence.
             rows: Complete committed source versions from the actual read.
@@ -4690,7 +4690,22 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 and observed == expected
                 and all(is_complete_historical_minute(row, datetime.now(UTC)) for row in rows)
             )
+        if self._candle_repair_requires_full_grid():
+            return observed == _window_minutes(key.window_begin, window_seconds(key.timeframe))
         return expected is None or observed.issuperset(expected)
+
+    def _candle_repair_requires_full_grid(self) -> bool:
+        """Return whether a repair must see every minute of its window, as the live path does.
+
+        Where the live aggregator closes a bar complete only on a full minute
+        grid, a repair from the durable plane must hold the same line, or it
+        would publish the very bar the live path withheld.
+
+        Returns:
+            Whether the live aggregator is in active full-grid mode.
+        """
+        aggregator = self._candle_aggregator
+        return isinstance(aggregator, CandleAggregator) and aggregator.requires_full_grid()
 
     async def _candle_writer_loop(self) -> None:
         """Drain :attr:`_candle_write_queue` and flush candles to the database.
