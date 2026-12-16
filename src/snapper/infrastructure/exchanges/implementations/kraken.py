@@ -3116,6 +3116,17 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"WebSocket tick subscription error: {e}")
             raise
 
+    def trade_live_since(self, ws_symbol: str) -> float | None:
+        """Return when a trade stream's current live stretch began, if it is live.
+
+        Args:
+            ws_symbol: Wire-format symbol.
+
+        Returns:
+            Wall-clock start of the live stretch, or None.
+        """
+        return self._health_tracker.live_since("trade", ws_symbol)
+
     def await_trade_replay(self, ws_symbols: list[str]) -> int:
         """Stop treating these trade streams as live until the replay re-confirms them.
 

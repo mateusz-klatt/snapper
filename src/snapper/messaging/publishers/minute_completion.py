@@ -135,19 +135,27 @@ class _LastClose:
     Attributes:
         minute_ts: UNIX start of the newest minute already accounted for, real
             or flat. It is the anti-double-emit floor.
+        real_minute_ts: UNIX start of the newest REAL bar, whose close this
+            carries. A flat bar is built only while that bar lies in the
+            stream's current live stretch, so a close from before a break is
+            never carried across it.
         close: Close carried from the last REAL bar; a flat bar copies it
             forward unchanged so a run of empty minutes is flat, not drifting.
     """
 
     minute_ts: int
     close: float
+    real_minute_ts: int
 
 
 def confirmed_trade_symbols(
     snapshot: Mapping[tuple[str, str], _SymbolEntry],
     to_native: Callable[[str], str],
-) -> set[str]:
-    """Return native symbols whose ``trade`` subscription is confirmed right now.
+) -> dict[str, int]:
+    """Return native symbols whose ``trade`` subscription is live, with the first minute it covers.
+
+    A stream that became live partway through a minute may have missed that
+    minute's earlier trades, so its evidence starts at the next whole minute.
 
     Reads the ``trade`` channel and never ``ticker``: a reconnect re-seeds the
     wildcard ticker universe as CONFIRMED while every per-symbol trade entry
@@ -160,22 +168,32 @@ def confirmed_trade_symbols(
         to_native: Wire-format to native-symbol converter for this venue.
 
     Returns:
-        Native symbols with a confirmed, non-quarantined trade subscription
-        that is not still awaiting its replay after a connection loss.
+        Native symbols with a live trade subscription, each mapped to the UNIX
+        start of the first whole minute after it became live.
     """
-    native: set[str] = set()
+    native: dict[str, int] = {}
     for (channel, wire_symbol), entry in snapshot.items():
         if channel != _TRADE_CHANNEL:
             continue
-        if entry.status != "confirmed" or entry.quarantined or not entry.ever_confirmed:
-            continue
-        if entry.awaiting_replay:
+        if not entry.is_live() or not entry.ever_confirmed or entry.live_since is None:
             continue
         try:
-            native.add(to_native(wire_symbol))
+            native[to_native(wire_symbol)] = live_from_minute(entry.live_since)
         except ValueError:
             continue
     return native
+
+
+def live_from_minute(live_since: float) -> int:
+    """Return the first whole minute covered by a stream that became live at ``live_since``.
+
+    Args:
+        live_since: Wall-clock UNIX time at which the stream became live.
+
+    Returns:
+        UNIX start of the minute after the one containing ``live_since``.
+    """
+    return (int(live_since) // _MINUTE_SECONDS + 1) * _MINUTE_SECONDS
 
 
 def build_flat_minute_bar(
@@ -236,7 +254,7 @@ class MinuteCompletionEmitter:
     def __init__(
         self,
         *,
-        roster: Callable[[], set[str]],
+        roster: Callable[[], Mapping[str, int]],
         enabled: Callable[[], bool],
         settle_seconds: float,
         resubscribe_settle_seconds: float = MINUTE_RESUBSCRIBE_SETTLE_S,
@@ -255,7 +273,8 @@ class MinuteCompletionEmitter:
 
         Args:
             roster: Callable returning the native symbols whose trade
-                subscription is confirmed right now. Re-read once per emitting
+                subscription is live right now, each mapped to the first whole
+                minute its current live stretch covers. Re-read once per emitting
                 sweep, never cached, so a symbol that drops out stops receiving
                 bars within one minute.
             enabled: Live kill switch, consulted on every sweep so the emitter
@@ -324,7 +343,9 @@ class MinuteCompletionEmitter:
         known = self._last_close.get(candle.symbol)
         if known is not None and known.minute_ts > minute:
             return
-        self._last_close[candle.symbol] = _LastClose(minute_ts=minute, close=candle.close)
+        self._last_close[candle.symbol] = _LastClose(
+            minute_ts=minute, close=candle.close, real_minute_ts=minute
+        )
 
     def mark_feed_break(self, now: float | None = None) -> None:
         """Bar every minute overlapping a detected reconnect or recovery.
@@ -573,7 +594,11 @@ class MinuteCompletionEmitter:
         interval_begin = datetime.fromtimestamp(minute, UTC)
         bars: list[CandleUpdate] = []
         for symbol, known in tuple(self._last_close.items()):
-            if symbol not in roster:
+            live_from = roster.get(symbol)
+            if live_from is None or minute < live_from:
+                self._bump(SKIP_UNCONFIRMED)
+                continue
+            if known.real_minute_ts < live_from - _MINUTE_SECONDS:
                 self._bump(SKIP_UNCONFIRMED)
                 continue
             if known.minute_ts >= minute:
@@ -582,7 +607,9 @@ class MinuteCompletionEmitter:
             bars.append(
                 build_flat_minute_bar(symbol, interval_begin, known.close, acquired_at=acquired_at)
             )
-            self._last_close[symbol] = _LastClose(minute_ts=minute, close=known.close)
+            self._last_close[symbol] = _LastClose(
+                minute_ts=minute, close=known.close, real_minute_ts=known.real_minute_ts
+            )
         self._bump(EMITTED, len(bars))
         return bars
 

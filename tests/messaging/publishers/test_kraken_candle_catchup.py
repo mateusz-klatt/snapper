@@ -5195,3 +5195,74 @@ def test_kraken_await_replay_without_a_client_is_a_no_op() -> None:
     publisher, _send = _live_hour_publisher()
     publisher._exchange_client = None
     publisher._await_subscription_replay([{"channel": "trade", "symbol": ["ETH/EUR"]}])
+
+
+@pytest.mark.parametrize(("source", "required"), [("trade_built", True), ("native", False)])
+def test_kraken_requires_a_full_grid_only_for_trade_built_spot(source: str, required: bool) -> None:
+    """Higher-timeframe bars need a full minute grid only where the 1m plane states quiet minutes.
+
+    Given: A publisher in trade-built or native candle mode.
+    When: Its aggregator is configured.
+    Then: Full-grid mode is required only in trade-built mode.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher.settings.spot_candle_source = source
+    aggregator = MagicMock(spec=["require_full_grid"])
+    publisher._configure_candle_grid(aggregator)
+    assert aggregator.require_full_grid.called is required
+
+
+def test_kraken_counts_a_minute_only_inside_the_live_stretch() -> None:
+    """A minute counts only from the first whole minute after the stream became live.
+
+    Given: ETH-EUR live since 10:20:45, an unknown pair and a missing client.
+    When: Minutes are checked.
+    Then: 10:20 does not count, 10:21 does, and the other cases never do.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._exchange_client = None
+    assert not publisher._trade_minute_is_live("ETH-EUR", int(HOUR.timestamp()))
+    client = MagicMock(spec=["trade_live_since"])
+    since = HOUR.replace(minute=20, second=45).timestamp()
+    client.trade_live_since.side_effect = lambda wire: since if wire == "ETH/EUR" else None
+    publisher._exchange_client = client
+    ten_twenty = int(HOUR.replace(minute=20).timestamp())
+    known = {"ETH-EUR": "ETH/EUR", "SOL-EUR": "SOL/EUR"}
+
+    def to_wire(symbol: str) -> str:
+        """Map the test's native symbols and reject any other."""
+        if symbol not in known:
+            raise ValueError(symbol)
+        return known[symbol]
+
+    with patch("snapper.messaging.publishers.kraken.native_to_kraken_websocket", to_wire):
+        assert not publisher._trade_minute_is_live("ETH-EUR", ten_twenty)
+        assert publisher._trade_minute_is_live("ETH-EUR", ten_twenty + 60)
+        assert not publisher._trade_minute_is_live("SOL-EUR", ten_twenty + 60)
+        assert not publisher._trade_minute_is_live("NOPE-EUR", ten_twenty + 60)
+
+
+def test_kraken_routes_grid_voids_to_voided_recovery() -> None:
+    """A live window that closed without a full grid is queued for repair.
+
+    Given: A full-grid aggregator whose 10:00 hour misses one minute.
+    When: The aggregator's repair signals are drained.
+    Then: The hour is handed to voided-window recovery.
+    """
+    publisher, _send = _live_hour_publisher()
+    aggregator = CandleAggregator(["1h"], live_epoch=HOUR)
+    aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+    publisher._candle_aggregator = aggregator
+    for minute in [*range(37), *range(38, 60)]:
+        aggregator.fold(_minute_bar(HOUR + timedelta(minutes=minute)))
+    aggregator.fold(_minute_bar(HOUR + timedelta(minutes=60)))
+    aggregator.fold(_minute_bar(HOUR + timedelta(minutes=61)))
+    recover = MagicMock()
+    publisher._recover_voided_candle_windows = recover
+    publisher._drain_aggregator_repair_signals()
+    recover.assert_called_once_with([_CandleRepairKey("BTC-EUR", "1h", HOUR)])
+
+
+def _minute_bar(begin: datetime) -> CandleUpdate:
+    """Build one complete BTC-EUR 1m bar starting at ``begin``."""
+    return CandleUpdate("BTC-EUR", 10.0, 12.0, 9.0, 11.0, 10.5, 7, 3.25, begin, 60)

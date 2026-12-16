@@ -1323,6 +1323,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             forward_fill=forward_fill,
             flush_grace_seconds=self._candle_flush_grace_seconds(),
         )
+        self._configure_candle_grid(self._candle_aggregator)
         await self._seed_aggregator_from_db(
             symbols_to_subscribe, supported_higher, datetime.now(UTC)
         )
@@ -2463,8 +2464,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return MINUTE_SWEEP_MARGIN_S
 
-    def _confirmed_trade_roster(self) -> set[str]:
-        """Native symbols whose ``trade`` subscription is confirmed right now.
+    def _confirmed_trade_roster(self) -> dict[str, int]:
+        """Native symbols whose ``trade`` subscription is live, with their first covered minute.
 
         The roster must describe what the LIVE connection actually holds, not
         what the symbol mapper currently knows: a symbol the connection never
@@ -2473,9 +2474,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         and therefore names nobody.
 
         Returns:
-            Confirmed native symbols; empty for publishers without a tracker.
+            Live native symbols mapped to the UNIX start of the first whole
+            minute their current live stretch covers; empty for publishers
+            without a tracker.
         """
-        return set()
+        return {}
 
     def _candle_flush_grace_seconds(self) -> float:
         """Wall-clock slack before a higher-TF window or held 1m bar is sealed.
@@ -3597,6 +3600,22 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._record_seeded_incomplete_window_repairs(
             self._pop_aggregator_seeded_incomplete_windows()
         )
+        aggregator = self._candle_aggregator
+        voids = aggregator.pop_grid_voids() if isinstance(aggregator, CandleAggregator) else []
+        if voids:
+            self._recover_voided_candle_windows(
+                [_CandleRepairKey(symbol, timeframe, begin) for symbol, timeframe, begin in voids]
+            )
+
+    def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
+        """Switch the aggregator to full-grid mode where the 1m plane states quiet minutes.
+
+        The base publisher's 1m plane does not, so its aggregator keeps the
+        trust-on-open rule.
+
+        Args:
+            aggregator: The freshly built aggregator.
+        """
 
     def _record_late_candle_drops(self, drops: list[LateCandleDrop]) -> None:
         """Remember late drops until a matching correction write commits.

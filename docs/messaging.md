@@ -1242,16 +1242,23 @@ Key properties:
       per-minute witness spans);
     - no detected reconnect, WS restart or liveness recovery may overlap the
       minute;
-    - the symbol's `trade` subscription must be confirmed and not quarantined
-      right now, read from the exchange client's subscription-health tracker
-      (never from the symbol mapper, which would name pairs the connection never
-      subscribed, and never from the `ticker` channel, which a reconnect re-seeds
-      as confirmed wholesale); and
-    - the symbol must have printed at least one real bar in THIS process. The
-      carried close is never seeded from the database: reconstructing a flat bar
-      after the fact cannot distinguish "nobody traded" from "we were not
-      listening", so a restarted publisher produces no flat bars for an instrument
-      until it trades again.
+    - the symbol's `trade` stream must be live, read from the exchange client's
+      subscription-health tracker (never from the symbol mapper, which would name
+      pairs the connection never subscribed, and never from the `ticker` channel,
+      which a reconnect re-seeds as confirmed wholesale). Live means confirmed,
+      not quarantined and not awaiting its replay: when a Spot connection drops,
+      the trade streams it carried stop counting as live until the new
+      connection's ACK or first frame for each of them, and a dark-recovery
+      claim ends a stream's live stretch too;
+    - the minute must start at or after the first whole minute of the stream's
+      current live stretch, because the minute in which it came back may have
+      missed earlier trades; and
+    - the symbol must have printed a real bar in its current live stretch (the
+      minute it came back counts). The carried close is never seeded from the
+      database or carried across a break: reconstructing a flat bar after the
+      fact cannot distinguish "nobody traded" from "we were not listening", so
+      after a restart or a break an instrument gets no flat bars until it trades
+      again.
     A minute that fails any gate is simply absent, and it is never retro-filled —
     the sweep considers only the single minute that has just settled. Refusals are
     counted per reason and surfaced on the feed heartbeat under
@@ -1265,6 +1272,22 @@ Key properties:
     flush grace past the sweep settle, so higher-TF bars publish about 20 s later
     and now include their final minute, which the default 5 s seal could drop as
     late.
+- **Full minute grid for Kraken spot higher timeframes** — in `trade_built`
+    mode, while minute completion is on, the 1m plane states every tradeless
+    minute of a live stream, so a synthesized 5m..1d window closes
+    `complete = true` only when every one of its minutes was counted: a real bar
+    or a flat bar from a minute in which the symbol's trade stream was live for
+    the whole minute. A window that misses a minute is not published; a live one
+    is queued for the same full-grid repair from native history as a window lost
+    to a feed break, and one rebuilt from the database after a restart goes
+    through the seeded-incomplete repair. An empty window is never forward-filled
+    in this mode. Without minute completion, and on Kraken futures, the older
+    rule stays: a window that opened after the live epoch is trusted and a
+    missing minute is read as a minute without trades. The cost is that after a
+    restart or a break a symbol's first longer bars stay incomplete until it
+    trades again or the repair has the full grid, so more bars are withheld than
+    before; the timing of a complete bar does not change, because the flush grace
+    already covers the settle of the last minute's flat bar.
 - **Completion that follows the consumer (Kraken spot, `trade_built`)** — the
     trade-built producer puts completion marks into the same FIFO queue as its
     bars. Before each minute group that advances its boundary, a mark certifies

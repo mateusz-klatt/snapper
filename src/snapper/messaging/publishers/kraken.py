@@ -85,6 +85,7 @@ from snapper.messaging.publishers.base import VenueFeedHealth
 from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
+from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
@@ -93,6 +94,7 @@ from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_w
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
+from snapper.messaging.publishers.minute_completion import live_from_minute
 from snapper.messaging.topics.builders import parse_market_topic
 
 apply_kraken_retry_after_honoring()
@@ -423,7 +425,42 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """
         return float(self.settings.trade_built_finalize_grace_seconds) + MINUTE_SWEEP_MARGIN_S
 
-    def _confirmed_trade_roster(self) -> set[str]:
+    def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
+        """Require a full minute grid for higher-timeframe bars built from Spot trades.
+
+        In ``trade_built`` mode the minute-completion emitter states every
+        tradeless minute of a live trade stream, so a window that misses a
+        minute was not observed whole. Futures keeps the trust-on-open rule:
+        it has no history repair for a window this would withhold.
+
+        Args:
+            aggregator: The freshly built aggregator.
+        """
+        if self.settings.spot_candle_source != "trade_built":
+            return
+        aggregator.require_full_grid(self._trade_minute_is_live, self._minute_completion_active)
+
+    def _trade_minute_is_live(self, symbol: str, minute_ts: int) -> bool:
+        """Return whether a symbol's trade stream was live for a whole minute.
+
+        Args:
+            symbol: Native Spot symbol.
+            minute_ts: UNIX start of the minute.
+
+        Returns:
+            True when the stream's current live stretch began before the minute.
+        """
+        client = self._exchange_client
+        if client is None:
+            return False
+        try:
+            wire = native_to_kraken_websocket(symbol)
+        except ValueError:
+            return False
+        since = client.trade_live_since(wire)
+        return since is not None and minute_ts >= live_from_minute(since)
+
+    def _confirmed_trade_roster(self) -> dict[str, int]:
         """Return Spot symbols whose ``trade`` subscription is confirmed now.
 
         Read from the exchange client's subscription-health tracker rather than
@@ -432,11 +469,12 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         on a channel nobody was listening to.
 
         Returns:
-            Confirmed native Spot symbols; empty before the client exists.
+            Live native Spot symbols mapped to the first whole minute their
+            current live stretch covers; empty before the client exists.
         """
         client = self._exchange_client
         if client is None:
-            return set()
+            return {}
         return confirmed_trade_symbols(
             client.subscription_health_snapshot(), kraken_websocket_to_native
         )

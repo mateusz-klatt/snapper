@@ -692,3 +692,16 @@ def test_await_trade_replay_flags_only_the_named_trade_streams() -> None:
     snapshot = client._health_tracker.snapshot()
     assert snapshot[("trade", "ETH/EUR")].awaiting_replay
     assert not snapshot[("trade", "BTC/EUR")].awaiting_replay
+
+
+def test_trade_live_since_reads_the_tracker() -> None:
+    """The client exposes a trade stream's live start from its tracker.
+
+    Given: A Spot client with BTC/EUR confirmed and ETH/EUR unknown.
+    When: Their live starts are read.
+    Then: BTC/EUR has one and ETH/EUR has none.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    assert client.trade_live_since("BTC/EUR") is not None
+    assert client.trade_live_since("ETH/EUR") is None

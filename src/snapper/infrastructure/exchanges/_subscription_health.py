@@ -123,6 +123,12 @@ class _SymbolEntry:
             neither enters the fast retry path nor starts an ACK timer while
             the reconnect replay is still on its way to it, but nothing may
             treat it as live in that time.
+        live_since: Wall-clock UNIX time at which the stream last became
+            live: its first ACK or data frame after a subscribe, a replay or
+            the start of the process. ``None`` while it is not live. Unlike
+            ``confirmed_at`` it is not moved by a repeated ACK of a stream that
+            is already live, so it marks where the current unbroken stretch of
+            evidence begins.
     """
 
     channel: str
@@ -142,6 +148,21 @@ class _SymbolEntry:
     ever_seen_data: bool = False
     ever_confirmed: bool = False
     awaiting_replay: bool = False
+    live_since: float | None = None
+
+    def is_live(self) -> bool:
+        """Return whether the stream counts as live right now.
+
+        Returns:
+            True for a confirmed, non-quarantined entry with a live start that
+            is not awaiting its replay.
+        """
+        return (
+            self.status == "confirmed"
+            and not self.quarantined
+            and not self.awaiting_replay
+            and self.live_since is not None
+        )
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -386,6 +407,22 @@ class SubscriptionHealthTracker:
             ever_confirmed=ever_confirmed,
         )
 
+    def live_since(self, channel: str, symbol: str) -> float | None:
+        """Return when a stream's current live stretch began, if it is live.
+
+        Args:
+            channel: Tracker channel key.
+            symbol: Wire-format symbol.
+
+        Returns:
+            The wall-clock start of its live stretch, or None when the stream
+            is unknown or not live.
+        """
+        entry = self._entries.get((channel, symbol))
+        if entry is None or not entry.is_live():
+            return None
+        return entry.live_since
+
     def await_replay(self, channel: str, symbols: Iterable[str]) -> int:
         """Stop treating a channel's confirmed subscriptions as live after a connection loss.
 
@@ -414,6 +451,7 @@ class SubscriptionHealthTracker:
             entry = self._entries.get((channel, symbol))
             if entry is not None and entry.status == "confirmed":
                 entry.awaiting_replay = True
+                entry.live_since = None
                 count += 1
         return count
 
@@ -465,11 +503,14 @@ class SubscriptionHealthTracker:
                 confirmed_at=now,
                 dark_recovery_enabled=dark_recovery_enabled,
                 ever_confirmed=True,
+                live_since=time.time(),
             )
             return
         if entry.quarantined:
             entry.ever_confirmed = True
             return
+        if not entry.is_live():
+            entry.live_since = time.time()
         entry.status = "confirmed"
         entry.confirmed_at = now
         entry.awaiting_replay = False
@@ -567,8 +608,11 @@ class SubscriptionHealthTracker:
                 last_seen_data_at=now,
                 ever_seen_data=True,
                 ever_confirmed=True,
+                live_since=time.time(),
             )
             return
+        if not entry.is_live():
+            entry.live_since = time.time()
         entry.last_seen_data_at = now
         entry.stale_logged = False
         entry.ever_confirmed = True
@@ -779,6 +823,7 @@ class SubscriptionHealthTracker:
             entry.next_attempt_at = None
             return False
         entry.status = "pending"
+        entry.live_since = None
         entry.requested_at = now
         entry.retry_count = 0
         entry.next_attempt_at = None

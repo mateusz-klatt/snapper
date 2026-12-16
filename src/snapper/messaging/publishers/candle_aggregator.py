@@ -27,6 +27,7 @@ flag, under the same persist policy as the native 1m path; the
 ``candle_query`` single-source read cutover remains a later slice.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -50,6 +51,15 @@ SUPPORTED_SYNTHESIS_TIMEFRAMES: frozenset[str] = frozenset(_TF_SECONDS)
 _WARNED_LATE_CAP: int = 4096
 
 _FORWARD_FILL_MAX_WINDOWS: int = 2000
+
+
+def _never() -> bool:
+    """Return False: full-grid mode is off until a venue requires it.
+
+    Returns:
+        Always False.
+    """
+    return False
 
 
 def _later(first: datetime | None, second: datetime | None) -> datetime | None:
@@ -271,6 +281,9 @@ class CandleAggregator:
         self._held_certifications: dict[tuple[str, str, int], datetime] = {}
         self._certified_through_ts: int | None = None
         self._last_close_author: dict[tuple[str, str], datetime | None] = {}
+        self._live_minute: Callable[[str, int], bool] | None = None
+        self._grid_active: Callable[[], bool] = _never
+        self._grid_voids: list[tuple[str, str, datetime]] = []
 
     @staticmethod
     def _floor(ts: datetime, tf_seconds: int) -> datetime:
@@ -526,6 +539,30 @@ class CandleAggregator:
             return None
         return self._floor(now, tf_seconds)
 
+    def require_full_grid(
+        self, live_minute: Callable[[str, int], bool], active: Callable[[], bool]
+    ) -> None:
+        """Switch to full-grid mode, for a venue whose 1m plane states every tradeless minute.
+
+        A live minute counts toward its windows only when ``live_minute`` says
+        the symbol's stream was live for the whole of it. A window then closes
+        ``complete`` only when every one of its minutes was counted, and any
+        other closed window is reported for repair instead
+        (:meth:`pop_grid_voids`). An empty window is never forward-filled,
+        because a live window always holds the plane's own flat minutes.
+        Without this the trust-on-open rule applies.
+
+        Args:
+            live_minute: Called with a symbol and a minute's UNIX start when a
+                live minute is folded; True when the symbol's stream was live
+                for that whole minute.
+            active: Whether the 1m plane is stating tradeless minutes right
+                now. While it is not, the trust-on-open rule applies again, so
+                switching minute completion off never suppresses quiet bars.
+        """
+        self._live_minute = live_minute
+        self._grid_active = active
+
     def set_live_epoch(self, epoch: datetime) -> None:
         """Set the live epoch to the moment live consumption actually begins.
 
@@ -723,12 +760,16 @@ class CandleAggregator:
             final_1m: The 1m candle whose minute can no longer change.
         """
         sym = final_1m.symbol
-        self._folded_minute[sym] = int(final_1m.interval_begin.timestamp())
+        minute_ts = int(final_1m.interval_begin.timestamp())
+        self._folded_minute[sym] = minute_ts
         self._watermark[sym] = final_1m.interval_begin
+        live = self._live_minute is None or self._live_minute(sym, minute_ts)
         for tf in self._tf_seconds:
-            self._fold_into_bucket(tf, final_1m, seeded=False)
+            self._fold_into_bucket(tf, final_1m, seeded=False, live=live)
 
-    def _fold_into_bucket(self, tf: str, candle: CandleUpdate, *, seeded: bool) -> None:
+    def _fold_into_bucket(
+        self, tf: str, candle: CandleUpdate, *, seeded: bool, live: bool = True
+    ) -> None:
         """Create or extend the ``(symbol, tf, window)`` bucket for a 1m candle.
 
         A newly-created bucket is ``complete`` only if its first folded minute is
@@ -750,6 +791,8 @@ class CandleAggregator:
             candle: A finalized 1m candle to fold into the bucket.
             seeded: Whether this fold comes from the restart seed (durable plane)
                 rather than the live stream.
+            live: Whether the symbol's stream was live for the whole minute. A
+                minute that was not is folded but never counted.
         """
         tf_seconds = self._tf_seconds[tf]
         begin = self._floor(candle.interval_begin, tf_seconds)
@@ -762,7 +805,8 @@ class CandleAggregator:
                 self._record_late(candle.symbol, int(candle.interval_begin.timestamp()))
                 return
         bucket = self._buckets.get(key)
-        counted_minutes = {candle.interval_begin} if candle.complete else set()
+        counts = candle.complete and live
+        counted_minutes = {candle.interval_begin} if counts else set()
         if bucket is None:
             certified_at, late_created = self._creation_certification(
                 key, tf_seconds, seeded=seeded
@@ -792,7 +836,7 @@ class CandleAggregator:
         bucket.acquired_at = _later(bucket.acquired_at, candle.acquired_at)
         if seeded:
             bucket.seeded = True
-        if candle.complete and candle.interval_begin not in bucket.counted_minutes:
+        if counts and candle.interval_begin not in bucket.counted_minutes:
             bucket.counted_minutes.add(candle.interval_begin)
             bucket.expected_minute_count += 1
         bucket.high = max(bucket.high, candle.high)
@@ -892,6 +936,55 @@ class CandleAggregator:
             return True
         return int(first_minute.timestamp()) == begin_ts
 
+    def _closes_complete(self, bucket: _HtfBucket) -> bool:
+        """Return whether a closed bucket may be published as a complete bar.
+
+        Args:
+            bucket: A bucket whose window has closed.
+
+        Returns:
+            Its open-time verdict, and in full-grid mode also whether every
+            minute of its window was counted.
+        """
+        if not bucket.complete:
+            return False
+        if not self._grid_active():
+            return True
+        return len(bucket.counted_minutes) * 60 == self._tf_seconds[bucket.timeframe]
+
+    def _report_incomplete(self, bucket: _HtfBucket) -> None:
+        """Hand a closed bucket that is not complete to the repair path that fits it.
+
+        A seeded bucket is reported with the minutes it holds, as before. In
+        full-grid mode a live one is reported too, so its window can be
+        repaired once the durable plane holds every minute; otherwise it is
+        dropped, which an open-time verdict has always done.
+
+        Args:
+            bucket: A closed bucket that will not be published.
+        """
+        if bucket.seeded:
+            self._seeded_incomplete_windows.append(
+                SeededIncompleteWindow(
+                    bucket.symbol,
+                    bucket.timeframe,
+                    bucket.interval_begin,
+                    bucket.expected_minute_count,
+                    frozenset(bucket.counted_minutes),
+                )
+            )
+        elif self._grid_active():
+            self._grid_voids.append((bucket.symbol, bucket.timeframe, bucket.interval_begin))
+
+    def pop_grid_voids(self) -> list[tuple[str, str, datetime]]:
+        """Drain the live windows that closed without a full minute grid.
+
+        Returns:
+            ``(symbol, timeframe, window_begin)`` of each such window, in close order.
+        """
+        voids, self._grid_voids = self._grid_voids, []
+        return voids
+
     def _emit_closed(self, sym: str) -> list[tuple[str, CandleUpdate]]:
         """Emit and remove every closed bucket for one symbol.
 
@@ -934,17 +1027,8 @@ class CandleAggregator:
             if frontier is not None and begin_ts <= frontier:
                 continue
             self._closed_window[fkey] = begin_ts
-            if not bucket.complete:
-                if bucket.seeded:
-                    self._seeded_incomplete_windows.append(
-                        SeededIncompleteWindow(
-                            bucket.symbol,
-                            bucket.timeframe,
-                            bucket.interval_begin,
-                            bucket.expected_minute_count,
-                            frozenset(bucket.counted_minutes),
-                        )
-                    )
+            if not self._closes_complete(bucket):
+                self._report_incomplete(bucket)
                 continue
             author = self._bucket_author(bucket)
             self._last_close[fkey] = bucket.close
@@ -1048,14 +1132,16 @@ class CandleAggregator:
         out: list[tuple[str, CandleUpdate]] = []
         while w < current_begin_ts:
             bucket = self._buckets.pop((sym, tf, w), None)
-            if bucket is not None and bucket.complete:
+            if bucket is not None and self._closes_complete(bucket):
                 last_author = self._bucket_author(bucket)
                 out.append((tf, self._to_candle_update(bucket, last_author)))
                 last_close = bucket.close
                 last_real = w
                 self._last_real_window[(sym, tf)] = w
+            elif bucket is not None:
+                self._report_incomplete(bucket)
             elif (
-                bucket is None
+                not self._grid_active()
                 and last_close is not None
                 and last_real is not None
                 and w - last_real <= horizon
