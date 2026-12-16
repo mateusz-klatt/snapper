@@ -346,24 +346,24 @@ async def test_operator_close_keeps_an_unusable_terminal_total(
 
 
 @pytest.mark.parametrize(
-    ("close", "pages"),
+    ("close", "pending_page", "pending_claim"),
     [
-        ({"venue": "terminal", "filled": None}, True),
-        ({"venue": "absent"}, True),
-        ({"venue": "terminal", "filled": "0"}, False),
-        ({"venue": "account_unreachable"}, False),
+        ({"venue": "terminal", "filled": None}, True, "0.2"),
+        ({"venue": "absent"}, True, "0.2"),
+        ({"venue": "terminal", "filled": "0"}, False, "0.2"),
+        ({"venue": "account_unreachable"}, False, "0"),
     ],
 )
-async def test_operator_close_without_a_total_preserves_an_unusable_report(
-    halt_repo: SQLAlchemyRepository, close: JsonObject, pages: bool
+async def test_operator_close_resolves_missing_quantity_after_confirmation(
+    halt_repo: SQLAlchemyRepository, close: JsonObject, pending_page: bool, pending_claim: str
 ) -> None:
-    """Keep the unresolved report page and claim despite confirmed ordinary releases.
+    """Keep an ordinary claim until two fresh account snapshots confirm the close.
 
     Given: A terminal report without a total, an operator close before the scan,
-        and two later account observations confirming an ordinary release.
-    When: The scan checks contradictions and the admission gate counts claims.
-    Then: The report still blocks capacity unless a total is supplied or the
-        operator explicitly overrides the claim for an unreachable account.
+        and one later account observation.
+    When: The scan checks the report before and after the second agreeing observation.
+    Then: An incomplete report stays pageable until confirmation unless another report
+        states the total. The account-unreachable override releases the claim immediately.
     """
     await _reserve(
         halt_repo,
@@ -371,14 +371,68 @@ async def test_operator_close_without_a_total_preserves_an_unusable_report(
         _sell(HALT_MARKET, "0.2"),
         _Facts((("unusable_report", None), ("closed", {"basis": "operator", **close}))),
     )
-    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1))
+    await _observe(halt_repo, "1", age=timedelta(minutes=2))
     async with halt_repo.session() as session:
         orders = await contradicted_orders(session)
-    if pages:
+    if pending_page:
         assert [order.client_order_id for order in orders] == ["unstated"]
         assert orders[0].reported.is_nan()
     else:
         assert orders == []
+    assert await _claim(halt_repo) == Decimal(pending_claim)
+    await _observe(halt_repo, "1", age=timedelta(minutes=1))
+    async with halt_repo.session() as session:
+        assert await contradicted_orders(session) == []
+    assert await _claim(halt_repo) == 0
+
+
+@pytest.mark.parametrize(
+    ("fill", "finals", "started", "pages"),
+    [
+        (0.1, (), True, False),
+        (0.1, (0.1,), True, False),
+        (0.1, (0.1, 0.2), True, True),
+        (0.1, (0.3,), True, True),
+        (0.3, (), True, True),
+        (-0.1, (), False, True),
+        (0.1, (), False, False),
+    ],
+)
+async def test_confirmed_release_preserves_independent_fill_contradictions(
+    halt_repo: SQLAlchemyRepository,
+    fill: float,
+    finals: tuple[float, ...],
+    started: bool,
+    pages: bool,
+) -> None:
+    """Keep contradictions in the durable fills after clearing incomplete reports.
+
+    Given: A release with an unstated terminal quantity and actual fill or final event rows.
+    When: Two subsequent account observations confirm the operator close.
+    Then: Consistent execution releases the claim. Conflicting finals, an amount beyond the
+        send, or an invalid fill keeps the full claim and remains visible to the pager.
+    """
+    await _reserve(
+        halt_repo,
+        "unstated",
+        _sell(HALT_MARKET, "0.2"),
+        _Facts(
+            (("unusable_report", None), ("closed", {"basis": "operator", "venue": "absent"})),
+            started=started,
+        ),
+    )
+    await add_rows(
+        halt_repo,
+        halt_event("unstated", side="sell", size=fill),
+        *(
+            halt_event("unstated", side="sell", event_type="order_terminal", total=amount)
+            for amount in finals
+        ),
+    )
+    await _observe(halt_repo, "1", "1", age=timedelta(minutes=1))
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    assert [order.client_order_id for order in orders] == (["unstated"] if pages else [])
     assert await _claim(halt_repo) == (Decimal("0.2") if pages else Decimal(0))
 
 

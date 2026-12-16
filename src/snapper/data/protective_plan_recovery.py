@@ -31,6 +31,7 @@ from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventInsertRow
+from snapper.data.repository_types import VenueEventRow
 
 PROTECTIVE_PLAN_TYPES = frozenset({"bracket", "trailing_stop"})
 PROTECTIVE_DISPATCH_EXPIRED = "protective_dispatch_expired"
@@ -141,13 +142,39 @@ def _can_attach_child(plan: ExecutionPlan, client_id: str) -> bool:
 async def load_protective_retry_source(
     repository: Repository, plan: ExecutionPlanRow, client_id: str
 ) -> TradeCommandRow | None:
-    """Find the retryable terminal of the current fired child before taking locks."""
+    """Find the retryable terminal of the current fired child before taking locks.
+
+    Args:
+        repository: Repository for the current child command.
+        plan: Parent execution plan.
+        client_id: Client order ID of the possible retry source.
+
+    Returns:
+        The matching command when its durable state permits an evidence check.
+    """
     if not _is_live_protective_plan(plan) or not _is_current_child(plan, client_id):
         return None
     command = await repository.get_active_create_command_by_client_order_id(
         client_id, plan["exchange"]
     )
-    return command if command is not None and _matches_refused_child(plan, command) else None
+    return command if command is not None and is_protective_retry_source(plan, command) else None
+
+
+def is_protective_retry_source(plan: ExecutionPlanRow, command: TradeCommandRow) -> bool:
+    """Match the current retryable child of a fired live Kraken protective plan.
+
+    Args:
+        plan: Parent execution plan.
+        command: Active create or submit command for the child.
+
+    Returns:
+        Whether the plan and command qualify for a separate no-send evidence check.
+    """
+    return (
+        _is_live_protective_plan(plan)
+        and _is_current_child(plan, command["client_order_id"])
+        and _matches_refused_child(plan, command)
+    )
 
 
 def _is_live_protective_plan(plan: ExecutionPlanRow) -> bool:
@@ -192,6 +219,7 @@ def _matches_unacknowledged_child(plan: ExecutionPlanRow, command: TradeCommandR
         plan["public_id"],
         plan["wallet_public_id"],
         plan["shard_key"],
+        plan["exchange"],
         plan["plan_type"],
         plan["mode"],
         plan["params"].get("native_instrument"),
@@ -200,6 +228,7 @@ def _matches_unacknowledged_child(plan: ExecutionPlanRow, command: TradeCommandR
         command.get("plan_public_id"),
         command["wallet_public_id"],
         command["shard_key"],
+        command["exchange"],
         command["strategy_id"],
         command["mode"],
         command["instrument"],
@@ -392,11 +421,7 @@ async def _lock_unplaced_protective_child(
     if command is None or command["public_id"] != previous["public_id"] or locked is None:
         return None
     plan = repository._plan_row_to_dict(locked)
-    if not (
-        _is_live_protective_plan(plan)
-        and _is_current_child(plan, client_id)
-        and _matches_refused_child(plan, command)
-    ):
+    if not is_protective_retry_source(plan, command):
         return None
     store = LiveWalletStore(session, plan["wallet_public_id"])
     return locked if await _prove_unplaced_child(reader, store, command) else None
@@ -410,12 +435,29 @@ async def _prove_unplaced_child(
     if await store.has_send_claim(client_id) or await store.has_venue_order(client_id):
         return False
     events = await reader.get_order_lifecycle_events([client_id])
+    if not has_protective_retry_evidence(command, events):
+        return False
     if _expired_in_outbox(command):
         return (
-            not events
-            and await store.session.get(LiveWalletReservation, (store.wallet_id, client_id))
-            is not None
+            await store.session.get(LiveWalletReservation, (store.wallet_id, client_id)) is not None
         )
+    return True
+
+
+def has_protective_retry_evidence(
+    command: TradeCommandRow, events: Sequence[VenueEventRow]
+) -> bool:
+    """Check that the lifecycle matches a local expiry or exact pre-venue refusal.
+
+    Args:
+        command: Retryable command or retired child of a cancel-requested plan.
+        events: The complete lifecycle history for that command's client order ID.
+
+    Returns:
+        True when the local terminal has no conflicting lifecycle evidence.
+    """
+    if _expired_in_outbox(command):
+        return not events
     return bool(events) and all(
         event["event_type"] == "order_interlock_blocked"
         and event["exchange"] == command["exchange"]

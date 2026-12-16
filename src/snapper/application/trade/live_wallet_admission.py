@@ -259,12 +259,12 @@ async def claim_wallet_send(
         The deadline Kraken must enforce on this order.
     """
     client_id, terms = request.client_id, request.terms
+    if terms.reduce_only:
+        await _require_current_protective_replacement(store, client_id)
     reservations = await store.reservations()
     reservation = reservations.pop(client_id, None)
     if reservation is None or not reservation.terms.covers(terms):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
-    if terms.reduce_only:
-        await _require_current_protective_replacement(store, client_id)
     episode = await require_fenced_live_halt_admission(store.session, _halt_order(store, request))
     claims = await _reservation_claims(store, reservations, client_id)
     _require_covered_exit(terms, snapshot.evidence, claims, latched=episode is not None)

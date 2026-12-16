@@ -44,6 +44,7 @@ from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.data import repository as repo_module
@@ -83,6 +84,7 @@ from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import CandleWindowQuery
 from snapper.data.repository_types import ExecutionInsertRow
 from snapper.data.repository_types import ExecutionPlanInsertRow
+from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import FundingRateInsertRow
 from snapper.data.repository_types import MarketSnapshotRow
 from snapper.data.repository_types import OrderInsertRow
@@ -8918,6 +8920,63 @@ def _claim_cancel_plan_payload(now: datetime, status: str = "active") -> Executi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expected_child", "cancelled"),
+    [("obsolete", False), ("replacement", True), ("replacement", False)],
+)
+async def test_guarded_plan_status_requires_current_nonterminal_child(
+    tmp_path: Path, expected_child: str, cancelled: bool
+) -> None:
+    """Apply a protective order-status event to its current parent only.
+
+    Given a replacement or cancellation committed after the event's timestamp,
+    When the callback attempts a child-guarded plan status update,
+    Then only the current child of a nonterminal plan can advance that revision.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'guarded-plan.db'}")
+    await repo.create_all()
+    replacement_at = datetime.now(UTC)
+    event_at = replacement_at - timedelta(seconds=1)
+    payload = _claim_cancel_plan_payload(event_at - timedelta(seconds=1))
+    payload["plan_type"] = "bracket"
+    payload["params"] = {"child_client_order_id": "obsolete"}
+    _, plan_id = await repo.insert_execution_plan(payload)
+    await repo.revise_execution_plan_params(
+        plan_id,
+        {"child_client_order_id": None, "child_client_order_ids": ["replacement"]},
+        replacement_at,
+        "replace",
+        2,
+    )
+    if cancelled:
+        assert await repo.update_execution_plan_status(
+            plan_id, "cancelled", replacement_at, "cancel", 3
+        )
+
+    updated = await repo.update_execution_plan_status(
+        plan_id,
+        "failed",
+        event_at,
+        "status-event",
+        4,
+        expected_child_client_order_id=expected_child,
+    )
+
+    current_plan = await repo.get_execution_plan(plan_id, as_of=None)
+    assert current_plan is not None
+    assert current_plan["timestamp"] >= replacement_at
+    if cancelled:
+        assert updated is None
+        assert current_plan["status"] == "cancelled"
+    elif expected_child == "obsolete":
+        assert updated is None
+        assert current_plan["status"] == "active"
+    else:
+        assert updated is not None
+        assert current_plan["status"] == "failed"
+
+
+@pytest.mark.asyncio
 async def test_claim_execution_plan_cancel_claims_when_actionable(tmp_path: Path) -> None:
     """Given an active plan, When claiming, Then outcome=claimed + key persisted."""
     db_path = tmp_path / "claim_cancel.db"
@@ -8942,7 +9001,8 @@ async def test_claim_execution_plan_cancel_claims_when_actionable(tmp_path: Path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "send_evidence", ["unsent", "started", "unreserved", "unlinked", "initial", "venue_id"]
+    "send_evidence",
+    ["unsent", "closed", "failed", "started", "unreserved", "unlinked", "initial", "venue_id"],
 )
 async def test_protective_cancel_claim_reads_current_replacement(
     tmp_path: Path, send_evidence: str
@@ -8951,7 +9011,7 @@ async def test_protective_cancel_claim_reads_current_replacement(
 
     Given a replacement revision newer than the caller's cancel timestamp,
     When the cancel transaction claims the plan and checks durable evidence,
-    Then only the proven unsent replacement becomes locally cancelled.
+    Then only the proven unsent replacement releases its reservation and cannot dispatch.
     """
     db_path = tmp_path / "protective_cancel.db"
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
@@ -8974,7 +9034,7 @@ async def test_protective_cancel_claim_reads_current_replacement(
         session_id="s2",
         sequence_id=2,
     )
-    await repo.insert_trade_command(
+    _, replacement_id = await repo.insert_trade_command(
         {
             "command_type": "create",
             "shard_key": "kraken:BTC-USD:live",
@@ -8988,7 +9048,7 @@ async def test_protective_cancel_claim_reads_current_replacement(
             "order_type": "market",
             "quantity": 1,
             "reduce_only": True,
-            "status": "dispatched",
+            "status": "failed" if send_evidence == "failed" else "dispatched",
             "created_at": replacement_at,
             "session_id": "s2",
             "sequence_id": 2,
@@ -9008,14 +9068,15 @@ async def test_protective_cancel_claim_reads_current_replacement(
                     wallet_id=_TEST_WALLET_A, client_id="replacement", intent={}, upper_eur="1"
                 )
             )
-        if send_evidence == "started":
+        if send_evidence in ("started", "closed"):
             await session.flush()
             session.add(
                 LiveWalletReservationFact(
                     wallet_id=_TEST_WALLET_A,
                     client_id="replacement",
-                    fact="started",
+                    fact=send_evidence,
                     recorded_at=replacement_at,
+                    detail={"basis": "never_sent"} if send_evidence == "closed" else None,
                 )
             )
         await session.commit()
@@ -9030,7 +9091,7 @@ async def test_protective_cancel_claim_reads_current_replacement(
     )
 
     assert claimed["outcome"] == "claimed"
-    unsent = send_evidence == "unsent"
+    unsent = send_evidence in ("unsent", "closed", "failed")
     assert claimed["protective_child_unsent"] is unsent
     current_plan = claimed["plan"]
     assert current_plan is not None
@@ -9040,6 +9101,58 @@ async def test_protective_cancel_claim_reads_current_replacement(
     assert current_plan["status"] == expected_status
     assert current_plan["completed_at"] == (current_plan["timestamp"] if unsent else None)
     assert await repo.get_execution_plan(plan_id, as_of=current_plan["timestamp"]) == current_plan
+    await _assert_protective_cancel_command(repo, current_plan, replacement_id, send_evidence)
+
+
+async def _assert_protective_cancel_command(
+    repo: SQLAlchemyRepository, plan: ExecutionPlanRow, replacement_id: str, send_evidence: str
+) -> None:
+    """Check the replacement outcome without running an executor or reconciler.
+
+    Args:
+        repo: Repository backed by this test's pristine database clone.
+        plan: Plan revision returned by the cancellation transaction.
+        replacement_id: Durable identity of the replacement command.
+        send_evidence: Evidence present before the cancellation raced the send.
+    """
+    bus_time = plan["timestamp"]
+    command = await repo.get_trade_command_by_public_id(replacement_id, as_of=bus_time)
+    assert command is not None
+    events = await repo.get_order_lifecycle_events(["replacement"])
+    async with repo.session() as session:
+        key = (_TEST_WALLET_A, "replacement")
+        closed = await session.get(LiveWalletReservationFact, (*key, "closed"))
+        started = await session.get(LiveWalletReservationFact, (*key, "started"))
+        assert (started is not None) == (send_evidence == "started")
+    if plan["status"] != "cancelled":
+        assert command["status"] == "dispatched"
+        assert closed is None
+        assert not events
+        return
+    assert closed is not None
+    assert closed.detail == {"basis": "never_sent"}
+    assert command["status"] == "failed"
+    if send_evidence == "failed":
+        assert command["terminal_at"] is None
+        assert not events
+        return
+    assert command["last_error"] == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+    assert command["terminal_at"] == bus_time
+    historical = await repo.get_trade_command_by_public_id(
+        replacement_id, as_of=bus_time - timedelta(microseconds=1)
+    )
+    assert historical is not None and historical["status"] == "dispatched"
+    assert len(events) == 1
+    assert events[0]["command_public_id"] == replacement_id
+    assert events[0]["event_type"] == "order_interlock_blocked"
+    assert events[0]["error"] == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+
+    replay = await repo.claim_execution_plan_cancel(
+        plan["public_id"], "cancel-key", bus_time, "s3", 4, bus_time
+    )
+    assert replay["outcome"] == "replay"
+    assert replay["plan"] == plan
+    assert await repo.get_order_lifecycle_events(["replacement"]) == events
 
 
 @pytest.mark.parametrize(

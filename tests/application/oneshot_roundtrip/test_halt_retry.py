@@ -202,24 +202,18 @@ async def _cancel_sibling(repo: SQLAlchemyRepository, client_id: str) -> None:
         await session.commit()
 
 
-@pytest.mark.parametrize(
-    ("side", "expected_phase", "expected_reason"),
-    [
-        ("buy", "done", LIVE_HALT_STATE_UNAVAILABLE),
-        ("sell", "buy_filled", None),
-    ],
-)
-async def test_oneshot_latch_timeout_recovers_the_exact_claim_after_connection_loss(
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("read_error", [TimeoutError, OSError], ids=["timeout", "transport"])
+async def test_oneshot_latch_read_recovers_the_exact_claim_after_connection_loss(
     repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
     side: str,
-    expected_phase: str,
-    expected_reason: str | None,
+    read_error: type[OSError],
 ) -> None:
     """Record the halt refusal after an interrupted read invalidates its transaction.
 
     Given: The one-shot journal owns a buy or sell signal with no command for that leg.
-    When: The latch read times out after invalidating the borrowed SQLite connection.
+    When: The latch read fails after invalidating the borrowed SQLite connection.
     Then: The buy records the exact incident and the sell can claim a fresh signal.
     """
     now = NOW + timedelta(seconds=6)
@@ -240,10 +234,10 @@ async def test_oneshot_latch_timeout_recovers_the_exact_claim_after_connection_l
     )
 
     async def interrupted_read(session: AsyncSession) -> None:
-        """Invalidate an in-flight database transaction before returning a timeout."""
+        """Invalidate an in-flight database transaction before surfacing a read failure."""
         connection = await session.connection()
         await connection.invalidate()
-        raise TimeoutError("interrupted latch read")
+        raise read_error("interrupted latch read")
 
     read = AsyncMock(side_effect=interrupted_read)
     with monkeypatch.context() as fault:
@@ -254,8 +248,8 @@ async def test_oneshot_latch_timeout_recovers_the_exact_claim_after_connection_l
     assert result.handled and result.command_public_id is None
     row = await journal(repo)
     assert row is not None
-    assert row.phase == expected_phase
-    assert row.incident_reason == expected_reason
+    assert row.phase == ("buy_filled" if selling else "done")
+    assert row.incident_reason == (None if selling else LIVE_HALT_STATE_UNAVAILABLE)
     assert row.outcome == (None if selling else "incident")
     assert row.sell_signal_public_id is None
     assert row.sell_command_public_id is None

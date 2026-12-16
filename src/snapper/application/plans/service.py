@@ -62,6 +62,7 @@ from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import HealthStatusEnum
@@ -584,11 +585,6 @@ class PlanExecutorService(RegisterableProcess):
         if not isinstance(self.repository, SQLAlchemyRepository):
             return False
         try:
-            children = self._extract_child_ids(row["params"])
-            if len(children) == 1 and await load_protective_retry_source(
-                self.repository, row, children[0]
-            ):
-                return False
             decision = await inspect_plan_settlement(self.repository, row)
         except Exception as exc:
             logger.error(
@@ -2182,8 +2178,17 @@ class PlanExecutorService(RegisterableProcess):
         ) and await load_protective_retry_source(self.repository, plan, order.client_order_id):
             return
         now = datetime.now(UTC)
+        guarded_child = (
+            order.client_order_id
+            if self._is_protective_plan(plan)
+            and plan["exchange"] == ExchangeEnum.KRAKEN
+            and plan["mode"] == ExecutionModeEnum.LIVE
+            and plan["status"]
+            in (ExecutionPlanStatusEnum.ACTIVE, ExecutionPlanStatusEnum.CANCEL_REQUESTED)
+            else None
+        )
         try:
-            await self.repository.update_execution_plan_status(
+            transitioned = await self.repository.update_execution_plan_status(
                 public_id=plan_public_id,
                 new_status=new_status,
                 bus_time=now,
@@ -2192,7 +2197,11 @@ class PlanExecutorService(RegisterableProcess):
                 last_error=last_error,
                 completed_at=now,
                 last_evaluated_at=now,
+                expected_child_client_order_id=guarded_child,
             )
+            if guarded_child is not None and transitioned is None:
+                await self._refresh_dispatch_state(plan_public_id)
+                return
         except Exception as exc:
             logger.error(
                 "PlanExecutorService: failed to transition plan {} to {}: {}",

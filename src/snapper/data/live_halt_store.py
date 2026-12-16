@@ -464,12 +464,21 @@ async def wallet_reservation_claims(
 
     Re-evaluate the evidence on every read so a fill that arrived during or
     after a close restores the claim without rewriting the append-only ledger.
+
+    Args:
+        session: Caller-owned session.
+        wallet_id: Wallet whose claims are being checked.
+
+    Returns:
+        Contradictory claims by client ID and other unconfirmed releases.
     """
-    conflicts = await contradicted_orders(session, wallet_id=wallet_id)
+    releases = await operator_releases(session, wallet_id)
+    conflicts = await _contradicted_orders(
+        session, wallet_id, {wallet_id: _confirmed_release_ids(releases)}
+    )
     reservations = await LiveWalletStore(session, wallet_id).reservations_by_client(
         [order.client_order_id for order in conflicts]
     )
-    releases = await operator_releases(session, wallet_id)
     return (
         {client_id: replace(item, settled=False) for client_id, item in reservations.items()},
         [
@@ -508,29 +517,84 @@ async def contradicted_orders(
 
     The pager reads every wallet. Both paging and admission honor explicit
     account-lost overrides.
+
+    Args:
+        session: Caller-owned session.
+        wallet_id: Wallet to scan, or None to scan every wallet.
+
+    Returns:
+        One contradiction per affected wallet and client order.
     """
+    return await _contradicted_orders(session, wallet_id, {})
+
+
+async def _contradicted_orders(
+    session: AsyncSession, wallet_id: str | None, confirmed_releases: dict[str, set[str]]
+) -> list[ContradictedOrder]:
+    """Scan contradictions and resolve incomplete reports using wallet confirmations."""
     rows = await _terminal_reports(session, wallet_id)
     clients_by_wallet: dict[str, set[str]] = defaultdict(set)
-    for fact, _ in rows:
+    for fact, _, _ in rows:
         clients_by_wallet[fact.wallet_id].add(fact.client_id)
     ended: dict[tuple[str, str], OrderExecution] = {}
     for wallet, clients in clients_by_wallet.items():
         found = await ended_executions(session, wallet, sorted(clients))
         ended |= {(wallet, client): execution for client, execution in found.items()}
     contradicted: dict[tuple[str, str], ContradictedOrder] = {}
-    for fact, sent in rows:
+    for fact, sent, operator_closed in rows:
         key = (fact.wallet_id, fact.client_id)
         execution = ended.get(key, OrderExecution(Decimal(0), None))
+        if operator_closed and (fact.detail or {}).get("filled") is None:
+            if await _incomplete_report_resolved(
+                session, fact, sent, execution, confirmed_releases
+            ):
+                continue
         order = _contradiction(fact, sent, execution)
         if order is not None:
             contradicted.setdefault(key, order)
     return list(contradicted.values())
 
 
+async def _incomplete_report_resolved(
+    session: AsyncSession,
+    fact: LiveWalletReservationFact,
+    sent: str | None,
+    execution: OrderExecution,
+    confirmed_releases: dict[str, set[str]],
+) -> bool:
+    """Allow confirmation to clear missing data only when durable fills can agree."""
+    wallet_id = fact.wallet_id
+    if _fill_evidence_disagrees(fact.recorded_at, sent, execution):
+        return False
+    if wallet_id not in confirmed_releases:
+        releases = await operator_releases(session, wallet_id)
+        confirmed_releases[wallet_id] = _confirmed_release_ids(releases)
+    return fact.client_id in confirmed_releases[wallet_id]
+
+
+def _confirmed_release_ids(releases: list[tuple[WalletReservation, bool]]) -> set[str]:
+    """Identify the released orders whose confirmations have been verified."""
+    return {reservation.client_id for reservation, confirmed in releases if confirmed}
+
+
+def _fill_evidence_disagrees(
+    reported_at: datetime, sent: str | None, execution: OrderExecution
+) -> bool:
+    """Test an unstated report's durable evidence for an independent contradiction."""
+    maximum = wallet_decimal(sent) if sent is not None else None
+    stated = execution.cumulative
+    if maximum is not None and stated is not None and stated > maximum:
+        return True
+    comparison = stated if stated is not None else maximum
+    if comparison is None:
+        return not execution.executed.is_finite() or execution.executed < 0
+    return ended_evidence(WalletTerminal(reported_at, comparison), execution) == "disagrees"
+
+
 async def _terminal_reports(
     session: AsyncSession, wallet_id: str | None
-) -> list[tuple[LiveWalletReservationFact, str | None]]:
-    """Read terminal evidence, preserving an unstated total until another report states it."""
+) -> list[tuple[LiveWalletReservationFact, str | None, bool]]:
+    """Read selected terminal reports and whether an operator closed each reservation."""
     fact = LiveWalletReservationFact
     closed, started, later_report = aliased(fact), aliased(fact), aliased(fact)
     unresolved_unusable = and_(
@@ -549,13 +613,22 @@ async def _terminal_reports(
         ),
     )
     query = (
-        select(fact, started.detail["quantity"].as_string())
+        select(fact, started.detail["quantity"].as_string(), closed.client_id.is_not(None))
         .outerjoin(
             started,
             and_(
                 started.wallet_id == fact.wallet_id,
                 started.client_id == fact.client_id,
                 started.fact == "started",
+            ),
+        )
+        .outerjoin(
+            closed,
+            and_(
+                closed.wallet_id == fact.wallet_id,
+                closed.client_id == fact.client_id,
+                closed.fact == "closed",
+                closed.detail["basis"].as_string() == "operator",
             ),
         )
         .where(
@@ -571,20 +644,15 @@ async def _terminal_reports(
                 ),
             )
         )
-        .where(
-            ~exists().where(
-                closed.wallet_id == fact.wallet_id,
-                closed.client_id == fact.client_id,
-                closed.fact == "closed",
-                closed.detail["basis"].as_string() == "operator",
-                closed.detail["venue"].as_string() == "account_unreachable",
-            )
-        )
+        .where(closed.detail["venue"].as_string().is_distinct_from("account_unreachable"))
         .order_by(fact.recorded_at)
     )
     if wallet_id is not None:
         query = query.where(fact.wallet_id == wallet_id)
-    return [(fact, sent) for fact, sent in await session.execute(query)]
+    return [
+        (fact, sent, operator_closed)
+        for fact, sent, operator_closed in await session.execute(query)
+    ]
 
 
 def _contradiction(

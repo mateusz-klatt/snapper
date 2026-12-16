@@ -41,11 +41,13 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import HealthStatusEnum
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data import live_wallet_store
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -689,6 +691,28 @@ async def _invalidate_fired_proof(fired_exit: _FiredExit, change: str) -> None:
                 .values(**fields)
             )
         await session.commit()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+async def test_protective_rejection_preserves_a_concurrent_terminal_plan(
+    fired_exit: _FiredExit,
+) -> None:
+    """Keep the persisted outcome when a delayed callback uses an old active plan.
+
+    Given: The plan executor still has the active protective child in memory.
+    When: Cancellation reaches the database before the buffered child rejects.
+    Then: The later callback cannot replace the cancelled plan with a failure.
+    """
+    now = datetime.now(UTC)
+    assert await fired_exit.repo.update_execution_plan_status(
+        fired_exit.plan_id, ExecutionPlanStatusEnum.CANCELLED, now, str(uuid7()), 1
+    )
+    assert await fired_exit.executor._publish_order_status(
+        fired_exit.frame, OrderEventEnum.REJECTED, reason=LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+    )
+    stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert stored is not None and stored["status"] == ExecutionPlanStatusEnum.CANCELLED
+    assert fired_exit.plan_id not in fired_exit.service.plans
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)

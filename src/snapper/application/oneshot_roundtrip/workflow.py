@@ -1337,7 +1337,7 @@ async def _insert_admitted_command(
         )
     except LiveSubmitRefusalError as exc:
         if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and isinstance(
-            exc.__cause__, (TimeoutError, SQLAlchemyError)
+            exc.__cause__, (OSError, SQLAlchemyError)
         ):
             return await _recover_interrupted_halt_refusal(repository, session, request)
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
