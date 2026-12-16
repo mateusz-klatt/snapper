@@ -643,7 +643,7 @@ class TestAttribution:
             _exec("I1", 1, 0, "buy", 1.0, 100.0, fee=0.1),
             _exec("I1", 2, 1, "buy", 2.0, 110.0, fee=0.2),
             _exec("I1", 3, 2, "sell", 1.0, 120.0, fee=0.3),
-            _exec("I1", 4, 3, "sell", 3.0, 125.0, fee=0.7),
+            replace(_exec("I1", 4, 3, "sell", 3.0, 125.0, fee=0.7), leverage=2),
             _exec("I1", 5, 4, "buy", 1.0, 115.0, fee=0.2),
         )
 
@@ -710,15 +710,18 @@ class TestAttribution:
         """
         executions = (
             _exec("I1", 1, 0, "buy", 1.0, 100.0),
-            _exec(
-                "I1",
-                2,
-                1,
-                "sell",
-                1.5,
-                110.0,
-                fee=0.1,
-                position_delta=-1.6,
+            replace(
+                _exec(
+                    "I1",
+                    2,
+                    1,
+                    "sell",
+                    1.5,
+                    110.0,
+                    fee=0.1,
+                    position_delta=-1.6,
+                ),
+                leverage=2,
             ),
         )
         lineage = {
@@ -886,6 +889,7 @@ class TestAttribution:
         execution = replace(
             _exec("I1", 1, 0, "sell", 1.0, 110.0, fee=1.0),
             event_time=_m(0) + timedelta(seconds=1),
+            leverage=2,
         )
         lineage = {
             execution.order_public_id: TimelineExecutionLineage(
@@ -1816,8 +1820,8 @@ class TestOpeningDerivation:
     def test_short_add_and_reduce_retain_average_cost_pool(self) -> None:
         """Short additions retain historical VWAP only in the audit."""
         executions = (
-            _exec("I1", 1, 0, "sell", 2.0, 100.0),
-            _exec("I1", 2, 1, "sell", 2.0, 80.0),
+            replace(_exec("I1", 1, 0, "sell", 2.0, 100.0), leverage=2),
+            replace(_exec("I1", 2, 1, "sell", 2.0, 80.0), leverage=2),
             _exec("I1", 3, 2, "buy", 1.0, 70.0),
         )
         result = derive_timeline_opening(executions, {"I1": 75.0}, _T0)
@@ -1830,10 +1834,10 @@ class TestOpeningDerivation:
         """Historical audits reflect flips while build seeds use t0 marks."""
         long_to_short = (
             _exec("I1", 1, 0, "buy", 2.0, 100.0),
-            _exec("I1", 2, 1, "sell", 3.0, 120.0),
+            replace(_exec("I1", 2, 1, "sell", 3.0, 120.0), leverage=2),
         )
         short_to_long = (
-            _exec("I2", 1, 0, "sell", 2.0, 100.0),
+            replace(_exec("I2", 1, 0, "sell", 2.0, 100.0), leverage=2),
             _exec("I2", 2, 1, "buy", 3.0, 80.0),
         )
         short_result = derive_timeline_opening(long_to_short, {"I1": 110.0}, _T0)
@@ -1849,7 +1853,7 @@ class TestOpeningDerivation:
         """Distinct long/short shards never collapse through instrument netting."""
         executions = (
             _exec("I1", 1, 0, "buy", 1.0, 100.0, shard_key="shard-long"),
-            _exec("I1", 2, 0, "sell", 1.0, 120.0, shard_key="shard-short"),
+            replace(_exec("I1", 2, 0, "sell", 1.0, 120.0, shard_key="shard-short"), leverage=2),
         )
         result = derive_timeline_opening(executions, {"I1": 110.0}, _T0)
         assert result.opening.pools == (
@@ -1898,7 +1902,7 @@ class TestOpeningDerivation:
     def test_independent_prefix_interleaving_has_deterministic_output(self) -> None:
         """Cross-exchange interleaving cannot change stable valuation ordering."""
         first = _exec("I2", 1, 0, "buy", 0.1, 0.2, exchange="walutomat")
-        second = _exec("I1", 1, 0, "sell", 0.2, 0.3, exchange="kraken")
+        second = replace(_exec("I1", 1, 0, "sell", 0.2, 0.3, exchange="kraken"), leverage=2)
         marks = {"I1": 0.1, "I2": 0.3}
         left = derive_timeline_opening((first, second), marks, _T0)
         right = derive_timeline_opening((second, first), marks, _T0)
@@ -1914,7 +1918,7 @@ class TestOpeningDerivation:
         executions = (
             _exec("I1", 1, 0, "buy", 1.0, 1.0),
             _exec("I2", 2, 0, "buy", 1.0, 1.0),
-            _exec("I3", 3, 0, "sell", 1.0, 1.0),
+            replace(_exec("I3", 3, 0, "sell", 1.0, 1.0), leverage=2),
         )
         t0_marks = {"I1": 1e16, "I2": 2.0, "I3": 1e16}
         derivation = derive_timeline_opening(executions, t0_marks, _T0)
@@ -2221,7 +2225,7 @@ class TestOpeningAnchor:
 
     def test_flip_closes_rebased_legacy_then_opens_overshoot(self) -> None:
         """A flip realizes the legacy t0 move and marks only the new side."""
-        flip = _exec("I1", 2, 1, "sell", 1.5, 120.0)
+        flip = replace(_exec("I1", 2, 1, "sell", 1.5, 120.0), leverage=2)
         point = build_pnl_timeline(
             (flip,),
             (),
@@ -2237,7 +2241,7 @@ class TestOpeningAnchor:
     def test_short_to_long_flip_is_symmetric_after_rebase(self) -> None:
         """A short legacy pool closes at t0 basis before its long overshoot opens."""
         opening = derive_timeline_opening(
-            (_exec("I1", 1, -1, "sell", 1.0, 100.0),),
+            (replace(_exec("I1", 1, -1, "sell", 1.0, 100.0), leverage=2),),
             {"I1": 90.0},
             _T0,
         ).opening
@@ -2430,11 +2434,53 @@ class TestShortSide:
     """Cover short-side valuation and the sell-signed replay."""
 
     def test_open_short_profits_when_price_drops(self) -> None:
-        """A held short marks up when the price falls below entry."""
-        executions = (_exec("I1", 1, 0, "sell", 2.0, 100.0),)
+        """A leveraged held short marks up when the price falls below entry."""
+        executions = (replace(_exec("I1", 1, 0, "sell", 2.0, 100.0), leverage=2),)
         marks: MarkMap = {("I1", _m(0)): 90.0}
         result = build_pnl_timeline(executions, (), marks, _window(0, 0))
         assert result.points[0].unrealized_pnl == pytest.approx(20.0)
+
+    def test_unleveraged_spot_sell_from_flat_has_zero_unrealized_pnl(self) -> None:
+        """Unleveraged spot sale of unrecorded coins never creates phantom short P&L."""
+        executions = (_exec("I1", 1, 1, "sell", 1.0, 2000.0, fee=2.0, exchange="kraken"),)
+        opening = TimelineOpening(pools=(), t0=_m(0))
+        marks: MarkMap = {("I1", _m(1)): 1800.0, ("I1", _m(2)): 1800.0}
+        result = build_pnl_timeline(executions, (), marks, _window(1, 2), opening=opening)
+        for point in result.points:
+            assert point.valuation_status == "complete"
+            assert point.realized_pnl == pytest.approx(0.0)
+            assert point.fee_pnl == pytest.approx(-2.0)
+            assert point.unrealized_pnl == pytest.approx(0.0)
+            assert point.net_pnl == pytest.approx(-2.0)
+            assert len(point.per_instrument) == 1
+            assert point.per_instrument[0].realized_pnl == pytest.approx(0.0)
+            assert point.per_instrument[0].fee_pnl == pytest.approx(-2.0)
+            assert point.per_instrument[0].unrealized_pnl == pytest.approx(0.0)
+            _assert_exact_attribution_sums(point)
+
+    def test_unleveraged_spot_sell_overshoot_closes_recorded_long_to_flat(self) -> None:
+        """Unleveraged spot SELL larger than recorded long closes recorded lot without flipping."""
+        executions = (
+            _exec("I1", 1, 0, "buy", 0.4, 1800.0, fee=0.0, exchange="kraken"),
+            _exec("I1", 2, 1, "sell", 1.0, 2000.0, fee=2.0, exchange="kraken"),
+        )
+        marks: MarkMap = {("I1", _m(0)): 1800.0, ("I1", _m(1)): 1500.0}
+        result = build_pnl_timeline(executions, (), marks, _window(1, 1))
+        point = result.points[0]
+        assert point.valuation_status == "complete"
+        assert point.realized_pnl == pytest.approx(80.0)
+        assert point.fee_pnl == pytest.approx(-2.0)
+        assert point.unrealized_pnl == pytest.approx(0.0)
+        assert point.net_pnl == pytest.approx(78.0)
+        _assert_exact_attribution_sums(point)
+
+    def test_pre_activation_unleveraged_spot_sell_leaves_opening_empty(self) -> None:
+        """An unrecorded pre-activation spot SELL does not seed a negative opening pool."""
+        executions = (_exec("I1", 1, 0, "sell", 1.0, 2000.0, exchange="kraken"),)
+        result = derive_timeline_opening(executions, {}, _T0)
+        assert result.opening.pools == ()
+        assert result.per_pool == ()
+        assert result.raw_opening_unrealized_value == 0.0
 
 
 class TestAccruals:

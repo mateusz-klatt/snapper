@@ -33,6 +33,8 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import clamp_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_allows_short
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
@@ -570,7 +572,13 @@ class TradingEngineService:
         self._pending_unknown = False
         return True
 
-    def apply_fill(self, fill: ExecutionData, *, contract_size: Decimal | None = None) -> bool:
+    def apply_fill(
+        self,
+        fill: ExecutionData,
+        *,
+        contract_size: Decimal | None = None,
+        leverage: int | None = None,
+    ) -> bool:
         """Apply a confirmed execution fill to engine state.
 
         Uses delta fields (last_size/last_price) for booking. Duplicate
@@ -581,6 +589,8 @@ class TradingEngineService:
         Args:
             fill: Execution event with delta fill data.
             contract_size: Linear multiplier verified at the fill's venue time, if supplied.
+            leverage: Durable per-order margin leverage resolved by the caller,
+                falling back to ``fill.leverage`` when omitted.
 
         Returns:
             True if fill was applied, False if duplicate.
@@ -597,7 +607,7 @@ class TradingEngineService:
             self.seen_exec_ids.popitem(last=False)
         base_asset = native_base_asset(self.instrument)
         quantity_unit = resolve_position_quantity_unit(self.exchange)
-        position_delta = booked_signed_quantity(
+        raw_delta = booked_signed_quantity(
             fill.side,
             fill.last_size,
             fill.fee,
@@ -605,14 +615,22 @@ class TradingEngineService:
             base_asset,
             quantity_unit,
         )
+        effective_leverage = fill.leverage if leverage is None else leverage
+        allow_short = fill_allows_short(self.exchange, leverage=effective_leverage)
+        position_delta = clamp_signed_quantity(
+            self.position_qty, raw_delta, allow_short=allow_short
+        )
         position_size = abs(position_delta)
+        portfolio_pos = self.portfolio.positions.get(self.instrument)
+        portfolio_qty = portfolio_pos.quantity if portfolio_pos is not None else 0.0
+        portfolio_delta = clamp_signed_quantity(portfolio_qty, raw_delta, allow_short=allow_short)
         self.portfolio.update_fill(
             self.instrument,
             fill.side,
             fill.last_size,
             fill.last_price,
             fill.fee,
-            position_delta=position_delta,
+            position_delta=portfolio_delta,
             cash_fee=cash_fee(fill.last_size, fill.fee, fill.fee_asset, base_asset, quantity_unit),
         )
         old_qty = self.position_qty

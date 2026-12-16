@@ -16,7 +16,7 @@ from snapper.core.types import TradeSideEnum
 
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
-PROJECTION_CALC_VERSION = 2
+PROJECTION_CALC_VERSION = 3
 FUTURES_PROJECTION_CALC_VERSION = 3
 
 
@@ -51,6 +51,68 @@ def resolve_position_quantity_unit(exchange: str) -> str:
     if exchange == ExchangeEnum.KRAKEN_FUTURES:
         return _CONTRACT_QUANTITY_UNIT
     return _BASE_ASSET_QUANTITY_UNIT
+
+
+def fill_allows_short(exchange: str, *, leverage: int | None = None) -> bool:
+    """Return whether a fill on this venue and leverage may open or deepen a short.
+
+    Derivative venues (Kraken Futures) and practice venues (Paper) allow short
+    positions without a per-order leverage parameter. Kraken Spot allows a
+    short only when the fill's order carries an explicit positive integer
+    margin leverage; an unleveraged spot sale delivers pre-existing cash
+    inventory and cannot establish a short. Pure cash venues (Walutomat,
+    Kraken Equities, or any unknown venue) never allow shorts.
+
+    Args:
+        exchange: Immutable execution venue identity.
+        leverage: Order margin leverage, or ``None`` for cash/unleveraged fills.
+
+    Returns:
+        ``True`` when the fill may open or deepen a negative position,
+        ``False`` when negative overshoot must clamp at flat.
+    """
+    if exchange in (ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.PAPER):
+        return True
+    if exchange == ExchangeEnum.KRAKEN:
+        return type(leverage) is int and leverage > 0
+    return False
+
+
+def clamp_signed_quantity(
+    position_qty: float,
+    signed_qty: float,
+    *,
+    allow_short: bool,
+) -> float:
+    """Clamp an unleveraged spot SELL delta so it cannot create or deepen a short.
+
+    When a cash spot sale exceeds Snapper's recorded long inventory (for example
+    selling coins already held on the venue before tracking began), only the
+    recorded long portion closes recorded inventory; the excess was delivered
+    from unrecorded cash holdings and must not open a phantom short. Non-finite
+    operands pass through unchanged so downstream integrity checks still catch
+    corrupt ledger values.
+
+    Args:
+        position_qty: Signed position quantity before the fill.
+        signed_qty: Booked signed quantity delta before short-capability clamping.
+        allow_short: Whether the fill is permitted to open or deepen a short.
+
+    Returns:
+        Effective signed quantity delta safe to apply to the position pool.
+    """
+    if (
+        allow_short
+        or not math.isfinite(position_qty)
+        or not math.isfinite(signed_qty)
+        or signed_qty >= 0.0
+    ):
+        return signed_qty
+    if position_qty <= 0.0:
+        return 0.0
+    if position_qty + signed_qty < 0.0:
+        return -position_qty
+    return signed_qty
 
 
 def native_base_asset(instrument: str) -> str:

@@ -17605,6 +17605,7 @@ class SQLAlchemyRepository(Repository):
                     "fee_decimal": exe.fee_decimal,
                     "counter_amount_decimal": exe.counter_amount_decimal,
                     "numeric_provenance": exe.numeric_provenance,
+                    "leverage": order.leverage,
                 }
                 for exe, order, inst, sym in result.all()
             ]
@@ -17673,6 +17674,7 @@ class SQLAlchemyRepository(Repository):
                     "fee_decimal": exe.fee_decimal,
                     "counter_amount_decimal": exe.counter_amount_decimal,
                     "numeric_provenance": exe.numeric_provenance,
+                    "leverage": order.leverage,
                 }
                 for exe, order, inst, sym in result.all()
             ]
@@ -17860,6 +17862,7 @@ class SQLAlchemyRepository(Repository):
                     "fee_decimal": exe.fee_decimal,
                     "counter_amount_decimal": exe.counter_amount_decimal,
                     "numeric_provenance": exe.numeric_provenance,
+                    "leverage": order.leverage,
                 }
                 for exe, order, inst, sym in result.all()
                 if exe.public_id not in annulled
@@ -24114,6 +24117,7 @@ class SQLAlchemyRepository(Repository):
             "timestamp": execution.timestamp,
             "exec_id": execution.exec_id,
             "trade_id": execution.trade_id,
+            "leverage": candidate.order.leverage,
         }
 
     @staticmethod
@@ -25526,7 +25530,7 @@ class SQLAlchemyRepository(Repository):
                 wallet_public_id,
             )
             query = (
-                select(Execution, Order.instrument_public_id)
+                select(Execution, Order.instrument_public_id, Order.leverage)
                 .join(
                     watermark_map,
                     and_(
@@ -25568,8 +25572,9 @@ class SQLAlchemyRepository(Repository):
                     "timestamp": exe.timestamp,
                     "exec_id": exe.exec_id,
                     "trade_id": exe.trade_id,
+                    "leverage": order_leverage,
                 }
-                for exe, instrument_public_id in result.all()
+                for exe, instrument_public_id, order_leverage in result.all()
                 if exe.public_id not in annulled
             ]
 
@@ -31953,6 +31958,71 @@ class SQLAlchemyRepository(Repository):
             event.shard_key,
         ) == scope and (since is None or event.venue_timestamp is not None)
 
+    async def get_fill_leverages(
+        self,
+        events: Sequence[VenueEventRow],
+    ) -> dict[int, int | None]:
+        """Resolve per-order margin leverage for fill venue events.
+
+        Matches each fill against current ``Order`` and ``TradeCommand`` rows
+        within the exact ``(wallet, exchange, instrument, mode)`` scope. Only a
+        unanimous positive integer leverage across all matching witnesses is
+        returned; missing, cash (``None``), foreign, or conflicting witnesses
+        fail closed to ``None``.
+        """
+        client_ids = {
+            cid for event in events if (cid := event.get("client_order_id")) is not None and cid
+        }
+        command_ids = {
+            cmd for event in events if (cmd := event.get("command_public_id")) is not None and cmd
+        }
+        if not client_ids and not command_ids:
+            return {}
+        async with self.session() as session:
+            evidence = await self._get_fill_financing_orders_by_ids(session, client_ids)
+            evidence.extend(
+                await self._get_fill_financing_commands_by_ids(session, client_ids, command_ids)
+            )
+        return {event["id"]: self._fill_leverage_from_evidence(event, evidence) for event in events}
+
+    @staticmethod
+    def _fill_leverage_from_evidence(
+        event: VenueEventRow,
+        evidence: list[_FillFinancingEvidence],
+    ) -> int | None:
+        """Return a unanimous positive integer leverage for one fill event, else None."""
+        wallet_public_id = event.get("wallet_public_id") or ""
+        if not wallet_public_id:
+            return None
+        scope = (
+            wallet_public_id,
+            event["exchange"],
+            event["instrument"],
+            event["mode"],
+            event["shard_key"],
+        )
+        client_id = event.get("client_order_id")
+        command_id = event.get("command_public_id")
+        matches = [
+            item
+            for item in evidence
+            if (client_id and item.client_order_id == client_id)
+            or (command_id and item.command_public_id == command_id)
+        ]
+        if not matches or not all(
+            SQLAlchemyRepository._financing_row_scope_matches(item, client_id, command_id, scope)
+            for item in matches
+        ):
+            return None
+        command_ids = {item.command_public_id for item in matches if item.command_public_id}
+        if len(command_ids) > 1 or (command_id and not command_ids):
+            return None
+        leverages = {item.leverage for item in matches}
+        if len(leverages) != 1:
+            return None
+        leverage = next(iter(leverages))
+        return leverage if type(leverage) is int and leverage > 0 else None
+
     @staticmethod
     async def _get_fill_financing_orders(
         session: AsyncSession,
@@ -31960,6 +32030,14 @@ class SQLAlchemyRepository(Repository):
     ) -> list[_FillFinancingEvidence]:
         """Load current order evidence, retaining unresolved or foreign identities."""
         client_ids = {event.client_order_id for event in events if event.client_order_id}
+        return await SQLAlchemyRepository._get_fill_financing_orders_by_ids(session, client_ids)
+
+    @staticmethod
+    async def _get_fill_financing_orders_by_ids(
+        session: AsyncSession,
+        client_ids: set[str],
+    ) -> list[_FillFinancingEvidence]:
+        """Load current order financing evidence for a set of client order ids."""
         result = await session.execute(
             select(Order, Instrument.exchange, Symbol.native_symbol)
             .outerjoin(
@@ -32000,6 +32078,17 @@ class SQLAlchemyRepository(Repository):
         """Load current create/submit intents by either durable fill identifier."""
         client_ids = {event.client_order_id for event in events if event.client_order_id}
         command_ids = {event.command_public_id for event in events if event.command_public_id}
+        return await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+            session, client_ids, command_ids
+        )
+
+    @staticmethod
+    async def _get_fill_financing_commands_by_ids(
+        session: AsyncSession,
+        client_ids: set[str],
+        command_ids: set[str],
+    ) -> list[_FillFinancingEvidence]:
+        """Load current create/submit intents for explicit client or command ids."""
         result = await session.execute(
             select(TradeCommand).where(
                 or_(
@@ -32056,21 +32145,33 @@ class SQLAlchemyRepository(Repository):
         return None
 
     @staticmethod
-    def _financing_intent_scope_matches(
+    def _financing_row_scope_matches(
         item: _FillFinancingEvidence,
-        event: VenueEvent,
+        client_id: str | None,
+        command_id: str | None,
         scope: tuple[str, str, str, str, str],
     ) -> bool:
         """Reject foreign witnesses and conflicting explicit command identifiers."""
         return (
             (item.wallet_public_id, item.exchange, item.instrument, item.mode) == scope[:4]
             and (item.shard_key is None or item.shard_key == scope[4])
-            and (not event.client_order_id or item.client_order_id == event.client_order_id)
+            and (not client_id or item.client_order_id == client_id)
             and (
-                not event.command_public_id
+                not command_id
                 or item.command_public_id is None
-                or item.command_public_id == event.command_public_id
+                or item.command_public_id == command_id
             )
+        )
+
+    @staticmethod
+    def _financing_intent_scope_matches(
+        item: _FillFinancingEvidence,
+        event: VenueEvent,
+        scope: tuple[str, str, str, str, str],
+    ) -> bool:
+        """Reject foreign witnesses and conflicting explicit command identifiers."""
+        return SQLAlchemyRepository._financing_row_scope_matches(
+            item, event.client_order_id, event.command_public_id, scope
         )
 
     async def shard_has_fill_gap(self, shard_key: str, as_of: datetime) -> bool:

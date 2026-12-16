@@ -1235,6 +1235,7 @@ class TraderCoordinator(RegisterableProcess):
             return None
         await self._validate_checkpoint_delta(context, checkpoint, delta_events)
         await self._resolve_contract_fill_units(delta_events)
+        await self._resolve_spot_fill_leverages(delta_events)
         self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events)
         self._checkpoint_recovered_shard_keys.add(shard_key)
         if context.wallet_public_id:
@@ -1823,6 +1824,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             return False
         await self._resolve_contract_fill_units(events)
+        await self._resolve_spot_fill_leverages(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         self.trade_service.overlay_fill_state(context.shard_key, projection)
         self._consumed_venue_event_watermarks[context.shard_key] = (
@@ -2057,6 +2059,7 @@ class TraderCoordinator(RegisterableProcess):
         existing accrual-certainty refusal.
         """
         await self._resolve_contract_fill_units(events)
+        await self._resolve_spot_fill_leverages(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         try:
             repository = cast(SQLAlchemyRepository, self.repository)
@@ -2335,6 +2338,7 @@ class TraderCoordinator(RegisterableProcess):
             return False
         engine, created = resolved_engine
         await self._resolve_contract_fill_units(context.events)
+        await self._resolve_spot_fill_leverages(context.events)
         self._apply_gap_recovery(context, engine, created=created)
         return True
 
@@ -3274,6 +3278,7 @@ class TraderCoordinator(RegisterableProcess):
         ]
         if self._fill_events_sound(replay_events):
             await self._resolve_contract_fill_units(replay_events)
+            await self._resolve_spot_fill_leverages(replay_events)
             return replay_events
         logger.warning(
             f"ZMQTrader: {shard_key} execution-replay bucket carries malformed or "
@@ -3401,7 +3406,7 @@ class TraderCoordinator(RegisterableProcess):
         Returns:
             A VenueEventRow suitable for ``apply_venue_event``.
         """
-        return {
+        event: VenueEventRow = {
             "id": synthetic_id,
             "public_id": "",
             "timestamp": fill_row["timestamp"],
@@ -3430,6 +3435,9 @@ class TraderCoordinator(RegisterableProcess):
             "received_at": fill_row["timestamp"],
             "wallet_public_id": fill_row.get("wallet_public_id") or "",
         }
+        if "leverage" in fill_row:
+            event["leverage"] = fill_row["leverage"]
+        return event
 
     async def _recover_active_orders(self, now: datetime) -> None:
         """Process active orders across all exchanges.
@@ -4839,8 +4847,11 @@ class TraderCoordinator(RegisterableProcess):
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
+        await self._resolve_spot_fill_leverages([venue_event])
         applied = engine.apply_fill(
-            engine_fill, contract_size=venue_event.get("linear_contract_size")
+            engine_fill,
+            contract_size=venue_event.get("linear_contract_size"),
+            leverage=venue_event.get("leverage"),
         )
         if applied:
             logger.info(
@@ -5218,6 +5229,25 @@ class TraderCoordinator(RegisterableProcess):
                 raise ValueError(f"Missing linear contract terms for {instrument} at {as_of}")
             event["linear_contract_size"] = multiplier
 
+    async def _resolve_spot_fill_leverages(self, events: list[VenueEventRow]) -> None:
+        """Attach durable per-order margin leverage onto Kraken Spot fill events."""
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return
+        pending = [
+            event
+            for event in events
+            if event["exchange"] == ExchangeEnum.KRAKEN
+            and event["event_type"] == "fill_observed"
+            and "leverage" not in event
+        ]
+        if not pending:
+            return
+        leverages = await self.repository.get_fill_leverages(pending)
+        if not isinstance(leverages, dict):
+            return
+        for event in pending:
+            event["leverage"] = leverages.get(event["id"])
+
     async def _engine_fill_with_durable_alias(
         self, fill: ExecutionData, engine: TradingEngineService
     ) -> ExecutionData:
@@ -5253,7 +5283,7 @@ class TraderCoordinator(RegisterableProcess):
         Returns:
             Shadow venue event retaining the publication's identifiers and economics.
         """
-        return {
+        event: VenueEventRow = {
             "id": int(time.monotonic_ns()),
             "public_id": "",
             "timestamp": datetime.now(UTC),
@@ -5282,6 +5312,9 @@ class TraderCoordinator(RegisterableProcess):
             "received_at": datetime.now(UTC),
             "wallet_public_id": fill.wallet_public_id or engine.wallet_public_id,
         }
+        if fill.leverage is not None:
+            event["leverage"] = fill.leverage
+        return event
 
     async def _resolve_live_fill_aliases(self, event: VenueEventRow) -> str | None:
         """Adopt both native aliases only from a uniquely proven durable live fill.
@@ -6956,6 +6989,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         if financing != "margin":
             return False
+        await self._resolve_spot_fill_leverages(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         shard = self.trade_service._get_or_create_shard(engine._shard_key)
         return (

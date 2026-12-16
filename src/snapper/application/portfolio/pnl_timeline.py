@@ -161,6 +161,8 @@ from snapper.application.portfolio.exact_sum import ExactSum
 from snapper.application.portfolio.exact_sum import exact_units_of
 from snapper.application.portfolio.exact_sum import faithful_roundings
 from snapper.application.portfolio.exact_sum import project_units
+from snapper.application.portfolio.fill_booking import clamp_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_allows_short
 from snapper.application.portfolio.pnl_adjusted_total import AdjustedFlowProjection
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEY_VISITS
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEYS
@@ -380,6 +382,7 @@ class TimelineExecution:
         carried_inputs: Rates this fill's price or fee reached back for.
         conversion_uses_mark_evidence: Whether converting this fill relied on
             mark-evidence fallbacks incompatible with checkpointing.
+        leverage: Order margin leverage, or ``None`` for cash/unleveraged fills.
     """
 
     instrument_public_id: str
@@ -398,6 +401,7 @@ class TimelineExecution:
     fee_incompleteness_reason: PnlIncompletenessReason | None = None
     carried_inputs: tuple[PnlCarriedInput, ...] = ()
     conversion_uses_mark_evidence: bool = False
+    leverage: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1112,11 +1116,16 @@ def _apply_opening_execution(
         raise ValueError("opening execution price must be positive and finite")
     pool_key = (execution.instrument_public_id, execution.shard_key)
     pool = state.pools.get(pool_key, _Pool(0.0, None))
+    effective_delta = clamp_signed_quantity(
+        pool.position_qty,
+        execution.position_delta,
+        allow_short=fill_allows_short(execution.exchange, leverage=execution.leverage),
+    )
     outcome = apply_fill(
         pool.position_qty,
         pool.entry_price,
-        execution.position_delta,
-        abs(execution.position_delta),
+        effective_delta,
+        abs(effective_delta),
         execution.price,
     )
     if not math.isfinite(outcome.position_qty):
@@ -3674,15 +3683,20 @@ def _begin_execution_application(
             "execution_size_invalid",
         )
         return None
-    position_size = abs(execution.position_delta)
     pool = state.pools.get(pool_key, _Pool(0.0, None))
+    effective_delta = clamp_signed_quantity(
+        pool.position_qty,
+        execution.position_delta,
+        allow_short=fill_allows_short(execution.exchange, leverage=execution.leverage),
+    )
+    position_size = abs(effective_delta)
     pre_fill_weights = dict(state.weights_by_pool.get(pool_key, {}))
     pre_fill_basis_reasons = set(state.basis_reasons_by_pool.get(pool_key, ()))
     price_is_trusted = _is_exactly_zero(position_size) or is_positive_finite(execution.price)
     outcome = apply_fill(
         pool.position_qty,
         pool.entry_price,
-        execution.position_delta,
+        effective_delta,
         position_size,
         execution.price if price_is_trusted else math.nan,
     )

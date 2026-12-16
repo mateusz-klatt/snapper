@@ -27,6 +27,8 @@ from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import clamp_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_allows_short
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.core.types import ExchangeEnum
@@ -490,9 +492,17 @@ class TradeService:
                 base_asset,
                 quantity_unit,
             )
+            effective_qty = clamp_signed_quantity(
+                shard.position.position_qty,
+                signed_qty,
+                allow_short=fill_allows_short(
+                    event["exchange"],
+                    leverage=event.get("leverage"),
+                ),
+            )
             self._update_position(
                 shard.position,
-                signed_qty,
+                effective_qty,
                 fill_price,
                 event_time,
                 multiplier,

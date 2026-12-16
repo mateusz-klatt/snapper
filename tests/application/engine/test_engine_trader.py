@@ -3287,7 +3287,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None, leverage=None)
 
     async def test_partial_fill_does_not_retire_rearm_cid(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3301,7 +3301,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123", status="partial")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None, leverage=None)
         assert "order-123" not in coord._rearm_retired_cids
 
     async def test_fill_matched_by_instrument_exchange_fallback(
@@ -3316,7 +3316,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch, client_order_id="new-order-456")
         fill = _make_fill(client_order_id="old-order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None, leverage=None)
 
     async def test_fill_no_matching_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify fill for unknown instrument is logged and dropped.

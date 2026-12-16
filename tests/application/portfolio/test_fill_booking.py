@@ -4,6 +4,8 @@ import pytest
 
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import clamp_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_allows_short
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 
@@ -171,3 +173,65 @@ def test_quantity_unit_resolution_gates_derivative_venue() -> None:
     """
     assert resolve_position_quantity_unit("kraken_futures") == "contract_count"
     assert resolve_position_quantity_unit("walutomat") == "base_asset"
+
+
+@pytest.mark.parametrize(
+    ("exchange", "leverage", "expected"),
+    [
+        ("kraken_futures", None, True),
+        ("paper", None, True),
+        ("kraken", None, False),
+        ("kraken", 1, True),
+        ("kraken", 2, True),
+        ("kraken", 0, False),
+        ("kraken", -2, False),
+        ("kraken", True, False),
+        ("walutomat", None, False),
+        ("walutomat", 2, False),
+        ("kraken_equities", None, False),
+        ("unknown", None, False),
+    ],
+)
+def test_fill_allows_short_gates_unleveraged_spot_venues(
+    exchange: str,
+    leverage: int | None,
+    expected: bool,
+) -> None:
+    """Short capability requires a derivative, paper, or positively leveraged Kraken fill.
+
+    Given: An execution venue and optional per-order leverage,
+    When: short-position permission is resolved,
+    Then: futures, paper, and positively leveraged Kraken fills allow shorts while
+        unleveraged Kraken spot, Walutomat, Kraken Equities, non-positive/boolean
+        leverage, and unknown venues fail closed.
+    """
+    assert fill_allows_short(exchange, leverage=leverage) is expected
+
+
+def test_clamp_signed_quantity_preserves_allowed_shorts_and_non_finite_values() -> None:
+    """Short-permitted fills, buys, and non-finite operands pass through unchanged.
+
+    Given: Fills that either permit shorting, buy inventory, or carry NaN/Inf,
+    When: signed quantity clamping runs,
+    Then: the original delta is preserved verbatim.
+    """
+    assert clamp_signed_quantity(0.0, -0.1, allow_short=True) == pytest.approx(-0.1)
+    assert clamp_signed_quantity(0.0, 0.5, allow_short=False) == pytest.approx(0.5)
+    assert clamp_signed_quantity(0.0, 0.0, allow_short=False) == pytest.approx(0.0)
+    assert clamp_signed_quantity(float("nan"), -1.0, allow_short=False) == pytest.approx(-1.0)
+    assert clamp_signed_quantity(0.0, float("-inf"), allow_short=False) == float("-inf")
+
+
+def test_clamp_signed_quantity_bounds_unleveraged_spot_sells() -> None:
+    """Unleveraged spot SELL fills cannot create or deepen a negative position.
+
+    Given: Flat, negative, partial-long, and fully covered long positions,
+    When: an unleveraged spot SELL delta is clamped,
+    Then: flat and already-negative positions yield 0.0, overshooting sells clamp
+        to -position_qty, and fully covered sells pass through unchanged.
+    """
+    assert clamp_signed_quantity(0.0, -0.10, allow_short=False) == pytest.approx(0.0)
+    assert clamp_signed_quantity(-0.5, -0.10, allow_short=False) == pytest.approx(0.0)
+    assert clamp_signed_quantity(0.04, -0.10, allow_short=False) == pytest.approx(-0.04)
+    assert clamp_signed_quantity(0.10, -0.04, allow_short=False) == pytest.approx(-0.04)
+    assert clamp_signed_quantity(0.10, -0.10, allow_short=False) == pytest.approx(-0.10)

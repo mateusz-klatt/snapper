@@ -49,7 +49,7 @@ def _make_execution(
     so successive fills stay monotonic without colliding.
     """
     ts = datetime(2026, 1, 1, 12, timestamp_minute, tzinfo=UTC)
-    return {
+    row: ExecutionRow = {
         "public_id": f"exe-{trade_id}",
         "timestamp": ts,
         "session_id": "s-seed",
@@ -69,6 +69,7 @@ def _make_execution(
         "wallet_public_id": wallet_public_id,
         "operator_public_id": None,
     }
+    return row
 
 
 def _make_checkpoint(
@@ -295,8 +296,22 @@ class TestFullReplaySync:
             (
                 "short_only",
                 [
-                    dict(trade_id="s1", side="sell", size=1.0, price=100.0, timestamp_minute=0),
-                    dict(trade_id="s2", side="sell", size=1.0, price=90.0, timestamp_minute=1),
+                    dict(
+                        trade_id="s1",
+                        side="sell",
+                        size=1.0,
+                        price=100.0,
+                        timestamp_minute=0,
+                        leverage=2,
+                    ),
+                    dict(
+                        trade_id="s2",
+                        side="sell",
+                        size=1.0,
+                        price=90.0,
+                        timestamp_minute=1,
+                        leverage=2,
+                    ),
                 ],
                 -2.0,
                 95.0,
@@ -333,7 +348,13 @@ class TestFullReplaySync:
             silently violated.
         """
         coord = _make_coord(monkeypatch)
-        _stub_repo(coord, [_make_execution(**row) for row in executions])
+        built_rows: list[ExecutionRow] = []
+        for row in executions:
+            built = _make_execution(**{k: v for k, v in row.items() if k != "leverage"})
+            if "leverage" in row:
+                built["leverage"] = row["leverage"]
+            built_rows.append(built)
+        _stub_repo(coord, built_rows)
 
         await coord._recover_engine_state()
 

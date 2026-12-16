@@ -456,6 +456,7 @@ class ExecutionData(StrictDataSchema[Literal["execution"]]):
     paired_group_size: int | None = None
     paired_group_index: int | None = None
     paired_group_policy: PairedExecutionPolicy | None = None
+    leverage: int | None = None
 
 
 class OrderData(StrictDataSchema[Literal["order"]]):
