@@ -24,6 +24,16 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
 
+HALT_READ_TEST_BOUND_SECONDS: float = 60.0
+"""Halt latch read bound for tests that do not assert the bound itself.
+
+A real SQLite read of the latch can take longer than the two second
+production bound on a loaded xdist host, which then refuses the order as
+``live_halt_state_unavailable`` and fails a test about something else.
+Tests that check the production bound opt out with ``@pytest.mark.halt_read_bound``.
+"""
+
+
 HALT_MARKET = "BTC-USD"
 HALT_WALLET = "00000000-0000-7000-8000-000000000211"
 HALT_INSTRUMENT = "00000000-0000-7000-8000-000000000212"
