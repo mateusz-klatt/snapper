@@ -53,6 +53,7 @@ class _StubSettings(SimpleNamespace):
     """Namespace settings stub carrying only the db_url the launcher stores."""
 
     db_url: str = "sqlite:///:memory:"
+    process_autostart_profile: Any = None
 
 
 class _LongRunningProcess:
@@ -1921,3 +1922,235 @@ async def test_same_generation_cancel_inside_try_create_run_record_still_finaliz
         result=None,
         error="start cancelled before spawn",
     )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_timeout_while_queued_behind_stalled_completion_advances_to_next_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure reconcile timeout does not block behind a stalled completion finalizer.
+
+    Given: Process 'a' fails during startup after its completion callback already acquired
+        the per-run finalization lock and stalled in update_run_record, followed by config 'b',
+    When: reconcile_desired_state times out 'a' after 25 ms while the completion write stays stuck,
+    Then: The cancelled startup unwinds immediately without re-entering the lock, config 'b'
+        converges while 'a's completion write is still blocked, and releasing the writer closes
+        'run-A' exactly once with its preserved started_at.
+    """
+    factory = _make_factory()
+    monkeypatch.setattr(launcher_module, "_RECONCILE_ONE_TIMEOUT_S", 0.025)
+    factory._run_finalization_timeout_s = 5.0
+    factory._emit_summary_snapshot = AsyncMock()
+    factory._emit_strategy_list_snapshot = AsyncMock()
+    register_failure = AsyncMock()
+    factory._register_reconcile_start_failure = register_failure
+
+    run_counter = 0
+
+    async def _create_run(config: ProcessConfigModel, _params: dict[str, Any] | None = None) -> str:
+        nonlocal run_counter
+        run_counter += 1
+        return f"run-{config.name}-{run_counter}"
+
+    writer_entered, writer_release = asyncio.Event(), asyncio.Event()
+    update_calls: list[tuple[str, ProcessRunStatusEnum]] = []
+    emitted: list[tuple[str, datetime]] = []
+
+    async def _stalled_update(
+        public_id: str,
+        status: ProcessRunStatusEnum,
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> bool:
+        del result, error
+        update_calls.append((public_id, status))
+        if public_id == "run-a-1":
+            writer_entered.set()
+            await writer_release.wait()
+        return True
+
+    async def _capture_emit(**kwargs: Any) -> None:
+        if kwargs["status"] is not ProcessRunStatusEnum.RUNNING:
+            emitted.append((kwargs["run_id"], kwargs["started_at"]))
+
+    factory._create_process_run_record = _create_run
+    factory._run_recorder = cast(
+        ProcessRunRecorder, SimpleNamespace(update_run_record=_stalled_update)
+    )
+    cast(Any, factory)._emit_run_event = _capture_emit
+    completion_tasks: list[asyncio.Task[None]] = []
+
+    async def _start_in_process(config: ProcessConfigModel) -> None:
+        if config.name == "a":
+            completion_tasks.append(
+                asyncio.create_task(
+                    factory._finalize_run_record(
+                        _RunFinalization(
+                            name="a",
+                            public_id="run-a-1",
+                            status=ProcessRunStatusEnum.FAILED,
+                            error="completion crash",
+                        )
+                    )
+                )
+            )
+            await writer_entered.wait()
+            raise RuntimeError("startup observed crash")
+        factory.started_processes[config.name] = _LongRunningProcess()
+
+    cast(Any, factory)._start_in_process = _start_in_process
+    config_a, config_b = _make_config("a"), _make_config("b")
+    factory.get_process_configs = AsyncMock(return_value=[config_a, config_b])
+
+    await asyncio.wait_for(factory.reconcile_desired_state(), timeout=1.0)
+
+    assert not writer_release.is_set()
+    assert "b" in factory.started_processes and "a" not in factory.active_runs
+    recorded_started_at = factory._detached_run_started_at["run-a-1"]
+    register_failure.assert_awaited_once_with(config_a)
+
+    writer_release.set()
+    await completion_tasks[0]
+    assert update_calls == [("run-a-1", ProcessRunStatusEnum.FAILED)]
+    assert "run-a-1" in factory._finalized_run_ids and emitted == [("run-a-1", recorded_started_at)]
+
+
+@pytest.mark.asyncio
+async def test_finalize_run_record_timeout_detaches_and_releases_lock() -> None:
+    """Timeout in _finalize_run_record detaches the slot and releases the per-ID lock.
+
+    Given: A launcher with a short finalization timeout whose DB writer hangs on the first attempt,
+    When: _finalize_run_record times out and then the DB recovers on a follow-up exact-ID call,
+    Then: The first call raises TimeoutError, detaches active_runs while retaining started_at,
+        releases the per-ID lock, and allows the follow-up write to commit cleanly.
+    """
+    factory = _make_factory()
+    factory._run_finalization_timeout_s = 0.02
+    started_at = datetime(2026, 12, 16, 19, 50, tzinfo=UTC)
+    factory.active_runs["p"] = "run-timeout"
+    factory.active_run_started_at["p"] = started_at
+    factory._active_run_generation["p"] = 1
+    factory._launch_generation["p"] = 1
+    hang = True
+
+    async def _maybe_hang(
+        _public_id: str,
+        _status: ProcessRunStatusEnum,
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> bool:
+        del result, error
+        if hang:
+            await asyncio.Event().wait()
+        return True
+
+    factory._run_recorder = cast(
+        ProcessRunRecorder,
+        SimpleNamespace(update_run_record=_maybe_hang),
+    )
+
+    with pytest.raises(TimeoutError):
+        await factory._finalize_run_record(
+            _RunFinalization(
+                name="p",
+                public_id="run-timeout",
+                status=ProcessRunStatusEnum.FAILED,
+                error="boom",
+            )
+        )
+    assert "p" not in factory.active_runs
+    assert factory._detached_run_started_at["run-timeout"] == started_at
+    assert not factory._is_finalization_in_progress("run-timeout")
+
+    hang = False
+    await factory._finalize_run_record(
+        _RunFinalization(
+            name="p",
+            public_id="run-timeout",
+            status=ProcessRunStatusEnum.FAILED,
+            error="recovered",
+        )
+    )
+    assert "run-timeout" in factory._finalized_run_ids
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_cleanup_bounds_hang_and_skips_active_lock() -> None:
+    """Keep pre-spawn cancellation cleanup bounded on DB hangs and non-blocking on active locks.
+
+    Given: A pre-spawn cancelled start facing either a hanging DB writer or another finalizer
+        already holding the run's lock (for both owned and superseded active slots),
+    When: start_process unwinds through finally and _cleanup_cancelled_start executes,
+    Then: The hanging write times out cleanly so CancelledError propagates, and locked runs
+        return immediately while detaching only the owned active slot.
+    """
+    factory = _make_factory()
+    factory._run_finalization_timeout_s = 0.02
+    started_at = datetime(2026, 12, 16, 19, 50, tzinfo=UTC)
+
+    async def _always_hang(
+        _public_id: str,
+        _status: ProcessRunStatusEnum,
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> bool:
+        del result, error
+        await asyncio.Event().wait()
+        return True
+
+    factory._run_recorder = cast(
+        ProcessRunRecorder,
+        SimpleNamespace(update_run_record=_always_hang),
+    )
+    factory._create_process_run_record = AsyncMock(return_value="run-stall-cancel")
+    emit_entered = asyncio.Event()
+
+    async def _blocking_running_emit(**kwargs: Any) -> None:
+        if kwargs["status"] is ProcessRunStatusEnum.RUNNING:
+            emit_entered.set()
+            await asyncio.Event().wait()
+
+    cast(Any, factory)._emit_run_event = _blocking_running_emit
+    task = asyncio.create_task(factory.start_process(_make_config("q")))
+    await emit_entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+    assert "q" not in factory.active_runs
+    assert "run-stall-cancel" not in factory._finalized_run_ids
+
+    locked_entered = asyncio.Event()
+    locked_release = asyncio.Event()
+    factory.active_runs["r"] = "run-locked-owned"
+    factory.active_run_started_at["r"] = started_at
+    factory._active_run_generation["r"] = 5
+    factory._launch_generation["r"] = 5
+
+    async def _hold_lock() -> None:
+        async with factory._run_finalization_guard("run-locked-owned"):
+            locked_entered.set()
+            await locked_release.wait()
+
+    holder = asyncio.create_task(_hold_lock())
+    await locked_entered.wait()
+    await asyncio.wait_for(
+        factory._cleanup_cancelled_start("r", "run-locked-owned", 5, error="cancelled"),
+        timeout=0.5,
+    )
+    assert "r" not in factory.active_runs
+    assert factory._detached_run_started_at["run-locked-owned"] == started_at
+
+    factory.active_runs["r"] = "run-newer"
+    factory._active_run_generation["r"] = 6
+    factory._launch_generation["r"] = 6
+    await asyncio.wait_for(
+        factory._cleanup_cancelled_start("r", "run-locked-owned", 5, error="cancelled"),
+        timeout=0.5,
+    )
+    assert factory.active_runs["r"] == "run-newer"
+
+    locked_release.set()
+    await holder
