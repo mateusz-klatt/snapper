@@ -1362,6 +1362,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             )
             prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
             self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
+            self._apply_fast_dark_recovery()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
@@ -1493,6 +1494,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             Supervised bounded catchup in trade-built mode, or the optional
             shadow task in native mode; empty without an applicable client.
         """
+        self._apply_fast_dark_recovery()
         if self.settings.spot_candle_source == "trade_built":
             client = self._exchange_client
             if client is None:
@@ -1599,6 +1601,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             await super().start()
         finally:
             _CURRENT_PUBLISHER.reset(token)
+
+    def _apply_fast_dark_recovery(self) -> None:
+        """Let the client recover the priority and strategy trade streams early.
+
+        The catchup's priority symbols and the symbols running strategies read
+        exactly trade every minute or so, so a silence of the stale threshold
+        means their stream is dark. Broad prefixes do not count.
+        """
+        client = self._exchange_client
+        if client is None:
+            return
+        client.set_fast_trade_dark_recovery(
+            frozenset(CatchupPolicy.priority_symbols) | self._strategy_symbols.symbols
+        )
 
     def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
         """Return True when a reconnect replay must re-send this subscription first.

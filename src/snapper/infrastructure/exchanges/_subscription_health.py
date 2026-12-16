@@ -297,6 +297,7 @@ class SubscriptionHealthTracker:
         self.slow_retry_cap_s = slow_retry_cap_s
         self.slow_retry_jitter = slow_retry_jitter
         self.dark_recovery_threshold_multiplier = dark_recovery_threshold_multiplier
+        self._fast_dark_symbols: dict[str, frozenset[str]] = {}
         self.retry_subscribe_spacing_s = retry_subscribe_spacing_s
         self.dark_recovery_channels = dark_recovery_channels
         self.never_data_quarantine_after = never_data_quarantine_after
@@ -958,6 +959,35 @@ class SubscriptionHealthTracker:
             f"{entry.channel}|{entry.symbol}|{entry.slow_retry_count}",
         )
 
+    def set_fast_dark_recovery(self, channel: str, symbols: frozenset[str]) -> None:
+        """Replace the symbols of one channel that are dark-recovered early.
+
+        A listed symbol of ``channel`` is due for dark recovery after
+        ``data_stale_threshold_s`` instead of that threshold times
+        ``dark_recovery_threshold_multiplier``. The owner lists only streams
+        that trade so often that this long a silence means the stream is
+        dark, not quiet. The usual backoff still paces repeated recoveries.
+
+        Args:
+            channel: Tracker channel key, such as ``trade``.
+            symbols: Wire-format symbols to recover early; empty clears them.
+        """
+        self._fast_dark_symbols[channel] = symbols
+
+    def _dark_threshold(self, entry: _SymbolEntry) -> float:
+        """Return the silence after which an entry counts as dark.
+
+        Args:
+            entry: Confirmed entry to evaluate.
+
+        Returns:
+            The stale threshold for early-recovered symbols, else the
+            stale threshold times the dark-recovery multiplier.
+        """
+        if entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset()):
+            return self.data_stale_threshold_s
+        return self.data_stale_threshold_s * self.dark_recovery_threshold_multiplier
+
     def _dark_backoff_delay(self, entry: _SymbolEntry) -> float:
         """Return the extra backoff before a confirmed-dark re-subscribe.
 
@@ -1036,7 +1066,7 @@ class SubscriptionHealthTracker:
         Raises:
             None.
         """
-        threshold = self.data_stale_threshold_s * self.dark_recovery_threshold_multiplier
+        threshold = self._dark_threshold(entry)
         return now - entry.stale_reference() >= threshold + self._dark_backoff_delay(entry)
 
     @staticmethod

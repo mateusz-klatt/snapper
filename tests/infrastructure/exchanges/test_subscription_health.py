@@ -972,6 +972,11 @@ class TestSlowRetryBackoff:
         )
 
 
+def _due_symbols(tracker: SubscriptionHealthTracker, now: float) -> list[str]:
+    """Return the symbols due for dark recovery at ``now``."""
+    return [entry.symbol for entry in tracker.list_due_dark_recovery(now=now)]
+
+
 class TestDarkRecovery:
     """Tests for confirmed-but-dark subscription auto-recovery."""
 
@@ -1021,6 +1026,84 @@ class TestDarkRecovery:
         tracker.mark_data_seen("ticker", "FRESH/USD")
         due = tracker.list_due_dark_recovery(now=400.0)
         assert [(entry.channel, entry.symbol) for entry in due] == [("ticker", "DARK/USD")]
+
+    @staticmethod
+    def _fast_tracker(monkeypatch: pytest.MonkeyPatch) -> SubscriptionHealthTracker:
+        """Build a trade tracker with BTC/EUR recovered early and two silent streams."""
+        tracker = SubscriptionHealthTracker(
+            data_stale_threshold_s=100.0,
+            dark_recovery_threshold_multiplier=3.0,
+            dark_recovery_channels=frozenset({"trade"}),
+            slow_retry_base_s=50.0,
+            slow_retry_jitter=0.0,
+        )
+        tracker.set_fast_dark_recovery("trade", frozenset({"BTC/EUR"}))
+        _set_clock(monkeypatch, 0.0)
+        tracker.mark_confirmed("trade", "BTC/EUR")
+        tracker.mark_confirmed("trade", "FWOG/EUR")
+        return tracker
+
+    def test_fast_symbol_is_dark_after_the_stale_threshold_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An early-recovered stream is due after the stale threshold, its neighbour is not.
+
+        Given: Two silent trade streams, one of them listed for early recovery,
+        When: Recovery is queried just before and at the stale threshold,
+        Then: Only the listed stream becomes due, and only at the threshold.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        assert tracker.list_due_dark_recovery(now=99.0) == []
+        due = tracker.list_due_dark_recovery(now=100.0)
+        assert [entry.symbol for entry in due] == ["BTC/EUR"]
+
+    def test_fast_symbol_that_is_only_quiet_is_not_recovered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A trade inside the threshold restarts the silence clock.
+
+        Given: An early-recovered stream that trades again before the threshold,
+        When: Recovery is queried one threshold after the first trade,
+        Then: It is not due.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        _set_clock(monkeypatch, 90.0)
+        tracker.mark_data_seen("trade", "BTC/EUR")
+        assert tracker.list_due_dark_recovery(now=150.0) == []
+
+    def test_fast_symbol_recovery_is_one_at_a_time_and_backs_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A re-subscribe in flight is not repeated, and a stream that stays dark waits longer.
+
+        Given: An early-recovered stream claimed for recovery,
+        When: Recovery is queried again before and after its re-subscribe confirms,
+        Then: It is not listed while pending, and once confirmed again it is due
+            only after the threshold plus the first backoff.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        _set_clock(monkeypatch, 100.0)
+        (entry,) = tracker.list_due_dark_recovery(now=100.0)
+        assert tracker.mark_dark_recovery("trade", "BTC/EUR", expected=entry)
+        assert "BTC/EUR" not in _due_symbols(tracker, 500.0)
+        tracker.mark_confirmed("trade", "BTC/EUR")
+        assert _due_symbols(tracker, 249.0) == []
+        assert _due_symbols(tracker, 250.0) == ["BTC/EUR"]
+
+    def test_clearing_fast_symbols_restores_the_long_threshold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Replacing the list with an empty one returns every stream to the long threshold.
+
+        Given: An early-recovered stream whose listing is then cleared,
+        When: Recovery is queried at the stale threshold and at the long one,
+        Then: Nothing is due at the stale threshold and both are due at the long one.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        tracker.set_fast_dark_recovery("trade", frozenset())
+        assert tracker.list_due_dark_recovery(now=100.0) == []
+        due = tracker.list_due_dark_recovery(now=300.0)
+        assert sorted(entry.symbol for entry in due) == ["BTC/EUR", "FWOG/EUR"]
 
     def test_wildcard_confirm_disables_dark_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A wildcard-seeded confirm is never dark-recovered.

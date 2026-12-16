@@ -1495,6 +1495,11 @@ roster this replay takes many minutes, and each stream stays dark until its
 own subscribe is re-sent. The replay therefore re-sends the streams of the
 priority symbols and of the symbols running strategies read exactly first;
 the rest keep their cached order.
+A trade stream can also go dark without a reconnect. Kraken Spot re-subscribes
+a silent trade stream after the stale threshold of 5 minutes for those same
+symbols, which trade every minute or so, and after 30 minutes for every other
+symbol, for which a long silence is normal. The usual backoff paces a stream
+that stays dark, and a stream waiting for its re-subscribe is not re-sent.
 A deferred or transiently failed replay request gets one paced retry after
 the first attempts. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same
