@@ -13267,7 +13267,13 @@ class TestStableReconExecIds:
         captured: list[Any] = []
         ex._process_execution = AsyncMock(side_effect=lambda e: captured.append(e))
         snapshot = SimpleNamespace(
-            id="ex-stable", status=status, filled=0.0, price=None, average_price=None
+            id="ex-stable",
+            status=status,
+            amount=0.0,
+            filled=0.0,
+            remaining=0.0,
+            price=None,
+            average_price=None,
         )
         await ex._emit_disappeared_terminal("kraken", "ex-stable", pending, snapshot)
         assert captured[0].exec_type == exec_type
@@ -13357,7 +13363,16 @@ class TestRecoveryWatermarkSeeding:
         mock_client = AsyncMock()
         mock_client.get_order_fill_summary = AsyncMock(return_value=None)
         mock_client.supports_fill_summary = False
-        snap = SimpleNamespace(id="ex-1", filled=snap_filled, price=100.0, status=snap_status)
+        order = db_order or _make_db_order()
+        order_size = float(order.get("size", 1.0))
+        snap = SimpleNamespace(
+            id="ex-1",
+            amount=order_size,
+            filled=snap_filled,
+            remaining=max(0.0, order_size - snap_filled),
+            price=100.0,
+            status=snap_status,
+        )
         if snap_status == ExchangeOrderStatusEnum.OPEN:
             mock_client.get_orders = AsyncMock(return_value=[snap])
         else:
@@ -13365,7 +13380,7 @@ class TestRecoveryWatermarkSeeding:
             mock_client.get_order = AsyncMock(return_value=snap)
         ex.exchange_client = mock_client
         repo = AsyncMock(spec=SQLAlchemyRepository)
-        repo.get_active_orders_for_recovery = AsyncMock(return_value=[db_order or _make_db_order()])
+        repo.get_active_orders_for_recovery = AsyncMock(return_value=[order])
         repo.get_fill_venue_events_for_order = AsyncMock(return_value=fill_rows)
         repo.get_executions_for_order = AsyncMock(
             return_value=[{"exec_id": exec_id, "size": size} for exec_id, size in execs]
@@ -15470,7 +15485,14 @@ class TestRecoveryAdoptedRepublish:
         mock_client = AsyncMock()
         mock_client.get_order_fill_summary = AsyncMock(return_value=None)
         mock_client.supports_fill_summary = False
-        snap = SimpleNamespace(id="ex-1", filled=0.0, price=100.0, status=snap_status)
+        snap = SimpleNamespace(
+            id="ex-1",
+            amount=1.0,
+            filled=0.0,
+            remaining=1.0,
+            price=100.0,
+            status=snap_status,
+        )
         if unverifiable:
             mock_client.get_orders = AsyncMock(return_value=[])
             mock_client.get_order = AsyncMock(side_effect=RuntimeError("venue down"))

@@ -424,6 +424,11 @@ class ExchangeOrderSnapshot:
     the authoritative requested order quantity from synthesized observations
     that can know only a cumulative fill. Durable repair must preserve the
     original request size for the latter.
+
+    ``filled_reported`` distinguishes venue snapshots whose execution quantity
+    was explicitly reported as a finite non-negative number by the venue from
+    snapshots where a converter substituted ``0.0`` for an absent, blank, or
+    invalid venue quantity field.
     """
 
     id: str
@@ -448,6 +453,7 @@ class ExchangeOrderSnapshot:
     counter_filled: float | None = None
     counter_filled_decimal: str | None = None
     amount_is_order_size: bool = True
+    filled_reported: bool = True
     reduce_only: bool = False
 
 

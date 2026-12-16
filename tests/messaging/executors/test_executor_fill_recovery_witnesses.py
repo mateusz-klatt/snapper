@@ -1715,3 +1715,137 @@ async def test_spot_held_placeholder_cancel_reconcile_keeps_terminal_total_none(
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
     assert order.client_order_id not in executor.pending_orders
+
+
+_ABSENT = object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_vol_exec",
+    [_ABSENT, None, "", "   ", "nan", "inf", "-inf", "-0.5", "bad", True],
+    ids=[
+        "absent",
+        "none",
+        "empty",
+        "blank",
+        "nan",
+        "inf",
+        "neg-inf",
+        "negative",
+        "unparseable",
+        "bool",
+    ],
+)
+@pytest.mark.parametrize("path", ["cancel", "reconcile-canceled", "reconcile-expired"])
+async def test_native_kraken_incomplete_vol_exec_leaves_terminal_total_none(
+    raw_vol_exec: object, path: str
+) -> None:
+    """Reject absent, blank, or invalid native vol_exec as unproven on cancel and recon.
+
+    Given: A native Kraken order payload with positive vol="2" and an absent, blank, non-finite,
+        negative, or invalid vol_exec converted through KrakenExchangeClient._convert_kraken_user_order,
+    When: The snapshot enters either REST cancel finalization or Spot disappeared-order
+        reconciliation (canceled or expired) with no held proof,
+    Then: filled_reported is False and the recorded order_terminal keeps cum_fill_size=None.
+    """
+    executor, order, pending, _, _ = _setup_durable_witness_executor()
+    status_wire = "expired" if path == "reconcile-expired" else "canceled"
+    payload: dict[str, object] = {
+        "status": status_wire,
+        "vol": "2",
+        "price": "100.0",
+        "opentm": 1700000000.0,
+        "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+    }
+    if raw_vol_exec is not _ABSENT:
+        payload["vol_exec"] = raw_vol_exec
+    converter_client = KrakenExchangeClient()
+    snapshot = converter_client._convert_kraken_user_order("ex-1", payload, order.instrument)
+    assert snapshot.amount == pytest.approx(2.0)
+    assert snapshot.filled == 0.0
+    assert snapshot.filled_reported is False
+
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = AsyncMock()
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    if path == "cancel":
+        cancel = OrderCancelData(
+            public_id="cancel-native-missing-exec",
+            timestamp=datetime.now(UTC),
+            session_id="s1",
+            sequence_id=7,
+            exchange=ExchangeEnum.KRAKEN,
+            instrument=order.instrument,
+            client_order_id=order.client_order_id,
+            exchange_order_id="ex-1",
+        )
+        await executor._handle_cancel_result(cancel, snapshot, ExchangeEnum.KRAKEN)
+    else:
+        assert executor.exchange_client is not None
+        executor.exchange_client.get_order = AsyncMock(return_value=snapshot)
+        await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] is None
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None:
+    """Admit explicit native zero vol_exec while rejecting missing CCXT filled and invalid floats.
+
+    Given: Native Kraken orders with explicit vol_exec="0", a CCXT order with filled=None and
+        remaining=amount, and direct snapshots with non-finite, negative, or mismatched quantities,
+    When: Converted through the real Kraken converters and evaluated by _proven_cancelled_fill,
+    Then: Only explicit finite reported quantities summing to amount prove a terminal fill total.
+    """
+    executor, order, pending, _, _ = _setup_durable_witness_executor()
+    converter_client = KrakenExchangeClient()
+    explicit_zero = converter_client._convert_kraken_user_order(
+        "ex-1",
+        {
+            "status": "canceled",
+            "vol": "2",
+            "vol_exec": "0",
+            "price": "100.0",
+            "opentm": 1700000000.0,
+            "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+        },
+        order.instrument,
+    )
+    assert explicit_zero.filled_reported is True
+    assert base_module._proven_cancelled_fill(explicit_zero) == 0.0
+
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    assert executor.exchange_client is not None
+    executor.exchange_client.get_order = AsyncMock(return_value=explicit_zero)
+    await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == 0.0
+
+    ccxt_missing_filled = converter_client._convert_ccxt_order(
+        {
+            "id": "ex-ccxt",
+            "symbol": "BTC/EUR",
+            "side": "buy",
+            "type": "limit",
+            "status": "canceled",
+            "amount": 2.0,
+            "filled": None,
+            "remaining": 2.0,
+            "timestamp": 1700000000000,
+        }
+    )
+    assert ccxt_missing_filled.filled_reported is False
+    assert base_module._proven_cancelled_fill(ccxt_missing_filled) is None
+
+    base_snap = _witness_snapshot(order, 0.4, ExchangeOrderStatusEnum.CANCELED)
+    assert base_module._proven_cancelled_fill(replace(base_snap, filled=float("nan"))) is None
+    assert base_module._proven_cancelled_fill(replace(base_snap, remaining=float("inf"))) is None
+    assert base_module._proven_cancelled_fill(replace(base_snap, remaining=-0.1)) is None
+    assert base_module._proven_cancelled_fill(replace(base_snap, remaining=0.5)) is None

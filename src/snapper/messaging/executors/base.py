@@ -1025,14 +1025,23 @@ def _fill_delta(cumulative: float, previous: float, exact: bool) -> float:
 def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
     """Return the final fill of a cancelled order when the venue accounted for all of it.
 
-    Some cancel replies carry no quantities and arrive as zeros. Only a
-    snapshot whose filled and remaining sizes add up to the order is evidence
-    that no further fill report is outstanding.
+    Some cancel replies carry no quantities and arrive as zeros, and venue
+    converters normalize an absent, blank, or invalid execution quantity to
+    zero while setting ``filled_reported=False``. Only a snapshot whose
+    venue-reported, finite, non-negative filled and remaining sizes add up to a
+    positive order amount proves that no further fill report is outstanding.
     """
-    amount = getattr(snapshot, "amount", 0.0)
-    remaining = getattr(snapshot, "remaining", 0.0)
-    if amount > 0 and math.isclose(snapshot.filled + remaining, amount):
-        return snapshot.filled
+    if not getattr(snapshot, "filled_reported", True):
+        return None
+    amount = snapshot.amount
+    filled = snapshot.filled
+    if not math.isfinite(amount) or not math.isfinite(filled) or amount <= 0.0 or filled < 0.0:
+        return None
+    remaining = snapshot.remaining
+    if not math.isfinite(remaining) or remaining < 0.0:
+        return None
+    if math.isclose(filled + remaining, amount):
+        return filled
     return None
 
 

@@ -1064,7 +1064,8 @@ is blocked, the executor logs
 the stream terminal), withholds the `CANCELLED` / `EXPIRED` event, and keeps
 the order tracked so reconciliation books the remainder first. Once the
 booked cumulative covers what the venue reported, the `order_terminal` row
-records that booked `cum_fill_size` and the terminal publishes. If draining
+records the venue-proven `cum_fill_size` (or `NULL` when the venue reported no
+proven final total) and the terminal publishes. If draining
 queued fills completes the order before the terminal runs, the order closes
 as filled and no cancel terminal is recorded or published.
 

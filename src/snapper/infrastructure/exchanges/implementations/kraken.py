@@ -588,6 +588,29 @@ def _kraken_user_order_descr(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _mapping_nonneg_finite_float(mapping: dict[str, Any], key: str) -> float | None:
+    """Return a non-negative finite float field value, or None when absent or invalid."""
+    raw = mapping.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _reported_float(value: float | None) -> float:
+    """Return a parsed non-negative float or zero when absent."""
+    return 0.0 if value is None else value
+
+
 def _mapping_float_value(mapping: dict[str, Any], key: str) -> float:
     """Return a float field value, treating missing or blank values as zero."""
     value = mapping.get(key)
@@ -5057,6 +5080,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         ccxt_symbol = ccxt_order.get("symbol")
         native_symbol = ccxt_to_native(ccxt_symbol) if ccxt_symbol else ""
         info = ccxt_order.get("info")
+        raw_amount = _mapping_nonneg_finite_float(ccxt_order, "amount")
+        raw_filled = _mapping_nonneg_finite_float(ccxt_order, "filled")
+        raw_remaining = _mapping_nonneg_finite_float(ccxt_order, "remaining")
         return ExchangeOrderSnapshot(
             id=ccxt_order["id"],
             reduce_only=ccxt_order.get("reduceOnly") is True
@@ -5065,11 +5091,11 @@ class KrakenExchangeClient(ExchangeClientBase):
             symbol=native_symbol,
             side=_CCXT_SIDE_MAP.get(ccxt_order.get("side", ""), OrderSideEnum.BUY),
             type=_resolve_ccxt_order_type(ccxt_order),
-            amount=float(ccxt_order.get("amount") or 0),
+            amount=_reported_float(raw_amount),
             price=_resolve_ccxt_fill_price(ccxt_order),
             status=_CCXT_STATUS_MAP[ccxt_order["status"]],
-            filled=float(ccxt_order.get("filled") or 0),
-            remaining=float(ccxt_order.get("remaining") or 0),
+            filled=_reported_float(raw_filled),
+            remaining=_reported_float(raw_remaining),
             timestamp=(
                 ccxt_order["timestamp"] / 1000.0 if ccxt_order.get("timestamp") else time.time()
             ),
@@ -5078,6 +5104,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 str(ccxt_order["fee"]["currency"])
                 if ccxt_order.get("fee") and ccxt_order["fee"].get("currency")
                 else None
+            ),
+            filled_reported=(
+                raw_amount is not None and raw_filled is not None and raw_remaining is not None
             ),
         )
 
@@ -5112,8 +5141,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             KeyError: If the order ``status`` is missing or unknown.
         """
         descr = _kraken_user_order_descr(payload)
-        amount = _mapping_float_value(payload, "vol")
-        filled = _mapping_float_value(payload, "vol_exec")
+        raw_amount = _mapping_nonneg_finite_float(payload, "vol")
+        raw_filled = _mapping_nonneg_finite_float(payload, "vol_exec")
+        amount = _reported_float(raw_amount)
+        filled = _reported_float(raw_filled)
         order_type = _resolve_kraken_user_order_type(_mapping_string_value(descr, "ordertype"))
         limit_price = _resolve_kraken_user_limit_price(descr, order_type)
         average_price = _mapping_float_value(payload, "price")
@@ -5135,6 +5166,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             fee_currency=_resolve_kraken_user_fee_currency(
                 native_symbol, _mapping_string_value(payload, "oflags"), fee
             ),
+            filled_reported=raw_amount is not None and raw_filled is not None,
             reduce_only=payload.get("reduce_only") is True,
         )
 
