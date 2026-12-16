@@ -290,14 +290,14 @@ class KrakenWalletAdmission:
                                 store,
                                 send.client_id,
                                 send.terms,
-                                snapshot,
+                                snapshot.evidence,
                             )
                             await session.flush()
                         deadline = await self._claim_observed(store, send, snapshot)
                 finally:
                     await session.commit()
                 return deadline
-        except (LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError):
+        except LiveSubmitRefusalError, LiveWalletSubmitAlreadyStartedError:
             raise
         except WalletCredentialChangedError as exc:
             raise LiveSubmitRefusalError(str(exc)) from exc
@@ -357,9 +357,9 @@ class KrakenWalletAdmission:
 
         At most one filled reservation closes, the one Kraken reported first
         among those whose positions agree. The others need further pairs. An
-        order without a fill needs no pair and is not limited. No reservation
-        closes while its durable fill events do not account for Kraken's
-        report, see :func:`_close_withheld`.
+        order without a fill also needs an agreeing pair and does not spend
+        it. A reservation settles or closes only when its durable fill
+        events account for Kraken's report, see :func:`_close_withheld`.
 
         Returns:
             Whether the snapshot closed a filled reservation and is spent.
@@ -378,7 +378,7 @@ class KrakenWalletAdmission:
             closes_fill = fact == "closed" and reservation.settled
             if fact is None or (closes_fill and spent):
                 continue
-            if fact == "closed" and await _close_withheld(store, client_id, reservation):
+            if await _close_withheld(store, client_id, reservation):
                 continue
             spent = spent or closes_fill
             store.record_fact(client_id, fact, {"basis": "snapshot"})
@@ -422,7 +422,12 @@ class KrakenWalletAdmission:
         if report.filled is None or report.filled > reservation.counted:
             if reservation.unusable_report_at is not None:
                 return False
-            store.record_fact(reservation.client_id, "unusable_report", recorded_at=received_at)
+            detail: JsonObject | None = (
+                None if report.filled is None else {"filled": str(report.filled)}
+            )
+            store.record_fact(
+                reservation.client_id, "unusable_report", detail, recorded_at=received_at
+            )
             return True
         store.record_fact(
             reservation.client_id,
@@ -466,12 +471,14 @@ class KrakenWalletAdmission:
 async def _close_withheld(
     store: LiveWalletStore, client_id: str, reservation: WalletReservation
 ) -> bool:
-    """Keep a reservation open while its durable executions do not match Kraken's report.
+    """Keep a reservation unsettled while its durable executions do not match Kraken's report.
 
-    Agreeing balances only show that the account stopped moving. A closed
-    reservation no longer claims anything, so it may close only once its
+    Agreeing balances only show that the account stopped moving. A settled
+    reservation counts only Kraken's reported execution towards exposure, and
+    a closed one claims nothing, so it may settle and close only once its
     identified fills and any stated cumulative account for the executed
-    quantity Kraken reported.
+    quantity Kraken reported. A contradiction keeps the full claim, and the
+    live halt pager reports it at once under the latch.
     """
     terminal = reservation.terminal
     assert terminal is not None, "only a reported reservation reaches its close"
@@ -481,7 +488,7 @@ async def _close_withheld(
     if verdict == "accounted":
         return False
     logger.error(
-        "Live order {} stays reserved: Kraken reported {} executed, its events state {} "
+        "Live order {} stays fully reserved: Kraken reported {} executed, its events state {} "
         "and its identified fills show {} ({})",
         client_id,
         terminal.filled,

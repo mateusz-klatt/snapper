@@ -28,9 +28,9 @@ from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
-from snapper.data.live_halt_store import BlockedLiveOrder
+from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import LatchedEpisode
-from snapper.data.live_halt_store import blocked_live_orders
+from snapper.data.live_halt_store import contradicted_orders
 from snapper.data.live_halt_store import latched_episodes
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -40,6 +40,8 @@ LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode is history and no longer worth a page."""
+_ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+"""Use the order's lifetime for evidence that can reappear after any latch."""
 
 type AlertRowEmitter = Callable[[AlertEventInsertRow, datetime], Awaitable[None]]
 
@@ -105,15 +107,12 @@ def build_live_halt_alert_row(
             _protection_body(protection)
             if protection is not None
             else (
-                f"The live halt was latched: {episode.reason}. Working live orders are being "
-                "cancelled. Protective cancel outcomes are pending. Open positions are unknown."
+                "The live halt was latched. Working live orders are being cancelled. "
+                "Protective cancel outcomes are pending. Open positions are unknown."
             )
         ),
         payload={
             "episode_id": episode.episode_id,
-            "reason": episode.reason,
-            "actor_kind": episode.actor_kind,
-            "actor": episode.actor,
             "latched_at": episode.latched_at.isoformat(),
             "body_suppressed": False,
             **details,
@@ -124,24 +123,28 @@ def build_live_halt_alert_row(
     )
 
 
-def build_blocked_order_alert_row(
-    episode: LatchedEpisode,
-    order: BlockedLiveOrder,
+def build_contradicted_order_alert_row(
+    order: ContradictedOrder,
     user_public_id: str,
     operator_public_id: str | None,
 ) -> AlertEventInsertRow:
-    """Build the safety-critical page for an ended order that holds back exits.
+    """Build the safety-critical page for an order whose fills contradict Kraken.
 
     Args:
-        episode: The active latched episode.
-        order: The blocked order.
-        user_public_id: Recipient.
+        order: The contradicted order.
+        user_public_id: Recipient, an owner of the order's wallet or a resetter.
         operator_public_id: Owning operator of the recipient, when known.
 
     Returns:
         The alert row for the normal persistence and delivery path.
     """
-    market = f"{order.exchange} {order.instrument}"
+    cumulative = "" if order.stated is None else f" The recorded cumulative is {order.stated}."
+    report = (
+        f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
+        f"but its fill events show {order.shown}.{cumulative}"
+        if order.reported.is_finite()
+        else f"Order {order.client_order_id} has an unusable terminal execution total."
+    )
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -149,25 +152,22 @@ def build_blocked_order_alert_row(
         alert_type=LIVE_HALT_ALERT_TYPE,
         priority="high",
         is_safety_critical=True,
-        title="Live halt exits held back",
+        title="Live wallet exits held back",
         body=(
-            f"Order {order.client_order_id} on {market} still claims {order.claim} of the "
-            f"position: {order.reason}. Exits on {market} larger than the rest are refused "
-            "until its evidence is reconciled."
+            f"{report} It keeps its full claim, and exits "
+            "of its asset larger than the rest wait until the record is reconciled."
         ),
         payload={
-            "episode_id": episode.episode_id,
-            "latched_at": episode.latched_at.isoformat(),
-            "exchange": order.exchange,
-            "instrument": order.instrument,
             "client_order_id": order.client_order_id,
             "live_wallet_public_id": order.wallet_public_id,
-            "blocked_reason": order.reason,
-            "claim": str(order.claim),
+            "reported": str(order.reported),
+            "stated": None if order.stated is None else str(order.stated),
+            "shown": str(order.shown),
+            "severity": "ERROR",
             "body_suppressed": False,
         },
-        dedup_key=f"live_halt.{episode.episode_id}.blocked.{order.client_order_id}",
-        thread_key=f"snapper.live_halt.{episode.episode_id}",
+        dedup_key=f"live_halt.contradicted.{order.wallet_public_id}.{order.client_order_id}",
+        thread_key=f"snapper.order.{order.client_order_id}",
         source_topic=None,
     )
 
@@ -221,16 +221,21 @@ def _protection_body(protection: HaltProtection) -> str:
     return f"Cancelled protective orders: {orders}. Open positions: {positions or empty}."
 
 
-async def _wallet_recipients(
-    repo: Repository, protection: HaltProtection, now: datetime
-) -> dict[str, set[str]]:
-    """Resolve wallet ownership before showing any wallet data to a recipient."""
+def _protected_wallets(protection: HaltProtection) -> set[str]:
+    """List the wallets whose data a protection page shows."""
     wallets = {row.wallet_public_id for row in protection.open_positions or ()}
     wallets.update(
         row.wallet_public_id
         for row in protection.cancelled_protective_orders or ()
         if row.wallet_public_id is not None
     )
+    return wallets
+
+
+async def _wallet_recipients(
+    repo: Repository, wallets: set[str], now: datetime
+) -> dict[str, set[str]]:
+    """Resolve wallet ownership before showing any wallet data to a recipient."""
     return {
         wallet: set(
             await resolve_portfolio_drift_recipient_operators(
@@ -311,30 +316,43 @@ class LiveHaltPagingScanner:
         reference = now if now is not None else datetime.now(UTC)
         async with self._repo.session() as session:
             episodes = await latched_episodes(session, reference - _PAGING_HORIZON)
-        if not episodes:
-            return
-        recipients = await resolve_live_halt_recipients(self._repo, reference)
-        if not recipients:
+        recipients = await resolve_live_halt_recipients(self._repo, reference) if episodes else {}
+        if episodes and not recipients:
             logger.critical("live_halt_paging: nobody to page for the latched live halt")
         for episode in episodes:
             for user, operator in sorted(recipients.items()):
-                await self._page(build_live_halt_alert_row(episode, user, operator), reference)
+                await self._page(
+                    build_live_halt_alert_row(episode, user, operator),
+                    reference,
+                    episode.latched_at,
+                )
+        await self._page_contradicted(reference)
         if recipients:
             for episode in episodes:
                 await self._page_protection(episode, recipients, reference)
-            active = [episode for episode in episodes if episode.active]
-            if active:
-                await self._page_blocked(active[-1], recipients, reference)
 
-    async def _page_blocked(
-        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
-    ) -> None:
-        """Page once per ended order whose missing evidence holds back exits under the latch."""
+    async def _page_contradicted(self, now: datetime) -> None:
+        """Page once per contradicted order, only to its wallet's owners and to resetters."""
         async with self._repo.session() as session:
-            blocked = await blocked_live_orders(session)
-        for order in blocked:
-            for user, operator in sorted(recipients.items()):
-                await self._page(build_blocked_order_alert_row(episode, order, user, operator), now)
+            contradicted = await contradicted_orders(session)
+        if not contradicted:
+            return
+        wallets = sorted({order.wallet_public_id for order in contradicted})
+        owners = {
+            wallet: await resolve_portfolio_drift_recipient_operators(
+                repo=self._repo, wallet_public_id=wallet, now=now
+            )
+            for wallet in wallets
+        }
+        resetters: dict[str, str | None] = dict.fromkeys(await self._resetters())
+        for order in contradicted:
+            for user, operator in sorted((resetters | owners[order.wallet_public_id]).items()):
+                row = build_contradicted_order_alert_row(order, user, operator)
+                await self._page(row, now, _ORDER_DEDUP_SINCE)
+
+    async def _resetters(self) -> set[str]:
+        """List the users who may reset the latch and therefore see every wallet."""
+        return set(await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
 
     async def _page_protection(
         self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
@@ -351,10 +369,8 @@ class LiveHaltPagingScanner:
             protection.cancelled_protective_orders or protection.open_positions
         ):
             return
-        owners = await _wallet_recipients(self._repo, protection, now)
-        resetters = set(
-            await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value)
-        )
+        owners = await _wallet_recipients(self._repo, _protected_wallets(protection), now)
+        resetters = await self._resetters()
         for user, operator in sorted(recipients.items()):
             visible = (
                 protection
@@ -364,17 +380,20 @@ class LiveHaltPagingScanner:
                 )
             )
             if incomplete or visible.cancelled_protective_orders or visible.open_positions:
-                await self._page(build_live_halt_alert_row(episode, user, operator, visible), now)
+                await self._page(
+                    build_live_halt_alert_row(episode, user, operator, visible),
+                    now,
+                    episode.latched_at,
+                )
 
-    async def _page(self, row: AlertEventInsertRow, now: datetime) -> None:
+    async def _page(self, row: AlertEventInsertRow, now: datetime, since: datetime) -> None:
         """Emit one page unless it exists, keeping other recipients independent."""
         try:
-            latched_at = datetime.fromisoformat(str((row["payload"] or {})["latched_at"]))
             if not await check_dedup_since(
                 repo=self._repo,
                 user_public_id=row["user_public_id"],
                 dedup_key=str(row["dedup_key"]),
-                since=latched_at,
+                since=since,
             ):
                 await self._emit_alert_row(row, now)
         except Exception:

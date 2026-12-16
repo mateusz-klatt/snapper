@@ -1538,6 +1538,41 @@ def apply_kraken_already_subscribed_filter() -> None:
     log_kraken_sdk_patches_status()
 
 
+def _replay_order(
+    connector: ConnectSpotWebsocket, subscriptions: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], int]:
+    """Move the subscriptions the owning publisher needs first to the front.
+
+    The paced replay of a large public cache takes many minutes, and a stream
+    stays dark until its own subscribe is re-sent. A publisher that implements
+    ``_replay_subscription_first`` names the subscriptions to re-send first;
+    both groups keep their cached order. Without such a publisher the order is
+    unchanged, and so it is when the hook raises. The caller orders after the
+    socket is ready, so a roster refreshed during the handshake counts.
+
+    Args:
+        connector: The connector being recovered.
+        subscriptions: Snapshot of the connector's subscription cache.
+
+    Returns:
+        The replay order and the number of subscriptions moved to the front.
+    """
+    publisher = _CONNECTOR_PUBLISHERS.get(id(connector))
+    first_hook = getattr(publisher, "_replay_subscription_first", None)
+    if first_hook is None:
+        return subscriptions, 0
+    try:
+        flags = [bool(first_hook(subscription)) for subscription in subscriptions]
+    except Exception as error:
+        logger.warning(
+            "kraken-sdk replay priority failed ({}); keeping cached order", type(error).__name__
+        )
+        return subscriptions, 0
+    first = [sub for sub, flag in zip(subscriptions, flags, strict=True) if flag]
+    rest = [sub for sub, flag in zip(subscriptions, flags, strict=True) if not flag]
+    return first + rest, len(first)
+
+
 async def _patched_recover_subscriptions(self: ConnectSpotWebsocket, event: asyncio.Event) -> None:
     """Paced replacement for ``ConnectSpotWebsocket._recover_subscriptions``.
 
@@ -1556,7 +1591,10 @@ async def _patched_recover_subscriptions(self: ConnectSpotWebsocket, event: asyn
     This replacement preserves the SDK's recovery semantics — re-subscribe
     every tracked subscription, in order, once the readiness event is set —
     but sleeps ``_RESUBSCRIBE_PACE_S`` between consecutive sends so the burst
-    stays under the rate limit. The cache is snapshotted before iterating so
+    stays under the rate limit. The subscriptions the owning publisher needs
+    first (see :func:`_replay_order`) are re-sent before the rest, so the
+    streams strategies read are not left dark for the whole replay. The cache
+    is snapshotted before iterating so
     a concurrent ``_manage_subscriptions`` append cannot disturb the sweep,
     and the SDK's per-symbol ``OK`` log plus full-cache dump are collapsed to
     a single count-based summary to keep reconnects quiet.
@@ -1576,6 +1614,9 @@ async def _patched_recover_subscriptions(self: ConnectSpotWebsocket, event: asyn
     total = len(subscriptions)
     logger.info("kraken-sdk recover {} subscriptions ({}): waiting", scope, total)
     await event.wait()
+    subscriptions, first = _replay_order(self, subscriptions)
+    if first:
+        logger.info("kraken-sdk recover {} subscriptions: {} sent first", scope, first)
     for index, subscription in enumerate(subscriptions):
         await self.client.subscribe(params=subscription)
         if index < total - 1:

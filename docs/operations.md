@@ -1962,8 +1962,9 @@ configured database.
     what remains unknown, even if the venue is unreachable. Wallet owners see
     their wallets. Reset permission holders see all available details.
 
-A Kraken close can be placed immediately. When the wallet reserves a proven
-reduction under the latch, it records the episode in the same transaction.
+A Kraken close can be placed as soon as the unclaimed position covers it.
+When the wallet reserves a proven reduction under the latch, it records the
+episode in the same transaction.
 The sweep leaves that order alone for this episode only. The send claim
 checks the proof again. An earlier order, including a protective order, stays
 a target even if its host clock was fast. A later stop after reset covers
@@ -2006,61 +2007,28 @@ with the latch released. Cancels and paper trading remain available.
 A Kraken spot order passes a set latch only when durable evidence proves all of the following:
 
 - it trades the product that holds the position: an unlevered sell against
-    owned coins, or a `reduce_only` order against a margin position
-- its quantity, plus every other working or not yet settled order on the same
-    side, fits inside the position
-- the position already contains every stored fill
+    owned inventory other than the wallet's EUR settlement balance, or a
+    `reduce_only` order against a margin position
+- its quantity, plus every other active claim on that side for the same
+    base asset, fits inside the position
+- the position already contains every stored fill for that pair
 
-A cash or margin exit fits when it is no larger than the position actually
-held minus the remaining quantity of every other unsettled order on the same
-side. A partial fill reduces a sibling's remaining claim. The proof and the
-wallet's send check use the same rule, in exact decimals. Fees are neither
-credited nor reserved. With a long of 1.0 and a sale of 0.6 that has filled
-0.3:
+An active sibling claims its full sent quantity across all pairs of the base
+asset. A BTC-USD sell can therefore hold back a BTC-EUR sell. Partial fills,
+terminal reports and reported cumulative quantities leave the claim in place.
+For example, with 1.0 BTC held and a sibling sale of 0.6 BTC, up to 0.4 BTC
+remains available to another sale. An exit of 0.9 BTC waits and can retry as
+`live_halt_reduction_unproven` when settlement releases the claim.
 
-- if the fee was charged in base, the position is 0.6976, so a stop of 0.3976
-    passes and one of 0.4 waits
-- if the fee was charged in quote, for example with `oflags=fciq`, the position
-    is 0.7, and a stop of 0.4 passes
-
-An ended sibling claims nothing once a durable `order_terminal` event or a
-filled `fill_observed` event states its cumulative executed quantity and the
-booked fills reach it. Without that total it may still have executed its whole
-quantity, so it keeps the rest of its claim. Two kinds of settled evidence end
-it without a stated total:
-
-- its wallet reservation settled or closed against agreeing account snapshots,
-    and the identified fills match the executed quantity Kraken reported for it
-- it was refused after a submit with an unknown outcome, the executor then
-    recorded `order_rejected` because Kraken twice did not know the order, and
-    no other venue event exists for it
-
-A fill row that shows more than the stated total, with or without an id,
-contradicts it. The total is then ignored and the sibling keeps its whole
-quantity. Kraken states a cancel that executed nothing with a zero
-cumulative, and that zero is kept as a stated total.
-
-Only a fill with an execution or trade id reduces a claim, and a redelivered
-row with an id already seen counts once. A fill without an id cannot be told
-apart from a redelivery, so it never reduces a claim. In the position, only
-the part such a fill may have overstated stays unproven: an id-less fill that
-grew the position, or an id-less fill that shrank it but that the trader
-merged as a repeat of an earlier one. With a long of 1.5, built from an identified buy of 1 and an
-id-less buy of 0.5, a stop of 1.0 passes and one of 1.01 waits as
-`live_halt_reduction_unproven`. No such fill blocks the whole market.
-
-Every check logs an error for each ended order whose claim cannot shrink, with
-the reason: `fill without an id`, `fill above the stated total` or `no stated
-executed total`. While the latch is set, the notification scan also pages
-every recipient at once, as a safety-critical `live_halt_latched` alert that
-names the venue, the market, the client order id, the reason and the claimed
-quantity. Each order is paged once per episode. See
-[Exits held back by missing evidence](#exits-held-back-by-missing-evidence).
-
-A future fee ends at the venue. Kraken cannot sell more cash than the account
-holds, and it clamps a `reduce_only` order to the open position. Only gross
-executions settle a reported venue fill. A later unrelated fill does not
-release that claim.
+The claim ends when wallet reconciliation closes the reservation. That
+requires two complete account snapshots that agree after the settlement delay
+and durable fills that account for Kraken's reported execution. Terminal
+quantities, including an explicit zero, must agree on the market's quantity
+step. A contradiction keeps the full claim or restores it if the reservation
+already closed. The next notification scan sends a
+safety-critical `live_halt_latched` alert at ERROR severity to the order's
+wallet owners and users with `reset:live_halt`. Each recipient sees one
+contradiction alert per order per episode.
 
 Trading mode still applies, and so do the caps as described under
 [Live caps and closing orders](#live-caps-and-closing-orders).
@@ -2095,28 +2063,37 @@ checks again and drops it. A timed out index drop leaves the latch and the revis
 downgrade can simply be rerun. If a stop is set between the two checks, the
 downgrade is refused with the latch intact and only the two indexes gone.
 
-### Exits held back by missing evidence
+### Exits waiting for settlement
 
-An ended order whose claim cannot shrink holds back only exits larger than the
-held position minus every remaining claim. Smaller exits still pass. The page
-and the error log name the order. Snapper has no command that repairs or
-overrides venue evidence, so the owner uses the existing tools:
-
-1. Compare the order at Kraken with the reason in the page.
-2. If Kraken reports an executed quantity that the order's identified fills
-    match, wait for wallet reconciliation. Once its reservation settles, two
-    agreeing snapshots after the settlement delay close it, and the claim ends
-    on its own. A reservation whose fills disagree with Kraken never closes
-    this way, and each pass logs `stays reserved` as an error.
-3. If the evidence stays contradictory or incomplete, close the rest of the
-    position by hand at Kraken. The latch keeps every new entry out meanwhile.
+1. Check the order and remaining position at Kraken. A sibling can hold back
+    a larger exit even after Kraken reports it terminal. A smaller exit can
+    proceed if the remaining quantity covers it.
+2. If the reported execution and durable fills agree, allow wallet
+    reconciliation to confirm the order. The observed wait is 60–300 seconds
+    under normal operation. It depends on when reconciliation sees the report,
+    the configured settlement delay and when two complete snapshots agree.
+    Failed reads, changing balances and several pending fills can extend it.
+    The executor retries within the original dispatch TTL. If a fired bracket
+    or trailing-stop child expires first, the plan can create a fresh child
+    once the previous command is durably proven unplaced and the exit passes
+    current admission. The plan retains the fired close across restarts. A
+    child with a send claim or ambiguous venue evidence stays in reconciliation.
+3. If contradictory or incomplete evidence keeps an urgent exit waiting, use
+    the existing owner manual stop path. Keep the latch set, confirm the
+    sibling orders and position at Kraken, and close the remaining position
+    by hand there. The latch sweep can cancel resting venue orders, including
+    orders placed by hand. Verify the fill and remaining position directly at
+    Kraken.
 4. Once the wallet is flat, follow [Releasing the latch](#releasing-the-latch).
-    An unresolved order there needs the documented
+    An unresolved order requires the documented
     `"override_unresolved": true`, which the reset audit records.
 
-[`live-wallet-release`](cli.md#live-wallet-release) frees only the wallet
-reservation of an order Kraken cannot settle. It never ends a halt claim
-unless Kraken's reported execution matches the identified fills.
+Use [`live-wallet-release`](cli.md#live-wallet-release) for the documented
+operator release cases. The claim stays in place until two consecutive,
+unused account snapshots taken after the operator close agree on the position
+at the account that sent the order. The explicit
+old-account-unreachable override releases that account's claims. Contradictory
+fills keep an ordinary release claimed and remain visible to the halt pager.
 
 ### Releasing the latch
 

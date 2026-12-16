@@ -87,6 +87,7 @@ from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
@@ -1108,25 +1109,44 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._release_committed_candle_identities(rows)
         self._forget_acknowledged_live_identities(rows)
 
+    def _catchup_pending_identity(self, row: CandleUpsertRow) -> bool:
+        """Check whether a present minute still needs a fenced identity readback."""
+        key = (row["instrument_public_id"], row["timeframe"], row["open_at"])
+        return key in self._pending_candle_identities
+
+    def _interrupted_strategy_hour(
+        self, symbol: str, now: datetime, changes: set[datetime]
+    ) -> datetime | None:
+        """Prefer the oldest interrupted hour that still needs a source change.
+
+        A closed window awaiting announcement may already have every minute.
+        Pending identity readbacks alone do not count as source changes.
+        """
+        if symbol not in self._strategy_symbols:
+            return None
+        current = now.replace(minute=0, second=0, microsecond=0)
+        previous = _CandleRepairKey(symbol, "1h", current - timedelta(hours=1))
+        if self._voided_candle_announcement_expiry(previous, now) is not None and any(
+            previous.window_begin <= minute < current for minute in changes
+        ):
+            return previous.window_begin
+        if _CandleRepairKey(symbol, "1h", current) in self._voided_candle_windows and any(
+            minute >= current for minute in changes
+        ):
+            return current
+        return None
+
     async def _insert_catchup_candle_rows(
         self, rows: list[CandleUpsertRow]
     ) -> list[CandleUpsertRow]:
         """Serialize quiet native commits with live identity choice after REST acquisition.
 
         Args:
-            rows: Full closed native observations acquired outside the local gate.
+            rows: Missing minutes or unresolved identities selected by preflight.
 
         Returns:
             Newly inserted rows after acknowledgement and identity retirement, empty on replay.
         """
-        missing = await self._require_repository().filter_missing_candles(rows)
-        pending = any(
-            (row["instrument_public_id"], row["timeframe"], row["open_at"])
-            in self._pending_candle_identities
-            for row in rows
-        )
-        if not missing and not pending:
-            return []
         self._defer_catchup_for_live_writes()
         async with self._candle_identity_gate:
             self._defer_catchup_for_live_writes()
@@ -1145,19 +1165,18 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """Correct false zeros with the same live-writer checks and identity gate as inserts.
 
         A correction keeps the zero's public ID, so it never chooses a new
-        identity. It still waits for the live writer and takes the local gate,
-        like a native insert; a read-only preflight skips both when the chunk
-        has nothing to correct.
+        identity. The worker preflights the entire response and calls this
+        method only for candidates. A busy live writer defers the correction
+        before or after gate acquisition. The repository rechecks eligibility
+        under its writer fence.
 
         Args:
-            rows: Full closed native observations acquired outside the local gate.
+            rows: Correctable minutes selected by the window preflight.
 
         Returns:
             Corrected rows after acknowledgement, empty when nothing was correctable.
         """
         repository = self._require_repository()
-        if not await repository.correct_false_zero_candles(rows, dry_run=True):
-            return []
         self._defer_catchup_for_live_writes()
         async with self._candle_identity_gate:
             self._defer_catchup_for_live_writes()
@@ -1288,6 +1307,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             ]
         )
 
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Protect the windows of strategy symbols and of the catchup's priority symbols.
+
+        Reads only the cached strategy roster, so a full queue never waits on
+        or triggers a lookup.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            True for a symbol a running strategy reads or a catchup priority symbol.
+        """
+        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
+
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
         if self.settings.spot_candle_source != "trade_built":
@@ -1342,7 +1375,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN
             )
             prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
-            self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
+            refreshed = _KrakenStrategySymbols(symbols, prefixes)
+            if refreshed != self._strategy_symbols:
+                self._strategy_symbols = refreshed
+                self._reclassify_candle_repair_protection()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
@@ -1430,8 +1466,9 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         Args:
             symbol: Canonical symbol whose bounded acquisition completed.
-            start: Inclusive UTC start of the requested history window.
-            end: Exclusive UTC end of the requested closed-minute window.
+            start: Inclusive UTC start of the reconciled window, narrowed to
+                the interrupted hour when it takes priority.
+            end: Exclusive horizon of that window's closed minutes.
             changed: Minutes inserted or corrected by this reconciliation whose
                 commits were acknowledged. Each complete window containing one
                 of these minutes receives a new pending repair object that an
@@ -1490,6 +1527,8 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                     correct_zero=self._correct_catchup_candle_rows,
                     strategy_priority=self._catchup_strategy_priority,
                     refresh_strategy=self._refresh_catchup_strategy_symbols,
+                    pending_identity=self._catchup_pending_identity,
+                    interrupted_hour=self._interrupted_strategy_hour,
                 ),
             )
             return [asyncio.create_task(self._candle_catchup.run())]
@@ -1577,6 +1616,34 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             await super().start()
         finally:
             _CURRENT_PUBLISHER.reset(token)
+
+    def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
+        """Return True when a reconnect replay must re-send this subscription first.
+
+        The streams of the catchup's priority symbols and of the symbols that
+        running strategies read exactly go first, so their bars resume within
+        seconds of a reconnect instead of after the whole paced replay. A broad
+        topic prefix would match every symbol and order nothing, so prefixes do
+        not count.
+
+        Args:
+            subscription: One cached SDK subscription, with a ``symbol`` list.
+
+        Returns:
+            True when any of its wire symbols maps to a protected native symbol.
+        """
+        symbols = subscription.get("symbol")
+        if not isinstance(symbols, list):
+            return False
+        exact = self._strategy_symbols.symbols
+        for wire in symbols:
+            try:
+                native = kraken_websocket_to_native(str(wire))
+            except ValueError:
+                continue
+            if native in CatchupPolicy.priority_symbols or native in exact:
+                return True
+        return False
 
     def _on_sdk_reconnect_wait(self) -> None:
         """Fence candle completion as soon as the SDK starts waiting to reconnect."""

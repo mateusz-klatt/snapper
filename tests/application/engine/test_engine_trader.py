@@ -3035,6 +3035,7 @@ class StubEngine:
         self.execution_socket = execution_socket
         self.pending_client_order_id: str | None = None
         self._shard_key = f"paper.{instrument}.paper"
+        self.order_in_flight = False
         self.calls: list[tuple[float, float | None]] = []
 
     async def execute_desired_units(
@@ -3077,7 +3078,10 @@ async def test_on_signal_converts_iso_timestamp(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(
         trader_module,
         "get_repository",
-        lambda _url: SimpleNamespace(ensure_instrument=AsyncMock(return_value=(1, "inst-pub-1"))),
+        lambda _url: SimpleNamespace(
+            ensure_instrument=AsyncMock(return_value=(1, "inst-pub-1")),
+            get_active_commands_for_exchange=AsyncMock(return_value=[]),
+        ),
     )
     monkeypatch.setattr(
         trader_module,

@@ -141,6 +141,9 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
+from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
+from snapper.data.protective_plan_recovery import retire_expired_protective_child
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -567,6 +570,7 @@ _INTERLOCK_REASON_BY_MODE = {
     _LIVE_TRADING_UNAVAILABLE: _INTERLOCK_REASON_MODE_UNAVAILABLE,
 }
 _INTERLOCK_BLOCKED_EVENT_TYPE = "order_interlock_blocked"
+_INTERLOCK_REFUSAL_ERROR_CODES = LIVE_SUBMIT_REFUSAL_CODES | {PROTECTIVE_DISPATCH_EXPIRED}
 
 _RECON_CYCLE_TIMEOUT_S = 300.0
 """Bound on one full reconciliation cycle INCLUDING lock acquisition.
@@ -2434,7 +2438,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 return True
         return False
 
-    async def _reject_if_stale(self, order: OrderRequestData) -> bool:
+    async def _reject_if_stale(
+        self, order: OrderRequestData, *, pending: PendingOrderState | None = None
+    ) -> bool:
         """Reject a command older than the dispatch TTL before any venue call.
 
         The executor's half of the staleness control: the order-flow
@@ -2467,10 +2473,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         the ``expired`` suffix rides the cancel/replace OrderEventData
         channel. The durable ``order_rejected`` row never blocks a
         later legitimate retry because the duplicate guard's evidence
-        set excludes rejections.
+        set excludes rejections. An expired protective child instead records
+        a pre-submit refusal under the wallet send fence so its plan can
+        reconsider the close with a new command, including after a restart.
 
         Args:
             order: The incoming order request.
+            pending: The original pending state when rechecking a held frame.
 
         Returns:
             True when the command was consumed here (rejected, adopted,
@@ -2501,6 +2510,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"— rejecting without venue truth could fabricate a terminal state"
             )
             return True
+        if pending is not None and not self._owns_deferred_reduction(pending):
+            return True
         if snapshot is not None:
             logger.warning(
                 f"[{exchange_name}] STALE frame {order.client_order_id} is a replay of "
@@ -2510,6 +2521,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending = PendingOrderState(request=order)
             self.pending_orders[order.client_order_id] = pending
             await self._adopt_found_order(order, pending, snapshot)
+            return True
+        if await self._disposition_stale_protective_child(order, pending=pending):
             return True
         logger.warning(
             f"[{exchange_name}] Rejecting STALE command {order.client_order_id}: "
@@ -2737,8 +2750,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         return True
 
-    async def _deferred_command_sendable(self, client_id: str) -> bool:
-        """Only retry an unacknowledged command still awaiting its first submit."""
+    async def _sendable_reduction_command(self, client_id: str) -> TradeCommandRow | None:
+        """Find the unacknowledged command still awaiting its first submit."""
         try:
             async with asyncio.timeout(_LIVE_TRADING_MODE_READ_TIMEOUT_S):
                 command = (
@@ -2746,23 +2759,106 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         client_id, self._get_exchange_name()
                     )
                 )
-            return command is not None and command["status"] in (
+            if command is None or command["exchange_order_id"]:
+                return None
+            if command["status"] in (
                 TradeCommandStatusEnum.CREATED.value,
                 TradeCommandStatusEnum.DISPATCHED.value,
                 TradeCommandStatusEnum.DIRECT_DISPATCHED.value,
-            )
+            ):
+                return command
         except Exception as exc:
             logger.warning("Cannot verify deferred reduction {}: {}", client_id, type(exc).__name__)
-            return False
+        return None
+
+    def _owns_deferred_reduction(self, pending: PendingOrderState) -> bool:
+        """Check that the deferred frame has not been adopted or parked elsewhere."""
+        return (
+            self.pending_orders.get(pending.request.client_order_id) is pending
+            and pending.exchange_order_id is None
+            and not pending.submit_ambiguous
+            and not pending.interlock_blocked_pending
+        )
 
     async def _owns_sendable_reduction(self, client_id: str, pending: PendingOrderState) -> bool:
         """Retire a stale command only while its original retry still owns the frame."""
-        sendable = await self._deferred_command_sendable(client_id)
-        if self.pending_orders.get(client_id) is not pending:
+        command = await self._sendable_reduction_command(client_id)
+        if not self._owns_deferred_reduction(pending):
             return False
-        if not sendable:
+        if command is None:
             self._forget_pending_order(client_id)
-        return sendable
+        return command is not None
+
+    async def _disposition_stale_protective_child(
+        self,
+        order: OrderRequestData,
+        *,
+        pending: PendingOrderState | None = None,
+        command: TradeCommandRow | None = None,
+    ) -> bool:
+        """Retire an expired protective frame after authoritative venue absence.
+
+        The wallet send fence settles whether the exact reserved child can be
+        retired. Uncertain proofs leave that decision to later reconciliation.
+
+        Args:
+            order: Expired request to dispose without sending it.
+            pending: The pending state owned by a held frame, if any.
+            command: The known durable command when called by the absence sweep.
+
+        Returns:
+            False for orders that should use the ordinary stale disposition.
+        """
+        exchange_name = self._get_exchange_name()
+        if (
+            exchange_name != ExchangeEnum.KRAKEN
+            or order.mode != ExecutionModeEnum.LIVE
+            or not order.reduce_only
+            or order.strategy_id not in PROTECTIVE_PLAN_TYPES
+            or order.origin != "live"
+        ):
+            return False
+        repository = self.repository
+        if not isinstance(repository, SQLAlchemyRepository):
+            return True
+        client_id = order.client_order_id
+        if command is None:
+            command = await self._sendable_reduction_command(client_id)
+        if command is None:
+            return True
+        if not command.get("plan_public_id"):
+            return False
+        if self.pending_orders.get(client_id) is not pending or (
+            pending is not None and not self._owns_deferred_reduction(pending)
+        ):
+            return True
+        event = self._venue_event_row(
+            {
+                "event_type": _INTERLOCK_BLOCKED_EVENT_TYPE,
+                "exchange_name": exchange_name,
+                "instrument": order.instrument,
+                "client_order_id": client_id,
+                "side": order.side,
+                "status": TradeCommandStatusEnum.FAILED.value,
+                "error": PROTECTIVE_DISPATCH_EXPIRED,
+                "strategy_tag": order.strategy_tag,
+            }
+        )
+        assert event is not None
+        try:
+            async with asyncio.timeout(_LIVE_TRADING_MODE_READ_TIMEOUT_S):
+                retired = await retire_expired_protective_child(repository, command, event)
+        except Exception as exc:
+            logger.warning(
+                "Cannot retire expired protective child {}: {}", client_id, type(exc).__name__
+            )
+            return True
+        if retired and (
+            client_id not in self.pending_orders
+            or (pending is not None and self._owns_deferred_reduction(pending))
+        ):
+            await self._handle_interlock_blocked_submit(order, PROTECTIVE_DISPATCH_EXPIRED)
+        return True
 
     async def _retry_deferred_reduction(
         self, order: OrderRequestData, pending: PendingOrderState
@@ -2772,8 +2868,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         client_id = order.client_order_id
         if not await self._owns_sendable_reduction(client_id, pending):
             return
-        if await self._reject_if_stale(order):
-            if self.pending_orders.get(client_id) is pending:
+        if await self._reject_if_stale(order, pending=pending):
+            if self._owns_deferred_reduction(pending):
                 self._forget_pending_order(client_id)
             return
         if await self._is_live_trading_interlocked(order, self._get_exchange_name(), pending):
@@ -2830,7 +2926,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if (
                 event["event_type"] == _INTERLOCK_BLOCKED_EVENT_TYPE
                 and reason is not None
-                and reason in LIVE_SUBMIT_REFUSAL_CODES
+                and reason in _INTERLOCK_REFUSAL_ERROR_CODES
             ):
                 await self._handle_interlock_blocked_submit(order, reason)
                 return
@@ -3229,7 +3325,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         exchange_name = self._get_exchange_name()
         cid = order.client_order_id
-        error = reason if reason in LIVE_SUBMIT_REFUSAL_CODES else _INTERLOCK_BLOCKED_EVENT_TYPE
+        error = (
+            reason if reason in _INTERLOCK_REFUSAL_ERROR_CODES else _INTERLOCK_BLOCKED_EVENT_TYPE
+        )
         try:
             already_recorded = isinstance(
                 self.repository, SQLAlchemyRepository
@@ -7363,6 +7461,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         written ONLY after a confirmed REJECTED publish, because a
         premature terminal row would exempt the command from this sweep
         (any-evidence rule) while the engine guard stays held forever.
+        For an expired protective child, the fenced retirement and refusal
+        let the plan recover even when the status publish is interrupted.
         Older commands get WARN-only escalation: venue closed-order
         lookback makes absence non-authoritative with age. Lookup
         errors leave the absence counter untouched.
@@ -7504,7 +7604,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
         count: int,
     ) -> None:
-        """Publish and persist a verified-absent dispatched command rejection."""
+        """Retire a protective child or publish a verified-absent rejection."""
+        if await self._disposition_stale_protective_child(order, command=cmd):
+            return
         if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
             logger.warning(
                 f"[{exchange_name}] Recon: REJECTED publish failed for {cid} — keeping "

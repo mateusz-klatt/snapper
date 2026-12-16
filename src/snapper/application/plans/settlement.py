@@ -59,11 +59,15 @@ from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data import plan_settlement_reads as plan_settlement_reads_module
+from snapper.data import protective_plan_recovery as protective_plan_recovery_module
 from snapper.data.models import ExecutionPlan
 from snapper.data.plan_settlement_reads import SessionPlanSettlementReader
 from snapper.data.plan_settlement_reads import begin_plan_settlement_transaction
 from snapper.data.plan_settlement_reads import lock_active_execution_plans
 from snapper.data.plan_settlement_reads import lock_child_create_commands
+from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
+from snapper.data.protective_plan_recovery import has_protective_retry_evidence
+from snapper.data.protective_plan_recovery import is_protective_retry_source
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.data.repository_types import ExecutionPlanRow
@@ -122,6 +126,7 @@ _PRE_VENUE_REFUSAL_EVENTS: Final[frozenset[str]] = frozenset(
 _FAILED_REFUSAL_EVENT_BY_REASON: Final[dict[str, str]] = {
     "order_interlock_blocked": "order_interlock_blocked",
     "circuit_breaker_open": "order_breaker_open",
+    PROTECTIVE_DISPATCH_EXPIRED: "order_interlock_blocked",
     **dict.fromkeys(LIVE_SUBMIT_REFUSAL_CODES, "order_interlock_blocked"),
 }
 
@@ -406,6 +411,7 @@ def settlement_code_revision(extra_modules: Sequence[ModuleType] = ()) -> JsonOb
     modules = (
         cancel_target_module,
         plan_settlement_reads_module,
+        protective_plan_recovery_module,
         sys.modules[__name__],
         *extra_modules,
     )
@@ -511,9 +517,16 @@ def _has_exact_failed_refusal_only(
     Returns:
         True only for the exact interlock/breaker reason and its sole marker type.
     """
-    expected_event = _FAILED_REFUSAL_EVENT_BY_REASON.get(command.get("last_error") or "")
-    return bool(expected_event and events) and all(
-        row["event_type"] == expected_event and not row["exchange_order_id"] for row in events
+    reason = command.get("last_error") or ""
+    expected_event = _FAILED_REFUSAL_EVENT_BY_REASON.get(reason)
+    return (
+        bool(expected_event and events)
+        and all(
+            row["event_type"] == expected_event and not row["exchange_order_id"] for row in events
+        )
+        and (
+            reason != PROTECTIVE_DISPATCH_EXPIRED or has_protective_retry_evidence(command, events)
+        )
     )
 
 
@@ -653,6 +666,12 @@ async def _inspect_child_command(
             f"child {client_order_id} is in status {status}",
         )
     events = await reader.get_order_lifecycle_events([client_order_id])
+    if is_protective_retry_source(plan, command) and has_protective_retry_evidence(command, events):
+        return _skipped(
+            plan,
+            "protective_retry_pending",
+            f"protective child {client_order_id} has a retryable pre-venue disposition",
+        )
     if status == TradeCommandStatusEnum.REJECTED and _has_post_rejection_live_evidence(events):
         return _skipped(
             plan,

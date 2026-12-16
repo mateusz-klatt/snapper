@@ -699,10 +699,12 @@ A reservation moves in these steps:
     or expired with an explicit executed quantity. A missing quantity is never
     read as zero.
 2. The first complete account snapshot requested at least
-    `live_wallet_settlement_delay_seconds` after that report reduces it to the
-    executed quantity. An order that executed nothing closes here.
-3. The executed quantity keeps counting on top of the positions until two
-    consecutive snapshots, both requested after that delay, agree. They agree
+    `live_wallet_settlement_delay_seconds` after that report reduces the
+    exposure charge for a filled order to the executed quantity, provided
+    durable fills account for Kraken's report.
+3. The reservation closes when two consecutive complete snapshots, both
+    requested after that delay, agree and the durable fills account for the
+    report. This also applies when Kraken reports zero executed. They agree
     when they show the same quantity of what the order trades: the asset
     balance for a cash order, or the long and short sizes of the pair for a
     margin order. Deposits of other assets, fees and later closes do not
@@ -727,41 +729,31 @@ ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
-An exit is an order that can only reduce a holding: a cash sell, a margin order
-with `reduce_only` against the opposite side of the same pair, or a limit buy of
-`EUR-USD`, which pays with held USD. It is admitted without the wallet total when
-the held quantity covers it, after every other working or unsettled order that
-can use up the same holding is subtracted. An order that Kraken lists as partly
-executed is subtracted only by its remainder, because its executed part already
-left the held quantity. An order that Kraken reported ended is compared with
-its durable fill events. Only fill events with an execution or trade id count,
-a redelivered one once, and the expected total is the larger of the executed
-quantity Kraken reported and any cumulative an `order_terminal` event or a
-filled `fill_observed` event states. Totals read from float columns are
-compared with Kraken's report on the instrument's quantity step, from its
-catalog `qty_decimals`, and exactly when the catalog has none. An order that
-executed nothing, with no fills and no larger total, is subtracted by nothing
-at once. Kraken's balances can trail its executions, so an order that executed
-is subtracted by nothing only when its identified fills account for the
-expected total, its reservation is settled, and the snapshot was requested
-after Kraken's report. Until then, matching fills limit its claim to what
-Kraken reported executed. Without them it keeps its claim: what was sent
-before settlement, what executed after. Reservation and send both use the time
-of the snapshot they read. Fills still owed are logged as a warning, because
-the terminal event often arrives just before its fills, and as an error once
-the terminal report is older than the 15 minute settlement window. A stated
-total or any fill row, with or without an id, beyond Kraken's report is an
-error at once. Reconciliation closes a filled reservation only when its
-durable fills account for Kraken's report. Agreeing balances alone never close
-it. Cash and margin do not cover each
-other. A margin order without `reduce_only` could open the opposite side, so it
-counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
-in full too. At the send boundary a cash sell or reduce-only order that is not
-covered is refused with `live_wallet_exit_not_covered`. A second exit of the same
-units can therefore be refused until the first one has settled. While the live
-halt latch is set, an exit that the held quantity covers but an unsettled
-sibling still claims is deferred as `live_halt_reduction_unproven` instead, so
-protective orders retry it.
+For exit coverage, Snapper subtracts a sibling's full sent quantity from the
+held quantity until its reservation closes. Claims apply to the same side
+across pairs of the same base asset. Partial fills, a terminal report and
+cumulative execution reports leave the claim in place, even after the exposure
+charge has settled. Orders placed outside Snapper count by their working
+remainder.
+
+Wallet reconciliation compares Kraken's reported execution with durable fill
+events. Only fills with an execution or trade ID account for the reported
+quantity. A redelivery counts once. Totals are compared on the instrument's
+quantity step when available. A contradictory cumulative or fill holds the
+whole claim and triggers an immediate safety-critical ERROR page on the next
+scan under a latched halt. Wallet owners and users with `reset:live_halt`
+receive the page.
+
+Cash and margin do not cover each other. A margin order without
+`reduce_only` could open the opposite side, so it counts in full. A market buy
+of `EUR-USD` has no price to measure, so it counts in full too. A cash sell or
+reduce-only order that exceeds available coverage is refused with
+`live_wallet_exit_not_covered` at the send boundary. Under the live halt latch,
+an exit that fits the holding but exceeds the holding minus sibling claims
+defers as `live_halt_reduction_unproven` and can retry. The observed settlement
+wait is 60–300 seconds under normal operation. See
+[Exits waiting for settlement](operations.md#exits-waiting-for-settlement)
+for the owner manual stop path.
 
 USD cash counts toward the cap. A BTC/USD sale covered by held BTC can go
 through even when the wallet is full. If the USD received is worth more than
@@ -812,7 +804,9 @@ first sees the finished order, even if its executed quantity is unusable.
 The first real release attempt that sees the report saves it even when release
 is refused. An unusable report keeps the full reservation in place, and a later
 usable report starts its own settlement delay. A dry run leaves the ledger
-untouched.
+untouched. After an operator close, the full exit claim remains until the
+last two complete snapshots were requested after the close and agree on the
+order's position.
 
 The remaining risk is a stale answer from Kraken. If it served the same
 outdated position in two snapshots, both requested after the settlement delay,
@@ -907,9 +901,15 @@ The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
-automatic recovery. A response is committed in chunks of at most 100 minutes,
-newest first, so an attempt that runs out of its five seconds or defers to the
-live writer leaves the oldest minutes, not the newest, for a later pass.
+automatic recovery. For a running strategy symbol, the worker corrects false
+zeros before filling gaps among the 60 source minutes of an hour interrupted
+by a feed break. Only closed minutes are eligible. An interrupted hour with
+changes takes priority until it is announced or 15 minutes have elapsed since
+its close. If that hour needs no changes, an interrupted open hour can take
+priority while the closed hour awaits publication. An attempt that writes
+priority minutes leaves other gaps for later passes. Otherwise
+work runs newest first in chunks of at most 100 minutes, still subject to the
+five-second limit and live writer availability.
 
 The fair slot of each regular pass cannot cover a large wildcard roster: 1,500
 nonpriority instruments need at least 1,500 passes, far beyond the 120-minute
@@ -952,7 +952,9 @@ introduced. The live builder resets its observation boundary on connection
 breaks and keeps refusing unproven leading minutes, including a late first event
 received after its minute elapsed.
 
-Recovered history is not published as fresh live strategy input. A symbol's
+Historical repairs normally stay off the live bus. When a feed break prevented
+live publication, the repair worker announces the stored candle once if it
+closed less than one timeframe and less than 15 minutes ago. A symbol's
 catchup schedules higher-timeframe repairs only when an insertion or a zero
 correction commits; a replay that changes nothing schedules no repairs, while
 identity reservation retirement still runs. Each repair requires a complete set

@@ -5,46 +5,46 @@ whose clock runs ahead of this process can never hide a latch, a position or a
 working order. Callers own the session and its transaction.
 """
 
-import math
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime
-from datetime import timedelta
 from decimal import Decimal
-from itertools import groupby
+from decimal import InvalidOperation
 from typing import Final
+from uuid import UUID
 
-from loguru import logger
-from sqlalchemy import Row
 from sqlalchemy import String
 from sqlalchemy import and_
 from sqlalchemy import cast
-from sqlalchemy import false
+from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import literal_column
-from sqlalchemy import not_
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
-from sqlalchemy.sql.selectable import ScalarSelect
 
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
-from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import PositionProduct
-from snapper.core.live_halt_risk import ended_remainder
 from snapper.core.live_halt_risk import on_step
-from snapper.core.live_halt_risk import remaining_claim
+from snapper.core.live_wallet_risk import WalletReservation
+from snapper.core.live_wallet_risk import WalletTerminal
+from snapper.core.live_wallet_risk import ended_evidence
+from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import operator_releases
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
@@ -72,26 +72,9 @@ TERMINAL_COMMAND_STATUSES: Final[frozenset[str]] = frozenset(
     }
 )
 
-_REFUSED_COMMAND_STATUSES: Final[frozenset[str]] = frozenset(
-    {TradeCommandStatusEnum.REJECTED.value, TradeCommandStatusEnum.FAILED.value}
-)
-"""Terminal statuses of an order that normally never traded."""
-
-SETTLEMENT_WINDOW: Final[timedelta] = timedelta(minutes=15)
-"""How long an ended order may still owe a fill row the venue gave no total for."""
-
 _FILL_EVENT: Final[str] = "fill_observed"
 _TERMINAL_EVENT: Final[str] = "order_terminal"
 _FILLED_STATUS: Final[str] = "filled"
-_SUBMIT_UNKNOWN_EVENT: Final[str] = "order_submit_unknown"
-_REJECTED_EVENT: Final[str] = "order_rejected"
-_SETTLEMENT_EVENTS: Final[tuple[str, ...]] = (
-    _FILL_EVENT,
-    _TERMINAL_EVENT,
-    "order_accepted",
-    _SUBMIT_UNKNOWN_EVENT,
-)
-"""Venue evidence that an order may have traded, and how much."""
 
 _ACTIVE_SQLITE: Final[str] = "'9999-12-31 23:59:59.000000'"
 _ACTIVE_POSTGRESQL: Final[str] = "'9999-12-31T23:59:59+00:00'"
@@ -119,17 +102,18 @@ class SiblingScope:
 
     Attributes:
         wallet_public_id: Wallet that would place the order.
-        market: Venue and native venue symbol of the order.
+        market: Venue and native venue symbol of the order. Orders on every
+            pair of its base asset compete.
         side: Order side.
         exclude_client_order_id: The order's own client id, when already stored.
-        consumed_event_id: Last venue event the position has consumed.
+        product: Cash custody or a margin position on the exact pair.
     """
 
     wallet_public_id: str
     market: tuple[str, str]
     side: str
     exclude_client_order_id: str | None
-    consumed_event_id: int
+    product: PositionProduct = "cash"
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,27 +276,12 @@ def _live_fills(wallet_public_id: str, market: tuple[str, str]) -> tuple[ColumnE
     )
 
 
-@dataclass(frozen=True, slots=True)
-class PositionAttribution:
-    """The product that holds a position, and how much of it may not exist.
-
-    Attributes:
-        product: Cash inventory or margin.
-        doubt: Position quantity that rests only on fills without an id. A
-            booked one that grows the position may be a redelivery, and a
-            merged one that shrinks it may have been a genuine execution.
-    """
-
-    product: PositionProduct
-    doubt: Decimal
-
-
 async def position_product(
     session: AsyncSession,
     wallet_public_id: str,
     market: tuple[str, str],
     position: Decimal,
-) -> PositionAttribution | None:
+) -> PositionProduct | None:
     """Attribute the current spot position cycle to cash inventory or margin.
 
     Walks the fills back from the newest one until they explain the whole
@@ -320,9 +289,7 @@ async def position_product(
     id was already seen is a redelivery, and an id-less row merges with an
     earlier one of the same order, size and price. Every booked row must
     belong to exactly one stored order command, and those commands must agree
-    on borrowing: no leverage is cash, any leverage is margin. What id-less
-    rows may have overstated is returned as doubt, so only that part of an
-    exit stays unproven.
+    on borrowing: no leverage is cash, any leverage is margin.
 
     Args:
         session: Caller-owned session.
@@ -331,7 +298,7 @@ async def position_product(
         position: Signed position quantity.
 
     Returns:
-        The attribution, or None when the fills are mixed, unattributed or do
+        The product, or None when the fills are mixed, unattributed or do
         not add up to the position.
     """
     fills = (
@@ -339,7 +306,7 @@ async def position_product(
             select(VenueEvent).where(*_live_fills(wallet_public_id, market)).order_by(VenueEvent.id)
         )
     ).all()
-    remaining, doubt = position, Decimal(0)
+    remaining = position
     cycle: set[str | None] = set()
     base = native_base_asset(market[1])
     unit = resolve_position_quantity_unit(market[0])
@@ -356,24 +323,12 @@ async def position_product(
                 )
             )
         )
-        if not _fill_keys(fill) and (signed * position > 0) is booked:
-            doubt += abs(signed)
         if booked:
             remaining -= signed
             cycle.add(fill.client_order_id)
     if abs(remaining) > _QUANTITY_TOLERANCE or None in cycle:
         return None
-    product = await _commands_product(session, wallet_public_id, market, cycle)
-    if product is None:
-        return None
-    if doubt:
-        logger.error(
-            "Live position on {} {} rests on fills without an id: {} of it stays unproven",
-            market[0],
-            market[1],
-            doubt,
-        )
-    return PositionAttribution(product, doubt)
+    return await _commands_product(session, wallet_public_id, market, cycle)
 
 
 def _trader_booking(fills: Sequence[VenueEvent]) -> list[tuple[VenueEvent, bool]]:
@@ -431,169 +386,327 @@ def _order_commands(
     )
 
 
-async def committed_same_side_quantity(
-    session: AsyncSession, scope: SiblingScope, now: datetime
-) -> Decimal:
-    """Sum what every other order on the same side may still take from the position.
+async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScope) -> Decimal:
+    """Sum the full quantity of competing reservations and working legacy orders.
 
-    A working order claims its unbooked gross size, see
-    :func:`snapper.core.live_halt_risk.remaining_claim`. Positive terminal
-    totals remain outstanding until matched by gross executions, even when an
-    unrelated fill advances the watermark.
-
-    An ended order is dropped in the database only where the decimal fold
-    would count nothing for it, see :func:`_unsettled_history`. Every other
-    row leaves the database and the fold decides it. An ended order without a
-    stated total keeps its claim until a later event states one, and is
-    reported as an error once it is older than the settlement window.
+    Cash sales share base custody across pairs. Margin positions are pair
+    specific. Until a reservation closes, its full sent or reserved quantity
+    counts. Contradictions and unconfirmed operator releases can retain that
+    claim after close. An order without a reservation claims while it works.
 
     Args:
         session: Caller-owned session.
-        scope: Wallet, market and side of the order, and the position's watermark.
-        now: Current time.
+        scope: Wallet, market and side of the order.
 
     Returns:
-        The gross quantity claimed by the sibling orders.
+        The quantity claimed by the sibling orders.
     """
-    same_order = _same_order()
-    booked_fill = (
-        VenueEvent.event_type == _FILL_EVENT,
-        VenueEvent.id <= scope.consumed_event_id,
-    )
-    joined = (
-        *same_order,
-        VenueEvent.event_type.in_(_SETTLEMENT_EVENTS),
-        or_(VenueEvent.event_type != _FILL_EVENT, VenueEvent.id <= scope.consumed_event_id),
-    )
-    query = (
-        select(TradeCommand, VenueEvent)
-        .outerjoin(VenueEvent, and_(*joined))
-        .where(
-            *_open_intents(scope, session.get_bind().dialect.name),
-            or_(
-                TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
-                _unsettled_history(joined, booked_fill),
-            ),
-        )
-        .order_by(TradeCommand.id, VenueEvent.id)
-    )
-    if scope.exclude_client_order_id:
-        query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
-    total = Decimal(0)
-    rows = (await session.execute(query)).all()
-    for command, claim, reason in await _fold(session, rows):
-        if reason is not None:
-            logger.error(
-                "Live order {} on {} {} keeps a claim of {} until its evidence is repaired: {}",
-                command.client_order_id,
-                command.exchange,
-                command.instrument,
-                claim,
-                reason,
-            )
-        total += claim
+    wallet = str(UUID(scope.wallet_public_id))
+    total = await _legacy_sibling_quantity(session, scope, wallet)
+    if scope.market[0] != ExchangeEnum.KRAKEN:
+        return total
+    reservations = await LiveWalletStore(session, wallet).reservations()
+    contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
+    reservations.update(contradicted)
+    reservations.update({item.client_id: item for item in unconfirmed})
+    for client_id, reservation in reservations.items():
+        terms = reservation.terms
+        if (
+            client_id != scope.exclude_client_order_id
+            and terms.side == scope.side
+            and _matches_sibling_product(scope, terms.instrument, terms.leverage)
+        ):
+            total += terms.quantity if reservation.send is None else reservation.send.quantity
     return total
 
 
-@dataclass(frozen=True, slots=True)
-class BlockedLiveOrder:
-    """An ended live order whose claim stays until its evidence is repaired.
+async def _legacy_sibling_quantity(
+    session: AsyncSession, scope: SiblingScope, wallet_id: str
+) -> Decimal:
+    """Sum current working commands that have no wallet reservation."""
+    query = select(TradeCommand.instrument, TradeCommand.leverage, TradeCommand.quantity).where(
+        *_open_intents(scope, session.get_bind().dialect.name),
+        TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
+        ~exists().where(
+            LiveWalletReservation.wallet_id == wallet_id,
+            LiveWalletReservation.client_id == TradeCommand.client_order_id,
+        ),
+    )
+    if scope.exclude_client_order_id:
+        query = query.where(TradeCommand.client_order_id != scope.exclude_client_order_id)
+    if scope.product == "margin":
+        query = query.where(TradeCommand.instrument == scope.market[1])
+    else:
+        base = native_base_asset(scope.market[1])
+        query = query.where(TradeCommand.instrument.startswith(f"{base}-", autoescape=True))
+    return sum(
+        (
+            Decimal(str(quantity))
+            for instrument, leverage, quantity in await session.execute(query)
+            if _matches_sibling_product(scope, instrument, leverage)
+        ),
+        Decimal(0),
+    )
 
-    Attributes:
-        wallet_public_id: Wallet that placed it.
-        exchange: Venue.
-        instrument: Native venue symbol.
-        client_order_id: Client order id.
-        reason: See :func:`blocking_reason`.
-        claim: What it still claims from the position.
-    """
 
-    wallet_public_id: str | None
-    exchange: str
-    instrument: str
-    client_order_id: str | None
-    reason: str
-    claim: Decimal
+def _matches_sibling_product(scope: SiblingScope, instrument: str, leverage: int | None) -> bool:
+    """Match cash by base custody and margin by exact native pair."""
+    if scope.market[0] == ExchangeEnum.KRAKEN and (leverage is None) != (scope.product == "cash"):
+        return False
+    if scope.product == "margin":
+        return instrument == scope.market[1]
+    return native_base_asset(instrument) == native_base_asset(scope.market[1])
 
 
-async def blocked_live_orders(session: AsyncSession) -> list[BlockedLiveOrder]:
-    """List every ended live order whose claim cannot shrink, for the halt pager.
+async def wallet_reservation_claims(
+    session: AsyncSession, wallet_id: str
+) -> tuple[dict[str, WalletReservation], list[WalletReservation]]:
+    """Read full contradictory claims and operator releases still awaiting confirmation.
 
-    The same database filter and decimal fold as the admission claim decide
-    which ended orders still claim, here over every fill row.
+    Re-evaluate the evidence on every read so a fill that arrived during or
+    after a close restores the claim without rewriting the append-only ledger.
 
     Args:
         session: Caller-owned session.
+        wallet_id: Wallet whose claims are being checked.
 
     Returns:
-        The blocked orders, oldest command first.
+        Contradictory claims by client ID and other unconfirmed releases.
     """
-    joined = (*_same_order(), VenueEvent.event_type.in_(_SETTLEMENT_EVENTS))
-    rows = await session.execute(
-        select(TradeCommand, VenueEvent)
-        .outerjoin(VenueEvent, and_(*joined))
-        .where(
-            *_live_order_filters(),
-            TradeCommand.status.in_(TERMINAL_COMMAND_STATUSES),
-            _unsettled_history(joined, (VenueEvent.event_type == _FILL_EVENT,)),
-        )
-        .order_by(TradeCommand.id, VenueEvent.id)
+    releases = await operator_releases(session, wallet_id)
+    conflicts = await _contradicted_orders(
+        session, wallet_id, {wallet_id: _confirmed_release_ids(releases)}
     )
-    blocked: list[BlockedLiveOrder] = []
-    for command, claim, reason in await _fold(session, rows.all()):
-        if reason is not None:
-            blocked.append(
-                BlockedLiveOrder(
-                    command.wallet_public_id,
-                    command.exchange,
-                    command.instrument,
-                    command.client_order_id,
-                    reason,
-                    claim,
-                )
-            )
-    return blocked
+    reservations = await LiveWalletStore(session, wallet_id).reservations_by_client(
+        [order.client_order_id for order in conflicts]
+    )
+    return (
+        {client_id: replace(item, settled=False) for client_id, item in reservations.items()},
+        [
+            item
+            for item, confirmed in releases
+            if not confirmed and item.client_id not in reservations
+        ],
+    )
 
 
-def blocking_reason(
-    command: TradeCommand, events: Sequence[VenueEvent], execution: OrderExecution
-) -> str | None:
-    """Name why an ended order's claim cannot shrink until its evidence is repaired.
+@dataclass(frozen=True, slots=True)
+class ContradictedOrder:
+    """A Kraken order whose durable fill events contradict Kraken's report.
+
+    Its wallet reservation keeps its full claim pending reconciliation.
+
+    Attributes:
+        wallet_public_id: Wallet that placed it.
+        client_order_id: Client order id.
+        reported: Executed quantity Kraken reported.
+        stated: Cumulative a durable event states, or None.
+        shown: The most any durable fill row shows.
+    """
+
+    wallet_public_id: str
+    client_order_id: str
+    reported: Decimal
+    stated: Decimal | None
+    shown: Decimal
+
+
+async def contradicted_orders(
+    session: AsyncSession, *, wallet_id: str | None = None
+) -> list[ContradictedOrder]:
+    """Find contradictory execution evidence even after the reservation closed.
+
+    The pager reads every wallet. Both paging and admission honor explicit
+    account-lost overrides.
 
     Args:
-        command: Order command.
-        events: Its venue events.
-        execution: Their fold, with any total the wallet settled.
+        session: Caller-owned session.
+        wallet_id: Wallet to scan, or None to scan every wallet.
 
     Returns:
-        ``fill without an id``, ``fill above the stated total`` or ``no
-        stated executed total``, or None for a working order or complete
-        evidence.
+        One contradiction per affected wallet and client order.
     """
-    if command.status not in TERMINAL_COMMAND_STATUSES:
+    return await _contradicted_orders(session, wallet_id, {})
+
+
+async def _contradicted_orders(
+    session: AsyncSession, wallet_id: str | None, confirmed_releases: dict[str, set[str]]
+) -> list[ContradictedOrder]:
+    """Scan contradictions and resolve incomplete reports using wallet confirmations."""
+    rows = await _terminal_reports(session, wallet_id)
+    clients_by_wallet: dict[str, set[str]] = defaultdict(set)
+    for fact, _, _ in rows:
+        clients_by_wallet[fact.wallet_id].add(fact.client_id)
+    ended: dict[tuple[str, str], OrderExecution] = {}
+    for wallet, clients in clients_by_wallet.items():
+        found = await ended_executions(session, wallet, sorted(clients))
+        ended |= {(wallet, client): execution for client, execution in found.items()}
+    contradicted: dict[tuple[str, str], ContradictedOrder] = {}
+    for fact, sent, operator_closed in rows:
+        key = (fact.wallet_id, fact.client_id)
+        execution = ended.get(key, OrderExecution(Decimal(0), None))
+        if operator_closed and (fact.detail or {}).get("filled") is None:
+            if await _incomplete_report_resolved(
+                session, fact, sent, execution, confirmed_releases
+            ):
+                continue
+        order = _contradiction(fact, sent, execution)
+        if order is not None:
+            contradicted.setdefault(key, order)
+    return list(contradicted.values())
+
+
+async def _incomplete_report_resolved(
+    session: AsyncSession,
+    fact: LiveWalletReservationFact,
+    sent: str | None,
+    execution: OrderExecution,
+    confirmed_releases: dict[str, set[str]],
+) -> bool:
+    """Allow confirmation to clear missing data only when durable fills can agree."""
+    wallet_id = fact.wallet_id
+    if _fill_evidence_disagrees(fact.recorded_at, sent, execution):
+        return False
+    if wallet_id not in confirmed_releases:
+        releases = await operator_releases(session, wallet_id)
+        confirmed_releases[wallet_id] = _confirmed_release_ids(releases)
+    return fact.client_id in confirmed_releases[wallet_id]
+
+
+def _confirmed_release_ids(releases: list[tuple[WalletReservation, bool]]) -> set[str]:
+    """Identify the released orders whose confirmations have been verified."""
+    return {reservation.client_id for reservation, confirmed in releases if confirmed}
+
+
+def _fill_evidence_disagrees(
+    reported_at: datetime, sent: str | None, execution: OrderExecution
+) -> bool:
+    """Test an unstated report's durable evidence for an independent contradiction."""
+    maximum = wallet_decimal(sent) if sent is not None else None
+    stated = execution.cumulative
+    if maximum is not None and stated is not None:
+        try:
+            if on_step(stated, execution.step) > on_step(maximum, execution.step):
+                return True
+        except InvalidOperation:
+            return True
+    comparison = stated if stated is not None else maximum
+    if comparison is None:
+        return not execution.executed.is_finite() or execution.executed < 0
+    return ended_evidence(WalletTerminal(reported_at, comparison), execution) == "disagrees"
+
+
+async def _terminal_reports(
+    session: AsyncSession, wallet_id: str | None
+) -> list[tuple[LiveWalletReservationFact, str | None, bool]]:
+    """Read selected terminal reports and whether an operator closed each reservation."""
+    fact = LiveWalletReservationFact
+    closed, started, later_report = aliased(fact), aliased(fact), aliased(fact)
+    unresolved_unusable = and_(
+        fact.fact == "unusable_report",
+        ~exists().where(
+            later_report.wallet_id == fact.wallet_id,
+            later_report.client_id == fact.client_id,
+            or_(
+                later_report.fact == "terminal",
+                and_(
+                    later_report.fact == "closed",
+                    later_report.detail["basis"].as_string() == "operator",
+                    later_report.detail["filled"].as_string().is_not(None),
+                ),
+            ),
+        ),
+    )
+    query = (
+        select(fact, started.detail["quantity"].as_string(), closed.client_id.is_not(None))
+        .outerjoin(
+            started,
+            and_(
+                started.wallet_id == fact.wallet_id,
+                started.client_id == fact.client_id,
+                started.fact == "started",
+            ),
+        )
+        .outerjoin(
+            closed,
+            and_(
+                closed.wallet_id == fact.wallet_id,
+                closed.client_id == fact.client_id,
+                closed.fact == "closed",
+                closed.detail["basis"].as_string() == "operator",
+            ),
+        )
+        .where(
+            or_(
+                fact.fact == "terminal",
+                unresolved_unusable,
+                and_(
+                    fact.detail["filled"].as_string().is_not(None),
+                    or_(
+                        fact.fact == "unusable_report",
+                        and_(fact.fact == "closed", fact.detail["basis"].as_string() == "operator"),
+                    ),
+                ),
+            )
+        )
+        .where(closed.detail["venue"].as_string().is_distinct_from("account_unreachable"))
+        .order_by(fact.recorded_at)
+    )
+    if wallet_id is not None:
+        query = query.where(fact.wallet_id == wallet_id)
+    return [
+        (fact, sent, operator_closed)
+        for fact, sent, operator_closed in await session.execute(query)
+    ]
+
+
+def _contradiction(
+    fact: LiveWalletReservationFact, sent: str | None, execution: OrderExecution
+) -> ContradictedOrder | None:
+    """Recognize conflicting statements, excess executions and impossible terminal reports."""
+    terminal = WalletTerminal(fact.recorded_at, _reported_quantity(fact))
+    reported = terminal.filled
+    oversized = sent is not None and reported.is_finite() and reported > wallet_decimal(sent)
+    if not oversized and ended_evidence(terminal, execution) != "disagrees":
         return None
-    if any(event.event_type == _FILL_EVENT and not _fill_keys(event) for event in events):
-        return "fill without an id"
-    if execution.contradicted:
-        return "fill above the stated total"
-    return "no stated executed total" if execution.cumulative is None else None
+    try:
+        stated = execution.conflicting_total(reported) if reported.is_finite() else None
+    except InvalidOperation:
+        stated = None
+    shown = execution.executed
+    if shown.is_finite() and shown >= 0:
+        shown = max(shown, execution.floor)
+    return ContradictedOrder(
+        fact.wallet_id,
+        fact.client_id,
+        reported,
+        execution.cumulative if stated is None else stated,
+        shown,
+    )
+
+
+def _reported_quantity(fact: LiveWalletReservationFact) -> Decimal:
+    """Preserve malformed terminal evidence as a contradiction that can be paged."""
+    try:
+        return Decimal(str((fact.detail or {}).get("filled")))
+    except InvalidOperation:
+        return Decimal("NaN")
 
 
 def _open_intents(scope: SiblingScope, dialect: str) -> tuple[ColumnElement[bool], ...]:
-    """Match the current live order intents of one wallet, market and side.
+    """Match the current live order intents of one wallet, venue and side.
 
     The terms repeat the predicate of the partial index
     ``ix_trade_commands_wallet_market_side`` as literals. A planner proves
     that a partial index applies only from constants, never from bound
     parameters, so the scan then reads the index and not the history.
     """
-    exchange, native_instrument = scope.market
+    exchange = scope.market[0]
     sentinel = _ACTIVE_POSTGRESQL if dialect == "postgresql" else _ACTIVE_SQLITE
     return (
         TradeCommand.wallet_public_id == scope.wallet_public_id,
         TradeCommand.exchange == exchange,
         TradeCommand.exchange != ExchangeEnum.PAPER.value,
-        TradeCommand.instrument == native_instrument,
         TradeCommand.side == scope.side,
         TradeCommand.known_to == literal_column(sentinel),
         TradeCommand.mode == literal_column("'live'"),
@@ -602,197 +715,6 @@ def _open_intents(scope: SiblingScope, dialect: str) -> tuple[ColumnElement[bool
             [literal_column(f"'{kind}'") for kind in ORDER_COMMAND_TYPES]
         ),
     )
-
-
-def _unsettled_history(
-    joined: tuple[ColumnElement[bool], ...], booked_fill: tuple[ColumnElement[bool], ...]
-) -> ColumnElement[bool]:
-    """Match an ended order unless the decimal fold would count nothing for it.
-
-    The order is dropped only when one of these holds:
-
-    - it was refused and has no venue event that could show a trade, see
-      :func:`_refused_without_trade`
-    - the venue stated a final executed total of zero and no fill row is booked
-    - it has exactly one booked fill row, that row carries an execution or
-      trade id, its finite size reaches the expected total, and neither its
-      size nor its own cumulative exceeds a stated total
-
-    The expected total is the largest stated one, else the ordered quantity,
-    as in the fold. Comparing two floats orders them exactly as their decimal
-    forms. No float is summed, so an order with several fill rows, an id-less
-    fill, or a missing, infinite or NaN size always reaches the fold. So does
-    an order whose total was never stated. It keeps its claim unless its
-    settled wallet reservation proves the total, see :func:`_order_execution`.
-    """
-    reported_total = (
-        select(func.max(VenueEvent.cum_fill_size))
-        .where(
-            *joined,
-            VenueEvent.cum_fill_size.is_not(None),
-            or_(
-                VenueEvent.event_type == _TERMINAL_EVENT,
-                and_(*booked_fill, VenueEvent.status == _FILLED_STATUS),
-            ),
-        )
-        .correlate(TradeCommand)
-        .scalar_subquery()
-    )
-    booked = (*joined, *booked_fill)
-    identified = or_(
-        and_(VenueEvent.exec_id.is_not(None), VenueEvent.exec_id != ""),
-        and_(VenueEvent.trade_id.is_not(None), VenueEvent.trade_id != ""),
-    )
-    booked_count = _correlated(func.count(VenueEvent.id), *booked)
-    identified_count = _correlated(func.count(VenueEvent.id), *booked, identified)
-    booked_size = _correlated(func.max(VenueEvent.fill_size), *booked)
-    booked_total = _correlated(func.max(VenueEvent.cum_fill_size), *booked)
-    expected = func.coalesce(reported_total, TradeCommand.quantity)
-    consistent = or_(
-        reported_total.is_(None),
-        and_(booked_size <= reported_total, func.coalesce(booked_total, 0) <= reported_total),
-    )
-    refused = _refused_without_trade(joined)
-    settled = or_(
-        refused,
-        and_(expected <= 0, booked_count == 0),
-        and_(
-            booked_count == 1,
-            identified_count == 1,
-            booked_size >= expected,
-            booked_size < math.inf,
-            consistent,
-        ),
-    )
-    return not_(func.coalesce(settled, false()))
-
-
-def _refused_without_trade(joined: tuple[ColumnElement[bool], ...]) -> ColumnElement[bool]:
-    """Match a refused order that has no venue event, or that reconciliation proved absent.
-
-    A submit whose outcome was unknown becomes refused only after the
-    executor verified twice that Kraken does not know the order. It then
-    records ``order_rejected`` after its ``order_submit_unknown``. With no
-    other venue event, such an order never traded.
-    """
-    any_event = select(VenueEvent.id).where(*joined).correlate(TradeCommand).exists()
-    other_event = (
-        select(VenueEvent.id)
-        .where(*joined, VenueEvent.event_type != _SUBMIT_UNKNOWN_EVENT)
-        .correlate(TradeCommand)
-        .exists()
-    )
-    last_unknown = _correlated(func.max(VenueEvent.id), *joined)
-    rejected_after = (
-        select(VenueEvent.id)
-        .where(
-            *_same_order(),
-            VenueEvent.event_type == _REJECTED_EVENT,
-            VenueEvent.id > last_unknown,
-        )
-        .correlate(TradeCommand)
-        .exists()
-    )
-    return and_(
-        TradeCommand.status.in_(_REFUSED_COMMAND_STATUSES),
-        not_(other_event),
-        or_(not_(any_event), rejected_after),
-    )
-
-
-def _same_order() -> tuple[ColumnElement[bool], ...]:
-    """Match the current live venue events of the outer order command."""
-    return (
-        VenueEvent.client_order_id == TradeCommand.client_order_id,
-        VenueEvent.wallet_public_id == TradeCommand.wallet_public_id,
-        VenueEvent.exchange == TradeCommand.exchange,
-        VenueEvent.instrument == TradeCommand.instrument,
-        VenueEvent.mode == "live",
-        where_current_revision(VenueEvent.known_to),
-    )
-
-
-def _correlated[T](aggregate: ColumnElement[T], *where: ColumnElement[bool]) -> ScalarSelect[T]:
-    """Aggregate the venue events of the outer order command."""
-    return select(aggregate).where(*where).correlate(TradeCommand).scalar_subquery()
-
-
-@dataclass(frozen=True, slots=True)
-class _KnownTotals:
-    """Catalog and wallet facts that the fold of ended orders compares with.
-
-    Attributes:
-        steps: Quantity step by venue and native symbol.
-        settled: Kraken's reported executed quantity of every order whose
-            wallet reservation settled or closed, by wallet and client id.
-    """
-
-    steps: dict[tuple[str, str], Decimal]
-    settled: dict[tuple[str, str], Decimal]
-
-
-async def _fold(
-    session: AsyncSession, rows: Sequence[Row[TradeCommand, VenueEvent]]
-) -> list[tuple[TradeCommand, Decimal, str | None]]:
-    """Fold each order's joined events into its claim and, when it cannot shrink, why."""
-    grouped = [
-        (command, [event for _, event in group if event is not None])
-        for command, group in groupby(rows, key=lambda row: row[0])
-    ]
-    known = _KnownTotals(
-        await _lot_steps(session, {(c.exchange, c.instrument) for c, _ in grouped}),
-        await _wallet_settled_totals(
-            session, [c for c, _ in grouped if c.status in TERMINAL_COMMAND_STATUSES]
-        ),
-    )
-    folded: list[tuple[TradeCommand, Decimal, str | None]] = []
-    for command, events in grouped:
-        claim = _unsettled_quantity(command, events, known)
-        reason = (
-            blocking_reason(command, events, _order_execution(command, events, known))
-            if claim
-            else None
-        )
-        folded.append((command, claim, reason))
-    return folded
-
-
-def _unsettled_quantity(
-    command: TradeCommand, events: Sequence[VenueEvent], known: _KnownTotals
-) -> Decimal:
-    """Subtract only projected gross executions from the possible gross fill.
-
-    A working order may fill completely. An ended order can release the
-    unfilled part if the venue gave a final total. Fees already debited by
-    the projection never settle a missing execution. A refused order without
-    any venue event never gets here, see :func:`_unsettled_history`.
-    """
-    execution = _order_execution(command, events, known)
-    return ended_remainder(Decimal(str(command.quantity)), execution)
-
-
-def _order_execution(
-    command: TradeCommand, events: Sequence[VenueEvent], known: _KnownTotals
-) -> OrderExecution:
-    """Fold one order's events, and take a total its settled wallet reservation proves.
-
-    Without a stated cumulative, an ended order may still use the executed
-    quantity Kraken reported for it, once its wallet reservation settled or
-    closed against agreeing snapshots. That total counts only when the
-    identified fills reach it and no fill row exceeds it. Otherwise the order
-    keeps its whole claim. A working order never has a final total.
-    """
-    execution = _execution(events, known.steps.get((command.exchange, command.instrument)))
-    if command.status not in TERMINAL_COMMAND_STATUSES:
-        return replace(execution, cumulative=None)
-    reported = known.settled.get((str(command.wallet_public_id), str(command.client_order_id)))
-    if execution.cumulative is not None or reported is None:
-        return execution
-    proven = replace(execution, cumulative=reported)
-    owed = remaining_claim(
-        on_step(reported, execution.step), on_step(execution.executed, execution.step)
-    )
-    return execution if proven.contradicted or owed else proven
 
 
 async def _lot_steps(
@@ -823,35 +745,6 @@ async def _lot_steps(
         (str(exchange), str(native)): Decimal(1).scaleb(-(decimals or 0))
         for exchange, native, decimals in rows
     }
-
-
-async def _wallet_settled_totals(
-    session: AsyncSession, commands: Sequence[TradeCommand]
-) -> dict[tuple[str, str], Decimal]:
-    """Read Kraken's reported executed quantity of reservations that settled or closed."""
-    wanted = {(str(c.wallet_public_id), str(c.client_order_id)) for c in commands}
-    if not wanted:
-        return {}
-    rows = await session.execute(
-        select(
-            LiveWalletReservationFact.wallet_id,
-            LiveWalletReservationFact.client_id,
-            LiveWalletReservationFact.fact,
-            LiveWalletReservationFact.detail,
-        ).where(
-            LiveWalletReservationFact.client_id.in_({client for _, client in wanted}),
-            LiveWalletReservationFact.fact.in_(("terminal", "settled", "closed")),
-        )
-    )
-    facts: dict[tuple[str, str], dict[str, JsonObject | None]] = {}
-    for wallet_id, client_id, fact, detail in rows:
-        facts.setdefault((str(wallet_id), str(client_id)), {})[str(fact)] = detail
-    totals: dict[tuple[str, str], Decimal] = {}
-    for key, found in facts.items():
-        terminal = found.get("terminal")
-        if key in wanted and terminal and ("settled" in found or "closed" in found):
-            totals[key] = Decimal(str(terminal["filled"]))
-    return totals
 
 
 def _distinct_fills(events: Sequence[VenueEvent]) -> list[VenueEvent]:
@@ -944,6 +837,9 @@ def _execution(events: Sequence[VenueEvent], step: Decimal | None = None) -> Ord
     with or without an id or a final status. The step is the instrument's
     quantity step, when the catalog knows it.
     """
+    invalid = _invalid_execution_quantity(events)
+    if invalid is not None:
+        return OrderExecution(invalid, None)
     executed = _executed(events)
     reported = [Decimal(str(e.cum_fill_size)) for e in events if _states_cumulative(e)]
     shown = [
@@ -954,8 +850,23 @@ def _execution(events: Sequence[VenueEvent], step: Decimal | None = None) -> Ord
         if value is not None
     ]
     return OrderExecution(
-        executed, max(reported) if reported else None, max(shown, default=executed), step
+        executed,
+        max(reported) if reported else None,
+        max(shown, default=executed),
+        step,
+        tuple(reported),
     )
+
+
+def _invalid_execution_quantity(events: Sequence[VenueEvent]) -> Decimal | None:
+    """Find invalid quantities before summing fills or comparing them on a lot step."""
+    for event in events:
+        for raw in (event.fill_size, event.cum_fill_size):
+            if raw is not None:
+                size = Decimal(str(raw))
+                if not size.is_finite() or size < 0:
+                    return size
+    return None
 
 
 def _live_order_filters() -> tuple[ColumnElement[bool], ...]:

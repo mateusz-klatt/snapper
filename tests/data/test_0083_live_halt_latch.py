@@ -701,14 +701,14 @@ async def test_0083_sibling_scan_reads_the_index(migrated_db_path: Path) -> None
         _executemany: bool,
     ) -> None:
         """Keep the sibling statement and its parameters."""
-        if "trade_commands" in statement and "venue_events" in statement:
+        if "trade_commands" in statement and "live_wallet_reservations" in statement:
             captured.append((statement, parameters))
 
     event.listen(repository.engine.sync_engine, "before_cursor_execute", capture)
     try:
         async with repository.session() as session:
-            scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, 0)
-            claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
+            scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None)
+            claim = await committed_same_side_quantity(session, scope)
             assert claim == 0
             statement, parameters = captured[-1]
             connection = await session.connection()

@@ -402,6 +402,59 @@ async def test_postgres_serialization_commands_precede_insert_receipt_without_co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["missing", "zero", "protected"])
+async def test_postgres_catchup_binds_one_opening_array_per_lookup(lookup: str) -> None:
+    """Keep the SQL size bounded for a single series, including sparse corrections.
+
+    Given: A 719-minute history window for one instrument and timeframe.
+    When: PostgreSQL checks presence, current zeros or protected history.
+    Then: Each query binds one exact array of openings and retains partition bounds.
+    """
+    repo = _PostgresDialectRepository("sqlite+aiosqlite:///:memory:")
+    rows = [_row(i) for i in range(719)]
+    session = AsyncMock(spec=AsyncSession)
+    result = MagicMock()
+    result.all.return_value = []
+    zeros = MagicMock()
+    zeros.mappings.return_value.all.return_value = [
+        row
+        | {
+            "timestamp": _OPEN,
+            "source": "synthesized",
+            "high": 10.0,
+            "low": 10.0,
+            "close": 10.0,
+            "trades": 0,
+            "volume": 0.0,
+        }
+        for row in rows[::2]
+    ]
+    try:
+        if lookup == "missing":
+            session.execute.side_effect = [MagicMock(), result]
+            await repo._filter_missing_candle_rows(cast(AsyncSession, session), rows)
+            index = 1
+        else:
+            session.execute.side_effect = [zeros, result]
+            await repo._false_zero_targets(cast(AsyncSession, session), rows)
+            index = 0 if lookup == "zero" else 1
+        compiled = (
+            session.execute.await_args_list[index]
+            .args[0]
+            .compile(dialect=postgresql.dialect(), compile_kwargs={"render_postcompile": True})
+        )
+        sql = str(compiled)
+        assert "candles.open_at = ANY" in sql
+        assert "candles.open_at BETWEEN" in sql
+        assert "candles.instrument_public_id =" in sql and "candles.timeframe =" in sql
+        expected = rows[::2] if lookup == "protected" else rows
+        assert compiled.params["candle_openings"] == [row["open_at"] for row in expected]
+        assert len(compiled.params) < 20
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_postgres_missing_candle_statement_and_preflight_include_pruning_bounds() -> None:
     """Given a Postgres dialect repository, when compiling missing-candle preflight and insert statements across days and instruments, then planner JIT/generic-plan guards precede bounded queries."""
     repo = _PostgresDialectRepository("sqlite+aiosqlite:///:memory:")

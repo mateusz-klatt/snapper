@@ -21,7 +21,6 @@ price moves can take the positions above it.
 """
 
 from collections.abc import Iterable
-from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
@@ -30,6 +29,7 @@ from datetime import timedelta
 from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
+from decimal import InvalidOperation
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
@@ -83,6 +83,18 @@ def wallet_decimal(value: object) -> Decimal:
     return result
 
 
+def is_settlement_currency_base(instrument: str) -> bool:
+    """Identify a pair that trades the wallet's settlement currency as its base.
+
+    Args:
+        instrument: Native venue symbol.
+
+    Returns:
+        Whether the pair's base is the wallet's settlement currency.
+    """
+    return instrument.startswith(f"{SETTLEMENT_CURRENCY}-")
+
+
 @dataclass(frozen=True)
 class WalletOrderTerms:
     """The executable material of one spot or margin order.
@@ -117,20 +129,20 @@ class WalletOrderTerms:
 
     @property
     def consumes(self) -> tuple[str, str] | None:
-        """Name the holding this order can use up.
+        """Name the holding used for exit eligibility and exposure accounting.
 
         Cash and margin are different products. A cash sell uses the held base
         asset, and a margin order uses the opposite margin side of its own pair.
         A cash limit buy of the settlement currency pays with the quote asset,
         so it uses that balance. A market buy of it has no price and names
-        nothing. Every other cash buy uses nothing that counts as an exit.
+        nothing. Other cash buys still claim quote custody for coverage checks.
 
         Returns:
             The holding key, or None.
         """
         if self.leverage is not None:
             return self.instrument, "short" if self.side == "buy" else "long"
-        if self.instrument.startswith(f"{SETTLEMENT_CURRENCY}-"):
+        if is_settlement_currency_base(self.instrument):
             paying = self.side == "buy" and self.price is not None
             return (self.asset, "spot") if paying else None
         return None if self.side == "buy" else (self.asset, "spot")
@@ -474,9 +486,7 @@ class WalletReservation:
         account = self.send.account_id
         if current.account_id != account or current.requested_at < earliest:
             return None
-        if not self.terminal.filled:
-            return "closed"
-        if not self.settled:
+        if self.terminal.filled and not self.settled:
             return "settled"
         if previous is None or previous.account_id != account or previous.requested_at < earliest:
             return None
@@ -519,56 +529,42 @@ def pending_quantities(
 
 
 def exit_claims(
-    evidence: WalletEvidence,
-    reservations: Iterable[WalletReservation],
-    ended: Mapping[str, OrderExecution],
-    observed_at: datetime | None,
+    evidence: WalletEvidence, reservations: Iterable[WalletReservation]
 ) -> list[WalletOrderTerms]:
-    """List what every other counted order may still take from the held quantities.
+    """List what every other order may still take from the held quantities.
 
-    This is the coverage view of :func:`pending_quantities`. A reservation whose
-    open venue order Kraken lists with an executed part claims only its
-    remainder, see :func:`snapper.core.live_halt_risk.remaining_claim`, as the
-    admission proof does. Open orders are read before positions, so the listed
-    execution is already in the held quantity. A reservation that Kraken
-    reported ended claims at most its reported execution once
-    :func:`ended_evidence` accounts for it, and nothing once that execution
-    has left the held quantity, so it is not counted twice. Exposure still
-    counts the whole reservation.
+    A reservation claims everything it sent, or everything it reserved when
+    nothing was sent, until it closes. Neither a partial execution nor
+    Kraken's report of the end of the order shrinks that claim, because the
+    balance may not show the execution yet. An exit that the rest does not
+    cover waits for the reservation to close. Open orders placed outside
+    Snapper claim their working remainder. Exposure still counts what
+    :func:`pending_quantities` counts.
 
     Args:
         evidence: Current account snapshot.
-        reservations: Reservations that are not closed, without the candidate.
-        ended: Durable execution evidence of reported orders, by client id.
-        observed_at: When the snapshot was requested, or None when unknown.
+        reservations: Reservations that still claim, without the candidate.
 
     Returns:
-        Terms resized to the quantity each order may still execute.
+        The terms of every claim at its full quantity.
     """
-    claims: list[WalletOrderTerms] = []
-    for counted, reservation in pending_quantities(evidence, reservations):
-        terms = counted
-        if reservation is not None:
-            reported = _reported_claim(reservation, ended, observed_at)
-            if reported is not None and not reported:
-                continue
-            if reported is not None:
-                terms = replace(counted, quantity=min(counted.quantity, reported))
-        listed = [
-            order.filled for order in evidence.orders if reservation and reservation.holds(order)
-        ]
-        remaining = remaining_claim(terms.quantity, max(listed, default=Decimal(0)))
-        if remaining:
-            claims.append(replace(terms, quantity=remaining))
+    held = list(reservations)
+    claims = [
+        item.terms if item.send is None else replace(item.terms, quantity=item.send.quantity)
+        for item in held
+    ]
+    for order in evidence.orders:
+        remainder = order.terms.quantity - order.filled
+        if remainder > 0 and not any(item.holds(order) for item in held):
+            claims.append(replace(order.terms, quantity=remainder))
     return claims
 
 
 def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
     """Compare Kraken's report of an ended order with its durable fill events.
 
-    The expected total is the larger of the executed quantity Kraken reported
-    and any cumulative a durable event states. Only identified fills account
-    for it, but any fill row that shows more than Kraken reported disagrees.
+    Every stated final must match Kraken's report. Only identified fills account
+    for the total, but any fill row that shows more than the report disagrees.
     Every total is compared on the instrument's quantity step, see
     :func:`snapper.core.live_halt_risk.on_step`.
 
@@ -578,45 +574,27 @@ def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
 
     Returns:
         ``accounted`` when both totals agree and the fills reach them,
-        ``disagrees`` when the stated cumulative or any fill row exceeds
-        Kraken's report, else ``missing``, while fills are still owed.
+        ``disagrees`` when any final differs or a fill row exceeds Kraken's
+        report, else ``missing``, while fills are still owed.
     """
-    step = execution.step
-    reported = on_step(terminal.filled, step)
-    stated = reported if execution.cumulative is None else on_step(execution.cumulative, step)
-    expected = max(reported, stated)
-    seen = on_step(max(execution.executed, execution.floor), step)
-    if stated != reported or remaining_claim(seen, expected):
+    sizes = (terminal.filled, execution.executed, execution.cumulative, execution.floor)
+    if any(
+        size is not None and (not size.is_finite() or size < 0)
+        for size in (*sizes, *execution.final_totals)
+    ):
         return "disagrees"
-    return (
-        "missing" if remaining_claim(expected, on_step(execution.executed, step)) else "accounted"
-    )
-
-
-def _reported_claim(
-    reservation: WalletReservation,
-    ended: Mapping[str, OrderExecution],
-    observed_at: datetime | None,
-) -> Decimal | None:
-    """Return what a reported order may still take from the snapshot, once its events agree.
-
-    Its durable events must account for Kraken's report, otherwise the whole
-    reservation keeps its claim and this returns None. An order that executed
-    nothing then takes nothing. Kraken's balances can trail its executions,
-    so an order that executed claims what Kraken reported executed, and
-    nothing only once its reservation is settled and the snapshot was
-    requested after the report. It can never execute more than that.
-    """
-    terminal = reservation.terminal
-    if terminal is None:
-        return None
-    execution = ended.get(reservation.client_id, OrderExecution(Decimal(0), None))
-    if ended_evidence(terminal, execution) != "accounted":
-        return None
-    trails = not (
-        reservation.settled and observed_at is not None and observed_at > terminal.received_at
-    )
-    return terminal.filled if terminal.filled and trails else Decimal(0)
+    step = execution.step
+    try:
+        reported = on_step(terminal.filled, step)
+        seen = on_step(max(execution.executed, execution.floor), step)
+        if execution.conflicting_total(terminal.filled) is not None or remaining_claim(
+            seen, reported
+        ):
+            return "disagrees"
+        missing = remaining_claim(reported, on_step(execution.executed, step))
+    except InvalidOperation:
+        return "disagrees"
+    return "missing" if missing else "accounted"
 
 
 def uncovered_quantity(
@@ -628,19 +606,37 @@ def uncovered_quantity(
         evidence: Current account snapshot.
         terms: Order asking to reduce a holding.
         pending: Every other counted order. Those that can use up the same
-            holding are subtracted from it first.
+            holding are subtracted from it first. An unpriced buy sharing
+            the quote custody makes the entire candidate quantity unproven.
 
     Returns:
         Zero for an exit covered in full, otherwise the uncovered part in units
         of the holding.
     """
-    if terms.reduces is None:
+    holding = terms.reduces
+    if holding is None:
         return terms.consumed
-    promised = sum(
-        (order.consumed for order in pending if order.consumes == terms.reduces), Decimal(0)
-    )
-    available = max(Decimal(0), evidence.held(terms.reduces) - promised)
+    available = evidence.held(holding)
+    for order in pending:
+        claim = _holding_claim(order, holding)
+        if claim is None:
+            return terms.consumed
+        available -= claim
+    available = max(Decimal(0), available)
     return max(Decimal(0), terms.consumed - available)
+
+
+def _holding_claim(order: WalletOrderTerms, holding: tuple[str, str]) -> Decimal | None:
+    """Measure an order's custody claim, with None for an unpriced cash buy.
+
+    A buy can spend its quote asset even when it opens exposure in its base.
+    """
+    if order.leverage is None and order.side == "buy":
+        _, _, quote = order.instrument.partition("-")
+        if (quote, "spot") != holding:
+            return Decimal(0)
+        return None if order.price is None or order.price <= 0 else order.quantity * order.price
+    return order.consumed if order.consumes == holding else Decimal(0)
 
 
 def wallet_exposure_eur(

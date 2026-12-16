@@ -102,6 +102,7 @@ from typing import Literal
 from typing import NoReturn
 from typing import Protocol
 from typing import Self
+from typing import TypedDict
 from typing import Unpack
 from typing import cast
 from uuid import NAMESPACE_URL
@@ -231,6 +232,7 @@ from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.market_snapshot_freshness import MAX_REFRESH_TARGETS
 from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.partitioning import ShardOwnership
@@ -309,6 +311,8 @@ from snapper.data.models import InstrumentFeedHealth
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import MarketView
 from snapper.data.models import MarketViewSource
@@ -593,6 +597,7 @@ from snapper.data.repository_types import VenueFeeScheduleRow
 from snapper.data.repository_types import WalletCredentialRow
 from snapper.data.repository_types import WalletRow
 from snapper.data.repository_types import WalletUserReadGrantRow
+from snapper.data.repository_types import protective_plan_cancel_child
 from snapper.data.trade_integrity import TradeIntegrityPassRequest
 from snapper.data.trade_integrity import (
     run_trade_integrity_monitor as run_trade_integrity_monitor_pass,
@@ -4971,6 +4976,12 @@ def _market_snapshot_freshness_rows(
     ]
 
 
+class _ExecutionPlanStatusGuard(TypedDict, total=False):
+    """Optional exact-child condition for an incoming plan status event."""
+
+    expected_child_client_order_id: str | None
+
+
 class Repository(ABC):
     """Abstract base class defining the repository interface.
 
@@ -8595,6 +8606,7 @@ class Repository(ABC):
         cancel_requested_at: datetime | None = None,
         last_evaluated_at: datetime | None = None,
         cancel_idempotency_key: str | None = None,
+        **child_guard: Unpack[_ExecutionPlanStatusGuard],
     ) -> int | None:
         """SCD2 close-and-insert for plan status transition.
 
@@ -8615,6 +8627,8 @@ class Repository(ABC):
                 the existing column value on the new SCD2 row;
                 non-``None`` writes the supplied key (used by
                 :class:`PlansCancelService` to claim cancel idempotency).
+            **child_guard: Optional ``expected_child_client_order_id``. A non-None
+                value requires the current nonterminal plan to carry exactly that child.
 
         Returns:
             New row id, or None if no active row found.
@@ -14497,6 +14511,27 @@ class SQLAlchemyRepository(Repository):
         earliest, latest = _instant_span([key[2] for key in keys])
         return Candle.open_at.between(earliest, latest)
 
+    def _candle_key_membership(self, keys: Sequence[_CandleNaturalKey]) -> ColumnElement[bool]:
+        """Match exact keys without expanding a PostgreSQL replay into hundreds of tuples.
+
+        One catchup response shares its instrument and timeframe. Bind only the
+        openings as an array, preserving holes in the requested minute grid.
+        Mixed series still require correlated triples.
+        """
+        instrument, timeframe, _ = keys[0]
+        if self.dialect_name == "postgresql" and all(
+            key[:2] == (instrument, timeframe) for key in keys
+        ):
+            openings = bindparam(
+                "candle_openings", [key[2] for key in keys], type_=ARRAY(Candle.open_at.type)
+            )
+            return and_(
+                Candle.instrument_public_id == instrument,
+                Candle.timeframe == timeframe,
+                Candle.open_at == any_(openings),
+            )
+        return tuple_(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).in_(keys)
+
     async def _filter_missing_candle_rows(
         self, session: AsyncSession, rows: list[CandleUpsertRow]
     ) -> list[CandleUpsertRow]:
@@ -14506,7 +14541,7 @@ class SQLAlchemyRepository(Repository):
         keys = [self._candle_natural_key(row) for row in rows]
         result = await session.execute(
             select(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).where(
-                tuple_(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).in_(keys),
+                self._candle_key_membership(keys),
                 *self._candle_batch_bounds(rows),
             )
         )
@@ -14675,9 +14710,8 @@ class SQLAlchemyRepository(Repository):
             versions.append((cast(CandleVersionRow, version), current))
         return versions
 
-    @classmethod
     async def _false_zero_targets(
-        cls, session: AsyncSession, rows: list[CandleUpsertRow]
+        self, session: AsyncSession, rows: list[CandleUpsertRow]
     ) -> list[tuple[CandleUpsertRow, CandleVersionRow]]:
         """Pair each native row with the current flat zero it disproves.
 
@@ -14686,13 +14720,12 @@ class SQLAlchemyRepository(Repository):
         candidate minutes whose history holds a source other than synthesized,
         a nonzero volume, a nonzero trade count or an unknown trade count.
         """
-        keys = [cls._candle_natural_key(row) for row in rows]
-        natural_key = tuple_(Candle.instrument_public_id, Candle.timeframe, Candle.open_at)
+        keys = [self._candle_natural_key(row) for row in rows]
         result = await session.execute(
             select(Candle.__table__).where(
-                natural_key.in_(keys),
-                cls._candle_open_at_bounds(keys),
-                Candle.known_to == KNOWN_TO_MAX,
+                self._candle_key_membership(keys),
+                self._candle_open_at_bounds(keys),
+                where_current_revision(Candle.known_to),
                 Candle.source == "synthesized",
                 Candle.volume == 0,
                 Candle.trades == 0,
@@ -14701,19 +14734,19 @@ class SQLAlchemyRepository(Repository):
         zeros: dict[_CandleNaturalKey, CandleVersionRow] = {}
         for stored in result.mappings().all():
             existing = cast(CandleVersionRow, dict(stored))
-            zeros[cls._candle_natural_key(existing)] = existing
+            zeros[self._candle_natural_key(existing)] = existing
         targets = [
             (row, zeros[key])
             for row, key in zip(rows, keys, strict=True)
-            if key in zeros and cls._disproves_false_zero(zeros[key], row)
+            if key in zeros and self._disproves_false_zero(zeros[key], row)
         ]
         if not targets:
             return []
-        target_keys = [cls._candle_natural_key(row) for row, _ in targets]
+        target_keys = [self._candle_natural_key(row) for row, _ in targets]
         protected = await session.execute(
             select(Candle.instrument_public_id, Candle.timeframe, Candle.open_at).where(
-                natural_key.in_(target_keys),
-                cls._candle_open_at_bounds(target_keys),
+                self._candle_key_membership(target_keys),
+                self._candle_open_at_bounds(target_keys),
                 or_(
                     Candle.source != "synthesized",
                     Candle.volume != 0,
@@ -14726,7 +14759,7 @@ class SQLAlchemyRepository(Repository):
         return [
             (row, existing)
             for row, existing in targets
-            if cls._candle_natural_key(row) not in protected_keys
+            if self._candle_natural_key(row) not in protected_keys
         ]
 
     @staticmethod
@@ -29521,12 +29554,32 @@ class SQLAlchemyRepository(Repository):
         that have not migrated to providing one.
         """
         async with self.session() as s:
+            await self._fence_live_wallet_execution_evidence(s, row)
             row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
             ve = VenueEvent(**row_with_defaults)
             s.add(ve)
             await s.commit()
             await s.refresh(ve)
             return ve.id
+
+    async def _fence_live_wallet_execution_evidence(
+        self, session: AsyncSession, row: VenueEventInsertRow
+    ) -> None:
+        """Serialize live Kraken fill evidence with reservation settlement and send claims.
+
+        SQLite serializes the event insert with the ledger's write transaction.
+        PostgreSQL uses the same wallet lock as the ledger. A send sees the
+        evidence committed before its claim, and later reads see new evidence.
+        """
+        wallet_id = row.get("wallet_public_id")
+        if (
+            wallet_id
+            and row.get("exchange") == ExchangeEnum.KRAKEN.value
+            and row.get("mode") == "live"
+            and row.get("event_type") in {"fill_observed", "order_terminal"}
+            and self.dialect_name == "postgresql"
+        ):
+            await self._acquire_execution_fence_lock(session, wallet_id)
 
     async def insert_venue_event_in_transaction(
         self, session: AsyncSession, row: VenueEventInsertRow
@@ -32425,6 +32478,7 @@ class SQLAlchemyRepository(Repository):
             )
         async with self.session() as s:
             await self._begin_order_terminal_transaction(s, client_order_id)
+            await self._fence_live_wallet_execution_evidence(s, row)
             existing = await s.execute(
                 select(VenueEvent.id)
                 .where(
@@ -37867,16 +37921,24 @@ class SQLAlchemyRepository(Repository):
         cancel_requested_at: datetime | None = None,
         last_evaluated_at: datetime | None = None,
         cancel_idempotency_key: str | None = None,
+        **child_guard: Unpack[_ExecutionPlanStatusGuard],
     ) -> int | None:
         """SCD2 close-and-insert for plan status transition."""
+        expected_child = child_guard.get("expected_child_client_order_id")
         async with self.session() as s:
+            revision: tuple[ColumnElement[bool], ...]
+            if expected_child is not None:
+                await begin_scd2_write(s)
+                revision = (where_current_revision(ExecutionPlan.known_to),)
+            else:
+                revision = where_active(ExecutionPlan, bus_time)
             existing = (
                 (
                     await s.execute(
                         select(ExecutionPlan)
                         .where(
                             ExecutionPlan.public_id == public_id,
-                            *where_active(ExecutionPlan, bus_time),
+                            *revision,
                         )
                         .with_for_update()
                     )
@@ -37886,6 +37948,13 @@ class SQLAlchemyRepository(Repository):
             )
             if existing is None:
                 return None
+            if expected_child is not None:
+                if (
+                    existing.status in TERMINAL_EXECUTION_PLAN_STATUSES
+                    or protective_plan_cancel_child(existing.params) != expected_child
+                ):
+                    return None
+                bus_time = max(bus_time, existing.timestamp)
             await s.execute(
                 update(ExecutionPlan)
                 .where(ExecutionPlan.id == existing.id)
@@ -37957,21 +38026,10 @@ class SQLAlchemyRepository(Repository):
         cancel_requested_at: datetime,
     ) -> CancelClaimResult:
         """Atomically claim the cancel transition under FOR UPDATE lock."""
-        async with self.session() as s:
-            existing = (
-                (
-                    await s.execute(
-                        select(ExecutionPlan)
-                        .where(
-                            ExecutionPlan.public_id == public_id,
-                            *where_active(ExecutionPlan, bus_time),
-                        )
-                        .with_for_update()
-                    )
-                )
-                .scalars()
-                .first()
-            )
+        wallet_id = await self._live_protective_cancel_wallet(public_id)
+        writer = self.live_wallet_writer(wallet_id) if wallet_id is not None else self.session()
+        async with writer as s:
+            existing, replacement = await self._lock_cancel_plan(s, public_id, wallet_id, bus_time)
             if existing is None:
                 return CancelClaimResult(outcome="not_found", plan=None)
             existing_key = existing.cancel_idempotency_key
@@ -37988,6 +38046,14 @@ class SQLAlchemyRepository(Repository):
                 return CancelClaimResult(outcome="terminal", plan=existing_dict)
             if existing.status == "cancel_requested":
                 return CancelClaimResult(outcome="in_progress", plan=existing_dict)
+            protective_child_unsent = False
+            if wallet_id is not None:
+                bus_time = max(bus_time, datetime.now(UTC), existing.timestamp)
+                if replacement is not None:
+                    bus_time = max(bus_time, replacement.timestamp)
+                    protective_child_unsent = await self._replacement_child_unsent(
+                        s, existing, replacement
+                    )
             await s.execute(
                 update(ExecutionPlan)
                 .where(ExecutionPlan.id == existing.id)
@@ -38011,10 +38077,10 @@ class SQLAlchemyRepository(Repository):
                 parent_plan_public_id=existing.parent_plan_public_id,
                 position_cycle_public_id=existing.position_cycle_public_id,
                 params=existing.params,
-                status="cancel_requested",
+                status="cancelled" if protective_child_unsent else "cancel_requested",
                 created_at=existing.created_at,
                 started_at=existing.started_at,
-                completed_at=existing.completed_at,
+                completed_at=bus_time if protective_child_unsent else existing.completed_at,
                 expires_at=existing.expires_at,
                 cancel_requested_at=cancel_requested_at,
                 last_evaluated_at=existing.last_evaluated_at,
@@ -38026,9 +38092,203 @@ class SQLAlchemyRepository(Repository):
                 timestamp=bus_time,
             )
             s.add(new_plan)
+            if protective_child_unsent:
+                assert replacement is not None
+                await self._retire_cancelled_protective_replacement(s, replacement, new_plan)
             await s.commit()
             await s.refresh(new_plan)
-            return CancelClaimResult(outcome="claimed", plan=self._plan_row_to_dict(new_plan))
+            return CancelClaimResult(
+                outcome="claimed",
+                plan=self._plan_row_to_dict(new_plan),
+                protective_child_unsent=protective_child_unsent,
+            )
+
+    async def _live_protective_cancel_wallet(self, public_id: str) -> str | None:
+        """Identify the immutable wallet scope before taking its execution fence."""
+        async with self.session() as session:
+            return await session.scalar(
+                select(ExecutionPlan.wallet_public_id).where(
+                    ExecutionPlan.public_id == public_id,
+                    where_current_revision(ExecutionPlan.known_to),
+                    ExecutionPlan.plan_type.in_(("bracket", "trailing_stop")),
+                    ExecutionPlan.exchange == ExchangeEnum.KRAKEN,
+                    ExecutionPlan.mode == ExecutionModeEnum.LIVE,
+                )
+            )
+
+    @staticmethod
+    async def _lock_cancel_plan(
+        session: AsyncSession, public_id: str, wallet_id: str | None, bus_time: datetime
+    ) -> tuple[ExecutionPlan | None, TradeCommand | None]:
+        """Lock the possible replacement before taking the protective parent lock.
+
+        Args:
+            session: Cancel transaction holding the wallet fence for live protection.
+            public_id: Plan being cancelled.
+            wallet_id: Fenced wallet for a live protective plan, when applicable.
+            bus_time: Requested cutoff for ordinary plan revisions.
+
+        Returns:
+            The locked plan revision and its possible replacement from the initial read.
+        """
+        revision = (
+            (where_current_revision(ExecutionPlan.known_to),)
+            if wallet_id is not None
+            else where_active(ExecutionPlan, bus_time)
+        )
+        statement = select(ExecutionPlan).where(ExecutionPlan.public_id == public_id, *revision)
+        replacement = None
+        if wallet_id is not None:
+            preview = (await session.execute(statement)).scalars().first()
+            if preview is None:
+                return None, None
+            replacement = await SQLAlchemyRepository._lock_cancel_replacement(session, preview)
+        plan = (
+            (
+                await session.execute(
+                    statement.with_for_update().execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .first()
+        )
+        return plan, replacement
+
+    @staticmethod
+    async def _lock_cancel_replacement(
+        session: AsyncSession, plan: ExecutionPlan
+    ) -> TradeCommand | None:
+        """Lock the exact live replacement linked from the plan preview.
+
+        Args:
+            session: Open transaction holding the wallet fence.
+            plan: Current plan preview read before locking the plan row.
+
+        Returns:
+            The locked active replacement command, if any.
+        """
+        child_id = protective_plan_cancel_child(plan.params)
+        instrument = plan.params.get("native_instrument")
+        if child_id is None or not isinstance(instrument, str):
+            return None
+        statement = select(TradeCommand).where(
+            TradeCommand.wallet_public_id == plan.wallet_public_id,
+            TradeCommand.exchange == plan.exchange,
+            TradeCommand.mode == plan.mode,
+            TradeCommand.client_order_id == child_id,
+            TradeCommand.plan_public_id == plan.public_id,
+            TradeCommand.shard_key == plan.shard_key,
+            TradeCommand.strategy_id == plan.plan_type,
+            TradeCommand.instrument == instrument,
+            TradeCommand.command_type == "create",
+            TradeCommand.reduce_only.is_(True),
+            TradeCommand.origin == "live",
+            TradeCommand.supersedes_command_id.is_not(None),
+            where_current_revision(TradeCommand.known_to),
+        )
+        return (await session.execute(statement.with_for_update())).scalar_one_or_none()
+
+    @staticmethod
+    async def _replacement_child_unsent(
+        session: AsyncSession, plan: ExecutionPlan, command: TradeCommand
+    ) -> bool:
+        """Prove that the current replacement is local while the send fence is held.
+
+        Args:
+            session: Open transaction holding the wallet fence.
+            plan: Locked current protective plan revision.
+            command: The replacement locked before the plan revision.
+
+        Returns:
+            Whether the exact current replacement has no send or venue evidence.
+        """
+        child_id = command.client_order_id
+        if (
+            child_id != protective_plan_cancel_child(plan.params)
+            or command.instrument != plan.params.get("native_instrument")
+            or command.acked_at is not None
+        ):
+            return False
+        wallet_id = plan.wallet_public_id
+        if await session.get(LiveWalletReservation, (wallet_id, child_id)) is None:
+            return False
+        fact = exists().where(
+            LiveWalletReservationFact.wallet_id == wallet_id,
+            LiveWalletReservationFact.client_id == child_id,
+            LiveWalletReservationFact.fact.in_(("started", "accepted", "terminal")),
+        )
+        venue_order = or_(
+            *(
+                exists().where(
+                    model.wallet_public_id == wallet_id,
+                    model.client_order_id == child_id,
+                    model.exchange_order_id.is_not(None),
+                )
+                for model in (Order, TradeCommand, VenueEvent)
+            )
+        )
+        return bool(await session.scalar(select(~fact & ~venue_order)))
+
+    async def _retire_cancelled_protective_replacement(
+        self, session: AsyncSession, command: TradeCommand, plan: ExecutionPlan
+    ) -> None:
+        """Write the pre-send refusal and release the proved-unplaced reservation.
+
+        Args:
+            session: Open transaction holding the wallet, command and plan locks.
+            command: Exact replacement proved to have no venue send or acknowledgement.
+            plan: The terminal cancel revision carrying the write provenance.
+        """
+        reservation_key = (command.wallet_public_id, command.client_order_id)
+        if await session.get(LiveWalletReservationFact, (*reservation_key, "closed")) is None:
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=command.wallet_public_id,
+                    client_id=command.client_order_id,
+                    fact="closed",
+                    recorded_at=plan.timestamp,
+                    detail={"basis": "never_sent"},
+                )
+            )
+        if command.status not in (
+            TradeCommandStatusEnum.CREATED,
+            TradeCommandStatusEnum.DISPATCHED,
+            TradeCommandStatusEnum.DIRECT_DISPATCHED,
+        ):
+            return
+        values = self._trade_command_carry_kwargs(command)
+        values.update(
+            status=TradeCommandStatusEnum.FAILED,
+            last_error=LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT,
+            attempt_count=command.attempt_count,
+            dispatched_at=command.dispatched_at,
+            terminal_at=plan.timestamp,
+            session_id=plan.session_id,
+            sequence_id=plan.sequence_id,
+        )
+        await close_and_insert_existing(
+            session, TradeCommand, [TradeCommand.id == command.id], values, plan.timestamp
+        )
+        await self.insert_venue_event_in_transaction(
+            session,
+            {
+                "event_type": "order_interlock_blocked",
+                "wallet_public_id": command.wallet_public_id,
+                "command_public_id": command.public_id,
+                "client_order_id": command.client_order_id,
+                "exchange": command.exchange,
+                "instrument": command.instrument,
+                "mode": command.mode,
+                "side": command.side,
+                "shard_key": command.shard_key,
+                "status": TradeCommandStatusEnum.FAILED,
+                "error": LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT,
+                "received_at": plan.timestamp,
+                "timestamp": plan.timestamp,
+                "session_id": plan.session_id,
+                "sequence_id": plan.sequence_id,
+            },
+        )
 
     async def get_active_execution_plans(
         self,

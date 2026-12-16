@@ -25,10 +25,12 @@ from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
-from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
@@ -115,7 +117,10 @@ async def test_every_episode_is_paged_once_per_recipient(
     assert all(r["alert_type"] == "live_halt_latched" for r in rows)
     assert all(r["is_safety_critical"] is True and r["priority"] == "high" for r in rows)
     assert [r["operator_public_id"] for r in rows[:2]] == ["operator-a", None]
-    assert "Drawdown over 50 EUR" in rows[0]["body"]
+    assert "Drawdown over 50 EUR" not in rows[0]["body"]
+    payload = rows[0]["payload"]
+    assert payload is not None
+    assert "reason" not in payload
 
 
 async def test_old_released_episodes_are_history(
@@ -391,46 +396,104 @@ async def test_loop_survives_a_failed_scan(
     assert scanner._loop_task is None
 
 
-async def test_ended_order_without_evidence_is_paged_at_once(
-    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("0.1", "0.6", (), False),
+        ("NaN", "0.6", (), False),
+        ("0.1", "Infinity", (), False),
+        ("0.1", "-0.6", (), False),
+        ("0.6", "0.6", (0.0, 0.6), False),
+        ("0.6", "0.6", (0.6, 0.0), False),
+        ("0", "0.6", (), True),
+        (None, "0.6", (), False),
+    ],
+)
+@pytest.mark.parametrize("latch_active", [True, False])
+async def test_contradiction_pages_only_wallet_owners_and_resetters(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str | None, str, tuple[float, ...], bool],
+    latch_active: bool,
 ) -> None:
-    """Page each order whose missing evidence holds back exits, as soon as the stop applies.
+    """Page contradictory evidence immediately and keep it within its wallet scope.
 
-    Given: A set latch, an ended sale whose only fill has no id, an ended
-        sale whose identified fill matches its stated total, and one whose
-        stated fill has not arrived yet.
-    When: The scanner runs twice.
-    Then: Every recipient gets one safety-critical page for the blocked sale,
-        naming its market, client id and reason. The settled sale is not
-        paged, and neither is the one whose evidence can still complete.
+    Given: A latched halt, a contradictory report and an order still awaiting its fills.
+    When: The scanner runs twice before the settlement delay.
+    Then: The affected wallet owner and the resetter each get one ERROR page.
     """
+    reported, shown, finals, closed = case
     emit = AsyncMock()
     scanner = _scanner(halt_repo, monkeypatch, emit)
-    episode = await _latch(halt_repo)
+    recipients = _USERS | {"other-wallet-owner": "other-operator"}
+    monkeypatch.setattr(
+        live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=recipients)
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
+    episode = await _latch(halt_repo) if latch_active else None
     await add_rows(
         halt_repo,
-        halt_order("blocked", quantity=0.5, status="cancelled"),
-        halt_event("blocked", side="sell", size=0.5, exec_id=None),
-        halt_event("blocked", side="sell", event_type="order_terminal", total=0.5),
-        halt_order("settled", quantity=0.5, status="filled"),
-        halt_event("settled", side="sell", size=0.5, total=0.5),
-        halt_order("owed", quantity=0.5, status="cancelled"),
-        halt_event("owed", side="sell", event_type="order_terminal", total=0.5),
+        halt_order("contradicted", quantity=0.6, status="cancelled"),
+        halt_event("contradicted", side="sell", size=float(shown)),
+        halt_order("awaiting-fills", quantity=0.6, status="cancelled"),
     )
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        for client, filled in (("contradicted", reported), ("awaiting-fills", "0.6")):
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=HALT_WALLET, client_id=client, intent={}, upper_eur="60"
+                )
+            )
+            await session.flush()
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=client,
+                    fact="unusable_report" if filled is None else "terminal",
+                    recorded_at=now,
+                    detail=None if filled is None else {"filled": filled},
+                )
+            )
+        if closed:
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id="contradicted",
+                    fact="closed",
+                    recorded_at=now,
+                    detail={"basis": "snapshot"},
+                )
+            )
+        await session.commit()
+    for total in finals:
+        await add_rows(
+            halt_repo,
+            halt_event("contradicted", side="sell", event_type="order_terminal", total=total),
+        )
     await scanner.run_once()
     await scanner.run_once()
-    rows = [call.args[0] for call in emit.await_args_list]
-    blocked = [row for row in rows if row["dedup_key"] != f"live_halt.{episode}"]
-    assert [(r["user_public_id"], r["dedup_key"]) for r in blocked] == [
-        ("user-a", f"live_halt.{episode}.blocked.blocked"),
-        ("user-b", f"live_halt.{episode}.blocked.blocked"),
-    ]
-    payload = blocked[0]["payload"]
-    assert (payload["instrument"], payload["client_order_id"], payload["blocked_reason"]) == (
-        HALT_MARKET,
-        "blocked",
-        "fill without an id",
-    )
-    assert payload["claim"] == "0.5"
-    assert all(r["is_safety_critical"] is True and r["priority"] == "high" for r in blocked)
-    assert "kraken BTC-USD" in blocked[0]["body"]
+    rows: list[AlertEventInsertRow] = [call.args[0] for call in emit.await_args_list]
+    assert {
+        row["user_public_id"] for row in rows if row["dedup_key"] == f"live_halt.{episode}"
+    } == (recipients.keys() if latch_active else set())
+    pages = [row for row in rows if row["dedup_key"] != f"live_halt.{episode}"]
+    assert [row["user_public_id"] for row in pages] == ["user-a", "user-b"]
+    assert len({row["dedup_key"] for row in pages}) == 1
+    for row in pages:
+        payload = row["payload"]
+        assert payload is not None
+        assert payload["live_wallet_public_id"] == HALT_WALLET
+        assert payload["client_order_id"] == "contradicted"
+        assert payload["reported"] == ("NaN" if reported is None else reported)
+        assert payload["shown"] == shown
+        if finals:
+            assert float(str(payload["stated"])) == 0
+        assert payload["severity"] == "ERROR"
+        assert row["is_safety_critical"] is True
+        assert row["priority"] == "high"

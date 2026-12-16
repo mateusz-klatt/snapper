@@ -1,7 +1,7 @@
 """Opt-in PostgreSQL witness for the live halt sibling scan.
 
 Select PostgreSQL with the existing ``PNL_TEST_POSTGRES_URL`` opt-in pointing
-to a migrated scratch database. The test clones the two scanned tables into a
+to a migrated scratch database. The test clones the scanned tables into a
 private schema.
 """
 
@@ -20,9 +20,8 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
-from snapper.data import live_halt_store
+from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.data.live_halt_store import SiblingScope
-from snapper.data.live_halt_store import blocked_live_orders
 from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
@@ -87,109 +86,60 @@ async def postgres_repo() -> AsyncIterator[SQLAlchemyRepository]:
         await repository.engine.dispose()
 
 
-async def test_postgres_filters_settled_history_in_sql(
-    postgres_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("closed", [False, True])
+async def test_postgres_claims_full_quantity_across_pairs_until_closed(
+    postgres_repo: SQLAlchemyRepository, closed: bool
 ) -> None:
-    """Drop only settled ended sales before they leave PostgreSQL.
+    """Read wallet reservations and respect the full sent amount across cash pairs.
 
-    Given: Old filled sales whose fills are booked, an old filled sale without
-        a fill, an old cancel whose reported part is not booked, an old cancel
-        whose total was never stated, and an old sale filled by an id-less fill.
+    Given: A sale on a sibling pair with a rounded send quantity and a reservation.
     When: The sibling scan runs on PostgreSQL.
-    Then: Only the four unsettled commands are folded, and all still claim.
+    Then: The full sent quantity counts until the reservation closes.
     """
-    rows: list[TradeCommand | VenueEvent] = []
-    for index in range(3):
-        client_id = f"settled-{index}"
-        rows.append(halt_order(client_id, status="filled", quantity=0.25))
-        rows.append(halt_event(client_id, side="sell", size=0.25))
-        rows.append(halt_event(client_id, side="sell", event_type="order_terminal", total=0.25))
-    rows.append(halt_order("missing", status="filled", quantity=0.5))
-    rows.append(halt_order("cancelled", status="cancelled", quantity=1))
-    rows.append(halt_event("cancelled", side="sell", event_type="order_terminal", total=0.5))
-    rows.append(halt_order("unknown", status="cancelled", quantity=0.4))
-    rows.append(halt_event("unknown", side="sell", event_type="order_terminal"))
-    rows.append(halt_order("idless", status="filled", quantity=0.25))
-    rows.append(halt_event("idless", side="sell", size=0.25, exec_id=None))
-    async with postgres_repo.session() as session:
-        for row in rows:
-            session.add(row)
-            await session.flush()
-        consumed = max(row.id for row in rows if isinstance(row, VenueEvent))
-        await session.commit()
-    folded: list[str] = []
-    original = live_halt_store._unsettled_quantity
-
-    def spy(
-        command: TradeCommand, events: Sequence[VenueEvent], known: live_halt_store._KnownTotals
-    ) -> Decimal:
-        """Record which command reached the Python fold."""
-        folded.append(str(command.client_order_id))
-        return original(command, events, known)
-
-    monkeypatch.setattr(live_halt_store, "_unsettled_quantity", spy)
-    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, consumed)
-    async with postgres_repo.session() as session:
-        claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
-    assert sorted(set(folded)) == ["cancelled", "idless", "missing", "unknown"]
-    assert claim == Decimal("1.65")
-
-
-@pytest.mark.parametrize(
-    ("facts", "claim"), [(("terminal", "settled", "closed"), "0"), ((), "0.7")]
-)
-async def test_postgres_closed_reservation_ends_a_cancel_without_a_total(
-    postgres_repo: SQLAlchemyRepository, facts: tuple[str, ...], claim: str
-) -> None:
-    """Let an exit pass beside a cancel that never stated its executed total.
-
-    Given: Production-like history on PostgreSQL: settled sales, a refused
-        submit, and a cancelled sale of one whose identified fill of 0.3 was
-        followed by a terminal event without a cumulative, as a disappeared
-        order leaves it, with or without its closed wallet reservation that
-        Kraken reported at 0.3.
-    When: The sibling scan and the blocked-order scan run.
-    Then: With the closed reservation the cancel claims nothing and is not
-        reported, so a stop for the whole position is not held back.
-        Without it, the unshown 0.7 stays claimed and is reported.
-    """
-    rows: list[TradeCommand | VenueEvent] = []
-    for index in range(5):
-        client_id = f"settled-{index}"
-        rows.append(halt_order(client_id, status="filled", quantity=0.25))
-        rows.append(halt_event(client_id, side="sell", size=0.25))
-        rows.append(halt_event(client_id, side="sell", event_type="order_terminal", total=0.25))
-    rows.append(halt_order("refused", status="rejected", quantity=0.5))
-    rows.append(halt_order("disappeared", status="cancelled", quantity=1))
-    rows.append(halt_event("disappeared", side="sell", size=0.3))
-    rows.append(halt_event("disappeared", side="sell", event_type="order_terminal"))
     now = datetime.now(UTC)
+    terms = WalletOrderTerms("BTC-EUR", "sell", "limit", Decimal(1), Decimal(100), None)
     async with postgres_repo.session() as session:
-        for row in rows:
-            session.add(row)
-            await session.flush()
+        for index in range(5):
+            session.add(halt_order(f"legacy-{index}", status="filled", quantity=0.25))
+        session.add(halt_order("refused", status="rejected", quantity=0.5))
+        sibling = halt_order("sibling", status="cancelled", quantity=1)
+        sibling.instrument = "BTC-EUR"
+        session.add(sibling)
+        session.add(halt_event("sibling", side="sell", size=0.3))
         session.add(
             LiveWalletReservation(
-                wallet_id=HALT_WALLET, client_id="disappeared", intent={}, upper_eur="100"
+                wallet_id=HALT_WALLET,
+                client_id="sibling",
+                intent=terms.document(),
+                upper_eur="100",
             )
         )
-        for fact in facts:
+        await session.flush()
+        session.add(
+            LiveWalletReservationFact(
+                wallet_id=HALT_WALLET,
+                client_id="sibling",
+                fact="started",
+                recorded_at=now,
+                detail={"account_id": "acct", "quantity": "0.9", "deadline": now.isoformat()},
+            )
+        )
+        if closed:
             session.add(
                 LiveWalletReservationFact(
                     wallet_id=HALT_WALLET,
-                    client_id="disappeared",
-                    fact=fact,
+                    client_id="sibling",
+                    fact="closed",
                     recorded_at=now,
-                    detail={"filled": "0.3"} if fact == "terminal" else None,
+                    detail={"basis": "snapshot"},
                 )
             )
-        consumed = max(row.id for row in rows if isinstance(row, VenueEvent))
         await session.commit()
-    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, consumed)
+    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None)
     async with postgres_repo.session() as session:
-        assert await committed_same_side_quantity(session, scope, now) == Decimal(claim)
-        blocked = await blocked_live_orders(session)
-    assert [order.client_order_id for order in blocked] == ([] if facts else ["disappeared"])
+        assert await committed_same_side_quantity(session, scope) == Decimal(
+            "0" if closed else "0.9"
+        )
 
 
 def _literal(value: object) -> str:
@@ -255,16 +205,17 @@ async def test_postgres_sibling_scan_reads_the_partial_index(
         _executemany: bool,
     ) -> None:
         """Keep the sibling statement and its parameters."""
-        if "trade_commands" in statement and "venue_events" in statement:
+        if "trade_commands" in statement and "live_wallet_reservations" in statement:
             captured.append((statement, parameters))
 
     event.listen(postgres_repo.engine.sync_engine, "before_cursor_execute", capture)
-    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None, 0)
+    scope = SiblingScope(HALT_WALLET, ("kraken", HALT_MARKET), "sell", None)
     async with postgres_repo.session() as session:
-        claim = await committed_same_side_quantity(session, scope, datetime.now(UTC))
+        claim = await committed_same_side_quantity(session, scope)
         statement, parameters = captured[-1]
         connection = await session.connection()
-        await connection.exec_driver_sql("ANALYZE trade_commands")
+        schema = postgres_repo.engine.get_execution_options()["schema_translate_map"][None]
+        await connection.exec_driver_sql(f"ANALYZE {schema}.trade_commands")
         await connection.exec_driver_sql("SET LOCAL enable_seqscan = off")
         await connection.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
         await connection.exec_driver_sql(f"PREPARE sibling_scan AS {statement}")

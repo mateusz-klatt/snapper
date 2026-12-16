@@ -47,7 +47,9 @@ from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
+from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -57,8 +59,10 @@ from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import HealthStatusEnum
@@ -66,8 +70,12 @@ from snapper.core.types import OrderEventEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
+from snapper.data.protective_plan_recovery import load_protective_retry_source
 from snapper.data.protective_plan_recovery import plan_command_key
 from snapper.data.protective_plan_recovery import recover_protective_children
+from snapper.data.protective_plan_recovery import release_refused_protective_reservation
+from snapper.data.protective_plan_recovery import replace_refused_protective_child
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import ExecutionPlanDecisionInsertRow
@@ -107,7 +115,6 @@ _DECISION_OUTBOX_BACKOFF_BASE_S = 30.0
 _DECISION_OUTBOX_BACKOFF_CAP_S = 300.0
 _DECISION_OUTBOX_STREAM = "plan_decisions_outbox"
 _TERMINAL_STATUSES: frozenset[str] = TERMINAL_EXECUTION_PLAN_STATUSES
-_PROTECTIVE_PLAN_TYPES: frozenset[str] = frozenset({"bracket", "trailing_stop"})
 _HALT_RETRY_BASE_DELAY_S = 2.0
 _HALT_RETRY_MAX_DELAY_S = 30.0
 _HALT_BLOCKED_ALERT_AFTER = timedelta(seconds=60)
@@ -918,7 +925,8 @@ class PlanExecutorService(RegisterableProcess):
         row: TradeCommandInsertRow,
         *,
         plan: ExecutionPlanRow,
-    ) -> None:
+        previous: TradeCommandRow | None = None,
+    ) -> ExecutionPlanRow | None:
         """Check executable child terms and persist the plan creator's attribution."""
         command_type = row["command_type"]
         exchange = row["exchange"]
@@ -931,7 +939,7 @@ class PlanExecutorService(RegisterableProcess):
                     LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Live caps enforcer unavailable"
                 )
             await self.repository.insert_trade_command(row, ownership=None)
-            return
+            return None
         instrument_id = (
             plan.get("instrument_public_id")
             if command_type == "cancel" or exchange == ExchangeEnum.PAPER
@@ -965,7 +973,25 @@ class PlanExecutorService(RegisterableProcess):
         async with guard(submission) as caps_guard:
             row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
             row["quantity"] = caps_guard.executable_quantity or row["quantity"]
+            if previous is not None:
+                return await self._replace_protective_child(previous, row)
             await insert_wallet_admitted_command(self.repository, row)
+        return None
+
+    async def _replace_protective_child(
+        self, previous: TradeCommandRow, row: TradeCommandInsertRow
+    ) -> ExecutionPlanRow | None:
+        """Use the same wallet admission inside the atomic plan replacement."""
+        repository = self.repository
+        admission = wallet_command_admission(repository, row)
+        if not isinstance(repository, SQLAlchemyRepository) or admission is None:
+            return None
+        try:
+            return await replace_refused_protective_child(
+                repository, previous, row, admission, self.tracker.next_sequence("plan_commands")
+            )
+        except LiveSubmitRefusalError as exc:
+            raise CapsViolationError(exc.refusal_reason) from exc
 
     async def _stranded_cancel_target_ended(
         self, plan: ExecutionPlanRow, child_client_order_id: str
@@ -1274,7 +1300,7 @@ class PlanExecutorService(RegisterableProcess):
     @staticmethod
     def _is_protective_plan(plan: ExecutionPlanRow | None) -> bool:
         """Return whether a plan is a tick-armed protective close plan."""
-        return plan is not None and plan["plan_type"] in _PROTECTIVE_PLAN_TYPES
+        return plan is not None and plan["plan_type"] in PROTECTIVE_PLAN_TYPES
 
     @staticmethod
     def _is_retryable_halt_refusal(exc: Exception) -> bool:
@@ -2143,9 +2169,33 @@ class PlanExecutorService(RegisterableProcess):
         if transition is None:
             return
         new_status, last_error = transition
+        if self._is_protective_plan(plan) and (
+            last_error == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+            or (
+                isinstance(order, OrderData)
+                and order.status == OrderEventEnum.REJECTED
+                and order.reason == LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+            )
+        ):
+            await self._refresh_dispatch_state(plan_public_id)
+            return
+        if new_status in (
+            ExecutionPlanStatusEnum.FAILED,
+            ExecutionPlanStatusEnum.EXPIRED,
+        ) and await load_protective_retry_source(self.repository, plan, order.client_order_id):
+            return
         now = datetime.now(UTC)
+        guarded_child = (
+            order.client_order_id
+            if self._is_protective_plan(plan)
+            and plan["exchange"] == ExchangeEnum.KRAKEN
+            and plan["mode"] == ExecutionModeEnum.LIVE
+            and plan["status"]
+            in (ExecutionPlanStatusEnum.ACTIVE, ExecutionPlanStatusEnum.CANCEL_REQUESTED)
+            else None
+        )
         try:
-            await self.repository.update_execution_plan_status(
+            transitioned = await self.repository.update_execution_plan_status(
                 public_id=plan_public_id,
                 new_status=new_status,
                 bus_time=now,
@@ -2154,7 +2204,11 @@ class PlanExecutorService(RegisterableProcess):
                 last_error=last_error,
                 completed_at=now,
                 last_evaluated_at=now,
+                expected_child_client_order_id=guarded_child,
             )
+            if guarded_child is not None and transitioned is None:
+                await self._refresh_dispatch_state(plan_public_id)
+                return
         except Exception as exc:
             logger.error(
                 "PlanExecutorService: failed to transition plan {} to {}: {}",
@@ -2193,7 +2247,12 @@ class PlanExecutorService(RegisterableProcess):
             commands = await self._run_tick_evaluator(public_id, active_plan, tick)
             if commands is None:
                 continue
-            if not commands and public_id in self._halt_retry_state:
+            if (
+                not commands
+                and public_id in self._halt_retry_state
+                and self.plans.get(public_id, active_plan)["status"]
+                == ExecutionPlanStatusEnum.ARMED
+            ):
                 await self._clear_halt_retry_state(public_id, now)
             await self._dispatch_commands_safely(
                 plan_public_id=public_id,
@@ -2348,6 +2407,8 @@ class PlanExecutorService(RegisterableProcess):
         for public_id, plan in tuple(self.plans.items()):
             if not self._is_tick_dispatchable(plan):
                 continue
+            if self._is_protective_plan(plan) and plan["status"] == ExecutionPlanStatusEnum.ACTIVE:
+                await self._retry_fired_protection_safely(public_id, now)
             commands = await self._run_clock_evaluator(public_id, plan, now)
             if commands is None:
                 continue
@@ -2356,6 +2417,68 @@ class PlanExecutorService(RegisterableProcess):
                 commands=commands,
                 trigger="clock",
             )
+
+    async def _retry_fired_protection_safely(self, public_id: str, now: datetime) -> None:
+        """Keep scanning other plans if this fired exit cannot yet be replaced."""
+        try:
+            async with self._get_plan_lock(public_id):
+                await self._retry_fired_protection(public_id, now)
+        except Exception as exc:
+            logger.error("Protective child replacement failed for plan {}: {}", public_id, exc)
+
+    async def _retry_fired_protection(self, public_id: str, now: datetime) -> None:
+        """Replace a refused protective child using its original fired terms."""
+        plan = self.plans.get(public_id)
+        state = self._halt_retry_state.get(public_id)
+        if plan is None or (state is not None and now < state.next_attempt_at):
+            return
+        children = self._extract_child_ids(plan["params"])
+        if len(children) != 1:
+            return
+        previous = await load_protective_retry_source(self.repository, plan, children[0])
+        if previous is None:
+            return
+        if await self._fail_dispatch_for_missing_capabilities(public_id, plan):
+            return
+        if await self._cancel_dispatch_for_closed_cycle(public_id, plan):
+            return
+        try:
+            current = await self._emit_protective_replacement(plan, previous, now)
+        except CapsViolationError as exc:
+            await self._record_retryable_halt_block(public_id, exc.cap_type, now)
+            return
+        if current is None:
+            await self._refresh_dispatch_state(public_id)
+            return
+        self.plans[public_id] = current
+        self._client_order_id_index.pop(children[0], None)
+        for child in self._extract_child_ids(current["params"]):
+            self._client_order_id_index[child] = public_id
+        await self._clear_halt_retry_state(public_id, now)
+
+    async def _emit_protective_replacement(
+        self, plan: ExecutionPlanRow, previous: TradeCommandRow, now: datetime
+    ) -> ExecutionPlanRow | None:
+        """Give the preserved close a fresh frame, retaining durable provenance."""
+        repository = self.repository
+        if not isinstance(
+            repository, SQLAlchemyRepository
+        ) or not await release_refused_protective_reservation(repository, plan, previous):
+            return None
+        material: JsonObject = {
+            "command_type": previous["command_type"],
+            "instrument": previous["instrument"],
+            "side": previous["side"],
+            "order_type": previous["order_type"],
+            "quantity": previous["quantity"],
+            "price": previous["price"],
+            "leverage": previous["leverage"],
+            "reduce_only": previous["reduce_only"],
+        }
+        _, row = self._build_dispatch_row(plan, material, 0, now)
+        row["idempotency_key"] = f"{plan['public_id']}:retry:{previous['public_id']}"
+        row["supersedes_command_id"] = previous["public_id"]
+        return await self._emit_trade_command(row, plan=plan, previous=previous)
 
     async def _run_clock_evaluator(
         self,
