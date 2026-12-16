@@ -165,7 +165,8 @@ _WORKFLOW_PROJECT_ROOTS = _TRACKED_TEXT_PROJECT_ROOTS
 _ALL_WORKFLOWS = tuple(
     workflow_path.relative_to(_REPO_ROOT)
     for project_root in _WORKFLOW_PROJECT_ROOTS
-    for workflow_path in sorted((project_root / ".github" / "workflows").glob("*.y*ml"))
+    for workflow_path in sorted((project_root / ".github" / "workflows").iterdir())
+    if workflow_path.is_file()
 )
 _SCAN_ACTION_PREFIX = "SonarSource/sonarqube-scan-action@"
 _SECRET_SONAR_TOKEN = "${{ secrets.SONAR_TOKEN }}"
@@ -540,12 +541,69 @@ def _scan_trigger_and_identity_violations(
     return violations
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys and merge keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeySafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[object, object]:
+    """Construct a YAML mapping while refusing duplicate keys or merge keys.
+
+    Args:
+        loader: Active safe YAML loader instance.
+        node: Parsed YAML mapping node.
+        deep: Whether to construct nested nodes eagerly.
+
+    Returns:
+        Decoded mapping dictionary with strictly unique keys.
+
+    Raises:
+        ValueError: When a mapping contains duplicate keys or a ``<<`` merge key.
+    """
+    mapping: dict[object, object] = {}
+    for key_node, value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            raise ValueError("duplicate or merge YAML key: '<<'")
+        key = loader.construct_object(key_node, deep=deep)
+        if key == "<<" or key in mapping:
+            raise ValueError(f"duplicate or merge YAML key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def _load_unique_yaml(text: str) -> object:
+    """Decode one YAML document while rejecting duplicate mapping keys and merges.
+
+    Args:
+        text: Raw YAML document text.
+
+    Returns:
+        Decoded Python object from the single YAML document.
+    """
+    loader = _UniqueKeySafeLoader(text)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
 def _non_scan_spoofing_violations(
     relative_path: Path,
     job_name: str,
     job: dict[str, object],
 ) -> list[str]:
     """Refuse non-scanner jobs that mimic or dynamically generate a Sonar required check name."""
+    if job_name == "SonarCloud scan":
+        return [f"{job_name}: non-scan job id must not reuse the SonarCloud scan check name"]
     display_name = job.get("name")
     if not isinstance(display_name, str):
         return []
@@ -585,7 +643,7 @@ def _scan_job_violations(
 
 def _scan_contract_violations(relative_path: Path, workflow_text: str) -> list[str]:
     """Decode one workflow and list every scan step that departs from its contract."""
-    document: object = yaml.safe_load(workflow_text)
+    document: object = _load_unique_yaml(workflow_text)
     assert isinstance(document, dict)
     workflow = cast(dict[object, object], document)
     jobs = workflow.get("jobs")
@@ -605,7 +663,7 @@ def _scan_contract_violations(relative_path: Path, workflow_text: str) -> list[s
 
 def _workflow_action_steps(workflow_path: Path) -> list[tuple[str, int, dict[str, object]]]:
     """Return action steps with their job and order from one workflow."""
-    document: object = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    document: object = _load_unique_yaml(workflow_path.read_text(encoding="utf-8"))
     assert isinstance(document, dict)
     jobs = document.get("jobs")
     assert isinstance(jobs, dict)
@@ -1367,7 +1425,7 @@ def test_full_scope_workflows_use_hardened_execution(relative_path: Path) -> Non
     Then: Permissions are job-local, actions are immutable, and untrusted values use env.
     """
     workflow_path = _REPO_ROOT / relative_path
-    document: object = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    document: object = _load_unique_yaml(workflow_path.read_text(encoding="utf-8"))
     assert isinstance(document, dict)
     assert "permissions" not in document
     jobs = document.get("jobs")
@@ -1396,3 +1454,34 @@ def test_full_scope_workflows_use_hardened_execution(relative_path: Path) -> Non
             if _NPM_CI_PATTERN.search(command) and "--ignore-scripts" not in command:
                 violations.append(f"{job_name}[{index}]: npm ci executes lifecycle scripts")
     assert violations == []
+
+
+def test_unique_yaml_loader_rejects_duplicate_and_merge_keys() -> None:
+    """Refuse duplicate YAML keys and ``<<`` merges that could override workflow guards.
+
+    Given: A workflow snippet containing a duplicate mapping key or a ``<<`` merge key,
+    When: ``_load_unique_yaml`` decodes the YAML document,
+    Then: It raises ``ValueError`` instead of silently keeping the later key.
+    """
+    with pytest.raises(ValueError, match="duplicate or merge YAML key"):
+        _load_unique_yaml("jobs:\n  scan:\n    if: false\n    if: true\n")
+    with pytest.raises(ValueError, match="duplicate or merge YAML key"):
+        _load_unique_yaml(
+            "base: &b\n  if: false\njobs:\n  scan:\n    <<: *b\n    runs-on: ubuntu-latest\n"
+        )
+
+
+def test_non_scan_job_id_cannot_spoof_sonarcloud_check_name() -> None:
+    """Refuse a non-scanner workflow whose job id itself equals ``SonarCloud scan``.
+
+    Given: A non-scanner workflow defining a job id ``SonarCloud scan`` without a ``name`` field,
+    When: ``_scan_contract_violations`` evaluates the decoded workflow,
+    Then: The check-name spoofing violation is reported.
+    """
+    spoofed = (
+        "name: spoof\non:\n  pull_request:\n    branches: [master]\n"
+        "jobs:\n  SonarCloud scan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+    )
+    assert _scan_contract_violations(Path("frontend/.github/workflows/gitleaks.yml"), spoofed) == [
+        "SonarCloud scan: non-scan job id must not reuse the SonarCloud scan check name"
+    ]
