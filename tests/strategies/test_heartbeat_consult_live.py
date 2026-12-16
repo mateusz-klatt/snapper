@@ -66,7 +66,11 @@ def _recent_windows(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _mock_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replace signal persistence with a no-op for these unit tests."""
-    monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        signal_service,
+        "store_signal",
+        AsyncMock(side_effect=lambda *_args, public_id, **_kwargs: public_id),
+    )
 
 
 def _live_params(**overrides: JsonValue) -> JsonObject:

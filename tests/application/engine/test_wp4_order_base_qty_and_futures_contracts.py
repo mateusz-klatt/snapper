@@ -1318,7 +1318,11 @@ async def test_rsi_reversal_signal_closes_short_through_live_coordinator(
     assert Decimal(str(signal.strength)) == Decimal("0.004")
     publisher = MagicMock(spec=MessagePublisher, tracker=SequenceTracker(), send=AsyncMock())
     strategy.msg_publisher = publisher
-    monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        signal_service,
+        "store_signal",
+        AsyncMock(side_effect=lambda *_args, public_id, **_kwargs: public_id),
+    )
     await strategy.emit_signal(signal)
     topic, envelope = publisher.send.call_args.args
     await trader._handle_signal_message(topic, envelope.publish_to(topic))
