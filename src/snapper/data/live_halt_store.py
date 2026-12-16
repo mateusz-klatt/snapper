@@ -44,8 +44,8 @@ from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data.live_wallet_store import LiveWalletStore
-from snapper.data.live_wallet_store import operator_releases
+from snapper.data.live_wallet_inventory import WalletInventory
+from snapper.data.live_wallet_inventory import operator_releases
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
@@ -406,7 +406,7 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     total = await _legacy_sibling_quantity(session, scope, wallet)
     if scope.market[0] != ExchangeEnum.KRAKEN:
         return total
-    reservations = await LiveWalletStore(session, wallet).reservations()
+    reservations = await WalletInventory(session, wallet).reservations()
     contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
     reservations.update(contradicted)
     reservations.update({item.client_id: item for item in unconfirmed})
@@ -478,7 +478,7 @@ async def wallet_reservation_claims(
     conflicts = await _contradicted_orders(
         session, wallet_id, {wallet_id: _confirmed_release_ids(releases)}
     )
-    reservations = await LiveWalletStore(session, wallet_id).reservations_by_client(
+    reservations = await WalletInventory(session, wallet_id).reservations_by_client(
         [order.client_order_id for order in conflicts]
     )
     return (
