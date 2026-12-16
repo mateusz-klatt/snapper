@@ -1593,3 +1593,125 @@ async def test_kraken_stream_cancel_with_proven_cum_qty_records_cum_fill_size() 
     )
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recon_has_amount", [True, False], ids=["proven-recon", "held-only"])
+async def test_spot_held_rest_cancel_reconcile_preserves_proven_terminal_total(
+    recon_has_amount: bool,
+) -> None:
+    """Carry the venue-proven total through Spot disappeared-order recon after a held REST cancel.
+
+    Given: A tracked Kraken Spot order whose REST cancel returns a proven 0.4 fill (amount=2.0,
+        remaining=1.6) while nothing is booked yet, so _handle_cancel_result holds the terminal,
+    When: Spot reconciliation runs _reconcile_disappeared_order, books the 0.4 fill gap, and
+        emits the synthetic terminal through _emit_disappeared_terminal -> _handle_cancellation,
+    Then: The recorded order_terminal persists cum_fill_size=0.4 whether or not the recon
+        get_order snapshot repeats the order amount, and tracking cleans up.
+    """
+    executor, order, pending, inserted, ledger = _setup_durable_witness_executor()
+    cancel = OrderCancelData(
+        public_id="cancel-spot-recon",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=5,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    publish_cancel = AsyncMock()
+    publish_stream_terminal = AsyncMock(return_value=True)
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = publish_cancel
+    executor._publish_stream_terminal_event = publish_stream_terminal
+    proven_cancel = replace(
+        _witness_snapshot(order, 0.4, ExchangeOrderStatusEnum.CANCELED),
+        remaining=1.6,
+    )
+
+    await executor._handle_cancel_result(cancel, proven_cancel, ExchangeEnum.KRAKEN)
+
+    assert pending.cancel_event_held is True
+    assert pending.cancel_proven_filled == pytest.approx(0.4)
+    record_terminal.assert_not_awaited()
+    publish_cancel.assert_not_awaited()
+
+    recon_snapshot = (
+        proven_cancel if recon_has_amount else replace(proven_cancel, amount=0.0, remaining=0.0)
+    )
+    assert executor.exchange_client is not None
+    executor.exchange_client.get_order = AsyncMock(return_value=recon_snapshot)
+
+    await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+
+    assert len(ledger) == 1
+    assert len(inserted) == 1
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.4)
+    publish_stream_terminal.assert_awaited_once()
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_spot_held_placeholder_cancel_reconcile_keeps_terminal_total_none() -> None:
+    """Keep order_terminal cum_fill_size None when neither REST cancel nor Spot recon proved it.
+
+    Given: A tracked Kraken Spot order with a queued unpublished fill (0.4) and a quantity-less
+        placeholder REST cancel reply (amount=0.0, filled=0.0, remaining=0.0) that holds behind
+        the queued fill,
+    When: Spot _reconcile_disappeared_order drains the queued fill and emits a terminal from a
+        quantity-less canceled snapshot,
+    Then: The recorded order_terminal keeps cum_fill_size=None (never forging zero or a total).
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    queued_fill = _witness_fill("Q1", 0.4, 0.4, fee=0.02)
+    pending.recorded_exec_ids.add("Q1")
+    pending.unpublished_fills["Q1"] = queued_fill
+    pending.unpublished_fees["Q1"] = (0.02, "EUR")
+    pending.last_recorded_cum_qty = 0.4
+    cancel = OrderCancelData(
+        public_id="cancel-spot-placeholder",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=6,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = AsyncMock()
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    executor._publish_execution = AsyncMock(return_value=False)
+    placeholder = replace(
+        _witness_snapshot(order, 0.0, ExchangeOrderStatusEnum.CANCELED),
+        amount=0.0,
+        remaining=0.0,
+    )
+
+    await executor._handle_cancel_result(cancel, placeholder, ExchangeEnum.KRAKEN)
+
+    assert pending.cancel_event_held is True
+    assert pending.cancel_proven_filled is None
+    record_terminal.assert_not_awaited()
+
+    async def publish_ok(_topic: str, fill: ExecutionData) -> bool:
+        """Accept the replayed fill into the test ledger."""
+        ledger.append(fill)
+        return True
+
+    executor._publish_execution = AsyncMock(side_effect=publish_ok)
+    assert executor.exchange_client is not None
+    executor.exchange_client.get_order = AsyncMock(return_value=placeholder)
+
+    await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN, "ex-1", pending)
+
+    assert [fill.trade_id for fill in ledger] == ["Q1"]
+    assert record_terminal.await_count == 1
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] is None
+    assert order.client_order_id not in executor.pending_orders

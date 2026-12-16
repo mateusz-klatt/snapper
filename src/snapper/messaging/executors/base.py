@@ -1029,7 +1029,9 @@ def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
     snapshot whose filled and remaining sizes add up to the order is evidence
     that no further fill report is outstanding.
     """
-    if snapshot.amount > 0 and math.isclose(snapshot.filled + snapshot.remaining, snapshot.amount):
+    amount = getattr(snapshot, "amount", 0.0)
+    remaining = getattr(snapshot, "remaining", 0.0)
+    if amount > 0 and math.isclose(snapshot.filled + remaining, amount):
         return snapshot.filled
     return None
 
@@ -8174,6 +8176,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"disappeared (status={snapshot.status}), "
                 f"emitting terminal={terminal_type}"
             )
+        proven_cum = (
+            _proven_cancelled_fill(snapshot) if terminal_type in ("canceled", "expired") else None
+        )
         corrective = ExecutionUpdate(
             order_id=exchange_oid,
             exec_type=terminal_type,
@@ -8181,6 +8186,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             side=OrderSideEnum(pending.request.side),
             order_type=ExchangeOrderTypeEnum.MARKET,
             order_status=terminal_status,
+            cum_qty=proven_cum,
             timestamp=datetime.now(UTC),
         )
         await self._process_execution(corrective)
@@ -9134,6 +9140,31 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return None
         return exchange_order_id, client_order_id, pending.request
 
+    @staticmethod
+    def _resolved_terminal_cum_fill(
+        exchange_name: OrderExchange,
+        execution: ExecutionUpdate,
+        pending: PendingOrderState | None,
+    ) -> float | None:
+        """Return the highest venue-proven final fill from a stream or held cancel.
+
+        Uses ``execution.cum_qty`` on Kraken terminals and preserves any prior
+        venue-proven REST cancel total retained on ``pending.cancel_proven_filled``
+        when reconciliation finishes a held cancel via a synthetic terminal.
+        Returns ``None`` when neither source proved a final total.
+        """
+        stream_cum = (
+            execution.cum_qty
+            if exchange_name == ExchangeEnum.KRAKEN and execution.cum_qty is not None
+            else None
+        )
+        held_cum = pending.cancel_proven_filled if pending is not None else None
+        if stream_cum is None:
+            return held_cum
+        if held_cum is None:
+            return stream_cum
+        return max(stream_cum, held_cum)
+
     async def _handle_cancellation(
         self,
         execution: ExecutionUpdate,
@@ -9208,11 +9239,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         fallback_instrument = getattr(execution, "symbol", "") or ""
         if not fallback_instrument and pending is not None:
             fallback_instrument = pending.request.instrument or ""
-        proven_cum = (
-            execution.cum_qty
-            if exchange_name == ExchangeEnum.KRAKEN and execution.cum_qty is not None
-            else None
-        )
+        proven_cum = self._resolved_terminal_cum_fill(exchange_name, execution, pending)
         params = self._order_terminal_params(
             _OrderTerminalSpec(
                 exchange_name=exchange_name,
