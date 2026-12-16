@@ -1290,7 +1290,12 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         The catchup requested by the same break supplies the missing minutes.
         Symbols without candle persistence are skipped: their repair has no
-        stored minutes to read.
+        stored minutes to read. Only protected symbols are queued, those that
+        running strategies read and the catchup's priority symbols: a break
+        voids the windows of every symbol, and queueing them all filled the
+        bounded repair queue with windows of thin symbols whose tradeless
+        minutes never get a row, so their repeated reads loaded the database
+        that live bars are written to.
 
         Args:
             voided: Windows the live path can no longer emit.
@@ -1302,8 +1307,11 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             [
                 key
                 for key in voided
-                if policy is None
-                or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
+                if self._candle_repair_key_protected(key)
+                and (
+                    policy is None
+                    or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
+                )
             ]
         )
 
