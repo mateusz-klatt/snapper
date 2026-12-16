@@ -2147,10 +2147,30 @@ An anchor stays open when its wallet is deactivated or identified on a
 different Kraken account. It blocks other wallets from starting a budget on
 the original account until an active human administrator resets the halt.
 Review the old account and record the reason in the reset. A successful reset
-closes orphaned budgets and keeps their history. The `live-loss-orphan-closed`
+closes the budgets of deactivated wallets and keeps their history.
+
+A wallet that is still live but whose newest sample names another account
+keeps its budget, because one sample from a key that was replaced by mistake
+must not end it. Status lists such a budget in `other_account_budgets`. The
+reset is refused with `live_loss_budget_displaced` until the wallet samples its
+original account again, or until the owner names the budget in
+`"release_anchor_ids": ["ANCHOR_UUID"]`. Naming any other anchor is refused with
+`live_loss_release_invalid`. The reset audit records the named IDs, and the
+named budgets close like those of deactivated wallets. The `live-loss-orphan-closed`
 audit records the prior anchor, its last measurable loss, and the ledger IDs
 recorded as baseline. Baseline entries retain their IDs so the next ledger
 walk cannot count them twice. Pending funding stays with the account if a
 current anchor still guards it. After closure, the replacement wallet must
 pass the normal fresh-sample, settlement and seal checks before it receives a
 new budget. See the [loss commands](cli.md#live-loss).
+
+Closing an old budget needs a latched halt. If the halt is already released,
+the reset answers `live_halt_not_latched`, so stop live trading first and then
+reset with the new episode.
+
+If a live wallet and a deactivated wallet both still hold a budget on one
+account, which supported steps don't produce, the executor discards the live
+wallet's samples and every reset is refused as stale. Trading stays blocked.
+Keep `live_trading_mode` halted and close the deactivated wallet's anchor
+version in a reviewed database maintenance step, then wait for a fresh sample
+of the live wallet before resetting.
