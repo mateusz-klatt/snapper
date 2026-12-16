@@ -8018,13 +8018,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Fill recovery unblocked for {pending.request.client_order_id}: the "
                 f"published prefix is now proven by exec id"
             )
-            replayed = await self._publish_queued_fills(pending, exchange_oid, exchange_name)
-            if not replayed:
-                return False
-            unresolved_clear = await self._drain_unresolved_fill_frames_locked(
-                pending, exchange_oid, exchange_name
-            )
-            return unresolved_clear and not pending.unpublished_fills
+            return await self._drain_pending_fills_locked(pending, exchange_oid, exchange_name)
 
     async def _read_blocked_recovery_seeds(
         self, pending: PendingOrderState, exchange_name: OrderExchange
@@ -8075,18 +8069,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _replay_before_correction(
         self, pending: PendingOrderState, exchange_oid: str
     ) -> bool:
-        """Retry the recorded prefix in order, stopping if a publish still fails."""
-        while pending.unpublished_fills:
+        """Retry retained unresolved frames and queued fills in order under fill_lock."""
+        exchange_name = self._get_exchange_name()
+        async with pending.fill_lock:
             if self.pending_orders.get(pending.request.client_order_id) is not pending:
                 return True
-            exec_id, entry = next(iter(pending.unpublished_fills.items()))
-            update = self._unpublished_fill_update(
-                entry, exchange_oid, pending.request, self._get_exchange_name()
-            )
-            await self._process_execution(update)
-            if exec_id in pending.unpublished_fees:
-                return False
-        return True
+            return await self._drain_pending_fills_locked(pending, exchange_oid, exchange_name)
 
     async def _reconcile_fill_gap(
         self,
@@ -8225,17 +8213,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             completed the order, or ``None`` to fall through to gap checks.
         """
         replayed = False
-        if pending.unpublished_fills:
+        if pending.unpublished_fills or self._has_unresolved_fill_frames(exchange_oid):
             if not await self._replay_before_correction(pending, exchange_oid):
-                return "deferred"
-            replayed = True
-        if self._has_unresolved_fill_frames(exchange_oid):
-            await self._retry_unresolved_fill_frames_for_order(exchange_oid)
-            if self._has_unresolved_fill_frames(exchange_oid) or pending.unpublished_fills:
-                logger.warning(
-                    f"[{exchange_name}] Recon: deferring corrective or terminal for "
-                    f"{exchange_oid} — unresolved fill frames remain for this order"
-                )
+                if self._has_unresolved_fill_frames(exchange_oid):
+                    logger.warning(
+                        f"[{exchange_name}] Recon: deferring corrective or terminal for "
+                        f"{exchange_oid} — unresolved fill frames remain for this order"
+                    )
                 return "deferred"
             replayed = True
         if replayed and (
@@ -8923,13 +8907,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             True when no fill awaits publication; False holds the terminal.
         """
-        if (
-            pending.recovery_blocked is None
-            and await self._publish_queued_fills(pending, exchange_order_id, exchange_name)
-            and await self._drain_unresolved_fill_frames_locked(
-                pending, exchange_order_id, exchange_name
-            )
-            and not pending.unpublished_fills
+        if pending.recovery_blocked is None and await self._drain_pending_fills_locked(
+            pending, exchange_order_id, exchange_name
         ):
             return True
         unresolved = len(self._unresolved_fill_frames.get(exchange_order_id, ()))
@@ -8942,29 +8921,77 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         return False
 
-    async def _publish_queued_fills(
+    async def _drain_pending_fills_locked(
         self,
         pending: PendingOrderState,
         exchange_order_id: str,
         exchange_name: OrderExchange,
     ) -> bool:
-        """Publish queued fills in order under the caller's fill lock.
+        """Drain retained unresolved frames before any trailing queued fills under fill_lock.
+
+        Retained frames drain first so a queued fill recorded after a retained
+        frame cannot overtake it; any earlier queued prefix needed by a retained
+        head still drains in order inside
+        :meth:`_drain_unresolved_fill_frames_locked`. If draining retained frames
+        moved a newly failed publish into ``pending.unpublished_fills``, stop
+        immediately instead of retrying that same publish in the same pass.
 
         Returns:
-            True when the queue emptied or tracking ended; False when a
-            publish still fails.
+            True when both retained frames and queued unpublished fills are empty.
+        """
+        initial_queued = frozenset(pending.unpublished_fills)
+        if self._has_unresolved_fill_frames(
+            exchange_order_id
+        ) and not await self._drain_unresolved_fill_frames_locked(
+            pending, exchange_order_id, exchange_name
+        ):
+            return False
+        if pending.unpublished_fills:
+            if not initial_queued.issuperset(pending.unpublished_fills):
+                return False
+            return await self._publish_queued_fills(pending, exchange_order_id)
+        return True
+
+    async def _publish_queued_fills(
+        self,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+        *,
+        stop_after_exec_id: str | None = None,
+        max_cum_qty: float | None = None,
+    ) -> bool:
+        """Publish queued fills in order under the caller's fill lock.
+
+        When ``stop_after_exec_id`` is set, stop as soon as that exact entry
+        leaves ``pending.unpublished_fills`` so later queued fills cannot
+        overtake retained unresolved frames behind it. When ``max_cum_qty`` is
+        set, stop before any queued fill whose known cumulative exceeds that
+        bound.
+
+        Returns:
+            True when the requested prefix or full queue drained, or tracking
+            ended; False when a publish still fails.
         """
         client_order_id = pending.request.client_order_id
+        exchange_name = self._get_exchange_name()
         while pending.unpublished_fills:
             exec_id, entry = next(iter(pending.unpublished_fills.items()))
             retry = self._unpublished_fill_update(
                 entry, exchange_order_id, pending.request, exchange_name
             )
+            if (
+                max_cum_qty is not None
+                and retry.cum_qty is not None
+                and retry.cum_qty > max_cum_qty + 1e-12
+            ):
+                return True
             await self._book_single_fill(retry, exchange_order_id, pending.request, exchange_name)
             if self.pending_orders.get(client_order_id) is not pending:
                 return True
             if exec_id in pending.unpublished_fills:
                 return False
+            if stop_after_exec_id is not None and exec_id == stop_after_exec_id:
+                return True
         return True
 
     async def _handle_lifecycle_ack(
@@ -9579,19 +9606,44 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> bool:
         """Retire a delta-only FIFO head only once its exact exec_id is proven published.
 
-        If the same exec_id sits in ``pending.unpublished_fills``, publish the
-        queued durable prefix first so ordering behind that entry stays intact
-        until it commits. Truly unproven delta-only heads remain fail-closed.
+        If the same exec_id sits in ``pending.unpublished_fills``, publish only
+        the queued durable prefix up to and including that exec_id so later
+        queued fills cannot overtake retained frames behind this head. Truly
+        unproven delta-only heads remain fail-closed.
         """
         exec_id = frame.exec_id
         if not exec_id:
             return False
         if exec_id in pending.unpublished_fills:
-            await self._publish_queued_fills(pending, exchange_order_id, exchange_name)
+            await self._publish_queued_fills(pending, exchange_order_id, stop_after_exec_id=exec_id)
         if self._has_published_exec_id(exec_id, pending):
             self._remove_unresolved_fill(exchange_order_id, frame)
             return True
         return False
+
+    async def _book_unresolved_cumulative_frame(
+        self,
+        frame: ExecutionUpdate,
+        pending: PendingOrderState,
+        exchange_order_id: str,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Publish any earlier queued prefix and book one retained cumulative frame."""
+        if not await self._publish_queued_fills(
+            pending, exchange_order_id, max_cum_qty=frame.cum_qty
+        ):
+            return False
+        if self.pending_orders.get(pending.request.client_order_id) is not pending:
+            return True
+        try:
+            await self._book_single_fill(frame, exchange_order_id, pending.request, exchange_name)
+        except Exception as e:
+            logger.error(
+                f"[{exchange_name}] Error retrying unresolved fill {frame.exec_id} "
+                f"for {exchange_order_id}: {e}"
+            )
+            return False
+        return True
 
     async def _drain_unresolved_fill_frames_locked(
         self,
@@ -9623,32 +9675,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 ):
                     return False
                 continue
-            if self.pending_orders.get(client_order_id) is pending:
-                try:
-                    await self._book_fill_under_lock(
-                        frame, exchange_order_id, client_order_id, pending.request, exchange_name
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{exchange_name}] Error retrying unresolved fill {frame.exec_id} "
-                        f"for {exchange_order_id}: {e}"
-                    )
-                    return False
+            if self.pending_orders.get(
+                client_order_id
+            ) is pending and not await self._book_unresolved_cumulative_frame(
+                frame, pending, exchange_order_id, exchange_name
+            ):
+                return False
             if not self._unresolved_fill_settled(frame, frame.cum_qty, pending):
                 return False
             self._remove_unresolved_fill(exchange_order_id, frame)
+            if frame.exec_id and frame.exec_id in pending.unpublished_fills:
+                break
         return not self._has_unresolved_fill_frames(exchange_order_id)
 
     def _retain_blocked_behind_unresolved(
         self,
         execution: ExecutionUpdate,
+        pending: PendingOrderState,
         exchange_order_id: str,
         exchange_name: OrderExchange,
     ) -> None:
-        """Keep a live fill behind unresolved frames without storing correctives or status-only."""
+        """Keep a live fill behind unresolved frames without duplicating queued or synthetic rows."""
         if (execution.exec_id or "").startswith("recon-"):
             return
         if execution.last_qty is None and execution.cum_qty is None:
+            return
+        if execution.exec_id and execution.exec_id in pending.unpublished_fills:
             return
         self._retain_unresolved_fill(
             execution,
@@ -9688,21 +9740,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution, exchange_order_id, client_order_id, original_order, exchange_name
         )
 
-    def _should_gate_on_unresolved(
-        self,
-        execution: ExecutionUpdate,
-        pending: PendingOrderState,
-        exchange_order_id: str,
-    ) -> bool:
-        """Return True when an incoming frame must wait behind retained unresolved frames.
-
-        Replaying an entry already queued in ``pending.unpublished_fills`` runs
-        ahead of retained live frames because it was durably recorded earlier.
-        """
-        if not self._has_unresolved_fill_frames(exchange_order_id):
-            return False
-        return not (execution.exec_id and execution.exec_id in pending.unpublished_fills)
-
     async def _book_correlated_fill(
         self,
         execution: ExecutionUpdate,
@@ -9729,13 +9766,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 execution, pending, exchange_order_id, original_order, exchange_name
             )
             return
-        if pending is not None and self._should_gate_on_unresolved(
-            execution, pending, exchange_order_id
-        ):
+        if pending is not None and self._has_unresolved_fill_frames(exchange_order_id):
             if not await self._drain_unresolved_fill_frames_locked(
                 pending, exchange_order_id, exchange_name
             ):
-                self._retain_blocked_behind_unresolved(execution, exchange_order_id, exchange_name)
+                self._retain_blocked_behind_unresolved(
+                    execution, pending, exchange_order_id, exchange_name
+                )
                 return
             if self.pending_orders.get(client_order_id) is not pending:
                 self._settle_fill_after_tracking_ended(execution, pending, exchange_name)
@@ -9781,15 +9818,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution, exchange_order_id, original_order, exchange_name, record_only=record_only
         )
 
-    @staticmethod
     def _blocked_fill_cumulative_unproven(
-        execution: ExecutionUpdate, pending: PendingOrderState
+        self,
+        execution: ExecutionUpdate,
+        pending: PendingOrderState,
+        exchange_order_id: str,
     ) -> bool:
         """Return True when a blocked fill cannot safely anchor to a durable cumulative."""
         return pending.recorded_plane_unread or (
             execution.cum_qty is None
             and (
                 pending.has_idless_recorded_fills
+                or self._has_unresolved_fill_frames(exchange_order_id)
                 or any(recorded.startswith("recon-") for recorded in pending.recorded_exec_ids)
             )
         )
@@ -9812,7 +9852,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         recorded. When the durable rows were unread, the recorded cumulative is
         unknown, so the fill is kept as an unresolved frame as well. A
         delta-only fill gets an additive cumulative, which a recorded recon
-        corrective or id-less row may already cover, so it is kept too.
+        corrective, id-less row, or earlier unresolved frame may already cover,
+        so it is kept too.
         """
         if execution.last_qty is None and execution.cum_qty is None:
             return
@@ -9824,7 +9865,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"durable row; not recorded again while fill recovery is blocked"
             )
             return
-        if not exec_id or self._blocked_fill_cumulative_unproven(execution, pending):
+        if not exec_id or self._blocked_fill_cumulative_unproven(
+            execution, pending, exchange_order_id
+        ):
             reason = (
                 f"fill recovery is blocked ({pending.recovery_blocked}) and the fill has "
                 f"no execution id"

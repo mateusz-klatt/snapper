@@ -1154,3 +1154,158 @@ async def test_replay_before_correction_publishes_queued_fill_without_copying_in
     assert [fill.trade_id for fill in ledger] == ["F0", "K1"]
     assert sum(fill.last_size for fill in ledger) == pytest.approx(0.7)
     assert sum(fill.fee for fill in ledger) == pytest.approx(0.07)
+
+
+@pytest.mark.asyncio
+async def test_retiring_delta_head_publishes_only_prefix_and_blocks_live_resend_behind_retained_frame() -> (
+    None
+):
+    """Publish only up to X when retiring H(X) and keep queued Y behind retained R2.
+
+    Given: An order with unresolved [H(exec_id=X, cum=None), R2(exec_id=None, cum=None)] and
+        queued unpublished_fills [W(0.1), X(0.3), Y(0.8)],
+    When: _reconcile_fill_gap drains, then a live resend of Y arrives while R2 still blocks,
+        then R2 is manually cleared and reconciliation runs again,
+    Then: Only prefix [W, X] publishes to retire H; Y stays queued behind R2 on both recon and
+        live resend without copying Y into _unresolved_fill_frames or logging CRITICAL; Y
+        publishes only after R2 is resolved.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    w_fill = _witness_fill("W", 0.1, 0.1, fee=0.01)
+    x_fill = _witness_fill("X", 0.2, 0.3, fee=0.02)
+    y_fill = _witness_fill("Y", 0.5, 0.8, fee=0.05)
+    for fill in (w_fill, x_fill, y_fill):
+        assert fill.exec_id is not None
+        pending.recorded_exec_ids.add(fill.exec_id)
+        pending.unpublished_fills[fill.exec_id] = fill
+    pending.unpublished_fees["W"] = (0.01, "EUR")
+    pending.unpublished_fees["X"] = (0.02, "EUR")
+    pending.unpublished_fees["Y"] = (0.05, "EUR")
+    pending.last_recorded_cum_qty = 0.8
+    head_x = _witness_fill("X", 0.2, None, fee=0.02)
+    r2 = _witness_fill(None, 0.2, None, fee=0.02)
+    executor._unresolved_fill_frames["ex-1"] = [head_x, r2]
+    snapshot = _witness_snapshot(order, 0.8)
+
+    first = await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, snapshot)
+
+    assert first == "deferred"
+    assert [fill.trade_id for fill in ledger] == ["W", "X"]
+    assert list(pending.unpublished_fills) == ["Y"]
+    assert executor._unresolved_fill_frames == {"ex-1": [r2]}
+
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._process_execution(y_fill)
+
+    critical.assert_not_called()
+    assert [fill.trade_id for fill in ledger] == ["W", "X"]
+    assert list(pending.unpublished_fills) == ["Y"]
+    assert executor._unresolved_fill_frames == {"ex-1": [r2]}
+
+    executor._unresolved_fill_frames.clear()
+    second = await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, snapshot)
+
+    assert second == "emitted"
+    assert [fill.trade_id for fill in ledger] == ["W", "X", "Y"]
+    assert pending.unpublished_fills == {}
+    assert executor._unresolved_fill_frames == {}
+    assert sum(fill.last_size for fill in ledger) == pytest.approx(0.8)
+    assert sum(fill.fee for fill in ledger) == pytest.approx(0.08)
+
+
+@pytest.mark.asyncio
+async def test_cumulative_retained_frame_books_before_later_queued_fill_after_delta_head_retires() -> (
+    None
+):
+    """Book a retained cumulative R2 ahead of a later queued fill Y once H(X) retires.
+
+    Given: An order with unresolved [H(exec_id=X, cum=None), R2(exec_id=None, cum=0.5, fee=0.02)]
+        and queued unpublished_fills [X(0.3, fee=0.03), Y(0.8, fee=0.05)],
+    When: _reconcile_fill_gap runs against a venue snapshot filled=0.8,
+    Then: X (0.3), R2 (0.2), and Y (0.3) publish in exact cumulative order with their own fees
+        (total qty 0.8, total fee 0.10) and both queues empty.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    x_fill = _witness_fill("X", 0.3, 0.3, fee=0.03)
+    y_fill = _witness_fill("Y", 0.3, 0.8, fee=0.05)
+    pending.recorded_exec_ids.update({"X", "Y"})
+    pending.unpublished_fills["X"] = x_fill
+    pending.unpublished_fills["Y"] = y_fill
+    pending.unpublished_fees["X"] = (0.03, "EUR")
+    pending.unpublished_fees["Y"] = (0.05, "EUR")
+    pending.last_recorded_cum_qty = 0.8
+    head_x = _witness_fill("X", 0.3, None, fee=0.03)
+    r2 = _witness_fill(None, 0.2, 0.5, fee=0.02)
+    executor._unresolved_fill_frames["ex-1"] = [head_x, r2]
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
+    )
+
+    assert result == "emitted"
+    assert [(fill.trade_id, fill.last_size, fill.fee) for fill in ledger] == [
+        ("X", pytest.approx(0.3), pytest.approx(0.03)),
+        (None, pytest.approx(0.2), pytest.approx(0.02)),
+        ("Y", pytest.approx(0.3), pytest.approx(0.05)),
+    ]
+    assert pending.unpublished_fills == {}
+    assert executor._unresolved_fill_frames == {}
+
+
+@pytest.mark.asyncio
+async def test_blocked_delta_fill_behind_unresolved_frame_retains_instead_of_recording() -> None:
+    """Retain a blocked delta-only fill behind an unresolved frame while cumulative fills record.
+
+    Given: A recovery-blocked order with readable venue_events and a retained id-less frame R2
+        already in _unresolved_fill_frames,
+    When: A delta-only fill D1 (cum_qty=None) and a cumulative fill Y1 (cum_qty=0.8) arrive while
+        blocked,
+    Then: D1 is retained behind R2 instead of recording an unanchored total, while cumulative Y1
+        still records durably without booking.
+    """
+    executor, _, pending, inserted, ledger = _setup_durable_witness_executor()
+    pending.recovery_blocked = "executions unreadable"
+    r2 = _witness_fill(None, 0.2, None, fee=0.02)
+    executor._unresolved_fill_frames["ex-1"] = [r2]
+    d1 = _witness_fill("D1", 0.2, None, fee=0.02)
+    y1 = _witness_fill("Y1", 0.3, 0.8, fee=0.05)
+
+    with patch.object(base_module.logger, "critical") as critical:
+        await executor._process_execution(d1)
+        await executor._process_execution(y1)
+
+    critical.assert_called_once()
+    assert [row["exec_id"] for row in inserted] == ["Y1"]
+    assert list(pending.unpublished_fills) == ["Y1"]
+    assert ledger == []
+    assert executor._unresolved_fill_frames == {"ex-1": [r2, d1]}
+
+
+@pytest.mark.asyncio
+async def test_queued_prefix_completing_order_retires_covered_retained_frame() -> None:
+    """Skip booking a covered retained frame after its queued prefix already completed the order.
+
+    Given: A tracked order of quantity 2.0 with queued X (cum=2.0) in unpublished_fills and a
+        covered retained frame R2 (cum=2.0) in _unresolved_fill_frames,
+    When: _reconcile_fill_gap drains the order,
+    Then: X publishes and completes tracking, R2 is retired without a duplicate booking, and both
+        queues empty.
+    """
+    executor, order, pending, _, ledger = _setup_durable_witness_executor()
+    x_fill = _witness_fill("X", 2.0, 2.0, fee=0.05)
+    pending.recorded_exec_ids.add("X")
+    pending.unpublished_fills["X"] = x_fill
+    pending.unpublished_fees["X"] = (0.05, "EUR")
+    pending.last_recorded_cum_qty = 2.0
+    r2 = _witness_fill("R2", 2.0, 2.0, fee=0.05)
+    executor._unresolved_fill_frames["ex-1"] = [r2]
+
+    result = await executor._reconcile_fill_gap(
+        ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 2.0)
+    )
+
+    assert result == "emitted"
+    assert order.client_order_id not in executor.pending_orders
+    assert [fill.trade_id for fill in ledger] == ["X"]
+    assert executor._unresolved_fill_frames == {}
+    assert pending.unpublished_fills == {}
