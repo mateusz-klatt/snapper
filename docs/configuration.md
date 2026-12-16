@@ -720,7 +720,16 @@ The retention scheduler deletes wallet observations older than 30 days in
 batches. It keeps each wallet's two newest attempts, its newest identified
 account observation, and its newest observation per account while it has a
 reservation without a closed fact. Reservation records and facts remain in the
-ledger. The scheduler logs each wallet purge count and records it, with any
+ledger.
+
+An ordinary operator release needs two consecutive agreeing reads. For each
+wallet, cleanup keeps the first observation taken strictly after its earliest
+such release and every later ID, including failed attempts. This preserves
+the order the reader checks even if the clock moves backwards. These rows
+have no expiry, even after confirmation. A release marked
+`account_unreachable` needs no confirming reads and starts no retention period.
+
+The scheduler logs each wallet purge count and records it, with any
 error, in its run summary; a failure keeps the count of the batches that had
 already committed.
 
@@ -910,7 +919,7 @@ not listed below off as well; Snapper needs none of them.
 | `POST /0/private/Ledgers` | Read account ledger history | Data – Query ledger entries | [Get Ledgers Info](https://docs.kraken.com/api-reference/account-data/get-ledgers-info) |
 | `POST /0/private/QueryTrades` | Resolve trade IDs when verifying one-shot fees | Orders and trades – Query closed orders & trades | [Query Trades Info](https://docs.kraken.com/api-reference/account-data/query-trades-info) |
 | `POST /0/private/QueryLedgers` | Verify exact ledger entries for one-shot fees | Data – Query ledger entries | [Query Ledgers](https://docs.kraken.com/api-reference/account-data/query-ledgers) |
-| WebSocket v2 `executions` | Subscribe to order status and fills | Orders and trades – Query open orders & trades, with WebSocket interface – On for the authentication token | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
+| WebSocket v2 `executions` | Subscribe to order status and fills | WebSocket interface – On for the authentication token. Snapper also needs Query open orders & trades for the REST calls above. | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
 
 ### Market Persist Policy
 

@@ -75,7 +75,12 @@ class WalletPurgeError(RuntimeError):
 
 
 def _eligible(cutoff: datetime) -> tuple[Select[int], type[LiveWalletObservation]]:
-    """Select expired rows that no live reader still needs, with the candidate alias."""
+    """Select expired rows that no live reader still needs, with the candidate alias.
+
+    Mirror the release reader's scan in ID order. A timestamp locates the start
+    of the scan, but even a failed attempt with a regressed clock can separate
+    two agreeing reads. Removing it would manufacture a confirmation.
+    """
     candidate = aliased(LiveWalletObservation)
     newer = aliased(LiveWalletObservation)
     newer_attempt = select(newer.id).where(
@@ -83,6 +88,32 @@ def _eligible(cutoff: datetime) -> tuple[Select[int], type[LiveWalletObservation
     )
     newer_identified = newer_attempt.where(newer.account_id.is_not(None)).exists()
     newer_same_account = newer_attempt.where(newer.account_id == candidate.account_id).exists()
+    fact = LiveWalletReservationFact
+    releases = (
+        select(fact.wallet_id, func.min(fact.recorded_at).label("closed_at"))
+        .where(
+            fact.fact == "closed",
+            fact.detail["basis"].as_string() == "operator",
+            fact.detail["venue"].as_string().is_distinct_from("account_unreachable"),
+        )
+        .group_by(fact.wallet_id)
+        .subquery()
+    )
+    first_read = (
+        select(LiveWalletObservation.id)
+        .where(
+            LiveWalletObservation.wallet_id == releases.c.wallet_id,
+            LiveWalletObservation.observed_at > releases.c.closed_at,
+        )
+        .order_by(LiveWalletObservation.id)
+        .limit(1)
+        .scalar_subquery()
+    )
+    protected = (
+        select(releases.c.wallet_id, first_read.label("first_id"))
+        .cte("protected")
+        .prefix_with("MATERIALIZED", dialect="postgresql")
+    )
     closed = select(LiveWalletReservationFact.client_id).where(
         LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
         LiveWalletReservationFact.client_id == LiveWalletReservation.client_id,
@@ -91,8 +122,10 @@ def _eligible(cutoff: datetime) -> tuple[Select[int], type[LiveWalletObservation
     open_reservation = select(LiveWalletReservation.client_id).where(
         LiveWalletReservation.wallet_id == candidate.wallet_id, ~closed.exists()
     )
-    query = select(candidate.id).where(
+    query = select(candidate.id).outerjoin(protected, protected.c.wallet_id == candidate.wallet_id)
+    query = query.where(
         candidate.observed_at < cutoff,
+        protected.c.first_id.is_(None) | (candidate.id < protected.c.first_id),
         newer_attempt.limit(1).offset(1).exists(),
         candidate.account_id.is_(None)
         | (newer_identified & (newer_same_account | ~open_reservation.exists())),

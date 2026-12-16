@@ -21,6 +21,7 @@ import os
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import Final
 from uuid import uuid4
 
@@ -251,6 +252,46 @@ def test_locked_recheck_keeps_every_reader_anchor(
     ids = _seed(repo, wallets[0], ["A", "A", "B", "B", None, None])
     purge_wallet_observations(repo, _CUTOFF)
     assert _remaining(repo, wallets[0]) == [ids[1], ids[3], ids[4], ids[5]]
+
+
+def test_cleanup_starts_at_the_earliest_ordinary_release(
+    repo: DatabaseRepository, wallets: list[str]
+) -> None:
+    """Keep the same ID suffix through PostgreSQL's locked recheck.
+
+    Given: An unreachable account, then two ordinary releases around a failed read.
+    When: The clock regresses during a later failed attempt and cleanup runs.
+    Then: Only the prefix through the first ordinary close can expire.
+    """
+    wallet = str(uuid4())
+    wallets.append(wallet)
+    with repo.get_session() as session, session.begin():
+        for offset, venue in ((-1, "account_unreachable"), (0, None), (2, "absent")):
+            client = str(uuid4())
+            session.add(
+                LiveWalletReservation(wallet_id=wallet, client_id=client, intent={}, upper_eur="50")
+            )
+            session.flush()
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=wallet,
+                    client_id=client,
+                    fact="closed",
+                    recorded_at=_OLD + timedelta(seconds=offset),
+                    detail={"basis": "operator", "venue": venue},
+                )
+            )
+        attempts = [
+            LiveWalletObservation(
+                wallet_id=wallet, observed_at=_OLD + timedelta(seconds=offset), spent=False
+            )
+            for offset in (0, 1, -1, 3, 4)
+        ]
+        session.add_all(attempts)
+        session.flush()
+        ids = [row.id for row in attempts]
+    purge_wallet_observations(repo, _CUTOFF)
+    assert _remaining(repo, wallet) == ids[1:]
 
 
 def test_each_test_holds_the_module_lock(repo: DatabaseRepository, wallets: list[str]) -> None:
