@@ -14,9 +14,9 @@ Guidelines for developers working on the Snapper project.
 - Pre-commit hooks
 
 Docker builds use Python 3.14 and require binary distributions for all locked
-dependencies. The official CCXT package currently pins `cffi==2.0.0`, which has no
-compatible Python 3.15 wheel. Python image minor and major upgrades therefore
-require a separate dependency compatibility review; patch updates remain enabled.
+dependencies. The locked CCXT 4.5.97 pins `cffi==2.1.1`. Python image minor and
+major upgrades require a separate check that binary distributions are available
+for all locked dependencies. Patch updates remain enabled.
 
 ## Environment Setup
 
