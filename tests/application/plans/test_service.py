@@ -6040,7 +6040,7 @@ class TestRecoverySettlementAndCheckpointDedup:
             assert count_before == 1
 
             await service._handle_tick(
-                "market.kraken.XRP-EUR.tick",
+                "market.kraken.XRP-EUR.ticks",
                 TickData(
                     public_id="01960000-0000-7000-8000-000000000999",
                     session_id="s-rec",

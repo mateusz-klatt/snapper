@@ -25,12 +25,15 @@ from snapper.application.trade.execution_products import product_execution_refus
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
-from snapper.core.types import MarketDataExchange
+from snapper.core.types import MarketDataTypeEnum
+from snapper.core.types import MarketSubscribeExchange
 from snapper.data.repository import Repository
 from snapper.data.repository_types import InstrumentTickRouteRow
+from snapper.messaging.schemas.data import TickData
+from snapper.messaging.topics.builders import market_topic
 
-VALID_MARKET_DATA_EXCHANGES: Final[frozenset[str]] = frozenset(get_args(MarketDataExchange))
-"""Exchanges permitted to emit :class:`TickData` frames (excludes ``paper``)."""
+VALID_LIVE_TICK_EXCHANGES: Final[frozenset[str]] = frozenset(get_args(MarketSubscribeExchange))
+"""Live market-data exchanges permitted to publish live tick topics (excludes ``paper`` and ``polygon``)."""
 
 TICK_ROUTED_PLAN_TYPES: Final[frozenset[str]] = frozenset({"trailing_stop", "bracket"})
 """Plan types that watch live market ticks and require a verified feed route."""
@@ -84,12 +87,25 @@ class ResolvedPlanTickRoute:
         source_exchange: Paper instrument's ``source_exchange``, or ``None`` for live.
     """
 
-    tick_exchange: MarketDataExchange
+    tick_exchange: MarketSubscribeExchange
     native_instrument: str
     route_key: str
     execution_exchange: str
     mode: str
     source_exchange: str | None
+
+    @property
+    def expected_tick_topic(self) -> str:
+        """Return the authoritative live ZMQ tick topic bound to this route.
+
+        Returns:
+            Canonical live topic ``market.<tick_exchange>.<native_instrument>.ticks``.
+        """
+        return market_topic(
+            self.tick_exchange,
+            self.native_instrument,
+            MarketDataTypeEnum.TICKS,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +127,41 @@ class PlanTickRouteQuery:
     as_of: datetime
     native_instrument: str | None = None
     params_source_exchange: str | None = None
+
+
+def live_tick_route_key(topic: str, tick: TickData) -> str | None:
+    """Return ``"{exchange}:{instrument}"`` only for an authoritative live tick frame.
+
+    Enforces replay isolation and live tick-topic venue validation before any
+    plan lookup, evaluator invocation, or state mutation:
+
+    - Rejects replay-origin frames (``origin != "live"`` or replay window metadata).
+    - Rejects venues outside :data:`VALID_LIVE_TICK_EXCHANGES` (such as ``polygon``).
+    - Requires the exact authoritative live tick topic
+      ``market.<exchange>.<instrument>.ticks`` (rejecting
+      ``market.paper.<source>.<instrument>.ticks`` replay topics and topic/payload
+      mismatches).
+
+    Args:
+        topic: ZMQ topic the tick frame arrived on.
+        tick: Parsed :class:`TickData` payload.
+
+    Returns:
+        Route index key ``"{tick.exchange}:{tick.instrument}"`` for an authoritative
+        live tick frame, or ``None`` when the frame must be ignored.
+    """
+    if (
+        tick.origin != "live"
+        or tick.replay_window_start is not None
+        or tick.replay_window_end is not None
+    ):
+        return None
+    if tick.exchange not in VALID_LIVE_TICK_EXCHANGES:
+        return None
+    expected_topic = market_topic(tick.exchange, tick.instrument, MarketDataTypeEnum.TICKS)
+    if topic != expected_topic:
+        return None
+    return f"{tick.exchange}:{tick.instrument}"
 
 
 def is_tick_routed_plan_type(plan_type: str) -> bool:
@@ -190,7 +241,7 @@ def validate_plan_live_product(
 def _resolve_paper_tick_exchange(
     query: PlanTickRouteQuery,
     db_route: InstrumentTickRouteRow,
-) -> MarketDataExchange | PlanRouteRefusal:
+) -> MarketSubscribeExchange | PlanRouteRefusal:
     """Validate and return the live feed exchange for a paper instrument.
 
     Args:
@@ -198,16 +249,16 @@ def _resolve_paper_tick_exchange(
         db_route: Active DB instrument-route row resolved at ``query.as_of``.
 
     Returns:
-        The authoritative :data:`MarketDataExchange` when valid, or a
+        The authoritative :data:`MarketSubscribeExchange` when valid, or a
         :class:`PlanRouteRefusal` on failure.
     """
     source_exchange = db_route["source_exchange"]
-    if not source_exchange or source_exchange not in VALID_MARKET_DATA_EXCHANGES:
+    if not source_exchange or source_exchange not in VALID_LIVE_TICK_EXCHANGES:
         return PlanRouteRefusal(
             error_code="paper_source_feed_unavailable",
             message=(
                 f"Paper instrument {query.instrument_public_id} has no authoritative "
-                f"market-data source_exchange ({source_exchange!r})."
+                f"live tick source_exchange ({source_exchange!r})."
             ),
             details={
                 "instrument_public_id": query.instrument_public_id,
@@ -241,13 +292,13 @@ def _resolve_paper_tick_exchange(
                 "source_exchange": source_exchange,
             },
         )
-    return cast(MarketDataExchange, source_exchange)
+    return cast(MarketSubscribeExchange, source_exchange)
 
 
 def _resolve_live_tick_exchange(
     query: PlanTickRouteQuery,
     native_symbol: str,
-) -> MarketDataExchange | PlanRouteRefusal:
+) -> MarketSubscribeExchange | PlanRouteRefusal:
     """Validate and return the live feed exchange for a non-paper instrument.
 
     Args:
@@ -255,19 +306,19 @@ def _resolve_live_tick_exchange(
         native_symbol: Authoritative active symbol from DB.
 
     Returns:
-        The authoritative :data:`MarketDataExchange` when valid, or a
+        The authoritative :data:`MarketSubscribeExchange` when valid, or a
         :class:`PlanRouteRefusal` on failure.
     """
-    if query.exchange not in VALID_MARKET_DATA_EXCHANGES:
+    if query.exchange not in VALID_LIVE_TICK_EXCHANGES:
         return PlanRouteRefusal(
             error_code="tick_feed_exchange_unsupported",
-            message=f"Exchange {query.exchange!r} does not produce market-data ticks.",
+            message=f"Exchange {query.exchange!r} does not produce live tick feeds.",
             details={"exchange": query.exchange, "native_symbol": native_symbol},
         )
     prod_refusal = validate_plan_live_product(query.mode, query.exchange, native_symbol)
     if prod_refusal is not None:
         return prod_refusal
-    return cast(MarketDataExchange, query.exchange)
+    return cast(MarketSubscribeExchange, query.exchange)
 
 
 async def resolve_plan_tick_route(

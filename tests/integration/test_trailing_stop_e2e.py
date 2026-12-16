@@ -418,6 +418,22 @@ async def _stop_service(service: PlanExecutorService, task: asyncio.Task[None]) 
             await asyncio.wait_for(task, timeout=2.0)
 
 
+async def _publish_raw_tick(
+    ctx: zmq.asyncio.Context,
+    xsub_endpoint: str,
+    topic: str,
+    tick: TickData,
+) -> None:
+    """Publish an arbitrary TickData frame on an explicit ZMQ topic."""
+    pub = ctx.socket(zmq.PUB)
+    pub.connect(xsub_endpoint)
+    await asyncio.sleep(0.2)
+    await pub.send_multipart([topic.encode(), tick.to_json().encode()])
+    await asyncio.sleep(0.2)
+    pub.setsockopt(zmq.LINGER, 0)
+    pub.close()
+
+
 async def _publish_tick(
     ctx: zmq.asyncio.Context,
     xsub_endpoint: str,
@@ -963,6 +979,32 @@ class TestTrailingStopE2E:
                         last=price,
                         exchange=venue,
                     )
+            for price in (200.0, 50.0):
+                replay_tick = TickData(
+                    public_id=str(uuid7()),
+                    timestamp=_now(),
+                    session_id="e2e-replay",
+                    sequence_id=1,
+                    instrument=ids["native_instrument"],
+                    exchange="kraken",
+                    volume=0.0,
+                    bid=price,
+                    ask=price,
+                    last=price,
+                    origin="replay",
+                )
+                await _publish_raw_tick(
+                    stack["client_context"],
+                    stack["xsub_endpoint"],
+                    f"market.paper.kraken.{ids['native_instrument']}.ticks",
+                    replay_tick,
+                )
+                await _publish_raw_tick(
+                    stack["client_context"],
+                    stack["xsub_endpoint"],
+                    f"market.kraken.{ids['native_instrument']}.ticks",
+                    replay_tick,
+                )
             await asyncio.sleep(0.4)
             mid_state = service.evaluators[plan_public_id].build_checkpoint_state(
                 service.plans[plan_public_id]

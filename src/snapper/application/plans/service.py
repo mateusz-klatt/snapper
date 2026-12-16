@@ -29,10 +29,12 @@ from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.evaluator import PlanEvaluator
 from snapper.application.plans.manual_once import ManualOnceEvaluator
 from snapper.application.plans.params import core_order_type_from_plan_params
+from snapper.application.plans.routing import VALID_LIVE_TICK_EXCHANGES
 from snapper.application.plans.routing import PlanRouteRefusal
 from snapper.application.plans.routing import PlanTickRouteQuery
 from snapper.application.plans.routing import ResolvedPlanTickRoute
 from snapper.application.plans.routing import is_tick_routed_plan_type
+from snapper.application.plans.routing import live_tick_route_key
 from snapper.application.plans.routing import resolve_plan_tick_route
 from snapper.application.plans.routing import validate_plan_mode_venue
 from snapper.application.plans.settlement import PlanSettlementCandidate
@@ -84,6 +86,7 @@ from snapper.data.protective_plan_recovery import release_refused_protective_res
 from snapper.data.protective_plan_recovery import replace_refused_protective_child
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
+from snapper.data.repository_types import ExecutionPlanCheckpointRow
 from snapper.data.repository_types import ExecutionPlanDecisionInsertRow
 from snapper.data.repository_types import ExecutionPlanDecisionOutboxInsertRow
 from snapper.data.repository_types import ExecutionPlanDecisionOutboxRow
@@ -287,8 +290,13 @@ class PlanExecutorService(RegisterableProcess):
         raw_sub_socket.connect(broker_addr)
         self._subscriber = ValidatedSubscriber(raw_sub_socket)
         self._subscriber.subscribe("orders.events.")
-        self._subscriber.subscribe("market.")
-        logger.info("PlanExecutorService: subscribed to orders.events. and market.")
+        live_prefixes = [f"market.{exchange}." for exchange in sorted(VALID_LIVE_TICK_EXCHANGES)]
+        for prefix in live_prefixes:
+            self._subscriber.subscribe(prefix)
+        logger.info(
+            "PlanExecutorService: subscribed to orders.events. and live market prefixes {}",
+            live_prefixes,
+        )
 
     def _setup_publisher(self) -> None:
         """Create ZMQ publisher for the ``plans.decisions.*`` topic family.
@@ -558,26 +566,46 @@ class PlanExecutorService(RegisterableProcess):
         )
         recovery_time = datetime.now(UTC)
         for row in unsettled_rows:
-            evaluator = _EVALUATOR_REGISTRY[row["plan_type"]]()
-            checkpoint = checkpoints_by_pid.get(row["public_id"])
-            if checkpoint is not None:
-                self._last_checkpoint_signatures[row["public_id"]] = (
-                    copy.deepcopy(checkpoint["state"]),
-                    checkpoint["last_venue_event_id"],
-                )
-                evaluator.restore_from_checkpoint(row, checkpoint["state"])
-                self._watermarks[row["public_id"]] = checkpoint["last_venue_event_id"]
-                self._last_tick_timestamps[row["public_id"]] = checkpoint["last_tick_timestamp"]
-            if not await self.register_plan_verified(
+            await self._recover_single_plan(
                 row,
-                evaluator,
-                as_of=recovery_time,
-                trigger="recovery",
-            ):
-                continue
-            if row["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED:
-                await self._reemit_stranded_cancel(row)
+                checkpoints_by_pid.get(row["public_id"]),
+                recovery_time,
+            )
         logger.info("Recovered {} plans from DB", len(self.plans))
+
+    async def _recover_single_plan(
+        self,
+        row: ExecutionPlanRow,
+        checkpoint: ExecutionPlanCheckpointRow | None,
+        recovery_time: datetime,
+    ) -> None:
+        """Restore one recovered plan, preserving pending cancels and linked children."""
+        evaluator = _EVALUATOR_REGISTRY[row["plan_type"]]()
+        if checkpoint is not None:
+            self._last_checkpoint_signatures[row["public_id"]] = (
+                copy.deepcopy(checkpoint["state"]),
+                checkpoint["last_venue_event_id"],
+            )
+            evaluator.restore_from_checkpoint(row, checkpoint["state"])
+            self._watermarks[row["public_id"]] = checkpoint["last_venue_event_id"]
+            self._last_tick_timestamps[row["public_id"]] = checkpoint["last_tick_timestamp"]
+        if row["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED:
+            self._register_child_tracking_plan(row, evaluator)
+            await self._reemit_stranded_cancel(row)
+            return
+        if (
+            row["status"] == ExecutionPlanStatusEnum.ACTIVE
+            and self._is_protective_plan(row)
+            and self._extract_child_ids(row.get("params") or {})
+        ):
+            self._register_child_tracking_plan(row, evaluator)
+            return
+        await self.register_plan_verified(
+            row,
+            evaluator,
+            as_of=recovery_time,
+            trigger="recovery",
+        )
 
     def _auto_settle_recovered_plans_enabled(self) -> bool:
         """Return True only when automatic recovery settlement is explicitly enabled.
@@ -682,12 +710,13 @@ class PlanExecutorService(RegisterableProcess):
         batch does not skip the entire plan's recovery.
         """
         params = plan.get("params") or {}
-        native_instrument = params.get("native_instrument")
-        if not isinstance(native_instrument, str):
-            return
         child_order_ids = self._extract_child_ids(params)
         if not child_order_ids:
             return
+        raw_native = params.get("native_instrument")
+        native_instrument = (
+            raw_native if isinstance(raw_native, str) and raw_native.strip() else None
+        )
         now = datetime.now(UTC)
         candidates = await self._safe_unplaced_stranded_candidates(plan, child_order_ids)
         if len(candidates) == len(child_order_ids) and await self._settle_safe_unplaced_plan(
@@ -711,7 +740,7 @@ class PlanExecutorService(RegisterableProcess):
             plan = reloaded
             params = plan.get("params") or {}
             reloaded_native = params.get("native_instrument")
-            if not isinstance(reloaded_native, str):
+            if not isinstance(reloaded_native, str) or not reloaded_native.strip():
                 return
             native_instrument = reloaded_native
             child_order_ids = self._extract_child_ids(params)
@@ -847,7 +876,7 @@ class PlanExecutorService(RegisterableProcess):
         self,
         plan: ExecutionPlanRow,
         child_order_ids: list[str],
-        native_instrument: str,
+        native_instrument: str | None,
         safe_unplaced: set[str],
         now: datetime,
     ) -> None:
@@ -856,7 +885,8 @@ class PlanExecutorService(RegisterableProcess):
         Args:
             plan: Current cancel-requested plan.
             child_order_ids: Current child ids to process.
-            native_instrument: Venue symbol for cancel commands.
+            native_instrument: Stamped venue symbol from plan params, or None to
+                resolve from the durable linked child create command.
             safe_unplaced: Children whose exact evidence survived locked recheck.
             now: Shared recovery timestamp.
         """
@@ -1081,11 +1111,87 @@ class PlanExecutorService(RegisterableProcess):
         unresolved = pending["status"] == TradeCommandStatusEnum.AWAITING_TARGET
         return not unresolved, pending if unresolved else None
 
+    async def _resolve_stranded_cancel_instrument(
+        self,
+        plan: ExecutionPlanRow,
+        child_client_order_id: str,
+        native_instrument: str | None,
+    ) -> str | None:
+        """Resolve the execution symbol for a stranded cancel from params or durable child lineage."""
+        if native_instrument is not None:
+            return native_instrument
+        try:
+            create_cmd = await self.repository.get_active_create_command_by_client_order_id(
+                child_client_order_id, plan["exchange"]
+            )
+        except Exception as exc:
+            logger.warning(
+                "Stranded cancel create-command lookup failed for plan {} child {}: {}",
+                plan["public_id"],
+                child_client_order_id,
+                exc,
+            )
+            return None
+        if (
+            create_cmd is None
+            or create_cmd["plan_public_id"] != plan["public_id"]
+            or create_cmd["exchange"] != plan["exchange"]
+            or create_cmd["mode"] != plan["mode"]
+        ):
+            return None
+        cmd_instrument = create_cmd["instrument"]
+        return (
+            cmd_instrument if isinstance(cmd_instrument, str) and cmd_instrument.strip() else None
+        )
+
+    def _build_stranded_cancel_row(
+        self,
+        plan: ExecutionPlanRow,
+        child_client_order_id: str,
+        instrument: str,
+        exchange_order_id: str | None,
+        now: datetime,
+    ) -> TradeCommandInsertRow:
+        """Build one cancel TradeCommandInsertRow tied to a durable child and target."""
+        params = plan.get("params") or {}
+        row: dict[str, Any] = {
+            "command_type": "cancel",
+            "shard_key": plan["shard_key"],
+            "exchange": plan["exchange"],
+            "instrument": instrument,
+            "mode": plan["mode"],
+            "strategy_id": plan["plan_type"],
+            "client_order_id": child_client_order_id,
+            "venue_client_id": child_client_order_id,
+            "side": plan["side"],
+            "order_type": core_order_type_from_plan_params(params),
+            "quantity": plan["total_quantity"],
+            "price": params.get("price"),
+            "leverage": params.get("leverage"),
+            "reduce_only": False,
+            "status": (
+                TradeCommandStatusEnum.CREATED
+                if exchange_order_id
+                else TradeCommandStatusEnum.AWAITING_TARGET
+            ),
+            "created_at": now,
+            "correlation_id": plan["public_id"],
+            "session_id": self.tracker.session_id,
+            "sequence_id": self.tracker.next_sequence("plan_stranded_cancels"),
+            "timestamp": now,
+            "wallet_public_id": plan["wallet_public_id"] or "",
+            "operator_public_id": plan["operator_public_id"],
+            "user_public_id": None,
+            "plan_public_id": plan["public_id"],
+            "exchange_order_id": exchange_order_id,
+        }
+        return cast(TradeCommandInsertRow, row)
+
     async def _reemit_single_stranded_cancel(
         self,
         plan: ExecutionPlanRow,
         child_client_order_id: str,
-        native_instrument: str,
+        native_instrument: str | None,
         linked_plan_id: str | None,
         now: datetime,
     ) -> None:
@@ -1094,7 +1200,8 @@ class PlanExecutorService(RegisterableProcess):
         Args:
             plan: Recovered plan row in cancel_requested status.
             child_client_order_id: Child order to cancel.
-            native_instrument: Native exchange symbol for the cancel command.
+            native_instrument: Stamped venue symbol for the cancel command, or
+                ``None`` to resolve from the durable linked child create row.
             linked_plan_id: Pre-resolved plan public id for this child
                 from the batched lookup, or ``None`` when the
                 child does not link to any plan-stamped create command.
@@ -1102,7 +1209,6 @@ class PlanExecutorService(RegisterableProcess):
                 children in one recovery sweep see the same temporal
                 point.
         """
-        params = plan.get("params") or {}
         if linked_plan_id is None or linked_plan_id != plan["public_id"]:
             logger.warning(
                 "PlanExecutorService: stranded cancel skipped for plan {} "
@@ -1144,6 +1250,17 @@ class PlanExecutorService(RegisterableProcess):
                 stamp,
             )
             return
+        resolved_instrument = await self._resolve_stranded_cancel_instrument(
+            plan, child_client_order_id, native_instrument
+        )
+        if resolved_instrument is None:
+            logger.warning(
+                "PlanExecutorService: stranded cancel skipped for plan {} child {} "
+                "(no proven execution instrument)",
+                plan["public_id"],
+                child_client_order_id,
+            )
+            return
         try:
             exchange_order_id = await cancel_target_exchange_order_id(
                 cast(CancelTargetIdentityReader, self.repository),
@@ -1154,44 +1271,11 @@ class PlanExecutorService(RegisterableProcess):
         except Exception as exc:
             logger.error("Stranded cancel venue lookup failed for {}: {}", plan["public_id"], exc)
             exchange_order_id = None
-        session_id = self.tracker.session_id
-        sequence_id = self.tracker.next_sequence("plan_stranded_cancels")
-        row: dict[str, Any] = {
-            "command_type": "cancel",
-            "shard_key": plan["shard_key"],
-            "exchange": plan["exchange"],
-            "instrument": native_instrument,
-            "mode": plan["mode"],
-            "strategy_id": plan["plan_type"],
-            "client_order_id": child_client_order_id,
-            "venue_client_id": child_client_order_id,
-            "side": plan["side"],
-            "order_type": core_order_type_from_plan_params(params),
-            "quantity": plan["total_quantity"],
-            "price": params.get("price"),
-            "leverage": params.get("leverage"),
-            "reduce_only": False,
-            "status": (
-                TradeCommandStatusEnum.CREATED
-                if exchange_order_id
-                else TradeCommandStatusEnum.AWAITING_TARGET
-            ),
-            "created_at": now,
-            "correlation_id": plan["public_id"],
-            "session_id": session_id,
-            "sequence_id": sequence_id,
-            "timestamp": now,
-            "wallet_public_id": plan["wallet_public_id"] or "",
-            "operator_public_id": plan["operator_public_id"],
-            "user_public_id": None,
-            "plan_public_id": plan["public_id"],
-            "exchange_order_id": exchange_order_id,
-        }
+        row = self._build_stranded_cancel_row(
+            plan, child_client_order_id, resolved_instrument, exchange_order_id, now
+        )
         try:
-            await self._emit_trade_command(
-                cast(TradeCommandInsertRow, row),
-                plan=plan,
-            )
+            await self._emit_trade_command(row, plan=plan)
             logger.info(
                 "PlanExecutorService: re-emitted stranded cancel for plan {} child {}",
                 plan["public_id"],
@@ -1201,18 +1285,51 @@ class PlanExecutorService(RegisterableProcess):
             logger.error("Stranded cancel re-emit failed for plan {}: {}", plan["public_id"], exc)
 
     @staticmethod
-    def _plan_tick_route_query(row: ExecutionPlanRow, as_of: datetime) -> PlanTickRouteQuery:
-        """Build a tick-route verification query from one execution plan row."""
+    def _validate_plan_native_instrument(row: ExecutionPlanRow) -> str | PlanRouteRefusal:
+        """Require a non-empty canonical symbol string on tick-routed plan rows."""
         params = row.get("params") or {}
         raw_native = params.get("native_instrument")
+        if isinstance(raw_native, str) and raw_native.strip():
+            return raw_native
+        reported_value: str | int | float | bool | None = (
+            raw_native
+            if isinstance(raw_native, (str, int, float, bool)) or raw_native is None
+            else type(raw_native).__name__
+        )
+        return PlanRouteRefusal(
+            error_code="invalid_plan_native_instrument",
+            message=(
+                f"Plan {row['public_id']} params.native_instrument must be a non-empty "
+                f"canonical symbol string, got {raw_native!r}."
+            ),
+            details={
+                "plan_public_id": row["public_id"],
+                "instrument_public_id": row["instrument_public_id"],
+                "plan_native_instrument": reported_value,
+            },
+        )
+
+    @staticmethod
+    def _plan_tick_route_query(
+        row: ExecutionPlanRow,
+        native_instrument: str,
+        as_of: datetime,
+    ) -> PlanTickRouteQuery:
+        """Build a tick-route verification query from one execution plan row."""
+        params = row.get("params") or {}
         raw_source = params.get("source_exchange")
+        params_source = (
+            raw_source
+            if isinstance(raw_source, str)
+            else (str(raw_source) if raw_source is not None else None)
+        )
         return PlanTickRouteQuery(
             instrument_public_id=row["instrument_public_id"],
             exchange=row["exchange"],
             mode=row["mode"],
             as_of=as_of,
-            native_instrument=raw_native if isinstance(raw_native, str) else None,
-            params_source_exchange=raw_source if isinstance(raw_source, str) else None,
+            native_instrument=native_instrument,
+            params_source_exchange=params_source,
         )
 
     async def _resolve_and_verify_plan_route(
@@ -1221,15 +1338,18 @@ class PlanExecutorService(RegisterableProcess):
         *,
         as_of: datetime,
     ) -> ResolvedPlanTickRoute | PlanRouteRefusal | None:
-        """Verify mode/venue consistency and authoritative tick routing at ``as_of``."""
+        """Verify mode/venue consistency, stamped symbol, and authoritative tick routing."""
         mode_refusal = validate_plan_mode_venue(row["mode"], row["exchange"])
         if mode_refusal is not None:
             return mode_refusal
         if not is_tick_routed_plan_type(row["plan_type"]):
             return None
+        native_or_refusal = self._validate_plan_native_instrument(row)
+        if isinstance(native_or_refusal, PlanRouteRefusal):
+            return native_or_refusal
         return await resolve_plan_tick_route(
             self.repository,
-            self._plan_tick_route_query(row, as_of),
+            self._plan_tick_route_query(row, native_or_refusal, as_of),
         )
 
     async def _fail_unroutable_plan(
@@ -1326,6 +1446,28 @@ class PlanExecutorService(RegisterableProcess):
             raise ValueError(
                 "inconsistent_mode_venue: tick_route execution target disagrees with plan row"
             )
+        raw_native = (row.get("params") or {}).get("native_instrument")
+        if not isinstance(raw_native, str) or raw_native != tick_route.native_instrument:
+            raise ValueError(
+                "invalid_plan_native_instrument: plan params.native_instrument disagrees with tick_route"
+            )
+
+    def _register_child_tracking_plan(
+        self,
+        row: ExecutionPlanRow,
+        evaluator: PlanEvaluator,
+    ) -> None:
+        """Install a plan for child order tracking/cancellation without tick routing."""
+        public_id = row["public_id"]
+        if public_id in self._registered_symbol_keys:
+            self._remove_symbol_index_entry(public_id, self._registered_symbol_keys.pop(public_id))
+        self._registered_route_bindings.pop(public_id, None)
+        self.plans[public_id] = row
+        self.evaluators[public_id] = evaluator
+        self._plan_locks[public_id] = asyncio.Lock()
+        params = row.get("params") or {}
+        for cid in self._extract_child_ids(params):
+            self._client_order_id_index[cid] = public_id
 
     def _register_plan(
         self,
@@ -2423,16 +2565,20 @@ class PlanExecutorService(RegisterableProcess):
         self._unregister_plan(plan_public_id)
 
     async def _handle_tick(self, topic: str, tick: TickData) -> None:
-        """Dispatch a tick to evaluators via O(1) symbol index lookup.
+        """Dispatch an authoritative live tick to evaluators via O(1) symbol index lookup.
 
-        Uses ``_runtime_symbol_index`` keyed by ``exchange:native_symbol``
-        for constant-time routing instead of iterating all plans.
+        Validates live tick provenance and authoritative topic structure via
+        :func:`live_tick_route_key` before consulting ``_runtime_symbol_index``,
+        preventing paper replay frames (``market.paper.<source>.<symbol>.ticks``)
+        and non-live venues from triggering or mutating live/paper protective plans.
 
         Args:
             topic: ZMQ topic the tick arrived on.
             tick: Incoming tick data.
         """
-        key = f"{tick.exchange}:{tick.instrument}"
+        key = live_tick_route_key(topic, tick)
+        if key is None:
+            return
         plan_ids = self._runtime_symbol_index.get(key)
         if not plan_ids:
             return

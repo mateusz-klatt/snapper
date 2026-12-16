@@ -17,18 +17,23 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.manual_once import ManualOnceEvaluator
+from snapper.application.plans.routing import VALID_LIVE_TICK_EXCHANGES
 from snapper.application.plans.routing import PlanRouteRefusal
 from snapper.application.plans.routing import PlanTickRouteQuery
 from snapper.application.plans.routing import ResolvedPlanTickRoute
 from snapper.application.plans.routing import is_tick_routed_plan_type
+from snapper.application.plans.routing import live_tick_route_key
 from snapper.application.plans.routing import resolve_plan_tick_route
 from snapper.application.plans.routing import validate_plan_live_product
 from snapper.application.plans.routing import validate_plan_mode_venue
 from snapper.application.plans.service import PlanExecutorService
 from snapper.application.plans.trailing_stop import TrailingStopEvaluator
 from snapper.core.types import ExecutionPlanStatusEnum
+from snapper.core.types import FrameOrigin
 from snapper.core.types import MarketDataExchange
+from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import Symbol
@@ -38,6 +43,8 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionPlanRow
+from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import TickData
 from tests.helpers.live_admission import admitting_caps_enforcer
 
@@ -1156,3 +1163,509 @@ class TestPlanExecutorPaperRouting:
         )
         await service._fail_unroutable_plan(plan, refusal, trigger="recovery")
         assert plan["public_id"] not in service.plans
+
+    async def test_resolve_rejects_polygon_and_validates_live_tick_frames(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Live tick routing rejects polygon and live_tick_route_key enforces topic and origin.
+
+        Given: paper and live instruments targeting polygon, plus live, replay, polygon,
+            and mismatched-topic TickData frames,
+        When: resolve_plan_tick_route and live_tick_route_key evaluate them,
+        Then: polygon is rejected on both paper and live routes, replay/mismatched frames
+            return None, and only authoritative live tick frames resolve to a route key.
+        """
+        paper_poly = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(native_symbol="AAPL", source_exchange="polygon"),
+        )
+        paper_refusal = await resolve_plan_tick_route(
+            routing_repo,
+            PlanTickRouteQuery(
+                instrument_public_id=paper_poly["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                as_of=_now(),
+                native_instrument="AAPL",
+            ),
+        )
+        assert isinstance(paper_refusal, PlanRouteRefusal)
+        assert paper_refusal.error_code == "paper_source_feed_unavailable"
+
+        live_poly_id = await _seed_live_instrument(
+            routing_repo, native_symbol="MSFT", exchange="polygon"
+        )
+        live_refusal = await resolve_plan_tick_route(
+            routing_repo,
+            PlanTickRouteQuery(
+                instrument_public_id=live_poly_id,
+                exchange="polygon",
+                mode="live",
+                as_of=_now(),
+                native_instrument="MSFT",
+            ),
+        )
+        assert isinstance(live_refusal, PlanRouteRefusal)
+        assert live_refusal.error_code == "tick_feed_exchange_unsupported"
+
+        bound = ResolvedPlanTickRoute(
+            tick_exchange="kraken",
+            native_instrument="BTC-USD",
+            route_key="kraken:BTC-USD",
+            execution_exchange="paper",
+            mode="paper",
+            source_exchange="kraken",
+        )
+        assert bound.expected_tick_topic == "market.kraken.BTC-USD.ticks"
+
+        live_tick = _make_tick(exchange="kraken", instrument="BTC-USD", last=100.0)
+        assert live_tick_route_key("market.kraken.BTC-USD.ticks", live_tick) == "kraken:BTC-USD"
+        assert live_tick_route_key("market.paper.kraken.BTC-USD.ticks", live_tick) is None
+        assert live_tick_route_key("market.kraken.ETH-USD.ticks", live_tick) is None
+        assert live_tick_route_key("market.kraken.BTC-USD.candles.1m", live_tick) is None
+
+        replay_tick = live_tick.model_copy(update={"origin": cast(FrameOrigin, "replay")})
+        assert live_tick_route_key("market.paper.kraken.BTC-USD.ticks", replay_tick) is None
+        assert live_tick_route_key("market.kraken.BTC-USD.ticks", replay_tick) is None
+
+        windowed_tick = live_tick.model_copy(
+            update={"replay_window_start": _now() - timedelta(hours=1)}
+        )
+        assert live_tick_route_key("market.kraken.BTC-USD.ticks", windowed_tick) is None
+
+        polygon_tick = _make_tick(exchange="polygon", instrument="AAPL", last=180.0)
+        assert live_tick_route_key("market.polygon.AAPL.ticks", polygon_tick) is None
+
+    async def test_paper_plan_rejects_replay_topic_and_fires_only_on_live_topic(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Paper plans ignore replay frames and trigger only on the bound live tick topic.
+
+        Given: an armed paper trailing stop recovered on authoritative route kraken:BTC-USD,
+        When: breaching replay ticks arrive on market.paper.kraken.BTC-USD.ticks (and replay
+            origin on the live topic), followed by authoritative live ticks on
+            market.kraken.BTC-USD.ticks,
+        Then: replay frames do not invoke evaluation, mutate peak/stop state, or emit commands,
+            while authoritative live ticks emit exactly one paper close command.
+        """
+        seeded = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(native_symbol="BTC-USD", source_exchange="kraken"),
+        )
+        plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                params={
+                    "native_instrument": "BTC-USD",
+                    "source_exchange": "kraken",
+                    "trailing_pct": 5.0,
+                    "min_lock_pct": 0.0,
+                    "entry_price": 100.0,
+                },
+            ),
+        )
+        service = _make_service(routing_repo)
+        await service._recover_plans()
+        assert plan["public_id"] in service.plans
+
+        replay_high = _make_tick(exchange="kraken", instrument="BTC-USD", last=200.0).model_copy(
+            update={"origin": cast(FrameOrigin, "replay")}
+        )
+        replay_breach = _make_tick(exchange="kraken", instrument="BTC-USD", last=50.0).model_copy(
+            update={"origin": cast(FrameOrigin, "replay")}
+        )
+        forged_paper_topic = _make_tick(exchange="kraken", instrument="BTC-USD", last=50.0)
+
+        await service._handle_tick("market.paper.kraken.BTC-USD.ticks", replay_high)
+        await service._handle_tick("market.paper.kraken.BTC-USD.ticks", replay_breach)
+        await service._handle_tick("market.paper.kraken.BTC-USD.ticks", forged_paper_topic)
+        await service._handle_tick("market.kraken.BTC-USD.ticks", replay_breach)
+
+        evaluator = service.evaluators[plan["public_id"]]
+        assert (
+            evaluator.build_checkpoint_state(service.plans[plan["public_id"]])["peak_price"] == 0.0
+        )
+        assert plan["public_id"] not in service._last_tick_timestamps
+        async with routing_repo.session() as session:
+            before_cmds = list((await session.execute(select(TradeCommand))).scalars().all())
+        assert before_cmds == []
+
+        await service._handle_tick(
+            "market.kraken.BTC-USD.ticks",
+            _make_tick(exchange="kraken", instrument="BTC-USD", last=120.0),
+        )
+        await service._handle_tick(
+            "market.kraken.BTC-USD.ticks",
+            _make_tick(exchange="kraken", instrument="BTC-USD", last=113.0),
+        )
+        async with routing_repo.session() as session:
+            after_cmds = list((await session.execute(select(TradeCommand))).scalars().all())
+        assert len(after_cmds) == 1
+        assert after_cmds[0].exchange == "paper"
+        assert after_cmds[0].mode == "paper"
+        assert after_cmds[0].instrument == "BTC-USD"
+
+    async def test_setup_subscriber_uses_live_market_prefixes_only(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Subscriber binds only live market venue prefixes and never market. or market.paper..
+
+        Given: a PlanExecutorService with a real XPUB endpoint configured,
+        When: _setup_subscriber runs,
+        Then: it subscribes to orders.events. and each live venue prefix in
+            VALID_LIVE_TICK_EXCHANGES, excluding market., market.paper., and market.polygon..
+        """
+        service = _make_service(routing_repo)
+        service.settings = MagicMock(zmq_broker_xpub="tcp://127.0.0.1:0")
+        subscribed: list[str] = []
+        orig_subscribe = ValidatedSubscriber.subscribe
+
+        def _record_subscribe(sub_self: ValidatedSubscriber, topic: str) -> None:
+            subscribed.append(topic)
+            orig_subscribe(sub_self, topic)
+
+        with patch.object(ValidatedSubscriber, "subscribe", new=_record_subscribe):
+            service._setup_subscriber()
+        try:
+            assert "orders.events." in subscribed
+            assert "market." not in subscribed
+            assert "market.paper." not in subscribed
+            assert "market.polygon." not in subscribed
+            for exchange in VALID_LIVE_TICK_EXCHANGES:
+                assert f"market.{exchange}." in subscribed
+        finally:
+            await service.stop()
+
+    async def test_recover_preserves_cancel_requested_paper_bracket_when_source_twin_revoked(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Startup recovery re-emits a stranded cancel even after the paper source twin is revoked.
+
+        Given: a stamped paper bracket in cancel_requested with a durable child create command
+            and no cancel command yet (crash between status write and cancel insert), whose
+            kraken source twin has been revoked,
+        When: PlanExecutorService._recover_plans runs,
+        Then: the plan is not failed, stays child-tracked without tick routing, and a cancel
+            TradeCommand is inserted for the exact child on exchange='paper', mode='paper'.
+        """
+        seeded = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(
+                native_symbol="BTC-USD",
+                source_exchange="kraken",
+                create_source_twin=False,
+            ),
+        )
+        child_cid = f"child-{uuid7().hex[:8]}"
+        plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                plan_type="bracket",
+                status="cancel_requested",
+                params={
+                    "native_instrument": "BTC-USD",
+                    "sl_price": 95.0,
+                    "child_client_order_ids": [child_cid],
+                },
+            ),
+        )
+        now = _now()
+        create_row: TradeCommandInsertRow = {
+            "command_type": "create",
+            "shard_key": plan["shard_key"],
+            "exchange": "paper",
+            "instrument": "BTC-USD",
+            "mode": "paper",
+            "strategy_id": "bracket",
+            "client_order_id": child_cid,
+            "venue_client_id": child_cid,
+            "side": "sell",
+            "order_type": "market",
+            "quantity": 1.0,
+            "price": None,
+            "leverage": None,
+            "reduce_only": True,
+            "status": TradeCommandStatusEnum.DISPATCHED,
+            "created_at": now,
+            "correlation_id": plan["public_id"],
+            "session_id": f"sess-{uuid7().hex[:8]}",
+            "sequence_id": 1,
+            "timestamp": now,
+            "wallet_public_id": plan["wallet_public_id"] or "",
+            "operator_public_id": plan["operator_public_id"],
+            "user_public_id": None,
+            "plan_public_id": plan["public_id"],
+            "exchange_order_id": "paper-ord-1",
+            "idempotency_key": f"idem-create-{uuid7().hex}",
+            "supersedes_command_id": None,
+            "source_surface": "strategy",
+        }
+        await routing_repo.insert_trade_command(create_row)
+
+        service = _make_service(routing_repo)
+        await service._recover_plans()
+
+        reloaded = await routing_repo.get_execution_plan(plan["public_id"], as_of=_now())
+        assert reloaded is not None
+        assert reloaded["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED
+        assert plan["public_id"] in service.plans
+        assert service._client_order_id_index[child_cid] == plan["public_id"]
+        assert service._runtime_symbol_index == {}
+
+        pending_cancel = await routing_repo.get_pending_cancel_command_for_client_order_id(
+            child_cid, _now()
+        )
+        assert pending_cancel is not None
+        assert pending_cancel["command_type"] == "cancel"
+        assert pending_cancel["exchange"] == "paper"
+        assert pending_cancel["mode"] == "paper"
+        assert pending_cancel["instrument"] == "BTC-USD"
+        assert pending_cancel["plan_public_id"] == plan["public_id"]
+
+    async def test_recover_cancel_requested_without_params_symbol_uses_durable_child_lineage(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Missing params.native_instrument on cancel_requested still cancels proven linked child.
+
+        Given: a cancel_requested paper bracket missing params.native_instrument but linked to
+            a durable create TradeCommand for BTC-USD, plus an active protective plan with a
+            linked child whose source twin was revoked,
+        When: _recover_plans and _resolve_stranded_cancel_instrument run,
+        Then: the stranded cancel resolves BTC-USD from the durable create command, invalid or
+            failing lookups fail closed without emitting, and the active linked plan stays
+            child-tracked without tick routing.
+        """
+        seeded = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(
+                native_symbol="BTC-USD",
+                source_exchange="kraken",
+                create_source_twin=False,
+            ),
+        )
+        child_cid = f"child-nonative-{uuid7().hex[:8]}"
+        cancel_plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                plan_type="bracket",
+                status="cancel_requested",
+                params={
+                    "native_instrument": None,
+                    "sl_price": 95.0,
+                    "child_client_order_ids": [child_cid],
+                },
+            ),
+        )
+        active_child_cid = f"child-active-{uuid7().hex[:8]}"
+        active_plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                plan_type="trailing_stop",
+                status="active",
+                params={
+                    "native_instrument": "BTC-USD",
+                    "trailing_pct": 5.0,
+                    "min_lock_pct": 0.0,
+                    "entry_price": 100.0,
+                    "child_client_order_ids": [active_child_cid],
+                },
+            ),
+        )
+        now = _now()
+        await routing_repo.insert_trade_command(
+            {
+                "command_type": "create",
+                "shard_key": cancel_plan["shard_key"],
+                "exchange": "paper",
+                "instrument": "BTC-USD",
+                "mode": "paper",
+                "strategy_id": "bracket",
+                "client_order_id": child_cid,
+                "venue_client_id": child_cid,
+                "side": "sell",
+                "order_type": "market",
+                "quantity": 1.0,
+                "price": None,
+                "leverage": None,
+                "reduce_only": True,
+                "status": TradeCommandStatusEnum.DISPATCHED,
+                "created_at": now,
+                "correlation_id": cancel_plan["public_id"],
+                "session_id": f"sess-{uuid7().hex[:8]}",
+                "sequence_id": 1,
+                "timestamp": now,
+                "wallet_public_id": cancel_plan["wallet_public_id"] or "",
+                "operator_public_id": cancel_plan["operator_public_id"],
+                "user_public_id": None,
+                "plan_public_id": cancel_plan["public_id"],
+                "exchange_order_id": "paper-ord-2",
+                "idempotency_key": f"idem-create-{uuid7().hex}",
+                "supersedes_command_id": None,
+                "source_surface": "strategy",
+            }
+        )
+
+        service = _make_service(routing_repo)
+        await service._recover_plans()
+
+        pending_cancel = await routing_repo.get_pending_cancel_command_for_client_order_id(
+            child_cid, _now()
+        )
+        assert pending_cancel is not None
+        assert pending_cancel["instrument"] == "BTC-USD"
+
+        assert active_plan["public_id"] in service.plans
+        assert service._client_order_id_index[active_child_cid] == active_plan["public_id"]
+        assert service._runtime_symbol_index == {}
+
+        service._registered_symbol_keys[active_plan["public_id"]] = "kraken:BTC-USD"
+        service._runtime_symbol_index["kraken:BTC-USD"] = {active_plan["public_id"]}
+        service._register_child_tracking_plan(active_plan, TrailingStopEvaluator())
+        assert service._runtime_symbol_index == {}
+
+        assert (
+            await service._resolve_stranded_cancel_instrument(cancel_plan, "missing-child", None)
+            is None
+        )
+        broken_service = _make_service(routing_repo)
+        broken_service.repository = AsyncMock()
+        broken_service.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            side_effect=RuntimeError("lookup failed")
+        )
+        assert (
+            await broken_service._resolve_stranded_cancel_instrument(cancel_plan, child_cid, None)
+            is None
+        )
+        broken_service.repository.get_plan_public_ids_for_client_order_ids = AsyncMock(
+            return_value={child_cid: cancel_plan["public_id"]}
+        )
+        broken_service.repository.has_pending_cancel_command = AsyncMock(return_value=False)
+        broken_service.repository.get_pending_cancel_command_for_client_order_id = AsyncMock(
+            return_value=None
+        )
+        broken_service.repository.insert_trade_command = AsyncMock()
+        await broken_service._reemit_single_stranded_cancel(
+            cancel_plan, child_cid, None, cancel_plan["public_id"], now
+        )
+        broken_service.repository.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+    @pytest.mark.parametrize(
+        "bad_params",
+        [
+            {"sl_price": 95.0, "trailing_pct": 5.0, "entry_price": 100.0},
+            {
+                "native_instrument": None,
+                "sl_price": 95.0,
+                "trailing_pct": 5.0,
+                "entry_price": 100.0,
+            },
+            {
+                "native_instrument": "  ",
+                "sl_price": 95.0,
+                "trailing_pct": 5.0,
+                "entry_price": 100.0,
+            },
+            {"native_instrument": 123, "sl_price": 95.0, "trailing_pct": 5.0, "entry_price": 100.0},
+            {
+                "native_instrument": ["BTC-USD"],
+                "sl_price": 95.0,
+                "trailing_pct": 5.0,
+                "entry_price": 100.0,
+            },
+        ],
+        ids=["missing", "null", "blank", "int", "list"],
+    )
+    async def test_recover_fails_armed_plan_with_missing_or_invalid_native_instrument(
+        self,
+        routing_repo: SQLAlchemyRepository,
+        plan_type: str,
+        bad_params: dict[str, Any],
+    ) -> None:
+        """Armed tick-routed plans with missing/null/non-string native_instrument fail explicitly.
+
+        Given: an armed paper bracket or trailing_stop whose params omit or corrupt
+            native_instrument while an active kraken BTC-USD source twin exists,
+        When: PlanExecutorService._recover_plans runs and a breaching live tick arrives,
+        Then: the plan transitions to FAILED with invalid_plan_native_instrument, is not
+            registered or indexed, and emits zero commands (never instrument='None').
+        """
+        seeded = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(native_symbol="BTC-USD", source_exchange="kraken"),
+        )
+        plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                plan_type=plan_type,
+                params=dict(bad_params),
+            ),
+        )
+        service = _make_service(routing_repo)
+        await service._recover_plans()
+
+        reloaded = await routing_repo.get_execution_plan(plan["public_id"], as_of=_now())
+        assert reloaded is not None
+        assert reloaded["status"] == ExecutionPlanStatusEnum.FAILED
+        assert reloaded["last_error"] is not None
+        assert reloaded["last_error"].startswith("invalid_plan_native_instrument:")
+        assert plan["public_id"] not in service.plans
+        assert service._runtime_symbol_index == {}
+
+        await service._handle_tick(
+            "market.kraken.BTC-USD.ticks",
+            _make_tick(exchange="kraken", instrument="BTC-USD", last=50.0),
+        )
+        async with routing_repo.session() as session:
+            cmds = list((await session.execute(select(TradeCommand))).scalars().all())
+        assert cmds == []
+
+    async def test_register_plan_rejects_mismatched_native_instrument_against_tick_route(
+        self, routing_repo: SQLAlchemyRepository
+    ) -> None:
+        """Direct _register_plan refuses a plan whose params.native_instrument disagrees with route.
+
+        Given: a paper bracket missing params.native_instrument paired with a BTC-USD tick route,
+        When: _register_plan is called directly,
+        Then: ValueError is raised with invalid_plan_native_instrument.
+        """
+        seeded = await _seed_symbol_and_instruments(
+            routing_repo,
+            PaperInstrumentSpec(native_symbol="BTC-USD", source_exchange="kraken"),
+        )
+        plan = await _insert_plan(
+            routing_repo,
+            PlanSeedSpec(
+                instrument_public_id=seeded["paper_inst_id"],
+                exchange="paper",
+                mode="paper",
+                plan_type="bracket",
+                params={"sl_price": 95.0},
+            ),
+        )
+        service = _make_service(routing_repo)
+        route = ResolvedPlanTickRoute(
+            tick_exchange="kraken",
+            native_instrument="BTC-USD",
+            route_key="kraken:BTC-USD",
+            execution_exchange="paper",
+            mode="paper",
+            source_exchange="kraken",
+        )
+        with pytest.raises(ValueError, match="invalid_plan_native_instrument"):
+            service._register_plan(plan, BracketEvaluator(), tick_route=route)
