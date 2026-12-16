@@ -37,6 +37,9 @@ _DATA_GAP_SMOOTHING: Final = 0.05
 _DATA_GAP_BUCKET_S: Final = 1.0
 """Frames this soon after a bucket's first frame count as part of that bucket."""
 
+_FAST_DARK_MIN_SAMPLES: Final = 20
+"""Bucket gaps a stream must have delivered before its cadence counts as dense."""
+
 _FAST_DARK_GAP_RATIO: Final = 10.0
 """How many smoothed data gaps must fit in the stale threshold for early recovery."""
 
@@ -135,6 +138,9 @@ class _SymbolEntry:
         data_gap_anchor_at: Monotonic time of the current bucket's first
             frame, or None before the first frame since the last subscribe,
             so the outage behind a re-subscribe is never counted as a gap.
+        data_gap_samples: Number of bucket gaps behind ``mean_data_gap_s``,
+            counted up to :data:`_FAST_DARK_MIN_SAMPLES`. A re-subscribe
+            keeps it.
     """
 
     channel: str
@@ -155,6 +161,7 @@ class _SymbolEntry:
     ever_confirmed: bool = False
     mean_data_gap_s: float | None = None
     data_gap_anchor_at: float | None = None
+    data_gap_samples: int = 0
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -375,9 +382,11 @@ class SubscriptionHealthTracker:
         existing = self._entries.get(key)
         ever_confirmed = False
         mean_data_gap_s = None
+        data_gap_samples = 0
         if existing is not None:
             ever_confirmed = existing.ever_confirmed
             mean_data_gap_s = existing.mean_data_gap_s
+            data_gap_samples = existing.data_gap_samples
         if existing is not None and preserve_retry_count:
             if existing.quarantined:
                 return
@@ -401,6 +410,7 @@ class SubscriptionHealthTracker:
             ever_seen_data=ever_seen_data,
             ever_confirmed=ever_confirmed,
             mean_data_gap_s=mean_data_gap_s,
+            data_gap_samples=data_gap_samples,
         )
 
     def mark_confirmed(
@@ -559,7 +569,9 @@ class SubscriptionHealthTracker:
         if anchor is None:
             entry.data_gap_anchor_at = now
         elif now - anchor >= _DATA_GAP_BUCKET_S:
-            gap = now - anchor
+            gap = min(now - anchor, self.data_stale_threshold_s)
+            if entry.data_gap_samples < _FAST_DARK_MIN_SAMPLES:
+                entry.data_gap_samples += 1
             mean = entry.mean_data_gap_s
             entry.mean_data_gap_s = (
                 gap if mean is None else mean + (gap - mean) * _DATA_GAP_SMOOTHING
@@ -1000,8 +1012,11 @@ class SubscriptionHealthTracker:
         A listed symbol of ``channel`` is due for dark recovery after
         ``data_stale_threshold_s`` instead of that threshold times
         ``dark_recovery_threshold_multiplier``, but only while its own
-        smoothed gap between data frames is at most a
-        :data:`_FAST_DARK_GAP_RATIO` share of that threshold. A listed stream
+        smoothed gap between data buckets, over at least
+        :data:`_FAST_DARK_MIN_SAMPLES` gaps, is at most a
+        :data:`_FAST_DARK_GAP_RATIO` share of that threshold. Each gap is
+        capped at the stale threshold, so one outage barely moves a dense
+        stream's cadence while a thin stream's long gaps still keep it slow. A listed stream
         that never delivered data, or that is normally quiet, keeps the long
         threshold, so silence counts as dark only for a stream that usually
         streams densely. The usual backoff still paces repeated recoveries.
@@ -1025,6 +1040,7 @@ class SubscriptionHealthTracker:
         mean_gap = entry.mean_data_gap_s
         if (
             mean_gap is not None
+            and entry.data_gap_samples >= _FAST_DARK_MIN_SAMPLES
             and mean_gap * _FAST_DARK_GAP_RATIO <= self.data_stale_threshold_s
             and entry.symbol in self._fast_dark_symbols.get(entry.channel, frozenset())
         ):
