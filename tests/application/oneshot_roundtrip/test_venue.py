@@ -785,3 +785,75 @@ async def test_leveraged_order_counts_before_a_failed_position_read(
     client.read_wallet_margin_sizes.side_effect = TimeoutError()
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "waiting"
+
+
+async def test_malformed_native_order_set_revokes_ready(repo: SQLAlchemyRepository) -> None:
+    """A malformed native order set from the parser revokes an earlier READY.
+
+    Given: A filled buy with a READY exit observation.
+    When: The pair read raises the parser's ``RuntimeError`` for a malformed set.
+    Then: The leg is no longer ready.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    client.has_oneshot_open_orders.side_effect = RuntimeError("malformed open-orders set")
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "waiting"
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError(), ConnectionError("reset"), PrivateRestBusyError("busy")]
+)
+async def test_clean_transient_failure_keeps_ready(
+    repo: SQLAlchemyRepository, error: Exception
+) -> None:
+    """A transient failure with no adverse data keeps the earlier READY.
+
+    Given: A filled buy with a READY exit observation.
+    When: The first read of the next cycle fails with a timeout, a connection
+        error or a busy private lock.
+    Then: The earlier READY still stands.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    client.has_oneshot_open_orders.side_effect = error
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "ready"
+
+
+async def test_adverse_read_is_stored_before_its_confirmation(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A concurrent admission sees the revocation while confirmation is pending.
+
+    Given: A filled buy with a READY exit observation.
+    When: The first account read lists a foreign leveraged order, and the
+        evidence is read during the confirming call.
+    Then: The leg already reads as not ready during that call.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    seen: list[VenueVerdict] = []
+
+    async def confirming() -> tuple[WalletVenueOrder, ...]:
+        """Record what an overlapping admission would read, then clear."""
+        seen.append(await _read(repo, leg))
+        return ()
+
+    reads = iter([(_OTHER_PAIR_LEVERAGED,)])
+
+    async def account_read() -> tuple[WalletVenueOrder, ...]:
+        """Return the leveraged order once, then defer to the confirming read."""
+        first = next(reads, None)
+        return first if first is not None else await confirming()
+
+    client.read_wallet_open_orders.side_effect = account_read
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert seen == ["waiting"]
+    assert await _read(repo, leg) == "waiting"

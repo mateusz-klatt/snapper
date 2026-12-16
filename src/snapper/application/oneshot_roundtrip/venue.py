@@ -40,6 +40,7 @@ from snapper.data.repository import oneshot_current_setting
 from snapper.data.repository import oneshot_open_orders
 from snapper.data.repository import oneshot_recent_buy_probes
 from snapper.data.repository import upsert_scd2
+from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 
 _MAX_AGE = timedelta(seconds=10)
 _REFRESH_AGE = timedelta(seconds=5)
@@ -473,8 +474,14 @@ async def _record_observation(
 
 @dataclass
 class _ReadState:
-    """Whether this cycle has already seen a read that contradicts cash proof."""
+    """Whether this cycle has already seen a read that contradicts cash proof.
 
+    ``revoke`` stores ``unproven`` as soon as the first adverse read returns,
+    before its confirming read starts, so a concurrent admission cannot rely
+    on an earlier READY while the confirmation is pending.
+    """
+
+    revoke: Callable[[], Awaitable[None]]
     adverse: bool = False
 
 
@@ -515,13 +522,46 @@ async def _read_venue(
 async def _adverse(state: _ReadState, read: Awaitable[bool]) -> bool:
     """Await one read and record in ``state`` when it contradicts cash proof."""
     found = await read
-    state.adverse = state.adverse or found
+    if found and not state.adverse:
+        state.adverse = True
+        await state.revoke()
     return found
 
 
+_TRANSIENT_READ_ERRORS = (TimeoutError, OSError, PrivateRestBusyError)
+
+
 def _failed_read_verdict(state: _ReadState, exc: Exception) -> StoredVerdict:
-    """Revoke READY when the cycle saw adverse or unclassifiable data before failing."""
-    return "unproven" if state.adverse or isinstance(exc, ValueError) else "waiting"
+    """Revoke READY unless the read failed cleanly on a transient error.
+
+    A timeout, a connection error or a busy private lock with no adverse data
+    in the cycle leaves the leg waiting. Anything else, such as a malformed
+    native order set, cannot keep an earlier READY.
+    """
+    if not state.adverse and isinstance(exc, _TRANSIENT_READ_ERRORS):
+        return "waiting"
+    return "unproven"
+
+
+def _revoker(
+    repository: SQLAlchemyRepository, target: _VenueTarget, now: datetime
+) -> Callable[[], Awaitable[None]]:
+    """Build the callback that stores ``unproven`` for one exit leg."""
+
+    async def revoke() -> None:
+        """Store the revocation before the confirming read runs."""
+        await _record_observation(
+            repository,
+            target.journal_id,
+            VenueObservation(
+                command_id=target.command_id,
+                checked_at=now,
+                verdict="unproven",
+                scope=_ACCOUNT_SCOPE,
+            ),
+        )
+
+    return revoke
 
 
 async def refresh_venue_evidence(
@@ -543,7 +583,7 @@ async def refresh_venue_evidence(
             previous.verdict in _INCIDENTS or now - previous.checked_at < _REFRESH_AGE
         ):
             continue
-        state = _ReadState()
+        state = _ReadState(revoke=_revoker(repository, target, now))
         verdict: StoredVerdict
         try:
             async with asyncio.timeout(_READ_TIMEOUT):
