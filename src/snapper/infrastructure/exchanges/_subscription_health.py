@@ -563,8 +563,10 @@ class SubscriptionHealthTracker:
             entry.active_minute_mask = 1
             entry.active_minute = minute
         elif minute > latest:
-            shifted = entry.active_minute_mask << (minute - latest)
-            entry.active_minute_mask = (shifted | 1) & _CADENCE_WINDOW_MASK
+            shift = min(minute - latest, _CADENCE_WINDOW_MINUTES)
+            entry.active_minute_mask = ((entry.active_minute_mask << shift) | 1) & (
+                _CADENCE_WINDOW_MASK
+            )
             entry.active_minute = minute
         entry.last_seen_data_at = now
         entry.stale_logged = False

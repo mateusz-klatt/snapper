@@ -1223,6 +1223,20 @@ class TestDarkRecovery:
             masks.append(tracker.snapshot()[("trade", "BTC/EUR")].active_minute_mask)
         assert masks == [1, 1, 0b101]
 
+    def test_a_gap_longer_than_the_window_leaves_only_the_new_minute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A silence longer than the window clears the history without a huge shift.
+
+        Given: A stream dense for an hour that then stays silent for a day,
+        When: It delivers again,
+        Then: Only the new minute is set.
+        """
+        tracker = self._tracker()
+        self._feed(monkeypatch, tracker, "BTC/EUR", [60.0 * minute for minute in range(60)])
+        self._feed(monkeypatch, tracker, "BTC/EUR", [86_400.0 + 3540.0])
+        assert tracker.snapshot()[("trade", "BTC/EUR")].active_minute_mask == 1
+
     def test_wildcard_confirm_disables_dark_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A wildcard-seeded confirm is never dark-recovered.
 
