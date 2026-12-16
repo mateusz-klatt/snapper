@@ -376,7 +376,7 @@ def _same_execution(
 ) -> bool:
     """Match an execution alias only within the same scoped order."""
     return (
-        row["wallet_public_id"] == other["wallet_public_id"]
+        canonical_wallet(row["wallet_public_id"]) == canonical_wallet(other["wallet_public_id"])
         and row["exchange"] == other["exchange"]
         and row["client_order_id"] == other["client_order_id"]
         and other["exec_key"] in aliases
@@ -5047,15 +5047,18 @@ class TraderCoordinator(RegisterableProcess):
                 fill.instrument,
             )
             return False, None
-        if (
-            row["exec_key"] in engine.seen_exec_ids
-            or self.trade_service.has_seen_fill_alias(venue_event)
-            or self._pending_fill_alias_conflicts(row, aliases)
+        cached_alias = not aliases.isdisjoint(
+            engine.seen_exec_ids
+        ) or self.trade_service.has_seen_fill_alias(venue_event)
+        if self._pending_fill_alias_conflicts(row, aliases) or (
+            cached_alias and not await self._prove_legacy_fill_consumed(venue_event, aliases)
         ):
             self._recovery_certification_failed = True
             raise ValueError(
                 f"live fill aliases conflict for order {key.client_order_id} on {row['shard_key']}"
             )
+        if cached_alias:
+            return False, None
         try:
             await guard.reopen_after_late_fill(key)
         except Exception:
@@ -5065,12 +5068,63 @@ class TraderCoordinator(RegisterableProcess):
 
     def _pending_fill_alias_conflicts(self, row: BookedFillInsertRow, aliases: set[str]) -> bool:
         """Check for a pending alias belonging to another order in the same scope."""
+        wallet = canonical_wallet(row["wallet_public_id"])
         return any(
-            other["wallet_public_id"] == row["wallet_public_id"]
+            canonical_wallet(other["wallet_public_id"]) == wallet
             and other["exchange"] == row["exchange"]
             and other["client_order_id"] != row["client_order_id"]
             and other["exec_key"] in aliases
             for other in self._unbooked_fills.get(row["shard_key"], [])
+        )
+
+    async def _prove_legacy_fill_consumed(self, event: VenueEventRow, aliases: set[str]) -> bool:
+        """Require persisted consumption and unambiguous ownership for a legacy alias.
+
+        A cache hit or newly inserted event alone does not establish that the
+        checkpoint already includes this fill's economics. The ordered durable
+        evidence must tie all its native aliases to the same immutable fill, and
+        its earliest witness must be within the persisted checkpoint watermark.
+
+        Raises:
+            Exception: A failed proof read quarantines the projection and propagates.
+        """
+        repository = cast(SQLAlchemyRepository, self.repository)
+        try:
+            checkpoint = await repository.get_checkpoint(event["shard_key"], datetime.now(UTC))
+            if checkpoint is None:
+                return False
+            watermark = checkpoint["last_venue_event_id"]
+            if not watermark:
+                return False
+            seen = json.loads(checkpoint["seen_exec_ids"] or "[]")
+            if (
+                not isinstance(seen, list)
+                or not all(isinstance(alias, str) for alias in seen)
+                or aliases.isdisjoint(seen)
+            ):
+                return False
+            events = await repository.get_live_fill_venue_events_touching_aliases(
+                event["shard_key"], aliases
+            )
+        except Exception:
+            self._recovery_certification_failed = True
+            raise
+        wallet = canonical_wallet(event["wallet_public_id"] or "")
+        scope = (wallet, event["exchange"], event["instrument"], event["mode"])
+        witnesses: list[VenueEventRow] = []
+        for candidate in events:
+            owner = canonical_wallet(candidate["wallet_public_id"] or "")
+            if (owner, candidate["exchange"], candidate["instrument"], candidate["mode"]) != scope:
+                return False
+            witnesses.append({**candidate, "wallet_public_id": owner})
+        try:
+            witness = resolve_live_fill_event({**event, "wallet_public_id": wallet}, witnesses)
+        except ValueError:
+            return False
+        return (
+            witness is not None
+            and witness["id"] <= watermark
+            and set(fill_aliases(witness)) == aliases
         )
 
     async def _refuse_fill_without_exec_id(

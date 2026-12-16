@@ -12,6 +12,7 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import TradeProjectionCheckpointRow
 from snapper.data.repository_types import VenueEventInsertRow
 from tests.application.engine import test_order_resolution_trader as trader_fixtures
 from tests.helpers.order_resolution import NOW
@@ -131,7 +132,9 @@ async def test_live_redelivery_matches_legacy_and_pending_alias_bookings(
     if durable_booking:
         await alias_repo.upsert_checkpoint(checkpoint_row(), booked_fills=[row])
     else:
+        row["wallet_public_id"] = WALLET.replace("-", "").upper()
         coord._unbooked_fills[live._shard_key] = [row]
+    live.seen_exec_ids[previous] = None
 
     await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill(redelivery))
 
@@ -237,6 +240,7 @@ async def test_live_fill_quarantines_a_pending_alias_on_another_order(
     coord, live = _wire_live_handler(monkeypatch, alias_repo)
     await _record_native_fill(alias_repo, live, 1)
     previous = booked_row("cid-2", "T1", 1.0)
+    previous["wallet_public_id"] = WALLET.replace("-", "").upper()
     coord._unbooked_fills[live._shard_key] = [previous]
     reopen = AsyncMock()
     monkeypatch.setattr(trader_fixtures.guard_of(coord), "reopen_after_late_fill", reopen)
@@ -251,18 +255,19 @@ async def test_live_fill_quarantines_a_pending_alias_on_another_order(
     assert coord._unbooked_fills[live._shard_key] == [previous]
 
 
+@pytest.mark.parametrize("retained_alias", ["E1", "T1"])
 async def test_live_fill_quarantines_an_alias_only_the_engine_retains(
-    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository, retained_alias: str
 ) -> None:
     """Keep the guard untouched if the engine would reject a new booking.
 
     Given: The engine remembers a fill ID that the trade projection no longer holds.
-    When: A newly witnessed fill arrives with that ID as its canonical alias.
+    When: A newly witnessed fill arrives with that ID among its native aliases.
     Then: The receipt is refused and neither projection nor the guard changes.
     """
     coord, live = _wire_live_handler(monkeypatch, alias_repo)
     await _record_native_fill(alias_repo, live, 1)
-    live.seen_exec_ids["E1"] = None
+    live.seen_exec_ids[retained_alias] = None
     guard = trader_fixtures.guard_of(coord)
     reopen = AsyncMock()
     monkeypatch.setattr(guard, "reopen_after_late_fill", reopen)
@@ -275,6 +280,157 @@ async def test_live_fill_quarantines_an_alias_only_the_engine_retains(
     assert live.position_qty == 0.0
     assert coord.trade_service.get_position(live._shard_key).position_qty == 0.0
     assert await guard.booked_exec_keys(_KEY) == set()
+
+
+async def _restore_legacy_checkpoint(
+    coord: TraderCoordinator,
+    live: TradingEngineService,
+    repo: SQLAlchemyRepository,
+    watermark: int,
+    seen_aliases: str = '["E1"]',
+) -> TradeProjectionCheckpointRow:
+    """Persist and restore a legacy fill checkpoint without any booking receipt."""
+    row = checkpoint_row(position=1.0)
+    row["shard_key"] = live._shard_key
+    row["entry_price"] = 100.0
+    row["seen_exec_ids"] = seen_aliases
+    row["last_venue_event_id"] = watermark
+    await repo.upsert_checkpoint(row)
+    checkpoint = await repo.get_checkpoint(live._shard_key, datetime.now(UTC))
+    assert checkpoint is not None
+    coord._restore_trade_service_from_checkpoint(checkpoint, live._shard_key, [])
+    coord._restore_engine_from_shard(live, live._shard_key, live.instrument)
+    return checkpoint
+
+
+@pytest.mark.parametrize("redelivery", ["E1", "T1"])
+async def test_live_fill_drops_a_proven_legacy_checkpoint_redelivery(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository, redelivery: str
+) -> None:
+    """Keep a settled legacy receipt-free order harmless after restore.
+
+    Given: A durable checkpoint includes a fill's alias and covers its first witness.
+    When: Either alias is redelivered for the same order with no durable booking row.
+    Then: Positions and checkpoint stay unchanged without reopening or quarantine.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    await _record_native_fill(alias_repo, live, 1)
+    events = await alias_repo.get_venue_events_after(live._shard_key, 0)
+    checkpoint = await _restore_legacy_checkpoint(coord, live, alias_repo, events[0]["id"])
+    await _record_native_fill(
+        alias_repo,
+        live,
+        2,
+        {
+            "exec_id": "E1",
+            "trade_id": "T1",
+            "cum_fill_size": 1.0,
+            "wallet_public_id": WALLET.replace("-", "").upper(),
+        },
+    )
+    guard = trader_fixtures.guard_of(coord)
+    reopen = AsyncMock()
+    persist = AsyncMock(wraps=coord._persist_checkpoint)
+    monkeypatch.setattr(guard, "reopen_after_late_fill", reopen)
+    monkeypatch.setattr(coord, "_persist_checkpoint", persist)
+
+    await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill(redelivery))
+
+    assert not coord._recovery_certification_failed
+    reopen.assert_not_awaited()
+    persist.assert_not_awaited()
+    assert live.position_qty == 1.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 1.0
+    assert await guard.booked_exec_keys(_KEY) == set()
+    assert await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC)) == checkpoint
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "unseen_in_checkpoint",
+        "malformed_scope_keys",
+        "malformed_alias_elements",
+        "empty_scope_keys",
+        "before_witness",
+        "later_collision",
+        "foreign_scope",
+        "bounded_overflow",
+        "partial_witness",
+        "read_failure",
+    ],
+)
+async def test_live_fill_refuses_legacy_overlap_without_consumption_and_ownership(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository, gap: str
+) -> None:
+    """Require both durable consumption and immutable provenance before dropping a fill.
+
+    Given: A live engine remembers the alias but the durable proof is incomplete.
+    When: The execution arrives for the same order.
+    Then: No receipt, guard or position changes and the coordinator quarantines.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    await _record_native_fill(alias_repo, live, 2, {"client_order_id": "unrelated"})
+    await _record_native_fill(alias_repo, live, 1)
+    events = await alias_repo.get_venue_events_after(live._shard_key, 0)
+    watermark = events[0]["id"] if gap == "before_witness" else events[1]["id"]
+    aliases = {
+        "unseen_in_checkpoint": '["unrelated"]',
+        "malformed_scope_keys": "{}",
+        "malformed_alias_elements": '[null, "E1"]',
+        "empty_scope_keys": "",
+    }
+    checkpoint = await _restore_legacy_checkpoint(
+        coord, live, alias_repo, watermark, aliases.get(gap, '["E1"]')
+    )
+    live.seen_exec_ids["E1"] = None
+    coord._consumed_venue_event_watermarks[live._shard_key] = events[1]["id"]
+    await _set_up_legacy_proof_gap(monkeypatch, alias_repo, live, gap)
+    guard = trader_fixtures.guard_of(coord)
+    reopen = AsyncMock()
+    monkeypatch.setattr(guard, "reopen_after_late_fill", reopen)
+
+    with pytest.raises((ValueError, OSError), match="live fill aliases conflict|store unavailable"):
+        await coord._handle_execution_fill(_TOPIC, trader_fixtures.fill("T1"))
+
+    assert coord._recovery_certification_failed
+    reopen.assert_not_awaited()
+    assert live.position_qty == 1.0
+    assert coord.trade_service.get_position(live._shard_key).position_qty == 1.0
+    assert await guard.booked_exec_keys(_KEY) == set()
+    assert await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC)) == checkpoint
+
+
+async def _set_up_legacy_proof_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    repo: SQLAlchemyRepository,
+    live: TradingEngineService,
+    gap: str,
+) -> None:
+    """Corrupt or remove the relevant witness without changing the saved checkpoint."""
+    later: VenueEventInsertRow = {"exec_id": "E1", "trade_id": "T1", "cum_fill_size": 1.0}
+    if gap == "later_collision":
+        later["exec_id"] = "E3"
+        later["client_order_id"] = "cid-2"
+    elif gap == "foreign_scope":
+        later["wallet_public_id"] = "01975a8b-3c7d-7000-8000-cccccccccccc"
+    elif gap == "bounded_overflow":
+        monkeypatch.setattr("snapper.data.repository._LIVE_FILL_ALIAS_WITNESS_LIMIT", 1)
+    elif gap == "partial_witness":
+        candidates = await repo.get_venue_events_after(live._shard_key, 0)
+        candidate = candidates[1]
+        candidate["trade_id"] = None
+        monkeypatch.setattr(
+            repo, "get_live_fill_venue_events_touching_aliases", AsyncMock(return_value=[candidate])
+        )
+    elif gap == "read_failure":
+        monkeypatch.setattr(
+            repo,
+            "get_live_fill_venue_events_touching_aliases",
+            AsyncMock(side_effect=OSError("store unavailable")),
+        )
+    if gap in ("later_collision", "foreign_scope", "bounded_overflow"):
+        await _record_native_fill(repo, live, 3, later)
 
 
 async def test_live_fills_on_different_orders_with_distinct_aliases_keep_booking(

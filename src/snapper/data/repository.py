@@ -1716,6 +1716,7 @@ warning forever about rows stuck at ``dispatched``. Superset of
 guard deliberately treats differently.
 """
 _ORDER_LIFECYCLE_LOOKUP_CHUNK_SIZE = 300
+_LIVE_FILL_ALIAS_WITNESS_LIMIT = 64
 _ORDER_RESOLVING_EVENT_TYPES: tuple[str, ...] = (
     "order_accepted",
     "order_rejected",
@@ -31848,6 +31849,40 @@ class SQLAlchemyRepository(Repository):
             "liquidity_role": getattr(ve, "liquidity_role", "unknown"),
             "paired_group_id": ve.paired_group_id,
         }
+
+    async def get_live_fill_venue_events_touching_aliases(
+        self, shard_key: str, aliases: set[str]
+    ) -> list[VenueEventRow]:
+        """Read all alias witnesses in the live fill's shard, oldest first.
+
+        Include other orders and observations newer than a checkpoint so neither
+        an older matching witness nor a checkpoint can hide a conflicting row.
+        The caller verifies the exact wallet, mode, exchange and instrument.
+        This rare lookup bounds the returned rows, not the database scan.
+
+        Args:
+            shard_key: Shard of the live fill under review.
+            aliases: Native identifiers to match against both venue ID columns.
+
+        Returns:
+            The complete bounded witness set, or no evidence if the bound is exceeded.
+        """
+        query = (
+            select(VenueEvent)
+            .where(
+                VenueEvent.shard_key == shard_key,
+                VenueEvent.event_type == "fill_observed",
+                or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
+            )
+            .order_by(VenueEvent.id)
+            .limit(_LIVE_FILL_ALIAS_WITNESS_LIMIT + 1)
+        )
+        async with self.session() as session:
+            result = await session.execute(query)
+            rows = result.scalars().all()
+            if len(rows) > _LIVE_FILL_ALIAS_WITNESS_LIMIT:
+                return []
+            return [self._venue_event_to_row(row) for row in rows]
 
     async def get_venue_events_after(self, shard_key: str, after_id: int) -> list[VenueEventRow]:
         """Return venue events for a shard after the given watermark (id)."""
