@@ -76,6 +76,7 @@ from sqlalchemy.engine import make_url
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade import live_halt_admission
 from snapper.auth.dependencies import CSRFManager
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import WebSocketTokenRotator
@@ -109,6 +110,7 @@ from snapper.infrastructure.security.encryption import get_encryption_service
 from snapper.infrastructure.symbols.mapper import CapabilityInfo
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.server.rate_limiting import limiter
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 
 
 def _install_windows_pyroute2_stub() -> None:
@@ -263,6 +265,18 @@ def block_external_requests(monkeypatch: pytest.MonkeyPatch) -> None:
         return original_getaddrinfo(host, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", assert_only_localhost)
+
+
+@pytest.fixture(autouse=True)
+def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every halt latch read a generous bound unless the test checks the bound.
+
+    Production keeps :data:`live_halt_admission._ADMISSION_TIMEOUT_SECONDS`.
+    """
+    if request.node.get_closest_marker("halt_read_bound") is None:
+        monkeypatch.setattr(
+            live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", HALT_READ_TEST_BOUND_SECONDS
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -1003,7 +1017,7 @@ def pytest_configure(config: pytest.Config) -> None:
             pass
 
         zmq.Context.__del__ = safe_del
-    except (ImportError, AttributeError):
+    except ImportError, AttributeError:
         """Intentionally suppressed: zmq may not be installed."""
 
 

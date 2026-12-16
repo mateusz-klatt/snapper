@@ -157,6 +157,7 @@ from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
 from snapper.infrastructure.symbols.functions import kraken_rest_to_native
+from snapper.infrastructure.symbols.functions import kraken_websocket_to_native
 from snapper.infrastructure.symbols.functions import native_to_ccxt
 from snapper.infrastructure.symbols.functions import native_to_kraken_asset_class
 from snapper.infrastructure.symbols.functions import native_to_kraken_rest
@@ -3222,6 +3223,57 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"WebSocket tick subscription error: {e}")
             raise
 
+    def trade_live_since(self, ws_symbol: str) -> float | None:
+        """Return when a trade stream's current live stretch began, if it is live.
+
+        Args:
+            ws_symbol: Wire-format symbol.
+
+        Returns:
+            Wall-clock start of the live stretch, or None.
+        """
+        return self._health_tracker.live_since("trade", ws_symbol)
+
+    def await_trade_replay(self, ws_symbols: list[str]) -> int:
+        """Stop treating these trade streams as live until the replay re-confirms them.
+
+        The trade builder also forgets each symbol's history, so the first minute
+        that streams again is withheld rather than emitted without its earlier
+        trades.
+
+        Args:
+            ws_symbols: Wire-format symbols of the trade subscriptions that a
+                broken connection carried.
+
+        Returns:
+            How many confirmed trade entries now await their replay.
+        """
+        for ws_symbol in ws_symbols:
+            self._forget_trade_history(ws_symbol)
+        return self._health_tracker.await_replay("trade", ws_symbols)
+
+    def _on_dark_recovery_claimed(self, channel: str, symbol: str) -> None:
+        """Withhold a dark trade stream's first minute after its re-subscribe.
+
+        Args:
+            channel: Tracker channel key of the claimed stream.
+            symbol: Wire-format symbol of the claimed stream.
+        """
+        if channel == "trade":
+            self._forget_trade_history(symbol)
+
+    def _forget_trade_history(self, ws_symbol: str) -> None:
+        """Reinstate the trade builder's cold-start guard for one interrupted stream.
+
+        Args:
+            ws_symbol: Wire-format symbol of the interrupted trade stream.
+        """
+        try:
+            native = kraken_websocket_to_native(ws_symbol)
+        except ValueError:
+            return
+        self._trade_built_candle_builder.forget_symbol_history(native)
+
     def _seed_ticker_health(self, ws_symbols: list[str]) -> int:
         """Seed ticker health entries for the subscribed universe.
 
@@ -4476,24 +4528,47 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _handle_trade_data(self, data: Any) -> None:
         """Parse and enqueue trade data.
 
+        Each row is parsed on its own, and only a decoded row counts as
+        evidence that its symbol's stream is live. A row that fails to parse is
+        a lost trade, so after the frame its symbol's stream stops counting as
+        live until its next frame, and the trade builder forgets its history:
+        no flat bar and no real bar is published for a minute that may lack the
+        lost trade. A failed row whose symbol is blank, missing or not a
+        tracked trade stream, a row that is not an object at all, or a payload
+        that is not a list of rows, could belong to any stream, so it ends them
+        all.
+
         Args:
             data: Raw trade data from WebSocket.
         """
-        try:
-            if isinstance(data, list):
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    wire_symbol = item.get("symbol")
-                    if isinstance(wire_symbol, str):
-                        self._health_tracker.mark_data_seen("trade", wire_symbol)
-            trade_list = parse_kraken_trade_list(data)
-            for trade_data in trade_list:
+        lost: list[str] = [] if isinstance(data, list) else self._trade_stream_symbols()
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                lost.extend(self._trade_stream_symbols())
+                continue
+            raw_symbol = item.get("symbol")
+            wire_symbol = raw_symbol if isinstance(raw_symbol, str) and raw_symbol.strip() else None
+            trades = parse_kraken_trade_list([item])
+            if not trades:
+                tracked = self._trade_stream_symbols()
+                lost.extend([wire_symbol] if wire_symbol in tracked else tracked)
+                continue
+            if wire_symbol is not None:
+                self._health_tracker.mark_data_seen("trade", wire_symbol)
+            for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:
                     self._fold_observed_trade_candle(trade_data)
-        except ValueError as e:
-            logger.warning(f"Failed to parse trade data: {e}")
+        if lost:
+            self.await_trade_replay(list(dict.fromkeys(lost)))
+
+    def _trade_stream_symbols(self) -> list[str]:
+        """Return every trade stream the tracker knows, for a lost row without a symbol.
+
+        Returns:
+            Wire-format symbols of all tracked trade streams.
+        """
+        return [symbol for channel, symbol in self._health_tracker.snapshot() if channel == "trade"]
 
     async def _handle_executions_data(self, message: dict[str, Any]) -> None:
         """Persist full private message selectors before parsing and await execution backpressure.
