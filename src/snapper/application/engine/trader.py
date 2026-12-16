@@ -371,13 +371,15 @@ def _booked_fill_from_event(event: VenueEventRow, shard_key: str) -> BookedFillI
     }
 
 
-def _same_execution(row: BookedFillInsertRow, other: BookedFillInsertRow) -> bool:
-    """Return whether two dedupe rows name the same execution of the same order."""
+def _same_execution(
+    row: BookedFillInsertRow, other: BookedFillInsertRow, aliases: set[str]
+) -> bool:
+    """Match an execution alias only within the same scoped order."""
     return (
         row["wallet_public_id"] == other["wallet_public_id"]
         and row["exchange"] == other["exchange"]
         and row["client_order_id"] == other["client_order_id"]
-        and row["exec_key"] == other["exec_key"]
+        and other["exec_key"] in aliases
     )
 
 
@@ -5006,14 +5008,19 @@ class TraderCoordinator(RegisterableProcess):
         }
 
     async def _admit_live_booking(
-        self, engine: TradingEngineService, fill: ExecutionData
+        self, engine: TradingEngineService, fill: ExecutionData, venue_event: VenueEventRow
     ) -> tuple[bool, BookedFillInsertRow | None]:
         """Decide whether a fill may be applied, and the row it will be booked under.
 
         A live fill without a venue execution id is refused: it could neither
         be deduplicated nor booked without risking a merge. A fill already
-        booked is dropped. A fill for an order whose guard was released
-        reopens the guard before it is applied.
+        booked under any proven native alias is dropped. A fill for an order
+        whose guard was released reopens the guard before it is applied.
+
+        Args:
+            engine: The engine holding this fill's wallet and order scope.
+            fill: The fill carrying the canonical identifier for engine dedupe.
+            venue_event: Scoped fill with its proven native aliases.
 
         Returns:
             Whether to apply the fill, and its booking row for live fills.
@@ -5026,7 +5033,10 @@ class TraderCoordinator(RegisterableProcess):
         if not row["exec_key"]:
             await self._refuse_fill_without_exec_id(guard, key, fill)
             return False, None
-        if await self._fill_durably_booked(guard, row):
+        aliases = {
+            key for key in (row["exec_key"], venue_event["exec_id"], venue_event["trade_id"]) if key
+        }
+        if await self._fill_durably_booked(guard, row, aliases):
             logger.info(
                 "ZMQTrader: Durably booked fill ignored - {} trade_id={} {}",
                 fill.client_order_id,
@@ -5074,7 +5084,7 @@ class TraderCoordinator(RegisterableProcess):
             raise
 
     async def _fill_durably_booked(
-        self, guard: OrderResolutionGuard, row: BookedFillInsertRow
+        self, guard: OrderResolutionGuard, row: BookedFillInsertRow, aliases: set[str]
     ) -> bool:
         """Return whether a fill was already booked, in memory or durably.
 
@@ -5083,11 +5093,11 @@ class TraderCoordinator(RegisterableProcess):
                 the projection rather than risk a second booking.
         """
         pending = self._unbooked_fills.get(row["shard_key"], [])
-        if any(_same_execution(row, other) for other in pending):
+        if any(_same_execution(row, other, aliases) for other in pending):
             return True
         try:
             key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
-            return row["exec_key"] in await guard.booked_exec_keys(key)
+            return not aliases.isdisjoint(await guard.booked_exec_keys(key))
         except Exception:
             self._recovery_certification_failed = True
             raise
@@ -5222,13 +5232,13 @@ class TraderCoordinator(RegisterableProcess):
         if fill.last_size == 0 and fill.fee == 0 and 0 <= fill.size < math.inf:
             await self._handle_execution_status(engine, fill)
             return
+        venue_event = self._live_fill_event(fill, engine)
+        engine_fill = await self._engine_fill_with_durable_alias(fill, engine, venue_event)
         if fill.status == FillStatusEnum.FILLED:
             self._retire_rearmable_cid(fill.client_order_id)
-        engine_fill = await self._engine_fill_with_durable_alias(fill, engine)
-        admitted, booked_fill = await self._admit_live_booking(engine, engine_fill)
+        admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
         if not admitted:
             return
-        venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
         applied = engine.apply_fill(
             engine_fill, contract_size=venue_event.get("linear_contract_size")
@@ -5578,7 +5588,8 @@ class TraderCoordinator(RegisterableProcess):
         """
         shard_key = engine._shard_key
         old_qty = self.trade_service.get_position(shard_key).position_qty
-        await self._resolve_live_fill_aliases(venue_event)
+        if engine.mode != ExecutionModeEnum.LIVE:
+            await self._resolve_live_fill_aliases(venue_event)
         self.trade_service.apply_venue_event(venue_event)
         await self._project_paired_execution_leg_fill(fill, venue_event)
         pos = self.trade_service.get_position(shard_key)
@@ -5616,28 +5627,29 @@ class TraderCoordinator(RegisterableProcess):
             event["linear_contract_size"] = multiplier
 
     async def _engine_fill_with_durable_alias(
-        self, fill: ExecutionData, engine: TradingEngineService
+        self, fill: ExecutionData, engine: TradingEngineService, venue_event: VenueEventRow
     ) -> ExecutionData:
-        """Resolve a missing published exec identifier before engine deduplication.
+        """Resolve proven live aliases before engine deduplication and booking.
 
-        A trade-only durable fill is checkpointed under its native trade identifier.
-        Use that identifier for engine dedup after recovery too. Keep the original
-        publication for shadow writes and their exec-id-specific watermark lookup.
+        Recovery books the native execution identifier when present and falls back
+        to the native trade identifier. Use the same order on the live path even
+        when the publication already carries an identifier. Keep the original
+        publication for the checkpoint's watermark lookup.
 
         Args:
             fill: Original published fill, whose trade_id carries the venue exec id.
             engine: Engine owning the fill's exact shard and wallet scope.
+            venue_event: Scoped observation to enrich for dedupe and shadow writes.
 
         Returns:
             An engine-only copy with a proven native alias, or the original fill.
         """
-        if fill.trade_id or not isinstance(self.repository, SQLAlchemyRepository):
+        if fill.trade_id and engine.mode != ExecutionModeEnum.LIVE:
             return fill
-        event = self._live_fill_event(fill, engine)
         native_alias = await self._resolve_live_fill_aliases(
-            event, park_if_missing=engine.order_resolution is not None
+            venue_event, park_if_missing=not fill.trade_id and engine.order_resolution is not None
         )
-        if native_alias:
+        if native_alias and native_alias != fill.trade_id:
             return fill.model_copy(update={"trade_id": native_alias})
         return fill
 

@@ -512,7 +512,7 @@ async def test_durable_dedupe_drops_fill_booked_before_restart(
     coord.engines["k"] = live
     monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
     monkeypatch.setattr(
-        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e: f)
+        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
     )
     await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
     assert live.position_qty == 0.0
@@ -533,7 +533,7 @@ async def test_new_fill_is_booked_with_its_checkpoint(
     guard_of(coord).track(guard_row("cid-1"))
     monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
     monkeypatch.setattr(
-        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e: f)
+        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
     )
     monkeypatch.setattr(coord, "_resolve_contract_fill_units", AsyncMock())
 
@@ -566,11 +566,12 @@ async def test_pending_and_failed_dedupe_reads(
     row = coord._booked_fill_row(live, fill())
     assert row is not None
     coord._unbooked_fills[row["shard_key"]] = [row]
-    assert await coord._fill_durably_booked(guard_of(coord), row) is True
+    aliases = {row["exec_key"]}
+    assert await coord._fill_durably_booked(guard_of(coord), row, aliases) is True
     coord._unbooked_fills.clear()
     monkeypatch.setattr(guard_of(coord), "booked_exec_keys", AsyncMock(side_effect=OSError("down")))
     with pytest.raises(OSError):
-        await coord._fill_durably_booked(guard_of(coord), row)
+        await coord._fill_durably_booked(guard_of(coord), row, aliases)
     assert coord._recovery_certification_failed is True
     coord.order_resolution = None
     assert coord._booked_fill_row(live, fill()) is None
@@ -786,7 +787,7 @@ def _wire_fill_path(
     coord.engines["k"] = live
     monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
     monkeypatch.setattr(
-        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e: f)
+        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
     )
     monkeypatch.setattr(coord, "_resolve_contract_fill_units", AsyncMock())
 
@@ -1073,7 +1074,7 @@ async def test_live_fill_uses_proven_native_alias_before_parking(
     monkeypatch.setattr(
         repository, "get_fill_venue_events_for_order_identity", AsyncMock(return_value=[witness])
     )
-    resolved = await coord._engine_fill_with_durable_alias(unidentified, live)
+    resolved = await coord._engine_fill_with_durable_alias(unidentified, live, event)
     assert resolved.trade_id == "native-1"
     assert guard_of(coord).unresolved_orders() == []
     with pytest.raises(ValueError, match="no durable fill witness"):
