@@ -65,6 +65,42 @@ and pre-commit hooks. The Python refresh also reinstalls the current project
 so its installed dependency metadata matches the updated manifest and lock file.
 `make update` additionally refreshes Docker build-tool pins.
 
+Every refresh step adopts only releases at least two days old. Dependabot uses
+the same window (`cooldown.default-days: 2`), and so does the frontend's pnpm
+(`minimumReleaseAge: 2880` minutes). `scripts/release_age.py` holds the shared
+value, and each tool applies it as follows:
+
+- Poetry resolves with `POETRY_SOLVER_MIN_RELEASE_AGE=2`, and a missing
+    `poetry.lock` is created the same way.
+- The Poetry tool is upgraded with `pip install --uploaded-prior-to P2D`.
+- npm-check-updates itself is the newest release at least two days old, runs
+    with `--cooldown 2`, and the MCP's `npm install` runs
+    with `--before=<cutoff>`, so transitive packages obey the window too.
+- The frontend's `packageManager` pnpm pin and the global corepack take the
+    newest stable version published at least two days ago, including when
+    corepack is first installed.
+- A GitHub Action moves only to a release published at least two days ago. A
+    major-only pin (`@v6`) moves to a newer major only when that major's newest
+    release is old enough and the floating tag points at that release's commit.
+    A SHA pin moves only when its comment names its exact version (`# v6.0.2`),
+    and an exact pin only ever moves to a higher version-shaped tag.
+
+When the newest release is still too young, the newest eligible release is
+taken instead, so a dependency is never frozen. A package whose locked version
+is itself younger than two days, for example one taken in by an owner waiver
+or a security update, stays exactly where it is: a Python lock that would move
+it, or change the groups or markers its row applies to, is rejected. A pin is never moved backwards.
+
+If a raised Python constraint cannot be locked, for example a new major that
+another package caps, the lock is refreshed again with the original
+constraints, so updates within them still land. Only when that fails too does
+`make py-refresh` exit 1, with both files restored.
+
+A second refresh in a row changes nothing. Run `make py-refresh` twice: after
+the second run, `git status --porcelain` shows no change beyond the first
+run's. To take a younger release on purpose, bump that one package by hand and
+record the waiver in the pull request.
+
 On native Windows, Make runs Python commands in UTF-8 mode. Frontend formatting
 preserves each file's existing line endings (`endOfLine: auto`), allowing Windows,
 Linux, and macOS checkouts to use their local Git line-ending settings.
