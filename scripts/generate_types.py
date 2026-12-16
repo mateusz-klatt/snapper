@@ -3414,7 +3414,7 @@ def generate_bridge_wire_contract(output_path: Path, allowed_root: Path) -> str:
         allowed_root,
         must_exist=False,
     )
-    safe_output_path.write_text(content, encoding="utf-8")
+    safe_output_path.write_text(content, encoding="utf-8", newline="\n")
     print(f"Generated {safe_output_path}")
     print(f"  - {len(_bridge_allowlist())} bridge interfaces")
     return content
