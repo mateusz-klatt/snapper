@@ -1425,3 +1425,285 @@ async def test_handle_process_completion_with_run_public_id_uses_exact_run_id() 
         "run-native-1", ProcessRunStatusEnum.SUCCEEDED, result=None, error=None
     )
     assert "native_job" not in factory.active_runs
+
+
+def _make_fast_fail_one_shot_config(
+    class_path: str = "tests.dummy.FastFailOneShot",
+) -> ProcessConfigModel:
+    """Return a standard ONE_SHOT config for fast-failing async startup tests."""
+    return ProcessConfigModel(
+        name="kraken_symbol_updater",
+        enabled=True,
+        mode=ProcessModeEnum.THREAD,
+        class_path=class_path,
+        method="start",
+        parameters={},
+        note=None,
+        lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+        role=ProcessRoleEnum.TASK,
+        tags=("maintenance",),
+        parameters_schema=None,
+    )
+
+
+async def _wait_for_second_finalizer(
+    factory: ProcessLauncherService,
+    public_id: str,
+) -> None:
+    """Wait until a second finalizer is queued behind the active per-run lock."""
+    for _ in range(100):
+        if factory._run_finalization_waiters.get(public_id, 0) >= 2:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"Second finalizer never queued for {public_id}")
+
+
+def _install_transient_first_write_hook(
+    factory: ProcessLauncherService,
+    *,
+    on_first_entry: asyncio.Event | None = None,
+) -> list[int]:
+    """Fail the first update_run_record call once a second finalizer queues on the run lock."""
+    attempts = [0]
+    real_update = factory._run_recorder.update_run_record
+
+    async def _flaky_update(public_id: str, status: ProcessRunStatusEnum, **kwargs: Any) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            if on_first_entry is not None:
+                on_first_entry.set()
+            await _wait_for_second_finalizer(factory, public_id)
+            raise RuntimeError("transient db error")
+        return await real_update(public_id, status, **kwargs)
+
+    cast(Any, factory._run_recorder).update_run_record = _flaky_update
+    return attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_writer", ["completion-first", "start-failure-first"])
+async def test_transient_first_write_failure_recovers_via_waiting_finalizer(
+    tmp_path: Path,
+    first_writer: str,
+) -> None:
+    """Recover exact-run persistence when the first finalizer fails before commit while another waits.
+
+    Given: A real ProcessLauncherService and ProcessRunRecorder launching a fast-failing
+        async ONE_SHOT process where the first terminal writer fails transiently before
+        commit while the overlapping finalizer is queued on the per-run lock,
+    When: Both handlers unwind and the database recovers for the waiting finalizer,
+    Then: Exactly one terminal FAILED revision, one FAILED event, and one restart
+        decision are recorded, and no finalization lock entries leak.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path / f'transient_{first_writer}.db'}"
+    repository = get_repository(db_url)
+    assert isinstance(repository, SQLAlchemyRepository)
+    await repository.create_all()
+    try:
+        factory = ProcessLauncherService(settings=cast(AppSettings, _StubSettings(db_url=db_url)))
+        factory.import_class = lambda path, name=None, template=None: _FastFailingAsyncProcess
+        run_events: list[ProcessRunStatusEnum] = []
+        restart_decisions: list[tuple[str, ProcessRunStatusEnum]] = []
+        real_restart = factory._maybe_schedule_restart
+        real_completion = factory._handle_task_completion
+        allow_completion = asyncio.Event()
+
+        async def _capture_event(**kwargs: Any) -> None:
+            run_events.append(kwargs["status"])
+
+        async def _spy_restart(name: str, status: ProcessRunStatusEnum, **kwargs: Any) -> None:
+            restart_decisions.append((name, status))
+            await real_restart(name, status, **kwargs)
+
+        async def _delayed_completion(*args: Any, **kwargs: Any) -> None:
+            await allow_completion.wait()
+            await real_completion(*args, **kwargs)
+
+        cast(Any, factory)._emit_run_event = _capture_event
+        cast(Any, factory)._maybe_schedule_restart = _spy_restart
+        attempts = _install_transient_first_write_hook(factory, on_first_entry=allow_completion)
+        if first_writer == "start-failure-first":
+            cast(Any, factory)._handle_task_completion = _delayed_completion
+
+        config = _make_fast_fail_one_shot_config()
+        factory._arm_desired_running(config.name)
+        expected_error = "no VPN route" if first_writer == "completion-first" else "transient db"
+        with pytest.raises(RuntimeError, match=expected_error):
+            await factory.start_process(config)
+        await asyncio.sleep(0.05)
+
+        async with repository.session() as session:
+            db_rows = (
+                await session.scalars(
+                    select(ProcessRun)
+                    .where(ProcessRun.process_name == config.name)
+                    .order_by(ProcessRun.id)
+                )
+            ).all()
+        assert attempts == [2]
+        assert run_events.count(ProcessRunStatusEnum.FAILED) == 1
+        assert restart_decisions == [("kraken_symbol_updater", ProcessRunStatusEnum.FAILED)]
+        assert config.name not in factory.active_runs
+        assert not factory._run_finalization_locks
+        assert not factory._run_finalization_waiters
+        assert [(row.status, row.known_to == KNOWN_TO_MAX) for row in db_rows] == [
+            (ProcessRunStatusEnum.RUNNING.value, False),
+            (ProcessRunStatusEnum.FAILED.value, True),
+        ]
+    finally:
+        await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_transient_first_write_retry_leaves_newer_superseding_run_untouched(
+    tmp_path: Path,
+) -> None:
+    """Keep superseding run tracking untouched when an older run recovers after a failed write.
+
+    Given: Run-1 whose first finalizer fails transiently while a second finalizer for run-1
+        waits on the per-run lock and a newer generation (run-2) has already taken ownership
+        of the process name,
+    When: The first write raises and the waiting finalizer retries run-1,
+    Then: Run-1 closes once with one FAILED event while run-2 tracking stays intact.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'transient_superseded.db'}"
+    repository = get_repository(db_url)
+    assert isinstance(repository, SQLAlchemyRepository)
+    await repository.create_all()
+    live_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(60))
+    await asyncio.sleep(0)
+    try:
+        factory = ProcessLauncherService(settings=cast(AppSettings, _StubSettings(db_url=db_url)))
+        config = _make_fast_fail_one_shot_config()
+        run_one = await factory._run_recorder.create_run_record(
+            config, {"mode": "thread", "parameters": {}}
+        )
+        live_instance = _LongRunningProcess()
+        started_at_two = datetime(2026, 12, 16, 18, 50, tzinfo=UTC)
+        factory._launch_generation[config.name] = 2
+        factory.active_runs[config.name] = "run-2"
+        factory.active_run_started_at[config.name] = started_at_two
+        factory.process_tasks[config.name] = cast(asyncio.Task[object], live_task)
+        factory.started_processes[config.name] = live_instance
+        factory.process_lifecycles[config.name] = ProcessLifecycleEnum.LONG_RUNNING
+        factory.process_roles[config.name] = ProcessRoleEnum.CORE
+
+        run_events: list[tuple[str, ProcessRunStatusEnum]] = []
+
+        async def _capture_event(**kwargs: Any) -> None:
+            run_events.append((kwargs["run_id"], kwargs["status"]))
+
+        cast(Any, factory)._emit_run_event = _capture_event
+        attempts = _install_transient_first_write_hook(factory)
+
+        first_task = asyncio.create_task(
+            factory._finalize_run_record(
+                _RunFinalization(
+                    name=config.name,
+                    public_id=run_one,
+                    status=ProcessRunStatusEnum.FAILED,
+                    error="first boom",
+                )
+            )
+        )
+        second_task = asyncio.create_task(
+            factory._handle_start_failure(
+                config.name,
+                run_one,
+                RuntimeError("retry boom"),
+                launch_generation=1,
+            )
+        )
+        with pytest.raises(RuntimeError, match="transient db error"):
+            await first_task
+        await second_task
+
+        assert attempts == [2]
+        assert run_events == [(run_one, ProcessRunStatusEnum.FAILED)]
+        assert factory.active_runs[config.name] == "run-2"
+        assert factory.active_run_started_at[config.name] == started_at_two
+        assert factory.process_tasks[config.name] is live_task
+        assert factory.started_processes[config.name] is live_instance
+        assert factory.process_lifecycles[config.name] is ProcessLifecycleEnum.LONG_RUNNING
+        assert factory.process_roles[config.name] is ProcessRoleEnum.CORE
+        assert not factory._run_finalization_locks
+        assert not factory._run_finalization_waiters
+    finally:
+        live_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await live_task
+        await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_start_process_retries_finalization_in_finally_when_start_failure_write_fails(
+    tmp_path: Path,
+) -> None:
+    """Retry exact-run persistence in start_process finally if _handle_start_failure fails pre-commit.
+
+    Given: A launch that fails before spawning any task whose first update_run_record call
+        inside _handle_start_failure raises transiently before commit,
+    When: start_process unwinds through finally without having set failure_handled,
+    Then: _cleanup_cancelled_start retries with the original failure message, writes one
+        FAILED revision and one FAILED event, and does not strand the run as RUNNING.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'finally_retry.db'}"
+    repository = get_repository(db_url)
+    assert isinstance(repository, SQLAlchemyRepository)
+    await repository.create_all()
+    try:
+        factory = ProcessLauncherService(settings=cast(AppSettings, _StubSettings(db_url=db_url)))
+
+        def _broken_import(_path: str, _name: str | None = None, _tpl: str | None = None) -> type:
+            raise RuntimeError("import boom")
+
+        factory.import_class = _broken_import
+        run_events: list[ProcessRunStatusEnum] = []
+        real_update = factory._run_recorder.update_run_record
+        attempts = 0
+
+        async def _capture_event(**kwargs: Any) -> None:
+            run_events.append(kwargs["status"])
+
+        async def _fail_once(public_id: str, status: ProcessRunStatusEnum, **kwargs: Any) -> bool:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient db blip")
+            return await real_update(public_id, status, **kwargs)
+
+        cast(Any, factory)._emit_run_event = _capture_event
+        cast(Any, factory._run_recorder).update_run_record = _fail_once
+        config = ProcessConfigModel(
+            name="kraken_symbol_updater",
+            enabled=True,
+            mode=ProcessModeEnum.THREAD,
+            class_path="tests.dummy.BrokenImport",
+            method="start",
+            parameters={},
+            note=None,
+            lifecycle=ProcessLifecycleEnum.ONE_SHOT,
+            role=ProcessRoleEnum.TASK,
+            tags=("maintenance",),
+            parameters_schema=None,
+        )
+        with pytest.raises(RuntimeError, match="transient db blip"):
+            await factory.start_process(config)
+
+        async with repository.session() as session:
+            db_rows = (
+                await session.scalars(
+                    select(ProcessRun)
+                    .where(ProcessRun.process_name == config.name)
+                    .order_by(ProcessRun.id)
+                )
+            ).all()
+        assert attempts == 2
+        assert run_events.count(ProcessRunStatusEnum.FAILED) == 1
+        assert config.name not in factory.active_runs
+        assert [(row.status, row.error, row.known_to == KNOWN_TO_MAX) for row in db_rows] == [
+            (ProcessRunStatusEnum.RUNNING.value, None, False),
+            (ProcessRunStatusEnum.FAILED.value, "import boom", True),
+        ]
+    finally:
+        await repository.engine.dispose()
