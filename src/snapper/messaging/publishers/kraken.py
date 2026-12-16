@@ -87,6 +87,7 @@ from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
@@ -1306,6 +1307,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             ]
         )
 
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Protect the windows of strategy symbols and of the catchup's priority symbols.
+
+        Reads only the cached strategy roster, so a full queue never waits on
+        or triggers a lookup.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            True for a symbol a running strategy reads or a catchup priority symbol.
+        """
+        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
+
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
         if self.settings.spot_candle_source != "trade_built":
@@ -1360,7 +1375,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN
             )
             prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
-            self._strategy_symbols = _KrakenStrategySymbols(symbols, prefixes)
+            refreshed = _KrakenStrategySymbols(symbols, prefixes)
+            if refreshed != self._strategy_symbols:
+                self._strategy_symbols = refreshed
+                self._reclassify_candle_repair_protection()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
@@ -1598,6 +1616,34 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             await super().start()
         finally:
             _CURRENT_PUBLISHER.reset(token)
+
+    def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
+        """Return True when a reconnect replay must re-send this subscription first.
+
+        The streams of the catchup's priority symbols and of the symbols that
+        running strategies read exactly go first, so their bars resume within
+        seconds of a reconnect instead of after the whole paced replay. A broad
+        topic prefix would match every symbol and order nothing, so prefixes do
+        not count.
+
+        Args:
+            subscription: One cached SDK subscription, with a ``symbol`` list.
+
+        Returns:
+            True when any of its wire symbols maps to a protected native symbol.
+        """
+        symbols = subscription.get("symbol")
+        if not isinstance(symbols, list):
+            return False
+        exact = self._strategy_symbols.symbols
+        for wire in symbols:
+            try:
+                native = kraken_websocket_to_native(str(wire))
+            except ValueError:
+                continue
+            if native in CatchupPolicy.priority_symbols or native in exact:
+                return True
+        return False
 
     def _on_sdk_reconnect_wait(self) -> None:
         """Fence candle completion as soon as the SDK starts waiting to reconnect."""

@@ -1,0 +1,464 @@
+"""Resumable cancel sweep of the live halt latch, and the stop that runs it.
+
+The latch commits first and alone. The sweep then runs in its own
+transaction, finds every working live order from before the stop, and inserts
+one idempotent cancel command per order. A sweep that fails leaves the latch
+set, and the next one continues from the durable rows.
+
+:class:`LiveHaltSweeper` repeats the sweep in the trader for as long as the
+latch is set. That covers an order that was still in flight, a command the
+reconciler revived, a cancel the venue refused, and a stop written by a
+process that never swept. It never flattens a position.
+"""
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from functools import partial
+from typing import Final
+from typing import Literal
+from uuid import uuid7
+
+from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.trade.cancel_target import CancelHydrationStamp
+from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
+from snapper.application.trade.live_halt import HaltWrite
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltState
+from snapper.application.trade.live_halt import LiveHaltStateError
+from snapper.application.trade.live_halt import audit_live_halt
+from snapper.application.trade.live_halt import commit_live_halt_write
+from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt import read_live_halt
+from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import read_halt_protection
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import live_halt_cancel_attempt
+from snapper.core.live_halt_risk import live_halt_cancel_key
+from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.live_halt_store import latch_cancel_commands
+from snapper.data.live_halt_store import working_live_orders
+from snapper.data.models import TradeCommand
+from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+SWEEP_INTERVAL_SECONDS: Final[float] = 5.0
+"""Seconds between background sweeps while the trader runs."""
+
+BACKGROUND_RETRY_DELAY: Final[timedelta] = timedelta(seconds=30)
+"""Pause before the background sweep retries a refused cancel.
+
+An explicit stop retries at once.
+"""
+
+_SWEEPER: Final[LiveHaltActor] = LiveHaltActor("system", "live halt sweeper", "system")
+
+CancelOutcome = Literal["requested", "pending", "failed", "unrequested"]
+"""Per-order sweep state.
+
+``requested``: this sweep inserted a cancel command. ``pending``: a cancel for
+this episode is in flight or its outcome is not known yet. ``failed``: the last
+cancel ended while the order still works, so a retry is due. ``unrequested``:
+no cancel exists yet, because no sweep has reached the order.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveHaltCancelResult:
+    """Sweep state of one working live order.
+
+    Attributes:
+        target_command_public_id: Order command being cancelled.
+        client_order_id: Venue client id of that order.
+        exchange: Venue of that order.
+        instrument: Native venue symbol of that order.
+        target_status: Durable status of that order.
+        cancel_command_public_id: Latest cancel command for it in this episode.
+        cancel_status: Durable status of that cancel command.
+        cancel_error: Last error recorded for that cancel.
+        attempt: Attempt number of that cancel command, or zero.
+        outcome: Sweep state of the order.
+    """
+
+    target_command_public_id: str
+    client_order_id: str
+    exchange: str
+    instrument: str
+    target_status: str
+    cancel_command_public_id: str | None
+    cancel_status: str | None
+    cancel_error: str | None
+    attempt: int
+    outcome: CancelOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class LiveHaltSweepReport:
+    """Result of a stop, sweep or status read.
+
+    Attributes:
+        state: Latch state after the operation.
+        already_latched: Whether the latch was already set before this call.
+        results: One entry per working live order the sweep must cancel.
+        sweep_error: Failure class of a sweep that did not finish, if any.
+            The latch is committed regardless, and the sweep repeats.
+        protection: Confirmed protective cancels and projected open positions.
+    """
+
+    state: LiveHaltState
+    already_latched: bool
+    results: tuple[LiveHaltCancelResult, ...]
+    sweep_error: str | None = None
+    protection: HaltProtection = HaltProtection()
+
+    @property
+    def failed(self) -> tuple[LiveHaltCancelResult, ...]:
+        """Return the orders whose cancel was refused or never written.
+
+        A cancel that is still in flight is not a failure.
+
+        Returns:
+            Results that need another sweep.
+        """
+        return tuple(r for r in self.results if r.outcome in ("failed", "unrequested"))
+
+
+async def stop_live_trading(
+    repository: Repository, reason: str, actor: LiveHaltActor
+) -> LiveHaltSweepReport:
+    """Commit the latch and its audit, then sweep working live orders.
+
+    Owns every session it uses. The latch is committed before the sweep
+    starts, so a sweep failure is reported and never undoes the stop.
+
+    Args:
+        repository: Repository for the configured database.
+        reason: Why live trading stops, at most 256 characters.
+        actor: Who stops it.
+
+    Returns:
+        The committed latch state and the sweep result of every working order.
+    """
+    latch = await commit_live_halt_write(
+        repository, partial(latch_live_halt, reason=reason, actor=actor)
+    )
+    try:
+        report = await sweep_live_halt(repository, actor)
+    except Exception as exc:
+        logger.critical("Live halt sweep failed; the latch stays set: {}", type(exc).__name__)
+        return LiveHaltSweepReport(
+            state=latch.state,
+            already_latched=latch.already_latched,
+            results=(),
+            sweep_error=type(exc).__name__,
+        )
+    return replace(report, already_latched=latch.already_latched)
+
+
+async def sweep_live_halt(
+    repository: Repository, actor: LiveHaltActor, *, retry_after: timedelta = timedelta(0)
+) -> LiveHaltSweepReport:
+    """Insert the missing cancels of the current latch episode and commit them.
+
+    Safe to repeat and to run from several processes: the writer lock
+    serializes sweeps, and an order with a cancel in flight is left alone.
+
+    Args:
+        repository: Repository for the configured database.
+        actor: Who runs the sweep.
+        retry_after: Minimum age of a refused cancel before it is retried.
+
+    Returns:
+        The latch state and one result per working order. Results are empty
+        when the latch is not set.
+    """
+    async with repository.session() as session:
+        await reserve_live_halt_write(session)
+        state = await read_live_halt(session)
+        if not state.latched:
+            return LiveHaltSweepReport(state=state, already_latched=False, results=())
+        write = HaltWrite(actor, datetime.now(UTC), SequenceTracker())
+        episode_id, latched_at = _episode(state)
+        sweep = _Sweep(session, episode_id, write, retry_after)
+        results = [await sweep.cancel(order) for order in await _episode_orders(session, state)]
+        if any(r.outcome in ("requested", "unrequested") for r in results):
+            audit_live_halt(session, "live-halt-sweep", _sweep_document(state, results), write)
+        await session.commit()
+        protection = await read_halt_protection(session, episode_id, latched_at)
+        return LiveHaltSweepReport(
+            state=state, already_latched=True, results=tuple(results), protection=protection
+        )
+
+
+async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
+    """Read the latch and the sweep state of every order the stop must cancel.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        The current state. Results are empty when the latch is not set.
+    """
+    state = await read_live_halt(session)
+    if not state.latched:
+        return LiveHaltSweepReport(state=state, already_latched=False, results=())
+    results = tuple(order.result() for order in await _episode_orders(session, state))
+    protection = await read_halt_protection(session, *_episode(state))
+    return LiveHaltSweepReport(
+        state=state, already_latched=True, results=results, protection=protection
+    )
+
+
+def _episode(state: LiveHaltState) -> tuple[str, datetime]:
+    """Return the identity and start of the latched episode."""
+    if state.episode_id is None or state.latched_at is None:
+        raise LiveHaltStateError("Latched version lacks its episode identity")
+    return state.episode_id, state.latched_at
+
+
+@dataclass(frozen=True, slots=True)
+class _EpisodeOrder:
+    """One working pre-stop order and its latest cancel in this episode."""
+
+    target: TradeCommand
+    cancel: TradeCommand | None
+
+    @property
+    def attempt(self) -> int:
+        """Return the attempt number of the latest cancel, or zero."""
+        key = None if self.cancel is None else self.cancel.idempotency_key
+        return live_halt_cancel_attempt(key) or 0
+
+    def result(
+        self, outcome: CancelOutcome | None = None, error: str | None = None
+    ) -> LiveHaltCancelResult:
+        """Project the order and its latest cancel.
+
+        Args:
+            outcome: Outcome of this operation, or None to classify the cancel.
+            error: Failure of this operation, or None to use the cancel's own.
+        """
+        cancel = self.cancel
+        if outcome is None:
+            if cancel is None:
+                outcome = "unrequested"
+            else:
+                outcome = "failed" if cancel.status in TERMINAL_COMMAND_STATUSES else "pending"
+        return LiveHaltCancelResult(
+            target_command_public_id=self.target.public_id,
+            client_order_id=self.target.client_order_id,
+            exchange=self.target.exchange,
+            instrument=self.target.instrument,
+            target_status=self.target.status,
+            cancel_command_public_id=None if cancel is None else cancel.public_id,
+            cancel_status=None if cancel is None else cancel.status,
+            cancel_error=error or (None if cancel is None else cancel.last_error),
+            attempt=self.attempt,
+            outcome=outcome,
+        )
+
+
+async def _episode_orders(session: AsyncSession, state: LiveHaltState) -> list[_EpisodeOrder]:
+    """Pair every working pre-stop order with its latest cancel in this episode."""
+    episode_id, _ = _episode(state)
+    targets = await working_live_orders(session, episode_id)
+    latest: dict[str | None, _EpisodeOrder] = {}
+    by_target = {target.public_id: target for target in targets}
+    for cancel in await latch_cancel_commands(session, episode_id):
+        target = by_target.get(cancel.supersedes_command_id or "")
+        if target is None:
+            continue
+        candidate = _EpisodeOrder(target, cancel)
+        known = latest.get(target.public_id)
+        if known is None or candidate.attempt > known.attempt:
+            latest[target.public_id] = candidate
+    return [latest.get(t.public_id) or _EpisodeOrder(t, None) for t in targets]
+
+
+@dataclass(frozen=True, slots=True)
+class _Sweep:
+    """One sweep transaction over the orders of a latched episode."""
+
+    session: AsyncSession
+    episode_id: str
+    write: HaltWrite
+    retry_after: timedelta
+
+    async def cancel(self, order: _EpisodeOrder) -> LiveHaltCancelResult:
+        """Insert the next cancel attempt for one order unless one is in flight.
+
+        Each insert has its own savepoint, so one refused row never discards
+        the cancels of the other orders.
+
+        Args:
+            order: Working order and its latest cancel.
+
+        Returns:
+            The order's state after this sweep.
+        """
+        previous = order.cancel
+        if previous is not None and (
+            previous.status not in TERMINAL_COMMAND_STATUSES
+            or self.write.now - previous.timestamp < self.retry_after
+        ):
+            return order.result()
+        command = self._command(order.target, order.attempt + 1)
+        try:
+            async with self.session.begin_nested():
+                self.session.add(command)
+        except Exception as exc:
+            logger.critical(
+                "Live halt could not request a cancel for {}: {}",
+                order.target.client_order_id,
+                type(exc).__name__,
+            )
+            return order.result("unrequested", type(exc).__name__)
+        return _EpisodeOrder(order.target, command).result("requested")
+
+    def _command(self, target: TradeCommand, attempt: int) -> TradeCommand:
+        """Build the venue cancel for one working order.
+
+        The cancel targets the original client id and carries the venue id
+        when it is known. Otherwise it waits in ``awaiting_target`` until the
+        venue id is. It is a system action, so it carries no user and no caps.
+        """
+        tracker = self.write.tracker
+        return TradeCommand(
+            public_id=str(uuid7()),
+            command_type="cancel",
+            shard_key=target.shard_key,
+            exchange=target.exchange,
+            instrument=target.instrument,
+            mode=target.mode,
+            strategy_id=target.strategy_id,
+            client_order_id=target.client_order_id,
+            venue_client_id=target.venue_client_id,
+            side=target.side,
+            order_type=target.order_type,
+            quantity=target.quantity,
+            price=None,
+            reduce_only=False,
+            status=(
+                TradeCommandStatusEnum.CREATED.value
+                if target.exchange_order_id
+                else TradeCommandStatusEnum.AWAITING_TARGET.value
+            ),
+            created_at=self.write.now,
+            correlation_id=self.episode_id,
+            session_id=tracker.session_id,
+            sequence_id=tracker.next_sequence("live_halt.cancel"),
+            timestamp=self.write.now,
+            idempotency_key=live_halt_cancel_key(self.episode_id, target.public_id, attempt),
+            supersedes_command_id=target.public_id,
+            exchange_order_id=target.exchange_order_id,
+            wallet_public_id=target.wallet_public_id,
+            operator_public_id=target.operator_public_id,
+            user_public_id=None,
+            source_surface="system",
+        )
+
+
+def _sweep_document(state: LiveHaltState, results: Sequence[LiveHaltCancelResult]) -> JsonObject:
+    """Encode the orders this sweep acted on for the audit row."""
+    acted = [r for r in results if r.outcome in ("requested", "unrequested")]
+    cancels: list[JsonValue] = [
+        {
+            "target_command_public_id": r.target_command_public_id,
+            "client_order_id": r.client_order_id,
+            "exchange": r.exchange,
+            "cancel_command_public_id": r.cancel_command_public_id,
+            "cancel_error": r.cancel_error,
+            "attempt": r.attempt,
+            "outcome": r.outcome,
+        }
+        for r in acted
+    ]
+    failures = sum(r.outcome == "unrequested" for r in acted)
+    return {
+        "episode_id": state.episode_id,
+        "error": f"{failures} cancels could not be written" if failures else None,
+        "cancels": cancels,
+    }
+
+
+class LiveHaltSweeper:
+    """Background sweep that runs in the trader for as long as the latch is set."""
+
+    def __init__(
+        self, repository: SQLAlchemyRepository, interval_seconds: float = SWEEP_INTERVAL_SECONDS
+    ) -> None:
+        """Bind the sweeper to its repository.
+
+        Args:
+            repository: Repository for the configured database.
+            interval_seconds: Seconds between cycles.
+        """
+        self._repository = repository
+        self._interval = interval_seconds
+        self._tracker = SequenceTracker()
+
+    async def run(self) -> None:
+        """Sweep every interval until cancelled. A failed cycle is retried."""
+        while True:
+            try:
+                await self.run_once()
+            except Exception as exc:
+                logger.error("Live halt sweep cycle failed, will retry: {}", type(exc).__name__)
+            await asyncio.sleep(self._interval)
+
+    async def run_once(self) -> None:
+        """Request missing cancels, then advance the episode's held ones.
+
+        Held cancels are advanced after a reset too, so a cancel that still
+        waited for its venue id is not stranded.
+        """
+        async with self._repository.session() as session:
+            report = await live_halt_status(session)
+        if report.failed:
+            await sweep_live_halt(self._repository, _SWEEPER, retry_after=BACKGROUND_RETRY_DELAY)
+        if report.state.episode_id is not None:
+            await self._advance_held_cancels(report.state.episode_id)
+
+    async def _advance_held_cancels(self, episode_id: str) -> None:
+        """Dispatch held cancels whose venue id is known and end the moot ones."""
+        async with self._repository.session() as session:
+            held = [
+                SQLAlchemyRepository._trade_command_to_row(cancel)
+                for cancel in await latch_cancel_commands(session, episode_id)
+                if cancel.status == TradeCommandStatusEnum.AWAITING_TARGET
+            ]
+        for cancel in held:
+            stamp = CancelHydrationStamp(
+                bus_time=datetime.now(UTC),
+                session_id=self._tracker.session_id,
+                sequence_id=self._tracker.next_sequence("live_halt.hydrate"),
+            )
+            outcome = await resolve_and_hydrate_awaiting_target_cancel(
+                self._repository, cancel, stamp
+            )
+            target_id = cancel["supersedes_command_id"]
+            if outcome != "unresolved" or target_id is None:
+                continue
+            target_status = await self._repository.get_current_trade_command_status(target_id)
+            if target_status not in TERMINAL_COMMAND_STATUSES:
+                continue
+            await self._repository.advance_trade_command_lifecycle(
+                cancel["public_id"],
+                TradeCommandStatusEnum.AWAITING_TARGET,
+                TradeCommandStatusEnum.CANCELLED,
+                stamp.bus_time,
+                stamp.session_id,
+                stamp.sequence_id,
+                terminal_at=stamp.bus_time,
+                last_error="target order ended without a venue order id",
+            )

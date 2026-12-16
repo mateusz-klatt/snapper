@@ -1,4 +1,4 @@
-"""Page administrators about filled live wallet orders that do not close.
+"""Page wallet owners and halt resetters about live wallet fills that do not close.
 
 One pair of agreeing account snapshots closes one filled order. An order that
 waits much longer keeps its capacity and may need ``live-wallet-release``. The
@@ -6,18 +6,23 @@ page starts from the durable terminal report, so a restart cannot lose it, and
 each user receives it once per order.
 """
 
+from datetime import UTC
 from datetime import datetime
 from typing import Literal
 
 from snapper.api.schemas.base import StrictDataSchema
+from snapper.application.notify.portfolio_drift_paging import (
+    resolve_portfolio_drift_recipient_operators,
+)
+from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import STALLED_FILL_AFTER
+from snapper.data.live_wallet_fills import StalledWalletFill
 from snapper.data.live_wallet_fills import stalled_wallet_fills
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.messaging.schemas.data import AlertType
 
-_PERMISSION_FOR_FAN_OUT = "read:system_status"
 LIVE_WALLET_SAFETY_TOPIC = "bus.live_wallet_safety"
 LIVE_WALLET_PAGE_PREFIX = "live_wallet_"
 
@@ -34,14 +39,14 @@ class LiveWalletSafetyPage(StrictDataSchema[Literal["live_wallet_safety"]]):
 async def build_wallet_safety_alert_rows(
     repo: Repository, notice: LiveWalletSafetyPage
 ) -> list[AlertEventInsertRow]:
-    """Page system-status recipients through the usual safety-critical fanout.
+    """Page current wallet owners and halt resetters through safety-critical fanout.
 
     Args:
         repo: Repository that resolves recipients by permission.
         notice: Safety evidence from the running Kraken executor.
 
     Returns:
-        One candidate alert per operator with system-status permission.
+        One candidate alert per authorized recipient.
     """
     wallet = notice.wallet_public_id
     client_id = notice.client_order_id
@@ -59,6 +64,10 @@ async def build_wallet_safety_alert_rows(
         dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}order_id.{client_id}"
         alert_type = "order_unknown"
         payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
+    resetters = set(await repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
+    owners = await resolve_portfolio_drift_recipient_operators(
+        repo=repo, wallet_public_id=wallet, now=datetime.now(UTC)
+    )
     return [
         AlertEventInsertRow(
             user_public_id=user_id,
@@ -71,7 +80,7 @@ async def build_wallet_safety_alert_rows(
             dedup_key=dedup_key,
             source_topic=LIVE_WALLET_SAFETY_TOPIC,
         )
-        for user_id in await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
+        for user_id in sorted(resetters | set(owners))
     ]
 
 
@@ -85,40 +94,50 @@ async def build_stalled_fill_alert_rows(
         now: Entry-boundary timestamp of the scan.
 
     Returns:
-        One candidate per administrator and stalled order. The sidecar claims each identity.
+        One candidate per recipient and stalled order. The sidecar claims each identity.
     """
     async with repo.session() as session:
         stalled = await stalled_wallet_fills(session, now - STALLED_FILL_AFTER)
     if not stalled:
         return []
-    recipients = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
-    rows: list[AlertEventInsertRow] = []
-    for fill in stalled:
-        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}fill.{fill.client_id}"
-        for user_id in recipients:
-            rows.append(
-                AlertEventInsertRow(
-                    user_public_id=user_id,
-                    operator_public_id=None,
-                    wallet_public_id=None,
-                    alert_type="order_unknown",
-                    priority="high",
-                    is_safety_critical=True,
-                    title="Live wallet order not settled",
-                    body=(
-                        f"Kraken reported {fill.instrument} order {fill.client_id} as filled"
-                        " more than 10 minutes ago. It still uses live wallet capacity."
-                    ),
-                    payload={
-                        "deep_link_path": f"/orders/{fill.client_id}",
-                        "client_order_id": fill.client_id,
-                        "live_wallet_public_id": fill.wallet_id,
-                        "reported_at": fill.reported_at.isoformat(),
-                        "body_suppressed": False,
-                    },
-                    dedup_key=dedup_key,
-                    thread_key=f"snapper.order.{fill.client_id}",
-                    source_topic=None,
-                )
+    resetters = set(await repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
+    owners = {
+        wallet: set(
+            await resolve_portfolio_drift_recipient_operators(
+                repo=repo, wallet_public_id=wallet, now=now
             )
-    return rows
+        )
+        for wallet in sorted({fill.wallet_id for fill in stalled})
+    }
+    return [
+        _stalled_fill_alert(fill, user)
+        for fill in stalled
+        for user in sorted(resetters | owners[fill.wallet_id])
+    ]
+
+
+def _stalled_fill_alert(fill: StalledWalletFill, user: str) -> AlertEventInsertRow:
+    """Build the scoped page for one authorized recipient."""
+    return AlertEventInsertRow(
+        user_public_id=user,
+        operator_public_id=None,
+        wallet_public_id=None,
+        alert_type="order_unknown",
+        priority="high",
+        is_safety_critical=True,
+        title="Live wallet order not settled",
+        body=(
+            f"Kraken reported {fill.instrument} order {fill.client_id} as filled"
+            " more than 10 minutes ago. It still uses live wallet capacity."
+        ),
+        payload={
+            "deep_link_path": f"/orders/{fill.client_id}",
+            "client_order_id": fill.client_id,
+            "live_wallet_public_id": fill.wallet_id,
+            "reported_at": fill.reported_at.isoformat(),
+            "body_suppressed": False,
+        },
+        dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}fill.{fill.client_id}",
+        thread_key=f"snapper.order.{fill.client_id}",
+        source_topic=None,
+    )

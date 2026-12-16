@@ -957,6 +957,8 @@ class OrderCancelData(StrictDataSchema[Literal["order_cancel"]]):
         instrument: Trading pair symbol.
         exchange_order_id: Exchange-assigned order ID.
         client_order_id: Our generated order ID.
+        command_public_id: Durable cancel command of this attempt. The
+            executor records a refused cancel against it.
     """
 
     type: Literal["order_cancel"] = "order_cancel"
@@ -964,6 +966,7 @@ class OrderCancelData(StrictDataSchema[Literal["order_cancel"]]):
     instrument: str
     exchange_order_id: str
     client_order_id: str
+    command_public_id: str | None = None
     wallet_public_id: str = ""
     operator_public_id: str | None = None
     user_public_id: str | None = None
@@ -2218,6 +2221,7 @@ AlertType = Literal[
     "margin_warning",
     "critical_system_error",
     "drift",
+    "live_halt_latched",
 ]
 """Canonical alert type enumeration for iOS push notifications.
 

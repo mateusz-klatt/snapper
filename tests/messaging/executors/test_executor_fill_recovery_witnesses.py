@@ -14,6 +14,7 @@ import pytest
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeSideEnum
@@ -892,7 +893,12 @@ async def test_held_cancel_records_cum_fill_size_after_recon_corrective_books_ga
     record_terminal = AsyncMock(return_value="BTC-EUR")
     executor._record_or_hold_order_terminal = record_terminal
 
-    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN, 0.4) is False
+    assert (
+        await executor._finalize_successful_cancel(
+            cancel, ExchangeEnum.KRAKEN, 0.4, proven_filled=0.4
+        )
+        is False
+    )
     assert pending.cancel_event_held is True
     record_terminal.assert_not_awaited()
 
@@ -904,7 +910,7 @@ async def test_held_cancel_records_cum_fill_size_after_recon_corrective_books_ga
     assert len(ledger) == 1
     assert len(inserted) == 1
 
-    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN, 0.4) is True
+    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN) is True
     assert record_terminal.await_args is not None
     params = record_terminal.await_args.args[1]
     assert params["cum_fill_size"] == pytest.approx(0.4)
@@ -1468,3 +1474,122 @@ async def test_queued_prefix_completing_order_retires_covered_retained_frame() -
     assert [fill.trade_id for fill in ledger] == ["X"]
     assert executor._unresolved_fill_frames == {}
     assert pending.unpublished_fills == {}
+
+
+@pytest.mark.asyncio
+async def test_placeholder_cancel_reply_leaves_order_terminal_cum_fill_size_unknown() -> None:
+    """Keep order_terminal cum_fill_size None when a tracked cancel reply lacks quantities.
+
+    Given: A tracked Kraken order with nothing booked yet,
+    When: _handle_cancel_result receives a quantity-less placeholder cancel reply (amount=0.0),
+    Then: order_terminal leaves cum_fill_size None so live-halt proof does not assume zero fill.
+    """
+    executor, order, _, _, _ = _setup_durable_witness_executor()
+    cancel = OrderCancelData(
+        public_id="cancel-placeholder",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=3,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    publish_cancel = AsyncMock()
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = publish_cancel
+    placeholder = replace(
+        _witness_snapshot(order, 0.0, ExchangeOrderStatusEnum.CANCELED),
+        amount=0.0,
+        remaining=0.0,
+    )
+
+    await executor._handle_cancel_result(cancel, placeholder, ExchangeEnum.KRAKEN)
+
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] is None
+    publish_cancel.assert_awaited_once_with(cancel, OrderEventEnum.CANCELLED)
+    assert order.client_order_id not in executor.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_held_proven_cancel_preserves_proven_total_across_repeated_and_retry_calls() -> None:
+    """Keep the venue-proven cancel total across repeated confirms and recon retry.
+
+    Given: A tracked Kraken order of quantity 2.0 with nothing booked,
+    When: Two proven cancel snapshots report 0.4 filled (remaining 1.6), recon books 0.4, and
+        _finalize_successful_cancel retries without re-passing proven_filled,
+    Then: Both initial cancels hold with cancel_proven_filled=0.4 and the retry records 0.4.
+    """
+    executor, order, pending, _, _ = _setup_durable_witness_executor()
+    cancel = OrderCancelData(
+        public_id="cancel-proven-repeat",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=4,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=order.instrument,
+        client_order_id=order.client_order_id,
+        exchange_order_id="ex-1",
+    )
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    publish_cancel = AsyncMock()
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_cancel_event = publish_cancel
+    proven = replace(
+        _witness_snapshot(order, 0.4, ExchangeOrderStatusEnum.CANCELED),
+        remaining=1.6,
+    )
+
+    await executor._handle_cancel_result(cancel, proven, ExchangeEnum.KRAKEN)
+    await executor._handle_cancel_result(cancel, proven, ExchangeEnum.KRAKEN)
+
+    assert pending.cancel_event_held is True
+    assert pending.cancel_proven_filled == pytest.approx(0.4)
+    record_terminal.assert_not_awaited()
+    publish_cancel.assert_not_awaited()
+
+    assert (
+        await executor._reconcile_fill_gap(ExchangeEnum.KRAKEN, "ex-1", pending, proven)
+        == "emitted"
+    )
+    assert await executor._finalize_successful_cancel(cancel, ExchangeEnum.KRAKEN) is True
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_kraken_stream_cancel_with_proven_cum_qty_records_cum_fill_size() -> None:
+    """Record cum_fill_size on order_terminal when a Kraken stream cancel states cum_qty.
+
+    Given: A tracked Kraken order with 0.4 already booked,
+    When: A stream canceled execution arrives carrying cum_qty=0.4,
+    Then: order_terminal records cum_fill_size=0.4.
+    """
+    executor, order, pending, _, _ = _setup_durable_witness_executor()
+    await executor._process_execution(_witness_fill("F1", 0.4, 0.4, fee=0.02))
+    assert pending.last_seen_cum_qty == pytest.approx(0.4)
+    record_terminal = AsyncMock(return_value="BTC-EUR")
+    executor._record_or_hold_order_terminal = record_terminal
+    executor._publish_stream_terminal_event = AsyncMock(return_value=True)
+    stream_cancel = ExecutionUpdate(
+        exec_id="cancel-1",
+        order_id="ex-1",
+        symbol=order.instrument,
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CANCELED,
+        exec_type="canceled",
+        cum_qty=0.4,
+        timestamp=datetime.now(UTC),
+    )
+
+    assert (
+        await executor._handle_cancellation(
+            stream_cancel, "ex-1", order.client_order_id, ExchangeEnum.KRAKEN
+        )
+        is True
+    )
+    assert record_terminal.await_args is not None
+    assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.4)

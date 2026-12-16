@@ -355,7 +355,7 @@ def test_every_known_to_partial_index_is_recreated() -> None:
     Given: Every ORM index of the three tables.
     When: The indexes whose PostgreSQL predicate names ``known_to`` are
         collected.
-    Then: They are exactly the five the migration drops and recreates.
+    Then: They are the five the migration recreates plus the index added in 0083.
     """
     declared = {
         index.name
@@ -363,7 +363,9 @@ def test_every_known_to_partial_index_is_recreated() -> None:
         for index in Base.metadata.tables[table].indexes
         if "known_to" in str(index.dialect_options["postgresql"]["where"])
     }
-    assert declared == {index.name for index in migration._INDEXES}
+    assert declared == {index.name for index in migration._INDEXES} | {
+        "ix_trade_commands_wallet_market_side"
+    }
 
 
 def test_the_columns_are_every_legacy_orm_timestamp() -> None:

@@ -11,12 +11,10 @@ Flow per received ``alerts.`` message:
    payload's ``user_public_id`` — mismatch is a producer bug and
    drops the message with a warning (never sends to a token owned
    by a different user).
-3. ``insert_alert_event`` (SCD2 row for history +
-   ``GET /api/alerts/history`` reads).
-4. Fan out: for each active device owned by the target user, insert
-   one ``alert_deliveries`` row with ``status='queued'`` and
-   denormalised scope columns (avoids the scope-join race against
-   SCD2 corrections on ``alert_events``).
+3. Resolve eligible devices and capture their delivery scope.
+4. Commit the SCD2 history event and every queued delivery together.
+   A duplicate safety page wins no claim and queues no second push.
+   Publish the committed alert to web listeners.
 5. Immediately attempt to send each queued row (happy path). Any
    non-terminal response (``throttled`` / ``server_error``) leaves
    the row ``queued`` and schedules a retry via ``next_attempt_at``.
@@ -54,6 +52,8 @@ from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
+from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
@@ -70,6 +70,7 @@ from snapper.application.notify.rules.registry_factory import load_default_regis
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.core.json_types import JsonObject
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertDeliveryAttemptCancelWrite
 from snapper.data.repository_types import AlertDeliveryAttemptUnregisterWrite
@@ -348,6 +349,9 @@ class NotifySidecar(RegisterableProcess):
                 emit_alert_row=self._persist_and_fanout_row,
             )
         )
+        self._live_halt_paging_scanner = LiveHaltPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -380,6 +384,7 @@ class NotifySidecar(RegisterableProcess):
             self._subscriber.subscribe("admin.membership_revoked")
             self._subscriber.subscribe(LIVE_WALLET_SAFETY_TOPIC)
             await self._drain_outbox(self._clock())
+            await self._live_halt_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -463,11 +468,13 @@ class NotifySidecar(RegisterableProcess):
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 primary = self._retain_failure(primary, result, "worker")
         scanner_results = await asyncio.gather(
-            self._portfolio_drift_recovery_scanner.stop(), return_exceptions=True
+            self._portfolio_drift_recovery_scanner.stop(),
+            self._live_halt_paging_scanner.stop(),
+            return_exceptions=True,
         )
-        scanner_failure = scanner_results[0]
-        if isinstance(scanner_failure, BaseException):
-            primary = self._retain_failure(primary, scanner_failure, "scanner")
+        for scanner_failure in scanner_results:
+            if isinstance(scanner_failure, BaseException):
+                primary = self._retain_failure(primary, scanner_failure, "scanner")
         return primary
 
     @staticmethod
@@ -597,9 +604,10 @@ class NotifySidecar(RegisterableProcess):
             alert_row: Row minted by an ``AlertRule.evaluate`` call.
             now: Entry-boundary timestamp (threaded from ``_dispatch``).
         """
-        event_public_id = await self._insert_alert_event(alert_row, now)
-        if event_public_id is None:
+        queued = await self._insert_alert_event(alert_row, now)
+        if queued is None:
             return
+        event_public_id, recipients, android = queued
         event = await self._repo.get_alert_event_by_public_id(event_public_id)
         if event is None:
             logger.warning(
@@ -609,17 +617,9 @@ class NotifySidecar(RegisterableProcess):
             )
             return
         await self._publish_alert_event_frame(event, now)
-        push_beta = self._push_beta_provider() if self._push_beta_provider is not None else None
         if self._android is not None:
-            await self._android.fanout(event, now, push_beta)
-        if self._apns is None:
-            return
-        recipients = await route_alert_to_devices(
-            alert=event,
-            repo=self._repo,
-            now=now,
-            push_beta=push_beta,
-        )
+            for delivery in android:
+                await self._android.attempt_queued(delivery["public_id"], now)
         if not recipients:
             logger.info(
                 "sidecar: routing cascade suppressed all devices for alert_event {pid}"
@@ -633,10 +633,7 @@ class NotifySidecar(RegisterableProcess):
         languages = await self._repo.get_default_languages_for_users([recipient_user_pid])
         user_language = languages.get(recipient_user_pid)
         expires_at = now + _DEFAULT_DELIVERY_TTL
-        for device in recipients:
-            delivery_pid = await self._insert_delivery_for_event(
-                event=event, device=device, now=now
-            )
+        for device, delivery_pid in recipients:
             target = _DeliveryTarget(
                 delivery_public_id=delivery_pid,
                 device=device,
@@ -694,11 +691,12 @@ class NotifySidecar(RegisterableProcess):
         self,
         alert_row: AlertEventInsertRow,
         now: datetime,
-    ) -> str | None:
-        """Write one event, atomically claiming drift and wallet safety identities."""
+    ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None:
+        """Commit the alert, its dedup claim and all routed pushes together."""
         sid = self._tracker.session_id
         seq = self._tracker.next_sequence(_ZMQ_STREAM)
-        enriched = AlertEventInsertRow(
+        event = AlertEventRow(
+            known_to=KNOWN_TO_MAX,
             public_id=alert_row.get("public_id") or str(uuid7()),
             session_id=sid,
             sequence_id=seq,
@@ -716,42 +714,61 @@ class NotifySidecar(RegisterableProcess):
             thread_key=alert_row.get("thread_key"),
             source_topic=alert_row.get("source_topic"),
         )
-        if enriched["alert_type"] == PORTFOLIO_DRIFT_ALERT_TYPE or (
+        push_beta = self._push_beta_provider() if self._push_beta_provider is not None else None
+        android = (
+            await self._android.prepare_deliveries(event, now, push_beta)
+            if self._android is not None
+            else []
+        )
+        devices = (
+            await route_alert_to_devices(alert=event, repo=self._repo, now=now, push_beta=push_beta)
+            if self._apns is not None
+            else []
+        )
+        apns = [self._prepare_delivery(event=event, device=device, now=now) for device in devices]
+        enriched = AlertEventInsertRow(**event)
+        deliveries = [*android, *apns]
+        if enriched["alert_type"] in (PORTFOLIO_DRIFT_ALERT_TYPE, LIVE_HALT_ALERT_TYPE) or (
             enriched.get("dedup_key") or ""
         ).startswith(LIVE_WALLET_PAGE_PREFIX):
-            return await self._repo.insert_alert_event_if_dedup_absent(enriched)
-        return await self._repo.insert_alert_event(enriched)
+            if await self._repo.insert_alert_event_if_dedup_absent(enriched, deliveries) is None:
+                return None
+        else:
+            await self._repo.insert_alert_event(enriched, deliveries)
+        return (
+            event["public_id"],
+            [(device, row["public_id"]) for device, row in zip(devices, apns, strict=True)],
+            android,
+        )
 
-    async def _insert_delivery_for_event(
+    def _prepare_delivery(
         self,
         *,
         event: AlertEventRow,
         device: NotificationDeviceRow,
         now: datetime,
-    ) -> str:
-        """Insert one queued ``alert_deliveries`` row with denormalised scope and 6 h TTL."""
+    ) -> AlertDeliveryInsertRow:
+        """Prepare one queued ``alert_deliveries`` row with denormalised scope and 6 h TTL."""
         sid = self._tracker.session_id
         seq = self._tracker.next_sequence(_ZMQ_STREAM)
-        return await self._repo.insert_alert_delivery(
-            AlertDeliveryInsertRow(
-                public_id=str(uuid7()),
-                session_id=sid,
-                sequence_id=seq,
-                timestamp=now,
-                alert_event_public_id=event["public_id"],
-                device_public_id=device["public_id"],
-                user_public_id=event["user_public_id"],
-                operator_public_id=event.get("operator_public_id"),
-                wallet_public_id=event.get("wallet_public_id"),
-                status="queued",
-                attempt_count=0,
-                last_attempt_at=None,
-                next_attempt_at=None,
-                expires_at=now + _DEFAULT_DELIVERY_TTL,
-                apns_id=None,
-                error_reason=None,
-                created_at=now,
-            )
+        return AlertDeliveryInsertRow(
+            public_id=str(uuid7()),
+            session_id=sid,
+            sequence_id=seq,
+            timestamp=now,
+            alert_event_public_id=event["public_id"],
+            device_public_id=device["public_id"],
+            user_public_id=event["user_public_id"],
+            operator_public_id=event.get("operator_public_id"),
+            wallet_public_id=event.get("wallet_public_id"),
+            status="queued",
+            attempt_count=0,
+            last_attempt_at=None,
+            next_attempt_at=None,
+            expires_at=now + _DEFAULT_DELIVERY_TTL,
+            apns_id=None,
+            error_reason=None,
+            created_at=now,
         )
 
     async def _attempt_once(
