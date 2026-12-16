@@ -2231,7 +2231,12 @@ class PlanExecutorService(RegisterableProcess):
             commands = await self._run_tick_evaluator(public_id, active_plan, tick)
             if commands is None:
                 continue
-            if not commands and public_id in self._halt_retry_state:
+            if (
+                not commands
+                and public_id in self._halt_retry_state
+                and self.plans.get(public_id, active_plan)["status"]
+                == ExecutionPlanStatusEnum.ARMED
+            ):
                 await self._clear_halt_retry_state(public_id, now)
             await self._dispatch_commands_safely(
                 plan_public_id=public_id,

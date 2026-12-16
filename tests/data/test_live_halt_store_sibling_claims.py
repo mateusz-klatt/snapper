@@ -518,10 +518,27 @@ async def test_ended_evidence_carries_the_catalog_lot_step(
     When: Its durable execution evidence is read.
     Then: The listed step is attached, or none when the catalog has none.
     """
+    await _seed_lot_steps(halt_repo, decimals)
+    fill: VenueEvent = halt_event("ended", side="sell", size=0.4, total=0.4)
+    final = halt_event("ended", side="sell", size=0.2, total=0.6)
+    final.status = "filled"
+    terminal = halt_event(
+        "ended", side="sell", event_type="order_terminal", total=0.6000000000000001
+    )
+    await add_rows(halt_repo, fill, final, terminal)
+    async with halt_repo.session() as session:
+        evidence = await ended_executions(session, HALT_WALLET, ["ended"])
+    assert evidence["ended"].step == step
+    report = WalletTerminal(datetime.now(UTC), Decimal("0.6"))
+    assert ended_evidence(report, evidence["ended"]) == ("accounted" if step else "disagrees")
+
+
+async def _seed_lot_steps(repository: SQLAlchemyRepository, decimals: tuple[int, ...]) -> None:
+    """Write quantity specifications for the test market."""
     now = datetime.now(UTC)
     stamp = {"timestamp": now, "session_id": str(uuid7()), "sequence_id": 1}
     symbol_id = str(uuid7())
-    async with halt_repo.session() as session:
+    async with repository.session() as session:
         session.add(
             Symbol(
                 public_id=symbol_id,
@@ -548,18 +565,46 @@ async def test_ended_evidence_carries_the_catalog_lot_step(
                 )
             )
         await session.commit()
-    fill: VenueEvent = halt_event("ended", side="sell", size=0.4, total=0.4)
-    final = halt_event("ended", side="sell", size=0.2, total=0.6)
-    final.status = "filled"
-    terminal = halt_event(
-        "ended", side="sell", event_type="order_terminal", total=0.6000000000000001
+
+
+async def test_contradiction_scan_retains_unquantizable_and_negative_amounts(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Surface invalid execution evidence while keeping the scan and claims intact.
+
+    Given: One report too large to represent at the market lot step, and an
+        unrelated order with a negative durable fill amount.
+    When: The store scans both orders for contradictions.
+    Then: Both reservations retain their full claims and both issues can be
+        paged with their original amounts and available venue evidence.
+    """
+    await _seed_lot_steps(halt_repo, (8,))
+    await add_rows(
+        halt_repo,
+        halt_event("oversized", side="sell", size=0.1),
+        halt_event("oversized", side="sell", event_type="order_terminal", total=0.1),
+        halt_event("negative", side="sell", size=-0.1),
     )
-    await add_rows(halt_repo, fill, final, terminal)
+    await _reserve(
+        halt_repo,
+        "oversized",
+        _sell(HALT_MARKET, "0.2"),
+        _Facts((("terminal", {"filled": "1E100"}),)),
+    )
+    await _reserve(
+        halt_repo, "negative", _sell(HALT_MARKET, "0.2"), _Facts((("terminal", {"filled": "0.1"}),))
+    )
     async with halt_repo.session() as session:
-        evidence = await ended_executions(session, HALT_WALLET, ["ended"])
-    assert evidence["ended"].step == step
-    report = WalletTerminal(now, Decimal("0.6"))
-    assert ended_evidence(report, evidence["ended"]) == ("accounted" if step else "disagrees")
+        orders = {order.client_order_id: order for order in await contradicted_orders(session)}
+    assert orders == {
+        "oversized": ContradictedOrder(
+            HALT_WALLET, "oversized", Decimal("1E100"), Decimal("0.1"), Decimal("0.1")
+        ),
+        "negative": ContradictedOrder(
+            HALT_WALLET, "negative", Decimal("0.1"), None, Decimal("-0.1")
+        ),
+    }
+    assert await _claim(halt_repo) == Decimal("0.4")
 
 
 async def test_durable_execution_does_not_round_away_a_split_fill_shortfall(

@@ -524,6 +524,12 @@ async def test_fired_protective_exit_retries_after_restart_and_ttl(
                 [fired_exit.frame.client_order_id]
             )
             assert [event["event_type"] for event in events] == ["order_interlock_blocked"]
+            await fired_exit.recover_at_market_price()
+            first_backoff = fired_exit.service._halt_retry_state[fired_exit.plan_id]
+            await fired_exit.recover_at_market_price()
+            assert fired_exit.service._halt_retry_state[fired_exit.plan_id] is first_backoff
+            assert first_backoff.attempts == 1
+            assert len(await fired_exit.children()) == 1
         _ExitClock.elapsed = timedelta(seconds=120)
         await fired_exit.restart_plans()
         await _settle_sibling(fired_exit)
@@ -613,6 +619,76 @@ async def test_fired_protection_recovers_outbox_expiry(fired_exit: _FiredExit) -
     assert expired == TradeCommandStatusEnum.EXPIRED
     await fired_exit.restart_plans()
     await _assert_single_replacement(fired_exit)
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+@pytest.mark.parametrize("change", ["cancelled", "expired", "send_claim"])
+async def test_protective_replacement_requires_current_locked_evidence(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Keep a refused child when a later commit invalidates replacement proof.
+
+    Given: The original protective exit is recorded as expired and unplaced.
+    When: Cancellation, plan expiry or a permanent send claim wins the race.
+    Then: The planner creates no fresh child and submits no extra close.
+    """
+    await _settle_sibling(fired_exit)
+    await fired_exit.submit_frame(fired_exit.frame)
+    previous = await fired_exit.repo.get_active_create_command_by_client_order_id(
+        fired_exit.frame.client_order_id, "kraken"
+    )
+    assert previous is not None and previous["status"] == TradeCommandStatusEnum.FAILED
+    release = plan_service.release_refused_protective_reservation
+
+    async def advance_before_replacement(
+        repo: SQLAlchemyRepository, plan: ExecutionPlanRow, current: TradeCommandRow
+    ) -> bool:
+        """Let another wallet writer win between the preliminary proof and the commit."""
+        assert await release(repo, plan, current)
+        await _invalidate_fired_proof(fired_exit, change)
+        return True
+
+    monkeypatch.setattr(
+        plan_service, "release_refused_protective_reservation", advance_before_replacement
+    )
+    if change == "send_claim":
+        await _invalidate_fired_proof(fired_exit, change)
+        monkeypatch.setattr(plan_service, "release_refused_protective_reservation", release)
+    await fired_exit.recover_at_market_price()
+    (old,) = await fired_exit.children()
+    assert old.client_order_id == previous["client_order_id"]
+    fired_exit.venue.create_order.assert_not_awaited()
+
+
+async def _invalidate_fired_proof(fired_exit: _FiredExit, change: str) -> None:
+    """Write the competing plan state or authentic ledger fact under the wallet fence."""
+    async with fired_exit.repo.live_wallet_writer(HALT_WALLET) as session:
+        if change == "send_claim":
+            LiveWalletStore(session, HALT_WALLET).record_fact(
+                fired_exit.frame.client_order_id,
+                "started",
+                {
+                    "account_id": ACCOUNT_A,
+                    "quantity": "1",
+                    "deadline": (_ExitClock.now(UTC) + timedelta(seconds=30)).isoformat(),
+                },
+            )
+        else:
+            fields = (
+                {"status": ExecutionPlanStatusEnum.CANCELLED}
+                if change == "cancelled"
+                else {"expires_at": _ExitClock.now(UTC) - timedelta(seconds=1)}
+            )
+            await session.execute(
+                update(ExecutionPlan)
+                .where(
+                    ExecutionPlan.public_id == fired_exit.plan_id,
+                    ExecutionPlan.known_to == KNOWN_TO_MAX,
+                )
+                .values(**fields)
+            )
+        await session.commit()
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)

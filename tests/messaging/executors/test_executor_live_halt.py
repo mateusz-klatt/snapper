@@ -31,8 +31,11 @@ from snapper.data.models import ExecutionPlan
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
+from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
+from snapper.data.protective_plan_recovery import retire_expired_protective_child
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -157,9 +160,9 @@ async def _queued(repository: SQLAlchemyRepository, order: TradeCommand) -> Orde
 
 @pytest.fixture
 async def stale_protective_order(
-    halt_repo: SQLAlchemyRepository,
+    halt_repo: SQLAlchemyRepository, request: pytest.FixtureRequest
 ) -> tuple[TradeCommand, OrderRequestData]:
-    """Provide an expired dispatch for a reserved and linked bracket close."""
+    """Provide an expired bracket dispatch and reserve it by default."""
     command = halt_order("protective", status="dispatched", leverage=2)
     command.strategy_id = "bracket"
     command.reduce_only = True
@@ -188,6 +191,8 @@ async def stale_protective_order(
         }
     )
     order = await _queued(halt_repo, command)
+    if not getattr(request, "param", True):
+        return command, order
     terms = WalletOrderTerms(HALT_MARKET, "sell", "market", Decimal("1"), None, 2, reduce_only=True)
     async with halt_repo.session() as session:
         session.add(
@@ -200,6 +205,28 @@ async def stale_protective_order(
         )
         await session.commit()
     return command, order
+
+
+def _expired_refusal(command: TradeCommand) -> VenueEventInsertRow:
+    """Build the retirement event for one expired protective dispatch."""
+    now = datetime.now(UTC)
+    return {
+        "event_type": "order_interlock_blocked",
+        "shard_key": command.shard_key,
+        "exchange": command.exchange,
+        "instrument": command.instrument,
+        "wallet_public_id": HALT_WALLET,
+        "mode": command.mode,
+        "client_order_id": command.client_order_id,
+        "side": command.side,
+        "status": "failed",
+        "error": PROTECTIVE_DISPATCH_EXPIRED,
+        "timestamp": now,
+        "received_at": now,
+        "session_id": str(uuid7()),
+        "sequence_id": 1,
+        "liquidity_role": "unknown",
+    }
 
 
 async def _stopped_cancel(repository: SQLAlchemyRepository, client_id: str) -> OrderCancelData:
@@ -676,6 +703,65 @@ async def test_absence_does_not_retire_protective_child_after_fence_changes(
         store = LiveWalletStore(session, HALT_WALLET)
         assert client_id in await store.reservations()
         assert await store.has_send_claim(client_id) is (blocker == "send_claim")
+
+
+@pytest.mark.parametrize(
+    ("blocker", "stale_protective_order"),
+    [
+        pytest.param("event_wallet", True, id="different_event_wallet"),
+        pytest.param("stale_command", True, id="stale_command_public_id"),
+        pytest.param("terminal_command", True, id="terminal_command"),
+        pytest.param("missing_parent", True, id="missing_open_parent"),
+        pytest.param("missing_reservation", False, id="never_reserved"),
+    ],
+    indirect=["stale_protective_order"],
+)
+async def test_protective_retirement_requires_exact_durable_scope(
+    halt_repo: SQLAlchemyRepository,
+    stale_protective_order: tuple[TradeCommand, OrderRequestData],
+    blocker: str,
+) -> None:
+    """Refuse retirement when the caller's evidence or the locked records disagree.
+
+    Given: The retirement caller has verified an expired protective dispatch absent.
+    When: Its wallet or command evidence is stale, or the locked prerequisites fail.
+    Then: The command and reservation keep their existing state without a refusal marker.
+    """
+    command, order = stale_protective_order
+    client_id = order.client_order_id
+    previous = await halt_repo.get_active_create_command_by_client_order_id(client_id, "kraken")
+    assert previous is not None
+    assert previous["status"] == "dispatched"
+    event = _expired_refusal(command)
+    expected_status = "dispatched"
+
+    if blocker == "event_wallet":
+        event["wallet_public_id"] = str(uuid7())
+    elif blocker == "stale_command":
+        previous["public_id"] = str(uuid7())
+    elif blocker == "terminal_command":
+        expected_status = "cancelled"
+        assert await halt_repo.update_trade_command_status(
+            command.public_id, expected_status, datetime.now(UTC), str(uuid7()), 1
+        )
+    elif blocker == "missing_parent":
+        async with halt_repo.session() as session:
+            await session.execute(
+                update(ExecutionPlan)
+                .where(ExecutionPlan.public_id == command.plan_public_id)
+                .values(known_to=datetime.now(UTC))
+            )
+            await session.commit()
+
+    assert not await retire_expired_protective_child(halt_repo, previous, event)
+
+    current = await _command(halt_repo, command.public_id)
+    assert current.status == expected_status
+    assert current.last_error is None
+    assert not await halt_repo.get_order_lifecycle_events([client_id])
+    async with halt_repo.session() as session:
+        reservations = await LiveWalletStore(session, HALT_WALLET).reservations()
+        assert (client_id in reservations) is (blocker != "missing_reservation")
 
 
 @pytest.mark.parametrize("status", ["cancelled", "filled", "failed", "accepted"])

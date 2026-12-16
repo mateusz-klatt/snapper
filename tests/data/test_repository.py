@@ -43,6 +43,7 @@ import snapper.data.repository as repository
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.data import repository as repo_module
@@ -81,6 +82,7 @@ from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import CandleWindowQuery
 from snapper.data.repository_types import ExecutionInsertRow
+from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import FundingRateInsertRow
 from snapper.data.repository_types import MarketSnapshotRow
 from snapper.data.repository_types import OrderInsertRow
@@ -8892,7 +8894,7 @@ async def test_update_execution_plan_status_not_found(tmp_path: Path) -> None:
     assert result is None
 
 
-def _claim_cancel_plan_payload(now: datetime, status: str = "active") -> dict[str, Any]:
+def _claim_cancel_plan_payload(now: datetime, status: str = "active") -> ExecutionPlanInsertRow:
     """Insert payload for the cancel-claim repo tests."""
     return {
         "plan_type": "manual_once",
@@ -8964,7 +8966,7 @@ async def test_protective_cancel_claim_reads_current_replacement(
             "params": {"child_client_order_id": "previous", "native_instrument": "BTC-USD"},
         }
     )
-    child_ids = [] if send_evidence == "unlinked" else ["replacement"]
+    child_ids: list[JsonValue] = [] if send_evidence == "unlinked" else ["replacement"]
     await repo.revise_execution_plan_params(
         public_id=plan_id,
         param_updates={"child_client_order_id": None, "child_client_order_ids": child_ids},
