@@ -20,27 +20,55 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
 
 from snapper.application.retention import scheduler as scheduler_module
+from snapper.application.retention import service as service_module
 from snapper.application.retention.scheduler import RetentionScheduler
 from snapper.application.retention.service import RetentionRunSummary
+from snapper.data.archiver import ExportResult
 from snapper.server.app import _start_retention_scheduler
 from snapper.server.app import _stop_retention_scheduler
+from tests.helpers.settings_env import clear_settings_env
+from tests.helpers.settings_env import exported_settings_keys
 
 
 @pytest.fixture(autouse=True)
-def _clear_retention_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop retention env vars so each test starts from defaults."""
-    for key in (
-        "RETENTION_INTERVAL_SECONDS",
-        "RETENTION_DISABLED",
-        "RETENTION_DRY_RUN",
-        "RETENTION_OUTPUT_DIR",
-    ):
-        monkeypatch.delenv(key, raising=False)
+def _clear_retention_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Start each test from defaults, in an empty directory with no ``.env``.
+
+    The wallet cleanup setting is also read from ``.env`` in the working
+    directory, so the developer's own file must not leak into these tests. The
+    settings loader also reads every bootstrap variable case-insensitively, so no
+    exported setting, in any letter case, may leak in from their shell either.
+    """
+    clear_settings_env(monkeypatch)
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+
+def test_tests_run_in_an_empty_working_directory() -> None:
+    """Keep the developer's ``.env`` out of the default-setting tests.
+
+    Given: The module's autouse fixture.
+    When: A test runs.
+    Then: Its working directory is empty, so no ``.env`` is read.
+    """
+    assert list(Path.cwd().iterdir()) == []
+
+
+def test_tests_start_without_settings_variables() -> None:
+    """Keep every exported setting out of the scheduler tests.
+
+    Given: The module's autouse fixture.
+    When: A test runs.
+    Then: No variable that the bootstrap loader or retention reads is set, in any letter case.
+    """
+    assert exported_settings_keys() == []
 
 
 def _build_fake_summary() -> RetentionRunSummary:
@@ -51,6 +79,7 @@ def _build_fake_summary() -> RetentionRunSummary:
         run_completed_at=now,
         dry_run=False,
         results=[],
+        wallet_observations={"ran": False, "purged_rows": 0, "error": None},
     )
 
 
@@ -352,6 +381,54 @@ class TestSchedulerProperties:
 
 class TestSchedulerEnvDefaults:
     """Constructor falls back to env-var resolvers when args are ``None``."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("environment", "env_file", "runs"),
+        [
+            (None, None, False),
+            ("true", None, True),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true", True),
+            ("yes", None, False),
+            (None, 'RETENTION_WALLET_OBSERVATIONS_ENABLED="true",', False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true\nRETENTION_DRY_RUN=true", False),
+            (None, "RETENTION_WALLET_OBSERVATIONS_ENABLED=true\nRETENTION_DISABLED=true", False),
+        ],
+    )
+    async def test_eager_tick_obeys_wallet_opt_in(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        environment: str | None,
+        env_file: str | None,
+        runs: bool,
+    ) -> None:
+        """Run the wallet cleanup in the eager startup tick only when it is enabled.
+
+        Given: ``RETENTION_WALLET_OBSERVATIONS_ENABLED`` absent, valid or malformed, in
+            the environment or in ``.env``.
+        When: The server lifespan starts the retention scheduler.
+        Then: The eager tick deletes wallet observations only for ``true``, and a
+            ``.env`` dry-run or disabled veto stops it even though the scheduler itself
+            reads those two only from the environment.
+        """
+        if environment is not None:
+            monkeypatch.setenv("RETENTION_WALLET_OBSERVATIONS_ENABLED", environment)
+        if env_file is not None:
+            Path(".env").write_text(f"{env_file}\n")
+        archiver = MagicMock()
+        archiver.export.return_value = ExportResult(files_written=0, rows_exported=0, rows_purged=0)
+        monkeypatch.setattr(service_module, "EventArchiver", MagicMock(return_value=archiver))
+        purge_wallet = MagicMock(return_value=0)
+        monkeypatch.setattr(service_module, "purge_wallet_observations", purge_wallet)
+        app = SimpleNamespace(state=SimpleNamespace())
+
+        await _start_retention_scheduler(app, db_url="sqlite+aiosqlite:///:memory:")
+        try:
+            summary = app.state.retention_scheduler.last_run_summary
+            assert purge_wallet.called is runs
+            assert summary["wallet_observations"]["ran"] is runs
+        finally:
+            await _stop_retention_scheduler(app)
 
     @pytest.mark.asyncio
     async def test_constructor_reads_env_when_args_none(

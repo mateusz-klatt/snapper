@@ -360,6 +360,9 @@ the last 12 lowercase hex characters of the wallet UUID7. Each instance
 loads only its wallet credentials and filters incoming command frames by
 `wallet_public_id`.
 
+For live Kraken Spot credentials, see
+[Kraken Spot API key permissions](docs/configuration.md#kraken-spot-api-key-permissions).
+
 ## System Overview
 
 ```mermaid

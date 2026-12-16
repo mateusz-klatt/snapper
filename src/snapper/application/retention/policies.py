@@ -167,6 +167,25 @@ def resolve_dry_run(env_value: str | None) -> bool:
     return env_value.strip().lower() in _TRUTHY_ENV_VALUES
 
 
+def resolve_wallet_observations_enabled(env_value: str | None) -> bool:
+    """Parse ``RETENTION_WALLET_OBSERVATIONS_ENABLED``, enabling only on ``true``.
+
+    Wallet observation deletion is opt-in. Only ``"true"`` enables it,
+    ignoring case and surrounding whitespace. Every other value, including
+    ``None``, an empty string, ``"1"``, ``"yes"`` and a misspelling, leaves it
+    off, so a missing or mistyped value can never turn deletion on. In
+    ``.env``, python-dotenv removes ordinary quoting first, so
+    ``RETENTION_WALLET_OBSERVATIONS_ENABLED="true"`` arrives here as ``true``.
+
+    Args:
+        env_value: Raw value, or ``None`` when unset.
+
+    Returns:
+        ``True`` iff the wallet observation cleanup may run.
+    """
+    return env_value is not None and env_value.strip().lower() == "true"
+
+
 def resolve_output_dir(env_value: str | None) -> str:
     """Coerce ``RETENTION_OUTPUT_DIR`` to a base path string.
 
