@@ -932,8 +932,11 @@ When an order remains unresolved on a wallet, exchange and instrument,
 another order on that scope needs proof that it can only reduce exposure.
 The Kraken wallet snapshot must cover the entire exit after deducting
 other reservations and working orders, including claims on the same asset
-from other pairs. Margin exits also require reduce-only. The command needs
-its own matching reservation. A projection checkpoint, a cached guard or
+from other pairs. Each sibling claims its full sent quantity until its
+release is confirmed. An operator release awaiting confirmation and a
+closed order with conflicting fill evidence still count. A sibling with
+multiple claims counts once. Margin exits also require reduce-only. The
+command needs its own matching reservation. A projection checkpoint, a cached guard or
 the reduce-only flag alone cannot establish inventory. A failed proof
 raises `order-resolution-pending` or places the one-shot leg in an incident.
 Paper commands and cancels do not require a live CREATE guard.

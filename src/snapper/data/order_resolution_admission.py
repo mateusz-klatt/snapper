@@ -23,10 +23,11 @@ from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from snapper.core.live_wallet_risk import pending_quantities
+from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.data.live_halt_store import wallet_reservation_claims
 from snapper.data.live_wallet_inventory import WalletInventory
 from snapper.data.live_wallet_inventory import command_wallet_terms
 from snapper.data.models import OrderResolutionGuard
@@ -95,8 +96,9 @@ def guard_row_for_command(row: TradeCommandInsertRow) -> OrderResolutionGuardIns
 async def _covered_exit(session: AsyncSession, row: TradeCommandInsertRow, wallet_id: str) -> bool:
     """Require a matching, unsent Kraken reservation and enough unclaimed inventory.
 
-    The caller holds the wallet fence. Remove only this command's reservation,
-    since pending_quantities already includes other pairs and external orders.
+    The caller holds the wallet fence. Match final send admission by retaining
+    the full claim of a sibling until its release is confirmed. Count a late
+    contradiction only once even if the original reservation remains open.
     A margin order without reduce-only can cross zero, even when the snapshot
     contains a larger opposite position. An evidence read error aborts the
     transaction and must never be recorded as a permanent rejection.
@@ -108,12 +110,15 @@ async def _covered_exit(session: AsyncSession, row: TradeCommandInsertRow, walle
         return False
     store = WalletInventory(session, wallet_id)
     reservations = await store.reservations()
-    candidate = reservations.pop(row["client_order_id"], None)
+    candidate = reservations.get(row["client_order_id"])
     if candidate is None or candidate.send is not None or candidate.terms != terms:
         return False
+    contradicted, unconfirmed = await wallet_reservation_claims(session, wallet_id)
+    reservations.update(contradicted)
+    reservations.update({item.client_id: item for item in unconfirmed})
+    del reservations[row["client_order_id"]]
     evidence = (await store.fresh_snapshot()).evidence
-    pending = pending_quantities(evidence, reservations.values())
-    return uncovered_quantity(evidence, terms, [item for item, _ in pending]) == 0
+    return uncovered_quantity(evidence, terms, exit_claims(evidence, reservations.values())) == 0
 
 
 async def admit_live_create(

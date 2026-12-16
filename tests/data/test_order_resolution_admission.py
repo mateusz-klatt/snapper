@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.data.live_wallet_inventory import command_wallet_terms
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import OrderResolutionGuard
@@ -153,6 +154,64 @@ async def test_covered_exit_reads_the_canonical_wallet_reservation(
     async with repository.session() as session:
         wallets = await session.scalars(select(OrderResolutionGuard.wallet_public_id))
         assert list(wallets) == [WALLET, WALLET]
+
+
+@pytest.mark.parametrize("sibling", ["released", "disputed", "active_dispute", "settled"])
+@pytest.mark.parametrize("held", ["1.5", "2"])
+async def test_covered_exit_counts_each_sibling_in_full_once(
+    repository: SQLAlchemyRepository, sibling: str, held: str
+) -> None:
+    """Keep admission and the final wallet send in agreement on contested inventory.
+
+    Given: A guard is open and a second one-BTC sale still claims its sent quantity.
+    When: A new one-BTC sale competes for the same wallet inventory.
+    Then: Two BTC cover both claims exactly, while one and a half force a refusal
+        without committing the candidate command or its guard.
+    """
+    await repository.insert_trade_command(command_row("cid-open", "created"))
+    sell = command_row("cid-new", "created")
+    sell["side"] = "sell"
+    async with repository.session() as session:
+        store = LiveWalletStore(session, WALLET)
+        for cid in ("cid-old", "cid-new"):
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=WALLET,
+                    client_id=cid,
+                    intent=command_wallet_terms(sell).document(),
+                    upper_eur="1",
+                )
+            )
+        await session.flush()
+        store.record_fact(
+            "cid-old",
+            "started",
+            {"account_id": "account", "quantity": "1", "deadline": datetime.now(UTC).isoformat()},
+        )
+        disputed = sibling in ("disputed", "active_dispute")
+        store.record_fact("cid-old", "terminal", {"filled": "2" if disputed else "0.4"})
+        if sibling == "settled":
+            store.record_fact("cid-old", "settled")
+        elif sibling != "active_dispute":
+            store.record_fact("cid-old", "closed", {"basis": "operator"})
+        session.add(
+            LiveWalletObservation(
+                wallet_id=WALLET,
+                observed_at=datetime.now(UTC),
+                account_id="account",
+                evidence=WalletEvidence({"BTC": Decimal(held)}, {}).document(),
+                spent=False,
+            )
+        )
+        await session.commit()
+
+    if held == "2":
+        await repository.insert_trade_command(sell)
+        assert await counts(repository) == (2, 2)
+    else:
+        with pytest.raises(OrderResolutionRefusalError, match=REFUSAL_CODE):
+            await repository.insert_trade_command(sell)
+        assert await counts(repository) == (1, 1)
 
 
 async def test_paired_retry_keeps_the_first_guard_and_command(
