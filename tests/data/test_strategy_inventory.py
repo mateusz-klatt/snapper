@@ -457,7 +457,7 @@ async def test_fills_of_stored_signals_count_without_a_review(tmp_path: Path) ->
 
 @pytest.mark.parametrize(
     ("strategy_public_id", "strategy_name"),
-    [(None, None), ("", ""), (str(uuid7()), "trend")],
+    [(None, None), ("", ""), ("reviewed-strategy", "trend")],
 )
 def test_scope_needs_exactly_one_proof_of_ownership(
     strategy_public_id: str | None, strategy_name: str | None
