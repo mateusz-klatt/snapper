@@ -14167,18 +14167,20 @@ def test_refused_voided_window_is_skipped_without_error(
     assert first not in pub._pending_candle_repairs
 
 
-def test_full_queue_inspects_a_bounded_prefix_for_a_victim(
+def test_full_queue_finds_the_oldest_unprotected_key_behind_protected_ones(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Admission never walks the whole queue: past the scan bound it treats keys as protected.
+    """The victim index skips any run of protected keys without walking the queue.
 
-    Given: A full queue whose unprotected key lies beyond a scan bound of one.
-    When: An unprotected repair arrives.
-    Then: It is refused and the queue is unchanged.
+    Given: A full queue whose only unprotected key sits behind two protected ones.
+    When: A protected repair arrives.
+    Then: The unprotected key is evicted and every protected key stays.
     """
-    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR"}))
-    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_EVICTION_SCAN_MAX", 1)
-    strategy = _seed_repair(pub, "BTC-EUR", 0)
-    other = _seed_repair(pub, "FWOG-EUR", 5)
-    _seed_repair(pub, "PEPE-EUR", 10)
-    assert list(pub._pending_candle_repairs) == [strategy, other]
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 3)
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    second = _seed_repair(pub, "ETH-EUR", 5)
+    thin = _seed_repair(pub, "FWOG-EUR", 10)
+    newer = _seed_repair(pub, "BTC-EUR", 15)
+    assert list(pub._pending_candle_repairs) == [first, second, newer]
+    assert thin not in pub._unprotected_candle_repairs

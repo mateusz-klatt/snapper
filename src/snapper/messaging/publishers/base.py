@@ -26,7 +26,6 @@ from enum import StrEnum
 from functools import lru_cache
 from functools import partial
 from itertools import batched
-from itertools import islice
 from operator import itemgetter
 from time import monotonic
 from time import perf_counter_ns
@@ -307,9 +306,6 @@ _CANDLE_REPAIR_MAX_CONCURRENCY: Final = 4
 
 _CANDLE_REPAIR_PENDING_MAX: Final = 100_000
 """Maximum number of pending synthesized-candle repair keys retained in memory."""
-
-_CANDLE_REPAIR_EVICTION_SCAN_MAX: Final = 1024
-"""Queued repair keys a full queue inspects to find an unprotected victim."""
 
 _CANDLE_REPAIR_MAX_ATTEMPTS: Final = 3
 """Maximum repair attempts before abandoning a permanently unavailable source window."""
@@ -899,6 +895,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_flush_loop_task: asyncio.Task[None] | None = None
         self._candle_repair_loop_task: asyncio.Task[None] | None = None
         self._pending_candle_repairs: dict[_CandleRepairKey, _PendingCandleRepair] = {}
+        self._unprotected_candle_repairs: dict[_CandleRepairKey, None] = {}
         self._pending_late_candle_drops: dict[_LateCandleDropKey, _PendingLateCandleDrop] = {}
         self._repair_drop_key_by_repair_key: dict[_CandleRepairKey, _LateCandleDropKey] = {}
         self._candle_repair_event: asyncio.Event = asyncio.Event()
@@ -3785,9 +3782,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _make_room_for_candle_repair(self, key: _CandleRepairKey) -> bool:
         """Free one slot for a new repair key when the queue is full.
 
-        The victim is the oldest unprotected key among the first
-        :data:`_CANDLE_REPAIR_EVICTION_SCAN_MAX` queued keys, which bounds the
-        admission cost during a burst. When none of those is unprotected, a protected new key evicts the oldest one, and an
+        The victim is the oldest unprotected key, read in constant time from an
+        insertion-ordered index of the keys that were unprotected when queued,
+        so admission stays cheap during a burst. Protection is decided once, at
+        enqueue. When no unprotected key is queued, a protected new key evicts the oldest one, and an
         unprotected new key is refused instead, so a feed break that voids
         windows for every symbol can never push out the windows strategies read.
 
@@ -3799,10 +3797,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         if len(self._pending_candle_repairs) < _CANDLE_REPAIR_PENDING_MAX:
             return True
-        protected = self._candle_repair_key_protected
-        scanned = islice(self._pending_candle_repairs, _CANDLE_REPAIR_EVICTION_SCAN_MAX)
-        victim = next((queued for queued in scanned if not protected(queued)), None)
-        if victim is None and not protected(key):
+        victim = next(iter(self._unprotected_candle_repairs), None)
+        if victim is None and not self._candle_repair_key_protected(key):
             logger.error(
                 f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX} with protected keys only; "
                 f"refused key symbol={key.symbol} timeframe={key.timeframe} "
@@ -3907,10 +3903,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             None if previous is None else previous.required_sequence, pending.required_sequence
         )
         self._pending_candle_repairs[key] = pending
+        if previous is None and not self._candle_repair_key_protected(key):
+            self._unprotected_candle_repairs[key] = None
 
     def _pop_pending_candle_repair(self, key: _CandleRepairKey) -> _PendingCandleRepair | None:
         """Remove a repair and release its exact input dependency."""
         pending = self._pending_candle_repairs.pop(key, None)
+        self._unprotected_candle_repairs.pop(key, None)
         if pending is not None:
             self._replace_candle_write_sequence_reference(pending.required_sequence, None)
         return pending
@@ -4278,6 +4277,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "and higher-timeframe rows resync on the next correction or manual backfill"
         )
         self._pending_candle_repairs.clear()
+        self._unprotected_candle_repairs.clear()
         self._pending_late_candle_drops.clear()
         self._repair_drop_key_by_repair_key.clear()
         self._committed_candle_write_sequences.clear()
