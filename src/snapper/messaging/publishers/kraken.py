@@ -1379,6 +1379,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             if refreshed != self._strategy_symbols:
                 self._strategy_symbols = refreshed
                 self._reclassify_candle_repair_protection()
+                self._apply_fast_dark_recovery()
             self._strategy_symbol_read_failed = False
         except Exception as error:
             self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
@@ -1510,6 +1511,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             Supervised bounded catchup in trade-built mode, or the optional
             shadow task in native mode; empty without an applicable client.
         """
+        self._apply_fast_dark_recovery()
         if self.settings.spot_candle_source == "trade_built":
             client = self._exchange_client
             if client is None:
@@ -1616,6 +1618,25 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             await super().start()
         finally:
             _CURRENT_PUBLISHER.reset(token)
+
+    def _apply_fast_dark_recovery(self) -> None:
+        """Offer the priority and strategy trade streams for early dark recovery.
+
+        The catchup's priority symbols and the symbols running strategies read
+        exactly are listed; broad prefixes do not count. The tracker still
+        recovers a listed stream early only while its own data arrives
+        in most recent minutes, so a listed but quiet or never-streaming symbol keeps the
+        long threshold. The list is set when background tasks start and again
+        on each strategy roster refresh; in native candle mode the roster is
+        refreshed only by the trade-built catchup, so there the list normally
+        holds the static priority symbols.
+        """
+        client = self._exchange_client
+        if client is None:
+            return
+        client.set_fast_trade_dark_recovery(
+            frozenset(CatchupPolicy.priority_symbols) | self._strategy_symbols.symbols
+        )
 
     def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
         """Return True when a reconnect replay must re-send this subscription first.

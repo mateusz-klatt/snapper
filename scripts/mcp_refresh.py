@@ -5,6 +5,13 @@ latest versions while keeping selected protected dependencies at their existing
 version ranges, then removes node_modules while PRESERVING
 ``package-lock.json`` and reinstalls against that lock.
 
+The upgrade passes npm-check-updates ``--cooldown`` with ``MIN_RELEASE_AGE_DAYS``
+(see ``scripts.release_age``), the same window Dependabot and the frontend's
+pnpm use. A plain number means days to npm-check-updates. When the latest
+version is still inside the window, npm-check-updates falls back to the greatest
+version that is old enough, so a dependency is never frozen just because its
+latest release is recent.
+
 Mirrors scripts/ui_refresh.py but uses npm (snapper-mcp's package manager of
 record) and npm-check-updates for the latest-version bump, since snapper-mcp
 ships its own ``package-lock.json`` and is published as a standalone npm
@@ -30,24 +37,31 @@ and bump both together once a stable typescript-eslint widens that peer range.
 
 from pathlib import Path
 
+from scripts.release_age import MIN_RELEASE_AGE_DAYS
+from scripts.release_age import npm_before
 from scripts.ui_refresh import collect_dependency_specs
 from scripts.ui_refresh import guard_against_downgrades
+from scripts.ui_refresh import mature_npm_version
 from scripts.ui_refresh import read_package_json
 from scripts.ui_refresh import remove_node_modules
 from scripts.ui_refresh import run_cmd
 from scripts.ui_refresh import write_package_json
 
 MCP_DIR_NAME = "integrations/snapper-mcp"
+NCU_PACKAGE = "npm-check-updates"
 PROTECTED_DEPENDENCIES: tuple[str, ...] = ("eslint", "@eslint/js", "typescript")
 
 
 def upgrade_dependencies_npm(mcp_dir: Path) -> None:
     """Upgrade direct snapper-mcp dependencies to latest versions, never regressing.
 
-    Runs ``npx --yes npm-check-updates -u`` excluding protected dependency
-    names, so the bumped package.json keeps the protected entries at their
-    current major range while every other dependency is rewritten to the
-    latest available version. npm-check-updates resolves its default ``latest``
+    Runs ``npx --yes npm-check-updates@<version> -u --cooldown <days>``, where
+    the version is the newest npm-check-updates release at least
+    ``MIN_RELEASE_AGE_DAYS`` old, so npx never fetches a young tool. Excludes
+    protected dependency names, so the bumped package.json keeps the protected
+    entries at their current major range while every other dependency is
+    rewritten to the newest version at least ``MIN_RELEASE_AGE_DAYS`` old.
+    npm-check-updates resolves its default ``latest``
     target against the mutable ``latest`` dist-tag, so a stale metadata cache or
     a dist-tag pointing at an older release can rewrite a dependency below the
     committed version. The same downgrade guard used by the UI refresh restores
@@ -63,15 +77,27 @@ def upgrade_dependencies_npm(mcp_dir: Path) -> None:
         print(f"Skipping dependency upgrade (missing {package_json})")
         return
 
+    ncu_version = mature_npm_version(NCU_PACKAGE)
+    if ncu_version is None:
+        print(
+            f"Skipping dependency upgrade (no npm-check-updates release at least "
+            f"{MIN_RELEASE_AGE_DAYS} days old was found)"
+        )
+        return
+
     specs_before = collect_dependency_specs(read_package_json(package_json))
 
-    print("Upgrading snapper-mcp direct dependencies to latest...")
+    print(
+        f"Upgrading snapper-mcp direct dependencies to the newest releases at least {MIN_RELEASE_AGE_DAYS} days old..."
+    )
     run_cmd(
         [
             "npx",
             "--yes",
-            "npm-check-updates",
+            f"{NCU_PACKAGE}@{ncu_version}",
             "-u",
+            "--cooldown",
+            str(MIN_RELEASE_AGE_DAYS),
             "--reject",
             ",".join(PROTECTED_DEPENDENCIES),
         ],
@@ -86,14 +112,19 @@ def upgrade_dependencies_npm(mcp_dir: Path) -> None:
 
 
 def install_dependencies_npm(mcp_dir: Path) -> None:
-    """Run npm install in the snapper-mcp directory.
+    """Run npm install in the snapper-mcp directory, inside the release-age window.
+
+    ``--before`` makes npm resolve every package it has to pick, transitive
+    ones included, among versions published before the cutoff. Entries the
+    lock already holds are kept as they are, so a deliberately adopted young
+    version is neither moved nor rejected.
 
     Args:
         mcp_dir: Path to the snapper-mcp directory where dependencies will
             be installed.
     """
     print("Installing snapper-mcp dependencies...")
-    run_cmd(["npm", "install"], cwd=mcp_dir, check=True)
+    run_cmd(["npm", "install", f"--before={npm_before()}"], cwd=mcp_dir, check=True)
     print("snapper-mcp dependencies refreshed!")
 
 

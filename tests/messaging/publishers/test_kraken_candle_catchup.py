@@ -5162,3 +5162,34 @@ def test_kraken_replays_priority_and_strategy_streams_first(
 
     with patch("snapper.messaging.publishers.kraken.kraken_websocket_to_native", to_native):
         assert publisher._replay_subscription_first(subscription) is first
+
+
+@pytest.mark.asyncio
+async def test_kraken_recovers_priority_and_exact_strategy_trade_streams_early() -> None:
+    """A roster refresh lists the priority and exact strategy symbols for early recovery.
+
+    Given: A publisher with a client and a roster read naming SOL-EUR and a broad prefix.
+    When: The roster is refreshed.
+    Then: The client gets the priority symbols plus SOL-EUR, and nothing from the prefix.
+    """
+    publisher, _send = _live_hour_publisher()
+    client = MagicMock()
+    publisher._exchange_client = client
+    read = AsyncMock(return_value={"market.kraken.SOL-EUR.candles.1h", "market.kraken."})
+    with patch("snapper.messaging.publishers.kraken.list_running_strategy_inputs", read):
+        await publisher._refresh_strategy_symbols()
+    client.set_fast_trade_dark_recovery.assert_called_once_with(
+        frozenset(CatchupPolicy.priority_symbols) | {"SOL-EUR"}
+    )
+
+
+def test_kraken_early_recovery_waits_for_a_client() -> None:
+    """Without a client there is nothing to configure yet.
+
+    Given: A publisher before its client exists.
+    When: Early recovery is applied.
+    Then: Nothing fails.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._exchange_client = None
+    publisher._apply_fast_dark_recovery()
