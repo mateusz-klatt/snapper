@@ -438,6 +438,20 @@ class KrakenFuturesOrderFill:
     fee_decimal: str | None = None
 
 
+def _order_fills_materially_equal(
+    left: KrakenFuturesOrderFill,
+    right: KrakenFuturesOrderFill,
+) -> bool:
+    """Return whether two parsed REST fill rows sharing one ``fill_id`` agree on economics."""
+    return (
+        left.price == right.price
+        and left.size == right.size
+        and left.fee_paid == right.fee_paid
+        and left.fee_currency == right.fee_currency
+        and left.liquidity_ind == right.liquidity_ind
+    )
+
+
 def _parse_futures_fill_time(raw: object) -> datetime:
     """Parse an ISO-8601 Kraken Futures REST ``fillTime``, falling back to current UTC."""
     if isinstance(raw, str) and raw.strip():
@@ -2010,17 +2024,29 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         raw_fills = result.get("fills")
         if not isinstance(raw_fills, list):
             return None
+        return self._collect_order_fills(raw_fills, order_id)
+
+    @classmethod
+    def _collect_order_fills(
+        cls,
+        raw_fills: list[object],
+        order_id: str,
+    ) -> list[KrakenFuturesOrderFill] | None:
+        """Validate, deduplicate equivalent copies, fail closed on conflicts, and sort fills."""
         parsed_rows: list[tuple[datetime, int, KrakenFuturesOrderFill]] = []
-        seen_fill_ids: set[str] = set()
+        seen_by_id: dict[str, KrakenFuturesOrderFill] = {}
         for idx, entry in enumerate(raw_fills):
             if not isinstance(entry, dict) or entry.get("order_id") != order_id:
                 continue
-            record = self._parse_order_fill_record(entry, order_id)
+            record = cls._parse_order_fill_record(entry, order_id)
             if record is None:
                 return None
-            if record.fill_id in seen_fill_ids:
+            prior = seen_by_id.get(record.fill_id)
+            if prior is not None:
+                if not _order_fills_materially_equal(prior, record):
+                    return None
                 continue
-            seen_fill_ids.add(record.fill_id)
+            seen_by_id[record.fill_id] = record
             parsed_rows.append((record.timestamp, idx, record))
         if not parsed_rows:
             return None

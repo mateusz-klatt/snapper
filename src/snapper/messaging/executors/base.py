@@ -9941,6 +9941,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             quote_asset = pending.request.instrument.partition("-")[2]
         return self._resolve_fee(execution, quote_asset=quote_asset)
 
+    @staticmethod
+    def _held_cancel_defers_fill_completion(
+        pending: PendingOrderState | None,
+        cum_qty: float,
+        expected_qty: float,
+    ) -> bool:
+        """Return True while a held cancel must keep tracking instead of closing as FILLED.
+
+        A confirmed cancel with unbooked fills beyond ``cum_qty`` or a strict positive
+        unfilled remainder (``cum_qty < expected_qty - 1e-12``) must not let the
+        relative ``1e-6 * expected_qty`` fill tolerance close tracking early before all
+        proven fills and the cancelled terminal are recorded. An exact full fill with
+        no remaining unbooked cancel fill still completes the order normally.
+        """
+        if pending is None:
+            return False
+        has_cancel = pending.confirmed_requested_cancel is not None or (
+            pending.stream_terminal_pending is not None
+            and pending.stream_terminal_pending.exec_type in ("canceled", "expired")
+        )
+        if not has_cancel:
+            return False
+        return pending.cancel_reported_filled > cum_qty + 1e-12 or cum_qty < expected_qty - 1e-12
+
     def _build_execution_data(
         self,
         execution: ExecutionUpdate,
@@ -9983,8 +10007,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             tracked=pending is not None,
             exact=pending is not None and pending.oneshot is not False,
         )
-        status = self._determine_fill_status(
-            execution, cum_qty, abs(float(original_order.quantity))
+        expected_qty = abs(float(original_order.quantity))
+        status = (
+            FillStatusEnum.PARTIAL
+            if self._held_cancel_defers_fill_completion(pending, cum_qty, expected_qty)
+            else self._determine_fill_status(execution, cum_qty, expected_qty)
         )
         return topic, ExecutionData(
             public_id=str(uuid7()),

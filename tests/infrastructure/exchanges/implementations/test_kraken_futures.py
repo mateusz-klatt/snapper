@@ -8092,9 +8092,10 @@ class TestConvertSdkOrderFillProvenance:
                     {
                         "order_id": "ord-1",
                         "fill_id": "fill-1",
-                        "price": 999.0,
-                        "size": 9.0,
+                        "price": "100.0",
+                        "size": "0.25",
                         "fillTime": "2026-12-16T17:01:00Z",
+                        "fillType": "maker",
                     },
                     {
                         "order_id": "ord-1",
@@ -8135,6 +8136,46 @@ class TestConvertSdkOrderFillProvenance:
             {"fills": [{"order_id": "ord-1", "price": 100.0, "size": 0.5}]},
             {"fills": [{"order_id": "ord-1", "fill_id": "  ", "price": 100.0, "size": 0.5}]},
             {"fills": [{"order_id": "ord-1", "fill_id": "f-bad", "price": "nan", "size": 0.5}]},
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 200.0,
+                        "size": 0.5,
+                        "fee_paid": 0.001,
+                        "fee_currency": "BTC",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 200.0,
+                        "size": 0.5,
+                        "fee_paid": 0.001,
+                        "fee_currency": "BTC",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                    },
+                ]
+            },
         )
         for bad_payload in bad_payloads:
             auth_client._trade_client.get_fills = MagicMock(return_value=bad_payload)
