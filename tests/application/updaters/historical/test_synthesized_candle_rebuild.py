@@ -2063,10 +2063,10 @@ async def _guard_observation_at_each_read(
     begin = repository._begin_candle_reconciliation_write
     in_fence, poison_preflight = False, True
 
-    async def mark_fence(session: AsyncSession, *, sqlite_write_lock: bool) -> None:
+    async def mark_fence(session: AsyncSession, *, sqlite_write_lock: bool, path: str) -> None:
         """Take the actual fence before selecting the changed read payload."""
         nonlocal in_fence
-        await begin(session, sqlite_write_lock=sqlite_write_lock)
+        await begin(session, sqlite_write_lock=sqlite_write_lock, path=path)
         in_fence = True
 
     def compare_observed(

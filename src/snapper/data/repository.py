@@ -69,7 +69,6 @@ import json
 import math
 import os
 import sqlite3
-import sys
 import time
 import weakref
 from abc import ABC
@@ -14596,13 +14595,17 @@ class SQLAlchemyRepository(Repository):
             return []
         normalized = self._validate_missing_candle_batch(rows)
         if session is not None:
-            return await self._insert_missing_candles_in_session(session, normalized)
+            return await self._insert_missing_candles_in_session(
+                session, normalized, path="insert_missing_candles"
+            )
         async with self.session() as preflight:
             normalized = await self._filter_missing_candle_rows(preflight, normalized)
         if not normalized:
             return []
         async with self.session() as owned:
-            inserted = await self._insert_missing_candles_in_session(owned, normalized)
+            inserted = await self._insert_missing_candles_in_session(
+                owned, normalized, path="insert_missing_candles"
+            )
             await owned.commit()
             return inserted
 
@@ -14644,7 +14647,9 @@ class SQLAlchemyRepository(Repository):
         if dry_run or not targets:
             return [row for row, _ in targets]
         async with self.session() as owned:
-            await self._begin_candle_reconciliation_write(owned, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                owned, sqlite_write_lock=True, path="correct_false_zero_candles"
+            )
             targets = self._retain_expected_predecessors(
                 await self._false_zero_targets(owned, [row for row, _ in targets]),
                 expected_predecessors,
@@ -14865,7 +14870,7 @@ class SQLAlchemyRepository(Repository):
                 existing = set(result.all())
                 return [row for row in normalized if self._candle_natural_key(row) not in existing]
             inserted = await self._insert_missing_candles_in_session(
-                session, normalized, lock_mode="ROW EXCLUSIVE"
+                session, normalized, path="repair_missing_candles", lock_mode="ROW EXCLUSIVE"
             )
             await session.commit()
             return inserted
@@ -15016,6 +15021,7 @@ class SQLAlchemyRepository(Repository):
         session: AsyncSession,
         rows: list[CandleUpsertRow],
         *,
+        path: str,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> list[CandleUpsertRow]:
         """Prepare the pruned set-based INSERT before fencing, then execute it under the lock.
@@ -15029,7 +15035,7 @@ class SQLAlchemyRepository(Repository):
         """
         statement = self._missing_candle_batch_insert_statement(rows)
         await self._begin_candle_reconciliation_write(
-            session, sqlite_write_lock=False, lock_mode=lock_mode
+            session, sqlite_write_lock=False, path=path, lock_mode=lock_mode
         )
         if self.dialect_name == "sqlite":
             await self._prepare_live_candle_write(session, [])
@@ -15095,7 +15101,7 @@ class SQLAlchemyRepository(Repository):
         requested_at = time.monotonic()
         try:
             await session.execute(text(statement))
-        except Exception:
+        except BaseException:
             report_fence_request_failed(path, "candles", mode, requested_at)
             raise
         record_fence_granted(
@@ -15108,14 +15114,14 @@ class SQLAlchemyRepository(Repository):
         session: AsyncSession,
         *,
         sqlite_write_lock: bool,
+        path: str,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> None:
         """Fence all concurrent candle writers after configuring local lock and planner bounds.
 
-        The fence's wait and hold are measured under the name of the calling
-        repository method, see :mod:`snapper.data.candle_fence_timing`.
+        The fence's wait and hold are measured under ``path``, the name of
+        the operation taking it, see :mod:`snapper.data.candle_fence_timing`.
         """
-        path = sys._getframe(1).f_code.co_name
         if self.dialect_name == "postgresql":
             isolation = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
             if isolation != "read committed":
@@ -15178,7 +15184,9 @@ class SQLAlchemyRepository(Repository):
         if dry_run or not eligible:
             return SynthesizedRebuildResult(outcomes)
         async with self.session() as owned:
-            await self._begin_candle_reconciliation_write(owned, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                owned, sqlite_write_lock=True, path="rebuild_synthesized_candles"
+            )
             locked, current = await self._synthesized_rebuild_targets(owned, eligible, expected)
             committed = await self._write_synthesized_rebuild_targets(
                 owned, eligible, locked, current
@@ -15363,7 +15371,9 @@ class SQLAlchemyRepository(Repository):
             rows, "synthesized", allow_unknown_statistics=True
         )
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="upsert_historical_synthesized_candles"
+            )
             changed = 0
             for row in normalized:
                 changed += await self._upsert_historical_synthesized_row(session, row)
@@ -15500,7 +15510,10 @@ class SQLAlchemyRepository(Repository):
         """
         if self.dialect_name == "postgresql":
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=False, lock_mode="ROW EXCLUSIVE"
+                session,
+                sqlite_write_lock=False,
+                path="live_candle_write",
+                lock_mode="ROW EXCLUSIVE",
             )
         elif self.dialect_name == "sqlite":
             await session.execute(
@@ -44697,7 +44710,9 @@ class SQLAlchemyRepository(Repository):
         if len(expected) != len(request.expected):
             raise CandleVoidRefusedError("duplicate_keys")
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="void_candle_versions"
+            )
             current = await self._active_candle_version_keys(session, request.instrument_public_ids)
             if current != expected:
                 raise CandleVoidRefusedError("cohort_changed")
@@ -44736,7 +44751,9 @@ class SQLAlchemyRepository(Repository):
                 before the fence is released.
         """
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="observe_candle_void"
+            )
             readings = dict.fromkeys(keys, CandleVersionReading(known_to=None, active=False))
             for batch in _candle_key_batches(sorted(set(keys))):
                 found = await session.execute(
@@ -46111,7 +46128,7 @@ class DatabaseRepository:
         requested_at = time.monotonic()
         try:
             session.execute(text(statement))
-        except Exception:
+        except BaseException:
             report_fence_request_failed("candle_restore", "candles", mode, requested_at)
             raise
         record_fence_granted(

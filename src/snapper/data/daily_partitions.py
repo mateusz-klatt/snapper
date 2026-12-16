@@ -2499,7 +2499,7 @@ def _lock_for_partition_step(connection: Connection, table: str, path: str) -> N
     requested_at = time.monotonic()
     try:
         connection.execute(text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
-    except Exception:
+    except BaseException:
         report_fence_request_failed(path, table, "ACCESS EXCLUSIVE", requested_at)
         raise
     record_fence_granted(

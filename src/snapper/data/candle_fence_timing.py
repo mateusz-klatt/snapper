@@ -23,11 +23,13 @@ from typing import Final
 from loguru import logger
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+from sqlalchemy.orm import SessionTransaction
 
 SLOW_FENCE_SECONDS: Final[float] = 1.0
 """The live candle writer's lock wait; a longer wait or hold can time it out."""
 
 _INFO_KEY: Final[str] = "snapper_candle_fence_hold"
+_OUTCOME_KEY: Final[str] = "snapper_candle_fence_outcome"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,17 +54,18 @@ class FenceHold:
 def record_fence_granted(info: MutableMapping[object, object], hold: FenceHold) -> None:
     """Remember a granted lock until the transaction holding it ends.
 
-    For an ORM session ``info`` is the session's, and the session's own
-    after-commit and after-rollback hooks report it. A Core connection's
+    For an ORM session ``info`` is the session's, and the end of its root
+    transaction reports it. A Core connection's
     caller reports it with :func:`report_fence_released` once its
-    transaction block has exited.
+    transaction block has exited. When one transaction locks twice, the
+    first hold is kept: the lock is held from its first grant.
 
     Args:
         info: The session's or connection's ``info`` dictionary.
         hold: The lock just granted.
     """
     install_candle_fence_timing()
-    info[_INFO_KEY] = hold
+    info.setdefault(_INFO_KEY, hold)
 
 
 def report_fence_released(info: MutableMapping[object, object], outcome: str) -> None:
@@ -70,7 +73,7 @@ def report_fence_released(info: MutableMapping[object, object], outcome: str) ->
 
     Args:
         info: The dictionary the hold was recorded in.
-        outcome: ``commit``, ``rollback`` or ``ended``.
+        outcome: ``commit``, ``rollback``, or ``ended`` for a session closed without either.
     """
     hold = info.pop(_INFO_KEY, None)
     if not isinstance(hold, FenceHold):
@@ -101,26 +104,49 @@ def report_fence_request_failed(path: str, table: str, mode: str, requested_at: 
         )
 
 
-def _report_session_commit(session: Session) -> None:
-    """Report a session's fence after the database acknowledged its commit.
+def _note_session_commit(session: Session) -> None:
+    """Note that the session's latest transaction step committed.
+
+    ``after_commit`` also fires when a SAVEPOINT commits, while the outer
+    transaction still holds the fence, so it only notes the outcome; the
+    root transaction's end reports the hold.
 
     Args:
-        session: Session whose transaction committed.
+        session: Session whose transaction or SAVEPOINT committed.
     """
-    report_fence_released(session.info, "commit")
+    session.info[_OUTCOME_KEY] = "commit"
 
 
-def _report_session_rollback(session: Session) -> None:
-    """Report a session's fence after its transaction rolled back.
+def _note_session_rollback(session: Session) -> None:
+    """Note that the session's latest transaction step rolled back.
 
     Args:
-        session: Session whose transaction rolled back.
+        session: Session whose transaction or SAVEPOINT rolled back.
     """
-    report_fence_released(session.info, "rollback")
+    session.info[_OUTCOME_KEY] = "rollback"
+
+
+def _report_session_transaction_end(session: Session, transaction: SessionTransaction) -> None:
+    """Report a session's fence once its root transaction has ended.
+
+    The root transaction ends after the database acknowledged its commit or
+    rollback, and also when the session is closed without either, which
+    ``after_rollback`` does not see. A SAVEPOINT ending reports nothing,
+    since the outer transaction still holds the lock.
+
+    Args:
+        session: Session whose transaction ended.
+        transaction: The transaction that ended.
+    """
+    if transaction.parent is not None:
+        return
+    outcome = session.info.pop(_OUTCOME_KEY, "ended")
+    report_fence_released(session.info, str(outcome))
 
 
 def install_candle_fence_timing() -> None:
     """Register the session hooks once per process."""
-    if not event.contains(Session, "after_commit", _report_session_commit):
-        event.listen(Session, "after_commit", _report_session_commit)
-        event.listen(Session, "after_rollback", _report_session_rollback)
+    if not event.contains(Session, "after_transaction_end", _report_session_transaction_end):
+        event.listen(Session, "after_commit", _note_session_commit)
+        event.listen(Session, "after_rollback", _note_session_rollback)
+        event.listen(Session, "after_transaction_end", _report_session_transaction_end)

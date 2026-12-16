@@ -1390,7 +1390,7 @@ Every transaction that takes a lock on `candles` (or on another table the
 daily partition cutover locks) that blocks the live candle writer records
 when it asked for the lock and when it got it. Once the database has
 acknowledged that transaction's commit or rollback, so the commit itself
-counts, a wait or hold of one second or more, the writer's own lock wait,
+counts (or the session is closed without either, `outcome=ended`), a wait or hold of one second or more, the writer's own lock wait,
 is logged as `slow candle fence: path=... table=... mode=... outcome=...
 held_s=... wait_s=...`, where `path` is the repository method or partition
 step that took the lock. A lock request that fails after waiting that long

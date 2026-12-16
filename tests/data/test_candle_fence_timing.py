@@ -1,5 +1,6 @@
 """Prove that a slow lock on the candle writer's table is reported with its path."""
 
+import asyncio
 import time
 from collections.abc import Iterator
 from datetime import UTC
@@ -106,6 +107,24 @@ def test_a_slow_wait_is_logged_even_when_the_hold_is_short(warnings: list[str]) 
     assert "wait_s=2.0" in warnings[0]
 
 
+def test_a_second_lock_in_the_same_transaction_keeps_the_first_hold(
+    warnings: list[str],
+) -> None:
+    """A transaction that locks twice is measured from its first grant.
+
+    Given: A fence granted 1.5 s ago and a second one granted just now in the same transaction.
+    When: The transaction commits.
+    Then: The report names the first path and its 1.5 s hold.
+    """
+    info: dict[object, object] = {}
+    record_fence_granted(info, _hold("first", 0.0, 1.5))
+    record_fence_granted(info, _hold("second", 0.0, 0.0))
+    report_fence_released(info, "commit")
+    assert len(warnings) == 1
+    assert "path=first" in warnings[0]
+    assert "held_s=1.5" in warnings[0]
+
+
 def test_a_short_fence_and_a_plain_transaction_log_nothing(warnings: list[str]) -> None:
     """Fast fences and transactions that took none stay quiet.
 
@@ -138,13 +157,77 @@ def test_the_hooks_are_installed_once() -> None:
 
     Given: The hooks already installed by an earlier record.
     When: They are installed again.
-    Then: The after-commit hook is still registered and nothing raises.
+    Then: The root-transaction hook is still registered and nothing raises.
     """
     install_candle_fence_timing()
     install_candle_fence_timing()
     assert candle_fence_timing.event.contains(
-        Session, "after_commit", candle_fence_timing._report_session_commit
+        Session, "after_transaction_end", candle_fence_timing._report_session_transaction_end
     )
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_a_savepoint_ending_does_not_report_the_outer_fence(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """A SAVEPOINT that commits while the outer transaction holds the fence reports nothing.
+
+    Given: A session holding a fence that commits a SAVEPOINT.
+    When: The outer transaction then rolls back.
+    Then: Nothing is reported at the SAVEPOINT, and one rollback is reported at the end.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'nested.db'}")
+    try:
+        with Session(engine) as session:
+            session.execute(text("SELECT 1"))
+            record_fence_granted(session.info, _hold("nested", 0.0, 0.0))
+            session.begin_nested().commit()
+            assert warnings == []
+            session.rollback()
+    finally:
+        engine.dispose()
+    assert len(warnings) == 1
+    assert "path=nested" in warnings[0]
+    assert "outcome=rollback" in warnings[0]
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_a_session_closed_without_commit_or_rollback_still_reports(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """Closing a session ends its transaction without a rollback event, and the fence is still reported.
+
+    Given: A session holding a fence.
+    When: It is closed without committing or rolling back.
+    Then: The fence is reported with outcome ended.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'closed.db'}")
+    try:
+        session = Session(engine)
+        session.execute(text("SELECT 1"))
+        record_fence_granted(session.info, _hold("abandoned", 0.0, 0.0))
+        session.close()
+    finally:
+        engine.dispose()
+    assert any("path=abandoned" in m and "outcome=ended" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("always_slow")
+async def test_a_cancelled_fence_request_is_reported(warnings: list[str]) -> None:
+    """A fence request cancelled while waiting is reported before the cancellation propagates.
+
+    Given: A session whose locking statement is cancelled.
+    When: The fence is taken.
+    Then: The cancellation propagates and the request is reported as lock_failed.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.execute.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await SQLAlchemyRepository._take_candle_fence(
+            session, "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", "SHARE", "catchup"
+        )
+    assert any("path=catchup" in m and "outcome=lock_failed" in m for m in warnings)
 
 
 @pytest.mark.asyncio
@@ -186,7 +269,9 @@ async def test_a_fenced_session_that_rolls_back_reports_the_rollback(
     await repo.create_all()
     try:
         async with repo.session() as session:
-            await repo._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await repo._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="probe"
+            )
             await session.rollback()
     finally:
         await repo.engine.dispose()
