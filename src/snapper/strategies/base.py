@@ -593,6 +593,7 @@ class BaseStrategy(ABC):
 
     async def start(self) -> None:
         """Start the strategy and begin processing market data."""
+        self._health_monitor.reset_observations()
         self._running = True
         if not self.zmq_context:
             self.zmq_context = zmq.asyncio.Context()
@@ -689,24 +690,11 @@ class BaseStrategy(ABC):
     def _subscribe_feed_heartbeats(self) -> None:
         """Subscribe to heartbeat topics for exchanges in input market topics."""
         assert self.subscriber is not None
-        subscribed_heartbeats: set[str] = set()
-        for topic in self.inputs:
-            if not topic.startswith(_MARKET_TOPIC_PREFIX):
-                continue
-            parsed = parse_market_topic(topic)
-            if parsed is None:
-                continue
-            if parsed.exchange == ExchangeEnum.PAPER and parsed.source_exchange:
-                heartbeat_topic = f"system.heartbeats.feed.paper.{parsed.source_exchange}"
-            else:
-                heartbeat_topic = f"system.heartbeats.feed.{parsed.exchange}"
-            if heartbeat_topic in subscribed_heartbeats:
-                continue
+        for heartbeat_topic in self._health_monitor.feed_heartbeat_topics:
             logger.info(
                 f"Strategy {self.name}: Subscribing to {heartbeat_topic} for feed health monitoring"
             )
             self.subscriber.subscribe(heartbeat_topic)
-            subscribed_heartbeats.add(heartbeat_topic)
 
     def _open_subscriber_socket(self) -> None:
         """Create, tune, connect, and subscribe the ZMQ SUB socket."""
@@ -817,7 +805,7 @@ class BaseStrategy(ABC):
             self._handle_replay_end(payload_str)
 
     def _check_gap_parsed(self, topic: str, payload_str: str) -> None:
-        """Run gap detection using typed message parsing.
+        """Check continuity and observe candle receipts using typed message parsing.
 
         Parses the payload via parse_message to get session_id and sequence_id.
         Silently skips messages that fail parsing (e.g. unknown types).
@@ -831,6 +819,8 @@ class BaseStrategy(ABC):
             self._gap_detector.check(
                 topic, msg.session_id, msg.sequence_id, wallet_public_id=wallet_public_id
             )
+            if isinstance(msg, CandleData):
+                self._health_monitor.record_closed_candle(topic, msg)
         except MessageParseError:
             pass
 

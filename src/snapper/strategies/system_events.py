@@ -60,8 +60,13 @@ class SystemMessageRouter:
             topic_str: The ZMQ topic string.
             payload_str: The JSON payload string.
         """
-        exchange = topic_str.replace("system.heartbeats.feed.", "")
+        # ZMQ SUB matches prefixes. A configured topic must match end to end.
+        exchange = self.strategy._health_monitor.feed_heartbeat_topics.get(topic_str)
+        if exchange is None:
+            return
         heartbeat = HeartbeatData.from_json(payload_str)
+        if heartbeat.component != f"feed.{exchange}":
+            return
         self.strategy._feed_heartbeats[exchange] = {
             "timestamp": time.time(),
             "status": heartbeat.status,

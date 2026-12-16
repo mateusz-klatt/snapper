@@ -683,7 +683,7 @@ async def test_listen_loop_handles_system_messages_and_emits_signal(
         sequence_id=0,
         public_id="test-public-id",
         timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-        component="feed.kraken",
+        component="feed.paper.kraken",
         sequence=1,
         status="healthy",
         lag_ms=12,
@@ -693,7 +693,7 @@ async def test_listen_loop_handles_system_messages_and_emits_signal(
     messages = [
         ("system.symbol_aliases", b"{}"),
         (
-            "system.heartbeats.feed.kraken",
+            "system.heartbeats.feed.paper.kraken",
             heartbeat.to_json().encode(),
         ),
         (
@@ -738,7 +738,7 @@ async def test_listen_loop_handles_system_messages_and_emits_signal(
     await strategy._listen_loop()
     assert invalidate_calls == ["False"]
     assert strategy.reset_called is True
-    assert strategy._feed_heartbeats["kraken"]["status"] == "healthy"
+    assert strategy._feed_heartbeats["paper.kraken"]["status"] == "healthy"
     assert strategy._last_data_ts == pytest.approx(123.0)
     assert strategy.received[0][0] == "BTC-USD"
     mock_msg_publisher.send.assert_called_once()
@@ -1308,6 +1308,124 @@ async def test_start_stop_lifecycle_invokes_hooks(monkeypatch: pytest.MonkeyPatc
     assert strategy.is_running is False
     assert strategy.zmq_context is None
     assert strategy.publisher is None
+
+
+def _feed_heartbeat(component: str, *, lag_ms: int = 0) -> HeartbeatData:
+    return HeartbeatData(
+        public_id="test-feed-heartbeat",
+        timestamp=datetime.now(UTC),
+        session_id="",
+        sequence_id=0,
+        component=component,
+        sequence=1,
+        status="healthy",
+        lag_ms=lag_ms,
+    )
+
+
+@pytest.mark.asyncio
+async def test_strategy_health_tracks_expected_publishers_by_exact_topic() -> None:
+    """Keep prefix collisions out and identify a configured publisher with no receipt."""
+    first = "market.kraken.BTC-USD.candles.1h"
+    second = "market.kraken.ETH-USD.candles.5m"
+    other_venue = "market.kraken_futures.BTC-USD.ticks"
+    strategy = FakeStrategy(_strategy_config(inputs=[first, second, other_venue]))
+    for publisher in ("kraken_equities", "kraken_futures.extra"):
+        await strategy._handle_bus_frame(
+            f"system.heartbeats.feed.{publisher}", _feed_heartbeat(f"feed.{publisher}").to_json()
+        )
+    await strategy._handle_bus_frame(
+        "system.heartbeats.feed.kraken_futures", _feed_heartbeat("feed.kraken").to_json()
+    )
+    await strategy._handle_bus_frame(
+        "system.heartbeats.feed.kraken", _feed_heartbeat("feed.kraken", lag_ms=11_000_000).to_json()
+    )
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(
+        25, "system.heartbeats.strategy.test"
+    )
+    assert heartbeat.lag_ms == 25
+    assert heartbeat.meta["expected_feeds"] == ["kraken", "kraken_futures"]
+    feed_health = heartbeat.meta["feed_health"]
+    assert isinstance(feed_health, dict)
+    assert set(feed_health) == {"kraken"}
+    received = feed_health["kraken"]
+    assert isinstance(received, dict)
+    assert received["lag_ms"] == 11_000_000
+    assert heartbeat.meta["closed_candle_age_ms"] == {first: None, second: None}
+
+
+@pytest.mark.asyncio
+async def test_strategy_health_observes_only_exact_closed_live_candles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Measure by candle close time and keep the latest eligible receipt per input."""
+    topic = "market.kraken.BTC-USD.candles.1h"
+    quiet = "market.kraken.ETH-USD.candles.1h"
+    strategy = FakeStrategy(_strategy_config(inputs=[topic, quiet]))
+    monkeypatch.setattr(strategy, "_emit_signal_group", AsyncMock())
+    now = datetime.now(UTC)
+    opened = now - timedelta(hours=2)
+    candle = make_candle_envelope(ts=opened.timestamp())
+    strategy.candle_buffer[candle.instrument] = [candle]
+    heartbeat_topic = "system.heartbeats.strategy.test"
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    assert heartbeat.meta["closed_candle_age_ms"] == {topic: None, quiet: None}
+
+    await strategy._handle_bus_frame(topic, candle.to_json())
+    newer = now - timedelta(minutes=75)
+    for fields in (
+        {"complete": False, "open_at": newer},
+        {"origin": "replay", "open_at": newer},
+        {"instrument": "ETH-USD", "open_at": newer},
+        {"exchange": "kraken_futures", "open_at": newer},
+        {"timeframe": "5m", "open_at": newer},
+        {"open_at": now - timedelta(minutes=10)},
+        {"open_at": newer.replace(tzinfo=None)},
+        {"open_at": opened - timedelta(hours=1)},
+    ):
+        await strategy._handle_bus_frame(topic, candle.model_copy(update=fields).to_json())
+    await strategy._handle_bus_frame(
+        f"{topic}.unexpected", candle.model_copy(update={"open_at": newer}).to_json()
+    )
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    age = int((heartbeat.timestamp - opened - timedelta(hours=1)).total_seconds() * 1000)
+    assert heartbeat.meta["closed_candle_age_ms"] == {topic: age, quiet: None}
+    await strategy._handle_bus_frame(topic, candle.model_copy(update={"open_at": newer}).to_json())
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    updated_age = int((heartbeat.timestamp - newer - timedelta(hours=1)).total_seconds() * 1000)
+    assert heartbeat.meta["closed_candle_age_ms"] == {topic: updated_age, quiet: None}
+
+
+@pytest.mark.asyncio
+async def test_strategy_health_starts_without_previous_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-process lifecycle restart clears the previous run's observations."""
+    topic = "market.kraken.BTC-USD.candles.1h"
+    heartbeat_topic = "system.heartbeats.strategy.test"
+    strategy = FakeStrategy(_strategy_config())
+    monkeypatch.setattr(strategy, "_emit_signal_group", AsyncMock())
+    monkeypatch.setattr(strategy, "_warmup_candle_buffer", AsyncMock())
+    monkeypatch.setattr(strategy, "_subscribe_inputs", AsyncMock())
+    monkeypatch.setattr(strategy, "_setup_publisher", AsyncMock())
+    await strategy._handle_bus_frame(
+        "system.heartbeats.feed.kraken", _feed_heartbeat("feed.kraken").to_json()
+    )
+    candle = make_candle_envelope(ts=(datetime.now(UTC) - timedelta(hours=2)).timestamp())
+    await strategy._handle_bus_frame(topic, candle.to_json())
+    before = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    assert before.meta["feed_health"] is not None
+    candle_ages = before.meta["closed_candle_age_ms"]
+    assert isinstance(candle_ages, dict)
+    assert candle_ages[topic] is not None
+    await strategy.start()
+    try:
+        heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+        assert heartbeat.meta["feed_health"] is None
+        assert heartbeat.meta["expected_feeds"] == ["kraken"]
+        assert heartbeat.meta["closed_candle_age_ms"] == {topic: None}
+    finally:
+        await strategy.stop()
 
 
 @pytest.mark.asyncio
@@ -2299,7 +2417,8 @@ class TestListenLoop:
         When: _listen_loop processes message,
         Then: _feed_heartbeats updated with status and lag.
         """
-        strategy = SimpleTestStrategy(strategy_config)
+        config = replace(strategy_config, inputs=["market.kraken.BTC-USD.candles.1h"])
+        strategy = SimpleTestStrategy(config)
         strategy._running = True
         heartbeat = HeartbeatData(
             session_id="",
@@ -3708,7 +3827,7 @@ class TestListenLoopSystemMessages:
         config = StrategyConfig(
             name="test",
             strategy_class="SimpleTestStrategy",
-            inputs=["market.kraken.BTC-USD.candles"],
+            inputs=["market.kraken.BTC-USD.candles.1h"],
             outputs=["BTC-USD"],
         )
         strategy = SimpleTestStrategy(config)
@@ -3719,7 +3838,7 @@ class TestListenLoopSystemMessages:
             sequence_id=0,
             public_id="test-public-id",
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-            component="feed_kraken",
+            component="feed.kraken",
             sequence=1,
             status="healthy",
             lag_ms=25,
