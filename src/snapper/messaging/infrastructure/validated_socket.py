@@ -50,6 +50,7 @@ Subscribing with validation::
 
 import contextlib
 from time import perf_counter_ns
+from typing import Final
 
 import zmq
 import zmq.asyncio
@@ -65,9 +66,13 @@ __all__ = [
     "HWM_BROKER",
     "HWM_MARKET_DATA",
     "HWM_ORDER_FLOW",
+    "SUBSCRIBER_TCP_KEEPALIVE_CNT",
+    "SUBSCRIBER_TCP_KEEPALIVE_IDLE_S",
+    "SUBSCRIBER_TCP_KEEPALIVE_INTVL_S",
     "ValidatedPublisher",
     "ValidatedSubscriber",
     "apply_hwm",
+    "apply_subscriber_keepalive",
 ]
 
 HWM_ORDER_FLOW = 0
@@ -77,6 +82,10 @@ HWM_BROKER = 50_000
 HWM_MARKET_DATA = 20_000
 
 HWM_AUDIT = 10_000
+
+SUBSCRIBER_TCP_KEEPALIVE_IDLE_S: Final[int] = 60
+SUBSCRIBER_TCP_KEEPALIVE_INTVL_S: Final[int] = 15
+SUBSCRIBER_TCP_KEEPALIVE_CNT: Final[int] = 4
 
 
 def apply_hwm(
@@ -101,6 +110,27 @@ def apply_hwm(
         socket.setsockopt(zmq.SNDHWM, sndhwm)
     if rcvhwm is not None:
         socket.setsockopt(zmq.RCVHWM, rcvhwm)
+
+
+def apply_subscriber_keepalive(socket: zmq.asyncio.Socket | zmq.Socket[bytes]) -> None:
+    """Enable bounded OS-level TCP keepalive on a ZMQ subscriber socket.
+
+    Must be called before ``connect()`` so the kernel detects dead or
+    half-open TCP connections to the broker within roughly two minutes
+    (60s idle plus 4 probes at 15s intervals) instead of the 2-hour kernel
+    default. ZMTP heartbeats (``HEARTBEAT_IVL``/``TIMEOUT``/``TTL``) are
+    intentionally omitted on ``SUB`` sockets because under ``RCVHWM``
+    backpressure libzmq 4.3.5 stops reading TCP, lets heartbeat replies time
+    out, and can abort the process with ``Assertion failed: _input_stopped``
+    once draining resumes.
+
+    Args:
+        socket: Raw ZMQ SUB socket (async or sync).
+    """
+    socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
+    socket.setsockopt(zmq.TCP_KEEPALIVE_IDLE, SUBSCRIBER_TCP_KEEPALIVE_IDLE_S)
+    socket.setsockopt(zmq.TCP_KEEPALIVE_INTVL, SUBSCRIBER_TCP_KEEPALIVE_INTVL_S)
+    socket.setsockopt(zmq.TCP_KEEPALIVE_CNT, SUBSCRIBER_TCP_KEEPALIVE_CNT)
 
 
 class ValidatedPublisher:
