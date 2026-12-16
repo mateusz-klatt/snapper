@@ -1386,6 +1386,15 @@ Candle flushes that hit an `IntegrityError` (e.g. out-of-order timestamps)
 fall back to row-by-row retry, isolating the bad row without losing the
 rest of the batch.  The repository `upsert_candles()` contract is unchanged.
 
+Every transaction that takes a lock on `candles` (or on another table the
+daily partition cutover locks) that blocks the live candle writer records
+when it asked for the lock and when it got it. When that transaction
+commits or rolls back, a wait or hold of one second or more, the writer's
+own lock wait, is logged as `slow candle fence: path=... table=... mode=...
+held_s=... wait_s=...`, where `path` is the repository method or partition
+step that took the lock. This names the holder behind a burst of candle
+writer lock timeouts.
+
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.
 Counters reset to zero on the next successful flush of that same stream.

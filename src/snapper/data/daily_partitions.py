@@ -30,6 +30,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import DBAPIError
 
+from snapper.data.candle_fence_timing import FenceHold
+from snapper.data.candle_fence_timing import record_fence_granted
+
 MarketDataTable = Literal["ticks", "candles", "trades"]
 
 FUTURE_LEAF_TARGET: Final[int] = 14
@@ -2478,7 +2481,18 @@ def _execute_cutover(
         connection.execute(text(_SET_LOCAL_TIME_ZONE_UTC))
         connection.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         connection.execute(text(f"SET LOCAL statement_timeout = '{CUTOVER_STATEMENT_TIMEOUT}'"))
+        requested_at = time.monotonic()
         connection.execute(text(f"LOCK TABLE {spec.table} IN ACCESS EXCLUSIVE MODE"))
+        record_fence_granted(
+            connection.info,
+            FenceHold(
+                "daily_partition_cutover",
+                spec.table,
+                "ACCESS EXCLUSIVE",
+                requested_at,
+                time.monotonic(),
+            ),
+        )
         _verify_prepared_ordinary_schema(connection, spec, anchor)
         for statement in statements:
             connection.execute(text(statement))
@@ -2521,7 +2535,18 @@ def _execute_ensure(
         connection.execute(text(_SET_LOCAL_TIME_ZONE_UTC))
         connection.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         connection.execute(text(f"SET LOCAL statement_timeout = '{CUTOVER_STATEMENT_TIMEOUT}'"))
+        requested_at = time.monotonic()
         connection.execute(text(f"LOCK TABLE {spec.table} IN ACCESS EXCLUSIVE MODE"))
+        record_fence_granted(
+            connection.info,
+            FenceHold(
+                "daily_partition_ensure",
+                spec.table,
+                "ACCESS EXCLUSIVE",
+                requested_at,
+                time.monotonic(),
+            ),
+        )
         default_name = f"{spec.table}_default"
         default_ref = next(
             (
@@ -2570,7 +2595,18 @@ def _execute_detach_attempt(
         connection.execute(text(_SET_LOCAL_TIME_ZONE_UTC))
         connection.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
         connection.execute(text(f"SET LOCAL statement_timeout = '{CUTOVER_STATEMENT_TIMEOUT}'"))
+        requested_at = time.monotonic()
         connection.execute(text(f"LOCK TABLE {spec.table} IN ACCESS EXCLUSIVE MODE"))
+        record_fence_granted(
+            connection.info,
+            FenceHold(
+                "daily_partition_detach",
+                spec.table,
+                "ACCESS EXCLUSIVE",
+                requested_at,
+                time.monotonic(),
+            ),
+        )
         observed = next(
             (
                 partition
