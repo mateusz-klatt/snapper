@@ -676,3 +676,19 @@ class TestKrakenSpotSubscribeHealthMarks:
         assert snapshot[("ticker", "ETH/USD")].status == "confirmed"
         assert ("ticker", "*") not in snapshot
         assert client._health_tracker.list_overdue_pending(now=1e12) == []
+
+
+def test_await_trade_replay_flags_only_the_named_trade_streams() -> None:
+    """The client forwards a broken connection's trade symbols to its tracker.
+
+    Given: A Spot client with BTC/EUR and ETH/EUR trade streams confirmed.
+    When: ETH/EUR's connection breaks and its stream awaits the replay.
+    Then: One entry is flagged and BTC/EUR keeps counting as live.
+    """
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+    client._health_tracker.mark_confirmed("trade", "ETH/EUR")
+    assert client.await_trade_replay(["ETH/EUR"]) == 1
+    snapshot = client._health_tracker.snapshot()
+    assert snapshot[("trade", "ETH/EUR")].awaiting_replay
+    assert not snapshot[("trade", "BTC/EUR")].awaiting_replay

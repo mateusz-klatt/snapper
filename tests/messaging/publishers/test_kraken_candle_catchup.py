@@ -5162,3 +5162,36 @@ def test_kraken_replays_priority_and_strategy_streams_first(
 
     with patch("snapper.messaging.publishers.kraken.kraken_websocket_to_native", to_native):
         assert publisher._replay_subscription_first(subscription) is first
+
+
+def test_kraken_withdraws_only_the_broken_connections_trade_streams() -> None:
+    """Only the trade symbols of the broken connection are handed to the client.
+
+    Given: A publisher whose broken connection carried trade, ticker and malformed entries.
+    When: The replay names that connection's subscriptions.
+    Then: The client is asked to await exactly the listed trade symbols.
+    """
+    publisher, _send = _live_hour_publisher()
+    client = MagicMock(spec=["await_trade_replay"])
+    client.await_trade_replay.return_value = 2
+    publisher._exchange_client = client
+    publisher._await_subscription_replay(
+        [
+            {"channel": "trade", "symbol": ["ETH/EUR", "SOL/EUR"]},
+            {"channel": "ticker", "symbol": ["BTC/EUR"]},
+            {"channel": "trade", "symbol": "XRP/EUR"},
+        ]
+    )
+    client.await_trade_replay.assert_called_once_with(["ETH/EUR", "SOL/EUR"])
+
+
+def test_kraken_await_replay_without_a_client_is_a_no_op() -> None:
+    """A publisher whose client is gone does nothing.
+
+    Given: A publisher without an exchange client.
+    When: The replay names a broken connection's subscriptions.
+    Then: Nothing raises.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._exchange_client = None
+    publisher._await_subscription_replay([{"channel": "trade", "symbol": ["ETH/EUR"]}])

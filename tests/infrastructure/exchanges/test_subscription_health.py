@@ -1777,3 +1777,60 @@ class TestNeverDataQuarantine:
         """
         tracker = SubscriptionHealthTracker(never_data_quarantine_after=10)
         assert tracker.never_data_quarantine_after == 10
+
+
+class TestAwaitReplay:
+    """A broken connection's trade streams stop counting as live until replayed."""
+
+    @staticmethod
+    def _tracker() -> SubscriptionHealthTracker:
+        """Build a tracker with BTC/EUR, ETH/EUR and SOL/EUR confirmed and NEW/EUR pending."""
+        tracker = SubscriptionHealthTracker()
+        for symbol in ("BTC/EUR", "ETH/EUR", "SOL/EUR"):
+            tracker.mark_confirmed("trade", symbol)
+        tracker.mark_pending("trade", "NEW/EUR")
+        return tracker
+
+    def test_only_the_named_confirmed_entries_await_their_replay(self) -> None:
+        """The broken connection's confirmed streams are flagged; other connections' are not.
+
+        Given: BTC/EUR on a healthy connection, ETH/EUR and SOL/EUR on a broken
+            one, and NEW/EUR still pending there,
+        When: The broken connection's symbols await their replay,
+        Then: Exactly ETH/EUR and SOL/EUR are flagged and keep their status.
+        """
+        tracker = self._tracker()
+        count = tracker.await_replay("trade", ["ETH/EUR", "SOL/EUR", "NEW/EUR", "GONE/EUR"])
+        snapshot = tracker.snapshot()
+        assert count == 2
+        flagged = {key[1] for key, entry in snapshot.items() if entry.awaiting_replay}
+        assert flagged == {"ETH/EUR", "SOL/EUR"}
+        assert snapshot[("trade", "ETH/EUR")].status == "confirmed"
+
+    def test_awaiting_entries_start_no_ack_timer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Awaiting a replay never sends an entry through the fast retry path.
+
+        Given: Confirmed entries that await their replay,
+        When: Overdue pending entries are listed well past the ACK timeout,
+        Then: Only the entry that really was pending is overdue.
+        """
+        _set_clock(monkeypatch, 0.0)
+        tracker = self._tracker()
+        tracker.await_replay("trade", ["ETH/EUR", "SOL/EUR"])
+        overdue = tracker.list_overdue_pending(now=1000.0)
+        assert [entry.symbol for entry in overdue] == ["NEW/EUR"]
+
+    def test_an_ack_or_a_data_frame_ends_the_wait(self) -> None:
+        """The new connection's ACK or first frame makes the stream live again.
+
+        Given: ETH/EUR and SOL/EUR awaiting their replay,
+        When: ETH/EUR is ACKed and SOL/EUR delivers a trade,
+        Then: Neither awaits its replay any more.
+        """
+        tracker = self._tracker()
+        tracker.await_replay("trade", ["ETH/EUR", "SOL/EUR"])
+        tracker.mark_confirmed("trade", "ETH/EUR")
+        tracker.mark_data_seen("trade", "SOL/EUR")
+        snapshot = tracker.snapshot()
+        assert not snapshot[("trade", "ETH/EUR")].awaiting_replay
+        assert not snapshot[("trade", "SOL/EUR")].awaiting_replay

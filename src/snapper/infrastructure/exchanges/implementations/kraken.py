@@ -3116,6 +3116,18 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"WebSocket tick subscription error: {e}")
             raise
 
+    def await_trade_replay(self, ws_symbols: list[str]) -> int:
+        """Stop treating these trade streams as live until the replay re-confirms them.
+
+        Args:
+            ws_symbols: Wire-format symbols of the trade subscriptions that a
+                broken connection carried.
+
+        Returns:
+            How many confirmed trade entries now await their replay.
+        """
+        return self._health_tracker.await_replay("trade", ws_symbols)
+
     def _seed_ticker_health(self, ws_symbols: list[str]) -> int:
         """Seed ticker health entries for the subscribed universe.
 

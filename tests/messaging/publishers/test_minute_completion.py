@@ -28,6 +28,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionStatus
 from snapper.infrastructure.exchanges._subscription_health import _SymbolEntry
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
@@ -1145,6 +1146,23 @@ class TestConfirmedTradeRoster:
         """
         snapshot = {("ticker", "XBT/USD"): _health_entry(channel="ticker")}
         assert confirmed_trade_symbols(snapshot, _to_native) == set()
+
+    def test_entries_awaiting_their_replay_are_ignored(self) -> None:
+        """A stream of a broken connection arms nothing until it is replayed.
+
+        Given: BTC/USD confirmed on a healthy connection and ETH/USD still
+            confirmed from a connection that broke,
+        When: The broken connection's streams await their replay and the roster
+            is projected,
+        Then: Only BTC-USD is armed, and ETH-USD returns once its ACK arrives.
+        """
+        tracker = SubscriptionHealthTracker()
+        tracker.mark_confirmed("trade", "XBT/USD")
+        tracker.mark_confirmed("trade", "ETH/USD")
+        tracker.await_replay("trade", ["ETH/USD"])
+        assert confirmed_trade_symbols(tracker.snapshot(), _to_native) == {"BTC-USD"}
+        tracker.mark_confirmed("trade", "ETH/USD")
+        assert confirmed_trade_symbols(tracker.snapshot(), _to_native) == {"BTC-USD", "ETH-USD"}
 
     def test_pending_entries_are_ignored(self) -> None:
         """A subscription awaiting its ACK arms nothing.

@@ -9,6 +9,7 @@ there is no symbol identity to track and a one-symbol retry has no meaning.
 
 import time
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import replace
 from math import ceil
@@ -116,6 +117,12 @@ class _SymbolEntry:
             that proved it exists once is never later mistaken for a
             never-confirmed subscription because an outage happened before a
             periodic health snapshot observed it.
+        awaiting_replay: True from a connection loss until this
+            subscription is confirmed again on the new connection, by an ACK
+            or a data frame. The status is left as it was, so the entry
+            neither enters the fast retry path nor starts an ACK timer while
+            the reconnect replay is still on its way to it, but nothing may
+            treat it as live in that time.
     """
 
     channel: str
@@ -134,6 +141,7 @@ class _SymbolEntry:
     quarantined: bool = False
     ever_seen_data: bool = False
     ever_confirmed: bool = False
+    awaiting_replay: bool = False
 
     def stale_reference(self) -> float:
         """Return the monotonic timestamp staleness is measured from.
@@ -378,6 +386,37 @@ class SubscriptionHealthTracker:
             ever_confirmed=ever_confirmed,
         )
 
+    def await_replay(self, channel: str, symbols: Iterable[str]) -> int:
+        """Stop treating a channel's confirmed subscriptions as live after a connection loss.
+
+        A reconnect replay re-sends the cached subscriptions one by one, paced
+        so the venue's rate limit holds, and a large roster takes many minutes.
+        Until a symbol's own subscription is confirmed again on the new
+        connection its stream is not live, though its entry still reads
+        confirmed from the old one. Marking the entries pending instead would
+        start their ACK timers and send every one of them through the fast
+        retry path alongside the replay, so only :attr:`_SymbolEntry.awaiting_replay`
+        is set.
+
+        Only the symbols of the connection that broke are named, so a stream
+        on another connection keeps its confirmation.
+
+        Args:
+            channel: Tracker channel key, such as ``trade``.
+            symbols: Wire-format symbols whose subscriptions the broken
+                connection carried.
+
+        Returns:
+            How many confirmed entries now await their replay.
+        """
+        count = 0
+        for symbol in symbols:
+            entry = self._entries.get((channel, symbol))
+            if entry is not None and entry.status == "confirmed":
+                entry.awaiting_replay = True
+                count += 1
+        return count
+
     def mark_confirmed(
         self,
         channel: str,
@@ -433,6 +472,7 @@ class SubscriptionHealthTracker:
             return
         entry.status = "confirmed"
         entry.confirmed_at = now
+        entry.awaiting_replay = False
         entry.last_error = None
         entry.stale_logged = False
         entry.retry_count = 0
@@ -532,6 +572,7 @@ class SubscriptionHealthTracker:
         entry.last_seen_data_at = now
         entry.stale_logged = False
         entry.ever_confirmed = True
+        entry.awaiting_replay = False
         if not entry.ever_seen_data:
             entry.ever_seen_data = True
         if entry.dark_recovery_count:

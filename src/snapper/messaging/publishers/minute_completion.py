@@ -160,13 +160,16 @@ def confirmed_trade_symbols(
         to_native: Wire-format to native-symbol converter for this venue.
 
     Returns:
-        Native symbols with a confirmed, non-quarantined trade subscription.
+        Native symbols with a confirmed, non-quarantined trade subscription
+        that is not still awaiting its replay after a connection loss.
     """
     native: set[str] = set()
     for (channel, wire_symbol), entry in snapshot.items():
         if channel != _TRADE_CHANNEL:
             continue
         if entry.status != "confirmed" or entry.quarantined or not entry.ever_confirmed:
+            continue
+        if entry.awaiting_replay:
             continue
         try:
             native.add(to_native(wire_symbol))

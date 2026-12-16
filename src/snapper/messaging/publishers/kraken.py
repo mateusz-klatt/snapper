@@ -1617,6 +1617,31 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         finally:
             _CURRENT_PUBLISHER.reset(token)
 
+    def _await_subscription_replay(self, subscriptions: list[dict[str, object]]) -> None:
+        """Withdraw liveness from a broken connection's trade streams until each is replayed.
+
+        The minute-completion emitter certifies a tradeless minute only for a
+        trade stream that is confirmed, and an entry still reads confirmed from
+        the connection that just broke. Without this, once the venue-wide
+        resubscribe settle ran out, flat bars would be certified for symbols the
+        paced replay had not re-sent yet.
+
+        Args:
+            subscriptions: Snapshot of the broken connector's subscription cache.
+        """
+        client = self._exchange_client
+        if client is None:
+            return
+        symbols = [
+            str(wire)
+            for subscription in subscriptions
+            if subscription.get("channel") == "trade"
+            and isinstance(listed := subscription.get("symbol"), list)
+            for wire in listed
+        ]
+        count = client.await_trade_replay(symbols)
+        logger.info(f"kraken: {count} trade streams await their reconnect replay")
+
     def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
         """Return True when a reconnect replay must re-send this subscription first.
 
