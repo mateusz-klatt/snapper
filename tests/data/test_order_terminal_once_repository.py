@@ -2,11 +2,13 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import PropertyMock
 from unittest.mock import patch
 
@@ -215,6 +217,57 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
     assert statements[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
     assert "hashtextextended('order_terminal:' || :client_order_id, 0)" in statements[1]
     assert session.execute.await_args_list[1].args[1] == {"client_order_id": "cid-7"}
+
+
+@pytest.mark.parametrize(
+    ("event_type", "exchange", "mode", "fenced"),
+    [
+        ("fill_observed", "kraken", "live", True),
+        ("order_terminal", "kraken", "live", True),
+        ("order_accepted", "kraken", "live", False),
+        ("fill_observed", "kraken-futures", "live", False),
+        ("fill_observed", "kraken", "paper", False),
+    ],
+)
+async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
+    event_type: str, exchange: str, mode: str, fenced: bool
+) -> None:
+    """Acquire the wallet fence before publishing evidence that can restore a claim."""
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    session = AsyncMock(spec=AsyncSession, add=MagicMock())
+    session.execute.return_value.first = MagicMock(return_value=None)
+
+    @asynccontextmanager
+    async def open_session() -> AsyncIterator[AsyncSession]:
+        """Return the captured transaction without opening a PostgreSQL connection."""
+        yield session
+
+    calls = MagicMock()
+    lock = AsyncMock()
+    calls.attach_mock(lock, "lock")
+    calls.attach_mock(session.add, "add")
+    row = _event(event_type=event_type)
+    row["exchange"] = exchange
+    row["mode"] = mode
+    with (
+        patch.object(
+            SQLAlchemyRepository,
+            "dialect_name",
+            new_callable=PropertyMock,
+            return_value="postgresql",
+        ),
+        patch.object(repository, "session", open_session),
+        patch.object(repository, "_acquire_execution_fence_lock", lock),
+        patch.object(repository, "_begin_order_terminal_transaction", AsyncMock()),
+    ):
+        if event_type == "order_terminal":
+            await repository.insert_order_terminal_once(row)
+        else:
+            await repository.insert_venue_event(row)
+
+    assert [call[0] for call in calls.mock_calls] == (["lock", "add"] if fenced else ["add"])
+    if fenced:
+        lock.assert_awaited_once_with(session, _WALLET)
 
 
 @pytest.mark.asyncio

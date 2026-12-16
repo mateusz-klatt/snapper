@@ -22,9 +22,16 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.engine import guard_scanner
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
-from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt_sweep import stop_live_trading
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
@@ -639,6 +646,7 @@ async def test_scanner_armed_break_halts_exposed_group_same_cycle(
         atomicity failure is halted immediately, not a cycle later.
     """
     trade_service = TradeService()
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _insert_group(
         _repo,
@@ -2109,7 +2117,7 @@ def _stub_instrument_lookups(
     )
     monkeypatch.setattr(repo, "get_instrument_spec", AsyncMock(return_value=spec))
     monkeypatch.setattr(
-        "snapper.application.engine.guard_scanner.require_live_order_notional", AsyncMock()
+        "snapper.application.engine.guard_scanner.require_live_notional_or_reduction", AsyncMock()
     )
 
 
@@ -2323,6 +2331,7 @@ async def test_sweep_compensating_flattens_terminal_long_leg(
         a reduce-only MARKET sell flatten command for the open qty is emitted.
     """
     outbox = MagicMock()
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     await _scanner(_repo, outbox=outbox)._scan_cycle(_T0)
@@ -2350,12 +2359,118 @@ async def test_sweep_compensating_flattens_short_leg_with_buy(
     Then: a reduce-only MARKET buy flatten is emitted — the flatten side follows
         the signed open qty, not the leg side.
     """
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=-1.0)
     await _scanner(_repo)._scan_cycle(_T0)
     flattens = await _flatten_commands(_repo, "grp-1")
     assert len(flattens) == 1
     assert flattens[0].side == "buy"
+
+
+async def _latch(repo: SQLAlchemyRepository) -> None:
+    """Commit a stop the way an automatic trigger does."""
+    async with repo.session() as session:
+        await latch_live_halt(session, "Wallet stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+
+
+@pytest.mark.parametrize("cause", ["cancelled", "refused"])
+async def test_live_halt_stopping_one_leg_never_flattens_the_other(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """Leave an exposure that the stop itself created to an operator.
+
+    Given: A pair whose first leg filled while the second leg's order was still
+        working when live trading stopped.
+    When: The sweep cancels that order, or the executor refuses it, the group
+        breaks, and the owner later resets the halt.
+    Then: The scanner asks for manual action and never writes a flatten order.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    monkeypatch.setattr(guard_scanner, "require_live_halt_admission", AsyncMock())
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _insert_leg(
+        _repo,
+        public_id="leg-1",
+        group_public_id="grp-1",
+        leg_index=1,
+        shard_key=_ETH_SHARD,
+        instrument="ETH-USD",
+        status="cancelled",
+        command_public_id="cmd-1",
+    )
+    await _insert_command(
+        _repo, public_id="cmd-1", correlation_id="c", shard_key=_ETH_SHARD, status="accepted"
+    )
+    if cause == "cancelled":
+        report = await stop_live_trading(
+            _repo, "Wallet stop", LiveHaltActor("owner", "owner", "rest")
+        )
+        assert [row.outcome for row in report.results] == ["requested"]
+    else:
+        await _latch(_repo)
+        assert await _repo.update_trade_command_status(
+            "cmd-1", "rejected", datetime.now(UTC), _SESSION, 9, last_error=LIVE_HALT_LATCHED
+        )
+    await _scanner(_repo)._scan_cycle(_T0)
+    await _scanner(_repo)._scan_cycle(_T1)
+    assert not await _flatten_commands(_repo, "grp-1")
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "manual_intervention"
+
+
+async def test_transient_halt_refusal_retries_the_compensation(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a compensation alive across a latch read failure.
+
+    Given: A filled leg of a broken pair and a latch that fails to read twice,
+        first before the order is built, then inside its transaction.
+    When: Three scan cycles run.
+    Then: The first two change nothing for an operator and the third flattens.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    unavailable = LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE)
+    gate = AsyncMock(side_effect=unavailable)
+    with monkeypatch.context() as broken:
+        broken.setattr(guard_scanner, "require_live_halt_admission", gate)
+        await _scanner(_repo)._scan_cycle(_T0)
+    gate.assert_awaited_once()
+    assert not await _flatten_commands(_repo, "grp-1")
+    with monkeypatch.context() as broken:
+        broken.setattr(
+            _repo, "claim_leg_and_insert_flatten_command", AsyncMock(side_effect=unavailable)
+        )
+        await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] != "manual_intervention"
+    await _scanner(_repo)._scan_cycle(_T1)
+    assert len(await _flatten_commands(_repo, "grp-1")) == 1
+
+
+async def test_live_halt_blocks_unproven_compensation(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never send a compensation that could add exposure, and do not wait forever.
+
+    Given: A wallet-wide halt and a filled pair leg with no proven live position.
+    When: The scanner runs at once and again after its patience has passed.
+    Then: It first keeps waiting, then escalates, and never writes a flatten order.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _latch(_repo)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "broken"
+    await _scanner(_repo)._scan_cycle(_T0 + timedelta(minutes=21))
+    group = await _repo.get_paired_execution_group("grp-1", _T0 + timedelta(minutes=30))
+    assert group is not None and group["status"] == "manual_intervention"
+    assert not await _flatten_commands(_repo, "grp-1")
 
 
 async def test_live_compensation_above_notional_cap_escalates(
@@ -2369,8 +2484,8 @@ async def test_live_compensation_above_notional_cap_escalates(
     """
     _stub_instrument_lookups(monkeypatch, _repo)
     monkeypatch.setattr(
-        "snapper.application.engine.guard_scanner.require_live_order_notional",
-        require_live_order_notional,
+        "snapper.application.engine.guard_scanner.require_live_notional_or_reduction",
+        require_live_notional_or_reduction,
     )
     now = datetime.now(UTC)
     _repo.get_active_setting_value = AsyncMock(
@@ -2570,6 +2685,7 @@ async def test_sweep_compensating_flatten_is_idempotent_across_cycles(
         the leg (compensating) so the second cycle no longer sees it as
         flatten-eligible.
     """
+    _simulate_fenced_futures(monkeypatch)
     _stub_instrument_lookups(monkeypatch, _repo)
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     scanner = _scanner(_repo)
@@ -3174,3 +3290,27 @@ async def test_sweep_halts_mirror_uses_scope_reason_key(
     assert trade_service.shard_halt_reasons_with_prefix("paired-execution:") == [
         (_BTC_SHARD, _SCOPE_KEY)
     ]
+
+
+def _simulate_fenced_futures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise compensation mechanics assuming the missing venue claim is available."""
+    monkeypatch.setattr(
+        "snapper.application.trade.live_halt_admission.require_fenced_venue", MagicMock()
+    )
+
+
+async def test_unfenced_futures_compensation_requires_operator(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unfenced live venue cannot receive an automatic flatten order.
+
+    Given: An exposed leg needs a futures flatten.
+    When: The scanner evaluates the unfenced venue.
+    Then: It requests manual intervention without creating a submit.
+    """
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "manual_intervention"
+    assert not await _flatten_commands(_repo, "grp-1")

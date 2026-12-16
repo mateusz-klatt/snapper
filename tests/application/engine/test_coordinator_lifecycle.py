@@ -27,6 +27,12 @@ from snapper.data.repository_types import TradeCommandRow
 from snapper.messaging.schemas.data import SignalData
 
 
+@pytest.fixture(autouse=True)
+def no_live_halt_sweeper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the live halt sweeper off repository doubles that store no latch."""
+    monkeypatch.setattr(TraderCoordinator, "_create_live_halt_sweeper_task", lambda self: None)
+
+
 @dataclass
 class _Worker:
     """Expose explicit entry, release and finalization rendezvous."""
