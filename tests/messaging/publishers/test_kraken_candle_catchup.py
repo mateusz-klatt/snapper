@@ -5081,3 +5081,26 @@ async def test_hour_published_live_is_not_repeated_after_a_reconnect_and_repair(
     repository = cast(MagicMock, publisher.repository)
     repository.upsert_historical_synthesized_candles.assert_awaited_once()
     send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "symbol,strategy,protected",
+    [
+        ("BTC-EUR", frozenset(), True),
+        ("SOL-EUR", frozenset({"SOL-EUR"}), True),
+        ("FWOG-EUR", frozenset(), False),
+    ],
+)
+def test_kraken_protects_strategy_and_priority_repair_keys(
+    symbol: str, strategy: frozenset[str], protected: bool
+) -> None:
+    """A full repair queue keeps the windows of strategy and catchup priority symbols.
+
+    Given: A strategy roster and the catchup's priority symbols.
+    When: A repair key's protection is read.
+    Then: Strategy and priority symbols are protected, others are not.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._strategy_symbols = _KrakenStrategySymbols(symbols=strategy)
+    key = _CandleRepairKey(symbol, "1h", HOUR)
+    assert publisher._candle_repair_key_protected(key) is protected

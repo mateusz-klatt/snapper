@@ -87,6 +87,7 @@ from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
@@ -1305,6 +1306,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 or policy.should_persist(ExchangeEnum.KRAKEN, "candles", key.symbol)
             ]
         )
+
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Protect the windows of strategy symbols and of the catchup's priority symbols.
+
+        Reads only the cached strategy roster, so a full queue never waits on
+        or triggers a lookup.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            True for a symbol a running strategy reads or a catchup priority symbol.
+        """
+        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
 
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""

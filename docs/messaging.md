@@ -1164,7 +1164,12 @@ Key properties:
     from durable 1m rows. Pending repair clears only after that synthesized
     output's exact writer acknowledgement. Queue eviction or a failed write
     re-arms bounded retries; an older output acknowledgement cannot clear a
-    newer correction or expanded source gate. The in-memory repair queue does
+    newer correction or expanded source gate. When the bounded in-memory
+    repair queue is full, it evicts the oldest key of a symbol no running
+    strategy reads and that is not a Kraken catchup priority symbol, so a feed
+    break that voids windows for every symbol cannot push out a strategy's
+    windows; with only such protected keys queued, a new unprotected key is
+    refused instead. The in-memory repair queue does
     not survive a hard restart, and exhausted or abandoned work still requires
     an explicit bounded recovery. Each SCD2 version keeps its own knowledge
     timestamp; corrections do not rewrite what an older horizon knew.

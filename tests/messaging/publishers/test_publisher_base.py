@@ -14060,3 +14060,87 @@ class TestEqualAuthors:
             assert [value.replace(tzinfo=UTC) for value in closed] == [author]
         finally:
             await repo.engine.dispose()
+
+
+def _protecting_publisher(
+    monkeypatch: pytest.MonkeyPatch, protected: frozenset[str]
+) -> DummyPublisher:
+    """Build a publisher whose full repair queue protects the given symbols."""
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 2)
+    monkeypatch.setattr(pub, "_candle_repair_key_protected", lambda key: key.symbol in protected)
+    return pub
+
+
+def _seed_repair(pub: DummyPublisher, symbol: str, minute: int) -> _CandleRepairKey:
+    """Queue one seeded-incomplete 5m repair and return its key."""
+    key = _CandleRepairKey(symbol, "5m", _candle_minute(10, minute))
+    pub._schedule_seeded_incomplete_candle_repair_key(key, frozenset({key.window_begin}))
+    return key
+
+
+def test_full_repair_queue_evicts_the_oldest_unprotected_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A break that voids windows for every symbol must not evict a strategy window.
+
+    Given: A full queue whose oldest key is protected and whose next is not.
+    When: A new unprotected repair arrives.
+    Then: The unprotected key is dropped and the protected one stays.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR"}))
+    strategy = _seed_repair(pub, "BTC-EUR", 0)
+    other = _seed_repair(pub, "FWOG-EUR", 5)
+    newer = _seed_repair(pub, "PEPE-EUR", 10)
+    assert list(pub._pending_candle_repairs) == [strategy, newer]
+    assert other not in pub._pending_candle_repairs
+
+
+def test_full_protected_queue_refuses_an_unprotected_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only protected keys queued: an unprotected one is refused, a protected one evicts.
+
+    Given: A full queue holding only protected keys.
+    When: An unprotected repair arrives, then a protected one.
+    Then: The unprotected key is refused, and the protected key replaces the oldest.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    second = _seed_repair(pub, "ETH-EUR", 5)
+    _seed_repair(pub, "FWOG-EUR", 10)
+    assert list(pub._pending_candle_repairs) == [first, second]
+    third = _seed_repair(pub, "BTC-EUR", 15)
+    assert list(pub._pending_candle_repairs) == [second, third]
+
+
+def test_full_repair_queue_protects_strategy_keys_for_sequenced_repairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The late-drop repair path makes room the same way.
+
+    Given: A full queue with a protected key ahead of an unprotected one.
+    When: A sequenced repair for another unprotected symbol is scheduled.
+    Then: Only the unprotected key is dropped.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR"}))
+    strategy = _seed_repair(pub, "BTC-EUR", 0)
+    other = _seed_repair(pub, "FWOG-EUR", 5)
+    sequenced = _CandleRepairKey("PEPE-EUR", "5m", _candle_minute(10, 10))
+    pub._schedule_candle_repair_key(
+        sequenced, 1, _LateCandleDropKey("PEPE-EUR", _candle_minute(10, 10))
+    )
+    assert list(pub._pending_candle_repairs) == [strategy, sequenced]
+    assert other not in pub._pending_candle_repairs
+
+
+def test_base_publisher_protects_no_repair_key() -> None:
+    """Without venue knowledge of strategy symbols nothing is protected.
+
+    Given: The base publisher.
+    When: A repair key's protection is read.
+    Then: It is not protected.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
+    assert pub._candle_repair_key_protected(key) is False

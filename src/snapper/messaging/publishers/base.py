@@ -3720,14 +3720,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 )
             self._candle_repair_event.set()
             return
-        if len(self._pending_candle_repairs) >= _CANDLE_REPAIR_PENDING_MAX:
-            dropped = next(iter(self._pending_candle_repairs))
-            self._drop_pending_candle_repair(dropped)
-            logger.error(
-                f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX}; "
-                f"dropped oldest key symbol={dropped.symbol} "
-                f"timeframe={dropped.timeframe} window={dropped.window_begin.isoformat()}"
-            )
+        if not self._make_room_for_candle_repair(key):
+            return
         self._set_pending_candle_repair(
             key,
             _PendingCandleRepair(
@@ -3761,17 +3755,62 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 self._link_repair_to_late_drop(key, late_key)
             self._candle_repair_event.set()
             return
-        if len(self._pending_candle_repairs) >= _CANDLE_REPAIR_PENDING_MAX:
-            dropped = next(iter(self._pending_candle_repairs))
-            self._drop_pending_candle_repair(dropped)
-            logger.error(
-                f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX}; "
-                f"dropped oldest key symbol={dropped.symbol} "
-                f"timeframe={dropped.timeframe} window={dropped.window_begin.isoformat()}"
-            )
+        if not self._make_room_for_candle_repair(key):
+            return
         self._set_pending_candle_repair(key, _PendingCandleRepair(required_sequence))
         self._link_repair_to_late_drop(key, late_key)
         self._candle_repair_event.set()
+
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Return whether a full repair queue must keep this key over unprotected ones.
+
+        Nothing is protected here. A venue whose strategies read some symbols
+        overrides it, so a burst of repairs for other symbols cannot evict theirs.
+
+        Args:
+            key: Pending or new repair key.
+
+        Returns:
+            False.
+        """
+        return False
+
+    def _make_room_for_candle_repair(self, key: _CandleRepairKey) -> bool:
+        """Free one slot for a new repair key when the queue is full.
+
+        The victim is the oldest unprotected key. When every queued key is
+        protected, a protected new key evicts the oldest one, and an
+        unprotected new key is refused instead, so a feed break that voids
+        windows for every symbol can never push out the windows strategies read.
+
+        Args:
+            key: New repair key that needs a slot.
+
+        Returns:
+            True when the key may be queued.
+        """
+        if len(self._pending_candle_repairs) < _CANDLE_REPAIR_PENDING_MAX:
+            return True
+        protected = self._candle_repair_key_protected
+        victim = next(
+            (queued for queued in self._pending_candle_repairs if not protected(queued)), None
+        )
+        if victim is None and not protected(key):
+            logger.error(
+                f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX} with protected keys only; "
+                f"refused key symbol={key.symbol} timeframe={key.timeframe} "
+                f"window={key.window_begin.isoformat()}"
+            )
+            return False
+        dropped = next(iter(self._pending_candle_repairs)) if victim is None else victim
+        self._drop_pending_candle_repair(dropped)
+        logger.error(
+            f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX}; "
+            f"dropped oldest {'protected' if victim is None else 'unprotected'} key "
+            f"symbol={dropped.symbol} timeframe={dropped.timeframe} "
+            f"window={dropped.window_begin.isoformat()}"
+        )
+        return True
 
     def _link_repair_to_late_drop(
         self, key: _CandleRepairKey, late_key: _LateCandleDropKey
