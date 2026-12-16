@@ -464,7 +464,7 @@ def _merge_fill_number(
     if left_dec is not None and right_dec is not None:
         left_d = Decimal(left_dec)
         right_d = Decimal(right_dec)
-        if left_d != right_d:
+        if not left_d.compare(right_d).is_zero():
             return False, None
         merged = left_dec if left_dec == right_dec else _canonical_fill_decimal(left_d)
         return True, merged
@@ -687,12 +687,12 @@ def _resolve_status_quantity_only(
     remaining or ``quantity == expected`` for total) before proving the fill.
     """
     proven_filled, filled = filled_pair
-    if filled == 0.0:
+    if not filled:
         consistent = (
             all_valid and qty > 0.0 and _matches_expected_amount(qty, context.expected_amount)
         )
         return qty, 0.0, qty, proven_filled is not None and consistent
-    if qty == 0.0:
+    if not qty:
         zero_corroborated = context.status == ExchangeOrderStatusEnum.CLOSED or (
             context.expected_amount is not None and math.isclose(filled, context.expected_amount)
         )

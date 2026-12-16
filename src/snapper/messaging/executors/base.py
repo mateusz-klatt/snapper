@@ -7445,7 +7445,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         block a proven page while genuine shortfalls still fail closed.
         """
         exact_sizes = [fill.size_decimal for fill in fills if fill.size_decimal is not None]
-        if prior_booked == 0.0 and len(exact_sizes) == len(fills):
+        if not prior_booked and len(exact_sizes) == len(fills):
             exact_sum = sum((Decimal(size) for size in exact_sizes), Decimal(0))
             return float(exact_sum) == target_total
         actual = math.fsum((prior_booked, *(fill.size for fill in fills)))
