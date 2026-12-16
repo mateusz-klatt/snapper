@@ -75,6 +75,7 @@ from uuid import uuid7
 from loguru import logger
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import Field
 from pydantic import TypeAdapter
 from pydantic import ValidationError
 from pydantic import field_validator
@@ -250,12 +251,10 @@ absorber ULP deviations and chosen absorber identities additively.
 """
 
 PNL_ANCHOR_CALC_VERSION: Final[str] = "5A.13"
-"""Contract version of a persisted activation anchor, independent of the read path.
+"""Contract version emitted by the exact-opening-mark anchor writer."""
 
-Anchor derivation stays exact-only, so the anchor of 2026-07-26 and every other
-persisted anchor remain valid under carried reads. A later change to how anchors
-are derived must bump this constant, not the timeline version.
-"""
+PNL_CARRIED_ANCHOR_CALC_VERSION: Final[str] = "5A.14-carry"
+"""Read contract for activation anchors with optional carried mark evidence."""
 
 PNL_SAMPLE_CALC_VERSION = _PNL_SAMPLE_CALC_VERSION
 """Re-exposed Phase-5B sample algorithm version.
@@ -295,7 +294,7 @@ omitted, so a busy window never looks indistinguishable from a complete one.
 """
 
 _ANCHOR_SCHEMA_VERSION: Final[Literal[3]] = 3
-"""Persisted activation payload version owned by the 5A.13 replay contract.
+"""Persisted activation payload version shared by both anchor replay contracts.
 
 Bumped 2 -> 3 when the opening payload gained its ``annulments`` audit: an
 anchor is permanent and its opening is derived from the EFFECTIVE prefix, so a
@@ -439,6 +438,21 @@ class _AnchorOpeningPayload(BaseModel):
     pools: tuple[_AnchorPoolPayload, ...]
     native_basket: dict[str, float]
     annulments: tuple[_AnchorAnnulmentPayload, ...]
+
+
+class _CarriedAnchorPoolPayload(_AnchorPoolPayload):
+    """Opening shard audit with an optional UTC close minute for its mark."""
+
+    t0_mark_source_minute: datetime | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+
+class _CarriedAnchorOpeningPayload(_AnchorOpeningPayload):
+    """Opening audit accepted under the carried-anchor calc version."""
+
+    pools: tuple[_CarriedAnchorPoolPayload, ...]
 
 
 class _AnchorWeightPayload(BaseModel):
@@ -919,7 +933,7 @@ def _validated_anchor_raw_unrealized(row: PortfolioPnlAnchorRow) -> float:
         or row["public_id"] != expected_public_id
         or row["epoch_public_id"] != row["public_id"]
         or row["point_kind"] != "anchor"
-        or row["calc_version"] != PNL_ANCHOR_CALC_VERSION
+        or row["calc_version"] not in (PNL_ANCHOR_CALC_VERSION, PNL_CARRIED_ANCHOR_CALC_VERSION)
         or row["valuation_status"] != "complete"
         or type(row["realized_pnl"]) is not float
         or not is_exact_zero(row["realized_pnl"])
@@ -938,7 +952,7 @@ def _validated_anchor_raw_unrealized(row: PortfolioPnlAnchorRow) -> float:
         or row["opening_basket_json"] is None
         or row["contributions_json"] is None
     ):
-        raise PnlAnchorEvidenceError("anchor row metadata is not canonical for 5A.13")
+        raise PnlAnchorEvidenceError("anchor row metadata is not canonical")
     _require_uuid(row["public_id"], "public_id")
     _require_uuid(row["session_id"], "session_id")
     _require_uuid(row["epoch_public_id"], "epoch_public_id")
@@ -962,8 +976,13 @@ def _decode_anchor_payloads(
     row: PortfolioPnlAnchorRow,
 ) -> tuple[_AnchorOpeningPayload, _AnchorContributionsPayload, dict[str, int]]:
     """Strictly decode canonical JSON payloads from one validated anchor row."""
+    opening_model = (
+        _CarriedAnchorOpeningPayload
+        if row["calc_version"] == PNL_CARRIED_ANCHOR_CALC_VERSION
+        else _AnchorOpeningPayload
+    )
     try:
-        opening_payload = _AnchorOpeningPayload.model_validate_json(
+        opening_payload = opening_model.model_validate_json(
             cast(str, row["opening_basket_json"]),
             strict=True,
         )
@@ -985,6 +1004,21 @@ def _decode_anchor_payloads(
     ):
         raise PnlAnchorEvidenceError("anchor payload JSON is not canonical")
     return opening_payload, contributions_payload, watermarks
+
+
+def _validate_anchor_mark_source_minutes(opening: _AnchorOpeningPayload, t0: datetime) -> None:
+    """Require each recorded source to be a whole UTC minute at or before t0."""
+    if not isinstance(opening, _CarriedAnchorOpeningPayload):
+        return
+    for pool in opening.pools:
+        source = pool.t0_mark_source_minute
+        if source is not None and (
+            source.utcoffset() != timedelta(0)
+            or source.second != 0
+            or source.microsecond != 0
+            or source > t0
+        ):
+            raise PnlAnchorEvidenceError("anchor mark source must be a UTC minute at or before t0")
 
 
 def _validate_anchor_annulment_topology(opening_payload: _AnchorOpeningPayload) -> None:
@@ -1109,9 +1143,10 @@ def _resolve_anchor_opening(
 
 
 def _parse_anchor(row: PortfolioPnlAnchorRow) -> _ResolvedPnlAnchor:
-    """Validate one persisted v2 anchor and rebuild its rebased kernel seed."""
+    """Validate a supported persisted anchor and rebuild its rebased kernel seed."""
     raw_unrealized = _validated_anchor_raw_unrealized(row)
     opening_payload, contributions_payload, watermarks = _decode_anchor_payloads(row)
+    _validate_anchor_mark_source_minutes(opening_payload, row["point_time"])
     _validate_anchor_payload_topology(opening_payload, contributions_payload)
     opening, frozen_marks = _resolve_anchor_opening(
         row,
