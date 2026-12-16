@@ -1489,6 +1489,22 @@ deadline. The sweep keeps moving while the minute is open, the refresh is in
 progress, or the cache is empty. An empty roster or a due replay with no
 eligible strategy symbols clears the pending replay, so the next break can
 refresh again. A failed refresh keeps the previous cache.
+When the Kraken SDK reconnects, it re-sends its cached public subscriptions
+one at a time, paced to stay under Kraken's message-rate limit. With a large
+roster this replay takes many minutes, and each stream stays dark until its
+own subscribe is re-sent. The replay therefore re-sends the streams of the
+priority symbols and of the symbols running strategies read exactly first;
+the rest keep their cached order.
+A trade stream can also go dark without a reconnect. Kraken Spot re-subscribes
+a silent trade stream after the stale threshold of 5 minutes when the symbol is
+one of those same symbols and its stream delivered trades in at least 48 of
+the 60 minutes before the silence; every other trade stream, including a listed
+one that is quiet, new or never streamed, waits 30 minutes, for which a long
+silence is normal. A replayed subscription keeps that history, and a fresh
+subscribe starts it over. The
+usual backoff paces a stream that stays dark, and a stream waiting for its
+re-subscribe is not re-sent. In native candle mode the strategy roster is not
+refreshed, so the list normally holds the priority symbols only.
 A deferred or transiently failed replay request gets one paced retry after
 the first attempts. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same

@@ -1,0 +1,403 @@
+"""Durable owner paging for every live halt latch.
+
+The scanner reads the latch history instead of a bus event, so it pages for a
+stop from any source: REST, the CLI or an automatic trigger that calls
+``latch_live_halt``. The stop never waits for it. A failed page is logged and
+the next scan tries again.
+"""
+
+import asyncio
+import contextlib
+from collections.abc import Awaitable
+from collections.abc import Callable
+from dataclasses import asdict
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from typing import Final
+
+from loguru import logger
+
+from snapper.application.notify.portfolio_drift_paging import (
+    resolve_portfolio_drift_recipient_operators,
+)
+from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import read_halt_protection
+from snapper.auth.domain.permissions import Permission
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import ContradictedOrder
+from snapper.data.live_halt_store import LatchedEpisode
+from snapper.data.live_halt_store import contradicted_orders
+from snapper.data.live_halt_store import latched_episodes
+from snapper.data.repository import Repository
+from snapper.data.repository_types import AlertEventInsertRow
+
+LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
+LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
+_FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
+_PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
+"""Age after which a released episode is history and no longer worth a page."""
+_ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+"""Use the order's lifetime for evidence that can reappear after any latch."""
+
+type AlertRowEmitter = Callable[[AlertEventInsertRow, datetime], Awaitable[None]]
+
+
+async def resolve_live_halt_recipients(repo: Repository, now: datetime) -> dict[str, str | None]:
+    """Map each user to page to an owning operator, when one exists.
+
+    The recipients are the owners of every active live wallet, as for a
+    portfolio drift page, and every user who may reset the halt.
+
+    Args:
+        repo: Repository for credentials, scope grants and users.
+        now: Reference time for active ownership.
+
+    Returns:
+        Mapping from user public id to operator public id or None.
+    """
+    recipients: dict[str, str | None] = {}
+    wallets = {
+        row["wallet_public_id"]
+        for row in await repo.list_active_wallet_credentials(now)
+        if row["exchange"] != ExchangeEnum.PAPER
+    }
+    for wallet in sorted(wallets):
+        owners = await resolve_portfolio_drift_recipient_operators(
+            repo=repo, wallet_public_id=wallet, now=now
+        )
+        for user, operator in owners.items():
+            recipients.setdefault(user, operator)
+    for user in await repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value):
+        recipients.setdefault(user, None)
+    return recipients
+
+
+def build_live_halt_alert_row(
+    episode: LatchedEpisode,
+    user_public_id: str,
+    operator_public_id: str | None,
+    protection: HaltProtection | None = None,
+) -> AlertEventInsertRow:
+    """Build the safety-critical page for one recipient of one episode.
+
+    Args:
+        episode: Latched episode.
+        user_public_id: Recipient.
+        operator_public_id: Owning operator of the recipient, when known.
+        protection: Details available for the follow-up page.
+
+    Returns:
+        The alert row for the normal persistence and delivery path.
+    """
+    details = _protection_payload(protection or HaltProtection("pending"))
+    follow_up = protection is not None
+    return AlertEventInsertRow(
+        user_public_id=user_public_id,
+        operator_public_id=operator_public_id,
+        wallet_public_id=None,
+        alert_type=LIVE_HALT_ALERT_TYPE,
+        priority="high",
+        is_safety_critical=True,
+        title="Live halt protection update" if follow_up else "Live trading stopped",
+        body=(
+            _protection_body(protection)
+            if protection is not None
+            else (
+                "The live halt was latched. Working live orders are being cancelled. "
+                "Protective cancel outcomes are pending. Open positions are unknown."
+            )
+        ),
+        payload={
+            "episode_id": episode.episode_id,
+            "latched_at": episode.latched_at.isoformat(),
+            "body_suppressed": False,
+            **details,
+        },
+        dedup_key=_dedup_key(episode, follow_up=follow_up),
+        thread_key=f"snapper.live_halt.{episode.episode_id}",
+        source_topic=None,
+    )
+
+
+def build_contradicted_order_alert_row(
+    order: ContradictedOrder,
+    user_public_id: str,
+    operator_public_id: str | None,
+) -> AlertEventInsertRow:
+    """Build the safety-critical page for an order whose fills contradict Kraken.
+
+    Args:
+        order: The contradicted order.
+        user_public_id: Recipient, an owner of the order's wallet or a resetter.
+        operator_public_id: Owning operator of the recipient, when known.
+
+    Returns:
+        The alert row for the normal persistence and delivery path.
+    """
+    cumulative = "" if order.stated is None else f" The recorded cumulative is {order.stated}."
+    report = (
+        f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
+        f"but its fill events show {order.shown}.{cumulative}"
+        if order.reported.is_finite()
+        else f"Order {order.client_order_id} has an unusable terminal execution total."
+    )
+    return AlertEventInsertRow(
+        user_public_id=user_public_id,
+        operator_public_id=operator_public_id,
+        wallet_public_id=None,
+        alert_type=LIVE_HALT_ALERT_TYPE,
+        priority="high",
+        is_safety_critical=True,
+        title="Live wallet exits held back",
+        body=(
+            f"{report} It keeps its full claim, and exits "
+            "of its asset larger than the rest wait until the record is reconciled."
+        ),
+        payload={
+            "client_order_id": order.client_order_id,
+            "live_wallet_public_id": order.wallet_public_id,
+            "reported": str(order.reported),
+            "stated": None if order.stated is None else str(order.stated),
+            "shown": str(order.shown),
+            "severity": "ERROR",
+            "body_suppressed": False,
+        },
+        dedup_key=f"live_halt.contradicted.{order.wallet_public_id}.{order.client_order_id}",
+        thread_key=f"snapper.order.{order.client_order_id}",
+        source_topic=None,
+    )
+
+
+def _dedup_key(episode: LatchedEpisode, *, follow_up: bool) -> str:
+    """Keep the original page key and use one distinct key for the detail page."""
+    suffix = ".protection" if follow_up else ""
+    return f"live_halt.{episode.episode_id}{suffix}"
+
+
+def _protection_payload(protection: HaltProtection) -> JsonObject:
+    """Encode the details without turning unknown evidence into empty lists."""
+    orders = protection.cancelled_protective_orders
+    positions = protection.open_positions
+    order_rows: list[JsonValue] | None = (
+        None if orders is None else [asdict(order) for order in orders]
+    )
+    position_rows: list[JsonValue] | None = (
+        None if positions is None else [asdict(position) for position in positions]
+    )
+    return {
+        "protective_cancels_state": protection.protective_cancels_state,
+        "cancelled_protective_orders": order_rows,
+        "open_positions": position_rows,
+    }
+
+
+def _protection_body(protection: HaltProtection) -> str:
+    """Summarize confirmed cancels and projected positions in the page itself."""
+    orders = ", ".join(
+        f"{order.instrument} {order.order_type}"
+        f"{' reduce-only' if order.reduce_only else ''}"
+        f" ({order.client_order_id or order.exchange_order_id})"
+        for order in protection.cancelled_protective_orders or ()
+    )
+    if not orders:
+        orders = (
+            "none confirmed"
+            if protection.protective_cancels_state == "known"
+            else protection.protective_cancels_state
+        )
+    elif protection.protective_cancels_state != "known":
+        orders += f" (other outcomes {protection.protective_cancels_state})"
+    if protection.protective_cancels_state != "known":
+        orders += ". Venue inventory or final cancel outcomes remain unknown"
+    positions = ", ".join(
+        f"{position.instrument} {position.side} {position.quantity:g}"
+        for position in protection.open_positions or ()
+    )
+    empty = "unknown" if protection.open_positions is None else "none"
+    return f"Cancelled protective orders: {orders}. Open positions: {positions or empty}."
+
+
+def _protected_wallets(protection: HaltProtection) -> set[str]:
+    """List the wallets whose data a protection page shows."""
+    wallets = {row.wallet_public_id for row in protection.open_positions or ()}
+    wallets.update(
+        row.wallet_public_id
+        for row in protection.cancelled_protective_orders or ()
+        if row.wallet_public_id is not None
+    )
+    return wallets
+
+
+async def _wallet_recipients(
+    repo: Repository, wallets: set[str], now: datetime
+) -> dict[str, set[str]]:
+    """Resolve wallet ownership before showing any wallet data to a recipient."""
+    return {
+        wallet: set(
+            await resolve_portfolio_drift_recipient_operators(
+                repo=repo, wallet_public_id=wallet, now=now
+            )
+        )
+        for wallet in sorted(wallets)
+    }
+
+
+def _scoped_protection(protection: HaltProtection, wallets: set[str]) -> HaltProtection:
+    """Keep only details visible to an owner of these wallets."""
+    orders = protection.cancelled_protective_orders
+    positions = protection.open_positions
+    return HaltProtection(
+        protection.protective_cancels_state,
+        None if orders is None else tuple(row for row in orders if row.wallet_public_id in wallets),
+        (
+            None
+            if positions is None
+            else tuple(row for row in positions if row.wallet_public_id in wallets)
+        ),
+    )
+
+
+class LiveHaltPagingScanner:
+    """Page every recipient once per latched episode."""
+
+    def __init__(
+        self,
+        *,
+        repo: Repository,
+        emit_alert_row: AlertRowEmitter,
+        interval_seconds: float = LIVE_HALT_SCAN_INTERVAL_SECONDS,
+    ) -> None:
+        """Wire the scanner to the sidecar's persistence and delivery path.
+
+        Args:
+            repo: Repository for latch, recipient and dedup reads.
+            emit_alert_row: Notify sidecar persistence and fanout sink.
+            interval_seconds: Pause between two scans.
+        """
+        self._repo = repo
+        self._emit_alert_row = emit_alert_row
+        self._interval_seconds = interval_seconds
+        self._loop_task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        """Start the scan loop, which scans once right away."""
+        self._loop_task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        """Cancel and await the scan loop when it exists."""
+        task, self._loop_task = self._loop_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _loop(self) -> None:
+        """Scan until cancelled, containing every failed pass."""
+        while True:
+            try:
+                await self.run_once()
+            except Exception as exc:
+                logger.error(
+                    "live_halt_paging: scan failed, retrying on the next tick: {}",
+                    type(exc).__name__,
+                )
+            await asyncio.sleep(self._interval_seconds)
+
+    async def run_once(self, now: datetime | None = None) -> None:
+        """Page every recipient that has no page for a latched episode yet.
+
+        Args:
+            now: Reference time override for tests.
+        """
+        reference = now if now is not None else datetime.now(UTC)
+        async with self._repo.session() as session:
+            episodes = await latched_episodes(session, reference - _PAGING_HORIZON)
+        recipients = await resolve_live_halt_recipients(self._repo, reference) if episodes else {}
+        if episodes and not recipients:
+            logger.critical("live_halt_paging: nobody to page for the latched live halt")
+        for episode in episodes:
+            for user, operator in sorted(recipients.items()):
+                await self._page(
+                    build_live_halt_alert_row(episode, user, operator),
+                    reference,
+                    episode.latched_at,
+                )
+        await self._page_contradicted(reference)
+        if recipients:
+            for episode in episodes:
+                await self._page_protection(episode, recipients, reference)
+
+    async def _page_contradicted(self, now: datetime) -> None:
+        """Page once per contradicted order, only to its wallet's owners and to resetters."""
+        async with self._repo.session() as session:
+            contradicted = await contradicted_orders(session)
+        if not contradicted:
+            return
+        wallets = sorted({order.wallet_public_id for order in contradicted})
+        owners = {
+            wallet: await resolve_portfolio_drift_recipient_operators(
+                repo=self._repo, wallet_public_id=wallet, now=now
+            )
+            for wallet in wallets
+        }
+        resetters: dict[str, str | None] = dict.fromkeys(await self._resetters())
+        for order in contradicted:
+            for user, operator in sorted((resetters | owners[order.wallet_public_id]).items()):
+                row = build_contradicted_order_alert_row(order, user, operator)
+                await self._page(row, now, _ORDER_DEDUP_SINCE)
+
+    async def _resetters(self) -> set[str]:
+        """List the users who may reset the latch and therefore see every wallet."""
+        return set(await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
+
+    async def _page_protection(
+        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
+    ) -> None:
+        """Send at most one detail page once the protective cancels settle."""
+        async with self._repo.session() as session:
+            protection = await read_halt_protection(
+                session, episode.episode_id, episode.latched_at, active=episode.active
+            )
+        incomplete = protection.protective_cancels_state != "known"
+        if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:
+            return
+        if not incomplete and not (
+            protection.cancelled_protective_orders or protection.open_positions
+        ):
+            return
+        owners = await _wallet_recipients(self._repo, _protected_wallets(protection), now)
+        resetters = await self._resetters()
+        for user, operator in sorted(recipients.items()):
+            visible = (
+                protection
+                if user in resetters
+                else _scoped_protection(
+                    protection, {wallet for wallet, users in owners.items() if user in users}
+                )
+            )
+            if incomplete or visible.cancelled_protective_orders or visible.open_positions:
+                await self._page(
+                    build_live_halt_alert_row(episode, user, operator, visible),
+                    now,
+                    episode.latched_at,
+                )
+
+    async def _page(self, row: AlertEventInsertRow, now: datetime, since: datetime) -> None:
+        """Emit one page unless it exists, keeping other recipients independent."""
+        try:
+            if not await check_dedup_since(
+                repo=self._repo,
+                user_public_id=row["user_public_id"],
+                dedup_key=str(row["dedup_key"]),
+                since=since,
+            ):
+                await self._emit_alert_row(row, now)
+        except Exception:
+            logger.exception(
+                "live_halt_paging: recipient {} failed, retrying on the next tick",
+                row["user_public_id"],
+            )

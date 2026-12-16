@@ -4664,6 +4664,23 @@ class KrakenExchangeClient(ExchangeClientBase):
             )
         await client.subscribe(params=params)
 
+    def set_fast_trade_dark_recovery(self, native_symbols: frozenset[str]) -> None:
+        """Recover the trade streams of these symbols early when they go dark.
+
+        Symbols without a known WebSocket name are skipped.
+
+        Args:
+            native_symbols: Native Spot symbols whose trade streams trade
+                often enough that a silence of the stale threshold means dark.
+        """
+        wire: set[str] = set()
+        for symbol in native_symbols:
+            try:
+                wire.add(native_to_kraken_websocket(symbol))
+            except ValueError:
+                continue
+        self._health_tracker.set_fast_dark_recovery("trade", frozenset(wire))
+
     async def _retry_subscribe(self, channel: str, symbol: str) -> None:
         """Retry a single Spot subscription without updating replay cache.
 
@@ -5056,8 +5073,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         ccxt_symbol = ccxt_order.get("symbol")
         native_symbol = ccxt_to_native(ccxt_symbol) if ccxt_symbol else ""
+        info = ccxt_order.get("info")
         return ExchangeOrderSnapshot(
             id=ccxt_order["id"],
+            reduce_only=ccxt_order.get("reduceOnly") is True
+            or (isinstance(info, dict) and info.get("reduce_only") is True),
             client_order_id=ccxt_order.get("clientOrderId"),
             symbol=native_symbol,
             side=_CCXT_SIDE_MAP.get(ccxt_order.get("side", ""), OrderSideEnum.BUY),
@@ -5132,6 +5152,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             fee_currency=_resolve_kraken_user_fee_currency(
                 native_symbol, _mapping_string_value(payload, "oflags"), fee
             ),
+            reduce_only=payload.get("reduce_only") is True,
         )
 
     def _convert_kraken_native_order(

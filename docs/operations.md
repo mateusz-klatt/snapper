@@ -1635,3 +1635,226 @@ and candle regeneration remain separate operations.
 `PNL_SAMPLE_CALC_VERSION` sample rows without `require_reconciled`. After a
 sample-version bump, the minimum-activation report counts as evidence only once
 the new version's correction frontier has passed the entire report window.
+
+## Live caps and closing orders
+
+The per-order EUR cap and strategy `max_order_base_qty` apply by default.
+The [wallet exposure rules](configuration.md#live-trading-interlock-kill-switch) already
+allow a Kraken exit fully covered by venue inventory to pass the wallet cap.
+To allow a proven reduction to exceed a cap that would otherwise refuse it,
+an administrator with `configure:system` can set
+`live_cap_reduction_exemption_enabled` to `"true"` through
+`POST /api/settings/live_cap_reduction_exemption_enabled/set`. Set it back
+to `"false"` to restore the default. Missing, invalid and unreadable values
+keep the caps in force. Each setting change records the administrator and the
+previous and new values in a `live-cap-reduction-exemption-set` audit row.
+
+The opt-in covers proven sells and reduce-only buys that close an existing
+short. For example, a bracket or trailing stop can buy back a short that
+has grown beyond the default EUR 25 order or EUR 100 wallet cap. A spot
+buy that adds exposure never qualifies.
+
+To qualify at admission and again at the send claim, the entire order
+must fit the current position after booking base-asset fees and accounting
+for other orders on the same side. An oversized order keeps the cap on its
+full quantity. Missing or stale position evidence also leaves the cap in
+force. The [reduction proof](#orders-while-the-latch-is-set) applies even
+when the latch is released.
+
+Each exemption adds a `live-cap-exemption` control audit row with reason
+code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
+reduce-only orders still require full coverage from a fresh venue snapshot
+at the send claim. For a fully covered limit sell, the exemption allows the
+reservation to use an aged mark with the usual buffer. New exposure still
+requires fresh marks for all pending orders. FX must always be fresh.
+
+## Wallet-wide live halt
+
+One durable latch stops live trading on every wallet and venue. Three sources
+can set it: `POST /api/live-halt/stop`, the CLI, and automatic triggers that
+call `latch_live_halt`.
+
+| Action | Permission | Roles |
+| ------ | ---------- | ----- |
+| `GET /api/live-halt/status` | `stop:live_trading` | `admin` |
+| `POST /api/live-halt/stop` | `stop:live_trading` | `admin` |
+| `POST /api/live-halt/reset` | `reset:live_halt` | `admin`, never an AI, delegate or service principal |
+
+Both `POST` routes take a JSON `reason`. Browser sessions use the normal CSRF
+token. From the application host, run
+`snapper stop-live-trading --operator NAME --reason REASON` against the
+configured database.
+
+### What a stop does
+
+1. The latch and its audit row commit first. From then on live orders are
+    refused unless they are proven to only reduce a position.
+2. The sweep then requests a cancel for every live order that was working or
+    being sent, on every wallet and venue. If the sweep fails, the latch stays.
+3. The trader repeats the sweep every five seconds while the latch is set. It
+    retries a refused cancel after 30 seconds. Repeating the stop retries at
+    once.
+4. Each live executor compares the venue's open orders with the latch in every
+    reconciliation cycle (60 seconds). It cancels an open order that no working
+    Snapper command explains. **This includes orders placed by hand at the
+    venue.** A cancel sent more than 90 seconds ago whose order is still open
+    counts as failed and is retried.
+5. Every owner of an active live wallet and every user with `reset:live_halt`
+    gets a safety-critical `live_halt_latched` alert on the next notification scan.
+    The first alert reports that cancels are pending and position details are
+    unknown. The scanner sends at most one follow-up per recipient and
+    episode, including across restarts. It waits for final protective cancel
+    outcomes and a successful post-stop inventory of open venue orders for
+    every exposed wallet. After five minutes it reports available facts and
+    what remains unknown, even if the venue is unreachable. Wallet owners see
+    their wallets. Reset permission holders see all available details.
+
+A Kraken close can be placed as soon as the unclaimed position covers it.
+When the wallet reserves a proven reduction under the latch, it records the
+episode in the same transaction.
+The sweep leaves that order alone for this episode only. The send claim
+checks the proof again. An earlier order, including a protective order, stays
+a target even if its host clock was fast. A later stop after reset covers
+orders admitted during the previous episode.
+
+For a missing acknowledgement, the sweep holds the cancel until the command,
+the order projection, a venue event or the open-order scan identifies the
+venue order. Check the wallet, venue, instrument and order identifiers if a
+cancel stays pending. Conflicting evidence needs reconciliation. An inventory
+scan cannot authorize a new venue-only cancel after its episode ends.
+
+**The stop never closes a position, and it cancels protective orders.** Resting
+stop-loss, take-profit and reduce-only orders are included in the sweep.
+The stop and status responses return `protection` with confirmed protective
+cancels and the available live position projection by wallet, instrument, side
+and quantity. A cancel request or refusal does not count as a cancellation.
+An empty `open_positions` list means the live projection is flat.
+`null` means the projection is unavailable. `protective_cancels_state`
+distinguishes pending and unknown evidence
+from known results. Refresh status for results recorded after the follow-up.
+A venue-confirmed cancellation of the order counts even when an earlier
+cancel request failed. Open positions may be without venue protection until
+you act.
+
+**With an open position, use the stop first.** Keep live mode enabled while
+closing the position. Set `live_trading_mode=halted` only once the wallet is
+flat. It blocks every live submit, including sells. After a key rotation
+restart the executor. If the old key was revoked, cancels cannot work until
+the executor loads the new key.
+When the stop cancels one leg of a paired trade, the other leg is not flattened
+automatically, also not after a reset. The group moves to
+`manual_intervention`.
+
+### Orders while the latch is set
+
+Only Kraken spot checks the stop in the transaction that claims a send.
+Walutomat and Kraken Futures refuse live submits, including probes, even
+with the latch released. Cancels and paper trading remain available.
+
+A Kraken spot order passes a set latch only when durable evidence proves all of the following:
+
+- it trades the product that holds the position: an unlevered sell against
+    owned inventory other than the wallet's EUR settlement balance, or a
+    `reduce_only` order against a margin position
+- its quantity, plus every other active claim on that side for the same
+    base asset, fits inside the position
+- the position already contains every stored fill for that pair
+
+An active sibling claims its full sent quantity across all pairs of the base
+asset. A BTC-USD sell can therefore hold back a BTC-EUR sell. Partial fills,
+terminal reports and reported cumulative quantities leave the claim in place.
+For example, with 1.0 BTC held and a sibling sale of 0.6 BTC, up to 0.4 BTC
+remains available to another sale. An exit of 0.9 BTC waits and can retry as
+`live_halt_reduction_unproven` when settlement releases the claim.
+
+The claim ends when wallet reconciliation closes the reservation. That
+requires two complete account snapshots that agree after the settlement delay
+and durable fills that account for Kraken's reported execution. Terminal
+quantities, including an explicit zero, must agree on the market's quantity
+step. A contradiction keeps the full claim or restores it if the reservation
+already closed. The next notification scan sends a
+safety-critical `live_halt_latched` alert at ERROR severity to the order's
+wallet owners and users with `reset:live_halt`. Each recipient sees one
+contradiction alert per order per episode.
+
+Trading mode still applies, and so do the caps as described under
+[Live caps and closing orders](#live-caps-and-closing-orders).
+
+| Reason code | Meaning | System reductions |
+| ----------- | ------- | ----------------- |
+| `live_halt_unfenced_venue` | The venue cannot check the latch while claiming the send | refused |
+| `live_halt_latched` | The order does not only reduce a position | refused |
+| `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late, or an unsettled sibling still claims what the wallet holds | retried |
+| `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
+
+An empty latch table reads as unavailable, never as released. Migration 0083
+seeds a release only when creating the table. Replaying the migration
+preserves a missing current row. A stop repairs it into a latched episode.
+Downgrade requires exactly one current row in the released state.
+
+The same migration adds a partial index over the current live create and
+submit commands, by wallet, market, side and id, so the sibling scan never
+reads closed revisions, paper orders or other wallets, and a partial lookup
+index on `control`. On PostgreSQL both are built `CONCURRENTLY` after the
+latch table change commits, with a 5 second lock timeout and a 15 minute
+statement timeout. An interrupted concurrent build can leave an INVALID index.
+Rerunning the upgrade drops such an index concurrently and builds it again,
+and the upgrade fails unless both indexes are valid afterwards. The check finds
+each index through its table, in that table's schema, and requires it to be
+valid, ready and live. An index of the same name in another schema on the
+search path is never probed or dropped.
+
+Downgrade first checks the release without a lock, then drops both indexes the
+same way, and only then locks the latch table, waiting at most 5 seconds,
+checks again and drops it. A timed out index drop leaves the latch and the revision in place, so the
+downgrade can simply be rerun. If a stop is set between the two checks, the
+downgrade is refused with the latch intact and only the two indexes gone.
+
+### Exits waiting for settlement
+
+1. Check the order and remaining position at Kraken. A sibling can hold back
+    a larger exit even after Kraken reports it terminal. A smaller exit can
+    proceed if the remaining quantity covers it.
+2. If the reported execution and durable fills agree, allow wallet
+    reconciliation to confirm the order. The observed wait is 60–300 seconds
+    under normal operation. It depends on when reconciliation sees the report,
+    the configured settlement delay and when two complete snapshots agree.
+    Failed reads, changing balances and several pending fills can extend it.
+    The executor retries within the original dispatch TTL. If a fired bracket
+    or trailing-stop child expires first, the plan can create a fresh child
+    once the previous command is durably proven unplaced and the exit passes
+    current admission. The plan retains the fired close across restarts. A
+    child with a send claim or ambiguous venue evidence stays in reconciliation.
+3. If contradictory or incomplete evidence keeps an urgent exit waiting, use
+    the existing owner manual stop path. Keep the latch set, confirm the
+    sibling orders and position at Kraken, and close the remaining position
+    by hand there. The latch sweep can cancel resting venue orders, including
+    orders placed by hand. Verify the fill and remaining position directly at
+    Kraken.
+4. Once the wallet is flat, follow [Releasing the latch](#releasing-the-latch).
+    An unresolved order requires the documented
+    `"override_unresolved": true`, which the reset audit records.
+
+Use [`live-wallet-release`](cli.md#live-wallet-release) for the documented
+operator release cases. The claim stays in place until two consecutive,
+unused account snapshots taken after the operator close agree on the position
+at the account that sent the order. The explicit
+old-account-unreachable override releases that account's claims. Contradictory
+fills keep an ordinary release claimed and remain visible to the halt pager.
+
+### Releasing the latch
+
+1. Read `GET /api/live-halt/status`. It lists the episode, the working orders
+    and their last cancel attempt. `pending` means the venue has not confirmed
+    yet. `failed` and `unrequested` need another sweep.
+2. Confirm the wallet is flat and set `live_trading_mode` to `halted`.
+3. Send `POST /api/live-halt/reset` with `reason` and the `episode_id` from
+    status. The reset is refused with `live_halt_episode_mismatch` when another
+    stop has happened since. Unresolved orders, including unconfirmed
+    venue-only cancellations, cause `live_halt_unresolved_orders`. Review
+    the orders at the venue. An administrator with reset permission can
+    explicitly send `"override_unresolved": true`. The reset audit records
+    the flag and the outstanding order identities.
+
+The reset leaves the mode halted. Enabling live trading again is a separate
+action.

@@ -16,6 +16,7 @@ from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Candle
+from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Setting
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
@@ -39,6 +40,30 @@ def admitting_caps_enforcer() -> TradingCapsEnforcer:
         spec=TradingCapsEnforcer,
         guard=_admit,
         guard_service_principal=_admit,
+    )
+
+
+def live_halt_row(*, latched: bool) -> LiveHaltLatch:
+    """Build the single open latch version that every live admission requires.
+
+    Args:
+        latched: Whether the row stops live trading.
+
+    Returns:
+        A complete unsaved latch version.
+    """
+    now = datetime.now(UTC)
+    return LiveHaltLatch(
+        scope="live",
+        state="latched" if latched else "released",
+        reason="fixture",
+        actor_kind="system",
+        actor="fixture",
+        episode_id=str(uuid7()) if latched else None,
+        latched_at=now if latched else None,
+        session_id=str(uuid7()),
+        sequence_id=1,
+        timestamp=now,
     )
 
 
