@@ -5,7 +5,6 @@ conservative backlog classification marks ONLY still-pending paper
 strategy submits as replay, and that downgrade removes everything.
 """
 
-import shutil
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -14,23 +13,11 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 
-ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
+from tests.helpers.sqlite_migration_template import SqliteRevisionTemplateCache
+from tests.helpers.sqlite_migration_template import make_alembic_config
+
 _ACTIVE = "9999-12-31 23:59:59.000000"
 _TS = "2026-07-11 08:00:00.000000"
-
-
-def _make_alembic_config(db_url: str) -> Config:
-    """Build an Alembic config pointed at the supplied database URL.
-
-    Args:
-        db_url: SQLAlchemy URL of the throwaway SQLite database.
-
-    Returns:
-        Configured :class:`Config` bound to ``db_url``.
-    """
-    cfg = Config(str(ALEMBIC_INI))
-    cfg.set_main_option("sqlalchemy.url", db_url)
-    return cfg
 
 
 def _insert_command(
@@ -96,52 +83,22 @@ def _origin_of(engine: sa.Engine, public_id: str) -> str:
     return str(value)
 
 
-@pytest.fixture(scope="module")
-def pre_provenance_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Build and close one genuinely migrated worker-local 0018 checkpoint.
-
-    Args:
-        tmp_path_factory: Factory for module-owned temporary template storage.
-
-    Returns:
-        Path to the closed database containing the real schema before migration 0019.
-    """
-    db_path = tmp_path_factory.mktemp("replay-provenance-template") / "template.db"
-    db_url = f"sqlite:///{db_path}"
-    command.upgrade(_make_alembic_config(db_url), "0018")
-    engine = sa.create_engine(db_url, future=True)
-    try:
-        with engine.connect() as connection:
-            busy, frames, checkpointed = connection.exec_driver_sql(
-                "PRAGMA wal_checkpoint(TRUNCATE)"
-            ).one()
-            if busy or frames != checkpointed:
-                raise RuntimeError("Replay provenance template has uncheckpointed SQLite writes")
-    finally:
-        engine.dispose()
-    wal_path = Path(f"{db_path}-wal")
-    if wal_path.exists() and wal_path.stat().st_size:
-        raise RuntimeError("Replay provenance template retains a nonempty SQLite WAL")
-    return db_path
-
-
 @pytest.fixture
 def pre_provenance_db(
-    tmp_path: Path, pre_provenance_template: Path
+    tmp_path: Path, sqlite_revision_templates: SqliteRevisionTemplateCache
 ) -> Iterator[tuple[sa.Engine, Config]]:
-    """Provide one private copy of the real pre-provenance checkpoint.
+    """Provide one private copy of the real pre-provenance 0018 checkpoint.
 
     Args:
         tmp_path: Pytest-provided temporary directory.
-        pre_provenance_template: Closed worker-local schema built by real migrations.
+        sqlite_revision_templates: Worker-local cache of closed migration templates.
 
     Yields:
-        Tuple of engine bound to the database and the config.
+        Tuple of engine bound to the database and the Alembic config.
     """
-    db_path = tmp_path / "replay_provenance.db"
-    shutil.copyfile(pre_provenance_template, db_path)
+    db_path = sqlite_revision_templates.clone("0018", tmp_path / "replay_provenance.db")
     db_url = f"sqlite:///{db_path}"
-    cfg = _make_alembic_config(db_url)
+    cfg = make_alembic_config(db_url)
     engine = sa.create_engine(db_url, future=True)
     try:
         yield engine, cfg
@@ -170,7 +127,7 @@ class TestReplayProvenanceMigration:
         _insert_command(engine, public_id="cmd-live", mode="live")
         _insert_command(engine, public_id="cmd-done", status="filled")
         _insert_command(engine, public_id="cmd-cancel", command_type="cancel")
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0019")
         assert _origin_of(engine, "cmd-backlog") == "replay"
         assert _origin_of(engine, "cmd-planned") == "live"
         assert _origin_of(engine, "cmd-live") == "live"
@@ -187,7 +144,7 @@ class TestReplayProvenanceMigration:
         """
         engine, cfg = pre_provenance_db
         _insert_command(engine, public_id="cmd-closed", known_to="2026-07-11 09:00:00.000000")
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0019")
         assert _origin_of(engine, "cmd-closed") == "live"
 
     def test_origin_check_rejects_unknown_value(
@@ -200,7 +157,7 @@ class TestReplayProvenanceMigration:
         Then: IntegrityError raises.
         """
         engine, cfg = pre_provenance_db
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0019")
         rejected_origin_insert = sa.text(
             "INSERT INTO trade_commands (public_id, command_type, "
             "shard_key, wallet_public_id, exchange, instrument, mode, "
@@ -219,12 +176,12 @@ class TestReplayProvenanceMigration:
     def test_downgrade_removes_columns(self, pre_provenance_db: tuple[sa.Engine, Config]) -> None:
         """Downgrading one step removes the three provenance columns.
 
-        Given: the migrated schema at head,
+        Given: the schema upgraded through migration 0019,
         When: ``alembic downgrade 0018`` runs,
         Then: origin and both window columns are gone.
         """
         engine, cfg = pre_provenance_db
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0019")
         command.downgrade(cfg, "0018")
         with engine.begin() as conn:
             cols = {
@@ -261,5 +218,5 @@ def test_paired_safety_commands_stay_live(
             ),
             {"ts": _TS, "kt": _ACTIVE},
         )
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0019")
     assert _origin_of(engine, "cmd-flatten") == "live"
