@@ -348,3 +348,66 @@ async def test_idle_engine_trades_when_none_of_its_orders_is_open(
     send = await _send_target(_coordinator(repository), engine)
     send.assert_awaited_once()
     assert engine.pending_client_order_id == "second"
+
+
+async def test_recall_refuses_the_target_when_another_shard_owns_the_order() -> None:
+    """Leave the engine untouched when the order's fill route belongs to another shard.
+
+    Given: An idle engine, its accepted order, and a fill route of the same order ID that
+        leads to another shard,
+    When: A target arrives,
+    Then: The trader raises, so the signal is refused, and the engine waits for nothing.
+    """
+    repository = _repository("accepted", ("order_accepted",))
+    engine = _idle_engine()
+    repository.get_active_commands_for_exchange.return_value = [_unfinished(engine)]
+    coordinator = _coordinator(repository)
+    coordinator._order_shard_keys["first"] = "paper.ETH-EUR.paper"
+    with pytest.raises(RuntimeError, match="first is routed to another shard"):
+        await _send_target(coordinator, engine)
+    assert (engine.order_in_flight, engine.pending_client_order_id) == (False, None)
+    assert engine._in_flight_since is None
+
+
+FOREIGN_SCOPES = [
+    pytest.param({"wallet_public_id": "other"}, id="another-wallet"),
+    pytest.param({"exchange": "kraken"}, id="another-venue"),
+    pytest.param({"instrument": "ETH-EUR"}, id="another-instrument"),
+]
+
+
+@pytest.mark.parametrize("scope", FOREIGN_SCOPES)
+async def test_foreign_fill_does_not_hide_an_open_order(scope: dict[str, str]) -> None:
+    """Recall an accepted order although a fill with its ID is stored elsewhere.
+
+    Given: An idle engine, its accepted order, and a fill of the same order ID in another
+        wallet, venue or instrument,
+    When: A target arrives,
+    Then: No order is sent and the engine waits for its own order.
+    """
+    repository = _repository("accepted")
+    repository.get_order_lifecycle_events.return_value = [
+        _event("order_accepted"),
+        _event("fill_observed", **scope),
+    ]
+    engine = _idle_engine()
+    repository.get_active_commands_for_exchange.return_value = [_unfinished(engine)]
+    send = await _send_target(_coordinator(repository), engine)
+    send.assert_not_awaited()
+    assert (engine.order_in_flight, engine.pending_client_order_id) == (True, "first")
+
+
+@pytest.mark.parametrize("scope", FOREIGN_SCOPES)
+async def test_foreign_acceptance_does_not_arm_an_idle_engine(scope: dict[str, str]) -> None:
+    """Ignore an acceptance that was stored for another wallet, venue or instrument.
+
+    Given: An idle engine and an unfinished command whose only acceptance is foreign,
+    When: A target arrives,
+    Then: The order is sent.
+    """
+    repository = _repository("accepted", ("order_accepted",), **scope)
+    engine = _idle_engine()
+    repository.get_active_commands_for_exchange.return_value = [_unfinished(engine)]
+    send = await _send_target(_coordinator(repository), engine)
+    send.assert_awaited_once()
+    assert engine.pending_client_order_id == "second"

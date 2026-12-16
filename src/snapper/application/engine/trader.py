@@ -7243,6 +7243,18 @@ class TraderCoordinator(RegisterableProcess):
             for event in events
         )
 
+    @staticmethod
+    def _own_paper_events(
+        engine: TradingEngineService, events: list[VenueEventRow]
+    ) -> list[VenueEventRow]:
+        """Return the paper events of the engine's own instrument and wallet."""
+        scope = (ExchangeEnum.PAPER, engine.instrument, engine.wallet_public_id or "")
+        return [
+            event
+            for event in events
+            if (event["exchange"], event["instrument"], event["wallet_public_id"]) == scope
+        ]
+
     async def _paper_order_ended_unfilled(
         self, engine: TradingEngineService, client_order_id: str
     ) -> bool:
@@ -7256,7 +7268,7 @@ class TraderCoordinator(RegisterableProcess):
         and must not carry an order ID of the venue.
 
         Only the paper venue, the engine's instrument and its own wallet can prove the
-        end of its order.
+        end of its order. A fill counts against the proof wherever it was stored.
 
         Args:
             engine: The paper engine that waits for the order.
@@ -7270,12 +7282,10 @@ class TraderCoordinator(RegisterableProcess):
         events = await repository.get_order_lifecycle_events([client_order_id])
         if self._has_fill(events):
             return False
-        scope = (ExchangeEnum.PAPER, engine.instrument, wallet_public_id)
         submit = [
             event["event_type"]
-            for event in events
-            if (event["exchange"], event["instrument"], event["wallet_public_id"]) == scope
-            and event["event_type"] in _SUBMIT_EVENTS
+            for event in self._own_paper_events(engine, events)
+            if event["event_type"] in _SUBMIT_EVENTS
         ]
         if submit:
             return submit[-1] == "order_terminal" or (
@@ -7302,6 +7312,10 @@ class TraderCoordinator(RegisterableProcess):
 
         Args:
             engine: A paper engine that waits for no order.
+
+        Raises:
+            RuntimeError: When another shard already owns the order's fill route. The
+                engine stays untouched, and the caller refuses the signal.
         """
         repository = cast(SQLAlchemyRepository, self.repository)
         commands = await repository.get_active_commands_for_exchange(
@@ -7315,15 +7329,33 @@ class TraderCoordinator(RegisterableProcess):
             ):
                 continue
             client_order_id = command["client_order_id"]
-            events = await repository.get_order_lifecycle_events([client_order_id])
+            events = self._own_paper_events(
+                engine, await repository.get_order_lifecycle_events([client_order_id])
+            )
             accepted = any(event["event_type"] == "order_accepted" for event in events)
             if not accepted or self._has_fill(events):
                 continue
             if await self._paper_order_ended_unfilled(engine, client_order_id):
                 continue
-            self._mark_order_in_flight(engine, client_order_id)
+            if not self._mark_order_in_flight(engine, client_order_id):
+                raise RuntimeError(f"open paper order {client_order_id} is routed to another shard")
             engine.rearm_pending_intent(client_order_id)
             return
+
+    @staticmethod
+    def _refresh_pending_guard(engine: TradingEngineService, client_order_id: str) -> bool:
+        """Give an order a fresh timeout window if the engine still waits for it.
+
+        Args:
+            engine: The engine whose guard is refreshed.
+            client_order_id: The order that the engine waited for before a read.
+
+        Returns:
+            False when a fill or a cancellation has released the engine meanwhile.
+        """
+        if engine.pending_client_order_id != client_order_id:
+            return False
+        return engine.rearm_pending_intent(client_order_id)
 
     async def _hold_guard_of_unsettled_paper_order(self, engine: TradingEngineService) -> None:
         """Keep the in-flight guard of a paper order until it is known to be settled.
@@ -7351,13 +7383,11 @@ class TraderCoordinator(RegisterableProcess):
             return
         if await self._paper_order_ended_unfilled(engine, client_order_id):
             return
-        if engine.pending_client_order_id != client_order_id:
-            return
-        engine.rearm_pending_intent(client_order_id)
-        logger.warning(
-            f"ZMQTrader: paper order {client_order_id} for {engine.instrument} is not "
-            f"settled, refusing new orders until its fill or cancellation arrives"
-        )
+        if self._refresh_pending_guard(engine, client_order_id):
+            logger.warning(
+                f"ZMQTrader: paper order {client_order_id} for {engine.instrument} is not "
+                f"settled, refusing new orders until its fill or cancellation arrives"
+            )
 
     async def _execute_routed_signal(
         self,
