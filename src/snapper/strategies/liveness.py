@@ -162,9 +162,9 @@ def resolve_stall_timeout(env_value: str | None) -> float:
             DEFAULT_STALL_TIMEOUT_SECONDS,
         )
         return DEFAULT_STALL_TIMEOUT_SECONDS
-    if math.isclose(parsed, 0.0, abs_tol=1e-9):
-        return 0.0
-    return max(parsed, MIN_STALL_TIMEOUT_SECONDS)
+    if parsed > 0.0:
+        return max(parsed, MIN_STALL_TIMEOUT_SECONDS)
+    return 0.0
 
 
 def stall_timeout_from_env() -> float:
