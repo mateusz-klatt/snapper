@@ -26,6 +26,7 @@ from enum import StrEnum
 from functools import lru_cache
 from functools import partial
 from itertools import batched
+from itertools import islice
 from operator import itemgetter
 from time import monotonic
 from time import perf_counter_ns
@@ -306,6 +307,9 @@ _CANDLE_REPAIR_MAX_CONCURRENCY: Final = 4
 
 _CANDLE_REPAIR_PENDING_MAX: Final = 100_000
 """Maximum number of pending synthesized-candle repair keys retained in memory."""
+
+_CANDLE_REPAIR_EVICTION_SCAN_MAX: Final = 1024
+"""Queued repair keys a full queue inspects to find an unprotected victim."""
 
 _CANDLE_REPAIR_MAX_ATTEMPTS: Final = 3
 """Maximum repair attempts before abandoning a permanently unavailable source window."""
@@ -2036,7 +2040,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         for key in voided:
             minutes = _window_minutes(key.window_begin, window_seconds(key.timeframe))
             self._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
-            pending = self._pending_candle_repairs[key]
+            pending = self._pending_candle_repairs.get(key)
+            if pending is None:
+                self._voided_candle_windows.discard(key)
+                continue
             settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
             pending.retry_at = max(pending.retry_at, settles_at)
 
@@ -3778,8 +3785,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _make_room_for_candle_repair(self, key: _CandleRepairKey) -> bool:
         """Free one slot for a new repair key when the queue is full.
 
-        The victim is the oldest unprotected key. When every queued key is
-        protected, a protected new key evicts the oldest one, and an
+        The victim is the oldest unprotected key among the first
+        :data:`_CANDLE_REPAIR_EVICTION_SCAN_MAX` queued keys, which bounds the
+        admission cost during a burst. When none of those is unprotected, a protected new key evicts the oldest one, and an
         unprotected new key is refused instead, so a feed break that voids
         windows for every symbol can never push out the windows strategies read.
 
@@ -3792,9 +3800,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if len(self._pending_candle_repairs) < _CANDLE_REPAIR_PENDING_MAX:
             return True
         protected = self._candle_repair_key_protected
-        victim = next(
-            (queued for queued in self._pending_candle_repairs if not protected(queued)), None
-        )
+        scanned = islice(self._pending_candle_repairs, _CANDLE_REPAIR_EVICTION_SCAN_MAX)
+        victim = next((queued for queued in scanned if not protected(queued)), None)
         if victim is None and not protected(key):
             logger.error(
                 f"candle repair queue exceeded {_CANDLE_REPAIR_PENDING_MAX} with protected keys only; "

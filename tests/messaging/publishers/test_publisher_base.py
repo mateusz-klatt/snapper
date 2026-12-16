@@ -14144,3 +14144,41 @@ def test_base_publisher_protects_no_repair_key() -> None:
     pub = DummyPublisher(symbols=["BTC-USD"])
     key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
     assert pub._candle_repair_key_protected(key) is False
+
+
+def test_refused_voided_window_is_skipped_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A voided window the full queue refuses must not break the rest of the handover.
+
+    Given: A full queue of protected keys.
+    When: A break hands over an unprotected voided window and then a protected one.
+    Then: The unprotected window is dropped from the voided set and the protected one queues.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    _seed_repair(pub, "ETH-EUR", 5)
+    thin = _CandleRepairKey("FWOG-EUR", "5m", _candle_minute(10, 10))
+    strategy = _CandleRepairKey("BTC-EUR", "5m", _candle_minute(10, 15))
+    pub._schedule_voided_candle_recoveries([thin, strategy])
+    assert thin not in pub._pending_candle_repairs
+    assert thin not in pub._voided_candle_windows
+    assert strategy in pub._pending_candle_repairs
+    assert first not in pub._pending_candle_repairs
+
+
+def test_full_queue_inspects_a_bounded_prefix_for_a_victim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission never walks the whole queue: past the scan bound it treats keys as protected.
+
+    Given: A full queue whose unprotected key lies beyond a scan bound of one.
+    When: An unprotected repair arrives.
+    Then: It is refused and the queue is unchanged.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR"}))
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_EVICTION_SCAN_MAX", 1)
+    strategy = _seed_repair(pub, "BTC-EUR", 0)
+    other = _seed_repair(pub, "FWOG-EUR", 5)
+    _seed_repair(pub, "PEPE-EUR", 10)
+    assert list(pub._pending_candle_repairs) == [strategy, other]
