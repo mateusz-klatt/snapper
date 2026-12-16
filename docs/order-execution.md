@@ -221,8 +221,11 @@ shown according to the selected execution route.
 
 The wallet checks the account's loss both when reserving an order and when
 claiming its send. A spot buy reserved before a breach can still be refused before
-it reaches Kraken. The send claim and automatic stop share the live halt
-transaction lock. The executor reads the account outside the wallet fence
+it reaches Kraken. The reservation, the send claim and the automatic stop share
+the live halt transaction lock, and both checks read the loss only while they
+hold it. A loss block defers an exit as a retryable unproven reduction when
+the held quantity covers it but another order still claims part of it, as the
+latch does. It never refuses that exit for good. The executor reads the account outside the wallet fence
 and verifies the loaded credential under that lock before storing a sample.
 When an invalid sample shows a possible breach, even on both readings,
 or an incoming payment cannot be valued, new exposure and reset freeze

@@ -32,6 +32,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
@@ -2375,7 +2376,7 @@ async def _latch(repo: SQLAlchemyRepository) -> None:
         await session.commit()
 
 
-@pytest.mark.parametrize("cause", ["cancelled", "refused"])
+@pytest.mark.parametrize("cause", ["cancelled", "refused", "loss_refused"])
 async def test_live_halt_stopping_one_leg_never_flattens_the_other(
     _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, cause: str
 ) -> None:
@@ -2383,8 +2384,9 @@ async def test_live_halt_stopping_one_leg_never_flattens_the_other(
 
     Given: A pair whose first leg filled while the second leg's order was still
         working when live trading stopped.
-    When: The sweep cancels that order, or the executor refuses it, the group
-        breaks, and the owner later resets the halt.
+    When: The sweep cancels that order, or the executor refuses it under the
+        latch or, before any latch, at the loss limit, the group breaks, and
+        the owner later resets the halt.
     Then: The scanner asks for manual action and never writes a flatten order.
     """
     _stub_instrument_lookups(monkeypatch, _repo)
@@ -2409,9 +2411,11 @@ async def test_live_halt_stopping_one_leg_never_flattens_the_other(
         )
         assert [row.outcome for row in report.results] == ["requested"]
     else:
-        await _latch(_repo)
+        if cause == "refused":
+            await _latch(_repo)
+        code = LIVE_HALT_LATCHED if cause == "refused" else LIVE_LOSS_LIMIT_REACHED
         assert await _repo.update_trade_command_status(
-            "cmd-1", "rejected", datetime.now(UTC), _SESSION, 9, last_error=LIVE_HALT_LATCHED
+            "cmd-1", "rejected", datetime.now(UTC), _SESSION, 9, last_error=code
         )
     await _scanner(_repo)._scan_cycle(_T0)
     await _scanner(_repo)._scan_cycle(_T1)

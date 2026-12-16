@@ -28,8 +28,10 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_loss_risk import AssetMark
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import alertable_funding
 from snapper.data.live_loss_store import alertable_outages
@@ -59,6 +61,7 @@ from tests.application.trade.test_live_wallet_admission import _wallet_executor
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import margin_position
+from tests.helpers.kraken_account import raw_order
 from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_loss import loss_anchor
 from tests.helpers.live_loss import loss_funding
@@ -331,6 +334,41 @@ async def test_proven_exit_under_block(
         command_id, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
     )
     await _cancel_stopped_wallet_order(case, _wallet_executor(case), sell, venue_id, monkeypatch)
+
+
+@pytest.mark.parametrize("state", _LOSS_BLOCKS)
+@pytest.mark.parametrize("boundary", ["reservation", "send"])
+async def test_loss_block_defers_a_contested_exit(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, state: str, boundary: str
+) -> None:
+    """Keep the way out open, as a retry, while another order claims part of it.
+
+    Given: One BTC held, an external open sale of 0.6 BTC and no latch.
+    When: A loss block appears, and a 0.7 BTC exit is reserved or sent.
+    Then: The exit is deferred as an unproven reduction, never refused for good,
+        and nothing reaches the venue.
+    """
+    case = wallet_case
+    await case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
+    await case.observation("1")
+    await _store_cash_position(case, 1.0)
+    external = case.request(0.6, OrderSideEnum.SELL)
+    case.venue.open["MANUAL"] = raw_order(external) | {"cl_ord_id": None}
+    await case.refresh_after(1)
+    exit_order = case.request(0.7, OrderSideEnum.SELL)
+    if boundary == "send":
+        await case.command(exit_order)
+    await _block(case, state, monkeypatch)
+    if boundary == "reservation":
+        with pytest.raises(CapsViolationError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+            await case.command(exit_order)
+    else:
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+            await case.gate().submit(exit_order)
+    assert not (await _state(case.primary)).latched
+    case.venue.create_order.assert_not_awaited()
+    assert await case.facts(exit_order.client_order_id) == set()
 
 
 @pytest.mark.parametrize("state", [*_LOSS_BLOCKS, "straddle"])

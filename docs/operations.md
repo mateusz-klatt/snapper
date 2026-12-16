@@ -1994,9 +1994,10 @@ closing the position. Set `live_trading_mode=halted` only once the wallet is
 flat. It blocks every live submit, including sells. After a key rotation
 restart the executor. If the old key was revoked, cancels cannot work until
 the executor loads the new key.
-When the stop cancels one leg of a paired trade, the other leg is not flattened
-automatically, also not after a reset. The group moves to
-`manual_intervention`.
+When the stop cancels or refuses one leg of a paired trade, the other leg is
+not flattened automatically, also not after a reset. The group moves to
+`manual_intervention`. A leg refused by the loss limit counts the same way,
+even when the refusal came before the latch was set.
 
 ### Orders while the latch is set
 

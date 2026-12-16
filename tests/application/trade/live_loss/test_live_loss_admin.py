@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport
 from httpx import AsyncClient
 from sqlalchemy import delete
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
@@ -24,6 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade import live_loss_admin
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
 from snapper.application.trade.live_halt import LiveHaltState
@@ -45,6 +47,7 @@ from snapper.auth.dependencies import get_current_user
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_loss_risk import AssetMark
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -53,6 +56,8 @@ from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import TradeCommand
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import TemporalVersionConflictError
@@ -846,6 +851,41 @@ async def test_pg_concurrent_seals_and_reset(monkeypatch: pytest.MonkeyPatch) ->
             await reset
         assert raised.value.code == "live_loss_limit_reached"
         assert (await _state(case.primary)).latched
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_command_waits_for_first_blocking_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse a command whose reservation raced the first breach.
+
+    Given an anchored account whose first breach sample holds the halt writer lock,
+    When a live command is admitted on another connection,
+    Then it waits for that sample and commits neither the command nor its reservation.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await case.observation("0")
+        order = case.request(0.1)
+        async with case.primary.session() as session:
+            outcome = await store_observation(
+                LiveLossStore(session, _request(case).wallet_id),
+                _seen("50"),
+                SequenceTracker(),
+                credential=case.credential,
+            )
+            assert outcome == "breach"
+            command = asyncio.create_task(case.command(order, case.rival))
+            await asyncio.sleep(0.1)
+            assert not command.done()
+            await session.commit()
+        with pytest.raises(CapsViolationError, match=LIVE_LOSS_LIMIT_REACHED):
+            await command
+        assert not (await _state(case.primary)).latched
+        async with case.primary.session() as session:
+            assert (
+                await session.scalar(select(func.count()).select_from(LiveWalletReservation)) == 0
+            )
+            assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)

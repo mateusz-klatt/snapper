@@ -48,17 +48,35 @@ async def require_live_loss_admission(
     reducing = may_only_reduce(order)
     if reducing and await proves_reduction(session, order):
         return
-    try:
-        refusal = await _refusal(
-            LiveLossStore(session, str(order.wallet_public_id)), account_id, datetime.now(UTC)
-        )
-    except Exception as exc:
-        logger.error("Live loss state unreadable, refusing live order: {}", type(exc).__name__)
-        refusal = LIVE_LOSS_STATE_UNAVAILABLE
+    refusal = await live_loss_refusal(session, order, account_id)
     if refusal is None:
         return
     logger.warning("Live loss halt refused {} {}: {}", order.side, order.quantity, refusal)
     raise LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN if reducing else refusal)
+
+
+async def live_loss_refusal(
+    session: AsyncSession, order: LiveHaltOrder, account_id: str
+) -> str | None:
+    """Read whether the loss rules forbid new exposure for this order's wallet now.
+
+    Unreadable loss state counts as a refusal, so a caller never treats it as clear.
+
+    Args:
+        session: Transaction that admits or claims the order.
+        order: Order whose wallet is checked.
+        account_id: Kraken account the wallet's last snapshot came from.
+
+    Returns:
+        The ``live_loss_*`` refusal code, or None when exposure may be added.
+    """
+    try:
+        return await _refusal(
+            LiveLossStore(session, str(order.wallet_public_id)), account_id, datetime.now(UTC)
+        )
+    except Exception as exc:
+        logger.error("Live loss state unreadable, refusing live order: {}", type(exc).__name__)
+        return LIVE_LOSS_STATE_UNAVAILABLE
 
 
 async def _refusal(store: LiveLossStore, account_id: str, now: datetime) -> str | None:
