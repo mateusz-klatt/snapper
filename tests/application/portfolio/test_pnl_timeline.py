@@ -2688,19 +2688,19 @@ class TestShortSide:
         )
 
     def test_unknown_spot_sell_closing_long_within_flat_tolerance_stays_complete(self) -> None:
-        """Rounding dust at flat on an unknown spot sell matches a single exact close."""
+        """Homogeneous legacy rounding dust closes cleanly while mixed or conflicting flows hold."""
         marks: MarkMap = {
             ("I1", _m(0)): 100.0,
             ("I1", _m(1)): 100.0,
             ("I1", _m(2)): 130.0,
         }
-        buy_spot = replace(
+        buy_unknown = replace(
             _exec("I1", 1, 0, "buy", 0.3, 100.0, fee=0.0, exchange="kraken"),
-            spot_financing="spot",
+            spot_financing="unknown",
         )
-        sell_part = replace(
+        sell_part_unknown = replace(
             _exec("I1", 2, 1, "sell", 0.1, 100.0, fee=0.0, exchange="kraken"),
-            spot_financing="spot",
+            spot_financing="unknown",
         )
         sell_rest_unknown = replace(
             _exec("I1", 3, 2, "sell", 0.2, 100.0, fee=0.0, exchange="kraken"),
@@ -2711,10 +2711,10 @@ class TestShortSide:
             spot_financing="unknown",
         )
         split_point = build_pnl_timeline(
-            (buy_spot, sell_part, sell_rest_unknown), (), marks, _window(2, 2)
+            (buy_unknown, sell_part_unknown, sell_rest_unknown), (), marks, _window(2, 2)
         ).points[0]
         single_point = build_pnl_timeline(
-            (buy_spot, sell_all_unknown), (), marks, _window(2, 2)
+            (buy_unknown, sell_all_unknown), (), marks, _window(2, 2)
         ).points[0]
         assert split_point.valuation_status == "complete"
         assert single_point.valuation_status == "complete"
@@ -2728,9 +2728,25 @@ class TestShortSide:
             spot_financing="unknown",
         )
         over_point = build_pnl_timeline(
-            (buy_spot, sell_part, material_overshoot), (), marks, _window(2, 2)
+            (buy_unknown, sell_part_unknown, material_overshoot), (), marks, _window(2, 2)
         ).points[0]
         assert over_point.valuation_status == "incomplete"
+
+        buy_spot = replace(buy_unknown, spot_financing="spot")
+        sell_margin = replace(sell_all_unknown, spot_financing="margin", price=120.0)
+        sell_conflict = replace(sell_all_unknown, spot_financing="conflict", price=120.0)
+        buy_conflict = replace(buy_unknown, spot_financing="conflict")
+        for blocked in (
+            (buy_spot, sell_all_unknown),
+            (buy_spot, sell_part_unknown),
+            (buy_spot, sell_conflict),
+            (buy_unknown, sell_margin),
+            (buy_unknown, replace(sell_part_unknown, spot_financing="spot")),
+            (buy_conflict,),
+        ):
+            held = build_pnl_timeline(blocked, (), marks, _window(2, 2)).points[0]
+            assert held.valuation_status == "incomplete"
+            assert any(r.reason == "fill_evidence_gap" for r in held.incompleteness_reasons)
 
     def test_simultaneous_clamped_cash_sell_preserves_margin_funding_attribution(self) -> None:
         """A zero-effective cash sell on a peer shard never strips simultaneous funding lineage."""

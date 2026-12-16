@@ -5314,13 +5314,17 @@ class TraderCoordinator(RegisterableProcess):
             or not isinstance(self.repository, SQLAlchemyRepository)
         ):
             return None
-        financing = await self.repository.get_shard_fill_financing(
+        financing = await self.repository.get_shard_pool_spot_financing(
             context.shard_key,
             context.wallet_public_id,
             since=checkpoint.get("position_opened_at"),
             until_venue_event_id=checkpoint.get("last_venue_event_id"),
         )
-        return financing if financing in ("spot", "margin") else None
+        if financing == "conflict":
+            raise AmbiguousSpotFinancingError(
+                "Kraken Spot checkpoint pool has conflicting cash/margin financing witnesses"
+            )
+        return financing
 
     async def _restore_checkpoint_trade_service(
         self,
@@ -5329,11 +5333,11 @@ class TraderCoordinator(RegisterableProcess):
         delta_events: list[VenueEventRow],
     ) -> bool:
         """Restore checkpoint state and delta events, quarantining ambiguous spot sells."""
-        pool_spot_financing = await self._resolve_checkpoint_pool_spot_financing(
-            context,
-            checkpoint,
-        )
         try:
+            pool_spot_financing = await self._resolve_checkpoint_pool_spot_financing(
+                context,
+                checkpoint,
+            )
             self._restore_trade_service_from_checkpoint(
                 checkpoint,
                 context.shard_key,

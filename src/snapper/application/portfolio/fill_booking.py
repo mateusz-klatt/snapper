@@ -16,10 +16,10 @@ from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 
-type SpotFillFinancing = Literal["spot", "margin", "unknown"]
+type SpotFillFinancing = Literal["spot", "margin", "unknown", "conflict"]
 """Durable financing classification for a Kraken Spot fill."""
 
-type SpotPoolFinancing = Literal["spot", "margin"]
+type SpotPoolFinancing = Literal["spot", "margin", "unknown"]
 """Active financing regime held by a non-flat Kraken Spot inventory pool."""
 
 
@@ -174,6 +174,10 @@ def resolve_effective_signed_quantity(
         AmbiguousSpotFinancingError: If a Kraken Spot sale with unproven
             financing would create or deepen a negative position.
     """
+    if exchange == ExchangeEnum.KRAKEN and spot_financing == "conflict":
+        raise AmbiguousSpotFinancingError(
+            "Kraken Spot fill has conflicting cash/margin financing witnesses"
+        )
     if (
         exchange == ExchangeEnum.KRAKEN
         and spot_financing == "unknown"
@@ -218,20 +222,22 @@ def validate_spot_pool_financing(
         AmbiguousSpotFinancingError: If the incoming fill conflicts with an
             open Kraken Spot pool's financing regime.
     """
-    if exchange != ExchangeEnum.KRAKEN or not math.isfinite(position_qty):
+    if exchange != ExchangeEnum.KRAKEN:
         return
-    if abs(position_qty) < FLAT_POSITION_TOLERANCE:
+    if spot_financing == "conflict":
+        raise AmbiguousSpotFinancingError(
+            "Kraken Spot fill has conflicting cash/margin financing witnesses"
+        )
+    if not math.isfinite(position_qty) or abs(position_qty) < FLAT_POSITION_TOLERANCE:
         return
     active_financing: SpotPoolFinancing | None = (
         "margin"
         if pool_spot_financing is None and position_qty <= -FLAT_POSITION_TOLERANCE
         else pool_spot_financing
     )
-    if active_financing is None:
+    if active_financing is None or spot_financing is None:
         return
-    if (spot_financing in ("spot", "margin") and spot_financing != active_financing) or (
-        active_financing == "margin" and spot_financing == "unknown"
-    ):
+    if spot_financing != active_financing:
         raise AmbiguousSpotFinancingError(
             "Kraken Spot fill financing conflicts with open position pool financing"
         )
@@ -270,6 +276,8 @@ def next_spot_pool_financing(
         return "spot"
     if spot_financing == "margin" or new_qty <= -FLAT_POSITION_TOLERANCE:
         return "margin"
+    if spot_financing == "unknown":
+        return "unknown"
     return None
 
 

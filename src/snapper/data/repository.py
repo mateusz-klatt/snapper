@@ -31894,23 +31894,14 @@ class SQLAlchemyRepository(Repository):
             )
             return list(result.scalars().all())
 
-    async def get_shard_fill_financing(
+    async def _load_shard_fill_financing_classifications(
         self,
         shard_key: str,
         wallet_public_id: str,
         since: datetime | None = None,
         until_venue_event_id: int | None = None,
-    ) -> Literal["spot", "margin"] | None:
-        """Classify every witnessed fill from consistent, fully scoped order intent.
-
-        NULL leverage means no borrowing; a positive integral leverage means
-        margin, including leverage one. Missing, foreign, mixed or conflicting
-        evidence never authorizes either classification. Current versions are
-        selected without coordinator-clock filters. An optional current-cycle
-        boundary retains unknown venue timestamps so uncertainty fails closed,
-        and an optional venue-event watermark bounds checkpoint queries to fills
-        at or before that checkpoint.
-        """
+    ) -> set[Literal["spot", "margin", "unknown", "conflict"]] | None:
+        """Load per-fill durable financing classifications for one shard window."""
         parsed = parse_shard_key(shard_key)
         if parsed is None or not wallet_public_id:
             return None
@@ -31928,21 +31919,63 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(VenueEvent.id <= until_venue_event_id)
             events = list((await session.execute(query)).scalars().all())
             scope = (wallet_public_id, parsed[0], parsed[1], parsed[2], shard_key)
-            if not events or not all(
-                self._financing_fill_scope_matches(event, scope, since) for event in events
-            ):
+            if not events:
                 return None
+            if not all(self._financing_fill_scope_matches(event, scope, since) for event in events):
+                return {"conflict"}
             client_ids = {event.client_order_id for event in events if event.client_order_id}
             command_ids = {event.command_public_id for event in events if event.command_public_id}
             evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
-        classifications = {
-            self._fill_financing_from_evidence(event, evidence, scope) for event in events
-        }
+        return {self._fill_financing_from_evidence(event, evidence, scope) for event in events}
+
+    async def get_shard_fill_financing(
+        self,
+        shard_key: str,
+        wallet_public_id: str,
+        since: datetime | None = None,
+        until_venue_event_id: int | None = None,
+    ) -> Literal["spot", "margin"] | None:
+        """Classify every witnessed fill from consistent, fully scoped order intent.
+
+        NULL leverage means no borrowing; a positive integral leverage means
+        margin, including leverage one. Missing, foreign, mixed or conflicting
+        evidence never authorizes either classification. Current versions are
+        selected without coordinator-clock filters. An optional current-cycle
+        boundary retains unknown venue timestamps so uncertainty fails closed,
+        and an optional venue-event watermark bounds checkpoint queries to fills
+        at or before that checkpoint.
+        """
+        classifications = await self._load_shard_fill_financing_classifications(
+            shard_key,
+            wallet_public_id,
+            since=since,
+            until_venue_event_id=until_venue_event_id,
+        )
         if classifications == {"spot"}:
             return "spot"
         if classifications == {"margin"}:
             return "margin"
         return None
+
+    async def get_shard_pool_spot_financing(
+        self,
+        shard_key: str,
+        wallet_public_id: str,
+        since: datetime | None = None,
+        until_venue_event_id: int | None = None,
+    ) -> Literal["spot", "margin", "unknown", "conflict"] | None:
+        """Classify active checkpoint pool financing, distinguishing conflicts from absence."""
+        classifications = await self._load_shard_fill_financing_classifications(
+            shard_key,
+            wallet_public_id,
+            since=since,
+            until_venue_event_id=until_venue_event_id,
+        )
+        if classifications is None:
+            return None
+        if "conflict" in classifications or len(classifications) != 1:
+            return "conflict"
+        return next(iter(classifications))
 
     @staticmethod
     def _financing_fill_scope_matches(
@@ -31962,14 +31995,15 @@ class SQLAlchemyRepository(Repository):
     async def get_fill_financing(
         self,
         events: Sequence[VenueEventRow],
-    ) -> dict[int, Literal["spot", "margin", "unknown"]]:
+    ) -> dict[int, Literal["spot", "margin", "unknown", "conflict"]]:
         """Classify durable scoped cash/margin financing for fill venue events.
 
         Matches each fill against current ``Order`` and ``TradeCommand`` rows
         within the exact ``(wallet, exchange, instrument, mode, shard_key)``
         scope. Unanimous ``None`` leverage yields ``"spot"``, unanimous positive
-        integer leverage yields ``"margin"``, and missing, foreign, zero, or
-        conflicting witnesses fail closed to ``"unknown"``.
+        integer leverage yields ``"margin"``, absent legacy witnesses yield
+        ``"unknown"``, and contradictory, foreign, or malformed witnesses fail
+        closed to ``"conflict"``.
         """
         if not events:
             return {}
@@ -32054,9 +32088,11 @@ class SQLAlchemyRepository(Repository):
         native_symbol: str | None,
         witness_commands: set[str],
         evidence: Sequence[_FillFinancingEvidence],
-    ) -> Literal["spot", "margin", "unknown"]:
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
         """Classify one Kraken Spot timeline execution using the shared financing rules."""
-        if native_symbol is None or len(witness_commands) > 1 or not source.wallet_public_id:
+        if len(witness_commands) > 1:
+            return "conflict"
+        if native_symbol is None or not source.wallet_public_id:
             return "unknown"
         command_id = next(iter(witness_commands)) if witness_commands else None
         scope = (
@@ -32066,19 +32102,18 @@ class SQLAlchemyRepository(Repository):
             source.mode,
             row["shard_key"],
         )
-        classified = SQLAlchemyRepository._classify_fill_financing(
+        return SQLAlchemyRepository._classify_fill_financing(
             client_id=row["client_order_id"],
             command_id=command_id,
             scope=scope,
             evidence=evidence,
         )
-        return classified or "unknown"
 
     @staticmethod
     def _venue_event_financing_from_evidence(
         event: VenueEventRow,
         evidence: Sequence[_FillFinancingEvidence],
-    ) -> Literal["spot", "margin", "unknown"]:
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
         """Classify one fill VenueEventRow using the shared scoped financing rules."""
         wallet_public_id = event.get("wallet_public_id") or ""
         if not wallet_public_id:
@@ -32090,29 +32125,30 @@ class SQLAlchemyRepository(Repository):
             event["mode"],
             event["shard_key"],
         )
-        classified = SQLAlchemyRepository._classify_fill_financing(
+        return SQLAlchemyRepository._classify_fill_financing(
             client_id=event.get("client_order_id"),
             command_id=event.get("command_public_id"),
             scope=scope,
             evidence=evidence,
         )
-        return classified or "unknown"
 
     @staticmethod
     def _resolve_financing_client_id(
         client_id: str | None,
         command_id: str | None,
         evidence: Sequence[_FillFinancingEvidence],
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[Literal["ok", "unknown", "conflict"], str | None]:
         """Resolve explicit or uniquely command-derived client order identity."""
         if client_id:
-            return True, client_id
+            return "ok", client_id
         if not command_id:
-            return False, None
+            return "unknown", None
         cmd_matches = [item for item in evidence if item.command_public_id == command_id]
+        if not cmd_matches:
+            return "unknown", None
         if len(cmd_matches) != 1 or not cmd_matches[0].client_order_id:
-            return False, None
-        return True, cmd_matches[0].client_order_id
+            return "conflict", None
+        return "ok", cmd_matches[0].client_order_id
 
     @staticmethod
     def _classify_fill_financing(
@@ -32121,22 +32157,24 @@ class SQLAlchemyRepository(Repository):
         command_id: str | None,
         scope: tuple[str, str, str, str, str],
         evidence: Sequence[_FillFinancingEvidence],
-    ) -> Literal["spot", "margin"] | None:
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
         """Require every matching witness to agree on scope and exact leverage."""
-        resolved, effective_client_id = SQLAlchemyRepository._resolve_financing_client_id(
+        status, effective_client_id = SQLAlchemyRepository._resolve_financing_client_id(
             client_id,
             command_id,
             evidence,
         )
-        if not resolved:
-            return None
+        if status != "ok":
+            return status
         matches = [
             item
             for item in evidence
             if item.client_order_id == effective_client_id
             or (command_id and item.command_public_id == command_id)
         ]
-        if not matches or not all(
+        if not matches:
+            return "unknown"
+        if not all(
             SQLAlchemyRepository._financing_row_scope_matches(
                 item,
                 effective_client_id,
@@ -32145,17 +32183,17 @@ class SQLAlchemyRepository(Repository):
             )
             for item in matches
         ):
-            return None
+            return "conflict"
         command_ids = {item.command_public_id for item in matches if item.command_public_id}
         if len(command_ids) > 1 or (command_id and not command_ids):
-            return None
+            return "conflict"
         leverages = {item.leverage for item in matches}
         if leverages == {None}:
             return "spot"
         if len(leverages) != 1:
-            return None
+            return "conflict"
         leverage = next(iter(leverages))
-        return "margin" if type(leverage) is int and leverage > 0 else None
+        return "margin" if type(leverage) is int and leverage > 0 else "conflict"
 
     @staticmethod
     async def _load_fill_financing_evidence(
@@ -32263,7 +32301,7 @@ class SQLAlchemyRepository(Repository):
         event: VenueEvent,
         evidence: list[_FillFinancingEvidence],
         scope: tuple[str, str, str, str, str],
-    ) -> Literal["spot", "margin"] | None:
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
         """Require every matching witness to agree on identity and exact leverage."""
         return SQLAlchemyRepository._classify_fill_financing(
             client_id=event.client_order_id,

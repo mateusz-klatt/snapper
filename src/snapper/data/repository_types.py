@@ -943,7 +943,7 @@ class PnlTimelineExecutionRow(TypedDict):
     timestamp: datetime
     exec_id: str | None
     trade_id: str | None
-    spot_financing: NotRequired[Literal["spot", "margin", "unknown"]]
+    spot_financing: NotRequired[Literal["spot", "margin", "unknown", "conflict"]]
 
 
 class PnlTimelineOpeningExecutionRow(PnlTimelineExecutionRow):
@@ -2476,7 +2476,7 @@ class VenueEventRow(TypedDict):
     liquidity_role: NotRequired[str]
     paired_group_id: NotRequired[str | None]
     linear_contract_size: NotRequired[Decimal]
-    spot_financing: NotRequired[Literal["spot", "margin", "unknown"]]
+    spot_financing: NotRequired[Literal["spot", "margin", "unknown", "conflict"]]
 
 
 class TradeProjectionCheckpointRow(TypedDict):

@@ -317,10 +317,19 @@ def test_validate_and_next_spot_pool_financing_reject_mixed_cash_and_margin_pool
     validate_spot_pool_financing("kraken", float("nan"), "margin", "spot")
     validate_spot_pool_financing("kraken", 0.0, "margin", "spot")
     validate_spot_pool_financing("kraken", 1.0, None, "spot")
-    validate_spot_pool_financing("kraken", 1.0, "spot", "unknown")
+    validate_spot_pool_financing("kraken", 1.0, "spot", None)
     validate_spot_pool_financing("kraken", 1.0, "spot", "spot")
     validate_spot_pool_financing("kraken", -1.0, "margin", "margin")
+    validate_spot_pool_financing("kraken", 1.0, "unknown", "unknown")
 
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", 0.0, 0.10, spot_financing="conflict")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 0.0, None, "conflict")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "spot", "conflict")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "spot", "unknown")
     with pytest.raises(AmbiguousSpotFinancingError):
         validate_spot_pool_financing("kraken", 1.0, "margin", "spot")
     with pytest.raises(AmbiguousSpotFinancingError):
@@ -329,6 +338,10 @@ def test_validate_and_next_spot_pool_financing_reject_mixed_cash_and_margin_pool
         validate_spot_pool_financing("kraken", 1.0, "spot", "margin")
     with pytest.raises(AmbiguousSpotFinancingError):
         validate_spot_pool_financing("kraken", 1.0, "margin", "unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "unknown", "margin")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "unknown", "spot")
     with pytest.raises(AmbiguousSpotFinancingError):
         validate_spot_pool_financing("kraken", -1.0, None, "spot")
 
@@ -339,7 +352,8 @@ def test_validate_and_next_spot_pool_financing_reject_mixed_cash_and_margin_pool
     assert next_spot_pool_financing("kraken", 1.0, None, "spot") == "spot"
     assert next_spot_pool_financing("kraken", 1.0, None, "margin") == "margin"
     assert next_spot_pool_financing("kraken", -1.0, None, None) == "margin"
-    assert next_spot_pool_financing("kraken", 1.0, None, "unknown") is None
+    assert next_spot_pool_financing("kraken", 1.0, None, "unknown") == "unknown"
+    assert next_spot_pool_financing("kraken", 1.0, None, None) is None
     with pytest.raises(AmbiguousSpotFinancingError):
         resolve_effective_signed_quantity("kraken", 0.04, -0.10, spot_financing="unknown")
     with pytest.raises(AmbiguousSpotFinancingError):

@@ -647,13 +647,13 @@ async def test_repository_get_fill_financing_and_no_bypass_override(tmp_path: Pa
         assert resolved == {
             10: "spot",
             11: "margin",
-            12: "unknown",
-            25: "unknown",
-            13: "unknown",
-            14: "unknown",
+            12: "conflict",
+            25: "conflict",
+            13: "conflict",
+            14: "conflict",
             15: "margin",
-            16: "unknown",
-            17: "unknown",
+            16: "conflict",
+            17: "conflict",
             18: "unknown",
             19: "unknown",
         }
@@ -671,7 +671,7 @@ async def test_repository_get_fill_financing_and_no_bypass_override(tmp_path: Pa
         await coordinator._resolve_spot_fill_financing(fresh_events)
         assert fresh_events[0]["spot_financing"] == "spot"
         assert fresh_events[1]["spot_financing"] == "margin"
-        assert fresh_events[2]["spot_financing"] == "unknown"
+        assert fresh_events[2]["spot_financing"] == "conflict"
 
         non_dict_repo = AsyncMock(spec=SQLAlchemyRepository)
         coordinator.repository = non_dict_repo
@@ -1643,7 +1643,7 @@ async def test_pnl_timeline_spot_financing_helpers_fail_closed_on_missing_metada
                 witness_commands={"cmd-1", "cmd-2"},
                 evidence=[],
             )
-            == "unknown"
+            == "conflict"
         )
         async with repo.session() as session:
             await repo._attach_pnl_timeline_spot_financing(session, source, [row])
@@ -1736,8 +1736,8 @@ async def _seed_command_only_spot_sell(
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param((None, 2, "unknown", None, None), id="order-cash-cmd-margin"),
-        pytest.param((2, None, "unknown", None, None), id="order-margin-cmd-cash"),
+        pytest.param((None, 2, "conflict", None, None), id="order-cash-cmd-margin"),
+        pytest.param((2, None, "conflict", None, None), id="order-margin-cmd-cash"),
         pytest.param((2, 2, "margin", "margin", -0.10), id="both-margin"),
         pytest.param((None, None, "spot", "spot", 0.0), id="both-cash"),
     ],
@@ -1968,12 +1968,12 @@ async def test_command_only_mixed_batch_and_ambiguous_identities(tmp_path: Path)
             _make_venue_event(6, client_order_id=None, command_public_id=cmd_sib_a),
         ]
         assert await repo.get_fill_financing(batch) == {
-            1: "unknown",
+            1: "conflict",
             2: "margin",
             3: "spot",
             4: "unknown",
-            5: "unknown",
-            6: "unknown",
+            5: "conflict",
+            6: "conflict",
         }
     finally:
         await repo.engine.dispose()
@@ -2867,3 +2867,451 @@ async def test_saved_legacy_anchor_ambiguous_or_unbacked_short_fails_closed(
             )
     finally:
         await repo_unbacked.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("order_leverage", "command_leverage", "sell_size"),
+    [
+        pytest.param(None, 2, 0.10, id="equal-close-order-cash-cmd-margin"),
+        pytest.param(2, None, 0.10, id="equal-close-order-margin-cmd-cash"),
+        pytest.param(None, 2, 0.05, id="partial-close-order-cash-cmd-margin"),
+        pytest.param(2, None, 0.05, id="partial-close-order-margin-cmd-cash"),
+    ],
+)
+async def test_covered_contradictory_sale_on_cash_long_holds_without_mutation(
+    tmp_path: Path,
+    order_leverage: int | None,
+    command_leverage: int | None,
+    sell_size: float,
+) -> None:
+    """Contradictory equal or partial closes on a cash long hold before mutating any state.
+
+    Given: A confirmed Kraken Spot cash long of 0.10 ETH at 1,900 EUR followed by a
+        covered sale whose Order and TradeCommand leverages contradict each other,
+    When: live engine, TradeService, checkpoint reload, and PnlTimeline process the sale,
+    Then: get_fill_financing classifies the sale as conflict, every projection surface
+        holds before mutating position, cash, fees, realized P&L, or seen_exec_ids,
+        and PnlTimeline withholds with fill_evidence_gap.
+    """
+    shard = _shard_key()
+    repo = _make_repo(
+        tmp_path, f"covered-conflict-{order_leverage}-{command_leverage}-{sell_size}.db"
+    )
+    try:
+        await _seed_eth_eur_instrument(repo)
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000g001",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-cov-buy",
+                        created_at=_T0,
+                        side="buy",
+                        order_type="limit",
+                        size=0.10,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000g002",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-cov-buy",
+                        side="buy",
+                        status="filled",
+                        fill_price=1900.0,
+                        fill_size=0.10,
+                        cum_fill_size=0.10,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-cov-buy",
+                        trade_id="trade-cov-buy",
+                        venue_timestamp=_T0,
+                        received_at=_T0,
+                    ),
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000g003",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=5,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-cov-sell",
+                        created_at=_T1,
+                        side="sell",
+                        order_type="limit",
+                        size=sell_size,
+                        status="filled",
+                        leverage=order_leverage,
+                    ),
+                    TradeCommand(
+                        public_id="019d0000-0000-7000-8000-00000000g004",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=6,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="submit",
+                        client_order_id="cid-cov-sell",
+                        venue_client_id="vc-cov-sell",
+                        side="sell",
+                        quantity=sell_size,
+                        order_type="limit",
+                        leverage=command_leverage,
+                        status="filled",
+                        created_at=_T1,
+                    ),
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000g005",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=7,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-cov-sell",
+                        side="sell",
+                        status="filled",
+                        fill_price=2000.0,
+                        fill_size=sell_size,
+                        cum_fill_size=sell_size,
+                        fee=2.0,
+                        fee_asset="EUR",
+                        exec_id="exec-cov-sell",
+                        trade_id="trade-cov-sell",
+                        venue_timestamp=_T1,
+                        received_at=_T1,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000g006",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=8,
+                        order_public_id="019d0000-0000-7000-8000-00000000g001",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=1,
+                        exec_id="exec-cov-buy",
+                        trade_id="trade-cov-buy",
+                        side="buy",
+                        status="filled",
+                        price=1900.0,
+                        size=0.10,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        executed_at=_T0,
+                    ),
+                    Execution(
+                        public_id="019d0000-0000-7000-8000-00000000g007",
+                        timestamp=_T1,
+                        session_id="s1",
+                        sequence_id=9,
+                        order_public_id="019d0000-0000-7000-8000-00000000g003",
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        mode="live",
+                        scope_sequence=2,
+                        exec_id="exec-cov-sell",
+                        trade_id="trade-cov-sell",
+                        side="sell",
+                        status="filled",
+                        price=2000.0,
+                        size=sell_size,
+                        fee=2.0,
+                        fee_asset="EUR",
+                        executed_at=_T1,
+                    ),
+                    TradeProjectionCheckpoint(
+                        public_id="019d0000-0000-7000-8000-00000000g008",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=10,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        position_qty=0.10,
+                        entry_price=1900.0,
+                        position_opened_at=_T0,
+                        realized_pnl=0.0,
+                        cash=9_810.0,
+                        peak_equity=10_000.0,
+                        turnover=190.0,
+                        last_venue_event_id=1,
+                        projection_calc_version=PROJECTION_CALC_VERSION,
+                        checkpoint_at=_T0,
+                    ),
+                ]
+            )
+        events = await repo.get_venue_events_after(shard, 0)
+        financing = await repo.get_fill_financing(events)
+        assert financing == {events[0]["id"]: "spot", events[1]["id"]: "conflict"}
+        assert (
+            await repo.get_shard_pool_spot_financing(
+                shard, _WALLET_ID, since=_T0, until_venue_event_id=events[0]["id"]
+            )
+            == "spot"
+        )
+        assert await repo.get_shard_pool_spot_financing(shard, _WALLET_ID) == "conflict"
+
+        engine = _make_engine(leverage=None)
+        assert engine.apply_fill(
+            _make_fill("buy", 0.10, 1900.0, trade_id="b1"), spot_financing="spot"
+        )
+        cash_before = engine.portfolio.cash
+        with pytest.raises(AmbiguousSpotFinancingError):
+            engine.apply_fill(
+                _make_fill("sell", sell_size, 2000.0, trade_id="s-conf").model_copy(
+                    update={"fee": 2.0}
+                ),
+                spot_financing="conflict",
+            )
+        assert engine.position_qty == pytest.approx(0.10)
+        assert engine.portfolio.positions["ETH-EUR"].realized_pnl == pytest.approx(0.0)
+        assert engine.portfolio.cash == pytest.approx(cash_before)
+        assert "s-conf" not in engine.seen_exec_ids
+
+        service = TradeService()
+        events[0]["spot_financing"] = "spot"
+        events[1]["spot_financing"] = "conflict"
+        service.apply_venue_event(events[0])
+        cash_before_ts = service._shards[shard].cash
+        with pytest.raises(AmbiguousSpotFinancingError):
+            service.apply_venue_event(events[1])
+        shard_after = service._shards[shard]
+        assert shard_after.position.position_qty == pytest.approx(0.10)
+        assert shard_after.position.realized_pnl == pytest.approx(0.0)
+        assert shard_after.cash == pytest.approx(cash_before_ts)
+        assert "exec-cov-sell" not in shard_after.seen_exec_ids
+        with pytest.raises(AmbiguousSpotFinancingError):
+            service.project_fill_state_from_events(events)
+
+        checkpoints = await repo.get_all_checkpoints(_T2)
+        coord = _make_coordinator(repo)
+        ctx = CheckpointRecoveryContext(
+            shard_key=shard,
+            exchange=ExchangeEnum.KRAKEN,
+            instrument="ETH-EUR",
+            mode="live",
+            strategy_tag=None,
+            wallet_public_id=_WALLET_ID,
+        )
+        assert (
+            await coord._restore_checkpoint_trade_service(ctx, checkpoints[0], [events[1]]) is False
+        )
+        assert coord._refuse_failed_recovery_shard(shard) is True
+
+        with pytest.raises(PnlAnchorEvidenceError):
+            await build_wallet_pnl_series(
+                repo, _WALLET_ID, "live", _T0, _T1, "1m", _T2, valuation_ccy="EUR"
+            )
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_conflicting_entry_unknown_to_margin_and_homogeneous_legacy_behavior(
+    tmp_path: Path,
+) -> None:
+    """Conflicting entries and mixed-provenance pairs hold while homogeneous legacy closes cleanly.
+
+    Given: Conflicting opening buys from flat, an absent-metadata opening buy followed
+        by a confirmed margin or spot sell, a checkpoint backed by conflicting or
+        absent-metadata fills, and a homogeneous absent-metadata 0.3 - 0.1 - 0.2 round trip,
+    When: live engine, TradeService, checkpoint reload, and repository financing helpers run,
+    Then: conflicting entries and unknown-to-margin/spot transitions hold before mutating
+        position, cash, fees, or seen_exec_ids while homogeneous legacy dust closes flat.
+    """
+    engine = _make_engine(leverage=None)
+    initial_cash = engine.portfolio.cash
+    with pytest.raises(AmbiguousSpotFinancingError):
+        engine.apply_fill(
+            _make_fill("buy", 0.10, 1900.0, trade_id="bad-open").model_copy(update={"fee": 2.0}),
+            spot_financing="conflict",
+        )
+    assert engine.position_qty == pytest.approx(0.0)
+    assert engine.portfolio.cash == pytest.approx(initial_cash)
+    assert "bad-open" not in engine.seen_exec_ids
+
+    assert engine.apply_fill(
+        _make_fill("buy", 0.30, 1900.0, trade_id="leg-1"), spot_financing="unknown"
+    )
+    assert engine.pool_spot_financing == "unknown"
+    cash_after_open = engine.portfolio.cash
+    for incoming in ("margin", "spot", "conflict"):
+        with pytest.raises(AmbiguousSpotFinancingError):
+            engine.apply_fill(
+                _make_fill("sell", 0.10, 2000.0, trade_id=f"mix-{incoming}").model_copy(
+                    update={"fee": 1.5}
+                ),
+                spot_financing=incoming,
+            )
+        assert engine.position_qty == pytest.approx(0.30)
+        assert engine.portfolio.cash == pytest.approx(cash_after_open)
+        assert f"mix-{incoming}" not in engine.seen_exec_ids
+
+    assert engine.apply_fill(
+        _make_fill("sell", 0.10, 1900.0, trade_id="leg-2"), spot_financing="unknown"
+    )
+    assert engine.apply_fill(
+        _make_fill("sell", 0.20, 1900.0, trade_id="leg-3"), spot_financing="unknown"
+    )
+    assert engine.position_qty == pytest.approx(0.0)
+    assert engine.pool_spot_financing is None
+
+    shard = _shard_key()
+    repo = _make_repo(tmp_path, "conflict-and-unknown-checkpoint.db")
+    try:
+        await _seed_eth_eur_instrument(repo)
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    VenueEvent(
+                        public_id="019d0000-0000-7000-8000-00000000h001",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=3,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        client_order_id="cid-legacy-absent",
+                        side="buy",
+                        status="filled",
+                        fill_price=1900.0,
+                        fill_size=0.10,
+                        cum_fill_size=0.10,
+                        fee=0.0,
+                        fee_asset="EUR",
+                        exec_id="exec-legacy-absent",
+                        trade_id="trade-legacy-absent",
+                        venue_timestamp=_T0,
+                        received_at=_T0,
+                    ),
+                    TradeProjectionCheckpoint(
+                        public_id="019d0000-0000-7000-8000-00000000h002",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=4,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        position_qty=0.10,
+                        entry_price=1900.0,
+                        position_opened_at=_T0,
+                        realized_pnl=0.0,
+                        cash=9_810.0,
+                        peak_equity=10_000.0,
+                        turnover=190.0,
+                        last_venue_event_id=1,
+                        projection_calc_version=PROJECTION_CALC_VERSION,
+                        checkpoint_at=_T0,
+                    ),
+                ]
+            )
+        assert await repo.get_shard_pool_spot_financing(shard, _WALLET_ID, since=_T0) == "unknown"
+        assert (
+            await repo.get_shard_pool_spot_financing(shard, _WALLET_ID, until_venue_event_id=0)
+            is None
+        )
+        assert (
+            await repo.get_shard_pool_spot_financing(shard, "019d0000-0000-7000-8000-000000009999")
+            == "conflict"
+        )
+        assert (
+            await repo.get_shard_fill_financing(shard, "019d0000-0000-7000-8000-000000009999")
+            is None
+        )
+
+        checkpoints = await repo.get_all_checkpoints(_T2)
+        coord = _make_coordinator(repo)
+        ctx = CheckpointRecoveryContext(
+            shard_key=shard,
+            exchange=ExchangeEnum.KRAKEN,
+            instrument="ETH-EUR",
+            mode="live",
+            strategy_tag=None,
+            wallet_public_id=_WALLET_ID,
+        )
+        margin_delta = _make_venue_event(
+            2, client_order_id="cid-margin-close", spot_financing="margin"
+        )
+        margin_delta["side"] = "sell"
+        margin_delta["fill_size"] = 0.10
+        assert (
+            await coord._restore_checkpoint_trade_service(ctx, checkpoints[0], [margin_delta])
+            is False
+        )
+        assert coord._refuse_failed_recovery_shard(shard) is True
+
+        async with repo.session() as session, session.begin():
+            session.add_all(
+                [
+                    Order(
+                        public_id="019d0000-0000-7000-8000-00000000h003",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=5,
+                        instrument_public_id=_INST_ETH_EUR,
+                        mode="live",
+                        wallet_public_id=_WALLET_ID,
+                        client_order_id="cid-legacy-absent",
+                        created_at=_T0,
+                        side="buy",
+                        order_type="limit",
+                        size=0.10,
+                        status="filled",
+                        leverage=None,
+                    ),
+                    TradeCommand(
+                        public_id="019d0000-0000-7000-8000-00000000h004",
+                        timestamp=_T0,
+                        session_id="s1",
+                        sequence_id=6,
+                        shard_key=shard,
+                        wallet_public_id=_WALLET_ID,
+                        exchange=ExchangeEnum.KRAKEN,
+                        instrument="ETH-EUR",
+                        mode="live",
+                        strategy_id="s",
+                        command_type="submit",
+                        client_order_id="cid-legacy-absent",
+                        venue_client_id="vc-h004",
+                        side="buy",
+                        quantity=0.10,
+                        order_type="limit",
+                        leverage=2,
+                        status="filled",
+                        created_at=_T0,
+                    ),
+                ]
+            )
+        coord_conflict = _make_coordinator(repo)
+        assert (
+            await coord_conflict._restore_checkpoint_trade_service(ctx, checkpoints[0], []) is False
+        )
+        assert coord_conflict._refuse_failed_recovery_shard(shard) is True
+    finally:
+        await repo.engine.dispose()
