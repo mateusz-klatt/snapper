@@ -36,6 +36,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import PositionProduct
+from snapper.core.live_halt_risk import on_step
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import ended_evidence
@@ -583,8 +584,12 @@ def _fill_evidence_disagrees(
     """Test an unstated report's durable evidence for an independent contradiction."""
     maximum = wallet_decimal(sent) if sent is not None else None
     stated = execution.cumulative
-    if maximum is not None and stated is not None and stated > maximum:
-        return True
+    if maximum is not None and stated is not None:
+        try:
+            if on_step(stated, execution.step) > on_step(maximum, execution.step):
+                return True
+        except InvalidOperation:
+            return True
     comparison = stated if stated is not None else maximum
     if comparison is None:
         return not execution.executed.is_finite() or execution.executed < 0

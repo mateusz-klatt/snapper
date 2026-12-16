@@ -436,6 +436,51 @@ async def test_confirmed_release_preserves_independent_fill_contradictions(
     assert await _claim(halt_repo) == (Decimal("0.2") if pages else Decimal(0))
 
 
+@pytest.mark.parametrize(
+    ("decimals", "cumulative", "pages"),
+    [
+        ((8,), 0.30000000000000004, False),
+        ((8,), 0.30000001, True),
+        ((), 0.30000000000000004, True),
+        ((8,), 1e100, True),
+    ],
+)
+async def test_operator_confirmation_compares_the_final_total_on_the_lot_step(
+    halt_repo: SQLAlchemyRepository, decimals: tuple[int, ...], cumulative: float, pages: bool
+) -> None:
+    """Release harmless final-total rounding once the two account snapshots agree.
+
+    Given: A send of 0.3, a missing terminal report total and a durable final
+        event that appears above the send size. The lot step may be known.
+    When: Two later account observations confirm the operator close.
+    Then: Noise at the known step clears. A full-lot excess, an excess
+        without a step, or a total that cannot be quantized remains pageable.
+    """
+    await _seed_lot_steps(halt_repo, decimals)
+    await _reserve(
+        halt_repo,
+        "unstated",
+        _sell(HALT_MARKET, "0.3"),
+        _Facts((("unusable_report", None), ("closed", {"basis": "operator", "venue": "absent"}))),
+    )
+    await add_rows(
+        halt_repo,
+        halt_event("unstated", side="sell", size=0.3),
+        halt_event("unstated", side="sell", event_type="order_terminal", total=cumulative),
+    )
+    await _observe(halt_repo, "1", age=timedelta(minutes=2))
+    async with halt_repo.session() as session:
+        assert [order.client_order_id for order in await contradicted_orders(session)] == [
+            "unstated"
+        ]
+    assert await _claim(halt_repo) == Decimal("0.3")
+    await _observe(halt_repo, "1", age=timedelta(minutes=1))
+    async with halt_repo.session() as session:
+        orders = await contradicted_orders(session)
+    assert [order.client_order_id for order in orders] == (["unstated"] if pages else [])
+    assert await _claim(halt_repo) == (Decimal("0.3") if pages else Decimal(0))
+
+
 @pytest.mark.parametrize("report", [{"filled": "bad total"}, {}])
 async def test_malformed_terminal_total_keeps_the_claim_and_is_reported(
     halt_repo: SQLAlchemyRepository, report: JsonObject
