@@ -9,6 +9,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
+from typing import Final
 from typing import Literal
 from typing import Protocol
 from uuid import uuid7
@@ -42,8 +43,10 @@ from snapper.data.repository import upsert_scd2
 _MAX_AGE = timedelta(seconds=10)
 _REFRESH_AGE = timedelta(seconds=5)
 _READ_TIMEOUT = 4.0
-_INCIDENTS = frozenset({"open-order", "fee-asset"})
-VenueVerdict = Literal["ready", "waiting", "open-order", "fee-asset"]
+VENUE_INCIDENTS = frozenset({"open-order", "fee-asset", "margin"})
+_INCIDENTS = VENUE_INCIDENTS
+_ACCOUNT_SCOPE: Final = "account-v1"
+VenueVerdict = Literal["ready", "waiting", "open-order", "fee-asset", "margin"]
 
 
 class OneShotVenue(Protocol):
@@ -111,6 +114,7 @@ class BuyVenueProbe(BaseModel):
     instrument: str
     checked_at: AwareDatetime
     verdict: Literal["requested", "ready", "open-order", "margin"]
+    scope: Literal["account-v1"] | None = None
 
 
 @dataclass(frozen=True)
@@ -220,14 +224,16 @@ async def require_buy_venue_read(
         now: Time after the claim acquired the write lock.
 
     Returns:
-        True only for a recent positive OpenOrders result of the exact scope.
+        True only for a recent positive result of the whole account read. A
+        result written before the account-wide read existed has no scope and
+        never permits a buy.
     """
     prefix = _buy_prefix(request.wallet_public_id, request.exchange, revision)
     key = _buy_key(prefix, request.instrument)
     row = await oneshot_current_setting(session, key)
     current = _live_buy_probe(row, request.instrument, now)
     if current is not None:
-        return current.verdict == "ready"
+        return current.verdict == "ready" and current.scope == _ACCOUNT_SCOPE
 
     def decide(existing: Setting | None) -> Mapping[str, object] | None:
         """Do not replace an executor result that arrived during the claim."""
@@ -277,19 +283,20 @@ async def _observe_buy_probe(
     """Record the venue response only if the probe has not already been replaced."""
     try:
         async with asyncio.timeout(_READ_TIMEOUT):
-            busy = await client.has_oneshot_open_orders(probe.instrument)
             working = await client.read_wallet_open_orders()
             margin = await client.read_wallet_margin_sizes()
     except Exception as exc:
         logger.warning("One-shot private BUY evidence unavailable: {}", type(exc).__name__)
         return
     verdict: Literal["ready", "open-order", "margin"] = "ready"
-    if busy:
+    if any(order.terms.instrument == probe.instrument for order in working):
         verdict = "open-order"
     elif _holds_margin(working, margin):
-        logger.warning("One-shot BUY refused: the venue lists an open margin position")
+        logger.warning("One-shot BUY refused: the venue lists open margin or a leveraged order")
         verdict = "margin"
-    result = BuyVenueProbe(instrument=probe.instrument, checked_at=now, verdict=verdict)
+    result = BuyVenueProbe(
+        instrument=probe.instrument, checked_at=now, verdict=verdict, scope=_ACCOUNT_SCOPE
+    )
 
     def decide(existing: Setting | None) -> Mapping[str, object] | None:
         """Compare against the outstanding request rather than overwriting a newer proof."""
@@ -300,6 +307,12 @@ async def _observe_buy_probe(
     async with repository.session() as session:
         await begin_scd2_write(session)
         await _write_observation(session, row.key, now, decide)
+
+
+async def _account_holds_margin(client: OneShotVenue) -> bool:
+    """Read the whole account once and report open margin or a leveraged order."""
+    working = await client.read_wallet_open_orders()
+    return _holds_margin(working, await client.read_wallet_margin_sizes())
 
 
 def _holds_margin(
@@ -445,6 +458,9 @@ async def _read_venue(
         target.instrument, target.exchange_order_id
     ) and await client.has_oneshot_open_orders(target.instrument, target.exchange_order_id):
         return "open-order"
+    if await _account_holds_margin(client) and await _account_holds_margin(client):
+        logger.warning("One-shot exit evidence: the venue lists open margin or a leveraged order")
+        return "margin"
     if previous is not None and previous.verdict == "ready":
         return "ready"
     fees = await client.verify_oneshot_quote_fees(

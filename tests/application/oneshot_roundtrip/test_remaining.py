@@ -668,49 +668,62 @@ async def test_margin_order_and_borrow_and_bad_fill_side(repo: SQLAlchemyReposit
         assert await signed_execution_total(session, row) is None
 
 
-async def test_finished_leverage_explains_only_earlier_borrowing(
+async def test_every_accrual_blocks_even_after_finished_leverage(
     repo: SQLAlchemyRepository,
 ) -> None:
-    """Only the venue's fill time of finished leverage explains a borrow accrual.
+    """A borrow accrual blocks however old it is.
 
     The owner decided for the #606 round trip, choosing option C, that finished
-    leverage history does not block. Borrowing after the last leveraged fill
-    still does, and so does borrowing that no venue fill time can explain.
+    leverage history does not block. This release still has no venue-proven
+    clock that could show a borrow was settled, so every current borrow or
+    rollover accrual keeps blocking.
 
-    Given: A closed leveraged order with a fill and a borrow accrual.
-    When: The fill has no venue time, then a venue time after the accrual, then
-        a second filled leveraged order without a venue time joins, then a later
-        accrual arrives and the order row is updated after it.
-    Then: Only the accrual before the venue fill time is explained, and one
-        filled order without a venue time makes the cutoff unknown again.
+    Given: A closed leveraged order with a venue fill after a borrow accrual.
+    When: Margin evidence is read before and after the accrual exists.
+    Then: The finished order alone counts nothing and the older accrual counts.
     """
     _, instrument_id = await _claim_sell(repo)
     order = _leveraged_order(instrument_id, "closed", float(QUANTITY))
     await persist(repo, order)
+    await persist(repo, _venue_fill(order, NOW + timedelta(minutes=1), 101))
+    async with repo.session() as session:
+        assert await _margin_count(session) == 0
     await persist(repo, _borrow(instrument_id, NOW))
     async with repo.session() as session:
         assert await _margin_count(session) == 1
-    await persist(repo, _venue_fill(order, None, 101))
+
+
+async def test_own_leg_leverage_blocks_the_cash_close(repo: SQLAlchemyRepository) -> None:
+    """The round trip's own legs must keep cash terms.
+
+    Finished leverage elsewhere no longer blocks, so a leveraged projection of
+    the trial's own filled BUY order must still refuse on its own.
+
+    Given: A proven cash buy whose filled order projection is then marked leveraged.
+    When: The round trip polls for its cash close.
+    Then: Cash proof fails and the run incidents before any sell is claimed.
+    """
+    await _prove_buy(repo)
+    row = await _row(repo)
     async with repo.session() as session:
-        assert await _margin_count(session) == 1
-    await persist(repo, _venue_fill(order, NOW + timedelta(minutes=1), 102))
-    async with repo.session() as session:
-        assert await _margin_count(session) == 0
-    untimed = _leveraged_order(instrument_id, "filled", float(QUANTITY))
-    await persist(repo, untimed)
-    async with repo.session() as session:
-        assert await _margin_count(session) == 1
-    await persist(repo, _venue_fill(untimed, NOW + timedelta(seconds=30), 103))
-    async with repo.session() as session:
-        assert await _margin_count(session) == 0
-    await persist(repo, _borrow(instrument_id, NOW + timedelta(minutes=2)))
-    async with repo.session() as session:
-        stored = await session.scalar(select(Order).where(Order.public_id == order.public_id))
-        assert stored is not None
-        stored.updated_at = NOW + timedelta(minutes=3)
+        assert await cash_close_allowed(session, row) is True
+        command = await session.scalar(
+            select(TradeCommand).where(TradeCommand.public_id == row.buy_command_public_id)
+        )
+        assert command is not None and command.leverage is None
+        order = await session.scalar(
+            select(Order).where(
+                Order.client_order_id == command.client_order_id, Order.known_to == KNOWN_TO_MAX
+            )
+        )
+        assert order is not None
+        order.leverage = 2
         await session.commit()
     async with repo.session() as session:
-        assert await _margin_count(session) == 1
+        assert await cash_close_allowed(session, row) is False
+    leveraged = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert leveraged.outcome == "incident"
+    assert (await _row(repo)).incident_reason == "cash-proof"
 
 
 async def test_unfinished_leverage_still_blocks(repo: SQLAlchemyRepository) -> None:

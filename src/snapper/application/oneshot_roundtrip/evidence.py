@@ -46,6 +46,7 @@ from snapper.data.repository import oneshot_halt_count
 from snapper.data.repository import oneshot_instrument_ids
 from snapper.data.repository import oneshot_journal_for_command
 from snapper.data.repository import oneshot_leg_fill_events
+from snapper.data.repository import oneshot_leg_leverage_count
 from snapper.data.repository import oneshot_live_command_count
 from snapper.data.repository import oneshot_live_order_count
 from snapper.data.repository import oneshot_live_venue_count
@@ -998,12 +999,15 @@ async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal
 
     Returns:
         True when that revision is still loaded, the stored attestation is
-        the disabled-margin confirmation or the owner waiver, and no open
-        leverage or unexplained borrow evidence exists. Finished leverage
-        history does not block, by the owner's decision for #606. The waiver
-        does not claim that margin is disabled.
+        the disabled-margin confirmation or the owner waiver, no open
+        leverage or borrow evidence exists, and neither leg carries leverage.
+        Finished leverage history elsewhere does not block, by the owner's
+        decision for #606. The waiver does not claim that margin is disabled.
     """
     revision = (row.credential_public_id, row.credential_timestamp)
+    legs = [leg for leg in (row.buy_command_public_id, row.sell_command_public_id) if leg]
+    if await oneshot_leg_leverage_count(session, legs):
+        return False
     return await _cash_revision(session, row.wallet_public_id, row.exchange, revision) is not None
 
 

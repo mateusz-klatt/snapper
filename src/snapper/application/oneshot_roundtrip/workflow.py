@@ -61,6 +61,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalIds
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
+from snapper.application.oneshot_roundtrip.venue import VENUE_INCIDENTS
 from snapper.application.oneshot_roundtrip.venue import require_buy_venue_read
 from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.process_manager.config_resolver import load_current_process_configs
@@ -602,7 +603,7 @@ async def _advance_buy_filled(
     if blocked is not None:
         return await _commit_incident(session, row, request.now, blocked)
     venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
-    if venue in {"open-order", "fee-asset"}:
+    if venue in VENUE_INCIDENTS:
         return await _commit_incident(session, row, request.now, venue)
     if venue != "ready" or request.price is None or not request.allow_publish:
         return AdvanceResult(None, PHASE_BUY_FILLED, None)
@@ -682,7 +683,7 @@ async def _finish_sell(
 ) -> AdvanceResult:
     """Finish a flat exit only with its current private venue evidence."""
     venue = await venue_evidence(session, row.id, row.sell_command_public_id, utc_now())
-    if venue in {"open-order", "fee-asset"}:
+    if venue in VENUE_INCIDENTS:
         return await _commit_incident(session, row, request.now, venue)
     if venue == "ready":
         return await _commit_success(session, row, request)

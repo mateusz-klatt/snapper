@@ -47363,14 +47363,14 @@ async def oneshot_margin_count(
     command_terminal: frozenset[str],
     order_terminal: frozenset[str],
 ) -> int:
-    """Count open leverage, or borrow and rollover not explained by finished leverage.
+    """Count open leverage, or any borrow or rollover evidence, for one wallet.
 
     The owner decided for the #606 round trip that finished leverage history
     on the account does not block it. A leveraged command or order that is not
-    terminal still counts. So does any borrow or rollover accrual later than
-    the last venue fill of a terminal leveraged order, see
-    :func:`_oneshot_leverage_cutoff`. An open margin position is proven absent
-    by a fresh venue read before each buy, not here.
+    terminal still counts, and every current borrow or rollover accrual still
+    counts, however old: this release has no venue-proven clock that could
+    show an accrual was settled. An open margin position is proven absent by
+    a fresh venue read, not here.
 
     Args:
         session: Caller-owned transaction.
@@ -47396,76 +47396,72 @@ async def oneshot_margin_count(
     )
     if open_commands:
         return int(open_commands)
-    orders = _oneshot_leveraged_orders(wallet_public_id, exchange)
     open_orders = await session.scalar(
-        select(func.count()).select_from(
-            orders.where(Order.status.not_in(order_terminal)).subquery()
-        )
-    )
-    if open_orders:
-        return int(open_orders)
-    accruals = [
-        AccrualLedger.wallet_public_id == wallet_public_id,
-        AccrualLedger.exchange == exchange,
-        AccrualLedger.mode == "live",
-        AccrualLedger.known_to == KNOWN_TO_MAX,
-        AccrualLedger.accrual_type.in_(("borrow", "rollover")),
-    ]
-    cutoff = await _oneshot_leverage_cutoff(session, orders.where(Order.status.in_(order_terminal)))
-    if cutoff is not None:
-        accruals.append(AccrualLedger.accrued_at > cutoff)
-    count = await session.scalar(select(func.count()).select_from(AccrualLedger).where(*accruals))
-    return int(count or 0)
-
-
-def _oneshot_leveraged_orders(wallet_public_id: str, exchange: str) -> Select[tuple[Order]]:
-    """Select the current live leveraged orders of one wallet on one exchange."""
-    return (
-        select(Order)
+        select(func.count())
+        .select_from(Order)
         .join(Instrument, Instrument.public_id == Order.instrument_public_id)
         .where(
             Order.wallet_public_id == wallet_public_id,
             Order.mode == "live",
             Order.known_to == KNOWN_TO_MAX,
             Order.leverage.is_not(None),
+            Order.status.not_in(order_terminal),
             Instrument.exchange == exchange,
             Instrument.known_to == KNOWN_TO_MAX,
         )
     )
+    if open_orders:
+        return int(open_orders)
+    accruals = await session.scalar(
+        select(func.count())
+        .select_from(AccrualLedger)
+        .where(
+            AccrualLedger.wallet_public_id == wallet_public_id,
+            AccrualLedger.exchange == exchange,
+            AccrualLedger.mode == "live",
+            AccrualLedger.known_to == KNOWN_TO_MAX,
+            AccrualLedger.accrual_type.in_(("borrow", "rollover")),
+        )
+    )
+    return int(accruals or 0)
 
 
-async def _oneshot_leverage_cutoff(
-    session: AsyncSession, terminal: Select[tuple[Order]]
-) -> datetime | None:
-    """Return the venue time after which an accrual is no longer explained.
+async def oneshot_leg_leverage_count(session: AsyncSession, command_public_ids: list[str]) -> int:
+    """Count leverage on the round trip's own commands and their order projections.
 
-    Only the venue's own fill time counts. Command times and order row
-    updates, such as a fee correction, never move the cutoff. A terminal
-    leveraged order with a fill but no current execution carrying a venue
-    time leaves the cutoff unknown, and so does a wallet without leveraged
-    fills. Then every accrual counts.
+    Finished leverage elsewhere on the account no longer blocks, so each leg
+    must prove its own cash terms: neither the command nor any current order
+    row with its client id may carry leverage.
 
     Args:
         session: Caller-owned transaction.
-        terminal: The terminal leveraged orders in scope.
+        command_public_ids: Public ids of the journal's own commands.
 
     Returns:
-        The latest venue fill time, or None when it cannot be established.
+        The number of leveraged rows among the legs. Zero means cash terms.
     """
-    orders = terminal.where(Order.filled_size > 0).subquery()
-    timed = select(Execution.order_public_id).where(
-        Execution.known_to == KNOWN_TO_MAX, Execution.executed_at.is_not(None)
+    commands = select(TradeCommand.client_order_id).where(
+        TradeCommand.public_id.in_(command_public_ids), TradeCommand.known_to == KNOWN_TO_MAX
     )
-    unproven = await session.scalar(
-        select(func.count()).select_from(orders).where(orders.c.public_id.not_in(timed))
+    leveraged_commands = await session.scalar(
+        select(func.count())
+        .select_from(TradeCommand)
+        .where(
+            TradeCommand.public_id.in_(command_public_ids),
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            TradeCommand.leverage.is_not(None),
+        )
     )
-    if unproven:
-        return None
-    return await session.scalar(
-        select(func.max(Execution.executed_at))
-        .join(orders, orders.c.public_id == Execution.order_public_id)
-        .where(Execution.known_to == KNOWN_TO_MAX)
+    leveraged_orders = await session.scalar(
+        select(func.count())
+        .select_from(Order)
+        .where(
+            Order.client_order_id.in_(commands),
+            Order.known_to == KNOWN_TO_MAX,
+            Order.leverage.is_not(None),
+        )
     )
+    return int(leveraged_commands or 0) + int(leveraged_orders or 0)
 
 
 async def oneshot_halt_count(session: AsyncSession, wallet_public_id: str, strategy_id: str) -> int:

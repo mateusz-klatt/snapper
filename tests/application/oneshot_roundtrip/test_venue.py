@@ -256,25 +256,30 @@ async def test_buy_claim_requires_private_open_order_read(
     """Require positive private evidence before a buy claim.
 
     Given: A locally flat and clear cash scope without fresh private order evidence.
-    When: The loaded executor first observes a venue-only order and later a clear scope.
-    Then: Only the fresh clear observation permits a claim.
+    When: One account-wide read first lists a cash order on the trial pair and
+        later a clear account.
+    Then: The same snapshot that proves no margin also refuses the pair order,
+        and only the fresh clear observation permits a claim.
     """
     now = NOW + timedelta(seconds=11)
     monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
     poll = request(Poll(now=now))
     assert (await advance_oneshot(repo, poll)).envelope is None
     revision = await _loaded_revision(repo)
-    client = _client(open_orders=True)
+    client = _client()
+    client.read_wallet_open_orders.return_value = (_PAIR_CASH_ORDER,)
     await refresh_venue_evidence(repo, client, replace(revision, timestamp=now), now)
-    client.has_oneshot_open_orders.assert_not_awaited()
+    client.read_wallet_open_orders.assert_not_awaited()
     await refresh_venue_evidence(repo, client, revision, now)
-    client.has_oneshot_open_orders.assert_awaited_once_with(INSTRUMENT)
+    client.read_wallet_open_orders.assert_awaited_once_with()
+    client.has_oneshot_open_orders.assert_not_awaited()
+    assert await _buy_verdict(repo, revision) == "open-order"
     assert (await advance_oneshot(repo, poll)).envelope is None
     assert await journal(repo) is None
     now += timedelta(seconds=6)
     poll = request(Poll(now=now))
     assert (await advance_oneshot(repo, poll)).envelope is None
-    client.has_oneshot_open_orders.return_value = False
+    client.read_wallet_open_orders.return_value = ()
     await refresh_venue_evidence(repo, client, revision, now)
     assert (await advance_oneshot(repo, poll)).envelope is not None
     client.verify_oneshot_quote_fees.assert_not_awaited()
@@ -294,21 +299,20 @@ async def test_late_buy_probe_cannot_replace_new_request(
     revision = await _loaded_revision(repo)
     assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
     client = _client()
-    client.has_oneshot_open_orders.side_effect = PrivateRestBusyError("busy")
+    client.read_wallet_open_orders.side_effect = PrivateRestBusyError("busy")
     await refresh_venue_evidence(repo, client, revision, now)
     assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
 
-    async def late_response(instrument: str) -> bool:
+    async def late_response() -> tuple[WalletVenueOrder, ...]:
         nonlocal now
-        assert instrument == INSTRUMENT
         now += timedelta(seconds=11)
         assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
-        return False
+        return ()
 
-    client.has_oneshot_open_orders.side_effect = late_response
+    client.read_wallet_open_orders.side_effect = late_response
     await refresh_venue_evidence(repo, client, revision, now)
     assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
-    client.has_oneshot_open_orders.side_effect = None
+    client.read_wallet_open_orders.side_effect = None
     await refresh_venue_evidence(repo, client, revision, now)
     assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is not None
 
@@ -321,10 +325,15 @@ async def test_late_buy_probe_cannot_replace_new_request(
         BuyVenueProbe(
             instrument=INSTRUMENT, checked_at=NOW + timedelta(seconds=1), verdict="ready"
         ).model_dump_json(),
+        BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready").model_dump_json(),
     ],
+    ids=["corrupt", "other-instrument", "future", "pair-only-before-account-read"],
 )
 async def test_invalid_buy_probe_cannot_claim(repo: SQLAlchemyRepository, value: str) -> None:
-    """Reject corrupted, wrong-instrument, and future proof.
+    """Reject corrupted, wrong-instrument, future and pair-only proof.
+
+    A READY written before the account-wide read existed has no scope. It
+    proved only the pair, so it can never permit a buy during the rollout.
 
     Given: A pre-claim setting that does not prove the configured scope at the current time.
     When: The strategy polls.
@@ -544,6 +553,12 @@ _OTHER_PAIR_LEVERAGED = WalletVenueOrder(
     Decimal(0),
     "O1",
 )
+_PAIR_CASH_ORDER = WalletVenueOrder(
+    None,
+    WalletOrderTerms(INSTRUMENT, "buy", "limit", Decimal(1), Decimal(1000), None),
+    Decimal(0),
+    "O3",
+)
 _CASH_ORDER = WalletVenueOrder(
     None,
     WalletOrderTerms("ETHEUR", "buy", "limit", Decimal(1), Decimal(1000), None),
@@ -626,3 +641,32 @@ async def _buy_verdict(repo: SQLAlchemyRepository, revision: CredentialVersion) 
         )
     assert row is not None
     return BuyVenueProbe.model_validate_json(row.value).verdict
+
+
+async def test_margin_after_the_paid_buy_stops_the_run(repo: SQLAlchemyRepository) -> None:
+    """Margin opened anywhere on the account after the paid BUY is an incident.
+
+    Finished leverage history no longer blocks, so the exit evidence reads the
+    whole account again. A leveraged order on another pair, confirmed by a
+    second read, latches a ``margin`` incident instead of cash proof or
+    success; a transient listing that clears on the second read does not.
+
+    Given: A filled buy whose exit evidence is refreshed.
+    When: The account lists a leveraged order once, then on both reads.
+    Then: The transient read leaves the leg ready, the confirmed one latches
+        ``margin``, and the next poll records the incident.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), ()]
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    assert await _read(repo, leg, earlier) == "ready"
+    client.read_wallet_open_orders.side_effect = None
+    client.read_wallet_open_orders.return_value = (_OTHER_PAIR_LEVERAGED,)
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "margin"
+    result = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert result.outcome == "incident"
+    row = await journal(repo)
+    assert row is not None and row.incident_reason == "margin"

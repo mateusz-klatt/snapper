@@ -339,7 +339,9 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
     await observe_wallet_inventory(repository, Decimal(0))
     await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
     prefix = _buy_prefix(WALLET, EXCHANGE, (credential_id, NOW))
-    proof = BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready")
+    proof = BuyVenueProbe(
+        instrument=INSTRUMENT, checked_at=NOW, verdict="ready", scope="account-v1"
+    )
     await persist(
         repository,
         Setting(
