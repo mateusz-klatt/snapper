@@ -1333,7 +1333,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             self._candle_repair_loop(self._get_data_exchange())
         )
         tasks.append(self._candle_repair_loop_task)
-        if self._candle_aggregator.forward_fill:
+        if self._candle_aggregator.forward_fill or self._candle_aggregator.requires_full_grid():
             self._candle_flush_loop_task = asyncio.create_task(
                 self._candle_flush_loop(self._get_data_exchange())
             )

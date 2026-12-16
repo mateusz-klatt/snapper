@@ -757,7 +757,7 @@ def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
             lambda symbol: symbol.replace("/", "-"),
         ),
     ):
-        client._handle_trade_data([valid, {"symbol": "ETH/EUR", "side": "sideways"}, "noise"])
+        client._handle_trade_data([valid, {"symbol": "ETH/EUR", "side": "sideways"}])
     snapshot = client._health_tracker.snapshot()
     assert snapshot[("trade", "ETH/EUR")].awaiting_replay
     assert not snapshot[("trade", "BTC/EUR")].awaiting_replay
@@ -775,6 +775,9 @@ def test_a_failed_trade_parse_ends_the_streams_live_stretch() -> None:
         pytest.param(["blank_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="blank-symbol"),
         pytest.param(["space_symbol", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="space-symbol"),
         pytest.param(["untracked_bad", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="untracked-bad"),
+        pytest.param(["null_row", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="null-row"),
+        pytest.param(["string_row", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="string-row"),
+        pytest.param(["number_row", "btc_good"], ["BTC-EUR", "ETH-EUR"], id="number-row"),
     ],
 )
 def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
@@ -794,7 +797,10 @@ def test_a_lost_trade_row_ends_its_symbols_stretch_through_the_real_adapter(
         "trade_id": 9,
         "timestamp": "2026-12-16T11:48:30.000000Z",
     }
-    frames = {
+    frames: dict[str, object] = {
+        "null_row": None,
+        "string_row": "noise",
+        "number_row": 7,
         "eth_bad": {"symbol": "ETH/EUR", "side": "sideways"},
         "eth_good": {**good, "symbol": "ETH/EUR"},
         "btc_good": {**good, "symbol": "BTC/EUR", "trade_id": 10},

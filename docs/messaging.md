@@ -1298,8 +1298,11 @@ Key properties:
     The rule is per row: each trade row is decoded on its own and only a
     decoded row counts as evidence that its stream is live; one row that fails
     ends its symbol's stretch even beside valid rows of the same symbol, and a
-    failed row whose symbol is blank, missing or not a tracked trade stream ends
-    every trade stream's stretch.
+    failed row whose symbol is blank, missing or not a tracked trade stream, or
+    a row that is not an object, ends every trade stream's stretch. The
+    wall-clock flush task also runs whenever grid mode is active, so a window
+    that cannot complete is reported in time even when completion follows the
+    wall clock and forward-fill is off.
     Each completion mark seals every window ending at or before its boundary
     in grid mode as well, though nothing is filled, so a window that cannot be
     complete is reported for repair as soon as its minutes are final, not only

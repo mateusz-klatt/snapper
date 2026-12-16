@@ -9610,6 +9610,35 @@ async def test_forward_fill_off_does_not_start_flush_loop(
 
 
 @pytest.mark.asyncio
+async def test_full_grid_starts_the_flush_loop_without_forward_fill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flush loop also runs when the full grid is active, to seal on the wall clock.
+
+    Given: higher timeframes, candle_forward_fill=False and a venue that turns the
+        full grid on when it configures its aggregator,
+    When: the publisher starts and stops,
+    Then: a flush loop task is created on start and cleared on stop.
+    """
+    pub: Any = SpotLikePublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub.settings.timeframes = ["1m", "1h"]
+    pub.settings.candle_forward_fill = False
+    pub._seed_aggregator_from_db = AsyncMock()
+
+    def configure(aggregator: CandleAggregator) -> None:
+        """Turn the full grid on for every minute."""
+        aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+
+    pub._configure_candle_grid = configure
+    await pub.start()
+    assert pub._candle_flush_loop_task is not None
+    assert pub._candle_aggregator.forward_fill is False
+    await pub.stop()
+    assert pub._candle_flush_loop_task is None
+
+
+@pytest.mark.asyncio
 async def test_candle_flush_loop_publishes_filled_bars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

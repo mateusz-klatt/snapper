@@ -4428,7 +4428,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         live until its next frame, and the trade builder forgets its history:
         no flat bar and no real bar is published for a minute that may lack the
         lost trade. A failed row whose symbol is blank, missing or not a
-        tracked trade stream could belong to any stream, so it ends them all.
+        tracked trade stream, or a row that is not an object at all, could
+        belong to any stream, so it ends them all.
 
         Args:
             data: Raw trade data from WebSocket.
@@ -4436,6 +4437,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         lost: list[str] = []
         for item in data if isinstance(data, list) else []:
             if not isinstance(item, dict):
+                lost.extend(self._trade_stream_symbols())
                 continue
             raw_symbol = item.get("symbol")
             wire_symbol = raw_symbol if isinstance(raw_symbol, str) and raw_symbol.strip() else None
