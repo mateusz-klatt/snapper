@@ -205,7 +205,9 @@ async def test_unsafe_venue_evidence_latches(
     await _record_observation(
         repo,
         leg.journal_id,
-        VenueObservation(command_id=leg.command_id, checked_at=later, verdict="ready"),
+        VenueObservation(
+            command_id=leg.command_id, checked_at=later, verdict="ready", scope="account-v1"
+        ),
     )
     assert await _read(repo, leg, later) == verdict
 
@@ -230,7 +232,9 @@ async def test_unavailable_private_data_waits_safely(repo: SQLAlchemyRepository)
     await _record_observation(
         repo,
         leg.journal_id,
-        VenueObservation(command_id=leg.command_id, checked_at=refreshed_at, verdict="ready"),
+        VenueObservation(
+            command_id=leg.command_id, checked_at=refreshed_at, verdict="ready", scope="account-v1"
+        ),
     )
     assert await _read(repo, leg, refreshed_at) == "waiting"
 
@@ -239,14 +243,21 @@ async def test_unconfirmed_open_order_does_not_latch(repo: SQLAlchemyRepository)
     """Confirm unexpected venue orders before halting.
 
     Given: A private order disappears between the first and second read.
-    When: The executor refreshes evidence for a filled buy.
-    Then: The transient result never becomes an incident.
+    When: The executor refreshes evidence for a filled buy, then again with
+        clear reads.
+    Then: The transient result never becomes an incident, proves nothing in
+        its own cycle, and a later clear cycle proves cash again.
     """
     leg = await _filled_buy(repo)
     client = _client()
     client.has_oneshot_open_orders.side_effect = [True, False]
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
     assert client.has_oneshot_open_orders.await_count == 2
+    assert await _read(repo, leg, earlier) == "waiting"
+    client.has_oneshot_open_orders.side_effect = None
+    client.has_oneshot_open_orders.return_value = False
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "ready"
 
 
@@ -649,11 +660,12 @@ async def test_margin_after_the_paid_buy_stops_the_run(repo: SQLAlchemyRepositor
     Finished leverage history no longer blocks, so the exit evidence reads the
     whole account again. A leveraged order on another pair, confirmed by a
     second read, latches a ``margin`` incident instead of cash proof or
-    success; a transient listing that clears on the second read does not.
+    success; a transient listing that clears on the second read proves
+    nothing in its cycle but is not an incident.
 
     Given: A filled buy whose exit evidence is refreshed.
     When: The account lists a leveraged order once, then on both reads.
-    Then: The transient read leaves the leg ready, the confirmed one latches
+    Then: The transient read leaves the leg waiting, the confirmed one latches
         ``margin``, and the next poll records the incident.
     """
     leg = await _filled_buy(repo)
@@ -661,7 +673,7 @@ async def test_margin_after_the_paid_buy_stops_the_run(repo: SQLAlchemyRepositor
     client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), ()]
     earlier = NOW - timedelta(seconds=6)
     await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    assert await _read(repo, leg, earlier) == "ready"
+    assert await _read(repo, leg, earlier) == "waiting"
     client.read_wallet_open_orders.side_effect = None
     client.read_wallet_open_orders.return_value = (_OTHER_PAIR_LEVERAGED,)
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
@@ -690,3 +702,66 @@ async def test_unclassifiable_account_read_after_the_paid_buy_stops_the_run(
     client.read_wallet_open_orders.side_effect = ValueError("attached order unsupported")
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "margin"
+
+
+@pytest.mark.parametrize("confirm_error", [TimeoutError(), RuntimeError("busy")])
+async def test_adverse_read_whose_confirmation_fails_revokes_ready(
+    repo: SQLAlchemyRepository, confirm_error: Exception
+) -> None:
+    """A contradicting read revokes READY even when its confirmation fails.
+
+    Given: A filled buy with a READY exit observation.
+    When: Six seconds later the first account read lists a foreign leveraged
+        order and the confirming read raises.
+    Then: The leg is no longer ready, and nothing is latched yet.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    assert await _read(repo, leg, earlier) == "ready"
+    client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), confirm_error]
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "waiting"
+
+
+async def test_malformed_pair_read_revokes_ready(repo: SQLAlchemyRepository) -> None:
+    """An unclassifiable leading pair read revokes an earlier READY.
+
+    Given: A filled buy with a READY exit observation.
+    When: The first open-order read for the pair rejects its payload.
+    Then: The leg is no longer ready.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    earlier = NOW - timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    client.has_oneshot_open_orders.side_effect = ValueError("unsupported order")
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "waiting"
+
+
+async def test_unscoped_exit_ready_proves_nothing(repo: SQLAlchemyRepository) -> None:
+    """A pair-only READY from before the account-wide read never proves cash.
+
+    Given: A filled buy whose stored exit READY has no scope.
+    When: The evidence is read, and then refreshed by a clear account read.
+    Then: The legacy READY is waiting, and the refresh re-verifies the fees
+        before it proves cash again.
+    """
+    leg = await _filled_buy(repo)
+    await record_venue_observation(repo, leg.command_id, "ready", NOW - timedelta(seconds=6))
+    async with repo.session() as session:
+        run = await journal(repo)
+        assert run is not None
+        row = await session.scalar(select(Setting).where(Setting.key == _key(run.id)))
+        assert row is not None
+        row.value = VenueObservation(
+            command_id=leg.command_id, checked_at=NOW - timedelta(seconds=6), verdict="ready"
+        ).model_dump_json()
+        await session.commit()
+    assert await _read(repo, leg, NOW - timedelta(seconds=6)) == "waiting"
+    client = _client()
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    client.verify_oneshot_quote_fees.assert_awaited()
+    assert await _read(repo, leg) == "ready"

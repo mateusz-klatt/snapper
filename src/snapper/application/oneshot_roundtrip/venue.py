@@ -1,6 +1,7 @@
 """Collect recent open-order and ledger evidence on the loaded private client."""
 
 import asyncio
+from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ VENUE_INCIDENTS = frozenset({"open-order", "fee-asset", "margin"})
 _INCIDENTS = VENUE_INCIDENTS
 _ACCOUNT_SCOPE: Final = "account-v1"
 VenueVerdict = Literal["ready", "waiting", "open-order", "fee-asset", "margin"]
+StoredVerdict = VenueVerdict | Literal["unproven"]
 
 
 class OneShotVenue(Protocol):
@@ -105,7 +107,8 @@ class VenueObservation(BaseModel):
 
     command_id: str
     checked_at: AwareDatetime
-    verdict: VenueVerdict
+    verdict: StoredVerdict
+    scope: Literal["account-v1"] | None = None
 
 
 class BuyVenueProbe(BaseModel):
@@ -376,7 +379,11 @@ async def venue_evidence(
     proof = _observation(await _observation_row(session, journal_id), command_id)
     if proof is None or now < proof.checked_at:
         return "waiting"
-    if proof.verdict == "ready" and now - proof.checked_at > _MAX_AGE:
+    if proof.verdict == "unproven":
+        return "waiting"
+    if proof.verdict == "ready" and (
+        now - proof.checked_at > _MAX_AGE or proof.scope != _ACCOUNT_SCOPE
+    ):
         return "waiting"
     return proof.verdict
 
@@ -460,18 +467,38 @@ async def _record_observation(
         await _write_observation(session, key, datetime.now(UTC), decide)
 
 
+@dataclass
+class _ReadState:
+    """Whether this cycle has already seen a read that contradicts cash proof."""
+
+    adverse: bool = False
+
+
 async def _read_venue(
-    client: OneShotVenue, target: _VenueTarget, previous: VenueObservation | None
-) -> VenueVerdict:
-    """Verify fee debits and read all open orders using the executor's private client."""
-    if await client.has_oneshot_open_orders(
-        target.instrument, target.exchange_order_id
-    ) and await client.has_oneshot_open_orders(target.instrument, target.exchange_order_id):
-        return "open-order"
-    if await _account_holds_margin(client) and await _account_holds_margin(client):
-        logger.warning("One-shot exit evidence: the venue lists open margin or a leveraged order")
-        return "margin"
-    if previous is not None and previous.verdict == "ready":
+    client: OneShotVenue,
+    target: _VenueTarget,
+    previous: VenueObservation | None,
+    state: _ReadState,
+) -> StoredVerdict:
+    """Verify fee debits and read all open orders using the executor's private client.
+
+    A first adverse read marks the cycle before the confirming read runs, so a
+    confirming read that fails or times out still revokes an earlier READY.
+    """
+    if await _adverse(
+        state, client.has_oneshot_open_orders(target.instrument, target.exchange_order_id)
+    ):
+        if await client.has_oneshot_open_orders(target.instrument, target.exchange_order_id):
+            return "open-order"
+    if await _adverse(state, _account_holds_margin(client)):
+        if await _account_holds_margin(client):
+            logger.warning(
+                "One-shot exit evidence: the venue lists open margin or a leveraged order"
+            )
+            return "margin"
+    if state.adverse:
+        return "unproven"
+    if previous is not None and previous.verdict == "ready" and previous.scope == _ACCOUNT_SCOPE:
         return "ready"
     fees = await client.verify_oneshot_quote_fees(
         target.exchange_order_id, target.instrument, target.quantity
@@ -479,6 +506,18 @@ async def _read_venue(
     if fees is None:
         return "waiting"
     return "ready" if fees else "fee-asset"
+
+
+async def _adverse(state: _ReadState, read: Awaitable[bool]) -> bool:
+    """Await one read and record in ``state`` when it contradicts cash proof."""
+    found = await read
+    state.adverse = state.adverse or found
+    return found
+
+
+def _failed_read_verdict(state: _ReadState, exc: Exception) -> StoredVerdict:
+    """Revoke READY when the cycle saw adverse or unclassifiable data before failing."""
+    return "unproven" if state.adverse or isinstance(exc, ValueError) else "waiting"
 
 
 async def refresh_venue_evidence(
@@ -500,15 +539,19 @@ async def refresh_venue_evidence(
             previous.verdict in _INCIDENTS or now - previous.checked_at < _REFRESH_AGE
         ):
             continue
+        state = _ReadState()
+        verdict: StoredVerdict
         try:
             async with asyncio.timeout(_READ_TIMEOUT):
-                verdict = await _read_venue(client, target, previous)
+                verdict = await _read_venue(client, target, previous, state)
         except Exception as exc:
             logger.warning("One-shot private evidence unavailable: {}", type(exc).__name__)
-            verdict = "waiting"
+            verdict = _failed_read_verdict(state, exc)
         await _record_observation(
             repository,
             target.journal_id,
-            VenueObservation(command_id=target.command_id, checked_at=now, verdict=verdict),
+            VenueObservation(
+                command_id=target.command_id, checked_at=now, verdict=verdict, scope=_ACCOUNT_SCOPE
+            ),
         )
     await _refresh_buy_probes(repository, client, revision, now)

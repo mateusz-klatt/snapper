@@ -612,7 +612,12 @@ async def record_venue_observation(
     run = await journal(repository)
     assert run is not None
     payload = VenueObservation.model_validate(
-        {"command_id": command_public_id, "checked_at": at, "verdict": verdict}
+        {
+            "command_id": command_public_id,
+            "checked_at": at,
+            "verdict": verdict,
+            "scope": "account-v1",
+        }
     ).model_dump_json()
     async with repository.session() as session:
         key = _key(run.id)
