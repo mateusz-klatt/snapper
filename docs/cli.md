@@ -220,8 +220,10 @@ capability.
 
 The one-shot gate accepts either kind when it is bound to the credential
 revision the executor currently has loaded, and it logs which kind it used.
-It still refuses a mismatched or stale revision, and it still refuses when
-leverage or borrow evidence is present.
+It still refuses a mismatched or stale revision. It also refuses when open
+leverage, an open margin position or unexplained borrow evidence is present.
+Finished leverage history alone does not block; see
+[the one-shot round trip](strategies.md).
 
 ```bash
 snapper oneshot-attest-cash --wallet <wallet-public-id> \

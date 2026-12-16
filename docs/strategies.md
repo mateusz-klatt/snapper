@@ -181,7 +181,30 @@ the loaded revision. A stale or different credential revision still refuses.
 The gate logs which kind it used. The buy requires a current private
 account observation taken after the attestation, with free quote funds, zero
 base inventory and no margin positions. The sell requires the same attested
-revision and absence of leverage or borrow evidence.
+revision and absence of open leverage or unexplained borrow evidence.
+
+Finished leverage history on the account does not block the round trip. The
+owner chose this for #606 on 2026-12-16, so the run can use the main Kraken
+account. Snapper's own records still refuse in three cases:
+
+- A leveraged live command or order that is not terminal.
+- A borrow or rollover accrual later than the last venue fill of a terminal
+  leveraged order.
+- Such an accrual when no venue fill time is known for a filled terminal
+  leveraged order.
+
+Command times and order row updates never move that cutoff. Before each buy
+claim, the executor also reads the whole account through Snapper's own Kraken
+connector: every open order and every `OpenPositions` entry. Any working
+leveraged order, on any pair, or any unclosed long or short margin size
+refuses the buy. Equal long and short sizes refuse too. A failed or
+malformed read leaves the probe unanswered, and the strategy stays idle.
+
+Snapper has no margin portfolio evaluator yet, so it cannot value or
+reconcile margin positions itself. Kraken credit lines are VIP-only and are
+not read. For the #606 run, two agents from different families reconcile
+the books by hand against Kraken's records: balances before and after, both
+trades, both fees, and the ledger.
 Both orders request quote-currency fees with Kraken's `fciq` flag. The
 executor verifies the actual fee debits from Kraken's trade and ledger
 records. A base-asset or other non-quote fee stops the run. The key needs

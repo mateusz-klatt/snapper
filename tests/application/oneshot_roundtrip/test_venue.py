@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -27,6 +28,10 @@ from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.config.credentials import CredentialVersion
+from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Order
 from snapper.data.models import Setting
 from snapper.data.models import VenueEvent
@@ -97,6 +102,8 @@ def _client(*, open_orders: bool = False, fees: bool | None = True) -> MagicMock
     client = MagicMock(spec=OneShotVenue)
     client.has_oneshot_open_orders = AsyncMock(return_value=open_orders)
     client.verify_oneshot_quote_fees = AsyncMock(return_value=fees)
+    client.read_wallet_open_orders = AsyncMock(return_value=())
+    client.read_wallet_margin_sizes = AsyncMock(return_value={})
     return client
 
 
@@ -529,3 +536,93 @@ async def test_sell_success_requires_the_sell_legs_current_private_proof(
     done = await journal(repo)
     assert stopped.outcome == "incident"
     assert done is not None and done.incident_reason == reason
+
+
+_OTHER_PAIR_LEVERAGED = WalletVenueOrder(
+    None,
+    WalletOrderTerms("ETHEUR", "sell", "limit", Decimal(1), Decimal(2000), 2),
+    Decimal(0),
+    "O1",
+)
+_CASH_ORDER = WalletVenueOrder(
+    None,
+    WalletOrderTerms("ETHEUR", "buy", "limit", Decimal(1), Decimal(1000), None),
+    Decimal(0),
+    "O2",
+)
+
+
+@pytest.mark.parametrize(
+    ("working", "margin", "verdict"),
+    [
+        ((), {"XBTEUR": WalletMarginSize(long=Decimal("0.1"))}, "margin"),
+        ((), {"ETHEUR": WalletMarginSize(Decimal(1), Decimal(1))}, "margin"),
+        ((_OTHER_PAIR_LEVERAGED,), {}, "margin"),
+        ((_CASH_ORDER,), {"XBTEUR": WalletMarginSize()}, "ready"),
+    ],
+    ids=["open-long", "equal-opposing-sides", "leveraged-order-on-another-pair", "cash-only"],
+)
+async def test_buy_probe_refuses_any_open_margin(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    working: tuple[WalletVenueOrder, ...],
+    margin: dict[str, WalletMarginSize],
+    verdict: str,
+) -> None:
+    """A fresh account-wide read must show no margin before a buy is claimed.
+
+    The owner decided for the #606 round trip that finished leverage history
+    does not block, so this read is the proof that no margin is open now.
+
+    Given: A clear pair and an account read with the stated orders and margin pairs.
+    When: The executor answers the pre-buy probe.
+    Then: Any open margin pair or working leveraged order, on any pair and even
+        when long and short are equal, refuses; a cash-only account is ready.
+    """
+    now = NOW + timedelta(seconds=11)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    poll = request(Poll(now=now))
+    assert (await advance_oneshot(repo, poll)).envelope is None
+    revision = await _loaded_revision(repo)
+    client = _client()
+    client.read_wallet_open_orders.return_value = working
+    client.read_wallet_margin_sizes.return_value = margin
+    await refresh_venue_evidence(repo, client, revision, now)
+    assert await _buy_verdict(repo, revision) == verdict
+    claimed = (await advance_oneshot(repo, poll)).envelope is not None
+    assert claimed is (verdict == "ready")
+
+
+@pytest.mark.parametrize("failing", ["read_wallet_open_orders", "read_wallet_margin_sizes"])
+async def test_failed_margin_read_never_proves_cash(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A failed or malformed account read leaves the buy probe unanswered.
+
+    Given: A clear pair, but one account-wide read raises.
+    When: The executor answers the pre-buy probe.
+    Then: The probe stays requested and no buy is claimed.
+    """
+    now = NOW + timedelta(seconds=11)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    poll = request(Poll(now=now))
+    assert (await advance_oneshot(repo, poll)).envelope is None
+    revision = await _loaded_revision(repo)
+    client = _client()
+    getattr(client, failing).side_effect = ValueError("Malformed Kraken margin position")
+    await refresh_venue_evidence(repo, client, revision, now)
+    assert await _buy_verdict(repo, revision) == "requested"
+    assert (await advance_oneshot(repo, poll)).envelope is None
+
+
+async def _buy_verdict(repo: SQLAlchemyRepository, revision: CredentialVersion) -> str:
+    """Read the stored pre-buy probe verdict of the fixture scope."""
+    prefix = _buy_prefix(WALLET, EXCHANGE, (revision.public_id, revision.timestamp))
+    async with repo.session() as session:
+        row = await session.scalar(
+            select(Setting).where(
+                Setting.key == _buy_key(prefix, INSTRUMENT), Setting.known_to == KNOWN_TO_MAX
+            )
+        )
+    assert row is not None
+    return BuyVenueProbe.model_validate_json(row.value).verdict

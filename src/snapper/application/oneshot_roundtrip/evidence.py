@@ -998,9 +998,10 @@ async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal
 
     Returns:
         True when that revision is still loaded, the stored attestation is
-        the disabled-margin confirmation or the owner waiver, and no leverage
-        or borrow evidence exists. The waiver does not claim that margin is
-        disabled.
+        the disabled-margin confirmation or the owner waiver, and no open
+        leverage or unexplained borrow evidence exists. Finished leverage
+        history does not block, by the owner's decision for #606. The waiver
+        does not claim that margin is disabled.
     """
     revision = (row.credential_public_id, row.credential_timestamp)
     return await _cash_revision(session, row.wallet_public_id, row.exchange, revision) is not None
@@ -1032,7 +1033,13 @@ async def _cash_revision(
     accepted = await cash_attested_at(session, wallet_public_id, revision)
     if accepted is None:
         return None
-    if await oneshot_margin_count(session, wallet_public_id, exchange):
+    if await oneshot_margin_count(
+        session,
+        wallet_public_id,
+        exchange,
+        TERMINAL_COMMAND_STATUSES,
+        TERMINAL_ORDER_STATUSES,
+    ):
         return None
     anchors = await oneshot_anchor_statuses(session, wallet_public_id, exchange)
     if anchors not in ([], ["cash"]):

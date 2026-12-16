@@ -1,10 +1,14 @@
 """Remaining one-shot observation and evidence branches."""
 
+from datetime import datetime
 from datetime import timedelta
 from uuid import uuid7
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.oneshot_roundtrip.constants import TERMINAL_COMMAND_STATUSES
+from snapper.application.oneshot_roundtrip.constants import TERMINAL_ORDER_STATUSES
 from snapper.application.oneshot_roundtrip.evidence import active_spec
 from snapper.application.oneshot_roundtrip.evidence import cash_close_allowed
 from snapper.application.oneshot_roundtrip.evidence import command_by_public_id
@@ -51,6 +55,78 @@ from tests.application.oneshot_roundtrip.test_lifecycle import _claim_sell
 from tests.application.oneshot_roundtrip.test_lifecycle import _open_order
 from tests.application.oneshot_roundtrip.test_lifecycle import _prove_buy
 from tests.application.oneshot_roundtrip.test_lifecycle import _row
+
+
+async def _margin_count(session: AsyncSession) -> int:
+    """Count margin signals for the fixture wallet with the round trip's terminal statuses."""
+    return await oneshot_margin_count(
+        session, WALLET, EXCHANGE, TERMINAL_COMMAND_STATUSES, TERMINAL_ORDER_STATUSES
+    )
+
+
+def _leveraged_order(instrument_id: str, status: str, filled: float) -> Order:
+    """Build a live leveraged order of the fixture wallet."""
+    return Order(
+        public_id=str(uuid7()),
+        session_id=str(uuid7()),
+        sequence_id=9,
+        timestamp=NOW,
+        instrument_public_id=instrument_id,
+        mode="live",
+        wallet_public_id=WALLET,
+        operator_public_id=OPERATOR,
+        client_order_id=f"leveraged-{status}",
+        created_at=NOW,
+        side="buy",
+        order_type="market",
+        size=float(QUANTITY),
+        status=status,
+        filled_size=filled,
+        leverage=2,
+    )
+
+
+def _borrow(instrument_id: str, accrued_at: datetime) -> AccrualLedger:
+    """Build a live borrow accrual of the fixture wallet."""
+    return AccrualLedger(
+        public_id=str(uuid7()),
+        session_id=str(uuid7()),
+        sequence_id=3,
+        timestamp=NOW,
+        instrument_public_id=instrument_id,
+        wallet_public_id=WALLET,
+        mode="live",
+        accrual_type="borrow",
+        accrued_at=accrued_at,
+        amount=1.0,
+        amount_asset="EUR",
+        rate=0.01,
+        notional=10.0,
+        position_quantity_at_accrual=float(QUANTITY),
+        exchange=EXCHANGE,
+    )
+
+
+def _venue_fill(order: Order, executed_at: datetime | None, sequence: int) -> Execution:
+    """Build an execution of one order, with or without the venue's fill time."""
+    return Execution(
+        public_id=str(uuid7()),
+        session_id=str(uuid7()),
+        sequence_id=4,
+        timestamp=NOW,
+        order_public_id=order.public_id,
+        wallet_public_id=WALLET,
+        exchange=EXCHANGE,
+        mode="live",
+        scope_sequence=sequence,
+        side="buy",
+        status="filled",
+        price=100.0,
+        size=float(QUANTITY),
+        fee=0.01,
+        fee_asset="EUR",
+        executed_at=executed_at,
+    )
 
 
 async def test_sell_stays_open_until_deadline_or_dust(repo: SQLAlchemyRepository) -> None:
@@ -311,13 +387,13 @@ async def test_evidence_readers_cover_absent_and_margin_rows(
         )
         row = await _row(repo)
         assert await signed_execution_total(session, row) is None
-        assert await oneshot_margin_count(session, WALLET, EXCHANGE) == 0
+        assert await _margin_count(session) == 0
         command = await session.scalar(select(TradeCommand))
         assert command is not None
         command.leverage = 2
         await session.commit()
     async with repo.session() as session:
-        assert await oneshot_margin_count(session, WALLET, EXCHANGE) == 1
+        assert await _margin_count(session) == 1
         credential = await session.scalar(select(WalletCredential))
         assert credential is not None
         credential.known_to = NOW
@@ -353,25 +429,14 @@ def _foreign() -> RoundtripRequest:
 
 
 async def test_margin_blocks_the_cash_close(repo: SQLAlchemyRepository) -> None:
-    """An open leveraged command blocks the cash close.
+    """An open leveraged order blocks the cash close.
 
-    Given: The one-shot round-trip scope used by this test.
-    When: The scenario described above is exercised.
-    Then: An open leveraged command blocks the cash close.
+    Given: A proven buy and a leveraged order on the account that is still open.
+    When: The round trip polls for its cash close.
+    Then: It incidents for missing cash proof.
     """
-    await _prove_buy(repo)
-    row = await _row(repo)
-    assert row.buy_command_public_id is not None
-    async with repo.session() as session:
-        command = await session.scalar(
-            select(TradeCommand).where(
-                TradeCommand.public_id == row.buy_command_public_id,
-                TradeCommand.known_to == KNOWN_TO_MAX,
-            )
-        )
-        assert command is not None
-        command.leverage = 2
-        await session.commit()
+    instrument_id = await _prove_buy(repo)
+    await persist(repo, _leveraged_order(instrument_id, "open", 0.0))
     leveraged = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     assert leveraged.outcome == "incident"
     assert (await _row(repo)).incident_reason == "cash-proof"
@@ -486,11 +551,16 @@ async def test_sell_admission_requires_cash_proof(repo: SQLAlchemyRepository) ->
 
 
 async def test_margin_order_and_borrow_and_bad_fill_side(repo: SQLAlchemyRepository) -> None:
-    """Leverage on an order, a borrow accrual, and a crossed fill are visible.
+    """Finished leverage passes, while a borrow accrual and a crossed fill are visible.
 
-    Given: The one-shot round-trip scope used by this test.
-    When: The scenario described above is exercised.
-    Then: Leverage on an order, a borrow accrual, and a crossed fill are visible.
+    The owner decided for the #606 round trip, choosing option C, that a
+    terminal leveraged order no longer blocks on its own. Before that decision
+    this test required the closed leveraged order to count.
+
+    Given: A closed leveraged order, then a borrow accrual with no leverage left.
+    When: Margin evidence and the signed execution total are read.
+    Then: The closed order alone counts nothing, the accrual counts, and the crossed
+        fill leaves the total unproven.
     """
     client, instrument_id = await _claim_sell(repo)
     await persist(
@@ -519,7 +589,7 @@ async def test_margin_order_and_borrow_and_bad_fill_side(repo: SQLAlchemyReposit
             command.leverage = None
         await session.commit()
     async with repo.session() as session:
-        assert await oneshot_margin_count(session, WALLET, EXCHANGE) == 1
+        assert await _margin_count(session) == 0
     async with repo.session() as session:
         order = await session.scalar(
             select(Order).where(Order.client_order_id == "leveraged-order")
@@ -548,7 +618,7 @@ async def test_margin_order_and_borrow_and_bad_fill_side(repo: SQLAlchemyReposit
         ),
     )
     async with repo.session() as session:
-        assert await oneshot_margin_count(session, WALLET, EXCHANGE) == 1
+        assert await _margin_count(session) == 1
         command = await session.scalar(select(TradeCommand).where(TradeCommand.side == "buy"))
         assert command is not None
         order = await session.scalar(select(Order))
@@ -596,3 +666,71 @@ async def test_margin_order_and_borrow_and_bad_fill_side(repo: SQLAlchemyReposit
     async with repo.session() as session:
         row = await _row(repo)
         assert await signed_execution_total(session, row) is None
+
+
+async def test_finished_leverage_explains_only_earlier_borrowing(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Only the venue's fill time of finished leverage explains a borrow accrual.
+
+    The owner decided for the #606 round trip, choosing option C, that finished
+    leverage history does not block. Borrowing after the last leveraged fill
+    still does, and so does borrowing that no venue fill time can explain.
+
+    Given: A closed leveraged order with a fill and a borrow accrual.
+    When: The fill has no venue time, then a venue time after the accrual, then
+        a later accrual arrives and the order row is updated after it.
+    Then: Only the accrual before the venue fill time is explained.
+    """
+    _, instrument_id = await _claim_sell(repo)
+    order = _leveraged_order(instrument_id, "closed", float(QUANTITY))
+    await persist(repo, order)
+    await persist(repo, _borrow(instrument_id, NOW))
+    async with repo.session() as session:
+        assert await _margin_count(session) == 1
+    await persist(repo, _venue_fill(order, None, 101))
+    async with repo.session() as session:
+        assert await _margin_count(session) == 1
+    await persist(repo, _venue_fill(order, NOW + timedelta(minutes=1), 102))
+    async with repo.session() as session:
+        assert await _margin_count(session) == 0
+    await persist(repo, _borrow(instrument_id, NOW + timedelta(minutes=2)))
+    async with repo.session() as session:
+        stored = await session.scalar(select(Order).where(Order.public_id == order.public_id))
+        assert stored is not None
+        stored.updated_at = NOW + timedelta(minutes=3)
+        await session.commit()
+    async with repo.session() as session:
+        assert await _margin_count(session) == 1
+
+
+async def test_unfinished_leverage_still_blocks(repo: SQLAlchemyRepository) -> None:
+    """A leveraged order or command that has not ended counts as margin.
+
+    Given: A clear account, then an open leveraged order, then only a leveraged
+        command that is not terminal.
+    When: Margin evidence is read after each step.
+    Then: Each unfinished leveraged row counts, and finishing it clears the count.
+    """
+    _, instrument_id = await _claim_sell(repo)
+    async with repo.session() as session:
+        assert await _margin_count(session) == 0
+    order = _leveraged_order(instrument_id, "open", 0.0)
+    await persist(repo, order)
+    async with repo.session() as session:
+        assert await _margin_count(session) == 1
+        stored = await session.scalar(select(Order).where(Order.public_id == order.public_id))
+        assert stored is not None
+        stored.status = "canceled"
+        command = await session.scalar(select(TradeCommand).where(TradeCommand.side == "sell"))
+        assert command is not None and command.status not in TERMINAL_COMMAND_STATUSES
+        command.leverage = 2
+        await session.commit()
+    async with repo.session() as session:
+        assert await _margin_count(session) == 1
+        command = await session.scalar(select(TradeCommand).where(TradeCommand.side == "sell"))
+        assert command is not None
+        command.status = "cancelled"
+        await session.commit()
+    async with repo.session() as session:
+        assert await _margin_count(session) == 0

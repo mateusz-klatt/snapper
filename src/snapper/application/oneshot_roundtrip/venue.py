@@ -26,6 +26,8 @@ from snapper.application.oneshot_roundtrip.constants import stored_decimal
 from snapper.application.oneshot_roundtrip.evidence import command_by_public_id
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.config.credentials import CredentialVersion
+from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
 from snapper.data.repository import Scd2UpsertSpec
@@ -78,6 +80,22 @@ class OneShotVenue(Protocol):
         """
         ...
 
+    async def read_wallet_open_orders(self) -> tuple[WalletVenueOrder, ...]:
+        """Read every open order of the account, including orders placed elsewhere.
+
+        Returns:
+            The complete working set, each with its order terms.
+        """
+        ...
+
+    async def read_wallet_margin_sizes(self) -> dict[str, WalletMarginSize]:
+        """Read the gross long and short size of every open margin pair.
+
+        Returns:
+            Remaining base units on each side, never netted.
+        """
+        ...
+
 
 class VenueObservation(BaseModel):
     """The latest private observation for one journaled command."""
@@ -92,7 +110,7 @@ class BuyVenueProbe(BaseModel):
 
     instrument: str
     checked_at: AwareDatetime
-    verdict: Literal["requested", "ready", "open-order"]
+    verdict: Literal["requested", "ready", "open-order", "margin"]
 
 
 @dataclass(frozen=True)
@@ -186,7 +204,7 @@ def _live_buy_probe(row: Setting | None, instrument: str, now: datetime) -> BuyV
     probe = _buy_probe(row)
     if probe is None or probe.instrument != instrument:
         return None
-    max_age = _REFRESH_AGE if probe.verdict == "open-order" else _MAX_AGE
+    max_age = _REFRESH_AGE if probe.verdict in {"open-order", "margin"} else _MAX_AGE
     return probe if timedelta(0) <= now - probe.checked_at <= max_age else None
 
 
@@ -260,12 +278,18 @@ async def _observe_buy_probe(
     try:
         async with asyncio.timeout(_READ_TIMEOUT):
             busy = await client.has_oneshot_open_orders(probe.instrument)
+            working = await client.read_wallet_open_orders()
+            margin = await client.read_wallet_margin_sizes()
     except Exception as exc:
         logger.warning("One-shot private BUY evidence unavailable: {}", type(exc).__name__)
         return
-    result = BuyVenueProbe(
-        instrument=probe.instrument, checked_at=now, verdict="open-order" if busy else "ready"
-    )
+    verdict: Literal["ready", "open-order", "margin"] = "ready"
+    if busy:
+        verdict = "open-order"
+    elif _holds_margin(working, margin):
+        logger.warning("One-shot BUY refused: the venue lists an open margin position")
+        verdict = "margin"
+    result = BuyVenueProbe(instrument=probe.instrument, checked_at=now, verdict=verdict)
 
     def decide(existing: Setting | None) -> Mapping[str, object] | None:
         """Compare against the outstanding request rather than overwriting a newer proof."""
@@ -276,6 +300,22 @@ async def _observe_buy_probe(
     async with repository.session() as session:
         await begin_scd2_write(session)
         await _write_observation(session, row.key, now, decide)
+
+
+def _holds_margin(
+    working: tuple[WalletVenueOrder, ...], margin: Mapping[str, WalletMarginSize]
+) -> bool:
+    """Return whether the account has a working leveraged order or an open margin pair.
+
+    Kraken lists margin positions, and the borrowing behind them, in
+    ``OpenPositions``. The owner's decision for the #606 round trip lets
+    finished leverage history pass, so this fresh account-wide read through
+    Snapper's own connector is what proves that no margin is open now, on
+    any pair and including orders placed outside Snapper.
+    """
+    return any(order.terms.leverage for order in working) or any(
+        size.long or size.short for size in margin.values()
+    )
 
 
 async def _observation_row(session: AsyncSession, journal_id: int) -> Setting | None:
