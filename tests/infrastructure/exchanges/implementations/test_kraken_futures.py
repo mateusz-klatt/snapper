@@ -7669,6 +7669,7 @@ class TestConvertSdkOrderFillProvenance:
         [
             pytest.param({"size": 2, "filledSize": 0}, True, 0.0, id="size-explicit-zero"),
             pytest.param({"quantity": 2, "filled": "0"}, True, 0.0, id="quantity-explicit-zero"),
+            pytest.param({"quantity": 2, "filled": 0.5}, True, 0.5, id="quantity-partial"),
             pytest.param(
                 {"unfilledSize": 1.5, "filledSize": 0.5}, True, 0.5, id="unfilled-partial"
             ),
@@ -7677,18 +7678,68 @@ class TestConvertSdkOrderFillProvenance:
                 {"size": 2, "filledSize": 0.5, "filled": 0.5}, True, 0.5, id="dual-fill-matching"
             ),
             pytest.param(
+                {"size": 2, "quantity": 2, "unfilledSize": 1.5, "filledSize": 0.5},
+                True,
+                0.5,
+                id="all-quantity-fields-consistent",
+            ),
+            pytest.param(
                 {"size": 2, "filledSize": 0.5, "filled": 0.0},
                 False,
-                0.0,
-                id="dual-fill-conflicting",
+                0.5,
+                id="dual-fill-conflicting-preserves-positive",
             ),
             pytest.param(
                 {"size": 2, "filledSize": 0.5, "filled": "bad"},
                 False,
-                0.0,
-                id="dual-fill-one-invalid",
+                0.5,
+                id="dual-fill-one-invalid-preserves-positive",
             ),
+            pytest.param(
+                {"size": 2, "filledSize": "bad", "filled": 0.5},
+                False,
+                0.5,
+                id="dual-fill-first-invalid-preserves-positive",
+            ),
+            pytest.param(
+                {"size": 2, "unfilledSize": 2, "quantity": 1, "filledSize": 0},
+                False,
+                0.0,
+                id="conflicting-remaining-and-quantity",
+            ),
+            pytest.param(
+                {"size": 2, "quantity": 1, "filledSize": 0},
+                False,
+                0.0,
+                id="size-quantity-mismatch",
+            ),
+            pytest.param(
+                {"quantity": 1, "filled": 3},
+                False,
+                3.0,
+                id="filled-exceeds-quantity-overfill",
+            ),
+            pytest.param(
+                {"quantity": 0, "filled": 0.5},
+                False,
+                0.5,
+                id="zero-quantity-cancelled-overfill",
+            ),
+            pytest.param({"quantity": 0, "filled": 0}, False, 0.0, id="zero-quantity-order"),
+            pytest.param({"unfilledSize": 0, "filledSize": 0}, False, 0.0, id="zero-unfilled"),
             pytest.param({"unfilledSize": "bad", "filledSize": 0}, False, 0.0, id="bad-unfilled"),
+            pytest.param(
+                {"size": 2, "unfilledSize": "bad", "filledSize": 0},
+                False,
+                0.0,
+                id="size-with-bad-unfilled",
+            ),
+            pytest.param(
+                {"unfilledSize": 2, "quantity": "bad", "filledSize": 0},
+                False,
+                0.0,
+                id="unfilled-with-bad-quantity",
+            ),
             pytest.param({"quantity": "nan", "filled": 0}, False, 0.0, id="bad-quantity"),
             pytest.param({"size": -1, "filledSize": 0}, False, 0.0, id="bad-size"),
             pytest.param({"filledSize": 1}, False, 1.0, id="missing-all-size-fields"),
@@ -7715,10 +7766,11 @@ class TestConvertSdkOrderFillProvenance:
     ) -> None:
         """Verify explicit fills, dual-field consistency, and invalid-size rejection.
 
-        Given: A cancelled Kraken Futures SDK order with explicit, conflicting, or invalid size
-            and fill combinations,
+        Given: A cancelled Kraken Futures SDK order with explicit, conflicting, overfilled,
+            or invalid size and fill combinations,
         When: _convert_sdk_order normalizes the payload,
-        Then: filled_reported is True only when valid fill and size fields agree.
+        Then: filled_reported is True only when valid fill and size fields agree without
+            overfill, while conflicting positive fill observations remain preserved.
         """
         data: dict[str, object] = {
             "order_id": "ord-controls",
@@ -7735,6 +7787,75 @@ class TestConvertSdkOrderFillProvenance:
             snap = auth_client._convert_sdk_order(data)
         assert snap.filled_reported is expected_reported
         assert snap.filled == pytest.approx(expected_filled)
+
+    @pytest.mark.parametrize(
+        ("raw_status", "extra_fields", "expected"),
+        [
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 2.0, "filled": 0.5},
+                (ExchangeOrderStatusEnum.CANCELED, True, 2.0),
+                id="uppercase-cancelled-partial",
+            ),
+            pytest.param(
+                "CANCELED",
+                {"quantity": 2.0, "filled": 0.0},
+                (ExchangeOrderStatusEnum.CANCELED, True, 2.0),
+                id="uppercase-canceled-zero",
+            ),
+            pytest.param(
+                "PARTIALLY_FILLED",
+                {"quantity": 2.0, "filled": 0.5},
+                (ExchangeOrderStatusEnum.OPEN, True, 2.0),
+                id="uppercase-partially-filled",
+            ),
+            pytest.param(
+                "FULLY_EXECUTED",
+                {"quantity": 0.0, "filled": 0.0001},
+                (ExchangeOrderStatusEnum.CLOSED, True, 0.0001),
+                id="fully-executed-zero-remaining",
+            ),
+            pytest.param(
+                "FULLY_EXECUTED",
+                {"quantity": 0.0, "size": 1.0, "filled": 0.0001},
+                (ExchangeOrderStatusEnum.CLOSED, False, 0.0001),
+                id="fully-executed-conflicting-size",
+            ),
+        ],
+    )
+    def test_documented_uppercase_status_enum_and_fully_executed_provenance(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        raw_status: str,
+        extra_fields: dict[str, object],
+        expected: tuple[ExchangeOrderStatusEnum, bool, float],
+    ) -> None:
+        """Map documented Kraken Futures uppercase status enums and validate fill provenance.
+
+        Given: A Kraken Futures get_orders_status entry carrying uppercase status enum strings,
+        When: _convert_status_entry normalizes the entry,
+        Then: Status, amount, and filled_reported match the documented schema and fail closed
+            on conflicting size fields.
+        """
+        expected_status, expected_reported, expected_amount = expected
+        entry: dict[str, object] = {
+            "order": {
+                "orderId": "ord-upper",
+                "symbol": "PF_XBTUSD",
+                "side": "buy",
+                "type": "lmt",
+                **extra_fields,
+            },
+            "status": raw_status,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_status_entry(entry)
+        assert snap.status == expected_status
+        assert snap.filled_reported is expected_reported
+        assert snap.amount == pytest.approx(expected_amount)
 
     @pytest.mark.asyncio
     async def test_cancel_and_get_order_propagate_fill_provenance(

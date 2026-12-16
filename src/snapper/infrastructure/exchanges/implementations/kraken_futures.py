@@ -414,65 +414,117 @@ def _parse_nonneg_finite_float(raw: object) -> float | None:
     return parsed
 
 
-def _resolve_sdk_order_filled(data: dict[str, Any]) -> float | None:
-    """Return a venue-reported filled quantity, or None when absent, invalid, or conflicting."""
-    has_filled_size = "filledSize" in data
-    has_filled = "filled" in data
-    if not has_filled_size and not has_filled:
-        return None
-    if has_filled_size and has_filled:
-        filled_size = _parse_nonneg_finite_float(data["filledSize"])
-        filled = _parse_nonneg_finite_float(data["filled"])
-        if filled_size is None or filled is None or not math.isclose(filled_size, filled):
-            return None
-        return filled_size
-    key = "filledSize" if has_filled_size else "filled"
-    return _parse_nonneg_finite_float(data[key])
+_SDK_TOTAL_SIZE_KEYS: tuple[str, ...] = ("size", "quantity", "qty")
 
 
-def _sdk_total_consistent(data: dict[str, Any], amount: float) -> bool:
-    """Verify any present total-size field in a Futures SDK order agrees with amount."""
-    for key in ("size", "qty"):
+def _resolve_sdk_order_filled(data: dict[str, Any]) -> tuple[float | None, float]:
+    """Return ``(proven_filled, observed_filled)`` for a Kraken Futures SDK order.
+
+    A proven fill requires at least one fill field (``filledSize`` / ``filled``),
+    every present fill field parsing as a non-negative finite number, and mutual
+    agreement when both are present. Conflicting or partially invalid fill fields
+    still retain the highest valid positive fill in ``observed_filled`` so
+    downstream missing-fill gates never erase a positive execution observation.
+
+    Args:
+        data: Raw SDK order dictionary.
+
+    Returns:
+        Tuple of ``(proven_filled, observed_filled)``.
+    """
+    present_keys = [key for key in ("filledSize", "filled") if key in data]
+    if not present_keys:
+        return None, 0.0
+    parsed = [_parse_nonneg_finite_float(data[key]) for key in present_keys]
+    valid = [value for value in parsed if value is not None]
+    observed = max(valid) if valid else 0.0
+    if len(valid) != len(present_keys):
+        return None, observed
+    if len(valid) == 2 and not math.isclose(valid[0], valid[1]):
+        return None, observed
+    return valid[0], observed
+
+
+def _parse_sdk_size_fields(
+    data: dict[str, Any],
+) -> tuple[dict[str, float], float | None, bool]:
+    """Parse all non-null total-size and remaining-size fields in an SDK order.
+
+    Args:
+        data: Raw SDK order dictionary.
+
+    Returns:
+        Tuple of ``(total_fields, unfilled_size, all_valid)`` where
+        ``all_valid`` is False whenever any present non-null field fails
+        non-negative finite parsing.
+    """
+    totals: dict[str, float] = {}
+    all_valid = True
+    for key in _SDK_TOTAL_SIZE_KEYS:
         if key in data and data[key] is not None:
             parsed = _parse_nonneg_finite_float(data[key])
-            if parsed is None or not math.isclose(parsed, amount):
-                return False
-    return True
+            if parsed is None:
+                all_valid = False
+            else:
+                totals[key] = parsed
+    unfilled: float | None = None
+    if "unfilledSize" in data and data["unfilledSize"] is not None:
+        unfilled = _parse_nonneg_finite_float(data["unfilledSize"])
+        if unfilled is None:
+            all_valid = False
+    return totals, unfilled, all_valid
 
 
-def _resolve_sdk_order_quantities(data: dict[str, Any]) -> tuple[float, float, float, bool]:
-    """Resolve normalized amount, filled, remaining, and venue fill provenance for an SDK order."""
-    raw_filled = _resolve_sdk_order_filled(data)
-    filled = 0.0 if raw_filled is None else raw_filled
-    if data.get("unfilledSize") is not None:
-        raw_unfilled = _parse_nonneg_finite_float(data["unfilledSize"])
-        if raw_unfilled is None:
-            return filled, filled, 0.0, False
-        amount = filled + raw_unfilled
-        reported = raw_filled is not None and _sdk_total_consistent(data, amount)
-        return amount, filled, raw_unfilled, reported
-    if "quantity" in data:
-        raw_quantity = _parse_nonneg_finite_float(data["quantity"])
-        if raw_quantity is None:
-            return filled, filled, 0.0, False
-        amount = filled + raw_quantity
-        reported = raw_filled is not None and _sdk_total_consistent(data, amount)
-        return amount, filled, raw_quantity, reported
-    if "size" in data:
-        raw_size = _parse_nonneg_finite_float(data["size"])
-        if raw_size is None:
-            return filled, filled, 0.0, False
-        reported = (
-            raw_filled is not None
-            and raw_filled <= raw_size
-            and _sdk_total_consistent(data, raw_size)
+def _resolve_sdk_order_quantities(
+    data: dict[str, Any],
+    *,
+    status: ExchangeOrderStatusEnum = ExchangeOrderStatusEnum.OPEN,
+) -> tuple[float, float, float, bool]:
+    """Resolve normalized amount, filled, remaining, and venue fill provenance.
+
+    Validates all mutually present size fields (``size``, ``quantity``, ``qty``,
+    and ``unfilledSize``) against the venue-reported fill. On Kraken Futures
+    REST order schemas ``quantity`` is order size and ``filled`` is cumulative
+    fill, so ``filled > quantity`` is rejected as an unproven overfill while
+    retaining ``filled`` for fail-closed missing-fill checks. The sole
+    zero-remaining exception is a ``CLOSED`` (``FULLY_EXECUTED``) status reply
+    where the venue decrements ``quantity`` to ``0`` with a positive ``filled``.
+
+    Args:
+        data: Raw SDK order dictionary.
+        status: Normalized order status mapped from the venue payload.
+
+    Returns:
+        Tuple of ``(amount, filled, remaining, filled_reported)``.
+    """
+    proven_filled, filled = _resolve_sdk_order_filled(data)
+    totals, unfilled, all_valid = _parse_sdk_size_fields(data)
+    if (
+        status == ExchangeOrderStatusEnum.CLOSED
+        and unfilled is None
+        and filled > 0.0
+        and totals.get("quantity") == 0.0
+    ):
+        other_totals = [v for k, v in totals.items() if k != "quantity"]
+        consistent = all_valid and all(math.isclose(v, filled) for v in other_totals)
+        return filled, filled, 0.0, proven_filled is not None and consistent
+    if unfilled is not None:
+        amount = filled + unfilled
+        consistent = (
+            all_valid and amount > 0.0 and all(math.isclose(v, amount) for v in totals.values())
         )
-        return raw_size, filled, max(0.0, raw_size - filled), reported
-    raw_qty = _parse_nonneg_finite_float(data.get("qty"))
-    if raw_qty is None:
-        return filled, filled, 0.0, False
-    reported = raw_filled is not None and raw_filled <= raw_qty
-    return raw_qty, filled, max(0.0, raw_qty - filled), reported
+        return amount, filled, unfilled, proven_filled is not None and consistent
+    if totals:
+        amount = next(totals[k] for k in _SDK_TOTAL_SIZE_KEYS if k in totals)
+        within_order = filled <= amount or math.isclose(filled, amount)
+        consistent = (
+            all_valid
+            and amount > 0.0
+            and within_order
+            and all(math.isclose(v, amount) for v in totals.values())
+        )
+        return amount, filled, max(0.0, amount - filled), proven_filled is not None and consistent
+    return filled, filled, 0.0, False
 
 
 _MALFORMED_WALLETS_MSG = "Kraken Futures get_wallets returned a malformed accounts envelope"
@@ -1673,8 +1725,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         if events:
             order_data = events[0].get("order", {})
         if order_data:
-            order_data["status"] = status_str
-            return self._convert_sdk_order(order_data)
+            return self._convert_sdk_order({**order_data, "status": status_str})
         if status_str == "notFound":
             try:
                 return await self.get_order(order_id, symbol)
@@ -1910,10 +1961,10 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         """
         inner = entry.get("order", {})
         if inner:
-            inner["status"] = entry.get("status", inner.get("status", "placed"))
+            merged = {**inner, "status": entry.get("status", inner.get("status", "placed"))}
         else:
-            inner = entry
-        return self._convert_sdk_order(inner)
+            merged = entry
+        return self._convert_sdk_order(merged)
 
     async def find_order_by_client_id(
         self, client_order_id: str, symbol: str | None = None
@@ -2582,7 +2633,10 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             native_symbol = kraken_futures_ws_to_native(kraken_symbol)
         except ValueError:
             native_symbol = kraken_symbol
-        amount, filled, remaining, filled_reported = _resolve_sdk_order_quantities(data)
+        status = _map_kraken_status(data.get("status", "placed"))
+        amount, filled, remaining, filled_reported = _resolve_sdk_order_quantities(
+            data, status=status
+        )
         order_type_raw = data.get("orderType") or data.get("type", "lmt")
         return ExchangeOrderSnapshot(
             id=order_id,
@@ -2592,7 +2646,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             type=_map_kraken_order_type(order_type_raw),
             amount=amount,
             price=data.get("limitPrice"),
-            status=_map_kraken_status(data.get("status", "placed")),
+            status=status,
             filled=filled,
             remaining=remaining,
             timestamp=datetime.now(UTC).timestamp(),

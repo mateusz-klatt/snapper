@@ -8540,6 +8540,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if exchange_order.filled <= pending.last_seen_cum_qty:
             self._gap_fee_deferrals.pop(exchange_oid, None)
             return "no_gap"
+        if not getattr(exchange_order, "filled_reported", True):
+            logger.warning(
+                f"[{exchange_name}] Recon: fill gap for {exchange_oid} DEFERRED — "
+                f"venue reported unproven/conflicting filled={exchange_order.filled} "
+                f"(local={pending.last_seen_cum_qty}); keeping tracking for clean read-back"
+            )
+            return "deferred"
         gap = exchange_order.filled - pending.last_seen_cum_qty
         snapshot_has_fee = self._snapshot_has_fee(exchange_order)
         resolution = await self._resolve_fill_summary(
@@ -9157,14 +9164,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> float | None:
         """Return the highest venue-proven final fill from a stream or held cancel.
 
-        Uses ``execution.cum_qty`` on Kraken terminals and preserves any prior
-        venue-proven REST cancel total retained on ``pending.cancel_proven_filled``
-        when reconciliation finishes a held cancel via a synthetic terminal.
-        Returns ``None`` when neither source proved a final total.
+        Uses ``execution.cum_qty`` on Kraken Spot and Kraken Futures terminals
+        and preserves any prior venue-proven REST cancel total retained on
+        ``pending.cancel_proven_filled`` when reconciliation finishes a held
+        cancel via a synthetic terminal. Returns ``None`` when neither source
+        proved a final total.
         """
         stream_cum = (
             execution.cum_qty
-            if exchange_name == ExchangeEnum.KRAKEN and execution.cum_qty is not None
+            if exchange_name in (ExchangeEnum.KRAKEN, ExchangeEnum.KRAKEN_FUTURES)
+            and execution.cum_qty is not None
             else None
         )
         held_cum = pending.cancel_proven_filled if pending is not None else None
