@@ -15486,7 +15486,9 @@ class SQLAlchemyRepository(Repository):
         )
         key = self._candle_natural_key(normalized)
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="commit_repaired_synthesized_candle"
+            )
             inputs = await self._synthesized_rebuild_inputs(session, [key])
             if repair_source_versions(inputs[key]) != sources:
                 await session.rollback()
