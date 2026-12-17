@@ -382,7 +382,10 @@ class BootstrapSettingsLoader(BaseSettings):
     @classmethod
     def _validate_mcp_oauth_url(cls, value: str) -> str:
         """Require one exact canonical HTTP(S) URL without a trailing slash."""
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            raise ValueError("MCP OAuth URLs must be absolute HTTP(S) URLs") from None
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("MCP OAuth URLs must be absolute HTTP(S) URLs")
         if parsed.query or parsed.fragment:

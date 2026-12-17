@@ -428,3 +428,51 @@ class TestBootstrapValidationErrorRedaction:
         assert "input_value" not in rendered
         for fragment in (rejected_value, "84102", master_secret, "33109"):
             assert fragment not in rendered
+
+    @pytest.mark.parametrize("env_key", ["MCP_OAUTH_ISSUER", "MCP_PUBLIC_RESOURCE_URL"])
+    @pytest.mark.parametrize(
+        "malformed_url",
+        [
+            "https://oauth-user:synthetic-oauth-secret-91827@\u2100.example/api/mcp",
+            "https://oauth-user:synthetic-oauth-secret-91827@[invalid/api/mcp",
+        ],
+    )
+    def test_malformed_mcp_oauth_url_hides_authority_and_secrets(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        env_key: str,
+        malformed_url: str,
+    ) -> None:
+        """Keep raw authority and credentials out of ValidationError on malformed OAuth URLs.
+
+        Given: A .env file containing synthetic credentials and a malformed MCP OAuth URL
+            whose authority causes urllib.parse.urlparse to raise ValueError,
+        When: BootstrapSettingsLoader validates the environment,
+        Then: str(exc) and repr(exc) return only the static URL validation message without
+            echoing the raw authority, input_value, or any secret fragment.
+        """
+        master_secret = "synthetic-oauth-master-44218"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MCP_OAUTH_ISSUER", raising=False)
+        monkeypatch.delenv("MCP_PUBLIC_RESOURCE_URL", raising=False)
+        monkeypatch.delenv("MASTER_PASSWORD", raising=False)
+        (tmp_path / ".env").write_text(
+            f"{env_key}={malformed_url}\nMASTER_PASSWORD={master_secret}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            BootstrapSettingsLoader()
+        rendered = f"{exc_info.value}\n{exc_info.value!r}"
+        assert "MCP OAuth URLs must be absolute HTTP(S) URLs" in rendered
+        assert "input_value" not in rendered
+        for fragment in (
+            "oauth-user",
+            "synthetic-oauth-secret-91827",
+            "91827",
+            "NFKC",
+            "IPv6",
+            master_secret,
+            "44218",
+        ):
+            assert fragment not in rendered
