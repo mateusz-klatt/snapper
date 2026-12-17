@@ -47,6 +47,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from dataclasses import dataclass
@@ -55,6 +56,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import Any
+from typing import Final
 from uuid import uuid7
 
 from loguru import logger
@@ -100,6 +102,8 @@ logger.add(sys.stderr, level="INFO")
 DELAY_BETWEEN_SCENARIOS = 2.0
 DELAY_AFTER_CREATE = 1.0
 _LIVE_ORDERS_FLAG = "--allow-live-orders"
+_KRAKEN_FUTURES_DEMO_CREDENTIAL_REFUSAL: Final[str] = "kraken_futures_demo_credential_refused"
+_KRAKEN_FUTURES_INVALID_ENVIRONMENT_REFUSAL: Final[str] = "kraken_futures_invalid_environment"
 
 
 @dataclass(frozen=True)
@@ -264,6 +268,8 @@ class ProbeSettings:
     kraken_api_secret: str = ""
     kraken_futures_api_key: str = ""
     kraken_futures_api_secret: str = ""
+    kraken_futures_environment: object = "production"
+    kraken_futures_credential_count: int = 0
     live_orders: LiveOrderProbe | None = None
     kraken_credential: CredentialVersion | None = None
 
@@ -343,6 +349,50 @@ def emit(exchange: str, scenario: str, step: str, data: Any) -> None:
     print(json.dumps({"exchange": exchange, "scenario": scenario, "step": step, "data": data}))
 
 
+def _record_kraken_futures_credential(
+    credentials: ProbeSettings, envelope: Mapping[str, object]
+) -> None:
+    """Preserve the first Kraken Futures credential and its declared environment.
+
+    Args:
+        credentials: Probe credential bundle being populated.
+        envelope: Decrypted JSON payload from ``wallet_credentials``.
+    """
+    credentials.kraken_futures_credential_count += 1
+    if credentials.kraken_futures_credential_count > 1:
+        return
+    raw_key = envelope.get("api_key")
+    raw_secret = envelope.get("api_secret")
+    credentials.kraken_futures_api_key = raw_key if type(raw_key) is str else ""
+    credentials.kraken_futures_api_secret = raw_secret if type(raw_secret) is str else ""
+    credentials.kraken_futures_environment = envelope.get("environment", "production")
+
+
+def _admit_kraken_futures_credentials(settings: ProbeSettings) -> bool:
+    """Validate Kraken Futures probe credentials before constructing a venue client.
+
+    Args:
+        settings: Decrypted probe credential bundle.
+
+    Returns:
+        ``True`` when a single production Kraken Futures key pair is present;
+        ``False`` when Kraken Futures keys are absent so the runner skips.
+
+    Raises:
+        LiveSubmitRefusalError: When multiple active Futures credentials make
+            wallet selection ambiguous, or when the credential environment is
+            ``demo`` or anything other than ``production``.
+    """
+    if settings.kraken_futures_credential_count > 1:
+        raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+    environment = settings.kraken_futures_environment
+    if environment == "demo":
+        raise LiveSubmitRefusalError(_KRAKEN_FUTURES_DEMO_CREDENTIAL_REFUSAL)
+    if type(environment) is not str or environment != "production":
+        raise LiveSubmitRefusalError(_KRAKEN_FUTURES_INVALID_ENVIRONMENT_REFUSAL)
+    return bool(settings.kraken_futures_api_key and settings.kraken_futures_api_secret)
+
+
 async def get_settings() -> ProbeSettings:
     """Load decrypted exchange credentials from ``wallet_credentials``.
 
@@ -380,8 +430,7 @@ async def get_settings() -> ProbeSettings:
                 row["timestamp"],
             )
         elif exchange == "kraken_futures":
-            credentials.kraken_futures_api_key = envelope.get("api_key", "")
-            credentials.kraken_futures_api_secret = envelope.get("api_secret", "")
+            _record_kraken_futures_credential(credentials, envelope)
         elif exchange == "walutomat":
             credentials.walutomat_api_key = envelope.get("api_key", "")
             credentials.walutomat_private_key = envelope.get("private_key_pem", "")
@@ -673,7 +722,7 @@ async def run_kraken_futures(settings: ProbeSettings, scenarios: list[str] | Non
         settings: Credential namespace returned by :func:`get_settings`.
         scenarios: Optional list of scenarios to run.
     """
-    if not settings.kraken_futures_api_key or not settings.kraken_futures_api_secret:
+    if not _admit_kraken_futures_credentials(settings):
         logger.warning("Kraken Futures: no API keys, skipping")
         return
     all_scenarios = [

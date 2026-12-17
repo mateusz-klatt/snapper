@@ -461,6 +461,8 @@ async def test_get_settings_decrypts_live_wallet_credentials(multiple_kraken_wal
     assert settings.kraken_api_secret == "kraken-secret"
     assert settings.kraken_futures_api_key == "futures-key"
     assert settings.kraken_futures_api_secret == "futures-secret"
+    assert settings.kraken_futures_environment == "production"
+    assert settings.kraken_futures_credential_count == 1
     assert settings.walutomat_api_key == "wal-key"
     assert settings.walutomat_private_key == "wal-private"
     repository.list_active_wallet_credentials.assert_awaited_once()
@@ -1801,3 +1803,230 @@ async def test_probe_blocks_unfenced_venue(venue: str) -> None:
     with pytest.raises(LiveSubmitRefusalError, match="live_halt_unfenced_venue"):
         await policy.submit(venue, client, _probe_request())
     client.create_order.assert_not_awaited()
+
+
+def test_live_probe_refuses_demo_futures_envelope_before_client_construction(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse Kraken Futures demo credentials before constructing the client.
+
+    Given: A decrypted Kraken Futures wallet envelope declaring environment=demo.
+    When: The live-order probe runs for kraken_futures.
+    Then: It exits nonzero with kraken_futures_demo_credential_refused before
+        constructing KrakenFuturesExchangeClient, and emits no secret or wallet ID.
+    """
+    rows: list[dict[str, str | datetime]] = [
+        {
+            "credential_type": "api_key_secret",
+            "exchange": "kraken_futures",
+            "encrypted_payload": "encrypted-demo",
+            "public_id": "cred-demo-canary",
+            "wallet_public_id": "wallet-demo-canary",
+            "timestamp": datetime.now(UTC),
+        }
+    ]
+    repository = MagicMock(list_active_wallet_credentials=AsyncMock(return_value=rows))
+    encryption = MagicMock(
+        decrypt=MagicMock(
+            return_value=json.dumps(
+                {
+                    "api_key": "demo-key-canary",
+                    "api_secret": "demo-secret-canary",
+                    "environment": "demo",
+                }
+            )
+        )
+    )
+    settings_service = MagicMock(
+        get_setting=MagicMock(return_value=False),
+        get_setting_fresh=AsyncMock(return_value="enabled"),
+    )
+    with (
+        patch(
+            "scripts.test_live_orders.get_bootstrap_settings",
+            return_value=SimpleNamespace(
+                db_url="sqlite:///test.db", zmq_broker_xsub="tcp://127.0.0.1:5559"
+            ),
+        ),
+        patch("scripts.test_live_orders.get_repository", return_value=repository),
+        patch("scripts.test_live_orders.get_encryption_service", return_value=encryption),
+        patch(
+            "scripts.test_live_orders.get_settings_service",
+            new_callable=AsyncMock,
+            return_value=settings_service,
+        ),
+        patch(
+            "scripts.test_live_orders.initialize_executor_egress",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch("scripts.test_live_orders.KrakenFuturesExchangeClient") as futures_ctor,
+        patch("sys.argv", ["test_live_orders.py", "--allow-live-orders", "kraken_futures"]),
+    ):
+        exit_code = main()
+
+    assert exit_code == 1
+    futures_ctor.assert_not_called()
+    captured = capsys.readouterr()
+    for canary in (
+        "demo-key-canary",
+        "demo-secret-canary",
+        "cred-demo-canary",
+        "wallet-demo-canary",
+    ):
+        assert canary not in captured.out
+        assert canary not in captured.err
+    [error_line] = [json.loads(line) for line in captured.out.strip().splitlines()]
+    assert error_line == {
+        "exchange": "kraken_futures",
+        "scenario": "ERROR",
+        "step": "exception",
+        "data": "kraken_futures_demo_credential_refused",
+    }
+
+
+@pytest.mark.parametrize(
+    ("envelopes", "expected_reason"),
+    [
+        (
+            [{"api_key": "k", "api_secret": "s", "environment": "DEMO"}],
+            "kraken_futures_invalid_environment",
+        ),
+        (
+            [{"api_key": "k", "api_secret": "s", "environment": None}],
+            "kraken_futures_invalid_environment",
+        ),
+        (
+            [
+                {"api_key": "k1", "api_secret": "s1", "environment": "demo"},
+                {"api_key": "k2", "api_secret": "s2", "environment": "production"},
+            ],
+            LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_run_kraken_futures_refuses_invalid_or_ambiguous_credentials(
+    envelopes: list[dict[str, object]],
+    expected_reason: str,
+) -> None:
+    """Refuse malformed Futures environments or ambiguous multi-wallet rows fail-closed.
+
+    Given: Decrypted Kraken Futures envelopes with non-production environment or two rows.
+    When: get_settings loads the rows and run_kraken_futures starts.
+    Then: LiveSubmitRefusalError is raised before KrakenFuturesExchangeClient is constructed.
+    """
+    rows = [
+        {
+            "credential_type": "api_key_secret",
+            "exchange": "kraken_futures",
+            "encrypted_payload": f"payload-{idx}",
+        }
+        for idx in range(len(envelopes))
+    ]
+    repository = MagicMock(list_active_wallet_credentials=AsyncMock(return_value=rows))
+    encryption = MagicMock(decrypt=MagicMock(side_effect=[json.dumps(item) for item in envelopes]))
+    with (
+        patch(
+            "scripts.test_live_orders.get_bootstrap_settings",
+            return_value=SimpleNamespace(db_url="sqlite:///test.db"),
+        ),
+        patch("scripts.test_live_orders.get_repository", return_value=repository),
+        patch("scripts.test_live_orders.get_encryption_service", return_value=encryption),
+    ):
+        loaded = await get_settings()
+
+    with (
+        patch("scripts.test_live_orders.KrakenFuturesExchangeClient") as futures_ctor,
+        pytest.raises(LiveSubmitRefusalError, match=expected_reason),
+    ):
+        await run_kraken_futures(loaded, ["passive_buy"])
+    futures_ctor.assert_not_called()
+
+
+def test_spot_only_probe_succeeds_when_demo_futures_credentials_are_present(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow a Kraken Spot probe when demo Kraken Futures credentials also exist.
+
+    Given: Active wallet credentials containing both a Kraken Spot row and a
+        demo Kraken Futures row.
+    When: The operator runs a Spot-only cancel_inflight probe.
+    Then: The Spot probe completes with exit code 0 and never constructs
+        KrakenFuturesExchangeClient.
+    """
+    ts = datetime.now(UTC)
+    rows: list[dict[str, str | datetime]] = [
+        {
+            "credential_type": "api_key_secret",
+            "exchange": "kraken",
+            "encrypted_payload": "spot-payload",
+            "public_id": "spot-cred",
+            "wallet_public_id": "wallet",
+            "timestamp": ts,
+        },
+        {
+            "credential_type": "api_key_secret",
+            "exchange": "kraken_futures",
+            "encrypted_payload": "futures-demo-payload",
+            "public_id": "futures-cred",
+            "wallet_public_id": "futures-wallet",
+            "timestamp": ts,
+        },
+    ]
+    repository = MagicMock(list_active_wallet_credentials=AsyncMock(return_value=rows))
+    encryption = MagicMock(
+        decrypt=MagicMock(
+            side_effect=[
+                json.dumps({"api_key": "spot-key", "api_secret": "spot-secret"}),
+                json.dumps(
+                    {"api_key": "demo-key", "api_secret": "demo-secret", "environment": "demo"}
+                ),
+            ]
+        )
+    )
+    policy, _, _ = _probe_policy()
+    credential = CredentialVersion("spot-cred", "wallet", "kraken", "api_key_secret", ts)
+    snapshot = _make_order_snapshot("O-SPOT-1", "BTC-EUR", OrderSideEnum.BUY, 0.0001, 45_000.0)
+    spot_client = _make_exchange_client(
+        _make_ticker("BTC-EUR", 50_000.0, 50_000.0), [snapshot], [], [snapshot]
+    )
+    gate = MagicMock(spec=KrakenWalletAdmission, credential=credential)
+    gate.reconcile_probe = AsyncMock(return_value=True)
+    gate.submit = AsyncMock(side_effect=_probe_transport(spot_client))
+    futures_ctor = MagicMock()
+
+    monkeypatch.setattr(
+        "scripts.test_live_orders.get_bootstrap_settings",
+        MagicMock(
+            return_value=SimpleNamespace(
+                db_url="sqlite:///test.db", zmq_broker_xsub="tcp://127.0.0.1:5559"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "scripts.test_live_orders.get_repository", MagicMock(return_value=repository)
+    )
+    monkeypatch.setattr(
+        "scripts.test_live_orders.get_encryption_service", MagicMock(return_value=encryption)
+    )
+    monkeypatch.setattr("scripts.test_live_orders.get_settings_service", AsyncMock())
+    monkeypatch.setattr(
+        "scripts.test_live_orders.initialize_executor_egress", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr("scripts.test_live_orders.LiveOrderProbe", MagicMock(return_value=policy))
+    monkeypatch.setattr(LiveOrderProbe, "_kraken_gate", MagicMock(return_value=gate))
+    monkeypatch.setattr(
+        "scripts.test_live_orders.KrakenExchangeClient", MagicMock(return_value=spot_client)
+    )
+    monkeypatch.setattr("scripts.test_live_orders.KrakenFuturesExchangeClient", futures_ctor)
+    monkeypatch.setattr(
+        "sys.argv", ["test_live_orders.py", "kraken", "cancel_inflight", "--allow-live-orders"]
+    )
+
+    assert main() == 0
+    futures_ctor.assert_not_called()
+    spot_client.create_order.assert_awaited_once()
+    spot_client.cancel_order.assert_awaited_once_with("O-SPOT-1", "BTC-EUR")
+    assert [line["step"] for line in _json_lines(capsys)] == ["create", "cancel"]
