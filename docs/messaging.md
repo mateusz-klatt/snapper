@@ -153,6 +153,21 @@ Heartbeat `component` values use dot notation matching the topic path after
 `system.heartbeats.`: `executor.kraken`, `executor.kraken.019d6ca45f2e`,
 `strategy.rsi_btc_1h`, `feed.kraken`, `feed.paper.kraken`, `marketdata.kraken`,
 `ai_delegate.global`, `host.disk`.
+
+A strategy heartbeat's `lag_ms` measures time since its last subscriber activity.
+Feed heartbeats count toward this age and sequence tracking only when
+their full topic and component match a configured feed.
+`meta.expected_feeds` lists the publisher keys derived from the strategy's inputs,
+such as `kraken` and `paper.kraken`. Each matches one exact feed heartbeat
+topic. A key absent from `meta.feed_health` has not been observed during the
+current run. Its reported `lag_ms`, once observed, describes the publisher's
+worst tracked-symbol silence. `heartbeat_age_ms` measures the time since the
+strategy received that publisher's heartbeat.
+
+`meta.closed_candle_age_ms` reports milliseconds since the latest live candle
+close observed on each exact live candle input topic. `null` means the input
+has no qualifying observation yet. Provisional candles, replay frames and
+database warm-up bars do not update this value.
 The per-wallet executor heartbeat envelope additionally carries
 `meta.wallet_public_id` so
 subscribers that prefix-match the 4-segment parent topic can still
@@ -1452,6 +1467,30 @@ batch timer.
 Candle flushes that hit an `IntegrityError` (e.g. out-of-order timestamps)
 fall back to row-by-row retry, isolating the bad row without losing the
 rest of the batch.  The repository `upsert_candles()` contract is unchanged.
+
+A candle flush that the database rolls back only because it lost a race,
+a lock timeout (`55P03`), a serialization failure (`40001`) or a deadlock
+(`40P01`), keeps its exact batch: the writer reopens its session and
+writes the same rows again. A statement cancelled by `statement_timeout`
+(`57014`) is kept the same way for up to five consecutive attempts, so a
+statement that is always too slow cannot hold the writer forever. Rows the
+writer gives up on, after those attempts, on any other error, or as an
+integrity skip, and rows a full write queue evicts before the writer reaches
+them, are counted in the heartbeat's `meta.candle_rows_lost` and
+logged with their SQLSTATE.
+
+Every transaction that takes a lock on `candles` (or on another table the
+daily partition cutover locks) that blocks the live candle writer records
+when it asked for the lock and when it got it. Once the database has
+acknowledged that transaction's commit or rollback, so the commit itself
+counts (or the session is closed without either, `outcome=ended`), a wait
+or hold of one second or more, the writer's own lock wait,
+is logged as `slow candle fence: path=... table=... mode=... outcome=...
+held_s=... wait_s=...`, where `path` is the repository method or partition
+step that took the lock. A lock request that fails after waiting that long
+is logged too, as `outcome=lock_failed`, because a waiting request already
+queues the writer behind it. This names the holder behind a burst of candle
+writer lock timeouts.
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.

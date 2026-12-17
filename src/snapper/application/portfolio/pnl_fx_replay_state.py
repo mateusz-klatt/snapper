@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fx_rates import FxPairKey
 
 type _FxMinuteRequirements = dict[FxPairKey, set[datetime]]
@@ -26,6 +27,7 @@ class _EventFxReplayState:
     basis_unknown: set[_PoolKey]
     untrusted_at: dict[str, datetime]
     conversion_requirements: _FxInstrumentRequirements = field(default_factory=dict)
+    pool_spot_financing: dict[_PoolKey, SpotPoolFinancing | None] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -35,3 +37,4 @@ class _MarkReplayState:
     event_index: int
     pool_quantities: dict[str, float]
     mark_eligible: bool
+    pool_spot_financing: dict[str, SpotPoolFinancing | None] = field(default_factory=dict)

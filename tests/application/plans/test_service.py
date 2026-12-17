@@ -33,7 +33,9 @@ from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import ExecutionPlanCheckpoint
+from snapper.data.models import Instrument
 from snapper.data.models import InstrumentOrderCapability
+from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
@@ -5665,7 +5667,11 @@ class TestStrandedCancelNeverPlacedTarget:
             pending = await repo.get_pending_cancel_command_for_client_order_id(
                 "cid-1", datetime.now(UTC)
             )
-            assert pending is None
+            if reload_state == "no_native":
+                assert pending is not None
+                assert pending["instrument"] == "BTC-USD"
+            else:
+                assert pending is None
         finally:
             await repo.engine.dispose()
 
@@ -5752,6 +5758,41 @@ class TestStrandedCancelNeverPlacedTarget:
         assert pending is None
 
 
+async def _seed_recovery_kraken_xrp_eur(
+    repo: SQLAlchemyRepository,
+    inst_id: str,
+    base_time: datetime,
+    session_id: str,
+) -> None:
+    """Seed active Symbol + Kraken Instrument rows for recovery tests."""
+    sym_id = f"{inst_id[:-1]}9"
+    async with repo.session() as seed_session:
+        seed_session.add_all(
+            [
+                Symbol(
+                    public_id=sym_id,
+                    native_symbol="XRP-EUR",
+                    base="XRP",
+                    quote="EUR",
+                    asset_type="crypto",
+                    created_at=base_time,
+                    session_id=session_id,
+                    sequence_id=0,
+                    timestamp=base_time,
+                ),
+                Instrument(
+                    public_id=inst_id,
+                    symbol_public_id=sym_id,
+                    exchange="kraken",
+                    session_id=session_id,
+                    sequence_id=0,
+                    timestamp=base_time,
+                ),
+            ]
+        )
+        await seed_session.commit()
+
+
 class TestRecoverySettlementAndCheckpointDedup:
     """Startup child-terminal settlement and unchanged-checkpoint deduplication."""
 
@@ -5785,6 +5826,7 @@ class TestRecoverySettlementAndCheckpointDedup:
         wallet_id = "01960000-0000-7000-8000-000000000101"
         inst_id = "01960000-0000-7000-8000-000000000102"
         try:
+            await _seed_recovery_kraken_xrp_eur(repo, inst_id, base_time, "s-rec")
             filled_plan_row: ExecutionPlanInsertRow = {
                 "plan_type": "manual_once",
                 "created_via": "api",
@@ -5970,7 +6012,11 @@ class TestRecoverySettlementAndCheckpointDedup:
 
             mock_settings.return_value.plan_recovery_auto_settle_enabled = True
             service = PlanExecutorService()
-            await service._recover_plans()
+            with patch(
+                "snapper.application.trade.execution_products.native_to_kraken_asset_class",
+                return_value="currency",
+            ):
+                await service._recover_plans()
 
             assert set(service.plans) == {trail_pid}
             filled_settled = await repo.get_execution_plan(filled_pid, as_of=datetime.now(UTC))
@@ -5998,7 +6044,7 @@ class TestRecoverySettlementAndCheckpointDedup:
             assert count_before == 1
 
             await service._handle_tick(
-                "market.kraken.XRP-EUR.tick",
+                "market.kraken.XRP-EUR.ticks",
                 TickData(
                     public_id="01960000-0000-7000-8000-000000000999",
                     session_id="s-rec",
@@ -6186,6 +6232,7 @@ class TestRecoverySettlementAndCheckpointDedup:
         wallet_id = "01960000-0000-7000-8000-000000000201"
         inst_id = "01960000-0000-7000-8000-000000000202"
         try:
+            await _seed_recovery_kraken_xrp_eur(repo, inst_id, base_time, "s-flag")
             _m_id, manual_pid = await repo.insert_execution_plan(
                 {
                     "plan_type": "manual_once",
@@ -6259,14 +6306,18 @@ class TestRecoverySettlementAndCheckpointDedup:
 
             service = PlanExecutorService()
             service._check_capabilities = AsyncMock(return_value=[])
-            await service._recover_plans()
+            with patch(
+                "snapper.application.trade.execution_products.native_to_kraken_asset_class",
+                return_value="currency",
+            ):
+                await service._recover_plans()
 
-            assert set(service.plans) == {manual_pid, trail_pid}
-            still_active = await repo.get_execution_plan(manual_pid, as_of=datetime.now(UTC))
-            assert still_active is not None and still_active["status"] == "active"
+                assert set(service.plans) == {manual_pid, trail_pid}
+                still_active = await repo.get_execution_plan(manual_pid, as_of=datetime.now(UTC))
+                assert still_active is not None and still_active["status"] == "active"
 
-            prepared_ok = await service._prepare_plan_for_dispatch(trail_pid)
-            assert prepared_ok is not None and prepared_ok["status"] == "active"
+                prepared_ok = await service._prepare_plan_for_dispatch(trail_pid)
+                assert prepared_ok is not None and prepared_ok["status"] == "active"
 
             before_settlement = datetime.now(UTC)
             settled_at = before_settlement + timedelta(minutes=5)
