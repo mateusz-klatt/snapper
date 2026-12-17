@@ -18,6 +18,7 @@ import functools
 import hashlib
 import inspect
 import json
+import os
 import re
 import time
 import zlib
@@ -114,6 +115,11 @@ _CORE_HEALTH_CACHE_TTL_S: Final[float] = 5.0
 _MARKET_DATA_PUBLISHER_TAGS: Final[frozenset[str]] = frozenset({"market-data", "publisher"})
 _DELEGATE_PROCESS_TAGS: Final[frozenset[str]] = frozenset({"delegate", "runner"})
 _ZMQ_BROKER_TAGS: Final[frozenset[str]] = frozenset({"zmq", "broker"})
+_COORDINATOR_HOST_PROCESS_NAMES: Final[dict[ProcessAutostartProfileEnum, str]] = {
+    ProcessAutostartProfileEnum.API: "api",
+    ProcessAutostartProfileEnum.STRATEGY: "strategies",
+}
+"""Synthetic host row names for in-process coordinator profiles."""
 
 _RESTART_BASE_DELAY_S: Final[float] = 1.0
 _RESTART_FACTOR: Final[float] = 2.0
@@ -504,6 +510,9 @@ class ProcessLauncherService:
         self._restart_locks: dict[str, asyncio.Lock] = {}
         self._psutil_handles: dict[str, psutil.Process] = {}
         self._process_metrics: dict[str, tuple[int | None, float | None]] = {}
+        self._coordinator_psutil_handle: psutil.Process | None = None
+        self._coordinator_metrics: tuple[int | None, float | None] = (None, None)
+        self._coordinator_metrics_sampled: bool = False
         self._run_recorder = ProcessRunRecorder(settings)
         self._registry_syncer = ProcessRegistrySyncer(settings)
         self._market_persist_policy: MarketPersistPolicy | None = None
@@ -588,6 +597,47 @@ class ProcessLauncherService:
         """
         return self.settings.coordinator_label
 
+    def _coordinator_host_process_name(self) -> str | None:
+        """Return the coordinator host row name for in-process profiles, else None.
+
+        Returns:
+            ``"api"`` for the ``API`` profile, ``"strategies"`` for the
+            ``STRATEGY`` profile, or ``None`` for all other profiles.
+        """
+        profile = getattr(self.settings, "process_autostart_profile", None)
+        if isinstance(profile, ProcessAutostartProfileEnum):
+            return _COORDINATOR_HOST_PROCESS_NAMES.get(profile)
+        return None
+
+    def _coordinator_host_summary_item(self, seen: set[str]) -> ProcessSummaryItem | None:
+        """Build the self-sampled coordinator host row for in-process profiles.
+
+        Args:
+            seen: Process names already emitted in the snapshot, preventing
+                duplicates if a persisted config uses the same name.
+
+        Returns:
+            A synthetic ``ProcessSummaryItem`` carrying this process's sampled
+            RSS and CPU%, or ``None`` when the profile does not emit one.
+        """
+        host_name = self._coordinator_host_process_name()
+        if host_name is None or host_name in seen:
+            return None
+        if not self._coordinator_metrics_sampled:
+            self._sample_coordinator_metrics()
+        rss, cpu = self._coordinator_metrics
+        return ProcessSummaryItem(
+            name=host_name,
+            running=True,
+            enabled=True,
+            role=ProcessRoleEnum.CORE.value,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING.value,
+            active_public_id=None,
+            rss_bytes=rss,
+            cpu_percent=cpu,
+            owned=True,
+        )
+
     async def build_process_summary_items(self) -> list[ProcessSummaryItem]:
         """Compose a snapshot of every tracked process row.
 
@@ -642,6 +692,10 @@ class ProcessLauncherService:
                     or name in self.started_processes,
                 )
             )
+            seen.add(name)
+        host_item = self._coordinator_host_summary_item(seen)
+        if host_item is not None:
+            items.append(host_item)
         return items
 
     async def emit_summary_snapshot(self) -> None:
@@ -651,8 +705,11 @@ class ProcessLauncherService:
         engine runs THREAD-mode tasks) drive a periodic loop through
         this wrapper so the API-side ``RemoteSummaryCache`` (15s TTL)
         keeps seeing fresh coord snapshots; the native-process monitor
-        only emits when subprocesses exist.
+        only emits when subprocesses exist. Refreshes the coordinator's
+        own self-sampled RSS/CPU before emitting so Overview receives
+        current container host metrics on every tick.
         """
+        self._sample_coordinator_metrics()
         await self._emit_summary_snapshot()
 
     async def _emit_summary_snapshot(self) -> None:
@@ -1671,6 +1728,7 @@ class ProcessLauncherService:
         self._start_native_process_monitoring()
         if failed_core_names:
             raise CoreProcessStartupError(failed_core_names)
+        self._start_coordinator_metrics_monitoring()
 
     async def start_feed_publishers(self) -> None:
         """Start every enabled market-data publisher as its own OS subprocess.
@@ -2555,6 +2613,9 @@ class ProcessLauncherService:
         self._launch_generation.clear()
         self._process_metrics.clear()
         self._psutil_handles.clear()
+        self._coordinator_psutil_handle = None
+        self._coordinator_metrics = (None, None)
+        self._coordinator_metrics_sampled = False
 
     def _try_chain_result(
         self,
@@ -2719,6 +2780,76 @@ class ProcessLauncherService:
                 self._psutil_handles.pop(name, None)
                 continue
             self._process_metrics[name] = (rss, cpu)
+        self._sample_coordinator_metrics()
+
+    def _sample_coordinator_metrics(self) -> None:
+        """Sample RSS + CPU% for this coordinator's own OS process.
+
+        Active only for in-process coordinator profiles (``API`` and
+        ``STRATEGY``) whose workloads run inside the coordinator's Python
+        process without separate child PIDs. Maintains a persistent
+        :class:`psutil.Process` handle keyed by current PID so
+        ``cpu_percent(interval=None)`` computes real inter-tick deltas.
+        Individual thread-mode workload rows remain unsampled (``None``).
+        """
+        if self._coordinator_host_process_name() is None:
+            return
+        self._coordinator_metrics_sampled = True
+        pid = os.getpid()
+        try:
+            handle = self._coordinator_psutil_handle
+            if handle is None or handle.pid != pid:
+                handle = psutil.Process(pid)
+                self._coordinator_psutil_handle = handle
+            cpu = handle.cpu_percent(interval=None)
+            rss = handle.memory_info().rss
+        except psutil.NoSuchProcess, psutil.AccessDenied:
+            self._coordinator_metrics = (None, None)
+            self._coordinator_psutil_handle = None
+            return
+        self._coordinator_metrics = (rss, cpu)
+
+    def _start_coordinator_metrics_monitoring(self) -> None:
+        """Prime coordinator self-metrics and start the API monitor loop.
+
+        Primes the ``psutil.Process`` CPU baseline for both ``API`` and
+        ``STRATEGY`` profiles so the first periodic summary tick reports a
+        real CPU delta. Only spawns the local 5s monitor loop for ``API``
+        because ``strategies-engine`` already drives its own 5s summary loop
+        through :meth:`emit_summary_snapshot`.
+        """
+        host_name = self._coordinator_host_process_name()
+        if host_name is None:
+            return
+        self._sample_coordinator_metrics()
+        if host_name != _COORDINATOR_HOST_PROCESS_NAMES[ProcessAutostartProfileEnum.API]:
+            return
+        existing_monitor = self.process_tasks.get("_coordinator_monitor")
+        if existing_monitor and not existing_monitor.done():
+            return
+        monitor_task = asyncio.create_task(self._monitor_coordinator_metrics())
+        self.process_tasks["_coordinator_monitor"] = monitor_task
+        logger.info("Started coordinator process monitoring")
+
+    async def _monitor_coordinator_metrics(self) -> None:
+        """Poll API coordinator self-process metrics and emit summaries."""
+        try:
+            while True:
+                try:
+                    await asyncio.sleep(5)
+                    native_monitor = self.process_tasks.get("_native_monitor")
+                    if native_monitor and not native_monitor.done():
+                        continue
+                    self._sample_coordinator_metrics()
+                    await self._emit_summary_snapshot()
+                except asyncio.CancelledError:
+                    logger.info("Coordinator process monitoring cancelled")
+                    raise
+                except Exception as exc:
+                    logger.error(f"Error in coordinator process monitoring: {exc}")
+                    await asyncio.sleep(10)
+        finally:
+            self.process_tasks.pop("_coordinator_monitor", None)
 
     def _start_native_process_monitoring(self) -> None:
         """Start the native-process monitor task when PROCESS children exist."""
