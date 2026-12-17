@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import QueuePool
 
 from snapper.data import candle_fence_timing
 from snapper.data import daily_partitions
@@ -469,3 +470,99 @@ def test_statements_on_a_connection_without_a_fence_are_not_timed(
         engine.dispose()
     assert hold.statements.count >= 2
     assert any("path=timed" in m and "statements=" in m for m in warnings)
+
+
+@pytest.mark.parametrize("end", ["commit", "rollback"])
+def test_a_reused_pooled_connection_is_no_longer_timed(tmp_path: Path, end: str) -> None:
+    """The timer leaves the connection when the hold's transaction ends.
+
+    Given: A pool of one connection and a session timing a hold on it.
+    When: The session runs one statement and ends with ``end``, and an
+        unrelated checkout of the same connection runs another.
+    Then: The hold counts only its own statement.
+    """
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'reused.db'}", poolclass=QueuePool, pool_size=1, max_overflow=0
+    )
+    hold = _hold("reused", 0.0, 0.0)
+    try:
+        with Session(engine) as session:
+            record_fence_granted(session.info, hold, session.connection().info)
+            session.execute(text("SELECT 1"))
+            getattr(session, end)()
+        with engine.connect() as unrelated:
+            unrelated.execute(text("SELECT 1"))
+            assert candle_fence_timing._STATEMENTS_KEY not in unrelated.info
+    finally:
+        engine.dispose()
+    assert hold.statements.count == 1
+
+
+def test_a_connection_back_in_the_pool_is_no_longer_timed(tmp_path: Path) -> None:
+    """A connection returned without its hold being reported stops timing.
+
+    Given: A pool of one connection timing a hold whose owner never reports it.
+    When: The connection goes back to the pool and is checked out again.
+    Then: Its statements are not added to the hold.
+    """
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'checkin.db'}", poolclass=QueuePool, pool_size=1, max_overflow=0
+    )
+    hold = _hold("unreported", 0.0, 0.0)
+    try:
+        with engine.connect() as first:
+            record_fence_granted({}, hold, first.info)
+        with engine.connect() as second:
+            second.execute(text("SELECT 1"))
+    finally:
+        engine.dispose()
+    assert hold.statements.count == 0
+
+
+def test_a_failed_statement_is_not_counted(tmp_path: Path) -> None:
+    """A statement whose cursor raised leaves no pending start behind.
+
+    Given: A connection timing a hold.
+    When: A statement fails, and a valid one follows.
+    Then: Only the valid statement is counted and no start is left pending.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'failed.db'}")
+    hold = _hold("failed", 0.0, 0.0)
+    try:
+        with engine.connect() as connection:
+            record_fence_granted({}, hold, connection.info)
+            with pytest.raises(OperationalError):
+                connection.execute(text("SELECT * FROM missing_table"))
+            assert candle_fence_timing._STARTED_KEY not in connection.info
+            connection.execute(text("SELECT 1"))
+    finally:
+        engine.dispose()
+    assert hold.statements.count == 1
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_a_report_leaves_a_timer_it_no_longer_owns(warnings: list[str]) -> None:
+    """The report detaches only its own timer from the connection.
+
+    Given: A hold whose connection was reattached to another hold before the report.
+    When: The first hold is reported.
+    Then: The other hold's timer stays on the connection.
+    """
+    info: dict[object, object] = {}
+    connection_info: dict[object, object] = {}
+    record_fence_granted(info, _hold("first", 0.0, 0.0), connection_info)
+    other = _hold("other", 0.0, 0.0)
+    record_fence_granted({}, other, connection_info)
+    report_fence_released(info, "commit")
+    assert connection_info[candle_fence_timing._STATEMENTS_KEY] is other.statements
+    assert any("path=first" in m for m in warnings)
+
+
+def test_a_failure_before_any_connection_is_ignored() -> None:
+    """A connection error that has no connection leaves nothing to clean up.
+
+    Given: An error context without a connection, as for a failed connect.
+    When: The failure hook runs.
+    Then: It returns without touching anything.
+    """
+    candle_fence_timing._forget_failed_statement(MagicMock(connection=None))

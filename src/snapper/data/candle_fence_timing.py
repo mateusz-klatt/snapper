@@ -14,11 +14,17 @@ the hold. A lock request that fails is reported with its wait. A wait or
 hold at or above :data:`SLOW_FENCE_SECONDS` is logged as a warning naming
 the path, so the next burst of writer lock timeouts names its holder.
 
-The report also gives the time the database spent executing the holder's
-statements after the grant (``db_s``) and how many there were. A hold much
-longer than ``db_s`` was spent outside the database while the lock stayed
-held: in the process, waiting for its event loop, or in the commit, which
-``db_s`` does not include.
+The report also gives ``db_s``, the time from sending each of the
+holder's statements after the grant until its cursor returned, and how many
+there were. It includes the driver, the network and any database waits, and
+leaves out failed statements and the commit. A hold much longer than
+``db_s`` was spent between statements while the lock stayed held: in the
+process, waiting for its event loop, or in the commit.
+
+The timer lives in the connection's ``info``, which outlives the
+transaction because the pool reuses the connection. It is detached when the
+hold is reported and again when the connection goes back to the pool, so a
+later, unrelated checkout of the same connection is never timed.
 """
 
 import time
@@ -31,8 +37,11 @@ from loguru import logger
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine import ExceptionContext
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import SessionTransaction
+from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.pool import Pool
 
 SLOW_FENCE_SECONDS: Final[float] = 1.0
 """The live candle writer's lock wait; a longer wait or hold can time it out."""
@@ -41,6 +50,7 @@ _INFO_KEY: Final[str] = "snapper_candle_fence_hold"
 _OUTCOME_KEY: Final[str] = "snapper_candle_fence_outcome"
 _STATEMENTS_KEY: Final[str] = "snapper_candle_fence_statements"
 _STARTED_KEY: Final[str] = "snapper_candle_fence_statement_started"
+_TIMED_KEY: Final[str] = "snapper_candle_fence_timed_connection"
 
 
 @dataclass(slots=True)
@@ -98,9 +108,12 @@ def record_fence_granted(
             statements are timed into the hold. ``None`` times nothing.
     """
     install_candle_fence_timing()
-    kept = info.setdefault(_INFO_KEY, hold)
-    if connection_info is not None and isinstance(kept, FenceHold):
-        connection_info[_STATEMENTS_KEY] = kept.statements
+    if _INFO_KEY in info:
+        return
+    info[_INFO_KEY] = hold
+    if connection_info is not None:
+        connection_info[_STATEMENTS_KEY] = hold.statements
+        info[_TIMED_KEY] = connection_info
 
 
 def report_fence_released(info: MutableMapping[object, object], outcome: str) -> None:
@@ -111,8 +124,11 @@ def report_fence_released(info: MutableMapping[object, object], outcome: str) ->
         outcome: ``commit``, ``rollback``, or ``ended`` for a session closed without either.
     """
     hold = info.pop(_INFO_KEY, None)
+    timed = info.pop(_TIMED_KEY, None)
     if not isinstance(hold, FenceHold):
         return
+    if isinstance(timed, MutableMapping) and timed.get(_STATEMENTS_KEY) is hold.statements:
+        _detach_statement_timer(timed)
     held_s = time.monotonic() - hold.granted_at
     wait_s = hold.granted_at - hold.requested_at
     if held_s >= SLOW_FENCE_SECONDS or wait_s >= SLOW_FENCE_SECONDS:
@@ -220,6 +236,39 @@ def _stop_statement_timer(
         timing.count += 1
 
 
+def _forget_failed_statement(context: ExceptionContext) -> None:
+    """Drop the start of a statement whose cursor raised, so it is never counted.
+
+    Args:
+        context: The failed statement's context.
+    """
+    if context.connection is not None:
+        context.connection.info.pop(_STARTED_KEY, None)
+
+
+def _detach_statement_timer(connection_info: MutableMapping[object, object]) -> None:
+    """Stop timing a connection's statements.
+
+    Args:
+        connection_info: ``info`` of the connection.
+    """
+    connection_info.pop(_STATEMENTS_KEY, None)
+    connection_info.pop(_STARTED_KEY, None)
+
+
+def _detach_timer_on_checkin(_dbapi_connection: object, record: ConnectionPoolEntry) -> None:
+    """Stop timing a connection that goes back to the pool.
+
+    A transaction that ends without reporting its hold, for example one
+    whose session is discarded, would otherwise leave the timer on the
+    pooled connection for its next, unrelated user.
+
+    Args:
+        record: The pool's entry for the connection.
+    """
+    _detach_statement_timer(record.info)
+
+
 def install_candle_fence_timing() -> None:
     """Register the session and statement hooks once per process."""
     if not event.contains(Session, "after_transaction_end", _report_session_transaction_end):
@@ -228,3 +277,5 @@ def install_candle_fence_timing() -> None:
         event.listen(Session, "after_transaction_end", _report_session_transaction_end)
         event.listen(Engine, "before_cursor_execute", _start_statement_timer)
         event.listen(Engine, "after_cursor_execute", _stop_statement_timer)
+        event.listen(Engine, "handle_error", _forget_failed_statement)
+        event.listen(Pool, "checkin", _detach_timer_on_checkin)
