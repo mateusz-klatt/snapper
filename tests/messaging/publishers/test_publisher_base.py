@@ -740,6 +740,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
         "symbol_count": 1,
         "running": False,
         "candle_rows_lost": 0,
+        "tick_writer": pub._tick_writer_snapshot(),
     }
 
 
@@ -7185,7 +7186,9 @@ async def test_tick_writer_queue_drop_oldest_balances_task_done() -> None:
     for i in range(3):
         await queue.put(_dummy_tick_row(i))
     _tick_writer_drop_counters.clear()
-    _enqueue_or_drop_oldest_tick_write(queue, _dummy_tick_row(99), "test-label")
+    evicted = _enqueue_or_drop_oldest_tick_write(queue, _dummy_tick_row(99), "test-label")
+    assert evicted is not None
+    assert evicted["sequence_id"] == 0
     assert queue.qsize() == 3
     while not queue.empty():
         queue.get_nowait()
