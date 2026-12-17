@@ -2,10 +2,17 @@
 
 import pytest
 
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
+from snapper.application.portfolio.fill_booking import clamp_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_allows_short
 from snapper.application.portfolio.fill_booking import native_base_asset
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 
 
 def test_base_fee_reduces_received_buy_quantity() -> None:
@@ -171,3 +178,183 @@ def test_quantity_unit_resolution_gates_derivative_venue() -> None:
     """
     assert resolve_position_quantity_unit("kraken_futures") == "contract_count"
     assert resolve_position_quantity_unit("walutomat") == "base_asset"
+
+
+@pytest.mark.parametrize(
+    ("exchange", "leverage", "expected"),
+    [
+        ("kraken_futures", None, True),
+        ("paper", None, True),
+        ("kraken", None, False),
+        ("kraken", 1, True),
+        ("kraken", 2, True),
+        ("kraken", 0, False),
+        ("kraken", -2, False),
+        ("kraken", True, False),
+        ("walutomat", None, False),
+        ("walutomat", 2, False),
+        ("kraken_equities", None, False),
+        ("unknown", None, False),
+    ],
+)
+def test_fill_allows_short_gates_unleveraged_spot_venues(
+    exchange: str,
+    leverage: int | None,
+    expected: bool,
+) -> None:
+    """Short capability requires a derivative, paper, or positively leveraged Kraken fill.
+
+    Given: An execution venue and optional per-order leverage,
+    When: short-position permission is resolved,
+    Then: futures, paper, and positively leveraged Kraken fills allow shorts while
+        unleveraged Kraken spot, Walutomat, Kraken Equities, non-positive/boolean
+        leverage, and unknown venues fail closed.
+    """
+    assert fill_allows_short(exchange, leverage=leverage) is expected
+
+
+def test_clamp_signed_quantity_preserves_allowed_shorts_and_non_finite_values() -> None:
+    """Short-permitted fills, buys, and non-finite operands pass through unchanged.
+
+    Given: Fills that either permit shorting, buy inventory, or carry NaN/Inf,
+    When: signed quantity clamping runs,
+    Then: the original delta is preserved verbatim.
+    """
+    assert clamp_signed_quantity(0.0, -0.1, allow_short=True) == pytest.approx(-0.1)
+    assert clamp_signed_quantity(0.0, 0.5, allow_short=False) == pytest.approx(0.5)
+    assert clamp_signed_quantity(0.0, 0.0, allow_short=False) == pytest.approx(0.0)
+    assert clamp_signed_quantity(float("nan"), -1.0, allow_short=False) == pytest.approx(-1.0)
+    assert clamp_signed_quantity(0.0, float("-inf"), allow_short=False) == float("-inf")
+
+
+def test_clamp_signed_quantity_bounds_unleveraged_spot_sells() -> None:
+    """Unleveraged spot SELL fills cannot create or deepen a negative position.
+
+    Given: Flat, negative, partial-long, and fully covered long positions,
+    When: an unleveraged spot SELL delta is clamped,
+    Then: flat and already-negative positions yield 0.0, overshooting sells clamp
+        to -position_qty, and fully covered sells pass through unchanged.
+    """
+    assert clamp_signed_quantity(0.0, -0.10, allow_short=False) == pytest.approx(0.0)
+    assert clamp_signed_quantity(-0.5, -0.10, allow_short=False) == pytest.approx(0.0)
+    assert clamp_signed_quantity(0.04, -0.10, allow_short=False) == pytest.approx(-0.04)
+    assert clamp_signed_quantity(0.10, -0.04, allow_short=False) == pytest.approx(-0.04)
+    assert clamp_signed_quantity(0.10, -0.10, allow_short=False) == pytest.approx(-0.10)
+
+
+@pytest.mark.parametrize(
+    ("spot_financing", "expected"),
+    [
+        ("spot", False),
+        ("margin", True),
+        ("unknown", False),
+    ],
+)
+def test_fill_allows_short_respects_durable_spot_financing(
+    spot_financing: SpotFillFinancing,
+    expected: bool,
+) -> None:
+    """Durable spot financing takes precedence over in-memory leverage on Kraken Spot.
+
+    Given: A Kraken Spot fill carrying an explicit durable financing classification
+        alongside an in-memory margin leverage of two,
+    When: short-selling permission is evaluated,
+    Then: only proven ``"margin"`` permits shorts while ``"spot"`` and ``"unknown"`` refuse.
+    """
+    assert fill_allows_short("kraken", spot_financing=spot_financing, leverage=2) is expected
+
+
+def test_resolve_effective_signed_quantity_clamps_cash_and_raises_on_ambiguous_short() -> None:
+    """Proven cash clamps at flat, proven margin shorts, and unknown short-crossing sells raise.
+
+    Given: Kraken Spot positions with cash, margin, and unknown financing across flat,
+        partial-long, floating-point rounding dust, and material-overshoot sells,
+    When: effective signed deltas are resolved,
+    Then: cash clamps at flat, rounding dust at flat closes cleanly without error,
+        margin preserves shorts, and material unknown negative crossings raise.
+    """
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, -0.10, spot_financing="spot"
+    ) == pytest.approx(0.0)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.04, -0.10, spot_financing="spot"
+    ) == pytest.approx(-0.04)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, -0.10, spot_financing="margin"
+    ) == pytest.approx(-0.10)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.5, -0.2, spot_financing="unknown"
+    ) == pytest.approx(-0.2)
+    residual_long = 0.3 - 0.1
+    assert residual_long - 0.2 < 0.0
+    assert resolve_effective_signed_quantity(
+        "kraken", residual_long, -0.2, spot_financing="unknown"
+    ) == pytest.approx(-residual_long)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, 0.2, spot_financing="unknown"
+    ) == pytest.approx(0.2)
+    assert resolve_effective_signed_quantity(
+        "kraken", 0.0, float("-inf"), spot_financing="unknown"
+    ) == float("-inf")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", 0.0, -0.10, spot_financing="unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity(
+            "kraken", residual_long, -0.200001, spot_financing="unknown"
+        )
+
+
+def test_validate_and_next_spot_pool_financing_reject_mixed_cash_and_margin_pools() -> None:
+    """Active Kraken Spot pools reject mixed cash and margin fills and clear on flat.
+
+    Given: Open and flat Kraken Spot and non-Kraken pools under cash, margin,
+        unknown, and unspecified financing transitions,
+    When: pool financing compatibility and post-fill transitions are evaluated,
+    Then: mixing cash and margin on an open Kraken Spot pool or applying unknown
+        financing onto an open margin pool raises while flat transitions reset cleanly.
+    """
+    validate_spot_pool_financing("kraken_futures", 1.0, "margin", "spot")
+    validate_spot_pool_financing("kraken", float("nan"), "margin", "spot")
+    validate_spot_pool_financing("kraken", 0.0, "margin", "spot")
+    validate_spot_pool_financing("kraken", 1.0, None, "spot")
+    validate_spot_pool_financing("kraken", 1.0, "spot", None)
+    validate_spot_pool_financing("kraken", 1.0, "spot", "spot")
+    validate_spot_pool_financing("kraken", -1.0, "margin", "margin")
+    validate_spot_pool_financing("kraken", 1.0, "unknown", "unknown")
+
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", 0.0, 0.10, spot_financing="conflict")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 0.0, None, "conflict")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "spot", "conflict")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "spot", "unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "margin", "spot")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", -1.0, "margin", "spot")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "spot", "margin")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "margin", "unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "unknown", "margin")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", 1.0, "unknown", "spot")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        validate_spot_pool_financing("kraken", -1.0, None, "spot")
+
+    assert next_spot_pool_financing("kraken_futures", 1.0, None, "margin") is None
+    assert next_spot_pool_financing("kraken", float("nan"), "margin", "margin") is None
+    assert next_spot_pool_financing("kraken", 0.0, "margin", "margin") is None
+    assert next_spot_pool_financing("kraken", 1.0, "margin", "margin") == "margin"
+    assert next_spot_pool_financing("kraken", 1.0, None, "spot") == "spot"
+    assert next_spot_pool_financing("kraken", 1.0, None, "margin") == "margin"
+    assert next_spot_pool_financing("kraken", -1.0, None, None) == "margin"
+    assert next_spot_pool_financing("kraken", 1.0, None, "unknown") == "unknown"
+    assert next_spot_pool_financing("kraken", 1.0, None, None) is None
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", 0.04, -0.10, spot_financing="unknown")
+    with pytest.raises(AmbiguousSpotFinancingError):
+        resolve_effective_signed_quantity("kraken", -0.10, -0.05, spot_financing="unknown")

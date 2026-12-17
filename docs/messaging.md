@@ -153,6 +153,21 @@ Heartbeat `component` values use dot notation matching the topic path after
 `system.heartbeats.`: `executor.kraken`, `executor.kraken.019d6ca45f2e`,
 `strategy.rsi_btc_1h`, `feed.kraken`, `feed.paper.kraken`, `marketdata.kraken`,
 `ai_delegate.global`, `host.disk`.
+
+A strategy heartbeat's `lag_ms` measures time since its last subscriber activity.
+Feed heartbeats count toward this age and sequence tracking only when
+their full topic and component match a configured feed.
+`meta.expected_feeds` lists the publisher keys derived from the strategy's inputs,
+such as `kraken` and `paper.kraken`. Each matches one exact feed heartbeat
+topic. A key absent from `meta.feed_health` has not been observed during the
+current run. Its reported `lag_ms`, once observed, describes the publisher's
+worst tracked-symbol silence. `heartbeat_age_ms` measures the time since the
+strategy received that publisher's heartbeat.
+
+`meta.closed_candle_age_ms` reports milliseconds since the latest live candle
+close observed on each exact live candle input topic. `null` means the input
+has no qualifying observation yet. Provisional candles, replay frames and
+database warm-up bars do not update this value.
 The per-wallet executor heartbeat envelope additionally carries
 `meta.wallet_public_id` so
 subscribers that prefix-match the 4-segment parent topic can still

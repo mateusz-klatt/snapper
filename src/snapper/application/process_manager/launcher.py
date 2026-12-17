@@ -21,7 +21,9 @@ import json
 import re
 import time
 import zlib
+from collections.abc import AsyncIterator
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -195,6 +197,8 @@ in milliseconds); the start then fails loudly instead of double-running
 the name, and the retained handles keep the wedged instance stoppable."""
 
 _FINALIZED_RUN_IDS_CAP: Final[int] = 512
+_RUN_FINALIZATION_TIMEOUT_S: Final[float] = 5.0
+"""Maximum wall-clock wait for one exact-run terminal persistence write."""
 """Bound on the remembered finalized-run-id set.
 
 The set exists to make run finalization idempotent across the two
@@ -434,6 +438,30 @@ class _PerWalletStartTarget:
     entry: ProcessRegistryEntry
 
 
+@dataclass(frozen=True, slots=True)
+class _RunFinalization:
+    """Parameters for finalizing one exact process run ID."""
+
+    name: str
+    public_id: str | None
+    status: ProcessRunStatusEnum
+    result: JsonObject | None = None
+    error: str | None = None
+    exit_code: int | None = None
+    clear_active_if_matching: bool = True
+
+
+@dataclass(slots=True)
+class _StartAttemptState:
+    """Mutable progress flags for one ``start_process`` invocation."""
+
+    started: bool = False
+    failure_handled: bool = False
+    cancelled_in_failure: bool = False
+    failure_error: str | None = None
+    public_id: str | None = None
+
+
 class ProcessLauncherService:
     """Service for launching and managing application processes.
 
@@ -517,6 +545,11 @@ class ProcessLauncherService:
         self._reconcile_attempted_nonce: dict[str, str] = {}
         self._terminal_no_restart_generation: dict[str, str] = {}
         self._finalized_run_ids: dict[str, None] = {}
+        self._run_finalization_locks: dict[str, asyncio.Lock] = {}
+        self._run_finalization_waiters: dict[str, int] = {}
+        self._active_run_generation: dict[str, int] = {}
+        self._detached_run_started_at: dict[str, datetime] = {}
+        self._run_finalization_timeout_s: float = _RUN_FINALIZATION_TIMEOUT_S
         self._launch_generation: dict[str, int] = {}
         self.last_summary_ok: bool | None = None
 
@@ -856,9 +889,147 @@ class ProcessLauncherService:
         *,
         result: JsonObject | None = None,
         error: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Delegate to run_recorder.update_run_record."""
-        await self._run_recorder.update_run_record(public_id, status, result=result, error=error)
+        return await self._run_recorder.update_run_record(
+            public_id, status, result=result, error=error
+        )
+
+    @asynccontextmanager
+    async def _run_finalization_guard(self, public_id: str) -> AsyncIterator[None]:
+        """Serialize finalization attempts for one exact ``public_id`` with automatic cleanup."""
+        lock = self._run_finalization_locks.get(public_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._run_finalization_locks[public_id] = lock
+        self._run_finalization_waiters[public_id] = (
+            self._run_finalization_waiters.get(public_id, 0) + 1
+        )
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._run_finalization_waiters[public_id] - 1
+            if remaining <= 0:
+                self._run_finalization_waiters.pop(public_id, None)
+                self._run_finalization_locks.pop(public_id, None)
+            else:
+                self._run_finalization_waiters[public_id] = remaining
+
+    def _is_finalization_in_progress(self, public_id: str) -> bool:
+        """Return whether another finalizer currently holds ``public_id``'s lock."""
+        lock = self._run_finalization_locks.get(public_id)
+        return lock is not None and lock.locked()
+
+    def _clear_active_run_if_matching(self, request: _RunFinalization) -> datetime | None:
+        """Pop active tracking for ``request.name`` only when it still matches ``request.public_id``."""
+        if (
+            request.clear_active_if_matching
+            and self.active_runs.get(request.name) == request.public_id
+        ):
+            self.active_runs.pop(request.name, None)
+            self._active_run_generation.pop(request.name, None)
+            return self.active_run_started_at.pop(request.name, None)
+        return None
+
+    def _remember_detached_started_at(self, public_id: str, started_at: datetime) -> None:
+        """Retain a detached run's start time with bounded insertion-order eviction."""
+        self._detached_run_started_at[public_id] = started_at
+        while len(self._detached_run_started_at) > _FINALIZED_RUN_IDS_CAP:
+            self._detached_run_started_at.pop(next(iter(self._detached_run_started_at)))
+
+    def _detach_stale_active_run(self, name: str) -> None:
+        """Detach any prior launch's run slot when a new generation starts."""
+        stale_run_id = self.active_runs.pop(name, None)
+        stale_started_at = self.active_run_started_at.pop(name, None)
+        self._active_run_generation.pop(name, None)
+        if stale_run_id is not None and stale_started_at is not None:
+            self._remember_detached_started_at(stale_run_id, stale_started_at)
+
+    def _active_run_for_current_generation(self, name: str) -> str | None:
+        """Return ``active_runs[name]`` only when it does not belong to an older generation."""
+        run_id = self.active_runs.get(name)
+        run_gen = self._active_run_generation.get(name)
+        current_gen = self._launch_generation.get(name)
+        if run_gen is not None and current_gen is not None and run_gen != current_gen:
+            return None
+        return run_id
+
+    def _detach_failed_finalization(self, public_id: str, request: _RunFinalization) -> None:
+        """Detach any matching name slot on pre-commit failure while preserving ``started_at``."""
+        started_at = self._clear_active_run_if_matching(request)
+        if started_at is not None:
+            self._remember_detached_started_at(public_id, started_at)
+
+    async def _finalize_run_record(self, request: _RunFinalization) -> None:
+        """Finalize one exact process run ID at most once without touching superseding runs.
+
+        Serializes overlapping startup-failure, cancellation, and completion
+        handlers per ``request.public_id`` so an overlapping writer waits until
+        the first write either commits or fails before commit. Only marks
+        ``request.public_id`` finalized after the database update returns; on
+        pre-commit failure it detaches any matching name slot so a subsequent
+        launch cannot adopt the failed run's ID while a waiting exact-ID
+        handler or startup cleanup fallback can still retry the exact run. If
+        the sole terminal write fails with no remaining handler, the residual
+        stale ``RUNNING`` row is left for startup stale-run cleanup (#557).
+
+        Args:
+            request: Run finalization parameters identifying the exact run ID.
+        """
+        public_id = request.public_id
+        if public_id is None:
+            return
+        if public_id in self._finalized_run_ids:
+            self._clear_active_run_if_matching(request)
+            return
+        try:
+            async with self._run_finalization_guard(public_id):
+                if public_id in self._finalized_run_ids:
+                    self._clear_active_run_if_matching(request)
+                    return
+                updated = await asyncio.wait_for(
+                    self._update_process_run_record(
+                        public_id,
+                        request.status,
+                        result=request.result,
+                        error=request.error,
+                    ),
+                    timeout=self._run_finalization_timeout_s,
+                )
+                self._mark_run_finalized(public_id)
+                detached_started_at = self._detached_run_started_at.pop(public_id, None)
+                started_at = self._clear_active_run_if_matching(request) or detached_started_at
+        except BaseException:
+            self._detach_failed_finalization(public_id, request)
+            raise
+        if updated is False:
+            return
+        completed_at = datetime.now(UTC)
+        await self._emit_run_event(
+            process_name=request.name,
+            run_id=public_id,
+            status=request.status,
+            started_at=started_at if started_at is not None else completed_at,
+            completed_at=completed_at,
+            error=request.error,
+            exit_code=request.exit_code,
+        )
+
+    async def _finalize_lineage_run(self, request: _RunFinalization) -> None:
+        """Finalize a lineage by exact run ID when known, else by active name."""
+        if isinstance(request.public_id, str):
+            await self._finalize_run_record(request)
+            return
+        if request.exit_code is not None:
+            await self._finalize_process_run(
+                request.name,
+                request.status,
+                error=request.error,
+                exit_code=request.exit_code,
+            )
+            return
+        await self._finalize_process_run(request.name, request.status, error=request.error)
 
     async def _finalize_process_run(
         self,
@@ -885,39 +1056,24 @@ class ProcessLauncherService:
                 can reconstruct termination details without joining the
                 stringified ``error`` field.
         """
-        public_id = self.active_runs.pop(name, None)
-        started_at = self.active_run_started_at.pop(name, None)
-        if public_id is None:
-            return
-        if public_id in self._finalized_run_ids:
-            return
-        self._mark_run_finalized(public_id)
-        try:
-            await self._run_recorder.update_run_record(
-                public_id, status, result=result, error=error
+        await self._finalize_run_record(
+            _RunFinalization(
+                name=name,
+                public_id=self.active_runs.get(name),
+                status=status,
+                result=result,
+                error=error,
+                exit_code=exit_code,
             )
-        except BaseException:
-            self._finalized_run_ids.pop(public_id, None)
-            raise
-        completed_at = datetime.now(UTC)
-        await self._emit_run_event(
-            process_name=name,
-            run_id=public_id,
-            status=status,
-            started_at=started_at if started_at is not None else completed_at,
-            completed_at=completed_at,
-            error=error,
-            exit_code=exit_code,
         )
 
     def _mark_run_finalized(self, public_id: str) -> None:
         """Remember a run id as finalized, evicting the oldest past the cap.
 
-        Shared bookkeeping between :meth:`_finalize_process_run` (the
-        by-name pop) and :meth:`_finalize_superseded_run` (the per-run
-        stale path) so whichever finalizer runs FIRST wins and the other
-        becomes a no-op — a superseded instance's late completion
-        callback can never re-close a row or duplicate a terminal run
+        Shared bookkeeping across every run finalization path so whichever
+        finalizer runs FIRST wins and overlapping paths become a no-op —
+        neither startup-failure cleanup nor a superseded instance's late
+        completion callback can re-close a row or duplicate a terminal run
         event. A plain insertion-ordered dict bounded by
         ``_FINALIZED_RUN_IDS_CAP`` keeps the memory constant.
 
@@ -955,22 +1111,14 @@ class ProcessLauncherService:
             status: Terminal status resolved from the dead task/child.
             error: Optional error detail.
         """
-        if run_public_id is None or run_public_id in self._finalized_run_ids:
-            return
-        self._mark_run_finalized(run_public_id)
-        try:
-            await self._run_recorder.update_run_record(run_public_id, status, error=error)
-        except BaseException:
-            self._finalized_run_ids.pop(run_public_id, None)
-            raise
-        completed_at = datetime.now(UTC)
-        await self._emit_run_event(
-            process_name=name,
-            run_id=run_public_id,
-            status=status,
-            started_at=completed_at,
-            completed_at=completed_at,
-            error=error,
+        await self._finalize_run_record(
+            _RunFinalization(
+                name=name,
+                public_id=run_public_id,
+                status=status,
+                error=error,
+                clear_active_if_matching=False,
+            )
         )
 
     async def _stop_superseded_predecessor_instance(
@@ -1178,7 +1326,7 @@ class ProcessLauncherService:
         self._register_task_completion(
             config.name,
             task,
-            self.active_runs.get(config.name),
+            self._active_run_for_current_generation(config.name),
             self._launch_generation.get(config.name),
         )
         logger.info(f"Process '{config.name}' started as async task")
@@ -1255,7 +1403,7 @@ class ProcessLauncherService:
             role=config.role,
         )
         logger.info(f"Process '{config.name}' started with PID {process_info.pid}")
-        process_info.run_public_id = self.active_runs.get(config.name)
+        process_info.run_public_id = self._active_run_for_current_generation(config.name)
         process_info.launch_generation = self._launch_generation.get(config.name)
         self.started_processes[config.name] = process_info
 
@@ -1319,6 +1467,7 @@ class ProcessLauncherService:
             started_at = datetime.now(UTC)
             self.active_runs[config.name] = public_id
             self.active_run_started_at[config.name] = started_at
+            self._active_run_generation[config.name] = self._launch_generation.get(config.name, 0)
             await self._emit_run_event(
                 process_name=config.name,
                 run_id=public_id,
@@ -1337,36 +1486,116 @@ class ProcessLauncherService:
             return None
 
     async def _handle_start_failure(
-        self, config_name: str, public_id: str | None, exc: Exception
+        self,
+        config_name: str,
+        public_id: str | None,
+        exc: Exception,
+        *,
+        launch_generation: int | None = None,
     ) -> None:
-        """Handle process startup failure by cleaning up and recording.
+        """Handle process startup failure by cleaning up and recording once.
 
-        Emits a terminal ``processes.events.runs`` frame so consumers
-        see the failed run alongside the started frame published by
-        :meth:`_try_create_run_record`.
+        Cleans start tracking only while ``launch_generation`` still owns
+        ``config_name``, then routes persistence and terminal
+        ``processes.events.runs`` emission through :meth:`_finalize_run_record`
+        so overlapping task completion cannot double-finalize the same run or
+        disturb a superseding run.
 
         Args:
             config_name: Name of the failed process.
             public_id: Database run record public ID, or None if not persisted.
             exc: The exception that caused the failure.
+            launch_generation: Launch attempt counter for this start, or None.
         """
-        self._cleanup_failed_start(config_name)
-        started_at = self.active_run_started_at.pop(config_name, None)
-        if public_id is not None:
-            await self._update_process_run_record(
-                public_id,
-                ProcessRunStatusEnum.FAILED,
+        if (
+            launch_generation is None
+            or self._launch_generation.get(config_name) == launch_generation
+        ):
+            self._cleanup_failed_start(config_name)
+        await self._finalize_run_record(
+            _RunFinalization(
+                name=config_name,
+                public_id=public_id,
+                status=ProcessRunStatusEnum.FAILED,
                 error=str(exc),
             )
-            self.active_runs.pop(config_name, None)
-            completed_at = datetime.now(UTC)
-            await self._emit_run_event(
-                process_name=config_name,
-                run_id=public_id,
-                status=ProcessRunStatusEnum.FAILED,
-                started_at=started_at if started_at is not None else completed_at,
-                completed_at=completed_at,
-                error=str(exc),
+        )
+
+    async def _handle_start_failure_for_attempt(
+        self,
+        config_name: str,
+        state: _StartAttemptState,
+        exc: Exception,
+        launch_generation: int,
+    ) -> None:
+        """Run startup-failure handling and record if cancellation interrupted it."""
+        state.failure_error = str(exc)
+        try:
+            await self._handle_start_failure(
+                config_name,
+                state.public_id,
+                exc,
+                launch_generation=launch_generation,
+            )
+        except asyncio.CancelledError:
+            state.cancelled_in_failure = True
+            raise
+        state.failure_handled = True
+
+    async def _cleanup_cancelled_start(
+        self,
+        name: str,
+        public_id: str | None,
+        launch_generation: int,
+        *,
+        error: str = "start cancelled before spawn",
+    ) -> None:
+        """Finalize and clean an interrupted start without blocking on a stalled writer."""
+        same_generation = self._launch_generation.get(name) == launch_generation
+        active_run_id = self._active_run_for_current_generation(name)
+        owns_active_slot = (
+            same_generation
+            and active_run_id is not None
+            and (public_id is None or active_run_id == public_id)
+        )
+        target_id = (
+            public_id if public_id is not None else (active_run_id if owns_active_slot else None)
+        )
+        if owns_active_slot:
+            self._cleanup_failed_start(name)
+        if target_id is not None and self._is_finalization_in_progress(target_id):
+            if owns_active_slot:
+                self._detach_stale_active_run(name)
+            logger.warning(
+                "Skipping cancelled-start finalization wait for '{}' ({}): "
+                "another finalizer is already active",
+                name,
+                target_id,
+            )
+            return
+        try:
+            if owns_active_slot:
+                await self._finalize_process_run(
+                    name,
+                    ProcessRunStatusEnum.FAILED,
+                    error=error,
+                )
+            elif public_id is not None:
+                await self._finalize_run_record(
+                    _RunFinalization(
+                        name=name,
+                        public_id=public_id,
+                        status=ProcessRunStatusEnum.FAILED,
+                        error=error,
+                        clear_active_if_matching=False,
+                    )
+                )
+        except TimeoutError:
+            logger.warning(
+                "Timed out finalizing cancelled start for '{}' ({}) after {:.2f}s",
+                name,
+                target_id,
+                self._run_finalization_timeout_s,
             )
 
     async def _finalize_one_shot(self, config: ProcessConfigModel) -> None:
@@ -1451,16 +1680,17 @@ class ProcessLauncherService:
         if is_delegate_process(config.tags) and config.mode != ProcessModeEnum.PROCESS:
             raise ValueError(f"Delegate process '{config.name}' requires process mode")
         await self._reap_superseded_instance(config.name)
-        self._launch_generation[config.name] = self._launch_generation.get(config.name, 0) + 1
+        launch_generation = self._launch_generation.get(config.name, 0) + 1
+        self._launch_generation[config.name] = launch_generation
+        self._detach_stale_active_run(config.name)
         self.process_lifecycles[config.name] = config.lifecycle
         self.process_roles[config.name] = config.role
         self._restart_configs[config.name] = config
         self._restart_uptime_start[config.name] = _monotonic()
-        started = False
-        public_id: str | None = None
+        state = _StartAttemptState()
         try:
             await self._check_live_config_before_spawn(config)
-            public_id = await self._try_create_run_record(config)
+            state.public_id = await self._try_create_run_record(config)
             logger.info(
                 f"Starting process '{config.name}' in {config.mode} mode "
                 f"(class: {config.class_path}, method: {config.method})"
@@ -1476,18 +1706,23 @@ class ProcessLauncherService:
                 )
             if config.note:
                 logger.info(f"Note for '{config.name}': {config.note}")
-            started = True
+            state.started = True
             self._unpark(config.name)
         except Exception as exc:
-            await self._handle_start_failure(config.name, public_id, exc)
+            await self._handle_start_failure_for_attempt(
+                config.name,
+                state,
+                exc,
+                launch_generation,
+            )
             raise
         finally:
-            if not started and config.name in self.active_runs:
-                self._cleanup_failed_start(config.name)
-                await self._finalize_process_run(
+            if not state.started and not state.failure_handled and not state.cancelled_in_failure:
+                await self._cleanup_cancelled_start(
                     config.name,
-                    ProcessRunStatusEnum.FAILED,
-                    error="start cancelled before spawn",
+                    state.public_id,
+                    launch_generation,
+                    error=state.failure_error or "start cancelled before spawn",
                 )
         await self._finalize_one_shot(config)
         await self._emit_summary_snapshot()
@@ -3591,8 +3826,14 @@ class ProcessLauncherService:
                 self.spawner.cleanup(name)
             except Exception as cleanup_error:
                 logger.warning(f"Failed to cleanup process '{name}': {cleanup_error}")
-            await self._finalize_process_run(
-                name, run_status, error=error_message, exit_code=exit_code
+            await self._finalize_lineage_run(
+                _RunFinalization(
+                    name=name,
+                    public_id=proc_info.run_public_id,
+                    status=run_status,
+                    error=error_message,
+                    exit_code=exit_code,
+                )
             )
             await self._maybe_schedule_restart(
                 name,
@@ -3818,7 +4059,14 @@ class ProcessLauncherService:
             owned_instance = self.started_processes.get(name)
             try:
                 if should_finalize:
-                    await self._finalize_process_run(name, run_status, error=error_message)
+                    await self._finalize_lineage_run(
+                        _RunFinalization(
+                            name=name,
+                            public_id=run_public_id,
+                            status=run_status,
+                            error=error_message,
+                        )
+                    )
             finally:
                 await self._maybe_schedule_restart(
                     name,
