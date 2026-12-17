@@ -98,6 +98,7 @@ class TestMain:
         (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
         with (
             patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
+            patch("scripts.sync_submodule_gitlinks._is_linked_worktree", return_value=False),
             patch("scripts.sync_submodule_gitlinks.sync_submodule", return_value=False),
         ):
             assert main([]) == 0
@@ -107,9 +108,92 @@ class TestMain:
         (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
         with (
             patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
+            patch("scripts.sync_submodule_gitlinks._is_linked_worktree", return_value=False),
             patch("scripts.sync_submodule_gitlinks.sync_submodule", return_value=True),
         ):
             assert main([]) == 0
+
+    def test_unknown_exclude_exits_nonzero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Reject typos in explicit --exclude paths instead of silently ignoring them.
+
+        Given: A repository declaring frontend and ios in .gitmodules.
+        When: main runs with --exclude pointing to an undeclared path.
+        Then: It prints an error and exits with status one before syncing anything.
+        """
+        (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
+        with (
+            patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
+            patch("scripts.sync_submodule_gitlinks.sync_submodule") as run,
+        ):
+            assert main(["--exclude", "missing"]) == 1
+        run.assert_not_called()
+        assert "unknown excluded submodule(s): missing" in capsys.readouterr().out
+
+    def test_explicit_exclude_skips_module_visibly(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Skip explicitly excluded declared modules with visible reporting.
+
+        Given: A repository declaring frontend and ios in .gitmodules.
+        When: main runs with --exclude ios and --align-mirrors.
+        Then: Only frontend is synced and aligned, while ios is visibly skipped.
+        """
+        (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
+        with (
+            patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
+            patch("scripts.sync_submodule_gitlinks._is_linked_worktree", return_value=False),
+            patch("scripts.sync_submodule_gitlinks.sync_submodule", return_value=False) as run,
+            patch("scripts.sync_submodule_gitlinks._parent_pins", return_value=(_OLD, _TARGET)),
+            patch("scripts.sync_submodule_gitlinks._verify_checkout"),
+            patch("scripts.sync_submodule_gitlinks._align_mirrors") as align,
+        ):
+            assert main(["--exclude", "ios", "--align-mirrors"]) == 0
+        run.assert_called_once_with(tmp_path, "frontend")
+        align.assert_called_once_with(tmp_path / "frontend", "frontend", _TARGET)
+        out = capsys.readouterr().out
+        assert "ios: skipped (excluded)" in out
+        assert "1 module(s) skipped" in out
+
+    def test_linked_worktree_skips_cleanly_absent_optional_polygon(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Skip cleanly uninitialised data/polygon in linked worktrees with a visible notice.
+
+        Given: A linked worktree declaring frontend and data/polygon where data/polygon is absent.
+        When: main runs without explicit exclusions.
+        Then: frontend syncs, data/polygon is visibly skipped, and exit status is zero.
+        """
+        gitmodules = _GITMODULES + '[submodule "data/polygon"]\n\tpath = data/polygon\n'
+        (tmp_path / ".gitmodules").write_text(gitmodules, encoding="utf-8")
+        with (
+            patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
+            patch("scripts.sync_submodule_gitlinks._is_linked_worktree", return_value=True),
+            patch("scripts.sync_submodule_gitlinks.sync_submodule", return_value=False) as run,
+        ):
+            assert main([]) == 0
+        assert [call.args[1] for call in run.call_args_list] == ["frontend", "ios"]
+        out = capsys.readouterr().out
+        assert "data/polygon: skipped (optional in linked worktree, not initialised)" in out
+        assert "1 module(s) skipped" in out
+
+    def test_worktree_probe_error_exits_nonzero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Fail closed when parent worktree inspection fails.
+
+        Given: A directory with .gitmodules that is not a readable Git repository.
+        When: main probes whether the parent is a linked worktree.
+        Then: It reports the error and returns status one.
+        """
+        (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
+        with (
+            patch("scripts.sync_submodule_gitlinks._default_root", return_value=tmp_path),
+            patch("scripts.sync_submodule_gitlinks._git", return_value=(0, "only-one-line")),
+        ):
+            assert main([]) == 1
+        assert "cannot inspect parent worktree layout" in capsys.readouterr().out
 
 
 class TestAlignMirrors:
@@ -204,7 +288,11 @@ _DETACHED: Final = (1, "")
 _CURRENT: Final = (0, _TARGET)
 _ATTACHED: Final = (0, _MASTER)
 _TRACKING: Final = (0, _ORIGIN)
-_VERIFIED: Final = [_OK, _ATTACHED, _CURRENT, _TRACKING, _CURRENT]
+_NO_OP: Final = (
+    0,
+    "\n".join(f"__nonexistent_marker__/{name}" for name, _ in sync._ACTIVE_OPERATION_MARKERS),
+)
+_VERIFIED: Final = [_NO_OP, _OK, _ATTACHED, _CURRENT, _TRACKING, _CURRENT]
 
 
 def _pins(committed: str, staged: str) -> list[tuple[int, str]]:
@@ -219,6 +307,8 @@ def _pins(committed: str, staged: str) -> list[tuple[int, str]]:
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Isolate parent staging from the separately tested checkout and mirror operations."""
     (tmp_path / "frontend" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(sync, "_require_initialised_checkout", MagicMock())
+    monkeypatch.setattr(sync, "_require_no_active_operation", MagicMock())
     monkeypatch.setattr(sync, "_checkout_target", MagicMock())
     monkeypatch.setattr(sync, "_align_mirrors", MagicMock())
     monkeypatch.setattr(sync, "_verify_checkout", MagicMock())
@@ -331,7 +421,7 @@ class TestCheckoutTarget:
 
     def test_fast_forward_preserves_master(self) -> None:
         """A clean master behind origin may only move by fast-forward."""
-        responses = [_OK, _ATTACHED, (0, _OLD), _OK, (0, _OLD), _OK, _TRACKING, *_VERIFIED]
+        responses = [_NO_OP, _OK, _ATTACHED, (0, _OLD), _OK, (0, _OLD), _OK, _TRACKING, *_VERIFIED]
         with patch.object(sync, "_git", side_effect=responses) as git:
             _checkout_target(Path("."), _TARGET)
         git.assert_any_call(
@@ -348,7 +438,19 @@ class TestCheckoutTarget:
     @pytest.mark.parametrize("master", [[(1, "")], [_CURRENT, _OK]])
     def test_detached_at_target_repairs_tracking(self, master: list[tuple[int, str]]) -> None:
         """Attach or create master even when the detached HEAD is current."""
-        responses = [_OK, _DETACHED, _CURRENT, _OK, *master, _OK, _CURRENT, _OK, _OK, *_VERIFIED]
+        responses = [
+            _NO_OP,
+            _OK,
+            _DETACHED,
+            _CURRENT,
+            _OK,
+            *master,
+            _OK,
+            _CURRENT,
+            _OK,
+            _OK,
+            *_VERIFIED,
+        ]
         with patch.object(sync, "_git", side_effect=responses) as git:
             _checkout_target(Path("."), _TARGET)
         assert any("switch" in call.args for call in git.call_args_list)
@@ -358,15 +460,15 @@ class TestCheckoutTarget:
     @pytest.mark.parametrize(
         ("responses", "error"),
         [
-            ([(0, "?? local")], "local changes"),
-            ([_OK, (128, "")], "active branch"),
-            ([_OK, (0, "refs/heads/topic")], "active branch"),
-            ([_OK, _DETACHED, _CURRENT, (1, "")], "absent"),
-            ([_OK, _DETACHED, _CURRENT, _OK, (128, "")], "local master"),
-            ([_OK, _DETACHED, _CURRENT, _OK, _CURRENT, (1, "")], "local master"),
-            ([_OK, _DETACHED, _CURRENT, _OK, _CURRENT, _OK, (128, "")], "switch"),
-            ([_OK, _ATTACHED, _CURRENT, _OK, (0, _OLD), (1, "")], "merge"),
-            ([_OK, _ATTACHED, _CURRENT, _OK, _CURRENT, _OK, (1, "")], "branch"),
+            ([_NO_OP, (0, "?? local")], "local changes"),
+            ([_NO_OP, _OK, (128, "")], "active branch"),
+            ([_NO_OP, _OK, (0, "refs/heads/topic")], "active branch"),
+            ([_NO_OP, _OK, _DETACHED, _CURRENT, (1, "")], "absent"),
+            ([_NO_OP, _OK, _DETACHED, _CURRENT, _OK, (128, "")], "local master"),
+            ([_NO_OP, _OK, _DETACHED, _CURRENT, _OK, _CURRENT, (1, "")], "local master"),
+            ([_NO_OP, _OK, _DETACHED, _CURRENT, _OK, _CURRENT, _OK, (128, "")], "switch"),
+            ([_NO_OP, _OK, _ATTACHED, _CURRENT, _OK, (0, _OLD), (1, "")], "merge"),
+            ([_NO_OP, _OK, _ATTACHED, _CURRENT, _OK, _CURRENT, _OK, (1, "")], "branch"),
         ],
     )
     def test_checkout_stops_on_unsafe_or_failed_steps(
@@ -382,16 +484,89 @@ class TestCheckoutTarget:
     @pytest.mark.parametrize(
         "responses",
         [
-            [_OK, _DETACHED],
-            [_OK, _ATTACHED, (0, _OLD)],
-            [_OK, _ATTACHED, _CURRENT, _OK],
-            [_OK, _ATTACHED, _CURRENT, _TRACKING, (0, _OLD)],
+            [_NO_OP, _OK, _DETACHED],
+            [_NO_OP, _OK, _ATTACHED, (0, _OLD)],
+            [_NO_OP, _OK, _ATTACHED, _CURRENT, _OK],
+            [_NO_OP, _OK, _ATTACHED, _CURRENT, _TRACKING, (0, _OLD)],
         ],
     )
     def test_detects_checkout_moves(self, responses: list[tuple[int, str]]) -> None:
         """Verify the actual branch, HEAD, upstream name and fetched commit again."""
         with patch.object(sync, "_git", side_effect=responses), pytest.raises(SyncError):
             sync._verify_checkout(Path("."), _TARGET)
+
+
+class TestOperationAndInitialisationGuards:
+    """Cover active-operation marker probing and partial-initialisation diagnostics."""
+
+    def test_malformed_git_path_output_fails_closed(self, tmp_path: Path) -> None:
+        """Fail closed when rev-parse returns fewer marker paths than requested.
+
+        Given: A mocked rev-parse response returning an incomplete line count.
+        When: _require_no_active_operation checks the repository.
+        Then: It raises SyncError rather than assuming no operation is active.
+        """
+        with (
+            patch.object(sync, "_git", return_value=(0, ".git/BISECT_START")),
+            pytest.raises(SyncError, match="active git operation state"),
+        ):
+            sync._require_no_active_operation(tmp_path)
+
+    def test_absolute_operation_marker_path_is_detected(self, tmp_path: Path) -> None:
+        """Detect active operation markers reported as absolute paths by linked worktrees.
+
+        Given: An existing absolute BISECT_LOG path returned by rev-parse --git-path.
+        When: _require_no_active_operation checks the repository.
+        Then: It refuses with an active bisect message.
+        """
+        marker = tmp_path / "linked-wt-bisect"
+        marker.write_text("bisect\n", encoding="utf-8")
+        lines = [
+            str(marker) if name == "BISECT_LOG" else f"__missing__/{name}"
+            for name, _ in sync._ACTIVE_OPERATION_MARKERS
+        ]
+        with (
+            patch.object(sync, "_git", return_value=(0, "\n".join(lines))),
+            pytest.raises(SyncError, match="active git bisect operation"),
+        ):
+            sync._require_no_active_operation(tmp_path)
+
+    def test_initialisation_checks_detect_empty_file_and_broken_git(self, tmp_path: Path) -> None:
+        """Distinguish cleanly uninitialised directories from partially initialised checkouts.
+
+        Given: Absent, empty, regular-file, stray-file, and broken-.git submodule targets.
+        When: _is_cleanly_uninitialised and _require_initialised_checkout inspect them.
+        Then: Only absent and empty directories count as cleanly uninitialised, and broken
+            or non-empty targets report partially initialised.
+        """
+        absent = tmp_path / "absent"
+        assert sync._is_cleanly_uninitialised(absent) is True
+
+        empty_dir = tmp_path / "empty"
+        empty_dir.mkdir()
+        assert sync._is_cleanly_uninitialised(empty_dir) is True
+
+        regular_file = tmp_path / "file"
+        regular_file.write_text("stray", encoding="utf-8")
+        assert sync._is_cleanly_uninitialised(regular_file) is False
+        with pytest.raises(SyncError, match="partially initialised"):
+            sync._require_initialised_checkout(regular_file)
+
+        stray_dir = tmp_path / "stray"
+        stray_dir.mkdir()
+        (stray_dir / "orphan.txt").write_text("leftover", encoding="utf-8")
+        assert sync._is_cleanly_uninitialised(stray_dir) is False
+        with pytest.raises(SyncError, match="partially initialised"):
+            sync._require_initialised_checkout(stray_dir)
+
+        broken_git = tmp_path / "broken"
+        (broken_git / ".git").mkdir(parents=True)
+        assert sync._is_cleanly_uninitialised(broken_git) is False
+        with (
+            patch.object(sync, "_git", return_value=(0, str(tmp_path))),
+            pytest.raises(SyncError, match="partially initialised"),
+        ):
+            sync._require_initialised_checkout(broken_git)
 
 
 def test_missing_mirror_branch_is_unresolved() -> None:
@@ -421,6 +596,7 @@ def test_reports_partial_failure_and_continues(
     (tmp_path / ".gitmodules").write_text(_GITMODULES, encoding="utf-8")
     with (
         patch.object(sync, "_default_root", return_value=tmp_path),
+        patch.object(sync, "_is_linked_worktree", return_value=False),
         patch.object(sync, "sync_submodule", side_effect=[SyncError("dirty"), True]) as run,
     ):
         assert main([]) == 1
