@@ -1322,226 +1322,228 @@ def _ms(minute: int) -> int:
     return int(_minute(minute).timestamp() * 1000)
 
 
-def _gap_service(
-    rows: list[CandleRow], *, fails: bool = False
-) -> tuple[MarketCacheService, AsyncMock]:
-    """Build a cache whose ``get_candles`` answers range reads from ``rows``.
+def _desc_rows(minutes: Sequence[int], *, complete: bool = True) -> list[CandleRow]:
+    """Build database rows for ``minutes`` in descending ``open_at`` order."""
+    rows = [_row(open_at=_minute(minute)) for minute in sorted(minutes, reverse=True)]
+    for row in rows:
+        row["complete"] = complete
+    return rows
+
+
+_BTC = (ExchangeEnum.KRAKEN, "BTC-EUR")
+_ETH = (ExchangeEnum.KRAKEN, "ETH-EUR")
+
+
+async def _restarted(
+    database: dict[str, list[CandleRow]], live_minute: int | None
+) -> tuple[MarketCacheService, MagicMock]:
+    """Prewarm BTC-EUR and ETH-EUR from ``database`` and open a live minute on BTC-EUR.
 
     Args:
-        rows: Database rows the range read may return.
-        fails: Make every range read raise instead.
+        database: Rows per native symbol, mutated later to model catch-up.
+        live_minute: Minute of the first live BTC-EUR frame, or ``None``.
 
     Returns:
-        The service and its range-read mock.
+        The service after prewarm and its repository mock.
     """
-    service, repo, _ = _build_service()
-
-    async def _range(*, start: datetime, end: datetime, **query: object) -> list[CandleRow]:
-        """Return the rows inside ``[start, end]``."""
-        del query
-        if fails:
-            raise RuntimeError("database unavailable")
-        return [row for row in rows if start <= row["open_at"] <= end]
-
-    reader = AsyncMock(side_effect=_range)
-    repo.get_candles = reader
-    return service, reader
-
-
-_KEY = (ExchangeEnum.KRAKEN, "BTC-EUR")
-
-
-def _seed(service: MarketCacheService, closed: list[int], current: int | None) -> None:
-    """Install closed bars and an in-flight bar for :data:`_KEY`."""
-    service._candles[_KEY] = deque(
-        (_snap_at(_ms(minute), close=1.0) for minute in closed), maxlen=100
+    service, repo, _ = _build_service(
+        persist_pairs=[_BTC, _ETH],
+        candles_by_instrument=database,
     )
-    if current is not None:
-        service._current[_KEY] = _snap_at(_ms(current), close=2.0)
+    await service._prewarm()
+    if live_minute is not None:
+        await service.record_candle_for_test(
+            _candle(instrument="BTC-EUR", open_at=_minute(live_minute))
+        )
+    repo.get_latest_candles_for_instruments.reset_mock()
+    return service, repo
 
 
-def _held(service: MarketCacheService) -> list[int]:
-    """Return the deque's open times as minutes after 21:00Z."""
+def _held(service: MarketCacheService, key: tuple[ExchangeEnum, str] = _BTC) -> list[int]:
+    """Return a deque's open times as minutes after 21:00Z."""
     base = _ms(0)
-    return [(snap.open_at_ms - base) // 60_000 for snap in service._candles[_KEY]]
+    return [(snap.open_at_ms - base) // 60_000 for snap in service._candles[key]]
 
 
-class TestGapHeal:
-    """Issue #709: interior gaps after a restart are read back from the database."""
+class TestRestartHoleHeal:
+    """Issue #709: the restart hole is read back from the database after prewarm."""
 
     @pytest.mark.asyncio
-    async def test_restart_hole_before_the_first_live_minute_is_filled(self) -> None:
-        """Cold start seeds current slot.
+    async def test_catch_up_minutes_fill_the_hole_before_the_first_live_minute(self) -> None:
+        """Fill the hole between the prewarm tail and the first live minute.
 
-        Given prewarm stopped at 21:00 and live opened at 21:08, when the catch-up has
-        written 21:01..21:07, then one heal pass fills them all.
+        Given prewarm stopped at 21:00 and the first live frame is 21:08, when
+        the catch-up has since written 21:01..21:07, then one pass adds them.
         """
-        service, reader = _gap_service([_row(open_at=_minute(m)) for m in range(1, 8)])
-        _seed(service, [-2, -1, 0], current=8)
+        database = {"BTC-EUR": _desc_rows([-2, -1, 0]), "ETH-EUR": _desc_rows([-1, 0])}
+        service, repo = await _restarted(database, live_minute=8)
+        database["BTC-EUR"] = _desc_rows(range(-2, 8))
 
-        await service._heal_gaps_once()
+        await service._heal_restart_hole()
 
-        assert _held(service) == [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7]
-        call = reader.await_args
+        assert _held(service) == list(range(-2, 8))
+        call = repo.get_latest_candles_for_instruments.await_args
         assert call is not None
-        assert call.kwargs["start"] == _minute(1)
-        assert call.kwargs["end"] == _minute(8) - timedelta(microseconds=1)
-        assert call.kwargs["as_of"] is None
-        assert service._gap_attempts == {}
+        assert call.args[0] == ["pid-BTC-EUR"]
+        assert call.args[3] == 100
+        assert call.args[4] == _minute(0)
 
     @pytest.mark.asyncio
-    async def test_interior_gap_between_closed_bars_is_filled(self) -> None:
-        """Interior gap between closed bars is filled.
+    async def test_a_provisional_row_is_not_taken(self) -> None:
+        """Leave a provisional minute out so its final value can still arrive.
 
-        Given a hole between two closed bars, when the database has it, then the bars
-        are folded in chronological order.
+        Given the catch-up has written 21:01 as not yet complete, when the
+        pass runs, then the gap stays.
         """
-        service, _ = _gap_service([_row(open_at=_minute(2)), _row(open_at=_minute(3))])
-        _seed(service, [0, 1, 4, 5], current=None)
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=2)
+        database["BTC-EUR"] = _desc_rows([1], complete=False) + _desc_rows([0])
 
-        await service._heal_gaps_once()
+        await service._heal_restart_hole()
 
-        assert _held(service) == [0, 1, 2, 3, 4, 5]
+        assert _held(service) == [0]
+
+    @pytest.mark.asyncio
+    async def test_gaps_inside_the_prewarm_range_cause_no_read(self) -> None:
+        """Skip no-trade gaps that prewarm already read from the database.
+
+        Given a sparse instrument with gaps only up to its prewarm tail, when
+        the pass runs, then the database is not read at all.
+        """
+        database = {"BTC-EUR": _desc_rows([0, 5, 9]), "ETH-EUR": _desc_rows([0, 3])}
+        service, repo = await _restarted(database, live_minute=10)
+
+        await service._heal_restart_hole()
+
+        repo.get_latest_candles_for_instruments.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_batches_follow_the_prewarm_slice(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Read the affected instruments in prewarm-sized batches.
+
+        Given two instruments with a restart hole and a batch size of one,
+        when the pass runs, then it issues one bounded read per batch.
+        """
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache._PREWARM_INSTRUMENT_SLICE", 1
+        )
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": _desc_rows([0])}
+        service, repo = await _restarted(database, live_minute=3)
+        await service.record_candle_for_test(_candle(instrument="ETH-EUR", open_at=_minute(4)))
+        database["BTC-EUR"] = _desc_rows([0, 1, 2])
+        database["ETH-EUR"] = _desc_rows([0, 1, 2, 3])
+
+        await service._heal_restart_hole()
+
+        assert repo.get_latest_candles_for_instruments.await_count == 2
+        assert _held(service) == [0, 1, 2]
+        assert _held(service, _ETH) == [0, 1, 2, 3]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_read_is_logged_and_adds_nothing(self) -> None:
+        """Keep the cache as it is when the batch read raises.
+
+        Given a restart hole, when the batch read fails, then the deque is
+        unchanged and the pass does not raise.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, repo = await _restarted(database, live_minute=3)
+        repo.get_latest_candles_for_instruments.side_effect = RuntimeError("database down")
+
+        await service._heal_restart_hole()
+
+        assert _held(service) == [0]
 
     @pytest.mark.asyncio
     async def test_live_bars_win_and_the_in_flight_minute_is_left_alone(self) -> None:
-        """Live bars win and the in flight minute is left alone.
+        """Add only missing minutes older than the in-flight bar.
 
-        Given database rows that overlap held bars and the in-flight minute, when
-        merged, then only the missing minutes are added.
+        Given database rows overlapping held bars and the in-flight minute,
+        when merged, then the held bar keeps its live value.
         """
-        service, _ = _gap_service([])
-        _seed(service, [0, 3], current=5)
-        cached = service._candles[_KEY]
-        live_close = cached[0].close
-        rows = [_row(open_at=_minute(m), close=9.0) for m in (0, 1, 2, 3, 4, 5)]
+        service, _, _ = _build_service()
+        service._candles[_BTC] = deque([_snap_at(_ms(0), close=7.0)], maxlen=100)
+        service._current[_BTC] = _snap_at(_ms(3), close=2.0)
 
-        added = await service._apply_gap_rows(_KEY, (_ms(0), _ms(3)), rows)
+        added = await service._apply_heal_rows(_BTC, _desc_rows([0, 1, 2, 3]))
 
-        assert added == 3
-        assert _held(service) == [0, 1, 2, 3, 4]
-        assert service._candles[_KEY][0].close == live_close
-        assert service._current[_KEY].open_at_ms == _ms(5)
+        assert added == 2
+        assert _held(service) == [0, 1, 2]
+        assert service._candles[_BTC][0].close == 7.0
 
     @pytest.mark.asyncio
-    async def test_a_gap_the_database_cannot_fill_stops_after_the_attempt_limit(
+    async def test_rows_for_a_pruned_or_unknown_instrument_are_ignored(self) -> None:
+        """Do nothing for an instrument that is gone or got no rows.
+
+        Given an instrument no longer cached, or an empty row list, when rows
+        are applied, then nothing is recreated or counted.
+        """
+        service, _, _ = _build_service()
+
+        assert await service._apply_heal_rows(_BTC, _desc_rows([1])) == 0
+        assert await service._apply_heal_rows(_BTC, []) == 0
+        assert _BTC not in service._candles
+
+    @pytest.mark.asyncio
+    async def test_targets_skip_instruments_without_a_tail_or_deque(self) -> None:
+        """List only prewarmed instruments that still have a deque.
+
+        Given one instrument that prewarmed empty and one whose deque was
+        dropped, when targets are listed, then neither is read.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, repo = await _restarted(database, live_minute=3)
+        service._candles.pop(_BTC)
+
+        await service._heal_restart_hole()
+
+        repo.get_latest_candles_for_instruments.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_schedule_runs_each_pass_once_when_due(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A gap the database cannot fill stops after the attempt limit.
+        """Run scheduled passes only when due, and each only once.
 
-        Given a genuine no-trade gap, when heal runs past the limit, then it stops
-        reading and keeps the gap.
+        Given prewarm has finished, when the schedule is checked before and
+        after a pass falls due, then exactly one pass runs.
         """
-        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_MAX_ATTEMPTS", 2)
-        service, reader = _gap_service([])
-        _seed(service, [0, 5], current=None)
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=None)
+        assert len(service._heal_due) == 4
+        heal = AsyncMock()
+        monkeypatch.setattr(service, "_heal_restart_hole", heal)
 
-        for _ in range(4):
-            await service._heal_gaps_once()
+        await service._heal_restart_hole_if_due()
+        heal.assert_not_awaited()
 
-        assert reader.await_count == 2
-        assert _held(service) == [0, 5]
+        service._heal_due = [0.0]
+        await service._heal_restart_hole_if_due()
+        await service._heal_restart_hole_if_due()
+
+        heal.assert_awaited_once()
+        assert service._heal_due == []
 
     @pytest.mark.asyncio
-    async def test_a_failed_read_counts_as_an_attempt(self) -> None:
-        """A failed read counts as an attempt.
+    async def test_prune_forgets_the_prewarm_tail(self) -> None:
+        """Drop the prewarm tail together with the pruned instrument.
 
-        Given a database error, when heal runs, then the gap stays and the failure is
-        counted rather than raised.
+        Given a prewarmed instrument gone stale, when prune runs, then its
+        tail is forgotten too.
         """
-        service, _ = _gap_service([], fails=True)
-        _seed(service, [0, 5], current=None)
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=None)
+        service.force_stale_for_test(_BTC, age_s=service.staleness_window_seconds() + 60)
 
-        await service._heal_gaps_once()
+        await service._prune_once()
 
-        assert _held(service) == [0, 5]
-        assert service._gap_attempts == {(_KEY, (_ms(0), _ms(5))): 1}
-
-    @pytest.mark.asyncio
-    async def test_one_pass_reads_at_most_the_gap_budget(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """One pass reads at most the gap budget.
-
-        Given more gaps than the per-pass budget, when one pass runs, then only the
-        budget is read.
-        """
-        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_MAX_GAPS_PER_PASS", 2)
-        service, reader = _gap_service([])
-        _seed(service, [0, 2, 4, 6, 8], current=None)
-
-        await service._heal_gaps_once()
-
-        assert reader.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_attempts_for_gaps_that_no_longer_exist_are_forgotten(self) -> None:
-        """Attempts for gaps that no longer exist are forgotten.
-
-        Given a counted gap that has since been filled by live data, when the next pass
-        looks, then its counter is dropped.
-        """
-        service, _ = _gap_service([])
-        _seed(service, [0, 1], current=None)
-        service._gap_attempts[(_KEY, (_ms(5), _ms(9)))] = 3
-
-        await service._heal_gaps_once()
-
-        assert service._gap_attempts == {}
-
-    @pytest.mark.asyncio
-    async def test_a_key_pruned_during_the_read_is_skipped(self) -> None:
-        """A key pruned during the read is skipped.
-
-        Given the instrument was pruned while its gap was being read, when the rows
-        arrive, then nothing is recreated.
-        """
-        service, _ = _gap_service([])
-
-        added = await service._apply_gap_rows(_KEY, (_ms(0), _ms(3)), [_row(open_at=_minute(1))])
-
-        assert added == 0
-        assert _KEY not in service._candles
-
-    @pytest.mark.asyncio
-    async def test_a_contiguous_series_reads_nothing(self) -> None:
-        """Given no gaps, when heal runs, then the database is not read."""
-        service, reader = _gap_service([])
-        _seed(service, [0, 1, 2], current=3)
-
-        await service._heal_gaps_once()
-
-        reader.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_an_in_flight_bar_not_newer_than_the_tail_adds_no_edge(self) -> None:
-        """A contiguous series reads nothing.
-
-        Given an in-flight bar equal to the tail, when gaps are listed, then it does not
-        create a gap.
-        """
-        service, reader = _gap_service([])
-        _seed(service, [0, 1], current=1)
-
-        await service._heal_gaps_once()
-
-        reader.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_an_empty_deque_with_an_in_flight_bar_has_no_gap(self) -> None:
-        """Given only an in-flight bar, when heal runs, then nothing is read."""
-        service, reader = _gap_service([])
-        _seed(service, [], current=4)
-
-        await service._heal_gaps_once()
-
-        reader.assert_not_awaited()
+        assert _BTC not in service._prewarm_tail_ms
 
     def test_merge_into_an_empty_deque_takes_every_bar(self) -> None:
-        """An empty deque with an in flight bar has no gap.
+        """Take every database bar when the deque is empty.
 
-        Given an empty deque and no in-flight bar, when merged, then every database bar
-        is taken in order.
+        Given an empty deque and no in-flight bar, when merged, then the bars
+        come out in chronological order.
         """
         merged, added = _merge_gap_fill(
             [], [_snap_at(_ms(1), close=1.0), _snap_at(_ms(0), close=1.0)], None
@@ -1551,10 +1553,13 @@ class TestGapHeal:
         assert [snap.open_at_ms for snap in merged] == [_ms(0), _ms(1)]
 
     @pytest.mark.asyncio
-    async def test_prune_loop_runs_the_heal_after_the_prune(
+    async def test_prune_loop_checks_the_heal_schedule(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Given the prune loop, when it ticks, then the heal pass runs too."""
+        """Check the heal schedule on every prune tick.
+
+        Given the prune loop, when it ticks, then the schedule is checked.
+        """
         service, _, _ = _build_service()
         service._running = True
         service._prune_task = asyncio.create_task(asyncio.sleep(0))
@@ -1564,9 +1569,9 @@ class TestGapHeal:
             service._running = False
 
         monkeypatch.setattr("snapper.application.services.market_cache.asyncio.sleep", _one_tick)
-        heal = AsyncMock()
-        monkeypatch.setattr(service, "_heal_gaps_once", heal)
+        check = AsyncMock()
+        monkeypatch.setattr(service, "_heal_restart_hole_if_due", check)
 
         await service._prune_loop()
 
-        heal.assert_awaited_once()
+        check.assert_awaited_once()

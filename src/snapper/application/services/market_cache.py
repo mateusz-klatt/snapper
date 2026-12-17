@@ -77,29 +77,20 @@ _MINUTE_MS: Final[int] = 60_000
 """One 1m window width in integer milliseconds."""
 
 _PRUNE_LOOP_INTERVAL_S = 60.0
-
-_HEAL_MAX_GAPS_PER_PASS: Final = 16
-"""Most interior gaps one heal pass reads back from the database.
-
-Each gap costs one bounded range read, so this caps the extra database load
-per prune tick however many instruments came back from a restart with a hole.
-"""
-
-_HEAL_MAX_ATTEMPTS: Final = 15
-"""Prune ticks a gap is retried before the cache stops asking the database.
-
-The feed's post-restart catch-up writes the missing minutes to the database
-only, never to the broker, and it can take several minutes. A gap the
-database still cannot fill after this many ticks is a genuine no-trade gap
-and stays as it is.
-"""
-
-_GapKey = tuple[tuple[AllExchange, str], tuple[int, int]]
 """How often the stale-key prune loop walks ``_last_seen_at``."""
 
 _STALE_AFTER_S = 6 * 60 * 60
 """Drop instruments not seen in this many seconds. 6 hours covers
 overnight kraken-spot lulls without losing prewarmed memory."""
+
+_HEAL_SCHEDULE_S: Final[tuple[float, ...]] = (120.0, 300.0, 600.0, 900.0)
+"""Seconds after prewarm at which the restart hole is read back from the database.
+
+The feed's post-restart catch-up writes the downtime minutes to the database
+only, never to the broker, and takes minutes to finish. Four batched passes
+spread over the first quarter hour pick those minutes up without ever
+polling the database once the restart window has passed.
+"""
 
 _TARGET_TIMEFRAME = "1m"
 """Cache only ingests the 1m timeframe; other frames are filtered out."""
@@ -409,7 +400,9 @@ class MarketCacheService:
         self._current: dict[tuple[AllExchange, str], CandleSnap] = {}
         self._last_seen_at: dict[tuple[AllExchange, str], float] = {}
         self._stats: dict[tuple[str, str], PairStats] = {}
-        self._gap_attempts: dict[_GapKey, int] = {}
+        self._prewarm_targets: dict[tuple[AllExchange, str], _PrewarmTarget] = {}
+        self._prewarm_tail_ms: dict[tuple[AllExchange, str], int] = {}
+        self._heal_due: list[float] = []
         self._zmq_context: zmq.asyncio.Context | None = None
         self._subscriber: ValidatedSubscriber | None = None
         self._ingest_task: asyncio.Task[None] | None = None
@@ -663,6 +656,9 @@ class MarketCacheService:
         started = asyncio.get_event_loop().time()
         as_of = datetime.now(UTC)
         targets, unresolved, skipped_exchanges = await self._collect_prewarm_targets(as_of)
+        self._prewarm_targets = {
+            (target.exchange, target.native_symbol): target for target in targets
+        }
         run = _PrewarmRun(
             targets=targets,
             as_of=as_of,
@@ -674,6 +670,8 @@ class MarketCacheService:
         for open_at_floor in (as_of - _PREWARM_LOOKBACK, None):
             if not await self._run_prewarm_pass(run, open_at_floor):
                 break
+        finished = asyncio.get_event_loop().time()
+        self._heal_due = [finished + offset for offset in _HEAL_SCHEDULE_S]
         warmed = sum(1 for count in run.counts.values() if count)
         empty = sum(1 for key, count in run.counts.items() if not count and key not in run.raised)
         failed = sum(1 for key, count in run.counts.items() if not count and key in run.raised)
@@ -821,6 +819,7 @@ class MarketCacheService:
         key = (exchange, native_symbol)
         async with self._lock:
             self._candles[key] = deque(snaps, maxlen=_CACHE_CANDLE_LIMIT)
+            self._prewarm_tail_ms[key] = snaps[-1].open_at_ms
             self._last_seen_at[key] = asyncio.get_event_loop().time()
         return len(snaps)
 
@@ -1017,7 +1016,7 @@ class MarketCacheService:
         - Incoming ``open_at`` less than current: drop as stale; rare,
           debug-log only. Minutes that never reach the broker, such as the
           feed's post-restart catch-up, are read back from the database by
-          :meth:`_heal_gaps_once` instead.
+          :meth:`_heal_restart_hole` instead.
         """
         key = (candle.exchange, candle.instrument)
         snap = _snap_from_candle_data(candle)
@@ -1052,7 +1051,7 @@ class MarketCacheService:
             while self._running or self._prune_task is None:
                 await asyncio.sleep(_PRUNE_LOOP_INTERVAL_S)
                 await self._prune_once()
-                await self._heal_gaps_once()
+                await self._heal_restart_hole_if_due()
         except asyncio.CancelledError:
             logger.info("MarketCacheService: prune loop cancelled")
             raise
@@ -1066,99 +1065,115 @@ class MarketCacheService:
                 self._candles.pop(key, None)
                 self._current.pop(key, None)
                 self._last_seen_at.pop(key, None)
+                self._prewarm_tail_ms.pop(key, None)
         if stale:
             logger.info("MarketCacheService prune: dropped {} stale instruments", len(stale))
 
-    async def _heal_gaps_once(self) -> None:
-        """Read interior gaps back from the database and fold the bars in.
+    async def _heal_restart_hole_if_due(self) -> None:
+        """Run the next scheduled restart-hole pass once its time has come."""
+        if not self._heal_due or asyncio.get_event_loop().time() < self._heal_due[0]:
+            return
+        self._heal_due.pop(0)
+        await self._heal_restart_hole()
+
+    async def _heal_restart_hole(self) -> None:
+        """Read the minutes after each prewarm tail back from the database.
 
         Issue #709: after a restart, prewarm seeds the deque up to the last
-        minute already in the database, and the first live frame then opens
-        the in-flight slot minutes later. The feed's catch-up writes the
-        minutes in between to the database only, so nothing ever delivers them
-        to this cache and the hole stayed until it aged out of the deque. The
-        derived 5m, 15m and 30m bars inherited it.
+        minute already in the database, and the first live frame opens the
+        in-flight slot minutes later. The feed's catch-up writes the minutes in
+        between to the database only, so nothing delivered them to this cache
+        and the hole stayed until it aged out of the deque. The derived 5m, 15m
+        and 30m bars inherited it.
 
-        Each pass reads at most :data:`_HEAL_MAX_GAPS_PER_PASS` gaps, and each
-        gap is retried for at most :data:`_HEAL_MAX_ATTEMPTS` passes while the
-        database has nothing for it, so a genuine no-trade gap costs a bounded
-        number of reads.
+        Only instruments with a gap that ends after their prewarm tail are read,
+        because prewarm already read the database up to that tail. They are read
+        in prewarm-sized batches with the batch reader, each bounded to the
+        cache size and floored at the earliest such tail, so a pass costs about
+        one query per :data:`_PREWARM_INSTRUMENT_SLICE` instruments. Only rows
+        the database marks complete are taken, so a provisional minute never
+        becomes permanent here. Gaps that open later, for example across a feed
+        reconnect, are outside this restart-only heal.
         """
         async with self._lock:
-            pending = self._pending_gaps()
+            targets = self._restart_hole_targets()
+        if not targets:
+            return
+        as_of = datetime.now(UTC)
         added = 0
-        for key, gap in pending:
-            rows = await self._read_gap(key, gap)
-            added += await self._apply_gap_rows(key, gap, rows)
+        for index in range(0, len(targets), _PREWARM_INSTRUMENT_SLICE):
+            added += await self._heal_slice(
+                targets[index : index + _PREWARM_INSTRUMENT_SLICE], as_of
+            )
         if added:
-            logger.info("MarketCacheService gap heal: added {} bars from the database", added)
+            logger.info("MarketCacheService restart heal: added {} bars from the database", added)
 
-    def _pending_gaps(self) -> list[_GapKey]:
-        """List the gaps still worth reading and forget those that are gone.
+    def _restart_hole_targets(self) -> list[tuple[_PrewarmTarget, int]]:
+        """List prewarmed instruments whose series has a gap after the prewarm tail.
 
         Caller holds :attr:`_lock`.
 
         Returns:
-            Up to :data:`_HEAL_MAX_GAPS_PER_PASS` gaps under the attempt limit.
+            Each target with its prewarm tail in milliseconds.
         """
-        present: set[_GapKey] = set()
-        pending: list[_GapKey] = []
-        for key, cached in self._candles.items():
-            for gap in _interior_gaps(cached, self._current.get(key)):
-                present.add((key, gap))
-                if self._gap_attempts.get((key, gap), 0) < _HEAL_MAX_ATTEMPTS:
-                    pending.append((key, gap))
-        self._gap_attempts = {
-            gap_key: count for gap_key, count in self._gap_attempts.items() if gap_key in present
-        }
-        return pending[:_HEAL_MAX_GAPS_PER_PASS]
+        targets: list[tuple[_PrewarmTarget, int]] = []
+        for key, target in self._prewarm_targets.items():
+            tail = self._prewarm_tail_ms.get(key)
+            cached = self._candles.get(key)
+            if tail is None or cached is None:
+                continue
+            gaps = _interior_gaps(cached, self._current.get(key))
+            if any(after > tail for _, after in gaps):
+                targets.append((target, tail))
+        return targets
 
-    async def _read_gap(
-        self, key: tuple[AllExchange, str], gap: tuple[int, int]
-    ) -> list[CandleRow]:
-        """Read the closed 1m rows strictly between a gap's two bounds.
+    async def _heal_slice(
+        self, chunk: Sequence[tuple[_PrewarmTarget, int]], as_of: datetime
+    ) -> int:
+        """Read one batch of instruments and fold their complete rows in.
 
         Args:
-            key: Exchange and native symbol.
-            gap: Open times of the bars on either side of the gap.
+            chunk: Targets with their prewarm tails.
+            as_of: Snapshot time threading the temporal query.
 
         Returns:
-            The rows found, or an empty list when the read fails.
+            Number of bars added across the batch.
         """
-        exchange, native_symbol = key
-        before_ms, after_ms = gap
+        floor = _ms_to_datetime(min(tail for _, tail in chunk))
         try:
-            return await self.repository.get_candles(
-                instrument=native_symbol,
-                timeframe=_TARGET_TIMEFRAME,
-                start=_ms_to_datetime(before_ms + _MINUTE_MS),
-                end=_ms_to_datetime(after_ms) - timedelta(microseconds=1),
-                exchange=exchange,
-                as_of=None,
-                order="asc",
+            by_public_id = await self.repository.get_latest_candles_for_instruments(
+                [target.instrument_public_id for target, _ in chunk],
+                _TARGET_TIMEFRAME,
+                as_of,
+                _CACHE_CANDLE_LIMIT,
+                floor,
             )
         except Exception as exc:
-            logger.warning(
-                "MarketCacheService gap heal read failed for {} {}: {}",
-                exchange,
-                native_symbol,
-                exc,
+            logger.warning("MarketCacheService restart heal read failed: {}", exc)
+            return 0
+        added = 0
+        for target, _ in chunk:
+            rows = by_public_id.get(target.instrument_public_id, [])
+            added += await self._apply_heal_rows(
+                (target.exchange, target.native_symbol),
+                [row for row in rows if row["complete"] is True],
             )
-            return []
+        return added
 
-    async def _apply_gap_rows(
-        self, key: tuple[AllExchange, str], gap: tuple[int, int], rows: Sequence[CandleRow]
+    async def _apply_heal_rows(
+        self, key: tuple[AllExchange, str], rows: Sequence[CandleRow]
     ) -> int:
-        """Merge one gap's rows into the live deque, or count a fruitless attempt.
+        """Merge one instrument's complete rows into its live deque.
 
         Args:
             key: Exchange and native symbol.
-            gap: Open times of the bars on either side of the gap.
-            rows: Rows read for the gap.
+            rows: Complete rows read back from the database.
 
         Returns:
             Number of bars added.
         """
+        if not rows:
+            return 0
         async with self._lock:
             cached = self._candles.get(key)
             if cached is None:
@@ -1169,11 +1184,8 @@ class MarketCacheService:
                 [_snap_from_candle_row(row) for row in rows],
                 None if current is None else current.open_at_ms,
             )
-            if not added:
-                self._gap_attempts[(key, gap)] = self._gap_attempts.get((key, gap), 0) + 1
-                return 0
-            self._candles[key] = merged
-            self._gap_attempts.pop((key, gap), None)
+            if added:
+                self._candles[key] = merged
             return added
 
     async def record_candle_for_test(self, candle: CandleData) -> None:
