@@ -265,6 +265,8 @@ from snapper.data.archive_symbols import resolve_archive_symbols
 from snapper.data.candle_fence_timing import FenceHold
 from snapper.data.candle_fence_timing import record_fence_granted
 from snapper.data.candle_fence_timing import report_fence_request_failed
+from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
+from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.candle_void_types import CandleRestoreCounts
 from snapper.data.candle_void_types import CandleVersionKey
 from snapper.data.candle_void_types import CandleVersionReading
@@ -14731,7 +14733,10 @@ class SQLAlchemyRepository(Repository):
             return [row for row, _ in targets]
         async with self.session() as owned:
             await self._begin_candle_reconciliation_write(
-                owned, sqlite_write_lock=True, path="correct_false_zero_candles"
+                owned,
+                sqlite_write_lock=True,
+                path="correct_false_zero_candles",
+                instruments=(row["instrument_public_id"] for row, _ in targets),
             )
             targets = self._retain_expected_predecessors(
                 await self._false_zero_targets(owned, [row for row, _ in targets]),
@@ -15118,7 +15123,11 @@ class SQLAlchemyRepository(Repository):
         """
         statement = self._missing_candle_batch_insert_statement(rows)
         await self._begin_candle_reconciliation_write(
-            session, sqlite_write_lock=False, path=path, lock_mode=lock_mode
+            session,
+            sqlite_write_lock=False,
+            path=path,
+            instruments=(row["instrument_public_id"] for row in rows),
+            lock_mode=lock_mode,
         )
         if self.dialect_name == "sqlite":
             await self._prepare_live_candle_write(session, [])
@@ -15192,18 +15201,47 @@ class SQLAlchemyRepository(Repository):
             FenceHold(path, "candles", mode, requested_at, time.monotonic()),
         )
 
+    @staticmethod
+    async def _take_candle_instrument_locks(
+        session: AsyncSession,
+        instruments: Iterable[str],
+        *,
+        exclusive: bool,
+        budgeted: bool = True,
+    ) -> None:
+        """Take the PostgreSQL advisory lock of each instrument after the table lock.
+
+        Args:
+            session: Session holding the candle table lock.
+            instruments: Instruments the transaction writes or reads to decide a write.
+            exclusive: Exclusive for a reconciler, shared for a writer.
+            budgeted: Share one wait budget between the keys, see
+                :func:`snapper.data.candle_instrument_locks.candle_instrument_lock_sql`.
+        """
+        keys = candle_instrument_lock_keys(instruments)
+        if keys:
+            await session.execute(
+                text(candle_instrument_lock_sql(keys, exclusive=exclusive, budgeted=budgeted))
+            )
+
     async def _begin_candle_reconciliation_write(
         self,
         session: AsyncSession,
         *,
         sqlite_write_lock: bool,
         path: str,
+        instruments: Iterable[str],
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> None:
         """Fence all concurrent candle writers after configuring local lock and planner bounds.
 
         The fence's wait and hold are measured under ``path``, the name of
         the operation taking it, see :mod:`snapper.data.candle_fence_timing`.
+        On PostgreSQL the table lock is followed by the advisory lock of
+        every instrument in ``instruments``, shared for ``ROW EXCLUSIVE``
+        and exclusive otherwise, see :mod:`snapper.data.candle_instrument_locks`.
+        ``instruments`` must name every instrument the transaction writes or
+        reads to decide a write, in any timeframe.
         """
         if self.dialect_name == "postgresql":
             isolation = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
@@ -15212,6 +15250,9 @@ class SQLAlchemyRepository(Repository):
             await session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
             await self._take_candle_fence(
                 session, f"LOCK TABLE public.candles IN {lock_mode} MODE", lock_mode, path
+            )
+            await self._take_candle_instrument_locks(
+                session, instruments, exclusive=lock_mode != "ROW EXCLUSIVE"
             )
         elif self.dialect_name == "sqlite":
             if sqlite_write_lock:
@@ -15268,7 +15309,10 @@ class SQLAlchemyRepository(Repository):
             return SynthesizedRebuildResult(outcomes)
         async with self.session() as owned:
             await self._begin_candle_reconciliation_write(
-                owned, sqlite_write_lock=True, path="rebuild_synthesized_candles"
+                owned,
+                sqlite_write_lock=True,
+                path="rebuild_synthesized_candles",
+                instruments=(key[0] for key in eligible),
             )
             locked, current = await self._synthesized_rebuild_targets(owned, eligible, expected)
             committed = await self._write_synthesized_rebuild_targets(
@@ -15455,7 +15499,10 @@ class SQLAlchemyRepository(Repository):
         )
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="upsert_historical_synthesized_candles"
+                session,
+                sqlite_write_lock=True,
+                path="upsert_historical_synthesized_candles",
+                instruments=(row["instrument_public_id"] for row in normalized),
             )
             changed = 0
             for row in normalized:
@@ -15487,7 +15534,10 @@ class SQLAlchemyRepository(Repository):
         key = self._candle_natural_key(normalized)
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="commit_repaired_synthesized_candle"
+                session,
+                sqlite_write_lock=True,
+                path="commit_repaired_synthesized_candle",
+                instruments=(key[0],),
             )
             inputs = await self._synthesized_rebuild_inputs(session, [key])
             if repair_source_versions(inputs[key]) != sources:
@@ -15630,6 +15680,7 @@ class SQLAlchemyRepository(Repository):
                 session,
                 sqlite_write_lock=False,
                 path="live_candle_write",
+                instruments=(row["instrument_public_id"] for row in rows),
                 lock_mode="ROW EXCLUSIVE",
             )
         elif self.dialect_name == "sqlite":
@@ -44665,6 +44716,11 @@ class SQLAlchemyRepository(Repository):
             .values(known_to=reference)
         )
         async with self.session() as s:
+            if self.dialect_name == "postgresql":
+                await s.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+                await self._take_candle_instrument_locks(
+                    s, (instrument_public_id,), exclusive=False, budgeted=False
+                )
             superseded = await self._execute_statement_count(s, statement)
             await s.commit()
             return superseded
@@ -44877,7 +44933,10 @@ class SQLAlchemyRepository(Repository):
             raise CandleVoidRefusedError("duplicate_keys")
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="void_candle_versions"
+                session,
+                sqlite_write_lock=True,
+                path="void_candle_versions",
+                instruments=request.instrument_public_ids,
             )
             current = await self._active_candle_version_keys(session, request.instrument_public_ids)
             if current != expected:
@@ -44918,7 +44977,10 @@ class SQLAlchemyRepository(Repository):
         """
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="observe_candle_void"
+                session,
+                sqlite_write_lock=True,
+                path="observe_candle_void",
+                instruments=(key.instrument_public_id for key in keys),
             )
             readings = dict.fromkeys(keys, CandleVersionReading(known_to=None, active=False))
             for batch in _candle_key_batches(sorted(set(keys))):
@@ -46089,6 +46151,17 @@ class DatabaseRepository:
         )
         total = 0
         with self.get_session() as session:
+            if self.engine.dialect.name == "postgresql" and keys:
+                session.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+                session.execute(
+                    text(
+                        candle_instrument_lock_sql(
+                            candle_instrument_lock_keys(key[6] for key in keys),
+                            exclusive=False,
+                            budgeted=False,
+                        )
+                    )
+                )
             for i in range(0, len(keys), 90):
                 batch = keys[i : i + 90]
                 result = session.execute(
@@ -46225,7 +46298,9 @@ class DatabaseRepository:
         if not rows:
             return CandleRestoreCounts(inserted=0, skipped_exact=0, skipped_known_to_differs=0)
         with self.get_session() as session:
-            self._begin_sync_candle_fence(session)
+            self._begin_sync_candle_fence(
+                session, (str(row["instrument_public_id"]) for row in rows)
+            )
             identities = list(
                 dict.fromkeys(
                     (str(row["public_id"]), cast(datetime, row["timestamp"]).astimezone(UTC))
@@ -46268,11 +46343,15 @@ class DatabaseRepository:
             skipped_known_to_differs=skipped_differs,
         )
 
-    def _begin_sync_candle_fence(self, session: SyncSession) -> None:
+    def _begin_sync_candle_fence(self, session: SyncSession, instruments: Iterable[str]) -> None:
         """Take the candle writer fence in a synchronous session.
+
+        On PostgreSQL the table lock is followed by the exclusive advisory
+        lock of every instrument in ``instruments``.
 
         Args:
             session: Session about to start its transaction.
+            instruments: Instruments the transaction reads and writes.
 
         Raises:
             ValueError: If PostgreSQL does not run the session in READ COMMITTED.
@@ -46301,6 +46380,9 @@ class DatabaseRepository:
             session.info,
             FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
         )
+        keys = candle_instrument_lock_keys(instruments)
+        if dialect == "postgresql" and keys:
+            session.execute(text(candle_instrument_lock_sql(keys, exclusive=True)))
 
     def dispose(self) -> None:
         """Dispose the engine and release open database resources."""
