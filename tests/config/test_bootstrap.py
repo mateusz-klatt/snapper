@@ -399,3 +399,32 @@ class TestBootstrapValidationErrorRedaction:
         assert "input_value" not in model_rendered
         for fragment in (master_secret, "prod-master", db_secret, "prod-dbpass"):
             assert fragment not in model_rendered
+
+    def test_invalid_snapper_env_hides_rejected_value_and_keeps_choices(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep rejected SNAPPER_ENV input out of ValidationError text while retaining choices.
+
+        Given: A .env file with an invalid SNAPPER_ENV value and synthetic credentials,
+        When: BootstrapSettingsLoader validates the environment,
+        Then: str(exc) and repr(exc) list the supported choices without echoing the rejected
+            value, input_value, or any secret fragment.
+        """
+        rejected_value = "unexpected-env-token-84102"
+        master_secret = "synthetic-env-master-33109"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("SNAPPER_ENV", raising=False)
+        monkeypatch.delenv("MASTER_PASSWORD", raising=False)
+        (tmp_path / ".env").write_text(
+            f"SNAPPER_ENV={rejected_value}\nMASTER_PASSWORD={master_secret}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            BootstrapSettingsLoader()
+        rendered = f"{exc_info.value}\n{exc_info.value!r}"
+        assert "SNAPPER_ENV must be one of" in rendered
+        assert "development" in rendered
+        assert "production" in rendered
+        assert "input_value" not in rendered
+        for fragment in (rejected_value, "84102", master_secret, "33109"):
+            assert fragment not in rendered

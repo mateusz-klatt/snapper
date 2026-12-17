@@ -375,7 +375,7 @@ class BootstrapSettingsLoader(BaseSettings):
         normalized = value.strip().lower()
         if normalized not in SUPPORTED_ENVIRONMENTS:
             supported = ", ".join(sorted(SUPPORTED_ENVIRONMENTS))
-            raise ValueError(f"SNAPPER_ENV must be one of {supported}, got {value!r}")
+            raise ValueError(f"SNAPPER_ENV must be one of {supported}")
         return normalized
 
     @field_validator("mcp_public_resource_url", "mcp_oauth_issuer")
