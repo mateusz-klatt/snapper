@@ -6027,9 +6027,12 @@ class Repository(ABC):
         unfloored second pass coverage-preserving: the unfloored result
         is a strict superset under ``ORDER BY open_at DESC LIMIT n``.
 
-        Every statement runs inside ONE session, so the caller pays one
-        pooled checkout and one ``pool_pre_ping`` round-trip per call,
-        not per instrument.
+        Queries run as ONE set-based ``SELECT`` statement per bounded chunk
+        inside a single session (PostgreSQL ``unnest`` + ``CROSS JOIN LATERAL``
+        to preserve per-instrument ``ix_candle_instrument_open`` backward index
+        descents with ``LIMIT``, and a ``ROW_NUMBER()`` window query on
+        SQLite), so the caller pays one pooled checkout and one SQL round-trip
+        per chunk rather than one statement per instrument.
 
         Args:
             instrument_public_ids: Instruments to read. Empty is valid.
@@ -16701,6 +16704,150 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("candle audit target identity is temporally ambiguous")
         return [_candle_row_from_result(row) for row in rows if row.open_at is not None]
 
+    _BATCH_LATEST_CANDLES_CHUNK_SIZE: Final[int] = 256
+
+    @staticmethod
+    def _latest_candles_postgresql_statement(
+        instrument_public_ids: Sequence[str],
+        timeframe: str,
+        as_of: datetime,
+        limit_per_instrument: int,
+        open_at_floor: datetime | None,
+    ) -> Select[Any]:
+        """Build one PostgreSQL ``unnest`` + ``LATERAL`` top-N candle query.
+
+        Each requested instrument runs its own backward index descent on
+        ``ix_candle_instrument_open (instrument_public_id, open_at)`` capped by
+        ``LIMIT``, preserving partition pruning when ``open_at_floor`` is set
+        while avoiding full-history scans when ``open_at_floor`` is ``None``.
+        """
+        instrument_col_type = Candle.__table__.c["instrument_public_id"].type
+        requested = select(
+            func.unnest(
+                bindparam(
+                    "requested_instrument_public_ids",
+                    list(instrument_public_ids),
+                    type_=ARRAY(instrument_col_type),
+                ),
+                type_=instrument_col_type,
+            ).label("instrument_public_id")
+        ).subquery("requested_instruments")
+        inner = select(
+            Candle.open_at,
+            Candle.timeframe,
+            Candle.open,
+            Candle.high,
+            Candle.low,
+            Candle.close,
+            Candle.volume,
+            Candle.vwap,
+            Candle.trades,
+            Candle.source,
+            Candle.complete,
+            Candle.public_id,
+            Candle.timestamp,
+            Candle.session_id,
+            Candle.sequence_id,
+        ).where(
+            Candle.instrument_public_id == requested.c.instrument_public_id,
+            Candle.timeframe == timeframe,
+            Candle.timestamp <= as_of,
+            Candle.known_to > as_of,
+        )
+        if open_at_floor is not None:
+            inner = inner.where(Candle.open_at >= open_at_floor)
+        lateral_rows = (
+            inner.order_by(Candle.open_at.desc())
+            .limit(limit_per_instrument)
+            .lateral("latest_candles")
+        )
+        return (
+            select(
+                lateral_rows.c.open_at,
+                lateral_rows.c.timeframe,
+                lateral_rows.c.open,
+                lateral_rows.c.high,
+                lateral_rows.c.low,
+                lateral_rows.c.close,
+                lateral_rows.c.volume,
+                lateral_rows.c.vwap,
+                lateral_rows.c.trades,
+                lateral_rows.c.source,
+                lateral_rows.c.complete,
+                lateral_rows.c.public_id,
+                lateral_rows.c.timestamp,
+                lateral_rows.c.session_id,
+                lateral_rows.c.sequence_id,
+                requested.c.instrument_public_id.label("batch_instrument_public_id"),
+            )
+            .select_from(requested.join(lateral_rows, true()))
+            .order_by(requested.c.instrument_public_id, lateral_rows.c.open_at.desc())
+        )
+
+    @staticmethod
+    def _latest_candles_sqlite_statement(
+        instrument_public_ids: Sequence[str],
+        timeframe: str,
+        as_of: datetime,
+        limit_per_instrument: int,
+        open_at_floor: datetime | None,
+    ) -> Select[Any]:
+        """Build one SQLite ``ROW_NUMBER()`` top-N candle query for a chunk."""
+        ranked = select(
+            Candle.open_at,
+            Candle.timeframe,
+            Candle.open,
+            Candle.high,
+            Candle.low,
+            Candle.close,
+            Candle.volume,
+            Candle.vwap,
+            Candle.trades,
+            Candle.source,
+            Candle.complete,
+            Candle.public_id,
+            Candle.timestamp,
+            Candle.session_id,
+            Candle.sequence_id,
+            Candle.instrument_public_id.label("batch_instrument_public_id"),
+            func.row_number()
+            .over(
+                partition_by=Candle.instrument_public_id,
+                order_by=(Candle.open_at.desc(), Candle.id.desc()),
+            )
+            .label("row_rank"),
+        ).where(
+            Candle.instrument_public_id.in_(instrument_public_ids),
+            Candle.timeframe == timeframe,
+            Candle.timestamp <= as_of,
+            Candle.known_to > as_of,
+        )
+        if open_at_floor is not None:
+            ranked = ranked.where(Candle.open_at >= open_at_floor)
+        ranked_sub = ranked.subquery("ranked_candles")
+        return (
+            select(
+                ranked_sub.c.open_at,
+                ranked_sub.c.timeframe,
+                ranked_sub.c.open,
+                ranked_sub.c.high,
+                ranked_sub.c.low,
+                ranked_sub.c.close,
+                ranked_sub.c.volume,
+                ranked_sub.c.vwap,
+                ranked_sub.c.trades,
+                ranked_sub.c.source,
+                ranked_sub.c.complete,
+                ranked_sub.c.public_id,
+                ranked_sub.c.timestamp,
+                ranked_sub.c.session_id,
+                ranked_sub.c.sequence_id,
+                ranked_sub.c.batch_instrument_public_id,
+            )
+            .where(ranked_sub.c.row_rank <= limit_per_instrument)
+            .order_by(ranked_sub.c.batch_instrument_public_id, ranked_sub.c.open_at.desc())
+        )
+
     async def get_latest_candles_for_instruments(
         self,
         instrument_public_ids: Sequence[str],
@@ -16709,11 +16856,14 @@ class SQLAlchemyRepository(Repository):
         limit_per_instrument: int,
         open_at_floor: datetime | None = None,
     ) -> dict[str, list[CandleRow]]:
-        """Latest-N active candles for several instruments in one session.
+        """Latest-N active candles for several instruments via set-based queries.
 
         Reuses the exact ``get_candles`` latest-as-of predicate, including
         the ``where_active`` SCD2 pair, so temporal semantics are
-        unchanged. The optional ``open_at_floor`` bounds the index descent
+        unchanged. Executes one set-based ``SELECT`` statement per chunk of
+        :attr:`_BATCH_LATEST_CANDLES_CHUNK_SIZE` instruments (PostgreSQL
+        ``unnest`` + ``LATERAL``; SQLite ``ROW_NUMBER()``) inside a single
+        session. The optional ``open_at_floor`` bounds the index descent
         the same way ``_CANDLE_ID_CACHE_LOOKBACK`` bounds
         :meth:`get_latest_candle_ids`; ``None`` reproduces the unbounded
         read exactly.
@@ -16731,39 +16881,23 @@ class SQLAlchemyRepository(Repository):
             ``open_at`` order. Instruments with no qualifying row are
             omitted rather than mapped to an empty list.
         """
-        if not instrument_public_ids:
+        if not instrument_public_ids or limit_per_instrument <= 0:
             return {}
+        unique_ids = list(dict.fromkeys(instrument_public_ids))
+        builder = (
+            self._latest_candles_postgresql_statement
+            if self.dialect_name == "postgresql"
+            else self._latest_candles_sqlite_statement
+        )
         result: dict[str, list[CandleRow]] = {}
         async with self.session() as s:
-            for instrument_public_id in instrument_public_ids:
-                q = select(
-                    Candle.open_at,
-                    Candle.timeframe,
-                    Candle.open,
-                    Candle.high,
-                    Candle.low,
-                    Candle.close,
-                    Candle.volume,
-                    Candle.vwap,
-                    Candle.trades,
-                    Candle.source,
-                    Candle.complete,
-                    Candle.public_id,
-                    Candle.timestamp,
-                    Candle.session_id,
-                    Candle.sequence_id,
-                ).where(
-                    Candle.instrument_public_id == instrument_public_id,
-                    Candle.timeframe == timeframe,
-                    Candle.timestamp <= as_of,
-                    Candle.known_to > as_of,
-                )
-                if open_at_floor is not None:
-                    q = q.where(Candle.open_at >= open_at_floor)
-                q = q.order_by(Candle.open_at.desc()).limit(limit_per_instrument)
-                rows = (await s.execute(q)).all()
-                if rows:
-                    result[instrument_public_id] = [_candle_row_from_result(r) for r in rows]
+            for index in range(0, len(unique_ids), self._BATCH_LATEST_CANDLES_CHUNK_SIZE):
+                chunk = unique_ids[index : index + self._BATCH_LATEST_CANDLES_CHUNK_SIZE]
+                statement = builder(chunk, timeframe, as_of, limit_per_instrument, open_at_floor)
+                for row in (await s.execute(statement)).all():
+                    result.setdefault(str(row.batch_instrument_public_id), []).append(
+                        _candle_row_from_result(row)
+                    )
         return result
 
     async def get_ticks(
