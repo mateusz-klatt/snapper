@@ -711,8 +711,8 @@ def _enqueue_or_drop_oldest_tick_write(
             counters = _tick_writer_drop_counters.setdefault(label, [0.0, 0.0])
             counters[0] += 1
             now = monotonic()
-            if counters[1] == 0.0 or now - counters[1] >= _TICK_WRITER_DROP_LOG_INTERVAL_S:
-                elapsed_s = 0.0 if counters[1] == 0.0 else now - counters[1]
+            if counters[1] <= 0.0 or now - counters[1] >= _TICK_WRITER_DROP_LOG_INTERVAL_S:
+                elapsed_s = 0.0 if counters[1] <= 0.0 else now - counters[1]
                 logger.warning(
                     f"{label}:tick-writer queue full, dropped {int(counters[0])} rows "
                     f"in last {elapsed_s:.1f}s "

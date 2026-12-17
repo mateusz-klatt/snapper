@@ -172,7 +172,11 @@ class TickWriterTelemetry:
 
     @property
     def lost_rows_total(self) -> int:
-        """Return total permanently lost quote persistence rows across all causes."""
+        """Return total permanently lost quote persistence rows across all causes.
+
+        Returns:
+            Sum of queue-evicted, flush-dropped, and shutdown-dropped rows.
+        """
         return (
             self._evicted_rows_total
             + self._flush_dropped_rows_total
@@ -181,7 +185,11 @@ class TickWriterTelemetry:
 
     @property
     def is_loss_active(self) -> bool:
-        """Return whether an unrecovered permanent-loss episode is currently active."""
+        """Return whether an unrecovered permanent-loss episode is currently active.
+
+        Returns:
+            ``True`` while permanent quote persistence loss is active, else ``False``.
+        """
         return self._state == "loss"
 
     def degraded_reason(self) -> str | None:
