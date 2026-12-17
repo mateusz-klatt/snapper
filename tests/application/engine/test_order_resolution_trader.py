@@ -931,34 +931,52 @@ async def test_fill_without_exec_id_is_refused_held_and_alerted(
     assert held == "fill_without_exec_id"
 
 
+@pytest.mark.parametrize("owner_reset", [False, True])
 async def test_fill_after_release_reopens_guard_and_refuses_increase(
-    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, owner_reset: bool
 ) -> None:
-    """A fill booked after the release warns and reopens the guard for admission.
+    """A fill booked after the release warns when the mirror sees the new guard.
 
-    Given: an order whose guard proof released after a rejection,
-    When: a fill for it arrives and is booked,
-    Then: a WARNING is logged, the guard reopens as generation 1, the fill is
-        booked, and an exposure-increasing order is refused.
+    Given: a guard released after rejection by proof or by an external owner reset,
+        and a second wallet with the same client order ID,
+    When: the writer reopens the guard before the coordinator books the fill,
+    Then: the coordinator adopts generation 1 and warns once, even on refresh.
     """
     coord = coordinator(monkeypatch, repository)
     live = engine()
     _wire_fill_path(monkeypatch, coord, live)
-    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
+    guard = guard_of(coord)
+    original = GuardKey(WALLET, "kraken", "cid-1")
+    await open_tracked(repository, guard, guard_row("cid-1"))
     await add_event(repository, "order_rejected")
-    await coord._resolve_order_guard("cid-1")
-    assert not guard_of(coord).is_unresolved("cid-1")
+    if owner_reset:
+        opened = await OrderResolutionStore(repository).list_open()
+        async with repository.session() as session:
+            await release_by_owner(session, opened, ("owner", "verified"), NOW)
+            await session.commit()
+        assert guard.key_of(original) == original
+    else:
+        await coord._resolve_order_guard("cid-1")
+        assert guard.key_of(original) is None
+    sibling = guard_row("cid-1")
+    sibling["wallet_public_id"] = SESSION
+    await open_tracked(repository, guard, sibling)
     await _record_published_fill(repository, live._shard_key)
     levels: list[str] = []
     sink = logger.add(lambda message: levels.append(message.record["level"].name))
     try:
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill())
+        assert not await guard.reopen_after_late_fill(original)
+        await guard.refresh()
     finally:
         logger.remove(sink)
-    assert "WARNING" in levels
+    assert levels.count("WARNING") == 1
     assert live.position_qty == 1.0
-    assert guard_of(coord).key_of("cid-1") == GuardKey(WALLET, "kraken", "cid-1", 1)
-    assert guard_of(coord).unresolved(live.resolution_scope) == ["cid-1"]
+    assert set(guard.unresolved_keys()) == {
+        GuardKey(WALLET, "kraken", "cid-1", 1),
+        GuardKey(SESSION, "kraken", "cid-1"),
+    }
+    assert guard.unresolved(live.resolution_scope) == ["cid-1"]
     async with repository.session() as session:
         assert await session.scalar(select(func.count()).select_from(OrderBookedFill)) == 1
 

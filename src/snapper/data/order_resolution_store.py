@@ -973,7 +973,7 @@ async def _open_generation(
 
 async def reopen_released_guard(
     session: AsyncSession, key: GuardKey, now: datetime, *, check_replay: bool
-) -> GuardKey | None:
+) -> tuple[GuardKey | None, bool]:
     """Reopen under the caller's wallet fence and order lock before either can be released.
 
     The writer has already flushed the source event. Replay must agree with the
@@ -987,16 +987,19 @@ async def reopen_released_guard(
         check_replay: Verify a flushed event against existing booked executions.
 
     Returns:
-        The new generation, or None when no transition is required.
+        The open guard key, if any, and whether this call reopened it.
     """
     guard = await _latest_guard(session, key.wallet_public_id, key.exchange, key.client_order_id)
-    if guard is None or RELEASED not in await _guard_facts(session, _key(guard)):
-        return None
+    if guard is None:
+        return None, False
+    current = _key(guard)
+    if RELEASED not in await _guard_facts(session, current):
+        return current, False
     if check_replay:
-        evidence = await read_venue_evidence(session, _key(guard))
+        evidence = await read_venue_evidence(session, current)
         booked, valid = await _booked_summary(session, key, evidence.executions)
         if not evidence.conflicting and valid and quantities_match(booked, evidence.venue_cum):
-            return None
+            return None, False
     reopened, _ = await _open_generation(session, guard, now)
     if key.exchange == ExchangeEnum.KRAKEN:
         session.add(
@@ -1009,7 +1012,7 @@ async def reopen_released_guard(
             )
         )
         await session.flush()
-    return reopened
+    return reopened, True
 
 
 async def _hold_open_generation(
@@ -1280,12 +1283,6 @@ class OrderResolutionStore:
     async def reopen_after_late_fill(self, key: GuardKey, now: datetime) -> GuardKey | None:
         """Reopen a released guard because a fill was booked after its release.
 
-        The new generation has no hold: proof releases it again once the
-        booked quantity matches the venue's cumulative fill. The reopen takes
-        the wallet's execution fence before the order lock, the same fence a
-        live CREATE admission holds, so an admission either sees the reopened
-        guard or commits before it.
-
         Args:
             key: Wallet, exchange and order; the generation is ignored.
             now: Time the late fill was booked.
@@ -1294,11 +1291,30 @@ class OrderResolutionStore:
             The reopened guard's key, or None when the latest guard is open
             or the order never had one.
         """
+        current, reopened = await self.open_guard_after_late_fill(key, now)
+        return current if reopened else None
+
+    async def open_guard_after_late_fill(
+        self, key: GuardKey, now: datetime
+    ) -> tuple[GuardKey | None, bool]:
+        """Find or reopen the order's guard under the wallet fence and order lock.
+
+        The fill writer may already have reopened a guard before publication.
+        Returning its key lets the coordinator detect a stale mirror. A new
+        generation can release on proof once its booking matches the venue.
+
+        Args:
+            key: Wallet, exchange and order; the generation is ignored.
+            now: Time the late fill was booked.
+
+        Returns:
+            The committed open guard key, if any, and whether this call reopened it.
+        """
         async with self._repository.session() as session:
             await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
-            reopened = await reopen_released_guard(session, key, now, check_replay=False)
+            outcome = await reopen_released_guard(session, key, now, check_replay=False)
             await session.commit()
-            return reopened
+            return outcome
 
     async def park_for_review(
         self,
