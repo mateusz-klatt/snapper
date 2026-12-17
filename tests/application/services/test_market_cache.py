@@ -31,6 +31,7 @@ from snapper.application.services.market_cache import CandleSnap
 from snapper.application.services.market_cache import MarketCacheService
 from snapper.application.services.market_cache import PairStats
 from snapper.application.services.market_cache import _format_stale_age
+from snapper.application.services.market_cache import _merge_gap_fill
 from snapper.application.services.market_cache import _snap_from_candle_data
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository_types import CandleRow
@@ -1309,3 +1310,263 @@ class TestElapsedCurrentIsReadable:
         )
 
         assert [snap.close for snap in result] == [4.0]
+
+
+def _minute(minute: int) -> datetime:
+    """Return 2026-12-16 21:00Z plus ``minute`` minutes."""
+    return datetime(2026, 12, 16, 21, 0, tzinfo=UTC) + timedelta(minutes=minute)
+
+
+def _ms(minute: int) -> int:
+    """Return :func:`_minute` as an integer millisecond epoch."""
+    return int(_minute(minute).timestamp() * 1000)
+
+
+def _gap_service(
+    rows: list[CandleRow], *, fails: bool = False
+) -> tuple[MarketCacheService, AsyncMock]:
+    """Build a cache whose ``get_candles`` answers range reads from ``rows``.
+
+    Args:
+        rows: Database rows the range read may return.
+        fails: Make every range read raise instead.
+
+    Returns:
+        The service and its range-read mock.
+    """
+    service, repo, _ = _build_service()
+
+    async def _range(*, start: datetime, end: datetime, **query: object) -> list[CandleRow]:
+        """Return the rows inside ``[start, end]``."""
+        del query
+        if fails:
+            raise RuntimeError("database unavailable")
+        return [row for row in rows if start <= row["open_at"] <= end]
+
+    reader = AsyncMock(side_effect=_range)
+    repo.get_candles = reader
+    return service, reader
+
+
+_KEY = (ExchangeEnum.KRAKEN, "BTC-EUR")
+
+
+def _seed(service: MarketCacheService, closed: list[int], current: int | None) -> None:
+    """Install closed bars and an in-flight bar for :data:`_KEY`."""
+    service._candles[_KEY] = deque(
+        (_snap_at(_ms(minute), close=1.0) for minute in closed), maxlen=100
+    )
+    if current is not None:
+        service._current[_KEY] = _snap_at(_ms(current), close=2.0)
+
+
+def _held(service: MarketCacheService) -> list[int]:
+    """Return the deque's open times as minutes after 21:00Z."""
+    base = _ms(0)
+    return [(snap.open_at_ms - base) // 60_000 for snap in service._candles[_KEY]]
+
+
+class TestGapHeal:
+    """Issue #709: interior gaps after a restart are read back from the database."""
+
+    @pytest.mark.asyncio
+    async def test_restart_hole_before_the_first_live_minute_is_filled(self) -> None:
+        """Cold start seeds current slot.
+
+        Given prewarm stopped at 21:00 and live opened at 21:08, when the catch-up has
+        written 21:01..21:07, then one heal pass fills them all.
+        """
+        service, reader = _gap_service([_row(open_at=_minute(m)) for m in range(1, 8)])
+        _seed(service, [-2, -1, 0], current=8)
+
+        await service._heal_gaps_once()
+
+        assert _held(service) == [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7]
+        call = reader.await_args
+        assert call is not None
+        assert call.kwargs["start"] == _minute(1)
+        assert call.kwargs["end"] == _minute(8) - timedelta(microseconds=1)
+        assert call.kwargs["as_of"] is None
+        assert service._gap_attempts == {}
+
+    @pytest.mark.asyncio
+    async def test_interior_gap_between_closed_bars_is_filled(self) -> None:
+        """Interior gap between closed bars is filled.
+
+        Given a hole between two closed bars, when the database has it, then the bars
+        are folded in chronological order.
+        """
+        service, _ = _gap_service([_row(open_at=_minute(2)), _row(open_at=_minute(3))])
+        _seed(service, [0, 1, 4, 5], current=None)
+
+        await service._heal_gaps_once()
+
+        assert _held(service) == [0, 1, 2, 3, 4, 5]
+
+    @pytest.mark.asyncio
+    async def test_live_bars_win_and_the_in_flight_minute_is_left_alone(self) -> None:
+        """Live bars win and the in flight minute is left alone.
+
+        Given database rows that overlap held bars and the in-flight minute, when
+        merged, then only the missing minutes are added.
+        """
+        service, _ = _gap_service([])
+        _seed(service, [0, 3], current=5)
+        cached = service._candles[_KEY]
+        live_close = cached[0].close
+        rows = [_row(open_at=_minute(m), close=9.0) for m in (0, 1, 2, 3, 4, 5)]
+
+        added = await service._apply_gap_rows(_KEY, (_ms(0), _ms(3)), rows)
+
+        assert added == 3
+        assert _held(service) == [0, 1, 2, 3, 4]
+        assert service._candles[_KEY][0].close == live_close
+        assert service._current[_KEY].open_at_ms == _ms(5)
+
+    @pytest.mark.asyncio
+    async def test_a_gap_the_database_cannot_fill_stops_after_the_attempt_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A gap the database cannot fill stops after the attempt limit.
+
+        Given a genuine no-trade gap, when heal runs past the limit, then it stops
+        reading and keeps the gap.
+        """
+        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_MAX_ATTEMPTS", 2)
+        service, reader = _gap_service([])
+        _seed(service, [0, 5], current=None)
+
+        for _ in range(4):
+            await service._heal_gaps_once()
+
+        assert reader.await_count == 2
+        assert _held(service) == [0, 5]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_read_counts_as_an_attempt(self) -> None:
+        """A failed read counts as an attempt.
+
+        Given a database error, when heal runs, then the gap stays and the failure is
+        counted rather than raised.
+        """
+        service, _ = _gap_service([], fails=True)
+        _seed(service, [0, 5], current=None)
+
+        await service._heal_gaps_once()
+
+        assert _held(service) == [0, 5]
+        assert service._gap_attempts == {(_KEY, (_ms(0), _ms(5))): 1}
+
+    @pytest.mark.asyncio
+    async def test_one_pass_reads_at_most_the_gap_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One pass reads at most the gap budget.
+
+        Given more gaps than the per-pass budget, when one pass runs, then only the
+        budget is read.
+        """
+        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_MAX_GAPS_PER_PASS", 2)
+        service, reader = _gap_service([])
+        _seed(service, [0, 2, 4, 6, 8], current=None)
+
+        await service._heal_gaps_once()
+
+        assert reader.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_attempts_for_gaps_that_no_longer_exist_are_forgotten(self) -> None:
+        """Attempts for gaps that no longer exist are forgotten.
+
+        Given a counted gap that has since been filled by live data, when the next pass
+        looks, then its counter is dropped.
+        """
+        service, _ = _gap_service([])
+        _seed(service, [0, 1], current=None)
+        service._gap_attempts[(_KEY, (_ms(5), _ms(9)))] = 3
+
+        await service._heal_gaps_once()
+
+        assert service._gap_attempts == {}
+
+    @pytest.mark.asyncio
+    async def test_a_key_pruned_during_the_read_is_skipped(self) -> None:
+        """A key pruned during the read is skipped.
+
+        Given the instrument was pruned while its gap was being read, when the rows
+        arrive, then nothing is recreated.
+        """
+        service, _ = _gap_service([])
+
+        added = await service._apply_gap_rows(_KEY, (_ms(0), _ms(3)), [_row(open_at=_minute(1))])
+
+        assert added == 0
+        assert _KEY not in service._candles
+
+    @pytest.mark.asyncio
+    async def test_a_contiguous_series_reads_nothing(self) -> None:
+        """Given no gaps, when heal runs, then the database is not read."""
+        service, reader = _gap_service([])
+        _seed(service, [0, 1, 2], current=3)
+
+        await service._heal_gaps_once()
+
+        reader.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_in_flight_bar_not_newer_than_the_tail_adds_no_edge(self) -> None:
+        """A contiguous series reads nothing.
+
+        Given an in-flight bar equal to the tail, when gaps are listed, then it does not
+        create a gap.
+        """
+        service, reader = _gap_service([])
+        _seed(service, [0, 1], current=1)
+
+        await service._heal_gaps_once()
+
+        reader.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_empty_deque_with_an_in_flight_bar_has_no_gap(self) -> None:
+        """Given only an in-flight bar, when heal runs, then nothing is read."""
+        service, reader = _gap_service([])
+        _seed(service, [], current=4)
+
+        await service._heal_gaps_once()
+
+        reader.assert_not_awaited()
+
+    def test_merge_into_an_empty_deque_takes_every_bar(self) -> None:
+        """An empty deque with an in flight bar has no gap.
+
+        Given an empty deque and no in-flight bar, when merged, then every database bar
+        is taken in order.
+        """
+        merged, added = _merge_gap_fill(
+            [], [_snap_at(_ms(1), close=1.0), _snap_at(_ms(0), close=1.0)], None
+        )
+
+        assert added == 2
+        assert [snap.open_at_ms for snap in merged] == [_ms(0), _ms(1)]
+
+    @pytest.mark.asyncio
+    async def test_prune_loop_runs_the_heal_after_the_prune(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Given the prune loop, when it ticks, then the heal pass runs too."""
+        service, _, _ = _build_service()
+        service._running = True
+        service._prune_task = asyncio.create_task(asyncio.sleep(0))
+
+        async def _one_tick(_seconds: float) -> None:
+            """Stop the loop after the first tick."""
+            service._running = False
+
+        monkeypatch.setattr("snapper.application.services.market_cache.asyncio.sleep", _one_tick)
+        heal = AsyncMock()
+        monkeypatch.setattr(service, "_heal_gaps_once", heal)
+
+        await service._prune_loop()
+
+        heal.assert_awaited_once()
