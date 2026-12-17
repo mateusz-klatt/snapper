@@ -178,6 +178,42 @@ def test_apply_fill_quote_fee_keeps_gross_quantity() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("quote", "fee_asset", "position", "cash"),
+    [
+        ("EUR", "EUR", 1.0, 9_899.99),
+        ("USD", "USD", 1.0, 9_899.99),
+        ("GBP", "GBP", 1.0, 9_899.99),
+        ("EUR", "BTC", 0.99, 9_900.0),
+    ],
+)
+def test_kraken_projection_books_native_fees_once(
+    quote: str, fee_asset: str, position: float, cash: float
+) -> None:
+    """Keep commission in the correct leg when applying a Kraken fill twice.
+
+    Given: A venue event in the base or quote asset,
+    When: The trade projection receives the fill and its redelivery,
+    Then: The base fee reduces inventory or the quote fee reduces cash once.
+    """
+    service = TradeService()
+    instrument = f"BTC-{quote}"
+    shard = f"kraken.{instrument}.live"
+    event = _make_venue_event(
+        event_id=1,
+        shard_key=shard,
+        instrument=instrument,
+        fill_price=100.0,
+        fill_size=1.0,
+        fee=0.01,
+        fee_asset=fee_asset,
+    )
+    service.apply_venue_event(event)
+    service.apply_venue_event(event)
+    assert service.get_position(shard).position_qty == pytest.approx(position)
+    assert service.get_equity(shard) == pytest.approx(cash)
+
+
 def test_apply_fill_sell_base_fee_debits_traded_size_and_fee() -> None:
     """A SELL base fee removes both sold and fee quantities from the position.
 

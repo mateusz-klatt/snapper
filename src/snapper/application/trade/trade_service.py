@@ -29,6 +29,7 @@ from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -296,6 +297,18 @@ class TradeService:
         shard = self._get_or_create_shard(event["shard_key"])
         self._apply_event_to_shard(shard, event)
 
+    def has_seen_fill_alias(self, event: VenueEventRow) -> bool:
+        """Check the shard's fill aliases without creating or changing its state.
+
+        Args:
+            event: Fill observation whose aliases the projection would check.
+
+        Returns:
+            Whether the shard's dedupe history contains any alias of the fill.
+        """
+        shard = self._shards.get(event["shard_key"])
+        return shard is not None and not shard.seen_exec_ids.keys().isdisjoint(fill_aliases(event))
+
     def _apply_event_to_shard(self, shard: ShardState, event: VenueEventRow) -> None:
         """Dispatch one venue event onto a specific shard, enforcing id ordering.
 
@@ -539,25 +552,11 @@ class TradeService:
         let the two planes double-apply the same quantity after a
         coordinator restart.
         """
-        exec_id = event.get("exec_id")
-        trade_id = event.get("trade_id")
-        if exec_id and exec_id in shard.seen_exec_ids:
+        aliases = fill_aliases(event)
+        if not shard.seen_exec_ids.keys().isdisjoint(aliases):
             return False
-        if trade_id and trade_id in shard.seen_exec_ids:
-            return False
-        if not exec_id and not trade_id:
-            fallback = (
-                f"fallback-{event.get('client_order_id')}"
-                f"-{event.get('fill_size')}-{event.get('fill_price')}"
-            )
-            if fallback in shard.seen_exec_ids:
-                return False
-            shard.seen_exec_ids[fallback] = None
-        else:
-            if exec_id:
-                shard.seen_exec_ids[exec_id] = None
-            if trade_id:
-                shard.seen_exec_ids[trade_id] = None
+        for alias in aliases:
+            shard.seen_exec_ids[alias] = None
         while len(shard.seen_exec_ids) > 10_000:
             shard.seen_exec_ids.popitem(last=False)
         return True

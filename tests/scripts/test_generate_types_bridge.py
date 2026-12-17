@@ -329,13 +329,13 @@ class TestGenerateBridgeWireContract:
         assert len(class_names) == 20
 
     def test_writes_deterministic_output(self, tmp_path: Path) -> None:
-        """Two consecutive regenerations produce byte-identical output."""
+        """Regeneration writes the same UTF-8 bytes as the emitted content."""
         first = tmp_path / "first.ts"
         second = tmp_path / "second.ts"
         content_first = generate_bridge_wire_contract(first, tmp_path)
         content_second = generate_bridge_wire_contract(second, tmp_path)
         assert content_first == content_second
-        assert first.read_bytes() == second.read_bytes()
+        assert first.read_bytes() == second.read_bytes() == content_first.encode("utf-8")
 
     def test_header_is_canonical_and_no_per_interface_jsdoc(self, tmp_path: Path) -> None:
         """File begins with the canonical header and never opens a JSDoc block."""

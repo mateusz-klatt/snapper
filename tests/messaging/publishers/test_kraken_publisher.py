@@ -260,11 +260,11 @@ class TestKrakenMarketDataPublisher:
         Then: Both rosters are empty and the existing client is queried for evidence.
         """
         publisher = KrakenMarketDataPublisher(symbols=["BTC-USD"])
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
         client = MagicMock(spec=KrakenExchangeClient)
         client.subscription_health_snapshot.return_value = {}
         publisher._exchange_client = client
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
         client.subscription_health_snapshot.assert_called_once_with()
 
     @pytest.mark.asyncio
@@ -1558,6 +1558,47 @@ class TestSpotCompletionOverrides:
         publisher._request_candle_catchup()
 
         catchup.request.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_reconnect_refreshes_strategy_cache_once_before_normal_deadline(self) -> None:
+        """A reconnect refreshes the strategy cache before its ordinary expiry.
+
+        Given: A running catchup and an unexpired cache missing a new strategy pair.
+        When: Repeated reconnect notifications coalesce into one pending replay.
+        Then: One forced lookup learns the pair, and ordinary reads stay rate-limited.
+        """
+        publisher = _trade_built_publisher()
+        publisher.running = True
+        publisher.repository = MagicMock(spec=Repository)
+        roster = ["BTC-USD", "ETH-USD"]
+        btc_topic = "market.kraken.BTC-USD.candles.1h"
+        eth_topic = "market.kraken.ETH-USD.candles.1h"
+        read = AsyncMock(side_effect=[{btc_topic}, {btc_topic, eth_topic}])
+        with (
+            patch.object(kraken_module, "monotonic", return_value=100.0),
+            patch.object(kraken_module, "list_running_strategy_inputs", read),
+            patch.object(kraken_module.KrakenCandleCatchup, "run", new=AsyncMock()),
+        ):
+            await asyncio.gather(*await publisher._start_extra_background_tasks(roster))
+            assert publisher._catchup_strategy_priority(roster, ()) == []
+            initial = publisher._strategy_symbol_refresh_task
+            assert initial is not None
+            await initial
+            assert publisher._catchup_strategy_priority(roster, ()) == ["BTC-USD"]
+            assert publisher._strategy_symbol_refresh_task is initial
+
+            publisher._request_candle_catchup()
+            refreshed = publisher._strategy_symbol_refresh_task
+            assert refreshed is not None and refreshed is not initial
+            publisher._request_candle_catchup()
+            await refreshed
+            publisher._request_candle_catchup()
+            assert publisher._catchup_strategy_priority(roster, ()) == roster
+            assert publisher._strategy_symbol_refresh_task is refreshed
+            assert read.await_count == 2
+
+            publisher.running = False
+            assert publisher._refresh_catchup_strategy_symbols() is None
 
     def test_the_health_reports_state_queue_lag_and_producer(self) -> None:
         """The heartbeat can tell a lagging consumer from a stalled producer.

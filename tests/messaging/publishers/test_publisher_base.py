@@ -44,6 +44,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.data.repository_types import TickUpsertRow
 from snapper.data.repository_types import TradeUpsertRow
@@ -4342,6 +4343,7 @@ class TestFeedPublisherCoverage:
         mock_context_class.return_value = mock_context
         mock_exchange_client = AsyncMock()
         mock_exchange_client.start_health_loop = MagicMock()
+        mock_exchange_client.set_fast_trade_dark_recovery = MagicMock()
         mock_exchange_client_class.return_value = mock_exchange_client
         mock_repo = MagicMock()
         mock_repo.get_latest_candle_ids = AsyncMock(return_value={})
@@ -9610,6 +9612,35 @@ async def test_forward_fill_off_does_not_start_flush_loop(
 
 
 @pytest.mark.asyncio
+async def test_full_grid_starts_the_flush_loop_without_forward_fill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flush loop also runs when the full grid is active, to seal on the wall clock.
+
+    Given: higher timeframes, candle_forward_fill=False and a venue that turns the
+        full grid on when it configures its aggregator,
+    When: the publisher starts and stops,
+    Then: a flush loop task is created on start and cleared on stop.
+    """
+    pub: Any = SpotLikePublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub.settings.timeframes = ["1m", "1h"]
+    pub.settings.candle_forward_fill = False
+    pub._seed_aggregator_from_db = AsyncMock()
+
+    def configure(aggregator: CandleAggregator) -> None:
+        """Turn the full grid on for every minute."""
+        aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+
+    pub._configure_candle_grid = configure
+    await pub.start()
+    assert pub._candle_flush_loop_task is not None
+    assert pub._candle_aggregator.forward_fill is False
+    await pub.stop()
+    assert pub._candle_flush_loop_task is None
+
+
+@pytest.mark.asyncio
 async def test_candle_flush_loop_publishes_filled_bars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11784,6 +11815,31 @@ async def test_derive_repaired_synthesized_candle_rebuilds_from_complete_1m() ->
 
 
 @pytest.mark.asyncio
+async def test_derive_repaired_synthesized_candle_needs_the_full_grid_in_grid_mode() -> None:
+    """In full-grid mode a repair needs every minute, as the live close does.
+
+    Given: An aggregator in active full-grid mode and stored minutes for a 5m window.
+    When: The repair derivation runs on two of five minutes, then on all five.
+    Then: The sparse read yields nothing and the full read rebuilds the bar.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    aggregator = CandleAggregator(["5m"])
+    aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+    pub._candle_aggregator = aggregator
+    rows = [
+        _persisted_candle_row(open_at=_candle_minute(10, minute), close=10.0 + minute)
+        for minute in range(5)
+    ]
+    key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=[rows[0], rows[3]]))
+    assert await pub._derive_repaired_synthesized_candle(key) is None
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=rows))
+    candle = await pub._derive_repaired_synthesized_candle(key)
+    assert candle is not None
+    assert candle.close == 14.0
+
+
+@pytest.mark.asyncio
 async def test_derive_repaired_synthesized_candle_skips_unsafe_sources() -> None:
     """Repair derivation skips missing, incomplete, or unusable source planes.
 
@@ -12196,6 +12252,18 @@ def test_uncommitted_and_late_drop_cleanup_accepts_already_removed_repair_keys()
     assert pub._candle_write_sequence_references == {}
 
 
+def _sourced(derive: AsyncMock) -> AsyncMock:
+    """Wrap a candle-only derivation mock so it also reports no source versions."""
+
+    async def _with_sources(
+        *args: object,
+    ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
+        """Forward to the candle mock and pair its result with empty sources."""
+        return await derive(*args), frozenset()
+
+    return AsyncMock(side_effect=_with_sources)
+
+
 @pytest.mark.asyncio
 async def test_repair_candle_key_publishes_and_handles_failures() -> None:
     """A repair key publishes derived output and keeps failed keys retryable.
@@ -12207,14 +12275,14 @@ async def test_repair_candle_key_publishes_and_handles_failures() -> None:
     pub = DummyPublisher(symbols=["BTC-USD"])
     key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
     pub._publish_synthesized_candle = AsyncMock()
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        return_value=_candle_update(begin=_candle_minute(10, 0), close=22.0)
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(return_value=_candle_update(begin=_candle_minute(10, 0), close=22.0))
     )
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is True
     pub._publish_synthesized_candle.assert_awaited_once()
-    pub._derive_repaired_synthesized_candle = AsyncMock(return_value=None)
+    pub._derive_repair_with_sources = _sourced(AsyncMock(return_value=None))
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is False
-    pub._derive_repaired_synthesized_candle = AsyncMock(side_effect=RuntimeError("db"))
+    pub._derive_repair_with_sources = _sourced(AsyncMock(side_effect=RuntimeError("db")))
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is False
 
 
@@ -12284,7 +12352,7 @@ async def test_candle_repair_lock_deferrals_back_off_without_spending_attempts(
     monkeypatch.setattr(base_module.logger, "warning", warning)
     monkeypatch.setattr(base_module.logger, "error", error)
     derive = AsyncMock(side_effect=DBAPIError("SELECT", {}, _FakeTradePgError(sqlstate)))
-    pub._derive_repaired_synthesized_candle = derive
+    pub._derive_repair_with_sources = _sourced(derive)
 
     for count, delay in enumerate((2, 4, 8, 16, 30, 30), start=1):
         now = clock.return_value
@@ -12337,7 +12405,7 @@ async def test_candle_repair_loop_wakes_at_earliest_lock_deadline(
         return _candle_update(begin=repair_key.window_begin)
 
     derive = AsyncMock(side_effect=_derive)
-    pub._derive_repaired_synthesized_candle = derive
+    pub._derive_repair_with_sources = _sourced(derive)
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
     pub.running = True
     clock.return_value = 102.0
@@ -12365,8 +12433,8 @@ async def test_candle_repair_lock_deferral_ceiling_uses_existing_retry_budget(
     pending.lock_deferrals = 39
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        side_effect=DBAPIError("SELECT", {}, _FakeTradePgError("55P03"))
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(side_effect=DBAPIError("SELECT", {}, _FakeTradePgError("55P03")))
     )
 
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
@@ -12397,7 +12465,7 @@ async def test_candle_repair_nontransient_database_error_keeps_existing_retry_an
     pub, key = _publisher_with_due_candle_repair()
     pending = pub._pending_candle_repairs[key]
     exc = DBAPIError("SELECT", {}, _FakeTradePgError("57014"))
-    pub._derive_repaired_synthesized_candle = AsyncMock(side_effect=exc)
+    pub._derive_repair_with_sources = _sourced(AsyncMock(side_effect=exc))
     error = Mock()
     warning = Mock()
     monkeypatch.setattr(base_module.logger, "error", error)
@@ -12435,8 +12503,8 @@ async def test_committed_candle_repair_resets_lock_backoff(monkeypatch: pytest.M
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
     locked = DBAPIError("SELECT", {}, _FakeTradePgError("55P03"))
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        side_effect=[locked, locked, _candle_update(begin=key.window_begin), locked]
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(side_effect=[locked, locked, _candle_update(begin=key.window_begin), locked])
     )
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
 
@@ -12476,11 +12544,11 @@ async def test_historical_candle_repair_defers_a_rolled_back_commit(
     )
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        return_value=_candle_update(begin=key.window_begin)
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(return_value=_candle_update(begin=key.window_begin))
     )
     pub._ensure_instrument = AsyncMock(return_value="instrument-id")
-    persist = AsyncMock(side_effect=[DBAPIError("INSERT", {}, _FakeTradePgError("40P01")), None])
+    persist = AsyncMock(side_effect=[DBAPIError("INSERT", {}, _FakeTradePgError("40P01")), True])
     pub._persist_historical_candle_rows = persist
     publish = AsyncMock()
     pub._publish_synthesized_candle = publish
@@ -13545,7 +13613,7 @@ class TestAcquisitionAuthorship:
         """
         pub = _consumer_driven()
         window = replace(_candle_update(begin=_MARK_THROUGH), interval=300)
-        pub._derive_repaired_synthesized_candle = AsyncMock(return_value=window)
+        pub._derive_repair_with_sources = _sourced(AsyncMock(return_value=window))
         published: list[CandleUpdate] = []
 
         async def _record(candle: CandleUpdate, *_args: object) -> int:
@@ -13586,20 +13654,29 @@ class TestAcquisitionAuthorship:
         pub = _consumer_driven()
         persisted: list[list[CandleUpsertRow]] = []
 
-        async def _persist(rows: list[CandleUpsertRow]) -> None:
+        async def _persist(
+            rows: list[CandleUpsertRow], *, sources: frozenset[RepairSourceVersion] | None = None
+        ) -> bool:
             """Record the committed rows.
 
             Args:
                 rows: Rows committed by the historical path.
+                sources: Source versions the commit rechecks.
+
+            Returns:
+                That the sources were unchanged.
             """
             persisted.append(rows)
+            return True
 
         pub._persist_historical_candle_rows = _persist
         window = replace(
             _candle_update(begin=_MARK_THROUGH), interval=300, acquired_at=_MARK_PRODUCED
         )
 
-        assert await pub._commit_historical_candle_repair(window, ExchangeEnum.KRAKEN, "5m")
+        assert await pub._commit_historical_candle_repair(
+            window, ExchangeEnum.KRAKEN, "5m", frozenset()
+        )
 
         assert persisted[0][0]["timestamp"] == _MARK_PRODUCED
 
@@ -14060,3 +14137,169 @@ class TestEqualAuthors:
             assert [value.replace(tzinfo=UTC) for value in closed] == [author]
         finally:
             await repo.engine.dispose()
+
+
+def _protecting_publisher(
+    monkeypatch: pytest.MonkeyPatch, protected: frozenset[str]
+) -> DummyPublisher:
+    """Build a publisher whose full repair queue protects the given symbols."""
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 2)
+    monkeypatch.setattr(pub, "_candle_repair_key_protected", lambda key: key.symbol in protected)
+    return pub
+
+
+def _seed_repair(pub: DummyPublisher, symbol: str, minute: int) -> _CandleRepairKey:
+    """Queue one seeded-incomplete 5m repair and return its key."""
+    key = _CandleRepairKey(symbol, "5m", _candle_minute(10, minute))
+    pub._schedule_seeded_incomplete_candle_repair_key(key, frozenset({key.window_begin}))
+    return key
+
+
+def test_full_repair_queue_evicts_the_oldest_unprotected_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A break that voids windows for every symbol must not evict a strategy window.
+
+    Given: A full queue whose oldest key is protected and whose next is not.
+    When: A new unprotected repair arrives.
+    Then: The unprotected key is dropped and the protected one stays.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR"}))
+    strategy = _seed_repair(pub, "BTC-EUR", 0)
+    other = _seed_repair(pub, "FWOG-EUR", 5)
+    newer = _seed_repair(pub, "PEPE-EUR", 10)
+    assert list(pub._pending_candle_repairs) == [strategy, newer]
+    assert other not in pub._pending_candle_repairs
+
+
+def test_full_protected_queue_refuses_an_unprotected_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only protected keys queued: an unprotected one is refused, a protected one evicts.
+
+    Given: A full queue holding only protected keys.
+    When: An unprotected repair arrives, then a protected one.
+    Then: The unprotected key is refused, and the protected key replaces the oldest.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    second = _seed_repair(pub, "ETH-EUR", 5)
+    _seed_repair(pub, "FWOG-EUR", 10)
+    assert list(pub._pending_candle_repairs) == [first, second]
+    third = _seed_repair(pub, "BTC-EUR", 15)
+    assert list(pub._pending_candle_repairs) == [second, third]
+
+
+def test_full_repair_queue_protects_strategy_keys_for_sequenced_repairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The late-drop repair path makes room the same way.
+
+    Given: A full queue with a protected key ahead of an unprotected one.
+    When: A sequenced repair for another unprotected symbol is scheduled.
+    Then: Only the unprotected key is dropped.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR"}))
+    strategy = _seed_repair(pub, "BTC-EUR", 0)
+    other = _seed_repair(pub, "FWOG-EUR", 5)
+    sequenced = _CandleRepairKey("PEPE-EUR", "5m", _candle_minute(10, 10))
+    pub._schedule_candle_repair_key(
+        sequenced, 1, _LateCandleDropKey("PEPE-EUR", _candle_minute(10, 10))
+    )
+    assert list(pub._pending_candle_repairs) == [strategy, sequenced]
+    assert other not in pub._pending_candle_repairs
+
+
+def test_base_publisher_protects_no_repair_key() -> None:
+    """Without venue knowledge of strategy symbols nothing is protected.
+
+    Given: The base publisher.
+    When: A repair key's protection is read.
+    Then: It is not protected.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
+    assert pub._candle_repair_key_protected(key) is False
+
+
+def test_refused_voided_window_is_skipped_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A voided window the full queue refuses must not break the rest of the handover.
+
+    Given: A full queue of protected keys.
+    When: A break hands over an unprotected voided window and then a protected one.
+    Then: The unprotected window is dropped from the voided set and the protected one queues.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    _seed_repair(pub, "ETH-EUR", 5)
+    thin = _CandleRepairKey("FWOG-EUR", "5m", _candle_minute(10, 10))
+    strategy = _CandleRepairKey("BTC-EUR", "5m", _candle_minute(10, 15))
+    pub._schedule_voided_candle_recoveries([thin, strategy])
+    assert thin not in pub._pending_candle_repairs
+    assert thin not in pub._voided_candle_windows
+    assert strategy in pub._pending_candle_repairs
+    assert first not in pub._pending_candle_repairs
+
+
+def test_full_queue_finds_the_oldest_unprotected_key_behind_protected_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The victim index skips any run of protected keys without walking the queue.
+
+    Given: A full queue whose only unprotected key sits behind two protected ones.
+    When: A protected repair arrives.
+    Then: The unprotected key is evicted and every protected key stays.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 3)
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    second = _seed_repair(pub, "ETH-EUR", 5)
+    thin = _seed_repair(pub, "FWOG-EUR", 10)
+    newer = _seed_repair(pub, "BTC-EUR", 15)
+    assert list(pub._pending_candle_repairs) == [first, second, newer]
+    assert thin not in pub._unprotected_candle_repairs
+
+
+def test_reclassification_keeps_queue_order_of_still_unprotected_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reclassifying drops newly protected keys and keeps the rest in queue order.
+
+    Given: Three unprotected queued keys.
+    When: The middle symbol becomes protected and the queue is reclassified.
+    Then: Only the outer two stay in the unprotected index, oldest first.
+    """
+    protected: set[str] = set()
+    pub = _protecting_publisher(monkeypatch, frozenset())
+    monkeypatch.setattr(pub, "_candle_repair_key_protected", lambda key: key.symbol in protected)
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 10)
+    first = _seed_repair(pub, "AAA-EUR", 0)
+    _seed_repair(pub, "BBB-EUR", 5)
+    last = _seed_repair(pub, "CCC-EUR", 10)
+    protected.add("BBB-EUR")
+    pub._reclassify_candle_repair_protection()
+    assert list(pub._unprotected_candle_repairs) == [first, last]
+
+
+def test_full_protected_queue_refuses_an_unprotected_sequenced_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The late-drop repair path refuses an unprotected key the same way.
+
+    Given: A full queue of protected keys.
+    When: A sequenced repair for an unprotected symbol is scheduled.
+    Then: It is refused without error, the queue is unchanged and it is not linked.
+    """
+    pub = _protecting_publisher(monkeypatch, frozenset({"BTC-EUR", "ETH-EUR"}))
+    first = _seed_repair(pub, "BTC-EUR", 0)
+    second = _seed_repair(pub, "ETH-EUR", 5)
+    sequenced = _CandleRepairKey("PEPE-EUR", "5m", _candle_minute(10, 10))
+    pub._schedule_candle_repair_key(
+        sequenced, 1, _LateCandleDropKey("PEPE-EUR", _candle_minute(10, 10))
+    )
+    assert list(pub._pending_candle_repairs) == [first, second]
+    assert sequenced not in pub._unprotected_candle_repairs
+    assert sequenced not in pub._repair_drop_key_by_repair_key

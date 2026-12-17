@@ -56,8 +56,8 @@ derived key at the next restart — see the rotation runbook in
 The `Default` column reflects the Pydantic defaults on
 `BootstrapSettingsLoader` (`src/snapper/config/bootstrap.py`) for
 the server / encryption / ZMQ / coordinator / trade-safety rows. The
-observability rows further down (`SYSTEM_METRICS_*`, `RETENTION_*`,
-`DB_METRICS_*`, `DB_POOL_*`, `TRADE_INTEGRITY_*`,
+observability rows further down (`SYSTEM_METRICS_*`, `RETENTION_*`
+except `RETENTION_WALLET_OBSERVATIONS_ENABLED`, `DB_METRICS_*`, `DB_POOL_*`, `TRADE_INTEGRITY_*`,
 `SNAPPER_*_PROBE`), `SNAPPER_LOG_FILE`, and the notify-sidecar
 `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` row are NOT loaded
 through that class.
@@ -72,6 +72,11 @@ are read in two places:
 `application/retention/service.py` (`RETENTION_DRY_RUN`), with
 fallback resolvers defined in `application/retention/policies.py`.
 The defaults shown for those rows reflect the per-module fallbacks.
+`RETENTION_WALLET_OBSERVATIONS_ENABLED` is the exception: the retention service
+reads it through `BootstrapSettingsLoader` once per tick, so it applies from the
+environment or, when the environment does not set it, from `.env`. For that
+decision only, the same snapshot also reads `RETENTION_DRY_RUN` and
+`RETENTION_DISABLED` as vetoes.
 
 The repo-root `.env.example` intentionally ships with Docker-friendly
 overrides for two server values: `SERVER_HOST=0.0.0.0` (so the dev
@@ -98,6 +103,9 @@ either value.
 | `ZMQ_BROKER_EMBEDDED` | `true` | When `false`, this node's launcher excludes the `zmq_broker` CORE process (a dedicated `snapper-broker` container owns the bus); the dashboard shows the broker as remotely managed. |
 | `STRATEGIES_EMBEDDED` | `true` | When `false`, this node's launcher excludes role-STRATEGY processes and refuses manual local starts (a dedicated `snapper-strategies` container owns them). |
 | `STRATEGY_EXTRA_PACKAGES` | empty | Comma-separated extra top-level packages process discovery imports (fail-soft) so out-of-tree strategies (e.g. a mounted proprietary tree on `PYTHONPATH`) register their processes. |
+| `STRATEGIES_LIVENESS_FILE` | `/run/snapper/strategies-liveness.json` | Atomic JSON heartbeat file updated on every `strategies-engine` summary tick and checked by the `snapper-strategies` Docker healthcheck (status visibility only; the healthcheck does not auto-restart or page on its own). |
+| `STRATEGIES_LIVENESS_MAX_AGE_SECONDS` | `60` | Maximum allowed age (seconds, floor `30`) of the `strategies-engine` liveness tick before the container healthcheck exits `1`. |
+| `STRATEGY_STALL_TIMEOUT_SECONDS` | `300` | Maximum silence (seconds, floor `60`, `0` disables) on a live market-subscribed strategy's ZMQ subscriber loop before it closes and reconnects an empty subscriber socket in place and before the healthcheck flags live-strategy silence. |
 
 Bind endpoints exist because ZMQ `bind()` requires a local interface
 while cross-container clients connect through the Docker service name.
@@ -140,6 +148,40 @@ concurrent workers do not race on the registry setting rows.
 | `SNAPPER_COORDINATOR_INSTANCE_COUNT` | `1` | Total number of instances in the cluster |
 | `SNAPPER_COORDINATOR_OUTBOX_MAX_SCAN_ROWS` | `1000` | Per-tick upper bound on outbox rows scanned by this shard; set to `unbounded`, `none`, or an empty value to disable the cap. Positive integers are accepted. |
 
+### Paper trading fees
+
+The trader reads `PAPER_FEE_BPS` to size paper orders, and the paper
+executor reads it to charge fees on fills. After changing it in `.env`,
+restart both services together. If you restart only one, the fee used
+for sizing can differ from the fee charged on fills.
+
+The default is 80 basis points (0.80%) per side. Set it to `0` for
+fee-free fills. The rate must be finite and non-negative. Changing it
+leaves earlier trades and live orders unchanged.
+
+The simulator charges the same rate on market and limit orders because
+it cannot tell whether a limit order rested on the book. Each fill costs
+`filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
+currency. For example, buying and selling the same amount of BTC for
+1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
+net P&L both fall by 16 EUR.
+
+Derivative fees follow the same paper cash model as order sizing and
+portfolio accounting. Paper trading values both linear and inverse
+contracts at quantity times price, with a multiplier of one. It does
+not use the venue's contract notional or simulate margin or settlement.
+
+Snapper looks up the quote currency by native symbol, then by registered
+alias. This works for tickers such as `AAPL` and contracts such as
+`MNQH7-CME`, where `CME` names the venue. A shared alias such as `EURPLN`
+can supply the quote when the matching venues agree. If the catalog is
+unavailable or has no quote, Snapper accepts a recognized currency in the
+second half of a simple pair such as `EUR-PLN` or `BTC/USD`. If quotes
+conflict or the currency remains unknown, the order fills without a fee.
+The paper client logs one warning per symbol and retries on later fills.
+It also warns on the first failed lookup of each catalog outage. Further
+failures log at debug level until a lookup succeeds.
+
 ### Trade Runtime Safety
 
 These bootstrap variables gate stale trade dispatch and live multi-leg
@@ -167,9 +209,10 @@ underlying snapshots and the retention window math.
 | `SYSTEM_METRICS_DISK_FREE_WARN_BYTES` | `21474836480` | Free-byte warning threshold for the sampled data partition |
 | `SYSTEM_METRICS_DISK_FREE_CRIT_BYTES` | `10737418240` | Free-byte critical threshold for the sampled data partition |
 | `SYSTEM_METRICS_DISK_MOUNT_PATH` | `/` | Mount path sampled for disk-pressure REST metrics and host/disk heartbeats |
-| `RETENTION_INTERVAL_SECONDS` | `3600` | Cadence for the retention archive+purge tick |
+| `RETENTION_INTERVAL_SECONDS` | `3600` | Cadence for the retention archive and purge tick, including wallet observation cleanup |
 | `RETENTION_DISABLED` | `false` | Disable the retention loop entirely (still allow on-demand archive via CLI) |
-| `RETENTION_DRY_RUN` | `false` | Compute the window and still export CSV archives, but skip the purge (deletion) step |
+| `RETENTION_DRY_RUN` | `false` | Export CSV archives and skip all retention deletions, including wallet observation cleanup |
+| `RETENTION_WALLET_OBSERVATIONS_ENABLED` | unset (off) | Opt in to the live wallet observation cleanup; only `true` (any case) enables it |
 | `RETENTION_OUTPUT_DIR` | `data` | Base directory for archive CSV writes (matches the CLI `--output-dir` default) |
 | `DB_METRICS_INTERVAL_SECONDS` | `60` | Cadence for the per-table SCD2 row-count sampler |
 | `DB_METRICS_DISABLED` | `false` | Disable the DB stats sampler |
@@ -268,6 +311,9 @@ Envelope shapes by `credential_type`:
 - `rsa_pem` — `{"api_key": "...", "private_key_pem": "..."}` (Walutomat)
 - `oauth` — `{"client_id": "...", "client_secret": "...", "refresh_token": "..."}`
 - `paper` — `{"initial_balance": "10000.0"}` (paper wallets)
+
+For live `kraken` credentials, follow the
+[Kraken Spot API key permissions](#kraken-spot-api-key-permissions) below.
 
 #### Seed profile format version 2
 
@@ -588,10 +634,20 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
+| `live_wallet_loss_limit_eur` | `50` | Cumulative EUR loss since sealing that triggers the [automatic live halt](operations.md#automatic-live-loss-halt). Accepts finite decimal strings greater than zero and at most 50. |
+| `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). Accepts the strings `"true"` and `"false"`. |
 | `live_wallet_settlement_delay_seconds` | `60` | Seconds after Kraken's report of a finished order before an account snapshot can confirm it. Accepts 30 to 3600. |
 
+Migration 0084 and the dev seed install `live_wallet_loss_limit_eur` in
+the database. There is no environment override. A missing, invalid or
+unreadable value falls back to **50 EUR**, even if a lower limit was intended.
+An active human administrator with `configure:system` uses the audited
+`POST /api/settings/live_wallet_loss_limit_eur/set` endpoint with the usual
+`setting_update` envelope and a string value. Generic writes and removal
+are refused. A change affects the current budget and preserves its anchor.
+
 The executor interlock (`src/snapper/messaging/executors/base.py`) reads
-this setting fresh from the database on every non-paper submit — never
+`live_trading_mode` fresh from the database on every non-paper submit — never
 the ZMQ-refreshed cache, so a lost `system.settings` broadcast can never
 leave a stale kill switch — under a hard 2 s read timeout so a wedged
 database cannot starve the serialized per-wallet handler. Paper venues
@@ -655,10 +711,12 @@ A reservation moves in these steps:
     or expired with an explicit executed quantity. A missing quantity is never
     read as zero.
 2. The first complete account snapshot requested at least
-    `live_wallet_settlement_delay_seconds` after that report reduces it to the
-    executed quantity. An order that executed nothing closes here.
-3. The executed quantity keeps counting on top of the positions until two
-    consecutive snapshots, both requested after that delay, agree. They agree
+    `live_wallet_settlement_delay_seconds` after that report reduces the
+    exposure charge for a filled order to the executed quantity, provided
+    durable fills account for Kraken's report.
+3. The reservation closes when two consecutive complete snapshots, both
+    requested after that delay, agree and the durable fills account for the
+    report. This also applies when Kraken reports zero executed. They agree
     when they show the same quantity of what the order trades: the asset
     balance for a cash order, or the long and short sizes of the pair for a
     margin order. Deposits of other assets, fees and later closes do not
@@ -669,6 +727,61 @@ A reservation moves in these steps:
 
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
 pair still have to be complete and agree.
+
+The retention scheduler deletes wallet observations older than 30 days in
+batches. It keeps each wallet's two newest attempts, its newest identified
+account observation, and its newest observation per account while it has a
+reservation without a closed fact. Reservation records and facts remain in the
+ledger.
+
+An ordinary operator release needs two consecutive agreeing reads. For each
+wallet, cleanup keeps the first observation taken strictly after its earliest
+such release and every later ID, including failed attempts. This preserves
+the order the reader checks even if the clock moves backwards. These rows
+have no expiry, even after confirmation. A release marked
+`account_unreachable` needs no confirming reads and starts no retention period.
+
+The scheduler logs each wallet purge count and records it, with any
+error, in its run summary; a failure keeps the count of the batches that had
+already committed.
+
+The cleanup is opt-in and off by default. It runs only when
+`RETENTION_WALLET_OBSERVATIONS_ENABLED` is `true`, ignoring case and surrounding
+whitespace. Ordinary dotenv quoting is decoded first, so
+`RETENTION_WALLET_OBSERVATIONS_ENABLED="true"` in `.env` enables it and a quoted
+`"false"` does not. An absent value, any other value such as `1`, `yes` or `on`,
+and a `.env` line that python-dotenv cannot parse, such as
+`RETENTION_WALLET_OBSERVATIONS_ENABLED="true",`, all leave it off.
+
+A truthy `RETENTION_DRY_RUN` or `RETENTION_DISABLED` (`1`, `true` or `yes`)
+vetoes the cleanup. Each tick reads the opt-in and both vetoes together from
+one settings snapshot, before any archive work, and keeps that decision for the
+whole tick. The environment wins over `.env` for all three, and a veto set only
+in `.env` still stops the cleanup. The archive policies and the scheduler keep
+reading `RETENTION_DRY_RUN` and `RETENTION_DISABLED` from the environment only.
+
+To enable it in the production compose deployment, add
+`RETENTION_WALLET_OBSERVATIONS_ENABLED=true` to the host's `.env`, which the
+`snapper` service loads through `env_file`, or to that service's `environment`
+block, and recreate only that service with `make restart-backend`
+(`docker compose up -d --no-deps --force-recreate snapper`).
+
+The next tick, including the eager tick at startup, starts deleting. Remove the
+line and recreate the service again to turn the cleanup off. The shipped compose
+files and `.env.example` leave the value unset.
+
+On PostgreSQL each batch runs under `READ COMMITTED`. A single statement
+rechecks every protection for the selected IDs, locks the rows that pass with
+`FOR UPDATE SKIP LOCKED` in a materialized CTE, and deletes only those IDs.
+Rows that an overlapping run holds locked are left to that run, and each batch
+lookup starts after the last ID of the previous batch, so a batch that deletes
+nothing cannot be selected again in the same tick. The position carries over to
+the next tick and wraps to the start of the table when a lookup reaches its end,
+so rows that stay locked for longer than one tick's budget cannot starve the
+rows after them. Each sweep fixes its upper bound, the highest stored ID, when
+it starts, and rows stored later wait for the next sweep, so a sustained backlog
+of new eligible rows cannot keep the cursor from wrapping. A server restart
+starts again from the beginning.
 
 When a filled order has not closed 10 minutes after Kraken's report, the notify
 sidecar sends one safety-critical alert per order to every user with
@@ -683,16 +796,31 @@ ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
-An exit is an order that can only reduce a holding: a cash sell, a margin order
-with `reduce_only` against the opposite side of the same pair, or a limit buy of
-`EUR-USD`, which pays with held USD. It is admitted without the wallet total when
-the held quantity covers it, after every other working or unsettled order that
-can use up the same holding is subtracted. Cash and margin do not cover each
-other. A margin order without `reduce_only` could open the opposite side, so it
-counts in full. A market buy of `EUR-USD` has no price to measure, so it counts
-in full too. At the send boundary a cash sell or reduce-only order that is not
-covered is refused with `live_wallet_exit_not_covered`. A second exit of the same
-units can therefore be refused until the first one has settled.
+For exit coverage, Snapper subtracts a sibling's full sent quantity from the
+held quantity until its reservation closes. Claims apply to the same side
+across pairs of the same base asset. Partial fills, a terminal report and
+cumulative execution reports leave the claim in place, even after the exposure
+charge has settled. Orders placed outside Snapper count by their working
+remainder.
+
+Wallet reconciliation compares Kraken's reported execution with durable fill
+events. Only fills with an execution or trade ID account for the reported
+quantity. A redelivery counts once. Totals are compared on the instrument's
+quantity step when available. A contradictory cumulative or fill holds the
+whole claim and triggers an immediate safety-critical ERROR page on the next
+scan under a latched halt. Wallet owners and users with `reset:live_halt`
+receive the page.
+
+Cash and margin do not cover each other. A margin order without
+`reduce_only` could open the opposite side, so it counts in full. A market buy
+of `EUR-USD` has no price to measure, so it counts in full too. A cash sell or
+reduce-only order that exceeds available coverage is refused with
+`live_wallet_exit_not_covered` at the send boundary. Under the live halt latch,
+an exit that fits the holding but exceeds the holding minus sibling claims
+defers as `live_halt_reduction_unproven` and can retry. The observed settlement
+wait is 60–300 seconds under normal operation. See
+[Exits waiting for settlement](operations.md#exits-waiting-for-settlement)
+for the owner manual stop path.
 
 USD cash counts toward the cap. A BTC/USD sale covered by held BTC can go
 through even when the wallet is full. If the USD received is worth more than
@@ -714,7 +842,8 @@ Two operating rules are not enforced across hosts:
 
 After a Kraken credential rotation, restart the executor. The old executor
 refuses new orders and cannot settle reservations with the old credential.
-It can still use the loaded credential to cancel orders it already placed.
+It can cancel orders with the loaded credential only while that key remains
+valid. If the old key was revoked, cancels cannot work until the restart.
 Each wallet refresh resends the credential alert while the mismatch persists.
 If Snapper cannot store an accepted order's Kraken ID, the running executor
 keeps that ID and retries the ledger write at each wallet refresh. It resends
@@ -742,7 +871,9 @@ first sees the finished order, even if its executed quantity is unusable.
 The first real release attempt that sees the report saves it even when release
 is refused. An unusable report keeps the full reservation in place, and a later
 usable report starts its own settlement delay. A dry run leaves the ledger
-untouched.
+untouched. After an operator close, the full exit claim remains until the
+last two complete snapshots were requested after the close and agree on the
+order's position.
 
 The remaining risk is a stale answer from Kraken. If it served the same
 outdated position in two snapshots, both requested after the settlement delay,
@@ -752,20 +883,56 @@ limited to one order's per-order cap. It grows with every stale pair.
 
 Migration 0082 refuses a schema downgrade while any of its three ledger tables has rows.
 
-The standalone `scripts/test_live_orders.py` probe requires
-`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, and a
-proven EUR notional bound for each submit. It rejects orders whose
-instrument or price evidence cannot support the shared valuation.
-Kraken spot probes use the same wallet reservation and require a unique
-configured Kraken credential.
-Walutomat verifies both signed form operands before sending. Kraken
-spot verifies CCXT volume and limit-price formatting before AddOrder.
+The standalone `scripts/test_live_orders.py` scenarios create fresh client
+order IDs without durable CREATE admission. The probe refuses these live
+orders even with `--allow-live-orders` and `live_trading_mode=enabled`.
+A mode read, an EUR notional bound and valid credentials cannot substitute
+for the original command and its [order-resolution guard](operations.md#order-resolution-guard).
+Kraken verifies both records again when claiming the send under the wallet
+fence. The direct Walutomat and Futures probe paths also refuse live orders.
+
+The halt and loss checks still apply to admitted Kraken spot orders. When
+a stop commits while a probe is on the wire, cancellation is best effort
+and a marketable order can still fill. Walutomat and Kraken Futures lack
+a transactional halt check at send time. Live submissions return
+`live_halt_unfenced_venue` even with the latch released. Cancels and paper
+trading are unaffected.
+
+With open positions, use the [live halt](operations.md#wallet-wide-live-halt)
+first. Leave the mode enabled for proven reductions until the wallet is flat.
+Setting `live_trading_mode=halted` blocks every live submit, including sells.
 
 The one-shot round trip reads this same row. It claims a buy only while the
 mode is `enabled`. If the mode changes, or a halt is recorded for that
 wallet and strategy, the journal finishes as `incident` and any working
 venue order is left in place for the operator. See
 [One-shot round trip](strategies.md#one-shot-round-trip).
+
+#### Kraken Spot API key permissions
+
+When creating or rotating a live `kraken` wallet credential, use the
+permissions below for the wallet cap, execution and reconciliation paths you
+run. **Keep the Funds permissions – Withdraw setting off.** Keep Funds
+permissions – Deposit, Earn, Data – Export data and every other permission
+not listed below off as well; Snapper needs none of them.
+
+| Private endpoint | Snapper use | Kraken API key permission | Official reference |
+| --- | --- | --- | --- |
+| `POST /0/private/GetApiKeyInfo` | Identify the account behind the key | None | [Get API Key Info](https://docs.kraken.com/api-reference/account-data/get-api-key-info) |
+| `POST /0/private/OpenOrders` | Inspect working orders for exposure, reconciliation and recovery | Orders and trades – Query open orders & trades | [Get Open Orders](https://docs.kraken.com/api-reference/account-data/get-open-orders) |
+| `POST /0/private/ClosedOrders` | Look up terminal orders for settlement and recovery | Orders and trades – Query closed orders & trades | [Get Closed Orders](https://docs.kraken.com/api-reference/account-data/get-closed-orders) |
+| `POST /0/private/QueryOrders` | Look up a known venue order ID and its associated trades | Orders and trades – Query open orders & trades or Query closed orders & trades, depending on order status | [Query Orders Info](https://docs.kraken.com/api-reference/account-data/query-orders-info) |
+| `POST /0/private/Balance` | Read total spot holdings for wallet exposure | Funds permissions – Query | [Get Account Balance](https://docs.kraken.com/api-reference/account-data/get-account-balance) |
+| `POST /0/private/BalanceEx` | Read balances through CCXT | Funds permissions – Query | [Get Extended Balance](https://docs.kraken.com/api-reference/account-data/get-extended-balance) |
+| `POST /0/private/OpenPositions` | Read open margin positions for exposure and reconciliation | Orders and trades – Query open orders & trades | [Get Open Positions](https://docs.kraken.com/api-reference/account-data/get-open-positions) |
+| `POST /0/private/AddOrder` | Submit an order | Orders and trades – Create & modify orders | [Add Order](https://docs.kraken.com/api-reference/trading/add-order) |
+| `POST /0/private/CancelOrder` | Cancel an order | Orders and trades – Create & modify orders or Cancel & close orders | [Cancel Order](https://docs.kraken.com/api-reference/trading/cancel-order) |
+| `POST /0/private/GetWebSocketsToken` | Authenticate the private execution feed and, when enabled, the realtime Kraken Equities feed | WebSocket interface – On | [Get Websockets Token](https://docs.kraken.com/api-reference/trading/get-websockets-token) |
+| `POST /0/private/TradeBalance` | Read margin account totals | Orders and trades – Query open orders & trades | [Get Trade Balance](https://docs.kraken.com/api-reference/account-data/get-trade-balance) |
+| `POST /0/private/Ledgers` | Read account ledger history | Data – Query ledger entries | [Get Ledgers Info](https://docs.kraken.com/api-reference/account-data/get-ledgers-info) |
+| `POST /0/private/QueryTrades` | Resolve trade IDs when verifying one-shot fees | Orders and trades – Query closed orders & trades | [Query Trades Info](https://docs.kraken.com/api-reference/account-data/query-trades-info) |
+| `POST /0/private/QueryLedgers` | Verify exact ledger entries for one-shot fees | Data – Query ledger entries | [Query Ledgers](https://docs.kraken.com/api-reference/account-data/query-ledgers) |
+| WebSocket v2 `executions` | Subscribe to order status and fills | WebSocket interface – On for the authentication token. Snapper also needs Query open orders & trades for the REST calls above. | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
 
 ### Market Persist Policy
 
@@ -826,9 +993,15 @@ The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
-automatic recovery. A response is committed in chunks of at most 100 minutes,
-newest first, so an attempt that runs out of its five seconds or defers to the
-live writer leaves the oldest minutes, not the newest, for a later pass.
+automatic recovery. For a running strategy symbol, the worker corrects false
+zeros before filling gaps among the 60 source minutes of an hour interrupted
+by a feed break. Only closed minutes are eligible. An interrupted hour with
+changes takes priority until it is announced or 15 minutes have elapsed since
+its close. If that hour needs no changes, an interrupted open hour can take
+priority while the closed hour awaits publication. An attempt that writes
+priority minutes leaves other gaps for later passes. Otherwise
+work runs newest first in chunks of at most 100 minutes, still subject to the
+five-second limit and live writer availability.
 
 The fair slot of each regular pass cannot cover a large wildcard roster: 1,500
 nonpriority instruments need at least 1,500 passes, far beyond the 120-minute
@@ -871,7 +1044,9 @@ introduced. The live builder resets its observation boundary on connection
 breaks and keeps refusing unproven leading minutes, including a late first event
 received after its minute elapsed.
 
-Recovered history is not published as fresh live strategy input. A symbol's
+Historical repairs normally stay off the live bus. When a feed break prevented
+live publication, the repair worker announces the stored candle once if it
+closed less than one timeframe and less than 15 minutes ago. A symbol's
 catchup schedules higher-timeframe repairs only when an insertion or a zero
 correction commits; a replay that changes nothing schedules no repairs, while
 identity reservation retirement still runs. Each repair requires a complete set

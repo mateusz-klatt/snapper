@@ -8,6 +8,7 @@ signals, calculating fees, and publishing orders to ZMQ.
 import datetime as dt
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Context
@@ -15,13 +16,14 @@ from decimal import Decimal
 from decimal import localcontext
 from functools import cached_property
 from math import isfinite
-from math import ulp
+from typing import Final
 from typing import TypedDict
 from typing import Unpack
 from uuid import uuid7
 
 import zmq
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.oneshot_roundtrip import workflow
@@ -44,10 +46,20 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
+from snapper.application.trade.live_cap_exemption import commit_exemption
+from snapper.application.trade.live_cap_exemption import read_reduction_cap_exemption
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.order_resolution import GuardScope
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.config.settings import get_bootstrap_settings
+from snapper.core.engine_orders import ENGINE_BUY_ID
+from snapper.core.engine_orders import ENGINE_SELL_ID
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.numeric import covers_fill_quantity
@@ -68,6 +80,9 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_admission import guard_row_for_command
+from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.interface.websocket.schemas import ExecutionMode
@@ -141,6 +156,7 @@ class _LiveQuantity:
     serialized: float
     base_qty: Decimal | None = None
     requires_order_qty: bool = True
+    over_cap: bool = False
 
     @property
     def base_amount(self) -> Decimal:
@@ -224,19 +240,6 @@ class _OrderIdentity:
 _LIVE_DECIMAL_CONTEXT = Context(prec=650)
 """Enough precision to add and subtract any two finite Float operands exactly."""
 
-_FLOAT_NOISE_MAX_ULPS = 8
-"""Largest float-summation error of a position, in units in the last place.
-
-Every fill adds at most half a unit.
-"""
-
-_FLOAT_NOISE_MAX = Decimal("5e-11")
-"""Absolute ceiling for float noise, half of the tenth decimal.
-
-Kraken keeps spot balances to at most ten decimals, so a larger difference can
-be a real remainder however big the position is.
-"""
-
 
 def _snap_live_quantity(quantity: Decimal, lot: Decimal) -> Decimal:
     """Floor a base-asset quantity to whole lots with exact decimal arithmetic."""
@@ -250,10 +253,14 @@ def _split_live_delta(exact_position: Decimal, delta: Decimal) -> tuple[Decimal,
     return closing, abs(delta) - closing
 
 
+_OVER_STRATEGY_CAP: Final = "quantity exceeds live strategy cap"
+"""Refusal of a quantity above ``max_order_base_qty``."""
+
+
 def _live_limit_excess(qty: Decimal, cap: Decimal, order_qty: Decimal | None) -> str | None:
     """Return the refusal for a quantity above its applicable live limits."""
     if qty > cap:
-        return "quantity exceeds live strategy cap"
+        return _OVER_STRATEGY_CAP
     if order_qty is not None and qty > order_qty:
         return "quantity exceeds live strategy order_base_qty"
     return None
@@ -302,6 +309,22 @@ class InstrumentSpecMissingError(RuntimeError):
 
     Futures cash and equity require a verified linear contract multiplier.
     """
+
+
+class _CommandInsertOptions(TypedDict, total=False):
+    """Optional keyword arguments of ``insert_trade_command`` used by strategy emits."""
+
+    wallet_admission: Callable[[AsyncSession], Awaitable[None]]
+
+
+def _command_insert_options(
+    admission: Callable[[AsyncSession], Awaitable[None]] | None,
+) -> _CommandInsertOptions:
+    """Pass only the optional insert arguments that apply to this command."""
+    options: _CommandInsertOptions = {}
+    if admission is not None:
+        options["wallet_admission"] = admission
+    return options
 
 
 class TradingEngineService:
@@ -417,6 +440,7 @@ class TradingEngineService:
         self.last_sizing_refusal_reason = None
         self.booked_by_order: OrderedDict[str, Decimal] = OrderedDict()
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
+        self._order_resolution: OrderResolutionGuard | None = None
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
         self._repository = repository
         self._outbox = outbox
@@ -474,6 +498,36 @@ class TradingEngineService:
             self.clear_pending_intent(previous)
         if value is not None:
             self.track_pending_intent(value)
+
+    @property
+    def _in_flight_since(self) -> float | None:
+        """Return the start timestamp of the latest guarded order, when present.
+
+        Returns:
+            Monotonic start timestamp of the latest guarded order, or ``None``.
+        """
+        cid = self.pending_client_order_id
+        return None if cid is None else self.pending_intents[cid].since
+
+    @_in_flight_since.setter
+    def _in_flight_since(self, value: float | None) -> None:
+        """Adjust the latest guarded order's start timestamp for timeout checks.
+
+        Args:
+            value: Monotonic timestamp to assign, or ``None`` for a no-op.
+        """
+        cid = self.pending_client_order_id
+        if cid is not None and value is not None:
+            self.pending_intents[cid].since = value
+
+    @property
+    def _pending_unknown(self) -> bool:
+        """Return whether any guarded order has an unresolved UNKNOWN submit state.
+
+        Returns:
+            ``True`` if at least one pending intent is marked unknown.
+        """
+        return any(intent.unknown for intent in self.pending_intents.values())
 
     def _notify_pending_change(self, previous: str | None, value: str | None) -> None:
         """Update the coordinator's exact client-id route for a single order."""
@@ -723,8 +777,13 @@ class TradingEngineService:
         if not is_positive_finite(quantity):
             return False
         now = time.monotonic()
-        since = self._released_terminal_starts.get(client_order_id, now)
+        since = (
+            intent.since
+            if intent is not None and previous is not None
+            else self._released_terminal_starts.get(client_order_id, now)
+        )
         if now - since >= self.TERMINAL_FILL_TIMEOUT:
+            self.clear_pending_intent(client_order_id)
             return False
         if intent is None:
             self.track_pending_intent(client_order_id)
@@ -908,18 +967,53 @@ class TradingEngineService:
     async def _insert_owned_wallet_command(
         self, repository: SQLAlchemyRepository, row: TradeCommandInsertRow
     ) -> str:
-        """Insert a strategy command with its coordinator ownership and wallet admission."""
+        """Insert a strategy command with its ownership and wallet admission.
+
+        The repository's central admission commits a live order's guard row in
+        the command's transaction, or refuses the order; the guard is mirrored
+        once the insert returns, so no live command exists unguarded.
+        """
         admission = wallet_command_admission(repository, row)
-        if admission is None:
-            _, public_id = await repository.insert_trade_command(row, ownership=self._ownership)
-            return public_id
         try:
             _, public_id = await repository.insert_trade_command(
-                row, ownership=self._ownership, wallet_admission=admission
+                row, ownership=self._ownership, **_command_insert_options(admission)
             )
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
+        except OrderResolutionRefusalError as exc:
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
+        guard = self.order_resolution
+        if guard is not None and is_live_create(row):
+            guard.track(guard_row_for_command(row))
         return public_id
+
+    @property
+    def resolution_scope(self) -> GuardScope:
+        """Return the wallet, exchange and instrument this engine's guards cover.
+
+        Returns:
+            The (wallet, exchange, instrument) scope of the engine's guards.
+        """
+        return (self.wallet_public_id or "", str(self.exchange), self.instrument)
+
+    @property
+    def order_resolution(self) -> OrderResolutionGuard | None:
+        """Return the coordinator's resolution guard for a live engine, else None.
+
+        Returns:
+            The guard, or None for paper engines and engines built without one.
+        """
+        guard = getattr(self, "_order_resolution", None)
+        return guard if self.mode == ExecutionModeEnum.LIVE else None
+
+    @order_resolution.setter
+    def order_resolution(self, guard: OrderResolutionGuard | None) -> None:
+        """Attach the coordinator's resolution guard.
+
+        Args:
+            guard: The coordinator's guard, or None to detach it.
+        """
+        self._order_resolution = guard
 
     def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:
         """Return whether the engine uses linear Kraken Futures contract sizing."""
@@ -1050,10 +1144,12 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        allow_over_cap_close: bool = False,
     ) -> _LiveQuantity | None:
         """Check policy caps on base_qty and verify lossless Float serialization of venue_qty."""
         reason = self._live_refusal_reason(base_qty, policy, requires_order_qty=requires_order_qty)
-        if reason is not None:
+        over_cap = allow_over_cap_close and reason == _OVER_STRATEGY_CAP and not requires_order_qty
+        if reason is not None and not over_cap:
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, base_qty, reason)
             return None
@@ -1062,7 +1158,7 @@ class TradingEngineService:
             self.last_sizing_refusal_reason = "float-roundtrip"
             self._log_live_refusal(policy, base_qty, "quantity cannot round-trip through Float")
             return None
-        return _LiveQuantity(venue_qty, serialized, base_qty, requires_order_qty)
+        return _LiveQuantity(venue_qty, serialized, base_qty, requires_order_qty, over_cap)
 
     def _prepare_futures_contract_quantity(
         self,
@@ -1071,6 +1167,7 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        allow_over_cap_close: bool = False,
     ) -> _LiveQuantity | None:
         """Convert a base-asset quantity to whole Kraken Futures contracts in Decimal."""
         with localcontext(_LIVE_DECIMAL_CONTEXT):
@@ -1088,7 +1185,11 @@ class TradingEngineService:
                 return None
             base_qty = integral_contracts * resolved.contract_size
         return self._admit_serialized_live_quantity(
-            integral_contracts, base_qty, policy, requires_order_qty=requires_order_qty
+            integral_contracts,
+            base_qty,
+            policy,
+            requires_order_qty=requires_order_qty,
+            allow_over_cap_close=allow_over_cap_close,
         )
 
     def _prepare_live_quantity(
@@ -1097,6 +1198,7 @@ class TradingEngineService:
         policy: LiveStrategyOrderPolicy | None,
         *,
         requires_order_qty: bool = True,
+        allow_over_cap_close: bool = False,
         floor_contracts: bool = False,
     ) -> _LiveQuantity | None:
         """Snap or convert once and admit the exact quantity that will be serialized."""
@@ -1109,7 +1211,11 @@ class TradingEngineService:
             if floor_contracts:
                 quantity = _snap_live_quantity(quantity, resolved.lot * resolved.contract_size)
             return self._prepare_futures_contract_quantity(
-                quantity, resolved, policy, requires_order_qty=requires_order_qty
+                quantity,
+                resolved,
+                policy,
+                requires_order_qty=requires_order_qty,
+                allow_over_cap_close=allow_over_cap_close,
             )
         snapped = _snap_live_quantity(quantity, resolved.lot)
         if snapped <= 0:
@@ -1117,7 +1223,11 @@ class TradingEngineService:
             self._log_live_refusal(policy, quantity, "quantity rounds to zero lots")
             return None
         return self._admit_serialized_live_quantity(
-            snapped, snapped, policy, requires_order_qty=requires_order_qty
+            snapped,
+            snapped,
+            policy,
+            requires_order_qty=requires_order_qty,
+            allow_over_cap_close=allow_over_cap_close,
         )
 
     def _send_quantity(
@@ -1144,7 +1254,7 @@ class TradingEngineService:
         reason = self._live_refusal_reason(
             size.base_amount, policy, requires_order_qty=size.requires_order_qty
         )
-        if reason is not None:
+        if reason is not None and not (size.over_cap and reason == _OVER_STRATEGY_CAP):
             self.last_sizing_refusal_reason = reason
             self._log_live_refusal(policy, size.base_amount, reason)
             return None
@@ -1189,8 +1299,39 @@ class TradingEngineService:
         )
         try:
             return await workflow.refuse_oneshot_signal(self._repository, refusal)
-        except (ShardOwnershipError, RoundtripStoreError):
+        except ShardOwnershipError, RoundtripStoreError:
             return False
+
+    async def _over_cap_close_is_exempt(
+        self, side: TradeSide, size: float | Decimal | _LiveQuantity, options: _OrderOptions
+    ) -> bool:
+        """Let a pure close above the strategy cap pass only with a durable reduction proof.
+
+        Sizing cannot read the database, so it marks such a close and this
+        check decides right before the command is written.
+        """
+        if not isinstance(size, _LiveQuantity) or not size.over_cap:
+            return True
+        assert self._repository is not None, "Live sizing requires a repository"
+        try:
+            await commit_exemption(
+                self._repository,
+                LiveHaltOrder(
+                    exchange=str(self.exchange),
+                    wallet_public_id=self.wallet_public_id,
+                    side=side,
+                    quantity=size.serialized,
+                    native_instrument=self.instrument,
+                    leverage=options.get("leverage"),
+                    reduce_only=options.get("reduce_only", False),
+                ),
+                LiveSubmitRefusalError(_OVER_STRATEGY_CAP),
+            )
+        except LiveSubmitRefusalError as refusal:
+            self.last_sizing_refusal_reason = refusal.refusal_reason
+            self._log_live_refusal(options.get("policy"), size.base_amount, refusal.refusal_reason)
+            return False
+        return True
 
     async def _send_order(
         self,
@@ -1204,7 +1345,7 @@ class TradingEngineService:
         """Admit and dispatch a market order, returning no ids on refusal."""
         policy = options.get("policy")
         quantity = self._send_quantity(size, policy)
-        if quantity is None:
+        if quantity is None or not await self._over_cap_close_is_exempt(side, size, options):
             provenance = options.get("provenance")
             signal_id = provenance.signal_public_id if provenance is not None else None
             await self.refuse_claimed_oneshot_signal(
@@ -1290,20 +1431,45 @@ class TradingEngineService:
                     return None
             notional = await self._quote_oneshot_notional(side, quantity, policy, limit_price)
         except CapsViolationError as exc:
+            reason = exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation"
             await self.refuse_claimed_oneshot_signal(
                 policy,
                 provenance.signal_public_id,
-                exc.cap_type if exc.cap_type in LIVE_SUBMIT_REFUSAL_CODES else "caps-violation",
+                reason,
             )
+            if side == TradeSideEnum.SELL and reason in LIVE_HALT_RETRYABLE_CODES:
+                return None
             raise
         result = await self._admit_oneshot_order(side, quantity, price, options, notional)
         if result is None or not result.handled or result.client_order_id is None:
             return None
         if result.command_public_id is None:
             return None
+        self._track_oneshot_guard(result.client_order_id, side, quantity)
         if self._outbox is not None:
             self._outbox.notify()
         return _OrderDispatch(result.client_order_id, result.command_public_id)
+
+    def _track_oneshot_guard(self, client_order_id: str, side: TradeSide, quantity: float) -> None:
+        """Mirror the guard that the one-shot journal committed with its command.
+
+        The guard row is written in the journal's transaction, so a one-shot
+        command never exists, and the outbox is never notified, without it.
+        """
+        guard = self.order_resolution
+        if guard is None:
+            return
+        guard.track(
+            {
+                "wallet_public_id": self.wallet_public_id,
+                "exchange": str(self.exchange),
+                "client_order_id": client_order_id,
+                "instrument": self.instrument,
+                "side": str(side),
+                "quantity": quantity,
+                "opened_at": dt.datetime.now(dt.UTC),
+            }
+        )
 
     async def _quote_oneshot_notional(
         self,
@@ -1442,6 +1608,8 @@ class TradingEngineService:
             source_surface="strategy",
             idempotency_key=None,
             execution_exchange=self.exchange,
+            leverage=intent.options.get("leverage"),
+            reduce_only=intent.options.get("reduce_only", False),
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
         )
@@ -1501,6 +1669,8 @@ class TradingEngineService:
 
         For flip transitions, closing_proceeds estimates the cash freed by
         closing the existing position so the opening cap reflects post-close state.
+        A paper flip pays fees on both portions. Keep the existing sizing
+        reserve as a floor even when simulated fees are disabled.
 
         Args:
             opening_qty: Unsigned quantity for the new direction.
@@ -1511,13 +1681,17 @@ class TradingEngineService:
             Capped and rounded opening quantity (unsigned).
         """
         self._sync_portfolio_multiplier()
-        fee_rate = self.cfg.fee_bps / 10000.0
+        fee_rate = self.cfg.fee_bps / 10_000.0
         exposure = self.portfolio.notional_exposure(self.instrument, current_price)
         base_cash = (
             self.portfolio.cash - exposure
             if self.position_qty < 0
             else self.portfolio.cash + closing_proceeds
         )
+        if self.exchange == ExchangeEnum.PAPER:
+            paper_rate = get_bootstrap_settings().paper_fee_rate
+            base_cash -= closing_proceeds * paper_rate
+            fee_rate = max(fee_rate, paper_rate)
         reserve = max(0.01, base_cash * 1e-3)
         cash_avail = max(base_cash - reserve, 0.0)
         effective_cash = cash_avail / (1.0 + fee_rate)
@@ -1569,6 +1743,7 @@ class TradingEngineService:
         current_price: float,
         policy: LiveStrategyOrderPolicy | None = None,
         *,
+        allow_over_cap_close: bool = False,
         max_close_base_qty: Decimal | None = None,
     ) -> PreparedStrategyOrder | None:
         """Size a strategy order and check live admission before group creation.
@@ -1577,6 +1752,7 @@ class TradingEngineService:
             desired_units: Signed target position.
             current_price: Reference price for risk sizing.
             policy: Persisted live strategy cap and identity, when applicable.
+            allow_over_cap_close: Whether to defer the strategy cap to durable proof.
             max_close_base_qty: Maximum base quantity for a live long close.
                 Paper accepts and ignores it.
 
@@ -1593,7 +1769,9 @@ class TradingEngineService:
             return None
         if self.exchange == ExchangeEnum.PAPER:
             return self._prepare_paper_order(float(desired_units), current_price)
-        return self._prepare_live_order(desired_units, current_price, policy, max_close_base_qty)
+        return self._prepare_live_order(
+            desired_units, current_price, policy, allow_over_cap_close, max_close_base_qty
+        )
 
     def _prepare_paper_order(
         self, desired_units: float, current_price: float
@@ -1756,6 +1934,7 @@ class TradingEngineService:
         desired_units: float | Decimal,
         current_price: float,
         policy: LiveStrategyOrderPolicy | None,
+        allow_over_cap_close: bool,
         max_close_base_qty: Decimal | None,
     ) -> PreparedStrategyOrder | None:
         """Combine the closing and cash-limited opening quantities before lot snapping."""
@@ -1794,6 +1973,7 @@ class TradingEngineService:
                 closing + opening,
                 policy,
                 requires_order_qty=opening > 0,
+                allow_over_cap_close=allow_over_cap_close,
                 floor_contracts=max_close_base_qty is not None,
             )
         if size is None or self._refuse_disabled_futures_submit(size.base_amount, policy):
@@ -1839,8 +2019,7 @@ class TradingEngineService:
         nearest = (projected / lot).to_integral_value() * lot
         if policy is not None and policy.registry_name == "oneshot_roundtrip":
             return nearest if projection_matches(projected, nearest) else projected
-        noise = min(Decimal(ulp(float(nearest))) * _FLOAT_NOISE_MAX_ULPS, _FLOAT_NOISE_MAX)
-        return nearest if abs(projected - nearest) <= noise else projected
+        return nearest if within_close_noise(projected, nearest) else projected
 
     async def execute_desired_units(
         self,
@@ -1865,7 +2044,9 @@ class TradingEngineService:
         signal_public_id = options.get("signal_public_id")
         if prepared is None:
             self._check_in_flight_timeout()
-            prepared = self.prepare_desired_units(desired_units, current_price, policy)
+            prepared = await prepare_configured_strategy_order(
+                self, desired_units, current_price, policy
+            )
             if prepared is None:
                 await self.refuse_claimed_oneshot_signal(
                     policy, signal_public_id, self.last_sizing_refusal_reason or "sizing"
@@ -1874,7 +2055,7 @@ class TradingEngineService:
         if not self._prepared_order_is_current(prepared, policy):
             await self.refuse_claimed_oneshot_signal(policy, signal_public_id, "stale-prepared")
             return None
-        reason = "engine-buy" if prepared.side == TradeSideEnum.BUY else "engine-sell"
+        reason = ENGINE_BUY_ID if prepared.side == TradeSideEnum.BUY else ENGINE_SELL_ID
         dispatch = await self._send_order(
             side=prepared.side,
             size=prepared.quantity,
@@ -1921,3 +2102,30 @@ class TradingEngineService:
     def _record_order_dispatch(self, dispatch: _OrderDispatch) -> None:
         """Track accepted intent only after the send succeeds."""
         self.track_pending_intent(dispatch.client_order_id)
+
+
+async def prepare_configured_strategy_order(
+    engine: TradingEngineService,
+    desired_units: float | Decimal,
+    current_price: float,
+    policy: LiveStrategyOrderPolicy | None,
+    max_close_base_qty: Decimal | None = None,
+) -> PreparedStrategyOrder | None:
+    """Reconsider a strategy cap refusal only under the current durable opt-in."""
+    prepared = engine.prepare_desired_units(
+        desired_units, current_price, policy, max_close_base_qty=max_close_base_qty
+    )
+    if (
+        prepared is None
+        and engine.last_sizing_refusal_reason == _OVER_STRATEGY_CAP
+        and engine._repository is not None
+        and await read_reduction_cap_exemption(engine._repository)
+    ):
+        return engine.prepare_desired_units(
+            desired_units,
+            current_price,
+            policy,
+            allow_over_cap_close=True,
+            max_close_base_qty=max_close_base_qty,
+        )
+    return prepared

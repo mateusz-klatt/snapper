@@ -18,6 +18,7 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSide
 from snapper.infrastructure.symbols.functions import get_available_exchanges
 from snapper.infrastructure.symbols.functions import is_tradeable
+from snapper.strategies.missing_candles import missing_candle_alert_enabled
 
 
 @dataclass
@@ -145,6 +146,7 @@ class StrategyConfig:
         self._validate_paper_inputs()
         validate_strategy_order_cap(self.exchange, self.max_order_base_qty)
         resolve_configured_order_base_qty(self.order_base_qty, self.params, self.max_order_base_qty)
+        missing_candle_alert_enabled(self.params)
 
     def _validate_output_instruments(self) -> None:
         """Validate that output instruments are tradeable on the configured exchange.

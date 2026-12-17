@@ -1319,3 +1319,232 @@ class TestFlushThrough:
 
         assert agg._last_close_author == {}
         assert agg._last_close == {}
+
+
+class TestFullGrid:
+    """In full-grid mode a window closes complete only when every minute was counted."""
+
+    @staticmethod
+    def _grid(
+        *,
+        live_from: dict[str, int] | None = None,
+        active: bool = True,
+        timeframes: list[str] | None = None,
+        forward_fill: bool = False,
+    ) -> CandleAggregator:
+        """Build an aggregator in full-grid mode.
+
+        Args:
+            live_from: First live minute per symbol; a symbol absent is live from 0.
+            active: Whether the 1m plane is stating quiet minutes.
+            timeframes: Timeframes to synthesize, 5m by default.
+            forward_fill: Whether forward-fill is on.
+
+        Returns:
+            The aggregator, with its live epoch at 0.
+        """
+        starts = live_from or {}
+        aggregator = CandleAggregator(timeframes or ["5m"], forward_fill=forward_fill)
+        aggregator.require_full_grid(
+            lambda symbol, minute: minute >= starts.get(symbol, 0), lambda: active
+        )
+        return aggregator
+
+    @staticmethod
+    def _feed(aggregator: CandleAggregator, stamps: list[datetime]) -> list[str]:
+        """Fold one ETH-EUR bar per minute start and return what closed.
+
+        Args:
+            aggregator: Aggregator under test.
+            stamps: Minute starts that have a bar, real or flat, in fold order.
+
+        Returns:
+            The labels and window starts of the closed bars.
+        """
+        closed: list[str] = []
+        for stamp in stamps:
+            for label, bar in aggregator.fold(_candle("ETH-EUR", stamp)):
+                closed.append(f"{label} {bar.interval_begin:%H:%M}")
+        return closed
+
+    @staticmethod
+    def _minutes(*minutes: int) -> list[datetime]:
+        """Return the listed minutes of 10:00, followed by 10:25 and 10:26 to close 10:20.
+
+        Args:
+            minutes: Minutes of the hour that have a bar.
+
+        Returns:
+            Minute starts in fold order.
+        """
+        return [_at(10, minute) for minute in (*minutes, 25, 26)]
+
+    def test_a_window_with_every_minute_counted_closes_complete(self) -> None:
+        """Five counted minutes make a complete 5m bar, published on the usual close.
+
+        Given: Bars for 10:20 to 10:24, a quiet one among them being a flat bar,
+        When: The next minutes arrive,
+        Then: The 5m 10:20 bar closes complete and nothing is reported for repair.
+        """
+        aggregator = self._grid()
+        assert self._feed(aggregator, self._minutes(20, 21, 22, 23, 24)) == ["5m 10:20"]
+        assert aggregator.pop_grid_voids() == []
+
+    @pytest.mark.parametrize(
+        "minutes",
+        [[21, 22, 23, 24], [20, 21, 23, 24], [20, 21, 22, 23]],
+        ids=["first", "interior", "last"],
+    )
+    def test_a_window_missing_a_minute_is_reported_not_published(self, minutes: list[int]) -> None:
+        """A missing opening, interior or last minute withholds the bar.
+
+        Given: The 10:20 window with one minute that has no bar,
+        When: Later minutes close it,
+        Then: No 5m bar is published and the window is reported for repair.
+        """
+        aggregator = self._grid()
+        closed = self._feed(aggregator, self._minutes(*minutes))
+        assert "5m 10:20" not in closed
+        assert ("ETH-EUR", "5m", _at(10, 20)) in aggregator.pop_grid_voids()
+
+    def test_a_minute_before_the_stream_was_live_is_not_counted(self) -> None:
+        """The ETH-EUR case: the minute in which the stream came back does not count.
+
+        Given: ETH-EUR live only from 10:21, with a bar in every minute 10:20 to 10:24,
+        When: The window closes,
+        Then: It is reported for repair instead of being published.
+        """
+        aggregator = self._grid(live_from={"ETH-EUR": int(_at(10, 21).timestamp())})
+        assert "5m 10:20" not in self._feed(aggregator, self._minutes(20, 21, 22, 23, 24))
+        assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]
+
+    def test_an_hour_missing_one_minute_is_reported(self) -> None:
+        """The same rule holds for the 1h bar.
+
+        Given: Every minute of the 10:00 hour except 10:37,
+        When: The hour closes,
+        Then: No 1h bar is published and the hour is reported for repair.
+        """
+        aggregator = self._grid(timeframes=["1h"])
+        stamps = [_at(10, minute) for minute in range(60) if minute != 37]
+        closed = self._feed(aggregator, [*stamps, _at(11, 0), _at(11, 1)])
+        assert closed == []
+        assert aggregator.pop_grid_voids() == [("ETH-EUR", "1h", _at(10, 0))]
+
+    def test_a_quiet_last_minute_whose_flat_comes_after_the_next_trade_still_completes(
+        self,
+    ) -> None:
+        """A liquid symbol is not voided because its last minute's flat bar arrives late.
+
+        Given: Real bars for 10:20 to 10:23, then a frame of 10:25, then the flat
+            bar of the quiet 10:24, then 10:26,
+        When: Those are folded in that order,
+        Then: The 5m 10:20 bar closes complete once 10:25 is final, as it does today.
+        """
+        aggregator = self._grid()
+        closed: list[str] = []
+        for minute in (20, 21, 22, 23, 25, 24, 26):
+            quiet = minute == 24
+            bar_in = _candle(
+                "ETH-EUR", _at(10, minute), volume=0.0 if quiet else 1.0, trades=0 if quiet else 1
+            )
+            for label, bar in aggregator.fold(bar_in):
+                closed.append(f"{label} {bar.interval_begin:%H:%M}")
+        assert closed == ["5m 10:20"]
+        assert aggregator.pop_grid_voids() == []
+
+    def test_a_seeded_window_missing_minutes_goes_to_the_seeded_repair(self) -> None:
+        """A window rebuilt from the database after a restart keeps its own repair path.
+
+        Given: A seeded 10:20 window holding 10:20 and 10:21, with ETH-EUR live from 10:23,
+        When: Live bars for 10:22 to 10:24 close it,
+        Then: It is reported as seeded-incomplete with four counted minutes (10:22 came
+            before the stream was live), not as a grid void.
+        """
+        aggregator = self._grid(live_from={"ETH-EUR": int(_at(10, 23).timestamp())})
+        for minute in (20, 21):
+            aggregator.seed_1m("5m", _candle("ETH-EUR", _at(10, minute)))
+        assert "5m 10:20" not in self._feed(aggregator, self._minutes(22, 23, 24))
+        seeded = aggregator.pop_seeded_incomplete_windows()
+        assert [(w.window_begin, w.expected_minute_count) for w in seeded] == [(_at(10, 20), 4)]
+        assert aggregator.pop_grid_voids() == []
+
+    def test_switching_minute_completion_off_restores_trust_on_open(self) -> None:
+        """While the 1m plane states no quiet minutes, a missing minute is no-trade again.
+
+        Given: The grid rule inactive and a 10:20 window without 10:22,
+        When: It closes,
+        Then: It is published as today and nothing is reported.
+        """
+        aggregator = self._grid(active=False)
+        assert self._feed(aggregator, self._minutes(20, 21, 23, 24)) == ["5m 10:20"]
+        assert aggregator.pop_grid_voids() == []
+
+    def test_the_flush_never_forward_fills_and_reports_a_partial_window(self) -> None:
+        """With forward-fill on, an empty window gets no flat bar and a partial one is reported.
+
+        Given: A full 10:15 window, a 10:20 window holding only 10:20, and nothing after,
+        When: The wall-clock flush runs at 10:35,
+        Then: Only 10:15 is published, 10:20 is reported, and 10:25 and 10:30 get no bar.
+        """
+        aggregator = self._grid(forward_fill=True)
+        for minute in (15, 16, 17, 18, 19, 20):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        closed = [
+            f"{label} {bar.interval_begin:%H:%M}" for label, bar in aggregator.flush(_at(10, 35))
+        ]
+        assert closed == ["5m 10:15"]
+        assert aggregator.pop_grid_voids() == [
+            ("ETH-EUR", "5m", _at(10, 20)),
+            ("ETH-EUR", "5m", _at(10, 30)),
+        ]
+
+    def test_an_empty_window_is_reported_only_while_the_symbol_is_recent(self) -> None:
+        """Only the window that has just ended is reported, and not after the horizon.
+
+        Given: ETH-EUR published 10:15 and then fell silent,
+        When: The flush runs as each later window ends, and once far past the horizon,
+        Then: Each newly ended empty window is reported once, and none after the horizon.
+        """
+        aggregator = self._grid(forward_fill=True)
+        for minute in range(15, 20):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        aggregator.flush(_at(10, 20))
+        aggregator.flush(_at(10, 25))
+        aggregator.flush(_at(10, 30))
+        assert aggregator.pop_grid_voids() == [
+            ("ETH-EUR", "5m", _at(10, 20)),
+            ("ETH-EUR", "5m", _at(10, 25)),
+        ]
+        aggregator.flush(_at(10, 15) + timedelta(days=30))
+        assert aggregator.pop_grid_voids() == []
+
+    def test_a_mark_seals_a_partial_window_in_grid_mode_without_forward_fill(self) -> None:
+        """A completion mark reports a window that cannot complete before the symbol trades again.
+
+        Given: A full-grid aggregator without forward-fill holding 10:20 to 10:22 for ETH-EUR,
+        When: A mark certifies every minute through 10:26, first with the grid off, then on,
+        Then: The grid-off mark seals nothing, and the grid-on mark reports 10:20 at once.
+        """
+        active = {"on": False}
+        aggregator = CandleAggregator(["5m"], live_epoch=_at(10, 0))
+        aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: active["on"])
+        for minute in (20, 21, 22):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        assert aggregator.flush_through(_at(10, 26), _at(10, 26)) == []
+        active["on"] = True
+        assert aggregator.flush_through(_at(10, 26), _at(10, 26)) == []
+        assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]
+
+    def test_a_wall_clock_flush_seals_a_partial_window_in_grid_mode(self) -> None:
+        """Completion that follows the wall clock seals grid windows like a mark does.
+
+        Given: A full-grid aggregator without forward-fill holding 10:20 to 10:22 for ETH-EUR,
+        When: The wall-clock flush runs at 10:26,
+        Then: Nothing is published and 10:20 is reported at once.
+        """
+        aggregator = self._grid()
+        for minute in (20, 21, 22):
+            aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
+        assert aggregator.flush(_at(10, 26)) == []
+        assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]

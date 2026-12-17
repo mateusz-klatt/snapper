@@ -69,11 +69,17 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
-from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.core.engine_orders import ENGINE_BUY_ID
+from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -87,6 +93,8 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import oneshot_leg_fill_events
@@ -179,17 +187,19 @@ async def admit_oneshot(
 
 
 async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: SignalRefusal) -> bool:
-    """Record a terminal journal incident when a claimed signal cannot proceed.
+    """Record a terminal incident or release a retryable sell claim on refusal.
 
     Ensures no claimed BUY or SELL vanishes silently in routing, drawdown, or
-    target-already-reached sizing guards without closing the journal.
+    target-already-reached sizing guards without updating the journal. A sell
+    refused with a code in :data:`LIVE_HALT_RETRYABLE_CODES` before its
+    deadline returns to ``buy_filled`` so the next poll retries the exit.
 
     Args:
         repository: Repository that owns the journal.
-        refusal: Claimed signal identity and short incident reason.
+        refusal: Claimed signal identity and short refusal reason.
 
     Returns:
-        True when an unclaimed active leg was transitioned to an incident.
+        True when an unclaimed active leg was updated (incident or released sell).
 
     Raises:
         ShardOwnershipError: The engine shard is not owned by this coordinator.
@@ -212,7 +222,7 @@ async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: Signa
         locked_now = utc_now()
         side = "buy" if row.phase == PHASE_BUY_SENT else "sell"
         reason = "deadline" if _deadline_passed(row, locked_now, side) else refusal.reason
-        await _commit_incident(session, row, locked_now, reason)
+        await _refuse_admitted_leg(session, row, side, reason, locked_now)
         return True
 
 
@@ -1311,14 +1321,30 @@ async def _insert_admitted_command(
     price = row.buy_limit_price if side == "buy" else None
     quantity = float(request.quantity)
     instrument_id = await instrument_public_id(session, row.instrument, row.exchange)
+    order = LiveHaltOrder(
+        exchange=row.exchange,
+        wallet_public_id=row.wallet_public_id,
+        side=side,
+        quantity=quantity,
+        instrument_public_id=instrument_id,
+        leverage=None,
+        reduce_only=False,
+    )
+    reads = repository.within(session)
     try:
-        await require_live_order_notional(
-            repository,
+        await require_live_halt_admission(reads, order)
+        await require_live_notional_or_reduction(
+            reads,
             LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
+            order,
+            session,
         )
     except LiveSubmitRefusalError as exc:
-        await _commit_incident(session, row, utc_now(), exc.refusal_reason)
-        return _HANDLED
+        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and isinstance(
+            exc.__cause__, (OSError, SQLAlchemyError)
+        ):
+            return await _recover_interrupted_halt_refusal(repository, session, request)
+        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
     if reason is not None:
@@ -1332,7 +1358,7 @@ async def _insert_admitted_command(
         "exchange": row.exchange,
         "instrument": row.instrument,
         "mode": "live",
-        "strategy_id": "engine-buy" if side == "buy" else "engine-sell",
+        "strategy_id": ENGINE_BUY_ID if side == "buy" else ENGINE_SELL_ID,
         "client_order_id": identity.client_order_id,
         "venue_client_id": identity.client_order_id,
         "side": side,
@@ -1359,9 +1385,13 @@ async def _insert_admitted_command(
         await repository._acquire_execution_fence_lock(session, row.wallet_public_id)
         async with session.begin_nested():
             await admission(session)
-    except LiveSubmitRefusalError as exc:
-        await _commit_incident(session, row, utc_now(), exc.refusal_reason)
-        return _HANDLED
+            await admit_live_create(session, command)
+    except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
+        return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
+    except IntegrityError as exc:
+        await session.rollback()
+        logger.error("One-shot round trip store failed: {}", type(exc).__name__)
+        raise RoundtripStoreError(type(exc).__name__) from exc
     session.add(TradeCommand(**command, public_id=identity.command_public_id))
     if side == "buy":
         row.buy_command_public_id = identity.command_public_id
@@ -1370,6 +1400,75 @@ async def _insert_admitted_command(
     row.updated_at = request.now
     await _commit_session(session)
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
+
+
+async def _recover_interrupted_halt_refusal(
+    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest
+) -> AdmissionResult:
+    """Release the interrupted transaction before refusing the exact signal.
+
+    A cancelled or failed database read can invalidate the connection while
+    the session still holds its transaction. The new transaction only updates
+    the journal if the original signal still owns an unclaimed leg.
+
+    Args:
+        repository: Repository that owns the journal.
+        session: Admission transaction that was interrupted.
+        request: Original routed signal and shard scope.
+
+    Returns:
+        The handled result without a command.
+    """
+    await session.rollback()
+    await refuse_oneshot_signal(
+        repository,
+        SignalRefusal(
+            strategy_name=request.strategy_name,
+            signal_public_id=request.signal_public_id,
+            wallet_public_id=request.wallet_public_id,
+            exchange=request.exchange,
+            instrument=request.instrument,
+            shard_key=request.shard_key,
+            reason=LIVE_HALT_STATE_UNAVAILABLE,
+            ownership=request.ownership,
+        ),
+    )
+    return _HANDLED
+
+
+async def _refuse_admitted_leg(
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    side: str,
+    reason: str,
+    now: datetime,
+) -> AdmissionResult:
+    """End the round trip on a refusal, or release the exit claim for another poll.
+
+    The sell only closes the proven long. An unreadable halt latch, or a
+    reduction that is not provable yet, returns the journal to ``buy_filled``,
+    so the next poll claims the exit again with fresh evidence until the exit
+    deadline. Every other refusal, and any refusal of the buy, is an incident.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked journal row.
+        side: Command side.
+        reason: Stable refusal code.
+        now: Current UTC timestamp for the journal write.
+
+    Returns:
+        The handled result after commit.
+    """
+    if side == "buy" or reason not in LIVE_HALT_RETRYABLE_CODES:
+        await _commit_incident(session, row, now, reason)
+        return _HANDLED
+    logger.warning("One-shot exit for {} waits for the next poll: {}", row.strategy_name, reason)
+    row.phase = PHASE_BUY_FILLED
+    row.sell_signal_public_id = None
+    row.updated_at = now
+    await _commit_session(session)
+    return _HANDLED
 
 
 def _admitted_leg_incident(row: OneshotRoundtripJournal, side: str, now: datetime) -> str | None:

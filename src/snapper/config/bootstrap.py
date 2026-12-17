@@ -181,6 +181,7 @@ class BootstrapSettingsLoader(BaseSettings):
         paired_execution_fill_timeout_s: Seconds an armed paired-execution
             group waits for its legs to fill before the guard treats a
             laggard as a breakage. Sets ``fill_deadline = created_at + this``.
+        paper_fee_bps: Fee in basis points on each simulated fill. Zero disables fees.
         trade_command_dispatch_ttl_s: Maximum command age before outbox
             dispatch and executor order processing refuse a stale trade
             command. ``<= 0`` disables both gates.
@@ -196,6 +197,18 @@ class BootstrapSettingsLoader(BaseSettings):
             which a position is dust, as a finite non-negative decimal.
             Default ``0.50``. A position is also dust when its lot-rounded
             absolute quantity is below the venue minimum order size.
+        retention_wallet_observations_enabled: Raw
+            ``RETENTION_WALLET_OBSERVATIONS_ENABLED``, or ``None`` when neither
+            the environment nor ``.env`` sets it.
+        retention_dry_run: Raw ``RETENTION_DRY_RUN``, read here only as a veto
+            on the wallet observation cleanup.
+        retention_disabled: Raw ``RETENTION_DISABLED``, read here only as a veto
+            on the wallet observation cleanup.
+
+    The three retention fields stay unparsed strings, so the retention
+    resolvers decide and a malformed value cannot fail the whole loader. The
+    archive policies and the scheduler still read ``RETENTION_DRY_RUN`` and
+    ``RETENTION_DISABLED`` from the environment only.
     """
 
     model_config = SettingsConfigDict(
@@ -271,6 +284,7 @@ class BootstrapSettingsLoader(BaseSettings):
         allow_inf_nan=False,
         alias="PAIRED_EXECUTION_FILL_TIMEOUT_S",
     )
+    paper_fee_bps: float = Field(default=80.0, ge=0.0, allow_inf_nan=False, alias="PAPER_FEE_BPS")
     trade_command_dispatch_ttl_s: float = Field(
         default=30.0,
         allow_inf_nan=False,
@@ -298,6 +312,11 @@ class BootstrapSettingsLoader(BaseSettings):
         allow_inf_nan=False,
         alias="AWAITING_TARGET_STALE_THRESHOLD_S",
     )
+    retention_wallet_observations_enabled: str | None = Field(
+        default=None, alias="RETENTION_WALLET_OBSERVATIONS_ENABLED"
+    )
+    retention_dry_run: str | None = Field(default=None, alias="RETENTION_DRY_RUN")
+    retention_disabled: str | None = Field(default=None, alias="RETENTION_DISABLED")
     position_dust_notional_threshold: Decimal = Field(
         default=DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD,
         alias="POSITION_DUST_NOTIONAL_THRESHOLD",
@@ -382,6 +401,15 @@ class BootstrapSettingsLoader(BaseSettings):
                 "is not implemented; provision the client with the operator CLI"
             )
         return self
+
+    @property
+    def paper_fee_rate(self) -> float:
+        """Convert the configured paper fee from basis points.
+
+        Returns:
+            Fraction of filled notional charged on each paper trade.
+        """
+        return self.paper_fee_bps / 10_000.0
 
     @property
     def requires_explicit_secrets(self) -> bool:

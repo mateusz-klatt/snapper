@@ -318,6 +318,17 @@ frame replayed after the mode later flips to `enabled` can never
 execute; if the disposition cannot complete, the entry is parked for
 the reconciliation loop to rerun.
 
+The [wallet-wide live halt](docs/operations.md#wallet-wide-live-halt) gives
+the owner one stop for every live wallet and venue. The stop commits first, then
+cancels working orders, including resting stop-loss and take-profit orders. It
+never closes a position. While latched, the live order gates admit only proven
+reductions, subject to the live mode interlock and existing caps.
+
+Kraken spot exposure increases also require a [sealed loss anchor](docs/operations.md#automatic-live-loss-halt)
+for the wallet and account. A confirmed loss of 50 EUR, or a lower admin
+limit, triggers the same halt. The executor keeps sampling while halted.
+Resetting the latch preserves the accumulated loss.
+
 Private fill streams are supervised: a dead venue execution stream is
 respawned with capped backoff, each respawn reconciles fills missed
 during the dark window before resubscribing, and executor startup
@@ -353,6 +364,9 @@ only; the launcher expands active `wallet_credentials` rows into
 the last 12 lowercase hex characters of the wallet UUID7. Each instance
 loads only its wallet credentials and filters incoming command frames by
 `wallet_public_id`.
+
+For live Kraken Spot credentials, see
+[Kraken Spot API key permissions](docs/configuration.md#kraken-spot-api-key-permissions).
 
 ## System Overview
 
@@ -450,6 +464,7 @@ snapper list-users          # List users
 snapper reset-password      # Reset password
 snapper caps-set --user USER --operator NAME --max-open-orders N
 snapper live-wallet-release --wallet WALLET --client-order-id ID --operator USER --reason TEXT
+snapper order-resolution-reset --wallet WALLET --exchange EXCHANGE --instrument INSTRUMENT --operator USER --reason TEXT
 ```
 
 ### Credentials

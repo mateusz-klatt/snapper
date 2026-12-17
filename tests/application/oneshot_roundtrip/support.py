@@ -46,6 +46,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.live_loss import seed_loss_anchor
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 QUANTITY = Decimal("0.00006")
@@ -337,6 +338,7 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
         ),
     )
     await observe_wallet_inventory(repository, Decimal(0))
+    await seed_loss_anchor(repository, WALLET)
     await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
     prefix = _buy_prefix(WALLET, EXCHANGE, (credential_id, NOW))
     proof = BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready")
@@ -523,6 +525,11 @@ async def fill_command(
 ) -> int:
     """Mark a command filled and attach one order, fill, and venue event.
 
+    The fixture wallet starts flat and trades one BTC-EUR round trip. For a
+    complete fill with the standard EUR fee, simulate a fresh private balance
+    observation independently of checkpoint updates. Keep the order guard open
+    so the SELL requires real inventory and a matching reservation.
+
     Returns:
         The venue event id.
     """
@@ -593,6 +600,10 @@ async def fill_command(
         ),
         event,
     )
+    if fill.execution_status == "filled" and fill.fee_asset == "EUR" and fill.payload_json is None:
+        quantity = Decimal(str(fill.filled))
+        inventory = quantity if fill.side == "buy" else QUANTITY - quantity
+        await observe_wallet_inventory(repository, inventory)
     await record_venue_observation(repository, command_public_id, "ready")
 
     async with repository.session() as session:

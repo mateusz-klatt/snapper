@@ -38,18 +38,24 @@ fill and flatten paths, and the exposure halt is active when a leg carries
 import asyncio
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
+from typing import Final
 from uuid import uuid7
 
 from loguru import logger
 
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
-from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
@@ -58,6 +64,8 @@ from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedExecutionPolicyEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.live_halt_store import stopped_by_live_halt
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PairedExecutionGroupRow
 from snapper.data.repository_types import PairedExecutionHaltInsertRow
@@ -118,6 +126,10 @@ _COMMAND_TERMINAL_TO_LEG_STATUS: dict[str, str] = {
 flipping a leg terminal without its fill accounting would corrupt
 exposure math. ``created`` (held rows) belongs to the broken sweep.
 """
+
+
+_UNPROVEN_FLATTEN_PATIENCE: Final[timedelta] = timedelta(minutes=20)
+"""Wait for a flatten's reduction evidence, longer than the halt's settlement window."""
 
 
 class PairedExecutionGuardScanner:
@@ -672,12 +684,16 @@ class PairedExecutionGuardScanner:
         spec + lot rounding); an unresolvable leg (no instrument id, no
         reduce-only support, missing spec, sub-lot dust, or below the venue lot
         minimum) escalates the leg AND group to ``manual_intervention`` rather
-        than emit an order that could under- or over-flatten. A resolvable leg is
+        than emit an order that could under- or over-flatten. A leg of a group
+        that the live halt stopped is escalated the same way. A resolvable leg is
         flattened with a SIGN-based reduce-only MARKET order (net long → sell,
         net short → buy) via the atomic claim-leg-and-insert DAL, keeping the leg
         bound to its ORIGINAL command. The outbox is notified on a successful
         claim. The group is moved to ``compensating`` first so the pair stays
-        halted while compensation runs.
+        halted while compensation runs. An order resolution refusal escalates
+        to manual intervention and leaves the unresolved order guarded. A
+        transient halt refusal can wait for the next scan. In either case
+        the scanner continues with the other legs and projects the pair's halt.
         """
         open_qty = leg["filled_signed_qty"] - leg["compensated_signed_qty"]
         if abs(open_qty) < _QTY_EPSILON:
@@ -686,23 +702,30 @@ class PairedExecutionGuardScanner:
             leg["instrument"], leg["exchange"], now
         )
         flatten_qty = await self._resolve_flatten_qty(leg, instrument_public_id, open_qty)
-        if flatten_qty is None:
+        if flatten_qty is None or await self._stopped_by_live_halt(group):
             await self._escalate_to_manual(group, leg, now)
             return
+        side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
+        order = LiveHaltOrder(
+            exchange=leg["exchange"],
+            wallet_public_id=leg["wallet_public_id"],
+            side=side,
+            quantity=flatten_qty,
+            instrument_public_id=instrument_public_id,
+            reduce_only=True,
+        )
         try:
-            await require_live_order_notional(
+            await require_live_halt_admission(self._repo, order)
+            await require_live_notional_or_reduction(
                 self._repo,
                 LiveOrderTerms(leg["exchange"], instrument_public_id, "market", flatten_qty, None),
+                order,
             )
         except LiveSubmitRefusalError as exc:
-            logger.error(
-                "Paired compensation refused for leg {}: {}", leg["public_id"], exc.refusal_reason
-            )
-            await self._escalate_to_manual(group, leg, now)
+            await self._refuse_flatten(group, leg, now, exc.refusal_reason)
             return
         await self._ensure_group_compensating(group, now)
         new_seq = leg["compensation_seq"] + 1
-        side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
         command = self._flatten_command_row(group, leg, side, flatten_qty, new_seq, now)
         try:
             inserted = await self._repo.claim_leg_and_insert_flatten_command(
@@ -714,14 +737,52 @@ class PairedExecutionGuardScanner:
                 leg_event=(self._tracker.session_id, self._tracker.next_sequence("guard.flatten")),
                 wallet_admission=wallet_command_admission(self._repo, command),
             )
-        except LiveSubmitRefusalError as exc:
-            logger.error(
-                "Paired compensation refused for leg {}: {}", leg["public_id"], exc.refusal_reason
-            )
-            await self._escalate_to_manual(group, leg, now)
+        except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
+            await self._refuse_flatten(group, leg, now, exc.refusal_reason)
             return
         if inserted is not None and self._outbox is not None:
             self._outbox.notify()
+
+    async def _stopped_by_live_halt(self, group: PairedExecutionGroupRow) -> bool:
+        """Return whether the live halt cancelled or refused an order of this group.
+
+        The stop promises that it never flattens anything. An exposure it left
+        behind by stopping one leg therefore waits for an operator, also after
+        the owner resets the halt. A failed read raises, so the leg is left as
+        it is and the next scan decides.
+        """
+        legs = await self._repo.get_current_paired_execution_legs(group["public_id"])
+        command_ids = [leg["command_public_id"] for leg in legs if leg["command_public_id"]]
+        async with self._repo.session() as session:
+            return await stopped_by_live_halt(session, command_ids)
+
+    async def _refuse_flatten(
+        self,
+        group: PairedExecutionGroupRow,
+        leg: PairedExecutionLegRow,
+        now: datetime,
+        reason: str,
+    ) -> None:
+        """Hand a refused flatten to an operator, unless the refusal can clear by itself.
+
+        An unreadable halt latch, or a reduction that is not provable yet,
+        leaves the leg untouched so the next scan tries again. A reduction
+        that stays unprovable for ``_UNPROVEN_FLATTEN_PATIENCE`` after the
+        group last changed goes to an operator, because its missing evidence
+        will not arrive by itself.
+        """
+        waiting = now - group["timestamp"]
+        if reason in LIVE_HALT_RETRYABLE_CODES and not (
+            reason == LIVE_HALT_REDUCTION_UNPROVEN and waiting > _UNPROVEN_FLATTEN_PATIENCE
+        ):
+            logger.warning(
+                "Paired compensation for leg {} waits for the next scan: {}",
+                leg["public_id"],
+                reason,
+            )
+            return
+        logger.error("Paired compensation refused for leg {}: {}", leg["public_id"], reason)
+        await self._escalate_to_manual(group, leg, now)
 
     async def _resolve_flatten_qty(
         self,

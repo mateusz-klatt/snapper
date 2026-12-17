@@ -3,8 +3,10 @@
 import asyncio
 import contextlib
 import math
+from collections import deque
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -90,6 +92,11 @@ class CatchupCallbacks:
     )
     correct_zero: Callable[[list[CandleUpsertRow]], Awaitable[list[CandleUpsertRow]]] | None = None
     strategy_priority: Callable[[list[str], tuple[str, ...]], list[str]] | None = None
+    refresh_strategy: Callable[[], asyncio.Task[None] | None] | None = None
+    pending_identity: Callable[[CandleUpsertRow], bool] = lambda _row: False
+    interrupted_hour: Callable[[str, datetime, set[datetime]], datetime | None] = (
+        lambda _symbol, _now, _changes: None
+    )
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,28 @@ def complete_repair_windows(
     return result
 
 
+def _chunks(
+    rows: list[CandleUpsertRow],
+    inserts: set[datetime],
+    corrections: set[datetime],
+    *,
+    correct_first: bool,
+) -> Iterator[tuple[list[CandleUpsertRow], list[CandleUpsertRow]]]:
+    """Keep the last gap open until known false zeros in a priority hour are corrected.
+
+    The independent repair worker can announce a complete grid between commits
+    or after a deferral. Ordinary history retains its insert-first order.
+    """
+    for offset in range(0, len(rows), 100):
+        chunk = rows[offset : offset + 100]
+        missing = [row for row in chunk if row["open_at"] in inserts]
+        zeros = [row for row in chunk if row["open_at"] in corrections]
+        if correct_first and missing and zeros:
+            yield [], zeros
+            zeros = []
+        yield missing, zeros
+
+
 class KrakenCandleCatchup:
     """Reconcile finite native history fairly while live ingestion keeps running."""
 
@@ -208,21 +237,19 @@ class KrakenCandleCatchup:
         self._initial = True
         self._requested = asyncio.Event()
         self._sweep_requested = True
+        self._strategy_replay_minute: datetime | None = None
+        self._strategy_refresh: asyncio.Task[None] | None = None
 
     @staticmethod
     def _rotate(symbols: list[str], cursor: int, count: int) -> list[str]:
         """Select a bounded pool slice without advancing unattempted symbols."""
         return [symbols[(cursor + i) % len(symbols)] for i in range(count)]
 
-    def _select_symbols(self, symbols: list[str]) -> list[tuple[str, bool]]:
+    def _select_symbols(self, symbols: list[str], strategy: list[str]) -> list[tuple[str, bool]]:
         """Reserve fair work without increasing the fixed request budget."""
         allowed = set(symbols)
         priority = list(
-            dict.fromkeys(
-                s
-                for s in (*self._strategy_priority(symbols), *self._policy.priority_symbols)
-                if s in allowed
-            )
+            dict.fromkeys(s for s in (*strategy, *self._policy.priority_symbols) if s in allowed)
         )
         fair = sorted(allowed.difference(priority))
         self._priority_size, self._fair_size = len(priority), len(fair)
@@ -255,8 +282,12 @@ class KrakenCandleCatchup:
             self._fair_cursor = (self._fair_cursor + 1) % self._fair_size
 
     def request(self) -> None:
-        """Coalesce reconnect notifications into one full roster sweep."""
+        """Coalesce reconnects into a strategy replay and a full roster sweep."""
+        refresh = self._callbacks.refresh_strategy
+        if self._strategy_replay_minute is None and refresh is not None:
+            self._strategy_refresh = refresh()
         self._sweep_requested = True
+        self._strategy_replay_minute = _floor(self._callbacks.clock(), 60)
         self._requested.set()
 
     async def run(self) -> None:
@@ -284,47 +315,96 @@ class KrakenCandleCatchup:
     async def run_sweep(self) -> None:
         """Run a regular pass first and between paced steps of a full roster sweep.
 
-        Regular passes reach only a few symbols per minute, so most symbols of a
-        large roster would not be revisited within their history window after a
-        restart. The sweep makes one REST request per symbol, for that symbol's
-        window ending at the latest closed minute, and so attempts to recover
-        minutes missed while the publisher was down or reconnecting. A reconnect
-        notification during the sweep schedules another sweep, so symbols
-        already visited are checked again for that connection break.
-
-        A full sweep takes over an hour, so the priority symbols cannot wait
-        for it: a regular pass runs before the first sweep request and again
-        whenever the regular pass interval has elapsed, which also retries a
-        failed priority attempt. The sweep itself visits cached strategy
-        symbols first and the rest alphabetically. All requests remain serial.
+        Advance the roster while the interrupted minute is open. Once it closes,
+        replay the current strategy symbols and give retryable failures one more
+        paced attempt. Advance the roster once between replays, even when the
+        next replay carries over to another sweep. A break in a later minute
+        during the final wait leaves the replay to the follow-up sweep.
         """
         next_pass = await self._sweep_pass()
         symbols = sorted(set(self._callbacks.symbols()))
-        strategy = self._strategy_priority(symbols)
-        priority = set(strategy).union(self._policy.priority_symbols)
-        for symbol in dict.fromkeys([*strategy, *symbols]):
-            if not self._callbacks.active():
-                return
+        if not symbols:
+            self._strategy_replay_minute = None
+            return
+        remaining = dict.fromkeys(symbols)
+        replay: deque[tuple[str, bool]] = deque()
+        roster_step_due = True
+        while (
+            remaining
+            or replay
+            or (not roster_step_due and self._strategy_replay_minute is not None)
+        ) and self._callbacks.active():
+            minute = self._strategy_replay_minute
             if monotonic() >= next_pass:
                 next_pass = await self._sweep_pass()
-                if not self._callbacks.active():
+                if not self._callbacks.active() or (
+                    not (remaining or replay) and self._strategy_replay_minute != minute
+                ):
                     return
-            end = _floor(self._callbacks.clock(), 60)
-            start = self._history_start(end, priority=symbol in priority)
-            try:
-                async with asyncio.timeout(self._policy.attempt_seconds):
-                    await self._reconcile_symbol(symbol, start, end)
-            except CatchupDeferredError as error:
-                logger.info(
-                    "Kraken candle catchup sweep deferred: symbol={} reason={}", symbol, error
-                )
-            except Exception as error:
-                logger.warning(
-                    "Kraken candle catchup sweep unresolved: symbol={} error={}",
-                    symbol,
-                    _failure_label(error),
-                )
-            await asyncio.sleep(self._policy.sweep_spacing_seconds)
+            strategy = self._strategy_priority(symbols)
+            replay_due = self._strategy_replay_due()
+            if replay_due and strategy and not (replay or roster_step_due):
+                self._strategy_replay_minute = None
+                replay.extend((symbol, True) for symbol in dict.fromkeys(strategy))
+            if replay:
+                roster_step_due = True
+                symbol, can_retry = replay.popleft()
+                remaining.pop(symbol, None)
+                retryable = await self._sweep_symbol(symbol, priority=True)
+                if retryable and can_retry:
+                    replay.append((symbol, False))
+            elif remaining:
+                symbol = next((s for s in strategy if s in remaining), next(iter(remaining)))
+                del remaining[symbol]
+                await self._sweep_symbol(symbol, priority=symbol in strategy)
+                roster_step_due = False
+            elif replay_due:
+                self._strategy_replay_minute = None
+                return
+            else:
+                await asyncio.sleep(self._policy.sweep_spacing_seconds)
+                roster_step_due = self._strategy_replay_minute != minute
+
+    def _strategy_replay_due(self) -> bool:
+        """Check that the interrupted minute is closed and the refresh has finished."""
+        minute = self._strategy_replay_minute
+        refresh = self._strategy_refresh
+        return (
+            minute is not None
+            and _floor(self._callbacks.clock(), 60) > minute
+            and (refresh is None or refresh.done())
+        )
+
+    async def _sweep_symbol(self, symbol: str, *, priority: bool) -> bool:
+        """Run and pace a single sweep attempt regardless of its outcome.
+
+        Args:
+            symbol: Next permitted symbol to reconcile.
+            priority: Whether the symbol is being served as strategy work.
+
+        Returns:
+            Whether the failed attempt is eligible for a retry.
+        """
+        end = _floor(self._callbacks.clock(), 60)
+        start = self._history_start(
+            end, priority=priority or symbol in self._policy.priority_symbols
+        )
+        retryable = False
+        try:
+            async with asyncio.timeout(self._policy.attempt_seconds):
+                await self._reconcile_symbol(symbol, start, end)
+        except CatchupDeferredError as error:
+            retryable = True
+            logger.info("Kraken candle catchup sweep deferred: symbol={} reason={}", symbol, error)
+        except Exception as error:
+            retryable = not isinstance(error, ValueError)
+            logger.warning(
+                "Kraken candle catchup sweep unresolved: symbol={} error={}",
+                symbol,
+                _failure_label(error),
+            )
+        await asyncio.sleep(self._policy.sweep_spacing_seconds)
+        return retryable
 
     async def _sweep_pass(self) -> float:
         """Run one regular pass inside a sweep and return the time the next one is due.
@@ -358,46 +438,66 @@ class KrakenCandleCatchup:
         return end - timedelta(minutes=self._policy.history_minutes)
 
     async def run_pass(self) -> None:
-        """Visit a bounded fair slice of persisted symbols without inline retries."""
+        """Visit a fair slice before paced strategy retries within the same deadline."""
         symbols = sorted(set(self._callbacks.symbols()))
         if not symbols:
             return
-        selected = self._select_symbols(symbols)
+        strategy = self._strategy_priority(symbols)
+        selected = self._select_symbols(symbols, strategy)
         end = _floor(self._callbacks.clock(), 60)
+        retries: list[str] = []
         async with asyncio.timeout(self._policy.pass_seconds):
             for symbol, priority in selected:
                 if not self._callbacks.active():
                     return
                 self._record_attempt(priority)
-                try:
-                    async with asyncio.timeout(self._policy.attempt_seconds):
-                        await self._reconcile_symbol(
-                            symbol, self._history_start(end, priority=priority), end
-                        )
-                except CatchupDeferredError as error:
-                    logger.info(
-                        "Kraken candle catchup deferred: symbol={} reason={}", symbol, error
-                    )
-                except Exception as error:
-                    logger.warning(
-                        "Kraken candle catchup symbol unresolved: symbol={} error={}",
-                        symbol,
-                        _failure_label(error),
-                    )
+                start = self._history_start(end, priority=priority)
+                if await self._pass_symbol(symbol, start, end) and symbol in strategy:
+                    retries.append(symbol)
+            for symbol in retries:
+                await asyncio.sleep(self._policy.sweep_spacing_seconds)
+                if not self._callbacks.active():
+                    return
+                await self._pass_symbol(symbol, self._history_start(end, priority=True), end)
+
+    async def _pass_symbol(self, symbol: str, start: datetime, end: datetime) -> bool:
+        """Attempt one regular-pass request and report a timeout or deferral.
+
+        Args:
+            symbol: Canonical symbol selected by the pass.
+            start: Inclusive history start.
+            end: Exclusive closed-minute horizon.
+
+        Returns:
+            Whether the failure qualifies for a strategy retry.
+        """
+        try:
+            async with asyncio.timeout(self._policy.attempt_seconds):
+                await self._reconcile_symbol(symbol, start, end)
+        except CatchupDeferredError as error:
+            logger.info("Kraken candle catchup deferred: symbol={} reason={}", symbol, error)
+            return True
+        except Exception as error:
+            logger.warning(
+                "Kraken candle catchup symbol unresolved: symbol={} error={}",
+                symbol,
+                _failure_label(error),
+            )
+            return isinstance(error, TimeoutError)
+        return False
 
     async def _reconcile_symbol(self, symbol: str, start: datetime, end: datetime) -> None:
         """Reconcile native minutes and schedule repairs only when a change commits.
 
-        The first repository call validates the whole response; if any row is
-        invalid, the symbol is refused before any chunk commits. Each chunk of
-        at most 100 rows then inserts its absent minutes and afterwards
-        corrects its disproved zeros, in two independent commits. Chunks run
-        newest minutes first, so an attempt deadline or a deferral leaves the
-        oldest minutes for a later pass rather than the newest ones, which
-        valuation reads first. Each commit counts as soon as it is
-        acknowledged, so repairs still follow when a later step fails or
-        defers; they receive every changed minute, so a repair that already
-        read a corrected minute's old version runs again.
+        Validate the entire response and check both operations once before
+        taking the identity gate. A single instrument and timeframe make the
+        opening minute sufficient to identify candidates within this response.
+        The repository still rechecks the candidates under its writer fence.
+
+        When the interrupted hour needs a write, leave other minutes for
+        later passes so the repair worker can take the same gate to persist
+        the aggregate before publishing it.
+        A pending identity alone must never keep the rest of history waiting.
 
         Args:
             symbol: Canonical native symbol selected by persistence policy.
@@ -416,16 +516,44 @@ class KrakenCandleCatchup:
             raise ValueError("Kraken catchup symbol left the permitted persistence roster")
         author = self._callbacks.clock()
         rows = [self._row(candle, instrument, author) for candle in candles]
-        await self._repository.filter_missing_candles(rows)
+        missing = await self._repository.filter_missing_candles(rows)
+        zeros = await self._repository.correct_false_zero_candles(rows, dry_run=True)
+        inserts = {row["open_at"] for row in missing}
+        corrections = {row["open_at"] for row in zeros}
+        changes = inserts | corrections
+        inserts.update(row["open_at"] for row in rows if self._callbacks.pending_identity(row))
+        candidates = inserts | corrections
+        if not candidates:
+            return
+        hour = self._callbacks.interrupted_hour(symbol, self._callbacks.clock(), changes)
+        if hour is not None:
+            start, end = hour, min(hour + timedelta(hours=1), end)
+            candidates = {minute for minute in candidates if start <= minute < end}
+        work = sorted(
+            (row for row in rows if row["open_at"] in candidates),
+            key=lambda row: row["open_at"],
+            reverse=True,
+        )
+        chunks = _chunks(work, inserts, corrections, correct_first=hour is not None)
+        await self._commit_chunks(symbol, start, end, chunks)
+
+    async def _commit_chunks(
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+        chunks: Iterator[tuple[list[CandleUpsertRow], list[CandleUpsertRow]]],
+    ) -> None:
+        """Notify repairs of acknowledged changes even if a later commit fails or defers."""
         changed: set[datetime] = set()
         insert = self._callbacks.insert_missing or self._repository.insert_missing_candles
         correct = self._callbacks.correct_zero or self._repository.correct_false_zero_candles
-        newest_first = sorted(rows, key=lambda row: row["open_at"], reverse=True)
         try:
-            for offset in range(0, len(newest_first), 100):
-                chunk = newest_first[offset : offset + 100]
-                changed.update(row["open_at"] for row in await insert(chunk))
-                changed.update(row["open_at"] for row in await correct(chunk))
+            for missing, zeros in chunks:
+                if missing:
+                    changed.update(row["open_at"] for row in await insert(missing))
+                if zeros:
+                    changed.update(row["open_at"] for row in await correct(zeros))
                 await asyncio.sleep(0)
         finally:
             if changed:

@@ -29,7 +29,10 @@ from snapper.application.plans.settlement import settlement_code_revision
 from snapper.application.plans.settlement import settlement_database_endpoint
 from snapper.application.plans.settlement import verify_plan_child_settlement_candidate
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.data.models import ExecutionPlan
+from snapper.data.models import TradeCommand
+from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionPlanRow
@@ -37,6 +40,7 @@ from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
+from tests.helpers.order_resolution import seed_trade_command
 
 _T0 = datetime(2026, 11, 15, 11, 0, 0, tzinfo=UTC)
 _WALLET_ID = "01960000-0000-7000-8000-000000000001"
@@ -332,7 +336,7 @@ async def _seed_plan_with_child(
         "wallet_public_id": _WALLET_ID,
         "plan_public_id": plan_public_id,
     }
-    _cmd_id, cmd_public_id = await repo.insert_trade_command(cmd_insert)
+    _cmd_id, cmd_public_id = await seed_trade_command(repo, cmd_insert)
     last_error: str | None = None
     if child_status == "expired":
         last_error = "expired by outbox dispatch TTL (age 90.0s > 60.0s)"
@@ -394,6 +398,7 @@ def test_settlement_endpoint_and_code_revision_validate_and_bind_cleanly(
     revisions = settlement_code_revision((sys.modules[__name__],))
     assert "snapper/application/plans/settlement.py" in revisions
     assert "snapper/data/plan_settlement_reads.py" in revisions
+    assert "snapper/data/protective_plan_recovery.py" in revisions
     assert "snapper/application/trade/cancel_target.py" in revisions
 
 
@@ -784,6 +789,168 @@ async def test_inspect_cancel_requested_failed_rejects_either_venue_id(
 
     assert isinstance(decision, PlanSettlementSkipped)
     assert decision.skip_code == "unconfirmed_failed_child"
+
+
+@pytest.mark.parametrize("event_error", [PROTECTIVE_DISPATCH_EXPIRED, "order_interlock_blocked"])
+async def test_cancel_requested_protective_expiry_requires_exact_refusal(
+    event_error: str,
+) -> None:
+    """Settle a cancelled protective intent only with its exact expiry refusal.
+
+    Given: A cancel-requested bracket and an ID-less failed child tagged as protective expiry.
+    When: Settlement sees an interlock event with a matching or different reason.
+    Then: The exact event permits settlement and a different reason leaves the plan pending.
+    """
+    plan = _plan_row(plan_type="bracket", status="cancel_requested")
+    command = _command_row(
+        status="failed", last_error=PROTECTIVE_DISPATCH_EXPIRED, exchange_order_id=None
+    )
+    event = _venue_event_row(
+        event_id=1, event_type="order_interlock_blocked", exchange_order_id=None
+    )
+    event["command_public_id"] = command["public_id"]
+    event["error"] = event_error
+
+    decision = await inspect_plan_settlement(_mock_reader(command=command, events=[event]), plan)
+
+    if event_error == PROTECTIVE_DISPATCH_EXPIRED:
+        assert isinstance(decision, PlanSettlementCandidate)
+        assert decision.target_status == "failed"
+        assert decision.children[0].terminal_venue_event_id == event["id"]
+    else:
+        assert isinstance(decision, PlanSettlementSkipped)
+        assert decision.skip_code == "unconfirmed_failed_child"
+
+
+@pytest.mark.parametrize(
+    ("plan_type", "mode", "venue_terminal"),
+    [("manual_once", "live", False), ("bracket", "paper", False), ("trailing_stop", "live", True)],
+    ids=["manual", "paper", "venue_terminal"],
+)
+async def test_other_expired_children_remain_eligible_for_settlement(
+    plan_type: str, mode: str, venue_terminal: bool
+) -> None:
+    """Continue settling expiry outside the fired live protective retry path.
+
+    Given: A manual plan, a paper bracket, or a live trailing stop with venue expiry evidence.
+    When: Settlement inspects an expired child.
+    Then: The plan remains eligible for expiry settlement.
+    """
+    plan = _plan_row(plan_type=plan_type)
+    plan["mode"] = mode
+    command = _command_row(
+        status="expired", last_error="expired by outbox dispatch TTL", exchange_order_id=None
+    )
+    command["strategy_id"] = plan_type
+    command["mode"] = mode
+    command["side"] = "sell"
+    command["reduce_only"] = True
+    command["acked_at"] = None
+    events = (
+        [_venue_event_row(event_id=1, event_type="order_terminal", status="expired")]
+        if venue_terminal
+        else []
+    )
+
+    decision = await inspect_plan_settlement(_mock_reader(command=command, events=events), plan)
+
+    assert isinstance(decision, PlanSettlementCandidate)
+    assert decision.target_status == "expired"
+    assert decision.children[0].terminal_venue_event_id == (1 if venue_terminal else None)
+
+
+async def _seed_fired_bracket(repo: SQLAlchemyRepository, refusal: str | None) -> str:
+    """Store an active bracket with a refused child or a local outbox expiry."""
+    plan_id = await _seed_plan_with_child(
+        repo,
+        created_at=_T0,
+        plan_status="active",
+        child_order_id="cid-protective",
+        child_status="expired" if refusal is None else "failed",
+    )
+    async with repo.session() as session:
+        plan = (
+            await session.scalars(select(ExecutionPlan).where(ExecutionPlan.public_id == plan_id))
+        ).one()
+        plan.plan_type = "bracket"
+        plan.params = {"native_instrument": "XRP-EUR", "child_client_order_ids": ["cid-protective"]}
+        commands = (
+            await session.scalars(
+                select(TradeCommand).where(TradeCommand.plan_public_id == plan_id)
+            )
+        ).all()
+        for command in commands:
+            command.strategy_id = "bracket"
+            command.side = "sell"
+            command.reduce_only = True
+            if command.status == "failed":
+                command.last_error = refusal
+        await session.commit()
+    if refusal is not None:
+        await repo.insert_venue_event(
+            {
+                "event_type": "order_interlock_blocked",
+                "shard_key": plan.shard_key,
+                "exchange": plan.exchange,
+                "instrument": "XRP-EUR",
+                "mode": plan.mode,
+                "client_order_id": "cid-protective",
+                "side": "sell",
+                "status": "failed",
+                "error": refusal,
+                "liquidity_role": "unknown",
+                "received_at": _T0 + timedelta(seconds=1),
+                "session_id": "seed-sess",
+                "sequence_id": 4,
+                "timestamp": _T0 + timedelta(seconds=1),
+                "wallet_public_id": _WALLET_ID,
+            }
+        )
+    return plan_id
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [LIVE_HALT_REDUCTION_UNPROVEN, PROTECTIVE_DISPATCH_EXPIRED, None],
+    ids=["reduction_unproven", "executor_expiry", "outbox_expiry"],
+)
+async def test_settlement_preview_and_locked_apply_preserve_fired_protection(
+    sqlite_repo: SQLAlchemyRepository, refusal: str | None
+) -> None:
+    """Preserve the live bracket from both operator and startup settlement.
+
+    Given: A fired bracket with a retryable pre-venue refusal or outbox expiry.
+    When: Preview, locked recheck and apply inspect the exact current child.
+    Then: Preview skips the plan and an older candidate cannot settle it.
+    """
+    plan_id = await _seed_fired_bracket(sqlite_repo, refusal)
+    plan = await sqlite_repo.get_execution_plan(plan_id, as_of=None)
+    command = await sqlite_repo.get_active_create_command_by_client_order_id(
+        "cid-protective", "kraken"
+    )
+    assert plan is not None and command is not None
+    events = await sqlite_repo.get_order_lifecycle_events(["cid-protective"])
+    stale_reader = _mock_reader(command={**command, "reduce_only": False}, events=events)
+    stale_reader.get_active_execution_plans.return_value = [plan]
+    stale_preview = await preview_plan_settlements(stale_reader)
+    [stale_candidate] = stale_preview.candidates
+
+    preview = await preview_plan_settlements(sqlite_repo)
+
+    assert not preview.candidates
+    [skipped] = preview.skipped
+    assert skipped.skip_code == "protective_retry_pending"
+    assert not await verify_plan_child_settlement_candidate(sqlite_repo, stale_candidate)
+    settled_at = _T0 + timedelta(seconds=10)
+    assert not await settle_single_recovered_plan(
+        sqlite_repo, stale_candidate, settled_at=settled_at, session_id="startup", sequence_id=1
+    )
+    with pytest.raises(PlanSettlementDriftError, match="drifted before apply"):
+        await apply_plan_settlements(
+            sqlite_repo, stale_preview, settled_at=settled_at, session_id="operator"
+        )
+    current = await sqlite_repo.get_execution_plan(plan_id, as_of=None)
+    assert current == plan
 
 
 @pytest.mark.asyncio

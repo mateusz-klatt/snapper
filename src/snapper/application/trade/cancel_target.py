@@ -15,7 +15,10 @@ from typing import Protocol
 
 from loguru import logger
 
+from snapper.core.live_halt_risk import live_halt_cancel_attempt
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_store import halt_target_id
+from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventRow
@@ -57,25 +60,29 @@ class CancelTargetIdentityReader(Protocol):
         self,
         client_order_id: str,
         as_of: datetime,
+        *,
+        scope: TradeCommandRow | None = None,
     ) -> str | None:
         """Return the active Order's venue id, if one exists.
 
         Args:
             client_order_id: Cancel target's client order id.
             as_of: Temporal point for active-version selection.
+            scope: Command supplying the target wallet, market and execution mode.
 
         Returns:
             Venue order id, or None when unavailable.
         """
 
     async def get_active_create_command_by_client_order_id(
-        self, client_order_id: str, exchange: str
+        self, client_order_id: str, exchange: str, *, scope: TradeCommandRow | None = None
     ) -> TradeCommandRow | None:
         """Return the active create or submit command, if one exists.
 
         Args:
             client_order_id: Cancel target's client order id.
             exchange: Exchange scoping the command lookup.
+            scope: Command supplying the target wallet, market and execution mode.
 
         Returns:
             Active create or submit command, or None when unavailable.
@@ -101,11 +108,46 @@ class CancelHydrationStamp:
     sequence_id: int
 
 
+def matches_lifecycle_event(command: TradeCommandRow, event: VenueEventRow) -> bool:
+    """Require evidence for this order before folding or hydrating a cancel.
+
+    A cancel can be created long after the target was accepted. When the
+    original command is available, use its creation time and identity.
+
+    Args:
+        command: Original create or submit, or its cancel when the original is absent.
+        event: Durable observation from the client order ID lookup.
+
+    Returns:
+        Whether the observation belongs to the command's scope and order.
+    """
+    wallet = event.get("wallet_public_id")
+    owner = command["wallet_public_id"]
+    if not wallet or not owner or canonical_wallet(wallet) != canonical_wallet(owner):
+        return False
+    if (
+        event["client_order_id"] != command["client_order_id"]
+        or event["exchange"] != command["exchange"]
+        or event["mode"] != command["mode"]
+        or event["instrument"] != command["instrument"]
+    ):
+        return False
+    if command["command_type"] == "cancel":
+        return event["command_public_id"] in {None, command.get("supersedes_command_id")}
+    return (
+        event["received_at"] >= command["created_at"]
+        and event["command_public_id"] in {None, command["public_id"]}
+        and event["side"] in {None, command["side"]}
+    )
+
+
 async def cancel_target_exchange_order_id(
     reader: CancelTargetIdentityReader,
     client_order_id: str,
     exchange: str,
     as_of: datetime,
+    *,
+    scope: TradeCommandRow | None = None,
 ) -> str | None:
     """Resolve a venue id from Order, create command, or live ack evidence.
 
@@ -114,14 +156,19 @@ async def cancel_target_exchange_order_id(
         client_order_id: Cancel target's client order id.
         exchange: Exchange scoping the create-command lookup.
         as_of: Temporal point for the active Order lookup.
+        scope: Cancel whose durable identity scopes every target lookup.
 
     Returns:
         The best available venue order id, or None when unresolved.
     """
-    order_id = await reader.get_exchange_order_id_for_client_order_id(client_order_id, as_of)
+    order_id = await reader.get_exchange_order_id_for_client_order_id(
+        client_order_id, as_of, scope=scope
+    )
     if order_id:
         return order_id
-    create = await reader.get_active_create_command_by_client_order_id(client_order_id, exchange)
+    create = await reader.get_active_create_command_by_client_order_id(
+        client_order_id, exchange, scope=scope
+    )
     command_id = None if create is None else create.get("exchange_order_id")
     if command_id:
         return command_id
@@ -130,6 +177,7 @@ async def cancel_target_exchange_order_id(
         if (
             event["event_type"] in ("order_accepted", "fill_observed")
             and event["exchange_order_id"]
+            and (scope is None or matches_lifecycle_event(create or scope, event))
         ):
             return event["exchange_order_id"]
     return None
@@ -210,12 +258,17 @@ async def resolve_and_hydrate_awaiting_target_cancel(
         ``"hydrated"``, ``"unresolved"``, ``"race_lost"``, or ``"error"``.
     """
     try:
-        exchange_order_id = await cancel_target_exchange_order_id(
-            store,
-            cancel["client_order_id"],
-            cancel["exchange"],
-            stamp.bus_time,
-        )
+        if live_halt_cancel_attempt(cancel.get("idempotency_key")) is not None:
+            async with store.session() as session:
+                exchange_order_id = await halt_target_id(session, cancel)
+        else:
+            exchange_order_id = await cancel_target_exchange_order_id(
+                store,
+                cancel["client_order_id"],
+                cancel["exchange"],
+                stamp.bus_time,
+                scope=cancel,
+            )
     except Exception as exc:
         if log_error:
             logger.error(

@@ -14,9 +14,9 @@ Guidelines for developers working on the Snapper project.
 - Pre-commit hooks
 
 Docker builds use Python 3.14 and require binary distributions for all locked
-dependencies. The official CCXT package currently pins `cffi==2.0.0`, which has no
-compatible Python 3.15 wheel. Python image minor and major upgrades therefore
-require a separate dependency compatibility review; patch updates remain enabled.
+dependencies. The locked CCXT 4.5.97 pins `cffi==2.1.1`. Python image minor and
+major upgrades require a separate check that binary distributions are available
+for all locked dependencies. Patch updates remain enabled.
 
 ## Environment Setup
 
@@ -65,9 +65,71 @@ and pre-commit hooks. The Python refresh also reinstalls the current project
 so its installed dependency metadata matches the updated manifest and lock file.
 `make update` additionally refreshes Docker build-tool pins.
 
+Every refresh step adopts only releases at least two days old. Dependabot uses
+the same window (`cooldown.default-days: 2`), and so does the frontend's pnpm
+(`minimumReleaseAge: 2880` minutes). `scripts/release_age.py` holds the shared
+value, and each tool applies it as follows:
+
+- Poetry resolves with `POETRY_SOLVER_MIN_RELEASE_AGE=2`, and a missing
+    `poetry.lock` is created the same way.
+- The Poetry tool is upgraded with `pip install --uploaded-prior-to P2D`.
+- npm-check-updates itself is the newest release at least two days old, runs
+    with `--cooldown 2`, and the MCP's `npm install` runs
+    with `--before=<cutoff>`, so transitive packages obey the window too.
+- The frontend's `packageManager` pnpm pin and the global corepack take the
+    newest stable version published at least two days ago, including when
+    corepack is first installed.
+- A GitHub Action moves only to a release published at least two days ago. A
+    major-only pin (`@v6`) moves to a newer major only when that major's newest
+    release is old enough and the floating tag points at that release's commit.
+    A SHA pin moves only when its comment names its exact version (`# v6.0.2`),
+    and an exact pin only ever moves to a higher version-shaped tag.
+
+When the newest release is still too young, the newest eligible release is
+taken instead, so a dependency is never frozen. A package whose locked version
+is itself younger than two days, for example one taken in by an owner waiver
+or a security update, stays exactly where it is: a Python lock that would move
+it, or change the groups or markers its row applies to, is rejected. A pin is never moved backwards.
+
+If a raised Python constraint cannot be locked, for example a new major that
+another package caps, the lock is refreshed again with the original
+constraints, so updates within them still land. Only when that fails too does
+`make py-refresh` exit 1, with both files restored.
+
+A second refresh in a row changes nothing. Run `make py-refresh` twice: after
+the second run, `git status --porcelain` shows no change beyond the first
+run's. To take a younger release on purpose, bump that one package by hand and
+record the waiver in the pull request.
+
 On native Windows, Make runs Python commands in UTF-8 mode. Frontend formatting
 preserves each file's existing line endings (`endOfLine: auto`), allowing Windows,
 Linux, and macOS checkouts to use their local Git line-ending settings.
+
+### Sync merged submodules
+
+After merging a submodule PR, update the parent gitlink to the commit on
+the submodule's `origin/master`. For generated API types, include the updated
+gitlinks in the matching backend PR. Verify the resulting tree before merging.
+
+Run `make sync-gitlinks` from a clean development checkout. It fetches
+`origin/master` only and never pushes. It attaches a clean detached
+checkout to `master`, repairs its upstream, and fast-forwards if needed.
+The separate index check detects a stale pin even when the submodule already
+has the target commit. Unrelated untracked files stay in place.
+
+Only the owner should run `python scripts/sync_submodule_gitlinks.py --align-mirrors`.
+This optional mode also fetches and pushes configured mirrors, which can
+open SSH connections. A lagging mirror advances by fast-forward. An
+equivalent squash with divergent history requires an identical tree and
+a lease pinned to the fetched mirror SHA. A newer mirror or different
+unmerged content blocks the push.
+
+Review `git diff --cached --submodule=short` before committing. A nonzero
+exit means at least one module needs attention. Successfully staged pins
+remain in the index. Preserve local changes and resolve divergent history
+before retrying. After the parent merge, verify that each module's `HEAD`,
+`origin/master` and the parent gitlink agree and that the checked-out
+branch is `master` with upstream `origin/master`.
 
 Make's test and coverage targets allow 60 seconds per test on native Windows
 and 15 seconds on POSIX hosts. This includes fixture setup: cold subprocess

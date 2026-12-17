@@ -79,7 +79,9 @@ The trading engine reads the persisted policy (`order_base_qty` and
 - A signal that only reduces or closes an existing position toward flat (never
   crossing zero) is admitted even when `order_base_qty` is omitted. Its order size is
   derived strictly from the current position (never exceeding it). The independent
-  `max_order_base_qty` applies to the submitted reduction, and any configured
+  `max_order_base_qty` applies to the submitted reduction by default. An
+  administrator can opt in to an exemption for proven position reductions. See
+  [Live caps and closing orders](operations.md#live-caps-and-closing-orders). Any configured
   `order_base_qty` must still be valid
   and `<= max_order_base_qty`.
 - On spot `base_asset` venues, the engine floors the order quantity to the venue lot.
@@ -514,6 +516,11 @@ zero-leg groups). Re-assertions are repriced to each leg's current close
 and never overwrite the standing decision. Direct `emit_signal` callers
 (e.g. an AI-consult heartbeat) bypass the bar-driven re-assert by design.
 
+On a live venue, a target other than flat is stored before it is published,
+because the stored row proves which fills belong to the strategy. If it can't be
+stored, it raises and is not published. A flat target is published first, so a
+failed or hung write never blocks an exit. Paper always publishes first.
+
 ## Built-in Strategies
 
 ### RSIReversion
@@ -643,9 +650,11 @@ self-contained `market` snapshot (SMA 20/50, Wilder RSI 14, 1-bar and
 computed from the trailing 200 complete persisted bars bounded at the
 trigger window; `null` market fields mean that indicator is still
 warming up. A sibling `macro` snapshot reads complete persisted 1m
-`kraken_equities` candles for the configured CME equity-index contract
-at the same consult-time `as_of` anchor. It carries exactly `symbol`,
-`as_of`, `age_minutes`, `session`, `change_1h_pct`,
+`kraken_equities` candles for the selected CME equity-index contract,
+read at the consult time. The section is omitted when the newest candle is
+from before the last session while CME is closed, or from before the
+previous session while it is open. It carries exactly
+`symbol`, `as_of` (the time of the newest candle), `age_minutes`, `session`, `change_1h_pct`,
 `change_since_session_open_pct`, and `realized_vol_24h_pct`, with a
 presence-only `stale: true` field on an incident. The percentage fields
 compare the latest complete print with the print at least one hour
@@ -675,7 +684,7 @@ affected section and never prevents the consult.
 | `ai_review_strategy_public_id` | `""` | Stable UUID7 identifying this strategy instance; seeded-once (minted fill-if-empty), never label-resolved. |
 | `ai_review_deadline_seconds` | `25` | Per-round decision deadline, bounded `[5, 300]`. |
 | `heartbeat_signal_strength` | `0.0` | Approved-round emit strength, bounded `[0.0, 1.0]`; `0.0` = target-flat. |
-| `macro_contract_symbol` | `"MNQU6-CME"` | Native quarterly CME contract used for the macro snapshot. The default is the September 2026 Micro Nasdaq-100 future; update this parameter during the operator's quarterly contract roll. |
+| `macro_contract_symbol` | `"MNQ"` | CME product root or full contract symbol used for the macro snapshot. A root follows the quarterly contracts automatically; a full symbol such as `MNQH7-CME` pins one contract and never rolls. |
 | `macro_stale_after_minutes` | `10.0` | Maximum healthy age for the newest complete 1m candle while CME is open. Exceeding it marks the session halted and suppresses derived values; scheduled closures are exempt. |
 
 ```python
@@ -1284,6 +1293,13 @@ the stop is breached. Attach a trailing stop to an open
     trailing-stop order on the exchange — the evaluator is server-side.
 
 ### Interaction with brackets
+
+After a bracket or trailing stop commits its closing command, the executor
+activates the plan and links the child order in one database revision. If
+that write fails, the next breach retries the link using the original close.
+Startup checks the committed command before evaluating another tick. It can
+also activate an older armed plan that already links to its own closing
+command. A linked plan never enqueues a second close.
 
 A position cycle may carry both a `bracket` and a `trailing_stop`
 plan at the same time (the two partial unique indexes are disjoint

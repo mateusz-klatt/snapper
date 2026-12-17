@@ -52,10 +52,12 @@ from loguru import logger
 from snapper.application.ai_review.citation import validate_ai_review_citation_for_strategy
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
-from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.json_types import JsonObject
@@ -499,7 +501,7 @@ class TradingCapsEnforcer:
     async def _require_live_notional(
         self, submission: TradeCommandSubmission
     ) -> TradeCommandSubmission:
-        """Apply the shared live order cap and preserve existing guard error reporting."""
+        """Apply the live order cap and the halt latch with the existing guard error reporting."""
         if not self._is_live_submit(submission):
             return submission
         if submission.execution_exchange is None:
@@ -519,7 +521,17 @@ class TradingCapsEnforcer:
                 quantity = await executable_live_quantity(self._repository, terms)
                 submission = replace(submission, quantity=quantity)
                 terms = replace(terms, quantity=quantity)
-            await require_live_order_notional(self._repository, terms)
+            order = LiveHaltOrder(
+                exchange=terms.exchange,
+                wallet_public_id=submission.wallet_public_id,
+                side=submission.side,
+                quantity=submission.quantity,
+                instrument_public_id=submission.instrument_public_id,
+                leverage=submission.leverage,
+                reduce_only=submission.reduce_only,
+            )
+            await require_live_halt_admission(self._repository, order)
+            await require_live_notional_or_reduction(self._repository, terms, order)
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
         return submission

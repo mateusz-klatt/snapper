@@ -1405,10 +1405,20 @@ keys, those rows keep the sequential close+insert path because an
 earlier row in that group can create the version a later row must close.
 Lookup batches are chunked to stay below SQLite parameter limits.
 
-Native minute catchup validates the entire response before committing independent
-chunks of at most 100 rows, newest minutes first, so an attempt deadline or a
-deferral leaves the oldest minutes for a later pass. A read-only preflight checks all stored versions of
-each candidate minute before acquiring the publisher's local identity gate. The
+Native minute catchup validates the entire response and checks for missing
+minutes and correctable zeros once each across the window. It reuses the two
+results only for that attempt. If an interrupted strategy hour needs a write,
+the attempt commits just that hour's available source minutes and notifies the
+repair worker. This leaves the shared identity gate free for the hourly repair.
+A closed hour takes priority while it can still be announced and has a gap
+or a correctable zero. If it needs no changes, a second break in the open
+hour can take priority immediately. Other passes commit remaining candidates
+newest first in independent chunks of at most 100 minutes.
+
+Both preflight checks run outside the publisher's local identity gate.
+For one PostgreSQL series, these lookups match the instrument and timeframe
+and bind the exact opening times as one array. Explicit time bounds still
+allow partition pruning. Mixed series retain exact key triples. The
 gate orders candle identity choices inside the publisher; the database writer
 fence orders concurrent candle writes. A replay with no absent minute, no
 correctable zero and no pending publication identity takes neither the local gate
@@ -1434,8 +1444,13 @@ commit, stays an error. If an earlier chunk committed before
 a later failure or deferral, repair still reads the complete committed minute grid;
 partial input never proves a complete higher-timeframe candle.
 
-After the insertion, the same chunk can correct a false zero: a current flat
-synthesized minute with zero volume and zero trades whose native row reports
+In a priority hour, catchup corrects false zeros before filling gaps.
+The independent repair worker can announce the hour as soon as the last gap
+closes, so deferring a correction must leave the gap open. For other history,
+catchup still inserts missing minutes first.
+
+A false zero is a current flat synthesized minute with zero volume and zero
+trades whose native row reports
 trades and was acquired after the zero version became known, and whose history
 contains no version with a source other than `synthesized`, a nonzero volume, a
 nonzero trade count or an unknown trade count. The correction runs in its own
@@ -1466,9 +1481,38 @@ order, then the remaining repairs in queue order. Kraken's native OHLC catchup
 supplies the missing minutes and uses the same running-strategy cache alongside
 the five configured priority symbols. Exact strategy subscriptions go ahead
 of up to five additional prefix matches, with room for fair work. Catchup
-requests stay serial and paced. The publisher refreshes the cache in the
-background every minute when needed. A failed read keeps the previous cache,
-retries after 10 seconds, and logs once per outage.
+requests stay serial and paced. During a sweep, newly known strategy symbols
+move ahead of the remaining roster. A reconnect queues a paced replay whose
+requests cover the interrupted minute once it closes. Each pending replay
+can trigger one background cache refresh before the usual one-minute
+deadline. The sweep keeps moving while the minute is open, the refresh is in
+progress, or the cache is empty. An empty roster or a due replay with no
+eligible strategy symbols clears the pending replay, so the next break can
+refresh again. A failed refresh keeps the previous cache.
+When the Kraken SDK reconnects, it re-sends its cached public subscriptions
+one at a time, paced to stay under Kraken's message-rate limit. With a large
+roster this replay takes many minutes, and each stream stays dark until its
+own subscribe is re-sent. The replay therefore re-sends the streams of the
+priority symbols and of the symbols running strategies read exactly first;
+the rest keep their cached order.
+A trade stream can also go dark without a reconnect. Kraken Spot re-subscribes
+a silent trade stream after the stale threshold of 5 minutes when the symbol is
+one of those same symbols and its stream delivered trades in at least 48 of
+the 60 minutes before the silence; every other trade stream, including a listed
+one that is quiet, new or never streamed, waits 30 minutes, for which a long
+silence is normal. A replayed subscription keeps that history, and a fresh
+subscribe starts it over. The
+usual backoff paces a stream that stays dark, and a stream waiting for its
+re-subscribe is not re-sent. In native candle mode the strategy roster is not
+refreshed, so the list normally holds the priority symbols only.
+A deferred or transiently failed replay request gets one paced retry after
+the first attempts. A regular pass gives deferred or timed-out strategy
+requests one paced retry after the other selected symbols, within the same
+pass deadline. Reconnects during a replay coalesce, and the sweep advances
+the roster before another replay. One follow-up full sweep revisits symbols
+already passed before a reconnect. The publisher refreshes the cache in the
+background every minute when needed and retries failed reads after 10
+seconds, logging once per outage.
 
 Once a recovery commits, the stored row is published once on its ordinary
 candle topic if it closed less than one timeframe and less than 15 minutes ago.
@@ -2082,6 +2126,9 @@ feed, tokenized assets and Kraken Futures, and the remaining accounting work.
   source-IP consistency for tokens that may be IP-bound. The outer envelope's
   `delayed` flag propagates onto every `TickData.is_delayed` value so ZMQ
   subscribers can distinguish delayed and realtime frames.
+
+The token mint uses the Spot key permission listed in
+[Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
 
 ### Capability model
 

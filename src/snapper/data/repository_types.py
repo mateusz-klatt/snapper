@@ -297,6 +297,24 @@ class CandlePredecessor(TypedDict):
     timestamp: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class RepairSourceVersion:
+    """One current 1m version a synthesized repair derived from, as its reader saw it.
+
+    A guarded repair commit compares the set of these with the current 1m
+    versions it reads under the writer fence. Any added, removed or revised
+    minute, including a revision that kept the public ID and the author time,
+    makes the sets differ.
+    """
+
+    open_at: datetime
+    public_id: str
+    timestamp: datetime
+    source: str
+    complete: bool
+    payload: tuple[float | int | None, ...]
+
+
 class SynthesizedRebuildExpectation(TypedDict):
     """The voted output predecessor and fingerprint of its current minute inputs."""
 
@@ -3085,6 +3103,30 @@ class CheckpointUpsertRow(TypedDict):
     operator_public_id: NotRequired[str | None]
 
 
+class OrderResolutionGuardInsertRow(TypedDict):
+    """Guard row staged in the transaction that inserts a live order's command."""
+
+    wallet_public_id: str
+    exchange: str
+    client_order_id: str
+    instrument: str
+    side: str
+    quantity: float
+    opened_at: datetime
+
+
+class BookedFillInsertRow(TypedDict):
+    """Consumer dedupe row written in the transaction that books the fill."""
+
+    wallet_public_id: str
+    exchange: str
+    client_order_id: str
+    exec_key: str
+    quantity: float
+    shard_key: str
+    booked_at: datetime
+
+
 class ContinuousCandleRow(TypedDict):
     """Row dict for continuous contract candle series.
 
@@ -3500,10 +3542,27 @@ class CancelClaimResult(TypedDict):
     - ``terminal`` — plan is in a terminal status. ``plan`` carries
       the active row so the caller can surface the final state.
     - ``not_found`` — no active row exists at ``bus_time``.
+
+    ``protective_child_unsent`` means the wallet fence proved the current live
+    replacement had not reached the send boundary. The successful claim already
+    made the plan terminal and no venue cancel is required.
     """
 
     outcome: str
     plan: ExecutionPlanRow | None
+    protective_child_unsent: NotRequired[bool]
+
+
+def protective_plan_cancel_child(params: JsonObject) -> str | None:
+    """Return the unambiguous single protective child in current or legacy params."""
+    children = params.get("child_client_order_ids")
+    legacy = params.get("child_client_order_id")
+    if children in (None, []):
+        return legacy if isinstance(legacy, str) and legacy else None
+    if not isinstance(children, list) or len(children) != 1:
+        return None
+    child = children[0]
+    return child if isinstance(child, str) and child and legacy in (None, child) else None
 
 
 class ExecutionPlanCheckpointRow(TypedDict):

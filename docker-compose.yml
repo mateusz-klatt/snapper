@@ -92,9 +92,16 @@ services:
     volumes:
       - ./data:/app/data
       - ./proprietary:/app/proprietary:ro
+    tmpfs:
+      - /run/snapper:rw,noexec,nosuid,nodev,size=4m,uid=888,gid=888,mode=0700
     command: ["strategies-engine"]
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-c", "from snapper.strategies.liveness import run_healthcheck; raise SystemExit(run_healthcheck())"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      start_interval: 5s
+      retries: 3
     networks:
       - snapper-internal
     restart: unless-stopped

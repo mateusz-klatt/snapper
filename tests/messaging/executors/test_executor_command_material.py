@@ -10,20 +10,34 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
 
 import snapper.application.trade.execution_products as product_policy
+import snapper.messaging.executors.base as executor_module
+from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.trade.command_request import order_request_from_command
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.command_material import COMMAND_MATERIAL_CONFLICT_EVENT
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import OrderResolutionFact
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
+from snapper.data.order_resolution_dispatch import DispatchRejectedError
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
@@ -35,6 +49,8 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import OrderCancelData
 from tests.helpers.command_material import MATERIAL_WALLET
+from tests.helpers.command_material import OTHER_MATERIAL_WALLET
+from tests.helpers.command_material import MaterialIntent
 from tests.helpers.command_material import active_command
 from tests.helpers.command_material import seed_command_history
 from tests.messaging.executors.test_executor_base import _place_with_test_client
@@ -90,6 +106,258 @@ def _client() -> ExchangeClientBase:
     )
     client.find_order_by_client_id = AsyncMock()
     return cast(ExchangeClientBase, client)
+
+
+@pytest.mark.parametrize("case", ["other_wallet", "conflict", "interlock", "breaker", "accepted"])
+async def test_duplicate_disposition_requires_the_exact_wallet_and_event(
+    executor_material_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Only an unambiguous original refusal may resume its terminal notice.
+
+    Given: An unrelated wallet's interlock and optional local evidence for the same client ID.
+    When: A frame arrives twice, including after any interrupted FAILED transition.
+    Then: Only the original local refusal can complete, without contacting the venue.
+    """
+    repo = executor_material_repository
+    await seed_command_history(repo, case, (False,))
+    command = await active_command(repo, case)
+    request = order_request_from_command(command)
+    events = [("00000000-0000-7000-8000-000000000212", "order_interlock_blocked")]
+    if case in {"interlock", "conflict"}:
+        events.append((MATERIAL_WALLET, "order_interlock_blocked"))
+    if case in {"accepted", "conflict"}:
+        events.append((MATERIAL_WALLET, "order_accepted"))
+    if case == "breaker":
+        events.append((MATERIAL_WALLET, "order_breaker_open"))
+    now = datetime.now(UTC)
+    for sequence, (wallet, kind) in enumerate(events, 1):
+        await repo.insert_venue_event(
+            {
+                "event_type": kind,
+                "client_order_id": case,
+                "wallet_public_id": wallet,
+                "shard_key": command["shard_key"],
+                "mode": "live",
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "session_id": command["session_id"],
+                "sequence_id": sequence,
+                "timestamp": now,
+                "received_at": now,
+                "error": (
+                    LIVE_CAPS_ROW_REQUIRED
+                    if wallet == MATERIAL_WALLET
+                    else LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+                ),
+            }
+        )
+    expected = {"interlock": LIVE_CAPS_ROW_REQUIRED, "breaker": "circuit_breaker_open"}.get(case)
+    client = _client()
+    for _ in range(2):
+        executor = MaterialExecutor(repo, client)
+        publish = AsyncMock(return_value=True)
+        monkeypatch.setattr(executor, "_publish_order_status", publish)
+        await executor._process_order(request)
+        if expected is not None:
+            publish.assert_awaited_once_with(request, OrderEventEnum.REJECTED, reason=expected)
+        else:
+            publish.assert_not_awaited()
+    assert (await active_command(repo, case))["status"] == ("failed" if expected else "created")
+    cast(AsyncMock, client.create_order).assert_not_awaited()
+    cast(AsyncMock, client.find_order_by_client_id).assert_not_awaited()
+
+
+@pytest.mark.parametrize("proof", ["material", "history", "guard"])
+async def test_transient_submit_proof_rechecks_storage_once_before_one_create(
+    executor_material_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, proof: str
+) -> None:
+    """Transient storage errors allow one new proof read in the same submission.
+
+    Given: A matching command whose first proof read fails transiently.
+    When: The final pre-send checks retry that read.
+    Then: Only the read repeats and the transport sees exactly one CREATE.
+    """
+    repo = executor_material_repository
+    await seed_command_history(repo, proof, (False,))
+    request = order_request_from_command(await active_command(repo, proof))
+    client = _client()
+    executor = MaterialExecutor(repo, client)
+    place = AsyncMock(side_effect=_place_with_test_client)
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(executor, "_place_wallet_checked_order", place)
+    monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    if proof == "guard":
+        target = "require_dispatch_guard"
+        error: Exception = DispatchGuardUnavailableError("dispatch evidence unavailable")
+    else:
+        target = "require_consistent_execution_command"
+        reason = (
+            "durable_request_proof_unavailable"
+            if proof == "material"
+            else "history_or_dispatch_barrier_unavailable"
+        )
+        error = TradeCommandMaterialUnavailableError(None, reason)
+    error.__cause__ = TimeoutError()
+    read = AsyncMock(side_effect=[error, None])
+    monkeypatch.setattr(executor_module, target, read)
+    assert await executor._execute_live_order(request) == "venue-created"
+    assert read.await_count == 2
+    assert read.await_args_list[0] == read.await_args_list[1]
+    place.assert_awaited_once()
+    cast(AsyncMock, client.create_order).assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "caused", "reads"),
+    [
+        (DispatchGuardUnavailableError("guard missing"), False, 1),
+        (DispatchGuardUnavailableError("dispatch evidence unavailable"), True, 2),
+        (DispatchAlreadyDeliveredError(frozenset({"order_accepted"})), True, 1),
+        (DispatchRejectedError("rejected"), True, 1),
+        (TradeCommandMaterialUnavailableError(None, "execution_scope_mismatch"), True, 1),
+        (TradeCommandMaterialUnavailableError(None, "durable_request_proof_unavailable"), False, 1),
+        (
+            TradeCommandMaterialUnavailableError(None, "history_or_dispatch_barrier_unavailable"),
+            True,
+            2,
+        ),
+    ],
+)
+async def test_submit_proof_retry_is_bounded_and_excludes_decisions(
+    error: Exception, caused: bool, reads: int
+) -> None:
+    """Unavailable reads stop after their limit and decisions never retry.
+
+    Given: Persistent storage failure or a definitive proof result.
+    When: The submit proof runs.
+    Then: The original result escapes after at most two attempts.
+    """
+    if caused:
+        error.__cause__ = TimeoutError()
+    read = AsyncMock(side_effect=error)
+    with pytest.raises(type(error)) as raised:
+        await MaterialExecutor._read_submit_proof(read)
+    assert raised.value is error
+    assert read.await_count == reads
+
+
+@pytest.mark.parametrize("kind", ["legacy", "rejection", "rotation"])
+async def test_dispatch_guard_stops_old_frames_across_executor_restart(
+    executor_material_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A redelivered live frame must still prove its original admission.
+
+    Given: A pre-upgrade CREATE, a previously rejected order or a credential decision.
+    When: A fresh executor receives the same frame before and after the proof sweep.
+    Then: Neither stale verification nor submission can reach the venue on replay.
+    """
+    repo = executor_material_repository
+    await seed_command_history(repo, kind, (False,))
+    request = order_request_from_command(await active_command(repo, kind))
+    client = _client()
+    executor = MaterialExecutor(repo, client)
+    monkeypatch.setattr(executor, "_publish_order_status", AsyncMock(return_value=True))
+    monkeypatch.setattr(executor, "_reject_if_stale", AsyncMock(return_value=False))
+    monkeypatch.setattr(executor, "_is_live_trading_interlocked", AsyncMock(return_value=False))
+    monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    if kind == "legacy":
+        async with repo.session() as session:
+            await session.execute(delete(OrderResolutionGuard))
+            await session.commit()
+    else:
+        monkeypatch.setattr(executor_module, "is_tradeable", lambda *_: kind == "rotation")
+        monkeypatch.setattr(
+            executor_module,
+            "require_unrotated_submit",
+            AsyncMock(side_effect=OneshotCredentialRotationError("rotated")),
+        )
+        await executor._process_order(request)
+    key = GuardKey(MATERIAL_WALLET, "kraken", kind)
+    for sweep in (False, True):
+        if sweep and kind != "legacy":
+            proof = await OrderResolutionStore(repo).prove_and_release(key, datetime.now(UTC))
+            assert proof.outcome == "released"
+        replay = MaterialExecutor(repo, client)
+        stale = AsyncMock(return_value=False)
+        publish = AsyncMock(return_value=True)
+        monkeypatch.setattr(replay, "_reject_if_stale", stale)
+        monkeypatch.setattr(replay, "_publish_order_status", publish)
+        await replay._process_order(request)
+        stale.assert_not_awaited()
+        publish.assert_not_awaited()
+        with pytest.raises((DispatchGuardUnavailableError, DispatchRejectedError)):
+            await replay._execute_live_order(request)
+    cast(AsyncMock, client.create_order).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "source", ["material", "guard", "claim", "journal", "wallet", "pricing", "rejection"]
+)
+async def test_executor_proof_failure_never_commits_a_refusal_or_terminal(
+    executor_material_repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """Failure to prove admission preserves the existing guard across retries.
+
+    Given: A complete command whose proof fails before dispatch or at the claim.
+    When: Its first attempt fails and a clean frame is checked again.
+    Then: The executor has created no refusal fact, no rejection and no extra venue order.
+    """
+    repo = executor_material_repository
+    await seed_command_history(repo, source, (False,))
+    request = order_request_from_command(await active_command(repo, source))
+    client = _client()
+    executor = MaterialExecutor(repo, client)
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_order_status", publish)
+    monkeypatch.setattr(executor, "_reject_if_stale", AsyncMock(return_value=False))
+    monkeypatch.setattr(executor, "_is_live_trading_interlocked", AsyncMock(return_value=False))
+    monkeypatch.setattr(executor_module, "is_tradeable", lambda *_: True)
+    monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    with monkeypatch.context() as fault:
+        _inject_proof_error(fault, executor, repo, source)
+        await executor._process_order(request)
+        if source in {"claim", "wallet", "rejection"}:
+            cast(AsyncMock, executor._place_wallet_checked_order).assert_awaited_once()
+    expected = [] if source == "material" else [OrderEventEnum.SUBMITTED]
+    assert [call.args[1] for call in publish.await_args_list] == expected
+    assert not executor.pending_orders
+    cast(AsyncMock, client.create_order).assert_not_awaited()
+    async with repo.session() as session:
+        assert await session.scalar(select(func.count()).select_from(OrderResolutionFact)) == 0
+        assert await session.scalar(select(func.count()).select_from(VenueEvent)) == 0
+    assert not await executor._hold_duplicate_or_inconsistent_submit(request)
+
+
+def _inject_proof_error(
+    fault: pytest.MonkeyPatch, executor: MaterialExecutor, repo: SQLAlchemyRepository, source: str
+) -> None:
+    """Fail one proof read or the fenced claim after a successful preflight."""
+    timeout = AsyncMock(side_effect=TimeoutError())
+    if source == "material":
+        fault.setattr(repo, "require_consistent_trade_command_material", timeout)
+    elif source == "guard":
+        fault.setattr(
+            executor,
+            "_require_dispatch_guard",
+            AsyncMock(side_effect=[None, DispatchGuardUnavailableError("lost guard")]),
+        )
+    elif source == "journal":
+        fault.setattr(executor_module, "require_unrotated_submit", timeout)
+    elif source == "pricing":
+        fault.setattr(executor, "_require_current_submit_caps", AsyncMock())
+        fault.setattr(repo, "get_instrument_public_id_by_symbol", timeout)
+    else:
+        claim = DispatchGuardUnavailableError("read failed")
+        claim.__cause__ = TimeoutError()
+        errors = {
+            "wallet": LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE),
+            "claim": claim,
+            "rejection": DispatchRejectedError("already rejected"),
+        }
+        fault.setattr(executor, "_require_final_live_notional", AsyncMock())
+        fault.setattr(
+            executor, "_place_wallet_checked_order", AsyncMock(side_effect=errors[source])
+        )
 
 
 async def test_late_queued_false_frame_refuses_before_stale_lookup_or_any_venue_status(
@@ -243,17 +511,24 @@ async def test_marker_append_failure_never_falls_through_to_create_or_terminal_s
         assert await session.scalar(select(func.count()).select_from(VenueEvent)) == 0
 
 
+@pytest.mark.parametrize("blocked_wallet", [MATERIAL_WALLET, OTHER_MATERIAL_WALLET])
 async def test_distinct_new_false_intent_reaches_existing_create_transport(
     executor_material_repository: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
+    blocked_wallet: str,
 ) -> None:
-    """A blocked logical UUID does not ban an independently authored false intent.
+    """An independent wallet can submit despite another wallet's quarantined buy.
 
-    Given: An old command is quarantined and a separate new UUID requests ordinary execution,
+    Given: A quarantined buy and a distinct ordinary buy in the same or a different wallet,
     When: The new command reaches final CREATE with matching material,
-    Then: Its existing client transport runs once with post_only=False.
+    Then: Only the independent wallet reaches the transport, once with post_only=False.
     """
-    old = await seed_command_history(executor_material_repository, "old-conflict", (True, False))
+    old = await seed_command_history(
+        executor_material_repository,
+        "old-conflict",
+        (True, False),
+        intent=MaterialIntent(wallet_public_id=blocked_wallet),
+    )
     with pytest.raises(TradeCommandMaterialChangedError):
         await executor_material_repository.require_consistent_trade_command_material(old)
     new = await seed_command_history(executor_material_repository, "healthy", (False,))
@@ -267,12 +542,17 @@ async def test_distinct_new_false_intent_reaches_existing_create_transport(
         executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
     )
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
-    assert await executor._execute_live_order(request) == "venue-created"
-    send = cast(AsyncMock, client.create_order)
-    send.assert_awaited_once()
-    assert send.await_args is not None
-    assert send.await_args.args[0].post_only is False
     assert old != new
+    send = cast(AsyncMock, client.create_order)
+    if blocked_wallet == MATERIAL_WALLET:
+        with pytest.raises(DispatchGuardUnavailableError, match="unresolved"):
+            await executor._execute_live_order(request)
+        send.assert_not_awaited()
+    else:
+        assert await executor._execute_live_order(request) == "venue-created"
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert send.await_args.args[0].post_only is False
 
 
 async def test_actual_paper_create_requires_matching_durable_material(
@@ -522,6 +802,8 @@ async def test_non_sql_repository_contract_requires_explicit_matching_material(
     repository = MagicMock(spec=Repository)
     repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=command)
     repository.require_consistent_trade_command_material = AsyncMock(return_value=command)
+    repository.session = executor_material_repository.session
+    repository.dialect_name = executor_material_repository.dialect_name
     client = _client()
     executor = MaterialExecutor(executor_material_repository, client)
     executor.repository = repository

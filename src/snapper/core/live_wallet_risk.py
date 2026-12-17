@@ -29,9 +29,13 @@ from datetime import timedelta
 from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
+from decimal import InvalidOperation
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import OrderExecution
+from snapper.core.live_halt_risk import on_step
+from snapper.core.live_halt_risk import remaining_claim
 
 LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
 LIVE_WALLET_SETTLEMENT_DELAY_SECONDS = "live_wallet_settlement_delay_seconds"
@@ -79,6 +83,18 @@ def wallet_decimal(value: object) -> Decimal:
     return result
 
 
+def is_settlement_currency_base(instrument: str) -> bool:
+    """Identify a pair that trades the wallet's settlement currency as its base.
+
+    Args:
+        instrument: Native venue symbol.
+
+    Returns:
+        Whether the pair's base is the wallet's settlement currency.
+    """
+    return instrument.startswith(f"{SETTLEMENT_CURRENCY}-")
+
+
 @dataclass(frozen=True)
 class WalletOrderTerms:
     """The executable material of one spot or margin order.
@@ -113,20 +129,20 @@ class WalletOrderTerms:
 
     @property
     def consumes(self) -> tuple[str, str] | None:
-        """Name the holding this order can use up.
+        """Name the holding used for exit eligibility and exposure accounting.
 
         Cash and margin are different products. A cash sell uses the held base
         asset, and a margin order uses the opposite margin side of its own pair.
         A cash limit buy of the settlement currency pays with the quote asset,
         so it uses that balance. A market buy of it has no price and names
-        nothing. Every other cash buy uses nothing that counts as an exit.
+        nothing. Other cash buys still claim quote custody for coverage checks.
 
         Returns:
             The holding key, or None.
         """
         if self.leverage is not None:
             return self.instrument, "short" if self.side == "buy" else "long"
-        if self.instrument.startswith(f"{SETTLEMENT_CURRENCY}-"):
+        if is_settlement_currency_base(self.instrument):
             paying = self.side == "buy" and self.price is not None
             return (self.asset, "spot") if paying else None
         return None if self.side == "buy" else (self.asset, "spot")
@@ -470,9 +486,7 @@ class WalletReservation:
         account = self.send.account_id
         if current.account_id != account or current.requested_at < earliest:
             return None
-        if not self.terminal.filled:
-            return "closed"
-        if not self.settled:
+        if self.terminal.filled and not self.settled:
             return "settled"
         if previous is None or previous.account_id != account or previous.requested_at < earliest:
             return None
@@ -514,6 +528,75 @@ def pending_quantities(
     return pending
 
 
+def exit_claims(
+    evidence: WalletEvidence, reservations: Iterable[WalletReservation]
+) -> list[WalletOrderTerms]:
+    """List what every other order may still take from the held quantities.
+
+    A reservation claims everything it sent, or everything it reserved when
+    nothing was sent, until it closes. Neither a partial execution nor
+    Kraken's report of the end of the order shrinks that claim, because the
+    balance may not show the execution yet. An exit that the rest does not
+    cover waits for the reservation to close. Open orders placed outside
+    Snapper claim their working remainder. Exposure still counts what
+    :func:`pending_quantities` counts.
+
+    Args:
+        evidence: Current account snapshot.
+        reservations: Reservations that still claim, without the candidate.
+
+    Returns:
+        The terms of every claim at its full quantity.
+    """
+    held = list(reservations)
+    claims = [
+        item.terms if item.send is None else replace(item.terms, quantity=item.send.quantity)
+        for item in held
+    ]
+    for order in evidence.orders:
+        remainder = order.terms.quantity - order.filled
+        if remainder > 0 and not any(item.holds(order) for item in held):
+            claims.append(replace(order.terms, quantity=remainder))
+    return claims
+
+
+def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
+    """Compare Kraken's report of an ended order with its durable fill events.
+
+    Every stated final must match Kraken's report. Only identified fills account
+    for the total, but any fill row that shows more than the report disagrees.
+    Every total is compared on the instrument's quantity step, see
+    :func:`snapper.core.live_halt_risk.on_step`.
+
+    Args:
+        terminal: Kraken's terminal report of the order.
+        execution: Identified fills and stated cumulative of the order.
+
+    Returns:
+        ``accounted`` when both totals agree and the fills reach them,
+        ``disagrees`` when any final differs or a fill row exceeds Kraken's
+        report, else ``missing``, while fills are still owed.
+    """
+    sizes = (terminal.filled, execution.executed, execution.cumulative, execution.floor)
+    if any(
+        size is not None and (not size.is_finite() or size < 0)
+        for size in (*sizes, *execution.final_totals)
+    ):
+        return "disagrees"
+    step = execution.step
+    try:
+        reported = on_step(terminal.filled, step)
+        seen = on_step(max(execution.executed, execution.floor), step)
+        if execution.conflicting_total(terminal.filled) is not None or remaining_claim(
+            seen, reported
+        ):
+            return "disagrees"
+        missing = remaining_claim(reported, on_step(execution.executed, step))
+    except InvalidOperation:
+        return "disagrees"
+    return "missing" if missing else "accounted"
+
+
 def uncovered_quantity(
     evidence: WalletEvidence, terms: WalletOrderTerms, pending: Sequence[WalletOrderTerms]
 ) -> Decimal:
@@ -523,19 +606,37 @@ def uncovered_quantity(
         evidence: Current account snapshot.
         terms: Order asking to reduce a holding.
         pending: Every other counted order. Those that can use up the same
-            holding are subtracted from it first.
+            holding are subtracted from it first. An unpriced buy sharing
+            the quote custody makes the entire candidate quantity unproven.
 
     Returns:
         Zero for an exit covered in full, otherwise the uncovered part in units
         of the holding.
     """
-    if terms.reduces is None:
+    holding = terms.reduces
+    if holding is None:
         return terms.consumed
-    promised = sum(
-        (order.consumed for order in pending if order.consumes == terms.reduces), Decimal(0)
-    )
-    available = max(Decimal(0), evidence.held(terms.reduces) - promised)
+    available = evidence.held(holding)
+    for order in pending:
+        claim = _holding_claim(order, holding)
+        if claim is None:
+            return terms.consumed
+        available -= claim
+    available = max(Decimal(0), available)
     return max(Decimal(0), terms.consumed - available)
+
+
+def _holding_claim(order: WalletOrderTerms, holding: tuple[str, str]) -> Decimal | None:
+    """Measure an order's custody claim, with None for an unpriced cash buy.
+
+    A buy can spend its quote asset even when it opens exposure in its base.
+    """
+    if order.leverage is None and order.side == "buy":
+        _, _, quote = order.instrument.partition("-")
+        if (quote, "spot") != holding:
+            return Decimal(0)
+        return None if order.price is None or order.price <= 0 else order.quantity * order.price
+    return order.consumed if order.consumes == holding else Decimal(0)
 
 
 def wallet_exposure_eur(

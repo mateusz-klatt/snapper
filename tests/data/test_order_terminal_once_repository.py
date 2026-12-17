@@ -2,11 +2,13 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import PropertyMock
 from unittest.mock import patch
 
@@ -15,6 +17,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventInsertRow
 
@@ -214,9 +217,11 @@ async def test_independent_engines_race_on_one_file(
     release = asyncio.Event()
     begin = repository._begin_order_terminal_transaction
 
-    async def held_begin(session: AsyncSession, client_order_id: str) -> None:
+    async def held_begin(
+        session: AsyncSession, wallet: str, client_order_id: str, *, fence: bool
+    ) -> None:
         """Open the transaction, then wait inside it until released."""
-        await begin(session, client_order_id)
+        await begin(session, wallet, client_order_id, fence=fence)
         entered.set()
         await release.wait()
 
@@ -289,20 +294,98 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
 
     Given: a PostgreSQL repository and a fresh session,
     When: the record-once transaction is opened for an order,
-    Then: READ COMMITTED is set first and the advisory lock is keyed by the
-        full client order id.
+    Then: READ COMMITTED is set first and the advisory lock is the shared
+        order lock, keyed by the wallet and the full client order id.
     """
     repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
     session = AsyncMock(spec=AsyncSession)
     with patch.object(
         SQLAlchemyRepository, "dialect_name", new_callable=PropertyMock, return_value="postgresql"
     ):
-        await repository._begin_order_terminal_transaction(session, "cid-7")
+        await repository._begin_order_terminal_transaction(session, "wallet-1", "cid-7")
 
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     assert statements[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
-    assert "hashtextextended('order_terminal:' || :client_order_id, 0)" in statements[1]
-    assert session.execute.await_args_list[1].args[1] == {"client_order_id": "cid-7"}
+    assert "hashtextextended(:name, 0)" in statements[1]
+    assert session.execute.await_args_list[1].args[1] == {"name": "order_resolution:wallet-1:cid-7"}
+
+
+@pytest.mark.parametrize(
+    ("event_type", "exchange", "mode", "fenced"),
+    [
+        ("fill_observed", "kraken", "live", True),
+        ("order_terminal", "kraken", "live", True),
+        ("order_terminal", "kraken", "paper", False),
+        ("order_terminal", "kraken-futures", "live", False),
+        ("order_accepted", "kraken", "live", False),
+        ("fill_observed", "kraken_futures", "live", True),
+        ("fill_observed", "kraken", "paper", False),
+    ],
+)
+async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
+    event_type: str, exchange: str, mode: str, fenced: bool
+) -> None:
+    """Acquire the wallet fence before publishing evidence that can restore a claim."""
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    session = AsyncMock(spec=AsyncSession, add=MagicMock())
+    session.execute.return_value.first = MagicMock(return_value=None)
+    session.scalar.return_value = None
+
+    @asynccontextmanager
+    async def open_session() -> AsyncIterator[AsyncSession]:
+        """Return the captured transaction without opening a PostgreSQL connection."""
+        yield session
+
+    calls = MagicMock()
+    calls.attach_mock(session.execute, "execute")
+    calls.attach_mock(session.add, "add")
+    row = _event(event_type=event_type)
+    row["exchange"] = exchange
+    row["mode"] = mode
+    with (
+        patch.object(
+            SQLAlchemyRepository,
+            "dialect_name",
+            new_callable=PropertyMock,
+            return_value="postgresql",
+        ),
+        patch.object(repository, "session", open_session),
+    ):
+        if event_type == "order_terminal":
+            await repository.insert_order_terminal_once(row)
+        else:
+            await repository.insert_venue_event(row)
+
+    sql = [str(call.args[0]) for call in session.execute.await_args_list]
+    wallet_locks = [i for i, statement in enumerate(sql) if "execution_fence" in statement]
+    assert len(wallet_locks) == int(fenced)
+    if fenced:
+        wallet_index = wallet_locks[0]
+        assert session.execute.await_args_list[wallet_index].args[1] == {"wid": _WALLET}
+        assert [call[0] for call in calls.mock_calls].index("add") > wallet_index
+    if event_type == "order_terminal" or (event_type == "fill_observed" and mode == "live"):
+        assert sql[0] == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+        assert "hashtextextended(:name, 0)" in sql[1 + int(fenced)]
+
+
+async def test_live_fill_without_client_id_still_fences_kraken_inventory() -> None:
+    """Preserve wallet serialization for fills without an order identity.
+
+    Given: a live Kraken observation with a wallet but no client order ID,
+    When: the writer cannot choose an order lock,
+    Then: it still takes the original wallet fence before the insert.
+    """
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    session = AsyncMock(spec=AsyncSession, add=MagicMock())
+    row = _event(event_type="fill_observed", client_order_id=None)
+    with patch.object(
+        SQLAlchemyRepository, "dialect_name", new_callable=PropertyMock, return_value="postgresql"
+    ):
+        await repository._stage_venue_event(session, row, caller_fenced=False)
+    session.execute.assert_awaited_once()
+    assert "execution_fence" in str(session.execute.await_args.args[0])
+    session.scalar.assert_not_awaited()
+    session.add.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -321,7 +404,7 @@ async def test_unsupported_dialect_fails_closed() -> None:
         ),
         pytest.raises(NotImplementedError, match="dialect=oracle"),
     ):
-        await repository._begin_order_terminal_transaction(session, "cid-7")
+        await repository._begin_order_terminal_transaction(session, "wallet-1", "cid-7")
     session.execute.assert_not_awaited()
 
 
@@ -361,3 +444,24 @@ async def test_latest_received_at_filters_types_and_statuses(
     assert await read("cid-1", ("order_terminal",)) == times[4]
     assert await read("cid-1", ("order_terminal",), ("filled", "closed")) is None
     assert await read("cid-missing", ("order_terminal",)) is None
+
+
+@pytest.mark.asyncio
+async def test_same_client_id_does_not_hide_another_wallet_terminal(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Track retry evidence separately for each live wallet.
+
+    Given: A different wallet recorded a terminal for the same client order ID.
+    When: The local executor retries its own terminal after a restart.
+    Then: The foreign event cannot suppress it and the retry remains idempotent.
+    """
+    foreign = _event()
+    foreign["wallet_public_id"] = "01976e5a-7123-4555-8000-bbbbbbbbbbbb"
+    assert await repository.insert_order_terminal_once(foreign)
+    identity = GuardKey(_WALLET, "kraken", "cid-1")
+    assert not await repository.has_venue_event(identity, "order_terminal")
+    assert await repository.insert_order_terminal_once(_event(sequence_id=2))
+    assert await repository.has_venue_event(identity, "order_terminal")
+    assert not await repository.insert_order_terminal_once(_event(sequence_id=3))
+    assert await _terminal_count(repository, "cid-1") == 2

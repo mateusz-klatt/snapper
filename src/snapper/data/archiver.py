@@ -31,7 +31,9 @@ from dataclasses import field
 from datetime import UTC
 from datetime import date
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
+from itertools import batched
 from itertools import chain
 from pathlib import Path
 from shutil import copymode
@@ -44,6 +46,11 @@ from sqlalchemy import Boolean
 from sqlalchemy import DateTime
 from sqlalchemy import Float
 from sqlalchemy import Integer
+from sqlalchemy import String
+from sqlalchemy import cast
+from sqlalchemy import delete
+from sqlalchemy import func
+from sqlalchemy import select
 from sqlalchemy.types import TypeDecorator
 
 from snapper.core.json_types import JsonValue
@@ -55,6 +62,10 @@ from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentUnderlyingMapping
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossOutage
+from snapper.data.models import LiveLossSample
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import Order
 from snapper.data.models import Position
@@ -631,6 +642,27 @@ EVENT_TABLES: dict[str, EventTableSpec] = {
         ),
         group_column=None,
     ),
+    "live_loss_samples": EventTableSpec(
+        model=LiveLossSample,
+        columns=(
+            *_TEMPORAL_COLUMNS,
+            "wallet_id",
+            "account_id",
+            "requested_at",
+            "valid",
+            "invalid_reason",
+            "kraken_eur",
+            "own_eur",
+            "equity_eur",
+            "loss_eur",
+            "breach",
+            "exposure",
+            "anchor_id",
+            "ledger_through",
+            "evidence",
+        ),
+        group_column=None,
+    ),
     "control": EventTableSpec(
         model=Control,
         columns=(
@@ -929,7 +961,7 @@ class EventArchiver:
       exchange and archive_symbol via ``instrument_public_id``.
     - **Order-bound** (Execution): partitioned by exchange and
       archive_symbol via ``order_public_id`` -> Order -> Instrument.
-    - **Flat** (Telemetry, Control): no instrument partitioning.
+    - **Flat** (Telemetry, Control, LiveLossSample): no instrument partitioning.
 
     CSV files contain full temporal metadata (``public_id``, ``timestamp``,
     ``known_to``, ``session_id``, ``sequence_id``) plus all domain columns.
@@ -975,7 +1007,8 @@ class EventArchiver:
 
         Args:
             table: Event table name (``ticks``, ``trades``, ``signals``,
-                ``executions``, ``telemetry``, ``control``).
+                ``executions``, ``telemetry``, ``control``,
+                ``live_loss_samples``).
             exchange: Filter by exchange (instrument/order-bound only).
             archive_symbol: Filter by archive_symbol.
             day_start: First day (inclusive) of timestamp range.
@@ -1044,13 +1077,61 @@ class EventArchiver:
 
         rows_purged = 0
         if purge and row_ids:
-            rows_purged = self._repo.delete_rows_by_id(spec.model, row_ids)
+            rows_purged = self._purge_events(spec, row_ids)
 
         return ExportResult(
             files_written=files_written,
             rows_exported=len(row_ids),
             rows_purged=rows_purged,
         )
+
+    def _purge_events(self, spec: EventTableSpec, row_ids: list[int]) -> int:
+        """Check loss references in the delete, even for an operator's manual purge.
+
+        A new anchor can only cite a fresh sample. The watch can only cite
+        the latest valid one or an anchor. Keep the latest identified account
+        too, so pruning old evidence cannot reactivate a moved account, and
+        every reference a funding entry was detected against.
+        """
+        if spec.model is not LiveLossSample:
+            return self._repo.delete_rows_by_id(spec.model, row_ids)
+        sample = LiveLossSample
+        latest = (
+            select(func.max(sample.id))
+            .where(sample.valid)
+            .group_by(sample.wallet_id, sample.account_id)
+        )
+        identities = (
+            select(func.max(sample.id))
+            .where(sample.account_id.is_not(None))
+            .group_by(sample.wallet_id)
+        )
+        confirms = sample.evidence["confirms_breach"].as_string()
+        cited = select(confirms).where(confirms.is_not(None))
+        expired = (
+            delete(sample)
+            .where(
+                sample.timestamp < datetime.now(UTC) - timedelta(days=30),
+                sample.id.not_in(latest),
+                sample.id.not_in(identities),
+                sample.public_id.not_in(select(LiveLossAnchor.sample_id)),
+                sample.public_id.not_in(select(LiveLossOutage.sample_id)),
+                sample.public_id.not_in(
+                    select(LiveLossFunding.reference_sample_id).where(
+                        LiveLossFunding.reference_sample_id.is_not(None)
+                    )
+                ),
+                confirms.is_(None),
+                cast(sample.public_id, String).not_in(cited),
+            )
+            .returning(sample.id)
+        )
+        with self._repo.get_session() as session:
+            count = 0
+            for batch in batched(row_ids, 500, strict=False):
+                count += len(session.scalars(expired.where(sample.id.in_(batch))).all())
+            session.commit()
+        return count
 
     def _group_rows(
         self,

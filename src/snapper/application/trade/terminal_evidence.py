@@ -1,6 +1,7 @@
 """Match durable order observations consistently during trader and executor recovery."""
 
 from snapper.core.numeric import is_positive_finite
+from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import VenueEventRow
 
@@ -20,12 +21,13 @@ def scoped_order_events(
         Observations without a conflicting order or owner.
     """
     venue_id = order["exchange_order_id"]
+    target_wallet = canonical_wallet(wallet)
     return [
         event
         for event in events
         if event["client_order_id"] == order["client_order_id"]
         and event["shard_key"] == shard
-        and event.get("wallet_public_id") == wallet
+        and canonical_wallet(event.get("wallet_public_id") or "") == target_wallet
         and (
             not venue_id or not event["exchange_order_id"] or event["exchange_order_id"] == venue_id
         )

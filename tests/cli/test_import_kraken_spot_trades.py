@@ -426,13 +426,14 @@ def test_apply_refuses_an_existing_receipt(
     absent = tmp_path / "absent.json"
     if symlink:
         receipt.symlink_to(absent)
+        original_target = receipt.readlink()
     else:
         receipt.write_text("existing receipt", encoding="utf-8")
 
     assert importer.main(_apply_args(argv, digest, receipt)) == 1
     assert "receipt" in capsys.readouterr().err.lower()
     if symlink:
-        assert receipt.readlink() == absent
+        assert receipt.readlink() == original_target
         assert not absent.exists()
     else:
         assert receipt.read_text(encoding="utf-8") == "existing receipt"
