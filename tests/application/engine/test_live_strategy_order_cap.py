@@ -33,6 +33,9 @@ from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.strategy_admission import LiveStrategyScope
+from snapper.application.process_manager.strategy_admission import _live_inventory_scopes
+from snapper.application.process_manager.strategy_admission import _resolve_inventory_wallet_id
+from snapper.application.process_manager.strategy_admission import _strategy_inventory_identity
 from snapper.application.process_manager.strategy_admission import resolve_live_signal_policy
 from snapper.application.process_manager.strategy_admission import resolve_live_strategy_start
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -47,11 +50,14 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
 from snapper.data.models import Operator
+from snapper.data.models import Order
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import Setting
+from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
@@ -239,6 +245,35 @@ def _signal(
     return signal
 
 
+async def _store_signal(
+    repo: SQLAlchemyRepository,
+    signal: SignalData,
+    *,
+    instrument_public_id: str = _INSTRUMENT_ID,
+) -> SignalData:
+    """Persist a matching active Signal row before routing a live opening signal."""
+    async with repo.session() as session:
+        session.add(
+            Signal(
+                public_id=signal.public_id,
+                instrument_public_id=instrument_public_id,
+                wallet_public_id=signal.wallet_public_id or "",
+                operator_public_id=signal.operator_public_id,
+                fired_at=signal.fired_at,
+                side=signal.side,
+                strength=signal.strength,
+                reason=signal.reason or "test",
+                strategy_name=signal.strategy_name,
+                price=signal.price,
+                timestamp=signal.timestamp,
+                session_id=signal.session_id,
+                sequence_id=signal.sequence_id,
+            )
+        )
+        await session.commit()
+    return signal
+
+
 def _trader(config: _Config) -> TraderCoordinator:
     """Wire the real trader, repository and outbox without a broker socket."""
     trader = TraderCoordinator()
@@ -300,7 +335,8 @@ async def test_live_cap_refuses_before_paired_group_and_command_writes(live_db: 
     await _create(live_db, "process_btc", enabled=True)
     trader = _trader(live_db)
     assert trader.outbox is not None
-    await trader._on_signal(_signal(strength=0.00006001, grouped=True))
+    oversized = await _store_signal(live_db.repo, _signal(strength=0.00006001, grouped=True))
+    await trader._on_signal(oversized)
     async with live_db.repo.session() as session:
         assert await session.scalar(select(func.count()).select_from(PairedExecutionGroup)) == 0
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
@@ -341,11 +377,11 @@ async def test_live_cap_reads_backfilled_policy_before_next_order(live_db: _Conf
     low = {**_params(), "max_order_base_qty": 0.00005, "order_base_qty": 0.00005}
     await _create(live_db, name, enabled=True, parameters=low)
     trader = _trader(live_db)
-    await trader._on_signal(_signal())
+    await trader._on_signal(await _store_signal(live_db.repo, _signal()))
     await live_db.writer.update_process_config_parameters(
         name=name, parameters=_params(), updated_by="operator"
     )
-    await trader._on_signal(_signal())
+    await trader._on_signal(await _store_signal(live_db.repo, _signal()))
     assert trader.outbox is not None and trader.outbox._wake.is_set()
     async with live_db.repo.session() as session:
         command = (await session.scalars(select(TradeCommand))).one()
@@ -450,9 +486,10 @@ async def test_live_policy_requires_unique_named_owner(live_db: _Config) -> None
     await _seed_setting(live_db.repo, "processXignored", "not-json")
     await _seed_setting(live_db.repo, "Process_ignored", "not-json")
     await _create(live_db, "process_btc", enabled=True)
-    assert (
-        await resolve_live_signal_policy(live_db.repo, _signal())
-    ).max_order_base_qty == Decimal("0.00006")
+    stored = await _store_signal(live_db.repo, _signal())
+    assert (await resolve_live_signal_policy(live_db.repo, stored)).max_order_base_qty == Decimal(
+        "0.00006"
+    )
     wrong = _signal().model_copy(update={"operator_public_id": str(uuid4())})
     with pytest.raises(StrategyScopeError, match="strategy and operator"):
         await resolve_live_signal_policy(live_db.repo, wrong)
@@ -507,7 +544,7 @@ async def _assert_listener_recovers(
     trader: TraderCoordinator, bad_frame: bytes | list[bytes]
 ) -> list[str]:
     """Run the real listener through a failing frame and a durable follow-up command."""
-    followup = _signal()
+    followup = await _store_signal(trader.repository, _signal())
     socket = MagicMock()
     topic = _TOPIC.encode()
     socket.recv_multipart = AsyncMock(
@@ -576,7 +613,9 @@ async def test_signal_listener_survives_downstream_refusal(
     owner = trader if site == "_get_or_create_signal_engine" else live_db.repo
     operation = AsyncMock(wraps=getattr(owner, site), side_effect=[error, DEFAULT])
     monkeypatch.setattr(owner, site, operation)
-    signal = _signal(grouped=site == "ensure_paired_execution_group")
+    signal = await _store_signal(
+        live_db.repo, _signal(grouped=site == "ensure_paired_execution_group")
+    )
     errors = await _assert_listener_recovers(trader, signal.publish_to(_TOPIC))
     assert operation.await_count >= 1
     reason = str(error) or type(error).__name__
@@ -1516,3 +1555,343 @@ async def test_invalid_supplied_paper_cap_is_rejected_at_write(live_db: _Config)
     }
     with pytest.raises(StrategyScopeError, match="max_order_base_qty"):
         await _create(live_db, "paper", parameters=params)
+
+
+async def _seed_owned_fill(
+    repo: SQLAlchemyRepository,
+    *,
+    side: str = "buy",
+    strategy_name: str = "process_btc",
+    scope_sequence: int = 1,
+) -> None:
+    """Seed one attributed live strategy execution in the test database."""
+    now = datetime.now(UTC)
+    provenance = {
+        "timestamp": now,
+        "session_id": f"fill-{scope_sequence}",
+        "sequence_id": scope_sequence,
+    }
+    signal_id = str(uuid4())
+    client_id = f"cid-{scope_sequence}"
+    order_id = str(uuid4())
+    async with repo.session() as session:
+        session.add_all(
+            [
+                Signal(
+                    public_id=signal_id,
+                    instrument_public_id=_INSTRUMENT_ID,
+                    wallet_public_id=_WALLET,
+                    operator_public_id=_OPERATOR,
+                    fired_at=now,
+                    side=side,
+                    strength=_QUANTITY,
+                    reason="SMA50 test",
+                    strategy_name=strategy_name,
+                    price=50_000.0,
+                    **provenance,
+                ),
+                TradeCommand(
+                    public_id=str(uuid4()),
+                    command_type="create",
+                    shard_key=f"kraken.{_INSTRUMENT}.live",
+                    wallet_public_id=_WALLET,
+                    exchange="kraken",
+                    instrument=_INSTRUMENT,
+                    mode="live",
+                    strategy_id="signal",
+                    client_order_id=client_id,
+                    venue_client_id=client_id,
+                    side=side,
+                    order_type="market",
+                    quantity=_QUANTITY,
+                    status="filled",
+                    created_at=now,
+                    source_surface="strategy",
+                    signal_public_id=signal_id,
+                    **provenance,
+                ),
+                Order(
+                    public_id=order_id,
+                    instrument_public_id=_INSTRUMENT_ID,
+                    wallet_public_id=_WALLET,
+                    mode="live",
+                    client_order_id=client_id,
+                    created_at=now,
+                    side=side,
+                    order_type="market",
+                    size=_QUANTITY,
+                    filled_size=_QUANTITY,
+                    status="filled",
+                    **provenance,
+                ),
+                Execution(
+                    public_id=str(uuid4()),
+                    order_public_id=order_id,
+                    wallet_public_id=_WALLET,
+                    exchange="kraken",
+                    mode="live",
+                    scope_sequence=scope_sequence,
+                    exec_id=f"exec-{scope_sequence}",
+                    side=side,
+                    status="filled",
+                    price=50_000.0,
+                    size=_QUANTITY,
+                    size_decimal=str(Decimal(str(_QUANTITY))),
+                    fee=0.01,
+                    fee_asset="EUR",
+                    numeric_provenance="venue_raw",
+                    **provenance,
+                ),
+            ]
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "missing",
+        "wrong_wallet",
+        "wrong_strategy",
+        "wrong_operator",
+        "wrong_instrument",
+        "wrong_side",
+        "wrong_strength",
+    ],
+)
+async def test_live_opening_signal_requires_matching_stored_signal_record(
+    live_db: _Config, tamper: str
+) -> None:
+    """Live non-AI opening signals must match an active stored Signal row.
+
+    Given: An enabled live strategy and either no stored Signal or one with a
+        mismatched wallet, strategy, operator, instrument, side, or strength,
+    When: resolve_live_signal_policy evaluates the incoming SignalData,
+    Then: Admission fails with StrategyScopeError until an exact stored match exists.
+    """
+    await _create(live_db, "process_btc", enabled=True)
+    incoming = _signal()
+    if tamper == "wrong_instrument":
+        now = datetime.now(UTC)
+        eth_sym = str(uuid4())
+        eth_inst = str(uuid4())
+        async with live_db.repo.session() as session:
+            session.add_all(
+                [
+                    Symbol(
+                        public_id=eth_sym,
+                        native_symbol="ETH-EUR",
+                        base="ETH",
+                        quote="EUR",
+                        created_at=now,
+                        timestamp=now,
+                        session_id="eth",
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id=eth_inst,
+                        symbol_public_id=eth_sym,
+                        exchange="kraken",
+                        timestamp=now,
+                        session_id="eth",
+                        sequence_id=1,
+                    ),
+                ]
+            )
+            await session.commit()
+        await _store_signal(live_db.repo, incoming, instrument_public_id=eth_inst)
+    elif tamper != "missing":
+        overrides: dict[str, dict[str, object]] = {
+            "wrong_wallet": {"wallet_public_id": str(uuid4())},
+            "wrong_strategy": {"strategy_name": "other_strategy"},
+            "wrong_operator": {"operator_public_id": str(uuid4())},
+            "wrong_side": {"side": "sell"},
+            "wrong_strength": {"strength": _QUANTITY / 2},
+        }
+        await _store_signal(live_db.repo, incoming.model_copy(update=overrides[tamper]))
+
+    with pytest.raises(StrategyScopeError, match="stored signal record"):
+        await resolve_live_signal_policy(live_db.repo, incoming)
+
+    valid = await _store_signal(live_db.repo, _signal())
+    policy = await resolve_live_signal_policy(live_db.repo, valid)
+    assert policy.max_order_base_qty == Decimal(str(_QUANTITY))
+
+
+@pytest.mark.parametrize("mode", ["flat", "ai_review", "oneshot"])
+async def test_flat_ai_and_oneshot_signals_bypass_non_ai_signal_store_check(
+    live_db: _Config, mode: str
+) -> None:
+    """Flat exits, AI-reviewed entries, and oneshot signals keep their dedicated paths.
+
+    Given: An enabled live strategy with no stored Signal row in the database,
+    When: resolve_live_signal_policy receives a flat exit, an AI-reviewed signal,
+        or a oneshot_roundtrip signal,
+    Then: Policy resolution succeeds without blocking on a stored Signal row.
+    """
+    if mode == "oneshot":
+        await live_db.writer.create_process_config(
+            name="oneshot_btc",
+            class_path="snapper.strategies.process_wrapper.StrategyProcess",
+            method="start",
+            enabled=True,
+            mode="thread",
+            parameters=_params("oneshot_btc"),
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.STRATEGY,
+            template="oneshot_roundtrip",
+            tags=(),
+        )
+        sig = _signal().model_copy(update={"strategy_name": "oneshot_btc"})
+    elif mode == "flat":
+        await _create(live_db, "process_btc", enabled=True)
+        sig = _signal(strength=0.0)
+    else:
+        await _create(live_db, "process_btc", enabled=True)
+        sig = _signal().model_copy(update={"ai_review_public_id": str(uuid4())})
+
+    policy = await resolve_live_signal_policy(live_db.repo, sig)
+    assert policy.max_order_base_qty == Decimal(str(_QUANTITY))
+
+
+async def test_live_config_write_refuses_renaming_or_retargeting_while_holding_owned_lot(
+    live_db: _Config,
+) -> None:
+    """Renaming or retargeting a live strategy while it holds coins fails closed.
+
+    Given: A live strategy holding an attributed BTC-EUR lot,
+    When: Config updates attempt to rename, switch to paper, change wallet, or
+        drop BTC-EUR, versus disabling, editing cap, canonicalizing wallet UUID,
+        or renaming after selling flat,
+    Then: Ownership-orphaning writes fail closed while safe edits and flat renames succeed.
+    """
+    other_wallet = "2044c43c-b148-498a-a41b-142e568534af"
+    eth_sym = str(uuid4())
+    eth_inst = str(uuid4())
+    now = datetime.now(UTC)
+    provenance = {"timestamp": now, "session_id": "extra", "sequence_id": 2}
+    async with live_db.repo.session() as session:
+        session.add_all(
+            [
+                Wallet(public_id=other_wallet, label="other", is_paper=False, **provenance),
+                Symbol(
+                    public_id=eth_sym,
+                    native_symbol="ETH-EUR",
+                    base="ETH",
+                    quote="EUR",
+                    created_at=now,
+                    **provenance,
+                ),
+                Instrument(
+                    public_id=eth_inst,
+                    symbol_public_id=eth_sym,
+                    exchange="kraken",
+                    **provenance,
+                ),
+                WalletOperatorScopeGrant(
+                    wallet_public_id=other_wallet,
+                    operator_public_id=_OPERATOR,
+                    granted_by_user_public_id=str(uuid4()),
+                    scope_kind="instrument",
+                    instrument_public_id=_INSTRUMENT_ID,
+                    **provenance,
+                ),
+                WalletOperatorScopeGrant(
+                    wallet_public_id=_WALLET,
+                    operator_public_id=_OPERATOR,
+                    granted_by_user_public_id=str(uuid4()),
+                    scope_kind="instrument",
+                    instrument_public_id=eth_inst,
+                    **provenance,
+                ),
+            ]
+        )
+        await session.commit()
+
+    await _create(live_db, "process_btc", enabled=True)
+    await _seed_owned_fill(live_db.repo, side="buy", scope_sequence=1)
+
+    for bad_params in (
+        _params("renamed_btc"),
+        {**_params(), "exchange": "paper"},
+        {**_params(), "wallet_public_id": "label:other"},
+        {**_params(), "outputs": ["ETH-EUR"]},
+    ):
+        with pytest.raises(StrategyScopeError, match="Cannot rename or retarget"):
+            await live_db.writer.update_process_config_parameters(
+                name="process_btc", parameters=bad_params, updated_by="ops"
+            )
+
+    await live_db.writer.update_process_config(name="process_btc", enabled=False, updated_by="ops")
+    await live_db.writer.update_process_config_parameters(
+        name="process_btc",
+        parameters={
+            **_params(),
+            "wallet_public_id": _WALLET,
+            "max_order_base_qty": 0.00005,
+            "order_base_qty": 0.00005,
+        },
+        updated_by="ops",
+    )
+
+    await _seed_owned_fill(live_db.repo, side="sell", scope_sequence=2)
+    await live_db.writer.update_process_config_parameters(
+        name="process_btc", parameters=_params("renamed_btc"), updated_by="ops"
+    )
+
+
+async def test_live_inventory_scope_helpers_cover_ai_paper_and_malformed_configs(
+    live_db: _Config,
+) -> None:
+    """Ownership scope extraction handles AI IDs, missing symbols, and malformed rows.
+
+    Given: AI-reviewed, unregistered-output, paper, core, and invalid-wallet configs,
+    When: Ownership helpers and config updates evaluate them,
+    Then: AI renames succeed, unregistered symbols skip cleanly, and invalid refs return empty.
+    """
+    now = datetime.now(UTC)
+    assert await _resolve_inventory_wallet_id(live_db.repo, None, now) is None
+    assert await _resolve_inventory_wallet_id(live_db.repo, "   ", now) is None
+    assert await _resolve_inventory_wallet_id(live_db.repo, "label:missing", now) is None
+    assert await _resolve_inventory_wallet_id(live_db.repo, "not-a-uuid", now) is None
+    assert await _resolve_inventory_wallet_id(live_db.repo, _WALLET, now) == _WALLET
+    assert await _resolve_inventory_wallet_id(live_db.repo, "label:cash", now) == _WALLET
+
+    assert _strategy_inventory_identity({"params": {"ai_review_strategy_public_id": "ai-1"}}) == (
+        "ai-1",
+        None,
+    )
+    assert _strategy_inventory_identity({"name": "  "}) == (None, None)
+
+    core_cfg: JsonObject = {"class": "Core", "role": "core", "parameters": {}}
+    assert await _live_inventory_scopes(live_db.repo, "core", core_cfg, now) == set()
+    bad_outputs: JsonObject = {
+        "class": "Strategy",
+        "role": "strategy",
+        "parameters": {"exchange": "kraken", "outputs": "BTC-EUR", "name": "s"},
+    }
+    assert await _live_inventory_scopes(live_db.repo, "bad", bad_outputs, now) == set()
+    no_wallet: JsonObject = {
+        "class": "Strategy",
+        "role": "strategy",
+        "parameters": {"exchange": "kraken", "outputs": ["BTC-EUR"], "name": "s"},
+    }
+    assert await _live_inventory_scopes(live_db.repo, "nowallet", no_wallet, now) == set()
+
+    paper_params = {"name": "paper_s", "inputs": ["ticks"], "outputs": [_INSTRUMENT]}
+    await _create(live_db, "paper_s", parameters=paper_params)
+    await live_db.writer.update_process_config_parameters(
+        name="paper_s", parameters={**paper_params, "name": "paper_renamed"}, updated_by="ops"
+    )
+
+    ai_params = {**_params("ai_s"), "params": {"ai_review_strategy_public_id": str(uuid4())}}
+    await _create(live_db, "ai_s", parameters=ai_params)
+    await live_db.writer.update_process_config_parameters(
+        name="ai_s", parameters={**ai_params, "name": "ai_renamed"}, updated_by="ops"
+    )
+
+    unknown_out = {**_params("ghost_s"), "outputs": ["DOGE-EUR"]}
+    await _create(live_db, "ghost_s", parameters=unknown_out)
+    await live_db.writer.update_process_config_parameters(
+        name="ghost_s", parameters={**unknown_out, "name": "ghost_renamed"}, updated_by="ops"
+    )
