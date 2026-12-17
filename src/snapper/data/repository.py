@@ -27399,22 +27399,30 @@ class SQLAlchemyRepository(Repository):
                 }
                 for pos, inst, sym, cycle_pid in result.all()
             ]
-            if not current_marks:
+            if not current_marks or not rows:
                 return rows
-            return [await self._position_with_current_mark(s, row, as_of) for row in rows]
+            marks_by_instrument = await self._load_position_current_marks(
+                s,
+                [row["instrument_public_id"] for row in rows],
+                as_of,
+            )
+            return [
+                self._apply_position_current_mark(
+                    row,
+                    marks_by_instrument.get(row["instrument_public_id"]),
+                    as_of,
+                )
+                for row in rows
+            ]
 
-    async def _position_with_current_mark(
-        self,
-        session: AsyncSession,
+    @staticmethod
+    def _apply_position_current_mark(
         row: PositionRow,
+        quote: tuple[float, datetime] | None,
         as_of: datetime,
     ) -> PositionRow:
-        """Overlay one current position with the latest active 1m candle close."""
-        valuation_public_id = await self._position_valuation_instrument(
-            session, row["instrument_public_id"]
-        )
+        """Overlay one current position with a preloaded latest active 1m close."""
         marked = dict(row)
-        quote = await self._latest_position_candle_mark(session, valuation_public_id, as_of)
         if quote is None:
             marked["mark_price"] = None
             marked["marked_at"] = None
@@ -27434,55 +27442,99 @@ class SQLAlchemyRepository(Repository):
         return cast(PositionRow, marked)
 
     @staticmethod
+    async def _position_valuation_instruments(
+        session: AsyncSession,
+        instrument_public_ids: Sequence[str],
+    ) -> dict[str, str]:
+        """Resolve proven source valuation identities for a batch of instruments."""
+        unique_ids = list(dict.fromkeys(instrument_public_ids))
+        source_inst = aliased(Instrument)
+        stmt = (
+            select(
+                Instrument.public_id,
+                case(
+                    (Instrument.exchange != ExchangeEnum.PAPER.value, Instrument.public_id),
+                    else_=source_inst.public_id,
+                ),
+            )
+            .select_from(Instrument)
+            .outerjoin(
+                source_inst,
+                and_(
+                    Instrument.exchange == ExchangeEnum.PAPER.value,
+                    Instrument.source_exchange.is_not(None),
+                    source_inst.symbol_public_id == Instrument.symbol_public_id,
+                    source_inst.exchange == Instrument.source_exchange,
+                    source_inst.known_to == KNOWN_TO_MAX,
+                ),
+            )
+            .where(
+                Instrument.public_id.in_(unique_ids),
+                Instrument.known_to == KNOWN_TO_MAX,
+            )
+        )
+        rows = (await session.execute(stmt)).all()
+        return {inst_id: val_id for inst_id, val_id in rows if val_id is not None}
+
+    @classmethod
     async def _position_valuation_instrument(
+        cls,
         session: AsyncSession,
         instrument_public_id: str,
     ) -> str | None:
         """Resolve the proven source identity used to value one position."""
-        instrument = (
-            await session.execute(
-                select(
-                    Instrument.symbol_public_id,
-                    Instrument.exchange,
-                    Instrument.source_exchange,
-                ).where(
-                    Instrument.public_id == instrument_public_id,
-                    Instrument.known_to == KNOWN_TO_MAX,
-                )
-            )
-        ).one_or_none()
-        if instrument is None:
-            return None
-        symbol_public_id, exchange, source_exchange = instrument
-        if exchange != ExchangeEnum.PAPER.value:
-            return instrument_public_id
-        if source_exchange is None:
-            return None
-        return (
-            await session.execute(
-                select(Instrument.public_id).where(
-                    Instrument.symbol_public_id == symbol_public_id,
-                    Instrument.exchange == source_exchange,
-                    Instrument.known_to == KNOWN_TO_MAX,
-                )
-            )
-        ).scalar_one_or_none()
+        resolved = await cls._position_valuation_instruments(session, (instrument_public_id,))
+        return resolved.get(instrument_public_id)
 
     @staticmethod
-    async def _latest_position_candle_mark(
+    async def _latest_position_candle_marks(
         session: AsyncSession,
-        instrument_public_id: str | None,
+        valuation_public_ids: Sequence[str],
         as_of: datetime,
-    ) -> tuple[float, datetime] | None:
-        """Read the current candle mark using the position query's session."""
-        if instrument_public_id is None:
-            return None
-        row = (
-            await session.execute(_latest_active_1m_candle_query(instrument_public_id))
-        ).one_or_none()
-        if row is None:
-            return None
-        return candle_mark(row.close, row.open_at, as_of)
+    ) -> dict[str, tuple[float, datetime]]:
+        """Read latest active 1m candle marks for a batch of valuation instruments."""
+        unique_ids = list(dict.fromkeys(valuation_public_ids))
+        if not unique_ids:
+            return {}
+        latest_candle = _latest_active_1m_candle_query(Instrument.public_id.expression).correlate(
+            Instrument
+        )
+        stmt = select(
+            Instrument.public_id,
+            latest_candle.with_only_columns(Candle.close).scalar_subquery(),
+            latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+        ).where(
+            Instrument.public_id.in_(unique_ids),
+            Instrument.known_to == KNOWN_TO_MAX,
+        )
+        quotes: dict[str, tuple[float, datetime]] = {}
+        for inst_id, close, open_at in (await session.execute(stmt)).all():
+            if open_at is None:
+                continue
+            quote = candle_mark(close, open_at, as_of)
+            if quote is not None:
+                quotes[inst_id] = quote
+        return quotes
+
+    @classmethod
+    async def _load_position_current_marks(
+        cls,
+        session: AsyncSession,
+        instrument_public_ids: Sequence[str],
+        as_of: datetime,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Resolve current 1m candle marks for all positions in constant queries."""
+        valuation_by_instrument = await cls._position_valuation_instruments(
+            session, instrument_public_ids
+        )
+        quotes_by_valuation = await cls._latest_position_candle_marks(
+            session, list(valuation_by_instrument.values()), as_of
+        )
+        return {
+            inst_id: quotes_by_valuation[val_id]
+            for inst_id, val_id in valuation_by_instrument.items()
+            if val_id in quotes_by_valuation
+        }
 
     async def get_pnl_spot_order_minimum_window(
         self,
