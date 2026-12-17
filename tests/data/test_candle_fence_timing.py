@@ -416,3 +416,56 @@ def test_a_partition_lock_is_recorded_or_reported_as_failed(warnings: list[str])
         daily_partitions._lock_for_partition_step(refused, "candles", "daily_partition_cutover")
     assert any("mode=ACCESS EXCLUSIVE outcome=commit" in m for m in warnings)
     assert any("outcome=lock_failed" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("always_slow")
+async def test_a_real_write_reports_the_database_time_of_its_statements(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """The report splits the hold into the database time of the holder's statements.
+
+    Given: A SQLite repository and a reporting threshold of zero.
+    When: A historical synthesized candle is written under the fence.
+    Then: The report counts at least one statement after the grant, with its database time.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'db_time.db'}")
+    await repo.create_all()
+    try:
+        await repo.upsert_historical_synthesized_candles([_row()])
+    finally:
+        await repo.engine.dispose()
+    reports = [m for m in warnings if "path=upsert_historical_synthesized_candles" in m]
+    assert reports
+    statements = int(reports[0].split("statements=")[1].split()[0])
+    db_s = float(reports[0].split("db_s=")[1].split()[0])
+    assert statements >= 1
+    assert db_s >= 0.0
+
+
+@pytest.mark.usefixtures("always_slow")
+def test_statements_on_a_connection_without_a_fence_are_not_timed(
+    tmp_path: Path, warnings: list[str]
+) -> None:
+    """Only a connection that times a fence holder adds statement time.
+
+    Given: A connection timing a hold, and a statement end without a recorded start.
+    When: One statement runs on a connection with no hold, and the stray end is reported.
+    Then: The hold counts only the statements run while it was attached.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'untimed.db'}")
+    try:
+        with engine.connect() as plain:
+            plain.execute(text("SELECT 1"))
+            assert candle_fence_timing._STATEMENTS_KEY not in plain.info
+        with engine.connect() as timed:
+            hold = _hold("timed", 0.0, 0.0)
+            with daily_partitions._partition_step_transaction(timed):
+                record_fence_granted(timed.info, hold, timed.info)
+                timed.execute(text("SELECT 1"))
+                timed.execute(text("SELECT 2"))
+            candle_fence_timing._stop_statement_timer(timed, None, "", None, None, False)
+    finally:
+        engine.dispose()
+    assert hold.statements.count >= 2
+    assert any("path=timed" in m and "statements=" in m for m in warnings)

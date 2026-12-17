@@ -15187,9 +15187,12 @@ class SQLAlchemyRepository(Repository):
         except BaseException:
             report_fence_request_failed(path, "candles", mode, requested_at)
             raise
+        granted_at = time.monotonic()
+        connection = await session.connection()
         record_fence_granted(
             session.info,
-            FenceHold(path, "candles", mode, requested_at, time.monotonic()),
+            FenceHold(path, "candles", mode, requested_at, granted_at),
+            connection.info,
         )
 
     async def _begin_candle_reconciliation_write(
@@ -46300,6 +46303,7 @@ class DatabaseRepository:
         record_fence_granted(
             session.info,
             FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
+            session.connection().info,
         )
 
     def dispose(self) -> None:

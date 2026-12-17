@@ -1475,7 +1475,13 @@ held_s=... wait_s=...`, where `path` is the repository method or partition
 step that took the lock. A lock request that fails after waiting that long
 is logged too, as `outcome=lock_failed`, because a waiting request already
 queues the writer behind it. This names the holder behind a burst of candle
-writer lock timeouts.
+writer lock timeouts. Each line also gives `db_s`, the database time of the
+statements the holder ran after the grant, and their count, `statements`: a
+hold much longer than `db_s` was spent outside the database while the lock
+stayed held, in the process or in the commit. A Kraken candle catch-up attempt
+that times out names the step it stalled in, `phase=resolve`, `fetch` (REST
+history through the egress pool), `read` or `commit` (writes under the fence),
+and `phase_s`, how long that step had run.
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.
