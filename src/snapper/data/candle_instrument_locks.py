@@ -15,13 +15,16 @@ ascending key order, so every transaction acquires its locks in one
 global order and no two of them can wait for each other in a cycle.
 
 All the keys of a transaction are taken in one statement with one time
-budget: each wait gets only what is left of :data:`CANDLE_INSTRUMENT_LOCK_BUDGET_MS`,
-so a batch of many instruments waits no longer than one lock would. A
-budget that runs out fails with ``lock_not_available`` (``55P03``), the
-same error as a table lock timeout, which the candle writers already
-retry. The session's ``lock_timeout`` is restored afterwards.
+budget: each wait gets only what is left of :data:`CANDLE_INSTRUMENT_LOCK_BUDGET_MS`
+(or the session's existing ``lock_timeout`` when tighter), so a batch of
+many instruments waits no longer than one lock would and never loosens a
+tighter caller timeout. A budget that runs out fails with
+``lock_not_available`` (``55P03``), the same error as a table lock timeout,
+which the candle writers already retry. The session's ``lock_timeout`` is
+restored afterwards.
 
-A key is the instrument's CRC-32 in the advisory key space
+A key is the CRC-32 of the instrument's canonical lowercase UUID string (or
+the stripped string when not a UUID) in the advisory key space
 :data:`CANDLE_INSTRUMENT_LOCK_NAMESPACE`. Two instruments with the same
 CRC-32 only serialise with each other, which is safe.
 """
@@ -29,6 +32,7 @@ CRC-32 only serialise with each other, which is safe.
 import zlib
 from collections.abc import Iterable
 from typing import Final
+from uuid import UUID
 
 CANDLE_INSTRUMENT_LOCK_NAMESPACE: Final[int] = 673
 """First half of every candle instrument advisory key; keeps them apart from other advisory locks."""
@@ -42,8 +46,29 @@ _LOCK_FUNCTION: Final[dict[bool, str]] = {
 }
 
 
+def _canonical_instrument_id(instrument_public_id: str) -> str:
+    """Return the canonical lowercase UUID spelling when valid, else the stripped string.
+
+    Args:
+        instrument_public_id: Instrument identifier supplied by a repository caller.
+
+    Returns:
+        Canonical lowercase hyphenated UUID string if parseable as a UUID,
+        otherwise the stripped input string.
+    """
+    stripped = instrument_public_id.strip()
+    try:
+        return str(UUID(stripped))
+    except ValueError:
+        return stripped
+
+
 def candle_instrument_lock_keys(instrument_public_ids: Iterable[str]) -> list[int]:
     """Return the distinct advisory keys of a set of instruments in ascending order.
+
+    Valid UUID strings are normalised to canonical lowercase hyphenated form
+    before hashing so different spellings of the same PostgreSQL ``UUID``
+    produce the same advisory key.
 
     Args:
         instrument_public_ids: Instruments a transaction writes or reads to decide a write.
@@ -53,7 +78,8 @@ def candle_instrument_lock_keys(instrument_public_ids: Iterable[str]) -> list[in
     """
     keys: set[int] = set()
     for instrument_public_id in instrument_public_ids:
-        checksum = zlib.crc32(instrument_public_id.encode())
+        canonical = _canonical_instrument_id(instrument_public_id)
+        checksum = zlib.crc32(canonical.encode())
         keys.add(checksum - (1 << 32) if checksum >= 1 << 31 else checksum)
     return sorted(keys)
 
@@ -70,13 +96,19 @@ def candle_instrument_lock_sql(keys: list[int], *, exclusive: bool, budgeted: bo
         keys: Ascending keys, at least one.
         exclusive: Take the keys exclusive, for a reconciler, or shared, for a writer.
         budgeted: Share one :data:`CANDLE_INSTRUMENT_LOCK_BUDGET_MS` budget
-            between all the waits. ``False`` keeps the session's own
-            ``lock_timeout`` for each wait, for a maintenance writer that
-            today waits for the table lock without a bound.
+            (clamped to any tighter existing ``lock_timeout``) between all the
+            waits. ``False`` keeps the session's own ``lock_timeout`` for each
+            wait, for a maintenance writer that today waits for the table lock
+            without a bound.
 
     Returns:
         The statement; when budgeted it raises ``lock_not_available`` once the budget runs out.
+
+    Raises:
+        ValueError: If ``keys`` is empty.
     """
+    if not keys:
+        raise ValueError("candle_instrument_lock_sql requires at least one key")
     take = f"PERFORM {_LOCK_FUNCTION[exclusive]}({CANDLE_INSTRUMENT_LOCK_NAMESPACE}, k); "
     loop = f"FOREACH k IN ARRAY ARRAY[{','.join(str(key) for key in keys)}]::integer[] LOOP "
     if not budgeted:
@@ -85,9 +117,13 @@ def candle_instrument_lock_sql(keys: list[int], *, exclusive: bool, budgeted: bo
         )
     return (
         "DO $candle_locks$ DECLARE "
-        f"deadline timestamptz := clock_timestamp() + {CANDLE_INSTRUMENT_LOCK_BUDGET_MS} "
-        "* interval '1 millisecond'; "
         "previous text := current_setting('lock_timeout'); "
+        "budget interval := CASE "
+        "WHEN previous::interval = interval '0' "
+        f"OR previous::interval > {CANDLE_INSTRUMENT_LOCK_BUDGET_MS} * interval '1 millisecond' "
+        f"THEN {CANDLE_INSTRUMENT_LOCK_BUDGET_MS} * interval '1 millisecond' "
+        "ELSE previous::interval END; "
+        "deadline timestamptz := clock_timestamp() + budget; "
         "remaining integer; k integer; "
         f"BEGIN {loop}"
         "remaining := ceil(extract(epoch FROM deadline - clock_timestamp()) * 1000); "

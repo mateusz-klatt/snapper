@@ -14399,7 +14399,7 @@ class SQLAlchemyRepository(Repository):
         self, session: AsyncSession, key: _CandleNaturalKey
     ) -> str | None:
         """Wait under the existing writer protocol, then inspect at most two logical IDs."""
-        await self._prepare_live_candle_write(session, [])
+        await self._prepare_live_candle_write(session, [], instruments=(key[0],))
         instrument_public_id, timeframe, open_at = key
         result = await session.execute(
             select(Candle.public_id)
@@ -14481,7 +14481,7 @@ class SQLAlchemyRepository(Repository):
         Raises:
             RuntimeError: When one instrument's history holds multiple identities.
         """
-        await self._prepare_live_candle_write(session, [])
+        await self._prepare_live_candle_write(session, [], instruments=instruments)
         if self.dialect_name == "postgresql":
             await session.execute(text("SET LOCAL jit = off"))
             chunks = [instruments]
@@ -15666,21 +15666,32 @@ class SQLAlchemyRepository(Repository):
         return count
 
     async def _prepare_live_candle_write(
-        self, session: AsyncSession, rows: list[CandleUpsertRow]
+        self,
+        session: AsyncSession,
+        rows: list[CandleUpsertRow],
+        *,
+        instruments: Iterable[str] | None = None,
     ) -> list[CandleUpsertRow]:
         """Serialize a fresh current-author lookup without nesting caller transactions.
 
         SQLite's empty update acquires its writer reservation even when the
         caller already owns a transaction. It changes no rows, while ensuring
         a catchup commit is visible before the current-author read. PostgreSQL
-        retains its existing relation-lock and READ COMMITTED protocol.
+        retains its existing relation-lock and READ COMMITTED protocol and
+        takes shared per-instrument advisory locks for ``instruments`` (or for
+        ``rows`` when ``instruments`` is omitted).
         """
         if self.dialect_name == "postgresql":
+            lock_instruments = (
+                (row["instrument_public_id"] for row in rows)
+                if instruments is None
+                else instruments
+            )
             await self._begin_candle_reconciliation_write(
                 session,
                 sqlite_write_lock=False,
                 path="live_candle_write",
-                instruments=(row["instrument_public_id"] for row in rows),
+                instruments=lock_instruments,
                 lock_mode="ROW EXCLUSIVE",
             )
         elif self.dialect_name == "sqlite":
