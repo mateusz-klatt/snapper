@@ -9,6 +9,8 @@ the literal active predicate needed by the partial candle index.
 """
 
 from collections.abc import AsyncIterator
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -16,6 +18,7 @@ from datetime import datetime
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import dialect as postgresql_dialect
 from sqlalchemy.dialects.sqlite import dialect as sqlite_dialect
 from sqlalchemy.engine import Dialect
@@ -275,35 +278,61 @@ async def test_get_active_usd_fx_candle_candidates_enforces_eligibility_and_late
 
 
 @pytest.mark.parametrize(
-    "dialect,active_sentinel",
+    ("dialect", "active_sentinel", "use_lateral", "expected_probes"),
     [
-        (sqlite_dialect(), "'9999-12-31 23:59:59.000000'"),
-        (postgresql_dialect(), "'9999-12-31 23:59:59+00:00'"),
+        (sqlite_dialect(), "'9999-12-31 23:59:59.000000'", False, 3),
+        (postgresql_dialect(), "'9999-12-31 23:59:59+00:00'", True, 1),
     ],
 )
 def test_fx_candle_query_compiles_to_index_ordered_correlated_probes(
-    dialect: Dialect, active_sentinel: str
+    dialect: Dialect,
+    active_sentinel: str,
+    use_lateral: bool,
+    expected_probes: int,
 ) -> None:
-    """Match the candle index key and active predicate on both databases.
+    """Match the candle index key, partition floor, and single lateral probe on PostgreSQL.
 
-    Given: the SQLAlchemy query built for ``get_active_usd_fx_candle_candidates``,
-    When: compiled against SQLite or PostgreSQL with late literals rendered,
-    Then: candle access uses only instrument-correlated, index-ordered probes.
+    Given: the SQLAlchemy query built for ``get_active_usd_fx_candle_candidates`` with and
+        without ``open_at_floor`` and ``instrument_public_ids``,
+    When: compiled against SQLite (scalar subqueries) and PostgreSQL (single ``LATERAL`` join)
+        with late literals rendered,
+    Then: PostgreSQL emits one lateral probe per FX plane while SQLite keeps three correlated
+        probes, and floored queries include ``candles.open_at >=`` on every probe.
     """
-    query = repository_module._active_usd_fx_candle_candidates_query("EUR")
+    unfloored = repository_module._active_usd_fx_candle_candidates_query(
+        "EUR",
+        use_lateral=use_lateral,
+    )
     compiled = " ".join(
-        str(query.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})).split()
+        str(unfloored.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})).split()
     )
     assert "FROM instruments JOIN symbols" in compiled
     assert "JOIN symbol_exchange_capabilities" in compiled
-    assert "JOIN candles" not in compiled
+    if use_lateral:
+        assert "LEFT OUTER JOIN LATERAL (SELECT candles.public_id" in compiled
+        assert ") AS latest_candle ON true" in compiled
+    else:
+        assert "JOIN candles" not in compiled
     assert (
         compiled.count("FROM candles WHERE candles.instrument_public_id = instruments.public_id")
-        == 3
+        == expected_probes
     )
-    assert compiled.count("candles.timeframe =") == 3
-    assert compiled.count(f"candles.known_to = {active_sentinel}") == 3
-    assert compiled.count("ORDER BY candles.open_at DESC LIMIT 1") == 3
+    assert compiled.count("candles.timeframe =") == expected_probes
+    assert compiled.count(f"candles.known_to = {active_sentinel}") == expected_probes
+    assert compiled.count("ORDER BY candles.open_at DESC LIMIT 1") == expected_probes
+    assert "candles.open_at >=" not in compiled
+
+    floored = repository_module._active_usd_fx_candle_candidates_query(
+        "EUR",
+        open_at_floor=_NOW - timedelta(days=2),
+        instrument_public_ids=("inst-a",),
+        use_lateral=use_lateral,
+    )
+    compiled_floored = " ".join(
+        str(floored.compile(dialect=dialect, compile_kwargs={"render_postcompile": True})).split()
+    )
+    assert compiled_floored.count("candles.open_at >=") == expected_probes
+    assert "instruments.public_id IN" in compiled_floored
 
 
 @pytest.mark.asyncio
@@ -339,3 +368,207 @@ async def test_active_usd_fx_persist_pairs_use_catalog_without_candles(
         ("kraken", "NS-direct"),
         ("walutomat", "NS-inverse"),
     }
+
+
+@contextmanager
+def _capture_sql(repo: SQLAlchemyRepository) -> Iterator[list[str]]:
+    """Record SQL statements executed against ``repo`` while active."""
+    statements: list[str] = []
+
+    def _before_cursor_execute(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        statements.append(" ".join(statement.split()))
+
+    event.listen(repo.engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+    try:
+        yield statements
+    finally:
+        event.remove(repo.engine.sync_engine, "before_cursor_execute", _before_cursor_execute)
+
+
+@pytest.mark.asyncio
+async def test_get_active_latest_1m_candle_price_uses_single_floored_pass_for_fresh_and_falls_back(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Fresh candles resolve in one floored pass; aged candles fall back cleanly to Pass 2.
+
+    Given: One instrument with a fresh 1m candle inside the 2-day lookback and one
+        instrument whose newest 1m candle is 10 days old,
+    When: ``get_active_latest_1m_candle_price`` runs for each instrument,
+    Then: The fresh instrument executes one floored query (``candles.open_at >=``) and
+        the aged instrument executes Pass 1 floored followed by Pass 2 unfloored to
+        return the aged bar.
+    """
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="c-fresh",
+            instrument_public_id="inst-fresh",
+            open_at=now - timedelta(minutes=5),
+            close=500.0,
+        ),
+    )
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="c-aged",
+            instrument_public_id="inst-aged",
+            open_at=now - timedelta(days=10),
+            close=400.0,
+        ),
+    )
+
+    with _capture_sql(repo) as fresh_sql:
+        fresh_row = await repo.get_active_latest_1m_candle_price("inst-fresh")
+    assert fresh_row is not None
+    assert fresh_row["candle_public_id"] == "c-fresh"
+    assert len(fresh_sql) == 1
+    assert "candles.open_at >=" in fresh_sql[0]
+
+    with _capture_sql(repo) as aged_sql:
+        aged_row = await repo.get_active_latest_1m_candle_price("inst-aged")
+    assert aged_row is not None
+    assert aged_row["candle_public_id"] == "c-aged"
+    assert aged_row["close"] == 400.0
+    assert len(aged_sql) == 2
+    assert "candles.open_at >=" in aged_sql[0]
+    assert "candles.open_at >=" not in aged_sql[1]
+
+
+@pytest.mark.asyncio
+async def test_get_active_usd_fx_candle_candidates_two_pass_prunes_fresh_and_recovers_aged(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Fresh FX planes finish in one floored query; Pass 2 targets only missing planes.
+
+    Given: Eligible EUR/USD and USD/EUR planes with fresh candles, then an additional
+        aged plane and a candle-less plane,
+    When: ``get_active_usd_fx_candle_candidates('EUR')`` runs in each state,
+    Then: All-fresh resolves in 1 floored SQL query, and mixed fresh/aged/empty resolves
+        in 2 queries where Pass 2 scopes ``instruments.public_id IN`` to the missing planes
+        only and preserves ascending ``instrument_public_id`` order.
+    """
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    await _seed_fx_plane(repo, _FxPlane("fx-a-direct", has_candle=False))
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="candle-fx-a",
+            instrument_public_id="fx-a-direct",
+            open_at=now - timedelta(minutes=5),
+            close=1.10,
+        ),
+    )
+    await _seed_fx_plane(
+        repo,
+        _FxPlane("fx-b-inverse", base="USD", quote="EUR", exchange="walutomat", has_candle=False),
+    )
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="candle-fx-b",
+            instrument_public_id="fx-b-inverse",
+            open_at=now - timedelta(minutes=5),
+            close=0.91,
+        ),
+    )
+
+    with _capture_sql(repo) as fresh_sql:
+        fresh_rows = await repo.get_active_usd_fx_candle_candidates("EUR")
+    assert [row["instrument_public_id"] for row in fresh_rows] == ["fx-a-direct", "fx-b-inverse"]
+    assert len(fresh_sql) == 1
+    assert "candles.open_at >=" in fresh_sql[0]
+
+    await _seed_fx_plane(
+        repo, _FxPlane("fx-c-aged", base="EUR", quote="USD", exchange="walutomat", has_candle=False)
+    )
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="candle-fx-c",
+            instrument_public_id="fx-c-aged",
+            open_at=now - timedelta(days=10),
+            close=1.08,
+        ),
+    )
+    await _seed_fx_plane(
+        repo, _FxPlane("fx-d-empty", base="USD", quote="EUR", exchange="kraken", has_candle=False)
+    )
+
+    with _capture_sql(repo) as mixed_sql:
+        mixed_rows = await repo.get_active_usd_fx_candle_candidates("EUR")
+    assert [row["instrument_public_id"] for row in mixed_rows] == [
+        "fx-a-direct",
+        "fx-b-inverse",
+        "fx-c-aged",
+    ]
+    assert mixed_rows[2]["candle_public_id"] == "candle-fx-c"
+    assert len(mixed_sql) == 2
+    assert "candles.open_at >=" in mixed_sql[0]
+    assert "candles.open_at >=" not in mixed_sql[1]
+    assert "instruments.public_id IN" in mixed_sql[1]
+
+
+@pytest.mark.asyncio
+async def test_latest_position_candle_mark_uses_two_pass_lookback(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Position current-mark reads prune with ``as_of - lookback`` first and fall back if aged.
+
+    Given: A fresh candle inside ``as_of - 2 days``, an aged candle 10 days before ``as_of``,
+        and a missing instrument,
+    When: ``_latest_position_candle_mark`` runs for each,
+    Then: ``None`` instrument issues 0 SQL statements, fresh resolves in 1 floored query,
+        and aged resolves in 2 queries (Pass 1 floored, Pass 2 unfloored).
+    """
+    as_of = _NOW
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="pos-fresh",
+            instrument_public_id="inst-pos-fresh",
+            open_at=as_of - timedelta(minutes=2),
+            close=250.0,
+        ),
+    )
+    await _add_candle(
+        repo,
+        _CandleSpec(
+            public_id="pos-aged",
+            instrument_public_id="inst-pos-aged",
+            open_at=as_of - timedelta(days=10),
+            close=240.0,
+        ),
+    )
+
+    async with repo.session() as session:
+        with _capture_sql(repo) as none_sql:
+            assert (
+                await SQLAlchemyRepository._latest_position_candle_mark(session, None, as_of)
+                is None
+            )
+        assert none_sql == []
+
+        with _capture_sql(repo) as fresh_sql:
+            fresh_quote = await SQLAlchemyRepository._latest_position_candle_mark(
+                session, "inst-pos-fresh", as_of
+            )
+        assert fresh_quote == (250.0, as_of - timedelta(minutes=1))
+        assert len(fresh_sql) == 1
+        assert "candles.open_at >=" in fresh_sql[0]
+
+        with _capture_sql(repo) as aged_sql:
+            aged_quote = await SQLAlchemyRepository._latest_position_candle_mark(
+                session, "inst-pos-aged", as_of
+            )
+        assert aged_quote == (240.0, as_of - timedelta(days=10) + timedelta(minutes=1))
+        assert len(aged_sql) == 2
+        assert "candles.open_at >=" in aged_sql[0]
+        assert "candles.open_at >=" not in aged_sql[1]
