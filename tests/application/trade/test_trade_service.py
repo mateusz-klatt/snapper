@@ -12,6 +12,7 @@ from loguru import logger
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import TradingEngineService
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.trade.trade_service import FillProjection
 from snapper.application.trade.trade_service import TradeService
 from snapper.data.repository_types import AccrualLedgerRow
@@ -79,6 +80,12 @@ def _make_venue_event(
         "venue_timestamp": now,
         "received_at": now,
     }
+
+
+def _with_leverage(event: VenueEventRow, leverage: int | None) -> VenueEventRow:
+    """Return a venue event with explicit durable spot financing attached."""
+    event["spot_financing"] = "margin" if leverage else "spot"
+    return event
 
 
 def test_get_position_returns_default() -> None:
@@ -228,33 +235,36 @@ def test_kraken_projection_books_native_fees_once(
 
 
 def test_apply_fill_sell_base_fee_debits_traded_size_and_fee() -> None:
-    """A SELL base fee removes both sold and fee quantities from the position.
+    """A leveraged SELL base fee removes both sold and fee quantities from the position.
 
-    Given: A flat EUR-PLN position and a 2.00 EUR SELL with a 0.01 EUR fee,
+    Given: A flat leveraged Kraken margin position and a 2.00 EUR SELL with a 0.01 EUR fee,
     When: the replay projection applies the fill,
     Then: the booked position is short 2.01 EUR as reflected by venue balances.
     """
     svc = TradeService()
     svc.apply_venue_event(
-        _make_venue_event(
-            event_id=1,
-            shard_key="walutomat.EUR-PLN.live",
-            instrument="EUR-PLN",
-            side="sell",
-            fill_price=4.4,
-            fill_size=2.0,
-            fee=0.01,
-            fee_asset="EUR",
+        _with_leverage(
+            _make_venue_event(
+                event_id=1,
+                shard_key="kraken.EUR-PLN.live",
+                instrument="EUR-PLN",
+                side="sell",
+                fill_price=4.4,
+                fill_size=2.0,
+                fee=0.01,
+                fee_asset="EUR",
+            ),
+            2,
         )
     )
-    pos = svc.get_position("walutomat.EUR-PLN.live")
+    pos = svc.get_position("kraken.EUR-PLN.live")
     assert pos.position_qty == pytest.approx(-2.01)
 
 
 def test_apply_fill_sell_base_fee_flip_books_net_venue_delta() -> None:
-    """A base-fee SELL flip opens the overshoot implied by the venue asset delta.
+    """A leveraged base-fee SELL flip opens the overshoot implied by the venue asset delta.
 
-    Given: A 1.00 EUR long followed by a 1.50 EUR SELL with a 0.10 EUR base fee,
+    Given: A 1.00 EUR long followed by a leveraged 1.50 EUR SELL with a 0.10 EUR base fee,
     When: the replay projection applies both fills,
     Then: it closes one EUR and opens a 0.60 EUR short at the SELL price.
     """
@@ -262,7 +272,7 @@ def test_apply_fill_sell_base_fee_flip_books_net_venue_delta() -> None:
     svc.apply_venue_event(
         _make_venue_event(
             event_id=1,
-            shard_key="walutomat.EUR-PLN.live",
+            shard_key="kraken.EUR-PLN.live",
             instrument="EUR-PLN",
             side="buy",
             fill_price=4.0,
@@ -272,21 +282,124 @@ def test_apply_fill_sell_base_fee_flip_books_net_venue_delta() -> None:
         )
     )
     svc.apply_venue_event(
+        _with_leverage(
+            _make_venue_event(
+                event_id=2,
+                shard_key="kraken.EUR-PLN.live",
+                instrument="EUR-PLN",
+                side="sell",
+                fill_price=4.5,
+                fill_size=1.5,
+                fee=0.1,
+                fee_asset="EUR",
+            ),
+            2,
+        )
+    )
+    pos = svc.get_position("kraken.EUR-PLN.live")
+    assert pos.position_qty == pytest.approx(-0.6)
+    assert pos.entry_price == pytest.approx(4.5)
+    assert pos.realized_pnl == pytest.approx(0.05)
+
+
+def test_apply_fill_unleveraged_spot_sell_from_flat_stays_flat() -> None:
+    """An unleveraged spot SELL of unrecorded coins does not open a phantom short.
+
+    Given: A flat Kraken Spot shard with no recorded purchases,
+    When: an unleveraged SELL of 0.10 ETH at 2000.0 EUR is applied,
+    Then: position stays flat with no entry price or open cycle, while cash and
+        turnover reflect the sale proceeds.
+    """
+    svc = TradeService()
+    svc.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
+            shard_key="kraken.ETH-EUR.live",
+            instrument="ETH-EUR",
+            exchange="kraken",
+            side="sell",
+            fill_price=2000.0,
+            fill_size=0.10,
+            fee=0.0,
+            fee_asset="EUR",
+        )
+    )
+    pos = svc.get_position("kraken.ETH-EUR.live")
+    assert pos.position_qty == 0.0
+    assert pos.entry_price is None
+    assert pos.position_opened_at is None
+    assert pos.realized_pnl == 0.0
+    assert svc.get_equity("kraken.ETH-EUR.live") == pytest.approx(10_200.0)
+
+
+def test_apply_fill_unleveraged_spot_sell_overshoot_clamps_to_flat() -> None:
+    """An unleveraged spot SELL exceeding recorded inventory closes to flat without flipping.
+
+    Given: A recorded 0.04 ETH spot long at 1800.0 EUR,
+    When: an unleveraged SELL of 0.10 ETH at 2000.0 EUR (0.06 ETH unrecorded) is applied,
+    Then: the recorded 0.04 ETH closes with +8.0 EUR realized PnL and position snaps flat.
+    """
+    svc = TradeService()
+    svc.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
+            shard_key="kraken.ETH-EUR.live",
+            instrument="ETH-EUR",
+            exchange="kraken",
+            side="buy",
+            fill_price=1800.0,
+            fill_size=0.04,
+            fee=0.0,
+            fee_asset="EUR",
+        )
+    )
+    svc.apply_venue_event(
         _make_venue_event(
             event_id=2,
+            shard_key="kraken.ETH-EUR.live",
+            instrument="ETH-EUR",
+            exchange="kraken",
+            side="sell",
+            fill_price=2000.0,
+            fill_size=0.10,
+            fee=0.0,
+            fee_asset="EUR",
+            exec_id="exec-2",
+        )
+    )
+    pos = svc.get_position("kraken.ETH-EUR.live")
+    assert pos.position_qty == 0.0
+    assert pos.entry_price is None
+    assert pos.position_opened_at is None
+    assert pos.realized_pnl == pytest.approx(8.0)
+
+
+def test_apply_fill_walutomat_sell_from_flat_stays_flat() -> None:
+    """A pure cash Walutomat SELL of unrecorded balance never opens a short.
+
+    Given: A flat Walutomat EUR-PLN shard,
+    When: a 2.00 EUR SELL with a 0.01 EUR base fee is applied,
+    Then: position stays flat at 0.0 without a phantom short.
+    """
+    svc = TradeService()
+    svc.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
             shard_key="walutomat.EUR-PLN.live",
             instrument="EUR-PLN",
+            exchange="walutomat",
             side="sell",
-            fill_price=4.5,
-            fill_size=1.5,
-            fee=0.1,
+            fill_price=4.4,
+            fill_size=2.0,
+            fee=0.01,
             fee_asset="EUR",
         )
     )
     pos = svc.get_position("walutomat.EUR-PLN.live")
-    assert pos.position_qty == pytest.approx(-0.6)
-    assert pos.entry_price == pytest.approx(4.5)
-    assert pos.realized_pnl == pytest.approx(0.05)
+    assert pos.position_qty == 0.0
+    assert pos.entry_price is None
+    assert pos.realized_pnl == pytest.approx(-0.044)
+    assert svc.get_equity("walutomat.EUR-PLN.live") == pytest.approx(10_008.8)
 
 
 def test_apply_fill_futures_base_fee_keeps_contract_quantity() -> None:
@@ -1434,7 +1547,10 @@ def test_apply_fill_sell_without_entry_price() -> None:
     """
     svc = TradeService()
     svc.apply_venue_event(
-        _make_venue_event(event_id=1, side="sell", fill_price=50000.0, fill_size=0.5)
+        _with_leverage(
+            _make_venue_event(event_id=1, side="sell", fill_price=50000.0, fill_size=0.5),
+            2,
+        )
     )
     pos = svc.get_position("kraken.BTC-USD.live")
     assert pos.position_qty == -0.5
@@ -1450,7 +1566,10 @@ def test_apply_fill_short_cover() -> None:
     """
     svc = TradeService()
     svc.apply_venue_event(
-        _make_venue_event(event_id=1, side="sell", fill_price=50000.0, fill_size=1.0)
+        _with_leverage(
+            _make_venue_event(event_id=1, side="sell", fill_price=50000.0, fill_size=1.0),
+            2,
+        )
     )
     svc.apply_venue_event(
         _make_venue_event(
@@ -1467,7 +1586,7 @@ def test_apply_fill_reversal_resets_entry_price() -> None:
     """Selling more than position reverses through flat and resets entry price.
 
     Given: a TradeService with a long position of 1.0 BTC at entry 50000 (0.5 USD fee),
-    When: a sell fill of 2.0 at 51000 (0.5 USD fee) is applied (over-close + open short),
+    When: a leveraged sell fill of 2.0 at 51000 (0.5 USD fee) is applied (over-close + open short),
     Then: position is -1.0, net realized PnL is 999.0 (1000 price - 1.0 fees), entry_price is 51000.
     """
     svc = TradeService()
@@ -1475,8 +1594,11 @@ def test_apply_fill_reversal_resets_entry_price() -> None:
         _make_venue_event(event_id=1, side="buy", fill_price=50000.0, fill_size=1.0)
     )
     svc.apply_venue_event(
-        _make_venue_event(
-            event_id=2, side="sell", fill_price=51000.0, fill_size=2.0, exec_id="exec-2"
+        _with_leverage(
+            _make_venue_event(
+                event_id=2, side="sell", fill_price=51000.0, fill_size=2.0, exec_id="exec-2"
+            ),
+            2,
         )
     )
     pos = svc.get_position("kraken.BTC-USD.live")
@@ -1732,8 +1854,11 @@ def test_position_opened_at_resets_on_flip() -> None:
     e1 = _make_venue_event(event_id=1, side="buy", fill_size=1.0)
     e1["venue_timestamp"] = t1
     svc.apply_venue_event(e1)
-    e2 = _make_venue_event(
-        event_id=2, side="sell", fill_size=2.0, fill_price=49000.0, exec_id="exec-2"
+    e2 = _with_leverage(
+        _make_venue_event(
+            event_id=2, side="sell", fill_size=2.0, fill_price=49000.0, exec_id="exec-2"
+        ),
+        2,
     )
     e2["venue_timestamp"] = t2
     svc.apply_venue_event(e2)
@@ -1836,7 +1961,7 @@ def test_apply_fill_short_open_stamps_position_opened_at() -> None:
     """
     svc = TradeService()
     venue_time = datetime(2026, 4, 6, 12, 0, 0, tzinfo=UTC)
-    event = _make_venue_event(event_id=1, side="sell", fill_size=0.5)
+    event = _with_leverage(_make_venue_event(event_id=1, side="sell", fill_size=0.5), 2)
     event["venue_timestamp"] = venue_time
     svc.apply_venue_event(event)
     pos = svc.get_position("kraken.BTC-USD.live")
@@ -1854,10 +1979,15 @@ def test_position_opened_at_carries_through_short_vwap_add() -> None:
     svc = TradeService()
     t1 = datetime(2026, 4, 6, 12, 0, 0, tzinfo=UTC)
     t2 = datetime(2026, 4, 6, 12, 5, 0, tzinfo=UTC)
-    e1 = _make_venue_event(event_id=1, side="sell", fill_price=50000.0, fill_size=0.4)
+    e1 = _with_leverage(
+        _make_venue_event(event_id=1, side="sell", fill_price=50000.0, fill_size=0.4), 2
+    )
     e1["venue_timestamp"] = t1
-    e2 = _make_venue_event(
-        event_id=2, side="sell", fill_price=51000.0, fill_size=0.6, exec_id="exec-2"
+    e2 = _with_leverage(
+        _make_venue_event(
+            event_id=2, side="sell", fill_price=51000.0, fill_size=0.6, exec_id="exec-2"
+        ),
+        2,
     )
     e2["venue_timestamp"] = t2
     svc.apply_venue_event(e1)
@@ -1878,7 +2008,7 @@ def test_position_opened_at_preserved_on_partial_short_cover() -> None:
     svc = TradeService()
     t1 = datetime(2026, 4, 6, 12, 0, 0, tzinfo=UTC)
     t2 = datetime(2026, 4, 6, 12, 30, 0, tzinfo=UTC)
-    e1 = _make_venue_event(event_id=1, side="sell", fill_size=1.0)
+    e1 = _with_leverage(_make_venue_event(event_id=1, side="sell", fill_size=1.0), 2)
     e1["venue_timestamp"] = t1
     svc.apply_venue_event(e1)
     e2 = _make_venue_event(event_id=2, side="buy", fill_size=0.4, exec_id="exec-2")
@@ -1898,7 +2028,7 @@ def test_position_opened_at_resets_on_full_short_cover() -> None:
     """
     svc = TradeService()
     t1 = datetime(2026, 4, 6, 12, 0, 0, tzinfo=UTC)
-    e1 = _make_venue_event(event_id=1, side="sell", fill_size=1.0)
+    e1 = _with_leverage(_make_venue_event(event_id=1, side="sell", fill_size=1.0), 2)
     e1["venue_timestamp"] = t1
     svc.apply_venue_event(e1)
     e2 = _make_venue_event(event_id=2, side="buy", fill_size=1.0, exec_id="exec-2")
@@ -1919,7 +2049,7 @@ def test_position_opened_at_resets_on_short_to_long_flip() -> None:
     svc = TradeService()
     t1 = datetime(2026, 4, 6, 12, 0, 0, tzinfo=UTC)
     t2 = datetime(2026, 4, 6, 13, 0, 0, tzinfo=UTC)
-    e1 = _make_venue_event(event_id=1, side="sell", fill_size=1.0)
+    e1 = _with_leverage(_make_venue_event(event_id=1, side="sell", fill_size=1.0), 2)
     e1["venue_timestamp"] = t1
     svc.apply_venue_event(e1)
     e2 = _make_venue_event(
@@ -2450,3 +2580,110 @@ def test_snapshot_for_checkpoint_preserves_and_restores_unpriced_fees(
     assert pos.fee_accounting_incomplete is expected_incomplete
     assert pos.unpriced_fees == pytest.approx(expected_unpriced)
     assert pos.realized_pnl == pytest.approx(expected_pnl)
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset", "expected_cash"),
+    [
+        (2.0, "EUR", 10_126.0),
+        (0.001, "ETH", 10_128.0),
+    ],
+)
+def test_apply_fill_cash_sell_above_inventory_books_quote_and_base_fees(
+    fee: float,
+    fee_asset: str,
+    expected_cash: float,
+) -> None:
+    """An oversized cash spot SELL clamps flat while booking quote or base fees once.
+
+    Given: A Kraken Spot ETH-EUR shard holding 0.04 ETH bought at 1800.0 EUR with zero fee,
+    When: a proven cash sell of 0.10 ETH at 2000.0 EUR arrives with a quote or base fee,
+    Then: the position clamps flat at 0.0, realized PnL equals 8.0 minus the 2.0 EUR fee,
+        and quote cash deducts only the quote-denominated fee.
+    """
+    shard_key = "kraken.ETH-EUR.live"
+    svc = TradeService()
+    opening = _make_venue_event(
+        event_id=1,
+        shard_key=shard_key,
+        instrument="ETH-EUR",
+        exchange="kraken",
+        side="buy",
+        fill_price=1800.0,
+        fill_size=0.04,
+        fee=0.0,
+        fee_asset="EUR",
+    )
+    opening["spot_financing"] = "spot"
+    svc.apply_venue_event(opening)
+
+    oversell = _make_venue_event(
+        event_id=2,
+        shard_key=shard_key,
+        instrument="ETH-EUR",
+        exchange="kraken",
+        side="sell",
+        fill_price=2000.0,
+        fill_size=0.10,
+        fee=fee,
+        fee_asset=fee_asset,
+        exec_id="exec-oversell",
+    )
+    oversell["spot_financing"] = "spot"
+    svc.apply_venue_event(oversell)
+
+    pos = svc.get_position(shard_key)
+    assert pos.position_qty == 0.0
+    assert pos.entry_price is None
+    assert pos.position_opened_at is None
+    assert pos.realized_pnl == pytest.approx(6.0)
+    assert pos.fee_accounting_incomplete is False
+    assert pos.unpriced_fees == {}
+    assert svc.get_equity(shard_key) == pytest.approx(expected_cash)
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset"),
+    [
+        (2.0, "EUR"),
+        (0.001, "ETH"),
+        (5.0, "KFEE"),
+    ],
+)
+def test_apply_fill_ambiguous_financing_does_not_book_fees_or_mark_seen(
+    fee: float,
+    fee_asset: str,
+) -> None:
+    """Ambiguous Kraken Spot financing fails closed before recording dedup IDs or fees.
+
+    Given: A flat Kraken Spot ETH-EUR shard,
+    When: a sell fill with unknown financing carries a quote, base, or unpriced fee,
+    Then: AmbiguousSpotFinancingError is raised without booking fees, flagging
+        incomplete fee accounting, mutating cash, or recording seen execution IDs.
+    """
+    shard_key = "kraken.ETH-EUR.live"
+    svc = TradeService()
+    event = _make_venue_event(
+        event_id=1,
+        shard_key=shard_key,
+        instrument="ETH-EUR",
+        exchange="kraken",
+        side="sell",
+        fill_price=2000.0,
+        fill_size=0.10,
+        fee=fee,
+        fee_asset=fee_asset,
+        exec_id="exec-ambig-fee",
+    )
+    event["spot_financing"] = "unknown"
+    with pytest.raises(AmbiguousSpotFinancingError):
+        svc.apply_venue_event(event)
+
+    shard = svc._get_or_create_shard(shard_key)
+    assert shard.position.position_qty == 0.0
+    assert shard.position.realized_pnl == 0.0
+    assert shard.position.fee_accounting_incomplete is False
+    assert shard.position.unpriced_fees == {}
+    assert not shard.seen_exec_ids
+    assert shard.cash == pytest.approx(10_000.0)
+    assert shard.turnover == 0.0

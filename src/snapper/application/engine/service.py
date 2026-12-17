@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
@@ -32,8 +33,13 @@ from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import linear_contract_size
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
@@ -391,6 +397,7 @@ class TradingEngineService:
         self.portfolio = PortfolioTracker(cash=self.cfg.initial_cash)
         self.risk = risk or RiskEvaluator(RiskConfigModel())
         self.position_qty = 0.0
+        self.pool_spot_financing: SpotPoolFinancing | None = None
         self.peak_equity = self.cfg.initial_cash
         self.entry_price: float | None = None
         self.instrument_specs = instrument_specs or {}
@@ -568,7 +575,14 @@ class TradingEngineService:
         self._pending_unknown = False
         return True
 
-    def apply_fill(self, fill: ExecutionData, *, contract_size: Decimal | None = None) -> bool:
+    def apply_fill(
+        self,
+        fill: ExecutionData,
+        *,
+        contract_size: Decimal | None = None,
+        spot_financing: SpotFillFinancing | None = None,
+        leverage: int | None = None,
+    ) -> bool:
         """Apply a confirmed execution fill to engine state.
 
         Uses delta fields (last_size/last_price) for booking. Duplicate
@@ -579,6 +593,10 @@ class TradingEngineService:
         Args:
             fill: Execution event with delta fill data.
             contract_size: Linear multiplier verified at the fill's venue time, if supplied.
+            spot_financing: Durable scoped financing classification resolved by
+                the coordinator (``"spot"``, ``"margin"``, or ``"unknown"``).
+            leverage: Direct in-memory order margin leverage when ``spot_financing``
+                is omitted.
 
         Returns:
             True if fill was applied, False if duplicate.
@@ -590,9 +608,6 @@ class TradingEngineService:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
         self._sync_portfolio_multiplier(contract_size)
-        self.seen_exec_ids[guard_key] = None
-        if len(self.seen_exec_ids) > 10_000:
-            self.seen_exec_ids.popitem(last=False)
         booking = resolve_fill_booking(
             FillBookingInput(
                 instrument=self.instrument,
@@ -604,15 +619,40 @@ class TradingEngineService:
                 fee_asset=fill.fee_asset,
             )
         )
-        position_delta = booking.signed_quantity
+        raw_delta = booking.signed_quantity
+        validate_spot_pool_financing(
+            self.exchange,
+            self.position_qty,
+            self.pool_spot_financing,
+            spot_financing,
+        )
+        position_delta = resolve_effective_signed_quantity(
+            self.exchange,
+            self.position_qty,
+            raw_delta,
+            spot_financing=spot_financing,
+            leverage=leverage,
+        )
         position_size = abs(position_delta)
+        portfolio_pos = self.portfolio.positions.get(self.instrument)
+        portfolio_qty = portfolio_pos.quantity if portfolio_pos is not None else 0.0
+        portfolio_delta = resolve_effective_signed_quantity(
+            self.exchange,
+            portfolio_qty,
+            raw_delta,
+            spot_financing=spot_financing,
+            leverage=leverage,
+        )
+        self.seen_exec_ids[guard_key] = None
+        if len(self.seen_exec_ids) > 10_000:
+            self.seen_exec_ids.popitem(last=False)
         self.portfolio.update_fill(
             self.instrument,
             fill.side,
             fill.last_size,
             fill.last_price,
             fill.fee,
-            booking=booking,
+            booking=replace(booking, signed_quantity=portfolio_delta),
         )
         old_qty = self.position_qty
         self.position_qty += position_delta
@@ -627,6 +667,12 @@ class TradingEngineService:
             self.entry_price = (
                 old_abs * self.entry_price + position_size * fill.last_price
             ) / new_abs
+        self.pool_spot_financing = next_spot_pool_financing(
+            self.exchange,
+            self.position_qty,
+            self.pool_spot_financing,
+            spot_financing,
+        )
         if (
             fill.client_order_id == self.pending_client_order_id
             and fill.status == FillStatusEnum.FILLED
