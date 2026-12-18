@@ -8562,8 +8562,15 @@ class TestUnaddressableAdoptionRefusal:
             return_value=SimpleNamespace(id=" ", status=base_module.ExchangeOrderStatusEnum.OPEN)
         )
         monkeypatch.setattr(base_module, "is_tradeable", lambda _sym, _exch: True)
-        order = make_order(signaled_at=datetime.now(tz=UTC) - timedelta(seconds=300))
+        _given_durable_intent(ex, _durable_command("c1"))
+        order = make_order(
+            signaled_at=datetime.now(tz=UTC) - timedelta(seconds=300),
+            wallet_public_id=_INTENT_WALLET,
+            exchange="kraken",
+            mode="live",
+        )
         await ex._process_order(order)
+        ex.exchange_client.find_order_by_client_id.assert_awaited_once()
         ex._publish_order_status.assert_not_awaited()
         ex._record_venue_event.assert_not_awaited()
         ex._execute_live_order.assert_not_awaited()
