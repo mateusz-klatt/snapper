@@ -17,6 +17,7 @@ from loguru import logger
 from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import InstrumentSpec
@@ -24,6 +25,7 @@ from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -42,10 +44,13 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Operator
 from snapper.data.models import PairedExecutionGroup
+from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
@@ -67,6 +72,7 @@ from snapper.strategies.rsi import RSIReversion
 from tests.helpers.live_admission import admitting_caps_enforcer
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
 from tests.helpers.order_resolution import checkpoint_row
+from tests.helpers.order_resolution import seed_filled_order
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -361,6 +367,41 @@ def _live_signal(
     )
 
 
+async def _store_signal(fixture: _LiveFixture, signal: SignalData) -> SignalData:
+    """Store the row a live strategy writes before it publishes an opening signal."""
+    async with fixture.repo.session() as session:
+        session.add(
+            Signal(
+                public_id=signal.public_id,
+                instrument_public_id=(
+                    _FUTURES_INSTRUMENT_ID
+                    if signal.instrument == _FUTURES_INSTRUMENT
+                    else _SPOT_INSTRUMENT_ID
+                ),
+                wallet_public_id=_WALLET,
+                operator_public_id=_OPERATOR,
+                fired_at=signal.fired_at,
+                side=signal.side,
+                strength=signal.strength,
+                reason=signal.reason,
+                strategy_name=signal.strategy_name,
+                price=signal.price,
+                timestamp=signal.timestamp,
+                session_id=signal.session_id,
+                sequence_id=signal.sequence_id,
+            )
+        )
+        await session.commit()
+    return signal
+
+
+async def _route_stored_signal(
+    fixture: _LiveFixture, trader: TraderCoordinator, signal: SignalData
+) -> None:
+    """Route a live signal whose stored row proves its strategy."""
+    await trader._on_signal(await _store_signal(fixture, signal))
+
+
 def _raw_live_signal_json(
     *,
     exchange: str,
@@ -491,13 +532,15 @@ async def test_happy_path_spot_order_base_qty_submits_exact_base_size(
         tags=(),
     )
     trader = _make_trader(wp4_db, "signals.kraken.BTC-EUR.live")
-    await trader._on_signal(
+    await _route_stored_signal(
+        wp4_db,
+        trader,
         _live_signal(
             exchange=ExchangeEnum.KRAKEN,
             instrument=_SPOT_INSTRUMENT,
             strength=2.5,
             price=1_000.0,
-        )
+        ),
     )
     async with wp4_db.repo.session() as session:
         cmd = (await session.scalars(select(TradeCommand))).one()
@@ -539,13 +582,15 @@ async def test_refuse_kraken_futures_command_creation_when_execution_not_enabled
     trader = _make_trader(wp4_db, "signals.kraken_futures.BTC-USD-PERP.live")
     errors, sink_id = _capture_errors()
     try:
-        await trader._on_signal(
+        await _route_stored_signal(
+            wp4_db,
+            trader,
             _live_signal(
                 exchange=ExchangeEnum.KRAKEN_FUTURES,
                 instrument=_FUTURES_INSTRUMENT,
                 strength=0.005,
                 price=50_000.0,
-            )
+            ),
         )
     finally:
         logger.remove(sink_id)
@@ -701,13 +746,15 @@ async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
     )
     trader = _make_trader(wp4_db, "signals.kraken.BTC-EUR.live")
     for open_side in (TradeSideEnum.BUY, TradeSideEnum.SELL):
-        await trader._on_signal(
+        await _route_stored_signal(
+            wp4_db,
+            trader,
             _live_signal(
                 exchange=ExchangeEnum.KRAKEN,
                 instrument=_SPOT_INSTRUMENT,
                 strength=0.005,
                 side=open_side,
-            )
+            ),
         )
     engine = next(iter(trader.engines.values()))
     assert engine.last_sizing_refusal_reason == "missing live strategy order_base_qty"
@@ -719,26 +766,30 @@ async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
         (TradeSideEnum.SELL, 0.002, 50_000.0),
     ):
         engine.peak_equity = peak
-        await trader._on_signal(
+        await _route_stored_signal(
+            wp4_db,
+            trader,
             _live_signal(
                 exchange=ExchangeEnum.KRAKEN,
                 instrument=_SPOT_INSTRUMENT,
                 strength=strength,
                 side=side,
-            )
+            ),
         )
         assert engine.last_sizing_refusal_reason == "missing live strategy order_base_qty"
 
     engine.position_qty = -0.006
     engine.peak_equity = 10_000.0
     for side, strength in ((TradeSideEnum.SELL, 0.009), (TradeSideEnum.BUY, 0.002)):
-        await trader._on_signal(
+        await _route_stored_signal(
+            wp4_db,
+            trader,
             _live_signal(
                 exchange=ExchangeEnum.KRAKEN,
                 instrument=_SPOT_INSTRUMENT,
                 strength=strength,
                 side=side,
-            )
+            ),
         )
         assert engine.last_sizing_refusal_reason == "missing live strategy order_base_qty"
 
@@ -749,10 +800,29 @@ async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
 async def _settle_position(
     repo: SQLAlchemyRepository, engine: TradingEngineService, position: float, sequence: int
 ) -> None:
-    """Book a simulated fill: release the open guards and checkpoint the new position."""
+    """Book a simulated fill: close the open orders, then store the fill and the new position.
+
+    The fill carries the engine's leverage, so it proves a long as cash and a
+    short as margin.
+    """
+    now = datetime.now(UTC)
     async with repo.session() as session:
-        guards = await list_open_guards(session)
-        await release_by_owner(session, guards, ("test", "simulated fill"), datetime.now(UTC))
+        await release_by_owner(
+            session, await list_open_guards(session), ("test", "simulated fill"), now
+        )
+        session.add_all(
+            LiveWalletReservationFact(
+                wallet_id=_WALLET, client_id=client_id, fact="closed", recorded_at=now
+            )
+            for client_id in await LiveWalletStore(session, _WALLET).reservations()
+        )
+        await session.execute(update(TradeCommand).values(status="filled"))
+        await seed_filled_order(
+            session,
+            (_WALLET, _SPOT_INSTRUMENT_ID, _SPOT_INSTRUMENT),
+            position - engine.position_qty,
+            engine.cfg.leverage,
+        )
         await session.commit()
     row = checkpoint_row(sequence, position)
     row["shard_key"] = engine._shard_key
@@ -773,8 +843,10 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     Then: Each exit is admitted, sized strictly from the current position (never exceeding it),
         and refuses if the exit itself exceeds max_order_base_qty.
 
-    Each simulated position is also booked durably, with the previous exit's
-    guard released, because the central live admission reads the checkpoint.
+    Each simulated position is also booked durably, with the previous exit
+    closed, because the central live admission reads the checkpoint and the
+    fills. The short is a margin position, so its exits carry leverage; a cash
+    buy can't close it.
     """
     await wp4_db.writer.create_process_config(
         name="wp4_exit_without_order_qty",
@@ -797,8 +869,10 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
         tags=(),
     )
     trader = _make_trader(wp4_db, "signals.kraken.BTC-EUR.live")
-    await trader._on_signal(
-        _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.005)
+    await _route_stored_signal(
+        wp4_db,
+        trader,
+        _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.005),
     )
     engine = next(iter(trader.engines.values()))
 
@@ -822,13 +896,15 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
         side=flat.side,
     )
     await _settle_position(wp4_db.repo, engine, 0.008, 1)
-    await trader._on_signal(
+    await _route_stored_signal(
+        wp4_db,
+        trader,
         _live_signal(
             exchange=ExchangeEnum.KRAKEN,
             instrument=_SPOT_INSTRUMENT,
             strength=0.003,
             side=TradeSideEnum.BUY,
-        )
+        ),
     )
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
@@ -837,23 +913,29 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
-    await _settle_position(wp4_db.repo, engine, -0.008, 3)
-    await trader._on_signal(
+    await _settle_position(wp4_db.repo, engine, 0.0, 3)
+    engine.cfg.leverage = 2
+    await _settle_position(wp4_db.repo, engine, -0.008, 4)
+    await _route_stored_signal(
+        wp4_db,
+        trader,
         _live_signal(
             exchange=ExchangeEnum.KRAKEN,
             instrument=_SPOT_INSTRUMENT,
             strength=0.003,
             side=TradeSideEnum.SELL,
-        )
+        ),
     )
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
-    await _settle_position(wp4_db.repo, engine, -0.003, 4)
+    await _settle_position(wp4_db.repo, engine, -0.003, 5)
     await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
-    await _settle_position(wp4_db.repo, engine, 0.015, 5)
+    await _settle_position(wp4_db.repo, engine, 0.0, 6)
+    engine.cfg.leverage = None
+    await _settle_position(wp4_db.repo, engine, 0.015, 7)
     await trader._on_signal(
         _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.0)
     )
@@ -861,11 +943,11 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
 
     async with wp4_db.repo.session() as session:
         cmds = list((await session.scalars(select(TradeCommand).order_by(TradeCommand.id))).all())
-        assert [(cmd.side, cmd.quantity) for cmd in cmds] == [
-            ("sell", pytest.approx(0.005)),
-            ("sell", pytest.approx(0.003)),
-            ("buy", pytest.approx(0.005)),
-            ("buy", pytest.approx(0.003)),
+        assert [(cmd.side, cmd.quantity, cmd.leverage, cmd.reduce_only) for cmd in cmds] == [
+            ("sell", pytest.approx(0.005), None, False),
+            ("sell", pytest.approx(0.003), None, False),
+            ("buy", pytest.approx(0.005), 2, True),
+            ("buy", pytest.approx(0.003), 2, True),
         ]
 
 
@@ -1347,6 +1429,7 @@ async def test_rsi_reversal_signal_closes_short_through_live_coordinator(
     )
     await strategy.emit_signal(signal)
     topic, envelope = publisher.send.call_args.args
+    await _store_signal(wp4_db, envelope)
     await trader._handle_signal_message(topic, envelope.publish_to(topic))
     async with wp4_db.repo.session() as session:
         commands = list((await session.scalars(select(TradeCommand))).all())
@@ -1636,7 +1719,7 @@ async def test_futures_shadow_fill_and_replay_use_historical_contract_terms(
         wallet_public_id=engine.wallet_public_id,
         operator_public_id=None,
     )
-    assert checkpoint["projection_calc_version"] == 3
+    assert checkpoint["projection_calc_version"] == FUTURES_PROJECTION_CALC_VERSION
 
 
 async def test_futures_fill_refuses_when_contract_terms_are_missing(wp4_db: _LiveFixture) -> None:
@@ -1774,7 +1857,7 @@ def test_futures_contract_multiplier_monetary_accounting_flip_and_drawdown(
         )
     )
     assert engine.position_qty == pytest.approx(5.0)
-    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(20.0)
+    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(17.0)
     assert engine.portfolio.cash == pytest.approx(773.0)
     assert engine._mark_to_market(48_800.0) == pytest.approx(1_017.0)
     engine.peak_equity = 1_019.0
@@ -1838,6 +1921,7 @@ async def test_raw_json_wire_decimal_strength_preserves_boundary_refusals(
     over_raw = _raw_live_signal_json(
         exchange="kraken", instrument=_SPOT_INSTRUMENT, strength_text="0.0050000000000000001"
     )
+    await _store_signal(wp4_db, SignalData.from_json(over_raw))
     await trader._handle_signal_message(topic, over_raw.encode("utf-8"))
     engine = next(iter(trader.engines.values()))
     assert engine.last_sizing_refusal_reason == "quantity exceeds live strategy cap"
@@ -1845,6 +1929,7 @@ async def test_raw_json_wire_decimal_strength_preserves_boundary_refusals(
     under_raw = _raw_live_signal_json(
         exchange="kraken", instrument=_SPOT_INSTRUMENT, strength_text="0.0049999999999999999"
     )
+    await _store_signal(wp4_db, SignalData.from_json(under_raw))
     await trader._handle_signal_message(topic, under_raw.encode("utf-8"))
     assert engine.last_sizing_refusal_reason == "lot-zero"
 
@@ -1919,6 +2004,7 @@ async def test_paper_and_replay_wire_signals_enforce_unit_ceiling_separately_fro
         strength_text="2.5",
         price=1_000.0,
     )
+    await _store_signal(wp4_db, SignalData.from_json(live_ok))
     await trader._handle_signal_message(topic, live_ok.encode("utf-8"))
     async with wp4_db.repo.session() as session:
         cmd = (await session.scalars(select(TradeCommand))).one()

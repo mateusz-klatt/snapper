@@ -11,9 +11,10 @@ is not the durable positions source and is left on its own copy for now.
 
 The kernel is fee-exclusive and funding-exclusive: :attr:`PoolFillOutcome.
 realized_delta` is price-realized profit and loss only. Execution fees and
-funding accruals are separate P&L components tracked by the callers, matching the
-``Position.realized_pnl`` contract (execution-fee-exclusive, funding-inclusive)
-where funding is folded in downstream rather than inside the price math.
+funding accruals are tracked separately by the callers: ``TradeService`` folds
+quote/base execution fees and funding accruals downstream into
+``Position.realized_pnl``, while ``pnl_timeline`` tracks ``realized_pnl``,
+``fee_pnl``, and ``accrual_pnl`` in distinct columns.
 
 The flat threshold is ``1e-12`` to match the zero-snap the legacy call sites
 used, so quantities below it are indistinguishable from flat.

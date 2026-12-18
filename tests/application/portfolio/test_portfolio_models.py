@@ -5,6 +5,7 @@ from typing import cast
 
 import pytest
 
+from snapper.application.portfolio.fill_booking import FillBooking
 from snapper.application.portfolio.models import EPSILON_MICRO
 from snapper.application.portfolio.models import EPSILON_NANO
 from snapper.application.portfolio.models import EPSILON_PICO
@@ -109,11 +110,12 @@ def test_portfolio_fill_buy_sell() -> None:
 
 
 def test_position_delta_changes_inventory_without_changing_gross_cash_flow() -> None:
-    """A net position delta leaves gross turnover and cash economics intact.
+    """A resolved fill booking updates net inventory while keeping gross turnover.
 
-    Given: A 20.04 EUR BUY at 4 PLN with a 0.04 fee and 20.00 EUR received,
-    When: PortfolioTracker books the caller-resolved position delta,
-    Then: inventory is net while turnover and cash still use the gross fill.
+    Given: A 20.04 EUR BUY at 4 PLN with a 0.04 quote fee and 20.00 EUR net booking,
+    When: PortfolioTracker books the caller-resolved FillBooking,
+    Then: inventory is net, turnover uses gross notional, and cash/realized PnL
+        both deduct the resolved fee.
     """
     portfolio = PortfolioTracker(cash=100.0)
     portfolio.update_fill(
@@ -122,19 +124,20 @@ def test_position_delta_changes_inventory_without_changing_gross_cash_flow() -> 
         size=20.04,
         price=4.0,
         fee=0.04,
-        position_delta=20.0,
+        booking=FillBooking(signed_quantity=20.0, cash_fee=0.04, realized_fee=0.04),
     )
     assert portfolio.position_qty("EUR-PLN") == pytest.approx(20.0)
     assert portfolio.turnover == pytest.approx(80.16)
     assert portfolio.cash == pytest.approx(19.8)
+    assert portfolio.positions["EUR-PLN"].realized_pnl == pytest.approx(-0.04)
 
 
 def test_base_asset_cash_fee_is_not_double_counted() -> None:
     """A base fee already in quantity is not subtracted from cash again.
 
     Given: A 20.04 EUR BUY at 4 PLN whose 0.04 EUR base fee reduced quantity,
-    When: the tracker books it with a zero cash-leg fee,
-    Then: cash falls by the notional only, so equity counts the fee once.
+    When: the tracker books it with zero cash fee and 0.16 PLN realized fee,
+    Then: cash falls by notional only and realized PnL reflects the base fee cost.
     """
     portfolio = PortfolioTracker(cash=100.0)
     portfolio.update_fill(
@@ -143,11 +146,11 @@ def test_base_asset_cash_fee_is_not_double_counted() -> None:
         size=20.04,
         price=4.0,
         fee=0.04,
-        position_delta=20.0,
-        cash_fee=0.0,
+        booking=FillBooking(signed_quantity=20.0, cash_fee=0.0, realized_fee=0.16),
     )
     assert portfolio.position_qty("EUR-PLN") == pytest.approx(20.0)
     assert portfolio.cash == pytest.approx(19.84)
+    assert portfolio.positions["EUR-PLN"].realized_pnl == pytest.approx(-0.16)
 
 
 def test_portfolio_position_qty() -> None:
@@ -424,13 +427,14 @@ class TestPortfolioShortSelling:
 
         Given: Short at 100 with fee=1, cover at 90 with fee=1,
         When: Both fills processed,
-        Then: cash = 10000 + (100*0.5 - 1) - (90*0.5 + 1) = 10000 + 49 - 46 = 10003.
+        Then: cash = 10003 and realized_pnl = +3 (5 price gain minus 2 fees).
         """
         p = PortfolioTracker(cash=10_000.0)
         p.update_fill("BTC-USD", "sell", size=0.5, price=100.0, fee=1.0)
         p.update_fill("BTC-USD", "buy", size=0.5, price=90.0, fee=1.0)
         assert p.cash == pytest.approx(10_003.0)
         assert p.position_qty("BTC-USD") == pytest.approx(0.0)
+        assert p.positions["BTC-USD"].realized_pnl == pytest.approx(3.0)
 
     def test_increase_position_from_zero_sets_avg_price(self) -> None:
         """Verify _increase_position sets avg_price when position starts at zero.
@@ -504,3 +508,44 @@ class TestAccrueFunding:
         tracker = PortfolioTracker(cash=1e-7)
         tracker.accrue_funding("BTC-USD", 0.0)
         assert tracker.cash == pytest.approx(1e-6)
+
+
+def test_update_fill_marks_position_incomplete_on_unpriced_booking() -> None:
+    """PortfolioTracker flags unpriced non-quote fees without subtracting them 1:1.
+
+    Given: A PortfolioTracker receiving a priced quote booking and an unpriced USD booking on BTC-EUR,
+    When: update_fill applies both bookings,
+    Then: Only the unpriced booking marks fee_accounting_incomplete and records the USD amount.
+    """
+    tracker = PortfolioTracker(cash=10_000.0)
+    tracker.update_fill(
+        "BTC-EUR",
+        "buy",
+        size=1.0,
+        price=100.0,
+        fee=0.80,
+        booking=FillBooking(signed_quantity=1.0, cash_fee=0.80, realized_fee=0.80),
+    )
+    pos = tracker.positions["BTC-EUR"]
+    assert pos.fee_accounting_incomplete is False
+    assert pos.unpriced_fees == {}
+
+    tracker.update_fill(
+        "BTC-EUR",
+        "sell",
+        size=1.0,
+        price=101.0,
+        fee=0.70,
+        booking=FillBooking(
+            signed_quantity=-1.0,
+            cash_fee=0.0,
+            realized_fee=0.0,
+            fee_unpriced=True,
+            unpriced_fee_amount=0.70,
+            unpriced_fee_asset="USD",
+        ),
+    )
+    assert pos.fee_accounting_incomplete is True
+    assert pos.unpriced_fees == {"USD": pytest.approx(0.70)}
+    assert pos.realized_pnl == pytest.approx(0.20)
+    assert tracker.cash == pytest.approx(10_000.20)

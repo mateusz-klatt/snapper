@@ -53,16 +53,15 @@ from uuid import uuid7
 import bcrypt
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from scripts import seed_demo
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.helpers.sqlite_migration_template import build_revision_template
+from tests.helpers.sqlite_migration_template import clone_sqlite_template
 
-ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 SEED_DEMO_SOURCE = Path(seed_demo.__file__)
 KNOWN_TO_MAX_STR = "9999-12-31 23:59:59.000000"
 
@@ -87,20 +86,17 @@ models a live writer arriving after the screenshots were seeded.
 """
 
 
-def _make_alembic_config(db_url: str) -> Config:
-    """Build an Alembic config pointed at the supplied database URL."""
-    cfg = Config(str(ALEMBIC_INI))
-    cfg.set_main_option("sqlalchemy.url", db_url)
-    return cfg
+@pytest.fixture(scope="module")
+def _seed_demo_head_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build one closed, WAL-checkpointed head SQLite template per worker module."""
+    return build_revision_template(tmp_path_factory.mktemp("seed-demo-template"), "head")
 
 
 @pytest.fixture
-def migrated_db(tmp_path: Path) -> Iterator[tuple[sa.Engine, str]]:
-    """Provide a SQLite database upgraded through the latest migration."""
-    db_path = tmp_path / "seed_demo.db"
+def migrated_db(tmp_path: Path, _seed_demo_head_template: Path) -> Iterator[tuple[sa.Engine, str]]:
+    """Provide a private copy of the head-migrated SQLite template."""
+    db_path = clone_sqlite_template(_seed_demo_head_template, tmp_path / "seed_demo.db")
     db_url = f"sqlite:///{db_path}"
-    cfg = _make_alembic_config(db_url)
-    command.upgrade(cfg, "head")
     engine = sa.create_engine(db_url, future=True)
     try:
         yield engine, db_url

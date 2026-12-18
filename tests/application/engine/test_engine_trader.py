@@ -7415,6 +7415,28 @@ def test_review_release_preserves_budget_for_late_report(
     assert not engine.order_in_flight
 
 
+@pytest.mark.parametrize("elapsed", [420.0, 600.0])
+def test_stronger_terminal_before_timeout_sweep(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float
+) -> None:
+    """Enforce the first terminal deadline even without intervening signals.
+
+    Given: A resting order whose submission guard predates the first terminal,
+    When: A higher report arrives at or beyond the deadline before the timeout sweep,
+    Then: The expired terminal releases immediately and cannot start another budget.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    engine.track_pending_intent("order-123")
+    now += 600.0
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    now += elapsed
+    assert not engine.hold_terminal_fill("order-123", 0.5)
+    assert not engine.order_in_flight
+    assert not engine.hold_terminal_fill("order-123", 0.75)
+
+
 @pytest.mark.parametrize("reported", [0.25, 0.5])
 def test_trader_restart_after_release_rearms_one_bounded_window(
     monkeypatch: pytest.MonkeyPatch, reported: float

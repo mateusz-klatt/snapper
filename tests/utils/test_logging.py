@@ -18,6 +18,7 @@ from typing import cast
 import pytest
 from loguru import logger
 
+from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.infrastructure.logging.handlers import InterceptStdLogHandler
 from snapper.utils import logging
 from snapper.utils import logging as log_utils
@@ -1089,5 +1090,84 @@ def test_file_sink_probe_preserves_existing_bytes(
     try:
         assert log_utils.is_file_sink_ready()
         assert log_file.read_bytes() == original
+    finally:
+        logger.remove()
+
+
+def test_setup_logging_defaults_diagnose_off_and_supports_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Disable Loguru diagnose and backtrace by default while keeping explicit opt-in working.
+
+    Given: A mocked Loguru logger across plain text, TTY, JSON, and file sinks,
+    When: setup_logging is called with default arguments and then with diagnose=True,
+    Then: Default sinks force diagnose=False and backtrace=False, while explicit
+        diagnose=True omits the forced override.
+    """
+    add_calls: list[dict[str, object]] = []
+
+    def _record_add(_sink: object, **kwargs: object) -> int:
+        add_calls.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(log_utils.logger, "remove", lambda: None)
+    monkeypatch.setattr(log_utils.logger, "configure", lambda **_kwargs: None)
+    monkeypatch.setattr(log_utils.logger, "add", _record_add)
+
+    log_file = tmp_path / "default.log"
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    log_utils.setup_logging(level="INFO", json_logs=False, logfile=str(log_file))
+    log_utils.setup_logging(level="INFO", json_logs=True, logfile=None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    log_utils.setup_logging(level="INFO", json_logs=False, logfile=None)
+    assert len(add_calls) == 4
+    for kwargs in add_calls:
+        assert kwargs["diagnose"] is False
+        assert kwargs["backtrace"] is False
+
+    add_calls.clear()
+    log_utils.setup_logging(level="INFO", json_logs=False, logfile=None, diagnose=True)
+    assert len(add_calls) == 1
+    assert "diagnose" not in add_calls[0]
+    assert add_calls[0]["colorize"] is False
+
+
+def test_setup_logging_exception_traceback_redacts_frame_locals_and_settings_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Ensure default logging hides frame-local secrets when logging a bootstrap error.
+
+    Given: Default setup_logging writing to a logfile and a failing BootstrapSettingsLoader
+        invoked inside a frame holding a local secret variable,
+    When: logger.exception records the raised ValidationError,
+    Then: The logfile contains the ValidationError diagnostic and contains neither
+        input_value nor any secret value from .env or frame locals.
+    """
+    env_secret = "env-master-secret-30912"
+    frame_secret = "frame-local-api-secret-88412"
+    (tmp_path / ".env").write_text(
+        f"MASTER_PASSWORD={env_secret}\nUNKNOWN_LOG_TEST_KEY=1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MASTER_PASSWORD", raising=False)
+    log_file = tmp_path / "app.log"
+    log_utils.setup_logging(level="INFO", json_logs=False, logfile=str(log_file))
+
+    def _load_with_local_secret() -> None:
+        local_api_secret = frame_secret
+        assert local_api_secret
+        BootstrapSettingsLoader()
+
+    try:
+        try:
+            _load_with_local_secret()
+        except Exception:
+            logger.exception("bootstrap load failed")
+        content = log_file.read_text(encoding="utf-8")
+        assert "UNKNOWN_LOG_TEST_KEY" in content
+        assert "input_value" not in content
+        assert env_secret not in content
+        assert frame_secret not in content
     finally:
         logger.remove()

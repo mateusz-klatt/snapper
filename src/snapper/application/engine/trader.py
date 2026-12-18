@@ -2195,6 +2195,11 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
+        self.trade_service.restore_fee_accounting(
+            shard_key,
+            fee_accounting_incomplete=bool(projection.get("fee_accounting_incomplete", False)),
+            unpriced_fees=projection.get("unpriced_fees", {}),
+        )
         if rollovers:
             self._verified_checkpoint_rollovers[shard_key] = rollovers
         return True
@@ -3000,9 +3005,11 @@ class TraderCoordinator(RegisterableProcess):
         Reads the current in-memory shard state (which already reflects
         checkpoint + delta replay) and copies it into the engine. This
         ensures engine, portfolio, and TradeService are all in sync. A flat
-        rebuilt shard CLEARS any prior portfolio position entry so a reused
-        engine (R9 gap rebuild that corrects a position to flat) cannot book a
-        later live fill from a stale quantity/average price.
+        rebuilt shard zeroes quantity and average price so a reused engine
+        (R9 gap rebuild that corrects a position to flat) cannot book a
+        later live fill from a stale quantity/average price, while still
+        preserving cumulative realized P&L and unpriced-fee evidence whenever
+        either is non-empty.
 
         Args:
             engine: Freshly created engine to restore.
@@ -3017,11 +3024,27 @@ class TraderCoordinator(RegisterableProcess):
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
         engine.portfolio.cash = shard.cash
         engine.portfolio.turnover = shard.turnover
-        if shard.position.position_qty != 0 and shard.position.entry_price is not None:
+        if (
+            not math.isclose(shard.position.position_qty, 0.0, abs_tol=0.0)
+            and shard.position.entry_price is not None
+        ):
             engine.portfolio.positions[instrument] = PositionStateModel(
                 quantity=shard.position.position_qty,
                 average_price=shard.position.entry_price,
                 realized_pnl=shard.position.realized_pnl,
+                fee_accounting_incomplete=shard.position.fee_accounting_incomplete,
+                unpriced_fees=dict(shard.position.unpriced_fees),
+            )
+        elif (
+            not math.isclose(shard.position.realized_pnl, 0.0, abs_tol=0.0)
+            or shard.position.fee_accounting_incomplete
+        ):
+            engine.portfolio.positions[instrument] = PositionStateModel(
+                quantity=0.0,
+                average_price=0.0,
+                realized_pnl=shard.position.realized_pnl,
+                fee_accounting_incomplete=shard.position.fee_accounting_incomplete,
+                unpriced_fees=dict(shard.position.unpriced_fees),
             )
         else:
             engine.portfolio.positions.pop(instrument, None)
@@ -7688,6 +7711,7 @@ class TraderCoordinator(RegisterableProcess):
             created_at=cmd["created_at"],
             leverage=request.leverage,
             reduce_only=request.reduce_only,
+            post_only=request.post_only,
             wallet_public_id=request.wallet_public_id,
             operator_public_id=request.operator_public_id,
             user_public_id=request.user_public_id,

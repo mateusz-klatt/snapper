@@ -27,8 +27,10 @@ from snapper.application.ai_review.service import ERROR_DECISION_ALREADY_RECORDE
 from snapper.application.ai_review.service import ERROR_NOT_AUTHORIZED
 from snapper.application.ai_review.service import ERROR_NOT_SELECTED_BEFORE_FANOUT
 from snapper.application.ai_review.service import ERROR_PEER_RESOLVED
+from snapper.application.ai_review.service import ERROR_RATIONALE_TOO_LONG
 from snapper.application.ai_review.service import ERROR_REVIEW_EXPIRED
 from snapper.application.ai_review.service import ERROR_REVIEW_NOT_FOUND
+from snapper.application.ai_review.service import AiReviewDecisionResult
 from snapper.application.ai_review.service import AiReviewService
 from snapper.core.types import AiReviewDecisionEnum
 from snapper.core.types import AiReviewResolutionModeEnum
@@ -364,6 +366,52 @@ async def test_first_reject_pending_returns_resolved_rejected(
     )
     assert result.error_code is None
     assert result.status == AiReviewStatusEnum.RESOLVED_REJECTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(TEST_TIMEOUT)
+async def test_rationale_over_the_column_width_leaves_the_review_open(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A rationale one character too long is refused and a shorter retry works.
+
+    Given: A pending review and a rationale of 4097 non-ASCII characters.
+    When: The decision is submitted, and again with 4096 characters.
+    Then: The first is refused and the review stays pending; the second
+        resolves the review and stores the whole rationale.
+    """
+    svc = AiReviewService.get_instance()
+    now = _now()
+    user_pid = str(uuid7())
+    delegate_pid = await _seed_delegate(repo, user_public_id=user_pid, as_of=now)
+    review_id = await _seed_pending_review(
+        repo, selected_delegate_public_id=delegate_pid, as_of=now
+    )
+
+    async def submit(rationale: str) -> AiReviewDecisionResult:
+        """Submit an approval with the given rationale."""
+        return await svc.submit_decision(
+            review_public_id=review_id,
+            caller_user_public_id=user_pid,
+            decision=AiReviewDecisionEnum.APPROVE,
+            rationale=rationale,
+            repo=repo,
+            scope_grant_service=_FakeScopeGrantService(),
+            now=now,
+        )
+
+    refused = await submit("\u017c" * 4097)
+    assert refused.error_code == ERROR_RATIONALE_TOO_LONG
+    assert refused.details == {"max_length": 4096, "actual_length": 4097}
+    pending = await repo.get_ai_review(review_id)
+    assert pending is not None
+    assert pending["status"] == AiReviewStatusEnum.PENDING.value
+
+    accepted = await submit("\u017c" * 4096)
+    assert accepted.error_code is None
+    resolved = await repo.get_ai_review(review_id)
+    assert resolved is not None
+    assert resolved["rationale"] == "\u017c" * 4096
 
 
 @pytest.mark.asyncio

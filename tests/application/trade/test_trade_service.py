@@ -1,16 +1,30 @@
 """Tests for TradeService — trade domain service."""
 
+import json
 from collections import OrderedDict
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 
+from snapper.application.engine.config import EngineConfigModel
+from snapper.application.engine.service import TradingEngineService
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.trade.trade_service import FillProjection
 from snapper.application.trade.trade_service import TradeService
 from snapper.data.repository_types import AccrualLedgerRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.infrastructure.publisher import MessagePublisher
+from snapper.messaging.schemas.data import ExecutionData
 
 _USE_DEFAULT_EXEC_ID = "__default__"
 
@@ -285,7 +299,7 @@ def test_apply_fill_sell_base_fee_flip_books_net_venue_delta() -> None:
     pos = svc.get_position("kraken.EUR-PLN.live")
     assert pos.position_qty == pytest.approx(-0.6)
     assert pos.entry_price == pytest.approx(4.5)
-    assert pos.realized_pnl == pytest.approx(0.5)
+    assert pos.realized_pnl == pytest.approx(0.05)
 
 
 def test_apply_fill_unleveraged_spot_sell_from_flat_stays_flat() -> None:
@@ -384,14 +398,17 @@ def test_apply_fill_walutomat_sell_from_flat_stays_flat() -> None:
     pos = svc.get_position("walutomat.EUR-PLN.live")
     assert pos.position_qty == 0.0
     assert pos.entry_price is None
+    assert pos.realized_pnl == pytest.approx(-0.044)
+    assert svc.get_equity("walutomat.EUR-PLN.live") == pytest.approx(10_008.8)
 
 
 def test_apply_fill_futures_base_fee_keeps_contract_quantity() -> None:
-    """A futures collateral fee does not change booked contract count.
+    """A futures collateral fee does not change booked contract count or quote cash.
 
-    Given: A five-contract ETH perpetual BUY with a 0.001 ETH fee,
+    Given: A five-contract ETH perpetual BUY with a 0.001 ETH collateral fee,
     When: the replay projection applies the fill from Kraken Futures,
-    Then: Position remains in contracts and the cash leg uses the multiplier.
+    Then: position stays in contracts, USD quote cash is not mixed with ETH
+        fee units, and realized PnL matches the USD quote cash delta on close.
     """
     svc = TradeService()
     opening = _make_venue_event(
@@ -409,7 +426,7 @@ def test_apply_fill_futures_base_fee_keeps_contract_quantity() -> None:
     svc.apply_venue_event(opening)
     pos = svc.get_position("kraken_futures.ETH-USD-PERP.live")
     assert pos.position_qty == pytest.approx(5.0)
-    assert svc.get_equity(opening["shard_key"]) == pytest.approx(9_984.999)
+    assert svc.get_equity(opening["shard_key"]) == pytest.approx(9_985.0)
     closing: VenueEventRow = {
         **opening,
         "id": 2,
@@ -423,16 +440,473 @@ def test_apply_fill_futures_base_fee_keeps_contract_quantity() -> None:
     assert pos.position_qty == pytest.approx(0.0)
     assert pos.realized_pnl == pytest.approx(1.0)
     replay = svc.project_fill_state_from_events([opening, closing])
-    assert replay["cash"] == pytest.approx(10_000.999)
+    assert replay["cash"] == pytest.approx(10_001.0)
+    assert replay["realized_pnl"] == pytest.approx(1.0)
     assert replay["turnover"] == pytest.approx(31.0)
 
 
-def test_apply_fill_sell_clears_position() -> None:
-    """Sell fill reduces position to zero and records realized PnL.
+def test_apply_fill_quote_fee_round_trip_reports_net_loss_and_matches_replay() -> None:
+    """A quote-fee-losing round trip reports negative net realized PnL.
 
-    Given: a TradeService with a 1.0 BTC long position at 50000,
-    When: a sell fill for 1.0 BTC at 51000 is applied,
-    Then: position_qty is 0.0, entry_price is None, and realized_pnl is 1000.
+    Given: A BUY of 1.0 BTC at 100 EUR (0.80 EUR fee) followed by a SELL of
+        1.0 BTC at 101 EUR (0.808 EUR fee),
+    When: TradeService folds both fills live and via full event replay,
+    Then: Position.realized_pnl and replay cash delta both equal -0.608 EUR.
+    """
+    svc = TradeService()
+    buy = _make_venue_event(
+        event_id=1,
+        shard_key="kraken.BTC-EUR.live",
+        instrument="BTC-EUR",
+        side="buy",
+        fill_price=100.0,
+        fill_size=1.0,
+        fee=0.80,
+        fee_asset="EUR",
+    )
+    sell = _make_venue_event(
+        event_id=2,
+        shard_key="kraken.BTC-EUR.live",
+        instrument="BTC-EUR",
+        side="sell",
+        fill_price=101.0,
+        fill_size=1.0,
+        fee=0.808,
+        fee_asset="EUR",
+        exec_id="exec-2",
+    )
+    svc.apply_venue_event(buy)
+    svc.apply_venue_event(sell)
+    pos = svc.get_position("kraken.BTC-EUR.live")
+    assert pos.position_qty == pytest.approx(0.0)
+    assert pos.realized_pnl == pytest.approx(-0.608)
+    assert svc.get_equity("kraken.BTC-EUR.live") - 10_000.0 == pytest.approx(-0.608)
+    replay = svc.project_fill_state_from_events([buy, sell])
+    assert replay["realized_pnl"] == pytest.approx(-0.608)
+    assert replay["cash"] - 10_000.0 == pytest.approx(-0.608)
+
+
+def test_apply_fill_base_fee_buy_round_trip_matches_true_cash_delta() -> None:
+    """A base-fee BUY followed by a quote-fee SELL conserves true cash delta.
+
+    Given: A BUY of 1.0 BTC at 100 EUR (0.01 BTC base fee -> 0.99 received)
+        and a SELL of 0.99 BTC at 100 EUR (0.792 EUR quote fee),
+    When: TradeService folds both fills,
+    Then: Position.realized_pnl equals the exact -1.792 EUR cash loss.
+    """
+    svc = TradeService()
+    buy = _make_venue_event(
+        event_id=1,
+        shard_key="kraken.BTC-EUR.live",
+        instrument="BTC-EUR",
+        side="buy",
+        fill_price=100.0,
+        fill_size=1.0,
+        fee=0.01,
+        fee_asset="BTC",
+    )
+    sell = _make_venue_event(
+        event_id=2,
+        shard_key="kraken.BTC-EUR.live",
+        instrument="BTC-EUR",
+        side="sell",
+        fill_price=100.0,
+        fill_size=0.99,
+        fee=0.792,
+        fee_asset="EUR",
+        exec_id="exec-2",
+    )
+    svc.apply_venue_event(buy)
+    pos = svc.get_position("kraken.BTC-EUR.live")
+    assert pos.position_qty == pytest.approx(0.99)
+    assert pos.entry_price == pytest.approx(100.0)
+    assert pos.realized_pnl == pytest.approx(-1.0)
+    svc.apply_venue_event(sell)
+    assert pos.position_qty == pytest.approx(0.0)
+    assert pos.realized_pnl == pytest.approx(-1.792)
+    assert svc.get_equity("kraken.BTC-EUR.live") - 10_000.0 == pytest.approx(-1.792)
+
+
+def test_apply_fill_base_fee_sell_round_trip_matches_true_cash_delta() -> None:
+    """A base-fee SELL exit values the base fee at fill price and conserves cash.
+
+    Given: A 1.0 BTC long opened at 100 EUR (zero fee) and closed by selling
+        0.99 BTC at 120 EUR with a 0.01 BTC base fee,
+    When: TradeService folds both fills,
+    Then: Position closes flat with realized_pnl and cash delta both +18.80 EUR.
+    """
+    svc = TradeService()
+    svc.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
+            shard_key="kraken.BTC-EUR.live",
+            instrument="BTC-EUR",
+            side="buy",
+            fill_price=100.0,
+            fill_size=1.0,
+            fee=0.0,
+            fee_asset="EUR",
+        )
+    )
+    svc.apply_venue_event(
+        _make_venue_event(
+            event_id=2,
+            shard_key="kraken.BTC-EUR.live",
+            instrument="BTC-EUR",
+            side="sell",
+            fill_price=120.0,
+            fill_size=0.99,
+            fee=0.01,
+            fee_asset="BTC",
+            exec_id="exec-2",
+        )
+    )
+    pos = svc.get_position("kraken.BTC-EUR.live")
+    assert pos.position_qty == pytest.approx(0.0)
+    assert pos.realized_pnl == pytest.approx(18.80)
+    assert svc.get_equity("kraken.BTC-EUR.live") - 10_000.0 == pytest.approx(18.80)
+
+
+def test_apply_fill_third_currency_fee_does_not_deduct_from_quote_cash() -> None:
+    """Third-currency fee credits are never deducted 1:1 from quote cash.
+
+    Given: A BUY of 1.0 BTC at 100 EUR charged a 100.0 KFEE third-currency fee,
+    When: TradeService applies the fill,
+    Then: EUR cash drops by 100.0 notional only (to 9900.0, not 9800.0) and
+        realized_pnl remains 0.0.
+    """
+    svc = TradeService()
+    svc.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
+            shard_key="kraken.BTC-EUR.live",
+            instrument="BTC-EUR",
+            side="buy",
+            fill_price=100.0,
+            fill_size=1.0,
+            fee=100.0,
+            fee_asset="KFEE",
+        )
+    )
+    pos = svc.get_position("kraken.BTC-EUR.live")
+    assert pos.position_qty == pytest.approx(1.0)
+    assert pos.realized_pnl == pytest.approx(0.0)
+    assert pos.fee_accounting_incomplete is True
+    assert pos.unpriced_fees == {"KFEE": pytest.approx(100.0)}
+    assert svc.get_equity("kraken.BTC-EUR.live") == pytest.approx(9_900.0)
+
+
+def test_engine_and_trade_service_parity_across_quote_base_and_third_currency_fees() -> None:
+    """TradingEngineService and TradeService match exactly across all fee asset regimes.
+
+    Given: Quote-fee, base-fee, and third-currency-fee fills on BTC-EUR,
+    When: the identical fills are applied to TradingEngineService and TradeService,
+    Then: both planes agree on position_qty, entry_price, realized_pnl, and cash.
+    """
+    now = datetime.now(UTC)
+    engine = TradingEngineService(
+        instrument="BTC-EUR",
+        execution_socket=MagicMock(spec=MessagePublisher),
+        cfg=EngineConfigModel(initial_cash=10_000.0, fee_bps=0.0),
+        exchange="kraken",
+    )
+    svc = TradeService(initial_cash=10_000.0)
+    shard_key = "kraken.BTC-EUR.live"
+    fills = [
+        (1, "buy", 1.0, 100.0, 0.01, "BTC"),
+        (2, "sell", 0.99, 100.0, 0.792, "EUR"),
+        (3, "buy", 1.0, 100.0, 100.0, "KFEE"),
+        (4, "sell", 1.0, 101.0, 0.808, "EUR"),
+    ]
+    for event_id, side, size, price, fee, fee_asset in fills:
+        exec_id = f"parity-{event_id}"
+        engine.apply_fill(
+            ExecutionData(
+                public_id=f"pub-{event_id}",
+                timestamp=now,
+                session_id="s1",
+                sequence_id=event_id,
+                trade_id=exec_id,
+                exchange_order_id=f"ex-{event_id}",
+                client_order_id=f"cid-{event_id}",
+                instrument="BTC-EUR",
+                exchange="kraken",
+                side=side,
+                size=size,
+                price=price,
+                last_size=size,
+                last_price=price,
+                fee=fee,
+                fee_asset=fee_asset,
+                status="filled",
+                executed_at=now,
+            )
+        )
+        svc.apply_venue_event(
+            _make_venue_event(
+                event_id=event_id,
+                shard_key=shard_key,
+                instrument="BTC-EUR",
+                side=side,
+                fill_price=price,
+                fill_size=size,
+                fee=fee,
+                fee_asset=fee_asset,
+                exec_id=exec_id,
+                trade_id=exec_id,
+            )
+        )
+        pos_svc = svc.get_position(shard_key)
+        pos_eng = engine.portfolio.positions["BTC-EUR"]
+        assert pos_eng.quantity == pytest.approx(pos_svc.position_qty)
+        assert pos_eng.realized_pnl == pytest.approx(pos_svc.realized_pnl)
+        assert pos_eng.fee_accounting_incomplete is pos_svc.fee_accounting_incomplete
+        assert pos_eng.unpriced_fees == pos_svc.unpriced_fees
+        assert engine.portfolio.cash == pytest.approx(svc.get_equity(shard_key))
+    assert svc.get_position(shard_key).realized_pnl == pytest.approx(-1.60)
+    assert svc.get_position(shard_key).fee_accounting_incomplete is True
+    assert svc.get_position(shard_key).unpriced_fees == {"KFEE": pytest.approx(100.0)}
+    assert svc.get_equity(shard_key) - 10_000.0 == pytest.approx(-1.60)
+
+
+@pytest.mark.parametrize(
+    ("fees", "fee_usd_equiv", "expected_incomplete", "expected_realized", "expected_unpriced"),
+    [
+        (
+            [ExecutionFeeBreakdown(asset="EUR", quantity=0.608)],
+            0.70,
+            False,
+            -0.608,
+            {},
+        ),
+        (
+            [ExecutionFeeBreakdown(asset="BTC", quantity=0.00001)],
+            0.70,
+            True,
+            0.0,
+            {"USD": 0.70},
+        ),
+        (
+            [ExecutionFeeBreakdown(asset="BTC", quantity=0.00001)],
+            None,
+            False,
+            -0.80,
+            {},
+        ),
+        (
+            [],
+            0.70,
+            True,
+            0.0,
+            {"USD": 0.70},
+        ),
+    ],
+)
+def test_executor_fee_resolution_through_booking_for_btc_eur(
+    fees: list[ExecutionFeeBreakdown],
+    fee_usd_equiv: float | None,
+    expected_incomplete: bool,
+    expected_realized: float,
+    expected_unpriced: dict[str, float],
+) -> None:
+    """Every executor-resolved BTC-EUR fee is either booked in full or visibly marked incomplete.
+
+    Given: A Kraken BTC-EUR execution carrying a lone EUR fee, a BTC fee with or without
+        fee_usd_equiv, or fee_usd_equiv alone,
+    When: ExchangeExecutorService._resolve_fee resolves the scalar fee and the fill is booked
+        in both TradeService (including replay overlay) and TradingEngineService,
+    Then: Both planes either deduct the exact fee or warn and mark fee_accounting_incomplete.
+    """
+    now = datetime.now(UTC)
+    execution = ExecutionUpdate(
+        order_id="ex-btc-eur",
+        exec_type="trade",
+        symbol="BTC-EUR",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CLOSED,
+        timestamp=now,
+        last_qty=0.001,
+        last_price=80_000.0,
+        fee_usd_equiv=fee_usd_equiv,
+        fees=fees,
+    )
+    resolved_fee, resolved_asset = ExchangeExecutorService._resolve_fee(
+        execution, quote_asset="EUR"
+    )
+    warnings: list[str] = []
+    sink_id = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+    try:
+        svc = TradeService(initial_cash=10_000.0)
+        engine = TradingEngineService(
+            instrument="BTC-EUR",
+            execution_socket=MagicMock(spec=MessagePublisher),
+            cfg=EngineConfigModel(initial_cash=10_000.0, fee_bps=0.0),
+            exchange="kraken",
+        )
+        shard_key = "kraken.BTC-EUR.live"
+        venue_event = _make_venue_event(
+            event_id=1,
+            shard_key=shard_key,
+            instrument="BTC-EUR",
+            side="buy",
+            fill_price=80_000.0,
+            fill_size=0.001,
+            fee=resolved_fee,
+            fee_asset=resolved_asset,
+            exec_id="exec-btc-eur-1",
+            trade_id="exec-btc-eur-1",
+        )
+        svc.apply_venue_event(venue_event)
+        engine.apply_fill(
+            ExecutionData(
+                public_id="pub-btc-eur-1",
+                timestamp=now,
+                session_id="s1",
+                sequence_id=1,
+                trade_id="exec-btc-eur-1",
+                exchange_order_id="ex-btc-eur",
+                client_order_id="cid-btc-eur",
+                instrument="BTC-EUR",
+                exchange="kraken",
+                side="buy",
+                size=0.001,
+                price=80_000.0,
+                last_size=0.001,
+                last_price=80_000.0,
+                fee=resolved_fee,
+                fee_asset=resolved_asset,
+                status="filled",
+                executed_at=now,
+            )
+        )
+        replayed = svc.project_fill_state_from_events([venue_event])
+        replayed_svc = TradeService(initial_cash=10_000.0)
+        replayed_svc.overlay_fill_state(shard_key, replayed)
+    finally:
+        logger.remove(sink_id)
+
+    pos_svc = svc.get_position(shard_key)
+    pos_eng = engine.portfolio.positions["BTC-EUR"]
+    pos_replay = replayed_svc.get_position(shard_key)
+    assert pos_svc.realized_pnl == pytest.approx(expected_realized)
+    assert pos_eng.realized_pnl == pytest.approx(expected_realized)
+    assert pos_replay.realized_pnl == pytest.approx(expected_realized)
+    assert pos_svc.fee_accounting_incomplete is expected_incomplete
+    assert pos_eng.fee_accounting_incomplete is expected_incomplete
+    assert pos_replay.fee_accounting_incomplete is expected_incomplete
+    assert pos_svc.unpriced_fees == pytest.approx(expected_unpriced)
+    assert pos_eng.unpriced_fees == pytest.approx(expected_unpriced)
+    assert pos_replay.unpriced_fees == pytest.approx(expected_unpriced)
+    assert engine.portfolio.cash == pytest.approx(svc.get_equity(shard_key))
+    if expected_incomplete:
+        assert any("BTC-EUR" in w and "USD" in w and "0.7" in w for w in warnings)
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sell_fee_total", "fee_asset"),
+    [
+        (2.0, "EUR"),
+        (0.001, "ETH"),
+    ],
+)
+def test_split_oversell_proportional_fees_match_single_fill_across_planes(
+    sell_fee_total: float,
+    fee_asset: str,
+) -> None:
+    """Splitting an oversell into proportional-fee fills preserves exact cash and realized PnL.
+
+    Given: An open 0.4 ETH-EUR long position at 2000 EUR,
+    When: A 1.0 ETH oversell at 2100 EUR with a quote or base fee is booked either as one fill
+        or as split 0.4 + 0.6 fills with proportional fees across TradeService and TradingEngineService,
+    Then: Both sequences yield identical position quantity, entry price, cash, and realized PnL.
+    """
+    now = datetime.now(UTC)
+
+    def _run_sequence(
+        sells: list[tuple[float, float]],
+    ) -> tuple[float, float, float, float]:
+        """Run open + sell fills through both TradeService and TradingEngineService."""
+        svc = TradeService(initial_cash=10_000.0)
+        engine = TradingEngineService(
+            instrument="ETH-EUR",
+            execution_socket=MagicMock(spec=MessagePublisher),
+            cfg=EngineConfigModel(initial_cash=10_000.0, fee_bps=0.0),
+            exchange="kraken",
+        )
+        shard_key = "kraken.ETH-EUR.live"
+        fills: list[tuple[int, str, float, float, float, str]] = [
+            (1, "buy", 0.4, 2_000.0, 0.64, "EUR"),
+            *[
+                (idx, "sell", size, 2_100.0, fee, fee_asset)
+                for idx, (size, fee) in enumerate(sells, start=2)
+            ],
+        ]
+        for event_id, side, size, price, fee, asset in fills:
+            exec_id = f"split-{fee_asset}-{len(sells)}-{event_id}"
+            svc.apply_venue_event(
+                _make_venue_event(
+                    event_id=event_id,
+                    shard_key=shard_key,
+                    instrument="ETH-EUR",
+                    side=side,
+                    fill_price=price,
+                    fill_size=size,
+                    fee=fee,
+                    fee_asset=asset,
+                    exec_id=exec_id,
+                    trade_id=exec_id,
+                )
+            )
+            engine.apply_fill(
+                ExecutionData(
+                    public_id=f"pub-{exec_id}",
+                    timestamp=now,
+                    session_id="s1",
+                    sequence_id=event_id,
+                    trade_id=exec_id,
+                    exchange_order_id=f"ex-{exec_id}",
+                    client_order_id=f"cid-{exec_id}",
+                    instrument="ETH-EUR",
+                    exchange="kraken",
+                    side=side,
+                    size=size,
+                    price=price,
+                    last_size=size,
+                    last_price=price,
+                    fee=fee,
+                    fee_asset=asset,
+                    status="filled",
+                    executed_at=now,
+                )
+            )
+        pos_svc = svc.get_position(shard_key)
+        pos_eng = engine.portfolio.positions["ETH-EUR"]
+        assert pos_eng.quantity == pytest.approx(pos_svc.position_qty)
+        assert pos_eng.realized_pnl == pytest.approx(pos_svc.realized_pnl)
+        assert pos_eng.fee_accounting_incomplete is False
+        assert pos_svc.fee_accounting_incomplete is False
+        assert engine.portfolio.cash == pytest.approx(svc.get_equity(shard_key))
+        return (
+            pos_svc.position_qty,
+            pos_svc.entry_price or 0.0,
+            svc.get_equity(shard_key),
+            pos_svc.realized_pnl,
+        )
+
+    single = _run_sequence([(1.0, sell_fee_total)])
+    split = _run_sequence([(0.4, sell_fee_total * 0.4), (0.6, sell_fee_total * 0.6)])
+    assert split == pytest.approx(single)
+
+
+def test_apply_fill_sell_clears_position() -> None:
+    """Sell fill reduces position to zero and records net realized PnL.
+
+    Given: a TradeService with a 1.0 BTC long position at 50000 (0.5 USD fee),
+    When: a sell fill for 1.0 BTC at 51000 (0.5 USD fee) is applied,
+    Then: position_qty is 0.0, entry_price is None, and realized_pnl is 999.0.
     """
     svc = TradeService()
     svc.apply_venue_event(
@@ -446,7 +920,7 @@ def test_apply_fill_sell_clears_position() -> None:
     pos = svc.get_position("kraken.BTC-USD.live")
     assert pos.position_qty == 0.0
     assert pos.entry_price is None
-    assert pos.realized_pnl == 1000.0
+    assert pos.realized_pnl == pytest.approx(999.0)
 
 
 def test_apply_fill_dedup() -> None:
@@ -1102,11 +1576,11 @@ def test_apply_fill_sell_without_entry_price() -> None:
 
 
 def test_apply_fill_short_cover() -> None:
-    """Buying to cover a short position computes positive PnL on price drop.
+    """Buying to cover a short position computes net positive PnL on price drop.
 
-    Given: a TradeService with a short position of -1.0 BTC at entry 50000,
-    When: a buy fill of 1.0 at 48000 covers the short,
-    Then: position is flat, realized PnL = 1.0 * (50000-48000) = 2000.
+    Given: a TradeService with a short position of -1.0 BTC at entry 50000 (0.5 USD fee),
+    When: a buy fill of 1.0 at 48000 (0.5 USD fee) covers the short,
+    Then: position is flat, realized PnL = 2000 - 1.0 fees = 1999.0.
     """
     svc = TradeService()
     svc.apply_venue_event(
@@ -1123,15 +1597,15 @@ def test_apply_fill_short_cover() -> None:
     pos = svc.get_position("kraken.BTC-USD.live")
     assert pos.position_qty == 0.0
     assert pos.entry_price is None
-    assert pos.realized_pnl == 2000.0
+    assert pos.realized_pnl == pytest.approx(1999.0)
 
 
 def test_apply_fill_reversal_resets_entry_price() -> None:
     """Selling more than position reverses through flat and resets entry price.
 
-    Given: a TradeService with a long position of 1.0 BTC at entry 50000,
-    When: a leveraged sell fill of 2.0 at 51000 is applied (over-close + open short),
-    Then: position is -1.0, realized PnL is 1000 (on the closed 1.0), entry_price is 51000.
+    Given: a TradeService with a long position of 1.0 BTC at entry 50000 (0.5 USD fee),
+    When: a leveraged sell fill of 2.0 at 51000 (0.5 USD fee) is applied (over-close + open short),
+    Then: position is -1.0, net realized PnL is 999.0 (1000 price - 1.0 fees), entry_price is 51000.
     """
     svc = TradeService()
     svc.apply_venue_event(
@@ -1148,7 +1622,7 @@ def test_apply_fill_reversal_resets_entry_price() -> None:
     pos = svc.get_position("kraken.BTC-USD.live")
     assert pos.position_qty == -1.0
     assert pos.entry_price == 51000.0
-    assert pos.realized_pnl == 1000.0
+    assert pos.realized_pnl == pytest.approx(999.0)
 
 
 def test_apply_fill_dedup_adds_both_ids() -> None:
@@ -1292,11 +1766,11 @@ def test_mark_to_market_below_peak() -> None:
 
 
 def test_apply_fill_close_without_entry_price() -> None:
-    """Closing a position when entry_price is None skips PnL calculation.
+    """Closing a position when entry_price is None skips price PnL while booking quote fee.
 
     Given: a TradeService shard with position_qty=1.0 but entry_price=None,
-    When: a sell fill of 0.5 is applied,
-    Then: position reduces to 0.5 and realized_pnl stays 0.
+    When: a sell fill of 0.5 with a 0.5 USD quote fee is applied,
+    Then: position reduces to 0.5 and realized_pnl reflects only the -0.5 USD fee.
     """
     svc = TradeService()
     shard = svc._get_or_create_shard("kraken.BTC-USD.live")
@@ -1307,7 +1781,7 @@ def test_apply_fill_close_without_entry_price() -> None:
     )
     pos = svc.get_position("kraken.BTC-USD.live")
     assert abs(pos.position_qty - 0.5) < 1e-9
-    assert pos.realized_pnl == 0.0
+    assert pos.realized_pnl == pytest.approx(-0.5)
 
 
 def test_apply_fill_buy_into_negative_position() -> None:
@@ -2039,3 +2513,195 @@ def test_stale_awaiting_target_counts_track_per_exchange_and_total() -> None:
 
     svc.record_stale_awaiting_target_count("kraken", 0)
     assert svc.stale_awaiting_target_count == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (0.70, "USD", True, {"USD": 0.70}, 9900.0, 0.0),
+        (100.0, "KFEE", True, {"KFEE": 100.0}, 9900.0, 0.0),
+        (1.0, "EUR", False, {}, 9899.0, -1.0),
+    ],
+)
+def test_snapshot_for_checkpoint_preserves_and_restores_unpriced_fees(
+    case: tuple[float, str, bool, dict[str, float], float, float],
+) -> None:
+    """Checkpoint snapshot serializes unpriced-fee evidence for recovery.
+
+    Given: a BTC-EUR buy fill carrying a USD, KFEE, or EUR fee,
+    When: snapshot_for_checkpoint runs and a fresh TradeService restores the
+        checkpoint and fee-accounting metadata,
+    Then: cash, realized PnL, fee_accounting_incomplete, and unpriced_fees are
+        preserved end to end and restore_from_checkpoint clears prior stale
+        incompleteness markers.
+    """
+    fee, fee_asset, expected_incomplete, expected_unpriced, expected_cash, expected_pnl = case
+    shard_key = "kraken.BTC-EUR.live"
+    source = TradeService()
+    source.apply_venue_event(
+        _make_venue_event(
+            event_id=1,
+            shard_key=shard_key,
+            instrument="BTC-EUR",
+            side="buy",
+            fill_price=100.0,
+            fill_size=1.0,
+            fee=fee,
+            fee_asset=fee_asset,
+        )
+    )
+    snap = source.snapshot_for_checkpoint(shard_key)
+    assert snap["fee_accounting_incomplete"] is expected_incomplete
+    unpriced_raw = snap["unpriced_fees"]
+    assert isinstance(unpriced_raw, str)
+    restored_unpriced = json.loads(unpriced_raw)
+    assert restored_unpriced == pytest.approx(expected_unpriced)
+    assert snap["cash"] == pytest.approx(expected_cash)
+    assert snap["realized_pnl"] == pytest.approx(expected_pnl)
+
+    restored = TradeService()
+    restored.restore_fee_accounting(
+        shard_key,
+        fee_accounting_incomplete=True,
+        unpriced_fees={"STALE": 5.0},
+    )
+    seen_raw = snap["seen_exec_ids"]
+    assert isinstance(seen_raw, str)
+    restored.restore_from_checkpoint(
+        shard_key=shard_key,
+        position_qty=(
+            float(snap["position_qty"]) if isinstance(snap["position_qty"], float) else 0.0
+        ),
+        entry_price=snap["entry_price"] if isinstance(snap["entry_price"], float) else None,
+        cash=float(snap["cash"]) if isinstance(snap["cash"], float) else 0.0,
+        peak_equity=float(snap["peak_equity"]) if isinstance(snap["peak_equity"], float) else 0.0,
+        realized_pnl=(
+            float(snap["realized_pnl"]) if isinstance(snap["realized_pnl"], float) else 0.0
+        ),
+        turnover=float(snap["turnover"]) if isinstance(snap["turnover"], float) else 0.0,
+        last_venue_event_id=(
+            int(snap["last_venue_event_id"]) if isinstance(snap["last_venue_event_id"], int) else 0
+        ),
+        open_command_ids=[],
+        seen_exec_ids=OrderedDict.fromkeys(json.loads(seen_raw)),
+    )
+    cleared = restored.get_position(shard_key)
+    assert cleared.fee_accounting_incomplete is False
+    assert cleared.unpriced_fees == {}
+
+    restored.restore_fee_accounting(
+        shard_key,
+        fee_accounting_incomplete=bool(snap["fee_accounting_incomplete"]),
+        unpriced_fees=restored_unpriced,
+    )
+    pos = restored.get_position(shard_key)
+    assert pos.fee_accounting_incomplete is expected_incomplete
+    assert pos.unpriced_fees == pytest.approx(expected_unpriced)
+    assert pos.realized_pnl == pytest.approx(expected_pnl)
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset", "expected_cash"),
+    [
+        (2.0, "EUR", 10_126.0),
+        (0.001, "ETH", 10_128.0),
+    ],
+)
+def test_apply_fill_cash_sell_above_inventory_books_quote_and_base_fees(
+    fee: float,
+    fee_asset: str,
+    expected_cash: float,
+) -> None:
+    """An oversized cash spot SELL clamps flat while booking quote or base fees once.
+
+    Given: A Kraken Spot ETH-EUR shard holding 0.04 ETH bought at 1800.0 EUR with zero fee,
+    When: a proven cash sell of 0.10 ETH at 2000.0 EUR arrives with a quote or base fee,
+    Then: the position clamps flat at 0.0, realized PnL equals 8.0 minus the 2.0 EUR fee,
+        and quote cash deducts only the quote-denominated fee.
+    """
+    shard_key = "kraken.ETH-EUR.live"
+    svc = TradeService()
+    opening = _make_venue_event(
+        event_id=1,
+        shard_key=shard_key,
+        instrument="ETH-EUR",
+        exchange="kraken",
+        side="buy",
+        fill_price=1800.0,
+        fill_size=0.04,
+        fee=0.0,
+        fee_asset="EUR",
+    )
+    opening["spot_financing"] = "spot"
+    svc.apply_venue_event(opening)
+
+    oversell = _make_venue_event(
+        event_id=2,
+        shard_key=shard_key,
+        instrument="ETH-EUR",
+        exchange="kraken",
+        side="sell",
+        fill_price=2000.0,
+        fill_size=0.10,
+        fee=fee,
+        fee_asset=fee_asset,
+        exec_id="exec-oversell",
+    )
+    oversell["spot_financing"] = "spot"
+    svc.apply_venue_event(oversell)
+
+    pos = svc.get_position(shard_key)
+    assert pos.position_qty == 0.0
+    assert pos.entry_price is None
+    assert pos.position_opened_at is None
+    assert pos.realized_pnl == pytest.approx(6.0)
+    assert pos.fee_accounting_incomplete is False
+    assert pos.unpriced_fees == {}
+    assert svc.get_equity(shard_key) == pytest.approx(expected_cash)
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset"),
+    [
+        (2.0, "EUR"),
+        (0.001, "ETH"),
+        (5.0, "KFEE"),
+    ],
+)
+def test_apply_fill_ambiguous_financing_does_not_book_fees_or_mark_seen(
+    fee: float,
+    fee_asset: str,
+) -> None:
+    """Ambiguous Kraken Spot financing fails closed before recording dedup IDs or fees.
+
+    Given: A flat Kraken Spot ETH-EUR shard,
+    When: a sell fill with unknown financing carries a quote, base, or unpriced fee,
+    Then: AmbiguousSpotFinancingError is raised without booking fees, flagging
+        incomplete fee accounting, mutating cash, or recording seen execution IDs.
+    """
+    shard_key = "kraken.ETH-EUR.live"
+    svc = TradeService()
+    event = _make_venue_event(
+        event_id=1,
+        shard_key=shard_key,
+        instrument="ETH-EUR",
+        exchange="kraken",
+        side="sell",
+        fill_price=2000.0,
+        fill_size=0.10,
+        fee=fee,
+        fee_asset=fee_asset,
+        exec_id="exec-ambig-fee",
+    )
+    event["spot_financing"] = "unknown"
+    with pytest.raises(AmbiguousSpotFinancingError):
+        svc.apply_venue_event(event)
+
+    shard = svc._get_or_create_shard(shard_key)
+    assert shard.position.position_qty == 0.0
+    assert shard.position.realized_pnl == 0.0
+    assert shard.position.fee_accounting_incomplete is False
+    assert shard.position.unpriced_fees == {}
+    assert not shard.seen_exec_ids
+    assert shard.cash == pytest.approx(10_000.0)
+    assert shard.turnover == 0.0

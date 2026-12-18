@@ -46,6 +46,7 @@ LIVE_WALLET_DEFAULTS = {
 LIVE_WALLET_EXPOSURE_CAP_EXCEEDED = "live_wallet_exposure_cap_exceeded"
 LIVE_WALLET_EXPOSURE_UNVERIFIABLE = "live_wallet_exposure_unverifiable"
 LIVE_WALLET_EXIT_NOT_COVERED = "live_wallet_exit_not_covered"
+LIVE_SPOT_FINANCING_CONFLICT = "live_spot_financing_conflict"
 
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""

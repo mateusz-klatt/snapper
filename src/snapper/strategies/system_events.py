@@ -71,13 +71,17 @@ class SystemMessageRouter:
         heartbeat = HeartbeatData.from_json(payload_str)
         if heartbeat.component != f"feed.{exchange}":
             return None
-        self.strategy._feed_heartbeats[exchange] = {
+        heartbeat_record: dict[str, Any] = {
             "timestamp": time.time(),
             "status": heartbeat.status,
             "lag_ms": heartbeat.lag_ms,
             "component": heartbeat.component,
             "symbol_count": heartbeat.meta.get("symbol_count", 0),
         }
+        tick_writer = heartbeat.meta.get("tick_writer")
+        if isinstance(tick_writer, dict):
+            heartbeat_record["tick_writer"] = dict(tick_writer)
+        self.strategy._feed_heartbeats[exchange] = heartbeat_record
         logger.debug(
             f"Strategy {self.strategy.name}: Received heartbeat from feed.{exchange}, "
             f"status={heartbeat.status}, lag={heartbeat.lag_ms}ms, "
