@@ -1046,7 +1046,8 @@ newest cached key, the publisher holds its identity gate and does this:
 - It takes a **window identity snapshot**: one fenced read of every known
     instrument's identity at that timeframe and opening, under the same writer
     protocol as the per-key lookup. A snapshot answers for two monotonic
-    seconds; a key it finds absent reserves its deterministic id, which is
+    seconds after its read returned, however long the read took, so a busy
+    database does not make every key repeat the read; a key it finds absent reserves its deterministic id, which is
     written into the snapshot at once.
 - Every key with a live write of this process that is not known to be
     committed is excluded from the read, because that write may commit while
@@ -1074,12 +1075,16 @@ Measured on production on 2026-11-11, the per-key lookup alone cost 5.5 to
 minute, so that came to 8 to 15 seconds of every minute; one window read costs
 about 20 ms.
 
-The stated gap is up to two seconds of additional observation staleness. That
+The stated gap is the read's own duration plus up to two seconds of additional
+observation staleness. A key the read found absent gets the same deterministic
+id from every writer, so a commit missed in that gap differs only if its writer
+runs code from before deterministic ids. The heartbeat counts reads of more
+than two seconds as `snapshot_reads_slow`. That
 includes bypassing a reconciliation wait that starts in between: another
 process's catchup or repair that takes the writer fence after the read is not
 waited for. Such a commit may not be adopted at publication. The stored row
 still keeps one id, but how long a published id can differ from the stored
-one is not bounded by the two seconds. `candle_identity_window_snapshot`
+one is not bounded by that gap. `candle_identity_window_snapshot`
 switches the snapshot off; see [configuration](configuration.md).
 
 From the instant `candle_identity_deterministic_from` names, a key whose opening
