@@ -136,7 +136,15 @@ _HALT_WARNING_BURST_FRAMES = 3
 
 @dataclass(slots=True)
 class _HaltRetryState:
-    """Cooldown and alert state for a protective plan blocked by live halt."""
+    """Cooldown and alert state for a protective plan whose close is blocked or unsent.
+
+    Attributes:
+        first_blocked_at: When the first close was committed, or first refused.
+        next_attempt_at: Earliest time of the next attempt.
+        attempts: Refusals in a row, which set the backoff.
+        last_code: Latest refusal code, or the error that ended the unsent close.
+        alerted_at: When operators were last alerted.
+    """
 
     first_blocked_at: datetime
     next_attempt_at: datetime
@@ -1750,7 +1758,7 @@ class PlanExecutorService(RegisterableProcess):
         existing = self._halt_retry_state.get(plan_public_id)
         if existing is None:
             state = _HaltRetryState(
-                first_blocked_at=now,
+                first_blocked_at=self._fired_at(plan_public_id, now),
                 next_attempt_at=now + timedelta(seconds=_halt_retry_delay_seconds(1)),
                 attempts=1,
                 last_code=code,
@@ -1772,24 +1780,63 @@ class PlanExecutorService(RegisterableProcess):
         )
         await self._maybe_alert_halt_blocked(plan_public_id, state, now)
 
+    def _fired_at(self, plan_public_id: str, now: datetime) -> datetime:
+        """Return when a plan's close was first committed, or ``now`` while it is armed."""
+        plan = self.plans.get(plan_public_id)
+        return (plan["started_at"] if plan is not None else None) or now
+
+    def _track_unsent_exit(self, plan_public_id: str, error: str | None, now: datetime) -> None:
+        """Keep counting from the fired stop after a close that was never sent is replaced.
+
+        A replacement can meet the same obstacle and expire as well. Dropping the
+        state here would restart the count with every replacement, so operators
+        would never hear that the position stays open.
+
+        Args:
+            plan_public_id: Plan whose close was replaced.
+            error: Durable error of the close that was not sent.
+            now: Time of the replacement.
+        """
+        state = self._halt_retry_state.get(plan_public_id)
+        self._halt_retry_state[plan_public_id] = _HaltRetryState(
+            first_blocked_at=(
+                self._fired_at(plan_public_id, now) if state is None else state.first_blocked_at
+            ),
+            next_attempt_at=now,
+            attempts=0,
+            last_code=error or "unsent",
+            alerted_at=None if state is None else state.alerted_at,
+        )
+
+    async def _clear_accepted_exit(
+        self, plan_public_id: str, order: OrderData | OrderEventData
+    ) -> None:
+        """Stop counting an unsent close once the venue accepts it."""
+        if isinstance(order, OrderData) and order.status == OrderEventEnum.ACCEPTED:
+            await self._clear_halt_retry_state(plan_public_id, datetime.now(UTC))
+
     async def _clear_halt_retry_state(self, plan_public_id: str, now: datetime) -> None:
         """Clear retry state for one plan and emit HEALTHY when no plans stay blocked."""
         self._halt_retry_state.pop(plan_public_id, None)
+        await self._report_unblocked({"plan_public_id": plan_public_id}, now)
+
+    async def _report_unblocked(self, meta: JsonObject, now: datetime) -> None:
+        """Emit HEALTHY once after an alert when no plan stays blocked."""
         if self._halt_alert_active and not self._halt_retry_state:
             self._halt_alert_active = False
-            await self._publish_halt_heartbeat(
-                HealthStatusEnum.HEALTHY,
-                {"plan_public_id": plan_public_id},
-                now,
-            )
+            await self._publish_halt_heartbeat(HealthStatusEnum.HEALTHY, meta, now)
 
     async def _alert_stalled_halt_blocks(self, now: datetime) -> None:
-        """Alert on clock ticks for protective plans still blocked without new ticks."""
+        """Alert on clock ticks for protective plans still blocked without new ticks.
+
+        A plan that ended takes its state with it, so the recovery is reported here.
+        """
         for plan_public_id, state in tuple(self._halt_retry_state.items()):
             if plan_public_id not in self.plans:
                 self._halt_retry_state.pop(plan_public_id, None)
                 continue
             await self._maybe_alert_halt_blocked(plan_public_id, state, now)
+        await self._report_unblocked({}, now)
 
     async def _record_emitted_children(
         self,
@@ -2437,6 +2484,7 @@ class PlanExecutorService(RegisterableProcess):
         if execution_target is None:
             return
         plan_public_id, plan, incoming_cumulative = execution_target
+        await self._clear_halt_retry_state(plan_public_id, datetime.now(UTC))
         commands = await self._run_execution_evaluator(plan_public_id, plan, execution)
         await self._dispatch_commands_safely(
             plan_public_id=plan_public_id,
@@ -2496,7 +2544,8 @@ class PlanExecutorService(RegisterableProcess):
         """Handle a non-fill order event (cancelled/rejected/expired).
 
         Terminal order-level statuses transition the plan accordingly.
-        Non-terminal ones (submitted/accepted/new) are ignored.
+        An acceptance ends the count of an unsent close. Other non-terminal
+        statuses are ignored.
 
         Args:
             order: Incoming order status event.
@@ -2512,6 +2561,7 @@ class PlanExecutorService(RegisterableProcess):
             return
         transition = self._order_plan_transition(order)
         if transition is None:
+            await self._clear_accepted_exit(plan_public_id, order)
             return
         new_status, last_error = transition
         if self._is_protective_plan(plan) and (
@@ -2805,7 +2855,7 @@ class PlanExecutorService(RegisterableProcess):
         self._client_order_id_index.pop(children[0], None)
         for child in self._extract_child_ids(current["params"]):
             self._client_order_id_index[child] = public_id
-        await self._clear_halt_retry_state(public_id, now)
+        self._track_unsent_exit(public_id, previous["last_error"], now)
 
     async def _emit_protective_replacement(
         self, plan: ExecutionPlanRow, previous: TradeCommandRow, now: datetime
