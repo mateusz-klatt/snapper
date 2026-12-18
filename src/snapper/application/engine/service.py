@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
@@ -34,15 +35,13 @@ from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
-from snapper.application.portfolio.fill_booking import booked_signed_quantity
-from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import linear_contract_size
-from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
-from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.models import PortfolioTracker
@@ -723,16 +722,18 @@ class TradingEngineService:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
         self._sync_portfolio_multiplier(contract_size)
-        base_asset = native_base_asset(self.instrument)
-        quantity_unit = resolve_position_quantity_unit(self.exchange)
-        raw_delta = booked_signed_quantity(
-            fill.side,
-            fill.last_size,
-            fill.fee,
-            fill.fee_asset,
-            base_asset,
-            quantity_unit,
+        booking = resolve_fill_booking(
+            FillBookingInput(
+                instrument=self.instrument,
+                exchange=self.exchange,
+                side=fill.side,
+                fill_size=fill.last_size,
+                fill_price=fill.last_price,
+                fee=fill.fee,
+                fee_asset=fill.fee_asset,
+            )
         )
+        raw_delta = booking.signed_quantity
         self._close_superseded_spot_dust(spot_financing)
         validate_spot_pool_financing(
             self.exchange,
@@ -766,8 +767,7 @@ class TradingEngineService:
             fill.last_size,
             fill.last_price,
             fill.fee,
-            position_delta=portfolio_delta,
-            cash_fee=cash_fee(fill.last_size, fill.fee, fill.fee_asset, base_asset, quantity_unit),
+            booking=replace(booking, signed_quantity=portfolio_delta),
         )
         old_qty = self.position_qty
         self.position_qty += position_delta

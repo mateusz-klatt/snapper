@@ -148,13 +148,17 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         logger.info(f"SymbolUpdater: Connected to broker {self.settings.zmq_broker_xsub}")
 
     def _cleanup_zmq(self) -> None:
-        """Close ZMQ publisher socket and terminate context."""
+        """Close the ZMQ publisher socket and destroy its context.
+
+        ``destroy(linger=0)`` also closes a socket whose setup failed before it
+        was wrapped. ``term()`` would wait for that socket forever.
+        """
         if self.msg_publisher:
             self.msg_publisher.setsockopt(zmq.LINGER, 0)
             self.msg_publisher.close()
             self.msg_publisher = None
         if self.context:
-            self.context.term()
+            self.context.destroy(linger=0)
             self.context = None
         logger.info("SymbolUpdater: ZMQ resources cleaned up")
 

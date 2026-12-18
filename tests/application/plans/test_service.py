@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+import zmq.asyncio
 from sqlalchemy import func
 from sqlalchemy import select
 
@@ -1056,7 +1057,7 @@ class TestPlanExecutorService:
     async def test_stop_closes_subscriber_and_context(
         self, mock_repo_fn: MagicMock, mock_settings: MagicMock
     ) -> None:
-        """Stop closes the subscriber + terminates the ZMQ context if set."""
+        """Stop closes the subscriber + destroys the ZMQ context if set."""
         mock_repo_fn.return_value = AsyncMock()
         service = PlanExecutorService()
         sub_mock = MagicMock()
@@ -1069,7 +1070,44 @@ class TestPlanExecutorService:
         assert service._subscriber is None
         assert service._zmq_context is None
         sub_mock.close.assert_called_once()
-        ctx_mock.term.assert_called_once()
+        ctx_mock.destroy.assert_called_once_with(linger=0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [ConnectionError("database"), asyncio.CancelledError()])
+    @patch("snapper.application.plans.service.get_settings")
+    @patch("snapper.application.plans.service.get_repository")
+    async def test_failed_start_releases_the_context(
+        self, mock_repo_fn: MagicMock, mock_settings: MagicMock, failure: BaseException
+    ) -> None:
+        """A start that cannot recover its plans leaves no ZMQ context open.
+
+        Given: Real broker sockets and a plan recovery that fails or is cancelled.
+        When: The service starts and nobody calls stop.
+        Then: The error is raised, the context is closed and the outbox loop has ended.
+        """
+        mock_repo_fn.return_value = AsyncMock()
+        service = PlanExecutorService()
+        service.settings = MagicMock(
+            zmq_broker_xpub="tcp://127.0.0.1:7501", zmq_broker_xsub="tcp://127.0.0.1:7500"
+        )
+        seen: list[tuple[zmq.asyncio.Context | None, asyncio.Task[None] | None]] = []
+
+        async def fail() -> None:
+            seen.append((service._zmq_context, service._decision_outbox_task))
+            raise failure
+
+        with (
+            patch.object(service, "_drain_decision_outbox_once", AsyncMock()),
+            patch.object(service, "_recover_plans", side_effect=fail),
+            patch("snapper.application.plans.service._SLOW_JOINER_STABILIZATION_S", 0),
+            pytest.raises(type(failure)),
+        ):
+            await service.start()
+        [(context, outbox_task)] = seen
+        assert context is not None and context.closed
+        assert outbox_task is not None and outbox_task.done()
+        assert (service._subscriber, service._publisher, service._zmq_context) == (None, None, None)
+        assert service._running is False
 
     @pytest.mark.asyncio
     @patch("snapper.application.plans.service.get_settings")

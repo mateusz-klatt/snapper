@@ -43,10 +43,9 @@ The `/api/mcp` sub-app is always mounted and gated by the
       -d '{"session_id":"cli","sequence_id":1,"public_id":"'$(uuidgen)'","timestamp":"2026-04-20T00:00:00Z","payload":{"value":"false","category":"system"}}'
     ```
 
-    Note: the REST settings write is cached verbatim as a string in the
-    serving process; the flag change takes effect only after the API
-    server restarts (setting values are parsed to booleans when settings
-    are loaded at startup).
+    The change applies at once in the API process that served the write and
+    within five seconds in any other, without a restart. A stored value
+    enables the feature only when it is exactly `true`.
 
 2. The feature endpoint itself is public, but the frontend route and
     navigation entry require `read:ai_integration`. The page derives all
@@ -56,8 +55,10 @@ The `/api/mcp` sub-app is always mounted and gated by the
     gaining a mutation. After authentication, the page reads
     `GET /api/settings/features` and renders the enabled or disabled state.
     The MCP endpoint, `/api/ai-delegates/*`, and `/api/ai-researchers/*`
-    return `503 feature_disabled` only when the flag is explicitly set to
-    `false`.
+    return `503 feature_disabled` when the stored value is anything but
+    `true`. They also do so when the setting cannot be read within two
+    seconds, and while the API server is still starting. With no stored
+    value the feature is on.
 
 3. When the flag is on, the MCP endpoint requires every request to
     carry a valid `Authorization: Bearer <jwt>` header; anonymous
@@ -1003,7 +1004,7 @@ migrated.
 
 | Status | `error_code`               | When it fires                                    | Client action                                         |
 | ------ | -------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
-| 503    | `feature_disabled`         | Flag explicitly set to false                     | Show "AI Integration disabled" banner                 |
+| 503    | `feature_disabled`         | Flag is off or cannot be read                    | Show "AI Integration disabled" banner                 |
 | 429    | `rate_limit_exceeded`      | Per-token MCP quota or principal backstop hit    | Back off and retry after `Retry-After` seconds        |
 | 503    | `mcp_unavailable`          | Repository dep unavailable (lifespan not ready)  | Retry with backoff                                    |
 | 401    | `missing_bearer_token`     | No `Authorization: Bearer …` header              | Prompt user to authenticate                           |

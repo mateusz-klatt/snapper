@@ -97,6 +97,16 @@ class TestTickProbeRecord:
         with pytest.raises(KeyError):
             probe.record("nonexistent_stage", 100)
 
+    def test_writer_flush_stages_are_registered(self) -> None:
+        """Writer flush stages are accepted by ``TickProbe.record``."""
+        probe = TickProbe(enabled=True)
+        assert "writer_flush_total" in TICK_PROBE_STAGES
+        assert "writer_upsert_call" in TICK_PROBE_STAGES
+        probe.record("writer_upsert_call", 1_200_000)
+        probe.record("writer_flush_total", 1_500_000)
+        assert probe._counts["writer_upsert_call"] == 1
+        assert probe._counts["writer_flush_total"] == 1
+
 
 class TestTickProbeMaybeFlush:
     """Interval-gated flush behaviour."""

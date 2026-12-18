@@ -48,12 +48,12 @@ def missing_candle_alert_enabled(params: Mapping[str, object] | None) -> bool:
 
 
 def _is_tokenized_equity(instrument: str) -> bool:
-    """Identify Kraken equities by catalog class or a WebSocket-only xStock base."""
+    """Identify Kraken equities by catalog class or a WebSocket-only xStock or SPV base."""
     mapper = SymbolMapperService.get_instance()
     if mapper.kraken_asset_classes.get(instrument) == "tokenized_asset":
         return True
     base = mapper.native_to_kraken_ws.get(instrument, "").partition("/")[0]
-    return len(base) > 1 and base.endswith("x")
+    return (len(base) > 1 and base.endswith("x")) or (len(base) > 3 and base.endswith("SPV"))
 
 
 def _topic_width(topic: str) -> timedelta:

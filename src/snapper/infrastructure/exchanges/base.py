@@ -1480,6 +1480,7 @@ class ExchangeClientBase(ABC):
                 operator_public_id=request.operator_public_id,
                 leverage=request.leverage,
                 reduce_only=request.reduce_only,
+                post_only=request.post_only,
             )
         except Exception as e:
             logger.error(f"Failed to log order to database: {e}")

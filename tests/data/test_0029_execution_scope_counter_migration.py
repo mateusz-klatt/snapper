@@ -37,15 +37,15 @@ from unittest.mock import patch
 import pytest
 import sqlalchemy as sa
 from alembic import command
-from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 from snapper.data.models import Execution
+from tests.helpers.sqlite_migration_template import SqliteRevisionTemplateCache
+from tests.helpers.sqlite_migration_template import make_alembic_config
 
-ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 _ACTIVE = "9999-12-31 23:59:59.000000"
 _TS = "2026-07-17 08:00:00.000000"
 _WALLET_A = "wallet-a"
@@ -56,13 +56,6 @@ _SNAPSHOT_TABLES = ("executions", "portfolio_spot_reconciliation_anchors")
 _NO_BUSY_WAIT = 0
 _ANCHOR_PROBE_SQL = "SELECT COUNT(*) FROM portfolio_spot_reconciliation_anchors"
 _BACKFILL_SQL = "UPDATE executions SET exchange"
-
-
-def _config(db_url: str) -> Config:
-    """Build Alembic configuration for one throwaway database."""
-    config = Config(str(ALEMBIC_INI))
-    config.set_main_option("sqlalchemy.url", db_url)
-    return config
 
 
 def _seed_instrument(connection: sa.Connection, public_id: str, exchange: str) -> None:
@@ -295,6 +288,7 @@ def _schema_snapshot(engine: sa.Engine) -> dict[str, dict[str, object]]:
 
 def test_0029_sqlite_backfills_scopes_tightens_and_swaps_anchor_kind(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """SQLite upgrade derives scopes, numbers per scope by id, and tightens.
 
@@ -306,9 +300,8 @@ def test_0029_sqlite_backfills_scopes_tightens_and_swaps_anchor_kind(
         index enforce the scope plane, the anchor watermark kind flips to
         ``scope_sequence``, and the downgrade removes the plane cleanly.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-counter.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-counter.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     _seed_two_scope_lineage(engine)
 
@@ -410,6 +403,7 @@ def test_0029_sqlite_backfills_scopes_tightens_and_swaps_anchor_kind(
 
 def test_0029_sqlite_aborts_on_dangling_order_lineage_then_retries_clean(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """A dangling-order refusal leaves 0028 untouched and a retry succeeds.
 
@@ -427,9 +421,8 @@ def test_0029_sqlite_aborts_on_dangling_order_lineage_then_retries_clean(
         is EXACTLY unchanged; the retry reaches 0029 and backfills the
         remediated row.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-dangling.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-dangling.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_execution(connection, "exec-dangling", "order-missing", _WALLET_A)
@@ -456,7 +449,10 @@ def test_0029_sqlite_aborts_on_dangling_order_lineage_then_retries_clean(
     engine.dispose()
 
 
-def test_0029_sqlite_aborts_on_crossed_wallet_lineage(tmp_path: Path) -> None:
+def test_0029_sqlite_aborts_on_crossed_wallet_lineage(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """A legacy execution crossing into another wallet's order ABORTS.
 
     Given: An active order owned by wallet B and one execution labelled
@@ -465,9 +461,8 @@ def test_0029_sqlite_aborts_on_crossed_wallet_lineage(tmp_path: Path) -> None:
     Then: The upgrade raises naming the crossed-wallet violation with the
         sample public id, and the stamped revision stays 0028.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-crossed.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-crossed.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_instrument(connection, "inst-w", "walutomat")
@@ -482,7 +477,10 @@ def test_0029_sqlite_aborts_on_crossed_wallet_lineage(tmp_path: Path) -> None:
     engine.dispose()
 
 
-def test_0029_sqlite_aborts_on_dangling_instrument_lineage(tmp_path: Path) -> None:
+def test_0029_sqlite_aborts_on_dangling_instrument_lineage(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """A legacy execution whose order lacks an active instrument ABORTS.
 
     Given: An active order referencing a missing instrument and one
@@ -491,9 +489,8 @@ def test_0029_sqlite_aborts_on_dangling_instrument_lineage(tmp_path: Path) -> No
     Then: The upgrade raises naming the dangling-instrument violation and
         the stamped revision stays 0028.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-orphan.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-orphan.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_order(connection, "order-orphan", "inst-missing", "live", _WALLET_A)
@@ -507,7 +504,10 @@ def test_0029_sqlite_aborts_on_dangling_instrument_lineage(tmp_path: Path) -> No
     engine.dispose()
 
 
-def test_0029_sqlite_aborts_on_populated_anchor_table(tmp_path: Path) -> None:
+def test_0029_sqlite_aborts_on_populated_anchor_table(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """Stored anchors block the watermark-kind swap fail-closed.
 
     No anchor writer has shipped, so a populated table means stored
@@ -519,9 +519,8 @@ def test_0029_sqlite_aborts_on_populated_anchor_table(tmp_path: Path) -> None:
     Then: The upgrade raises naming the anchor obstruction and the stamped
         revision stays 0028.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-anchored.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-anchored.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     _insert_anchor(engine, "anchor-preexisting", "execution_id")
     before = _schema_snapshot(engine)
@@ -532,7 +531,10 @@ def test_0029_sqlite_aborts_on_populated_anchor_table(tmp_path: Path) -> None:
     engine.dispose()
 
 
-def test_0029_sqlite_aborts_on_blank_instrument_exchange(tmp_path: Path) -> None:
+def test_0029_sqlite_aborts_on_blank_instrument_exchange(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """A blank backfill-source exchange refuses the upgrade before any DDL.
 
     The legacy instruments CHECK enforces lowercase only, so a BLANK
@@ -547,9 +549,8 @@ def test_0029_sqlite_aborts_on_blank_instrument_exchange(tmp_path: Path) -> None
         sample public id, the stamped revision stays 0028, and the schema
         is EXACTLY unchanged.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-blank.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-blank.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_instrument(connection, "inst-blank", " ")
@@ -566,6 +567,7 @@ def test_0029_sqlite_aborts_on_blank_instrument_exchange(tmp_path: Path) -> None
 
 def test_0029_sqlite_normalizes_alias_wallet_spellings_into_one_scope(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """Alias UUID wallet spellings merge into one canonical counter scope.
 
@@ -584,9 +586,8 @@ def test_0029_sqlite_normalizes_alias_wallet_spellings_into_one_scope(
         with contiguous counters 1..2, and no crossed-wallet refusal
         fires.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-alias.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'scope-alias.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_instrument(connection, "inst-w", "walutomat")
@@ -610,6 +611,7 @@ def test_0029_sqlite_normalizes_alias_wallet_spellings_into_one_scope(
 
 def test_0029_sqlite_downgrade_refuses_while_scope_sequence_anchor_exists(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """A stored scope_sequence anchor blocks the downgrade before any DDL.
 
@@ -624,9 +626,13 @@ def test_0029_sqlite_downgrade_refuses_while_scope_sequence_anchor_exists(
         revision stays 0029, the schema is EXACTLY unchanged; after the
         anchor is removed the downgrade succeeds.
     """
-    db_url = f"sqlite:///{tmp_path / 'scope-downgrade.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0029")
+    db_path = sqlite_revision_templates.clone(
+        "0029",
+        tmp_path / "scope-downgrade.db",
+        base_revision="0028",
+    )
+    db_url = f"sqlite:///{db_path}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     _insert_anchor(engine, "anchor-live", "scope_sequence")
     before = _schema_snapshot(engine)
@@ -646,6 +652,7 @@ def test_0029_sqlite_downgrade_refuses_while_scope_sequence_anchor_exists(
 
 def test_0029_sqlite_write_fence_refuses_an_old_writer_at_the_backfill_window(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """A live 0028 writer cannot slip an alias-wallet fill past normalization.
 
@@ -669,9 +676,8 @@ def test_0029_sqlite_write_fence_refuses_an_old_writer_at_the_backfill_window(
         canonical watermark equals the TRUE committed fill count, and the
         reservation is released so the restarted executor can write.
     """
-    db_url = f"sqlite:///{tmp_path / 'fence-backfill.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'fence-backfill.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_instrument(connection, "inst-w", "walutomat")
@@ -712,6 +718,7 @@ def test_0029_sqlite_write_fence_refuses_an_old_writer_at_the_backfill_window(
 
 def test_0029_sqlite_write_fence_refuses_an_old_writer_before_the_first_validation(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """The fence covers VALIDATION, not merely the normalization onward.
 
@@ -734,9 +741,10 @@ def test_0029_sqlite_write_fence_refuses_an_old_writer_before_the_first_validati
         upgrade reaches 0029 with a fully applied schema rather than a
         half-applied wedge, and the ledger holds only the sound row.
     """
-    db_url = f"sqlite:///{tmp_path / 'fence-validation.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = (
+        f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'fence-validation.db')}"
+    )
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_instrument(connection, "inst-w", "walutomat")
@@ -764,6 +772,7 @@ def test_0029_sqlite_write_fence_refuses_an_old_writer_before_the_first_validati
 
 def test_0029_sqlite_refuses_when_a_live_writer_already_holds_the_reservation(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
 ) -> None:
     """An executor already writing makes the migration refuse, not proceed.
 
@@ -789,10 +798,9 @@ def test_0029_sqlite_refuses_when_a_live_writer_already_holds_the_reservation(
         revision stays 0028 and the schema is EXACTLY unchanged; the
         retry reaches 0029 and backfills every row.
     """
-    db_path = tmp_path / "fence-held.db"
+    db_path = sqlite_revision_templates.clone("0028", tmp_path / "fence-held.db")
     db_url = f"sqlite:///{db_path}"
-    config = _config(f"{db_url}?timeout={_NO_BUSY_WAIT}")
-    command.upgrade(config, "0028")
+    config = make_alembic_config(f"{db_url}?timeout={_NO_BUSY_WAIT}")
     engine = sa.create_engine(db_url)
     _seed_two_scope_lineage(engine)
     before = _schema_snapshot(engine)
@@ -817,7 +825,10 @@ def test_0029_sqlite_refuses_when_a_live_writer_already_holds_the_reservation(
     engine.dispose()
 
 
-def test_0029_sqlite_write_fence_is_released_after_a_refusal(tmp_path: Path) -> None:
+def test_0029_sqlite_write_fence_is_released_after_a_refusal(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """A refused migration must not wedge the database against the executor.
 
     The fence is taken before the validations, so a fail-closed refusal
@@ -832,9 +843,8 @@ def test_0029_sqlite_write_fence_is_released_after_a_refusal(tmp_path: Path) -> 
         can immediately take the write lock — proving the reservation was
         released on the abort path.
     """
-    db_url = f"sqlite:///{tmp_path / 'fence-release.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0028")
+    db_url = f"sqlite:///{sqlite_revision_templates.clone('0028', tmp_path / 'fence-release.db')}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     with engine.begin() as connection:
         _seed_execution(connection, "exec-dangling", "order-missing", _WALLET_A)

@@ -56,6 +56,7 @@ from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import HWM_MARKET_DATA
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
+from snapper.messaging.schemas.data import ORDER_TERM_FIELDS
 from snapper.messaging.schemas.data import AccountStateChangedEventData
 from snapper.messaging.schemas.messages import GapEnvelope
 from snapper.messaging.topics.builders import is_order_topic
@@ -90,6 +91,26 @@ class _DispatchFrame:
     account_state_payload: AccountStateChangedEventData | None
     alerts_payload: dict[str, Any] | None
     wallet_access_cache: WalletAccessCache
+
+    def message_for(self, websocket: WebSocket) -> str:
+        """Project only order status frames for subscribers using the legacy schema.
+
+        Args:
+            websocket: Scoped recipient of this frame.
+
+        Returns:
+            Original bytes as text for all other messages and opted-in recipients.
+        """
+        order = self.orders_events_payload
+        if order is None or order.get("type") != "order" or ORDER_TERM_FIELDS.isdisjoint(order):
+            return self.message_str
+        params = websocket.query_params
+        if "order_terms" in params and params["order_terms"] == "1":
+            return self.message_str
+        return json.dumps(
+            {key: value for key, value in order.items() if key not in ORDER_TERM_FIELDS},
+            separators=(",", ":"),
+        )
 
 
 @dataclass(frozen=True)
@@ -1317,7 +1338,7 @@ class ZmqWebSocketBridgeService:
             await self._try_send_message(
                 subscription,
                 frame.topic,
-                frame.message_str,
+                frame.message_for(subscription.websocket),
                 frame.current_time,
                 frame.received_topic,
             )

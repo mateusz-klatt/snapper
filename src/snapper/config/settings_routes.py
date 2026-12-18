@@ -63,6 +63,7 @@ from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
 from snapper.application.notify.push_beta import serialize_push_beta_config
 from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
+from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.application.services.settings import get_settings_service
 from snapper.auth.dependencies import require_any_permission
 from snapper.auth.dependencies import require_permission
@@ -101,9 +102,6 @@ def _require_general_setting(key: str) -> None:
 
 _REST_STREAM = "rest.control"
 
-_AI_INTEGRATION_FLAG_KEY = "ai_integration_enabled"
-"""Key consulted by the MCP sub-app AND the public feature-flag endpoint."""
-
 
 @router.get("/features")
 async def get_public_feature_flags(
@@ -128,11 +126,7 @@ async def get_public_feature_flags(
         ``ai_integration_enabled`` public feature flag state.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    ai_integration_enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=True)
-        if settings_service is not None
-        else True
-    )
+    enabled = await ai_integration_enabled(settings_service)
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)
@@ -143,7 +137,7 @@ async def get_public_feature_flags(
         sequence_id=seq,
         public_id=pid,
         timestamp=ts,
-        payload=FeatureFlagsPayload(ai_integration_enabled=ai_integration_enabled),
+        payload=FeatureFlagsPayload(ai_integration_enabled=enabled),
     )
 
 
