@@ -163,6 +163,11 @@ _TRADE_DEDUP_DROP_LOG_INTERVAL_S: Final = 60.0
 _TRADE_MISSING_EXECUTED_AT_DROP_LOG_INTERVAL_S: Final = 60.0
 
 _CONSUMER_RESTART_BACKOFF_S = 2.0
+
+_CANDLE_ITEM_FAILURE_LIMIT = 5
+"""Failures in a row after which the candle loop ends and is restarted. One failed
+candle must not end it, because closing the stream drops the queued bars and makes
+every pair start over; a lasting fault still needs the restart and its pause."""
 _LIVENESS_RECOVERY_THRESHOLD_S_DEFAULT = 300
 _MIN_RECOVERY_INTERVAL_S = 60.0
 _RECOVERY_BACKOFF_INITIAL_S: Final = 1.0
@@ -1001,6 +1006,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
         self._candle_rows_lost: int = 0
+        self._candle_item_failures: int = 0
         self._candle_timeout_retries: int = 0
 
     def _initialize_completion_state(self) -> None:
@@ -3000,11 +3006,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
         The guard is not defensive padding. ``_candle_loop``'s handler is
         TERMINAL — it logs and lets the ``while`` loop exit — so a single
-        raise anywhere in a sweep of roughly 1500 symbols would permanently
-        stop 1m candle consumption for the whole venue until the liveness
-        watchdog noticed. Trading a lost bar for a dead feed is never the
-        right exchange, so each bar is isolated and the remaining symbols
-        still publish.
+        raise anywhere in a wall-clock sweep of roughly 1500 symbols would
+        close the stream for the whole venue. Trading a lost bar for a dead
+        feed is never the right exchange, so each bar is isolated and the
+        remaining symbols still publish.
 
         The loss is genuinely permanent and is recorded as such: the symbol's
         floor advanced when the bar was BUILT, so the next sweep refuses this
@@ -3408,7 +3413,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     continue
                 next_fut = None
                 candle = done.pop().result()
-                should_continue = await self._handle_candle_stream_item(
+                should_continue = await self._consume_candle_stream_item(
                     candle, exchange, exchange_label, timeframe
                 )
                 if not should_continue:
@@ -3420,6 +3425,57 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             logger.error(f"Candle loop error for {symbols}: {e}")
         finally:
             _cleanup_pending_future(next_fut)
+
+    async def _consume_candle_stream_item(
+        self,
+        candle: CandleUpdate | object,
+        exchange: MarketDataExchange,
+        exchange_label: str,
+        timeframe: str,
+    ) -> bool:
+        """Handle one stream item, so that a single failure does not end the loop.
+
+        The catch-up is asked to refill what the item did not publish, and a
+        failed candle counts as a lost row. After a failed completion mark the
+        state has not moved, so the next mark certifies its minutes too. A
+        failed break is never skipped, because windows with lost minutes could
+        then be published as complete.
+
+        Args:
+            candle: Stream item returned by the candle iterator.
+            exchange: Data exchange stamped on outbound/persisted rows.
+            exchange_label: Exchange label used for write-queue drop logging.
+            timeframe: Native timeframe of the stream being consumed.
+
+        Returns:
+            ``False`` when the iterator sentinel was observed, otherwise ``True``.
+
+        Raises:
+            Exception: The failure of a break, or the last one of
+                ``_CANDLE_ITEM_FAILURE_LIMIT`` failures in a row.
+        """
+        try:
+            should_continue = await self._handle_candle_stream_item(
+                candle, exchange, exchange_label, timeframe
+            )
+        except Exception as exc:
+            if not isinstance(candle, TradeCandleMark | TradeCandleBreak):
+                self._candle_rows_lost += 1
+            self._request_candle_catchup()
+            self._candle_item_failures += 1
+            if (
+                isinstance(candle, TradeCandleBreak)
+                or self._candle_item_failures >= _CANDLE_ITEM_FAILURE_LIMIT
+            ):
+                self._candle_item_failures = 0
+                raise
+            logger.error(
+                f"{exchange_label}: {type(candle).__name__} failed "
+                f"({self._candle_item_failures} in a row); the candle loop goes on: {exc!r}"
+            )
+            return True
+        self._candle_item_failures = 0
+        return should_continue
 
     async def _handle_candle_stream_item(
         self,

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from collections.abc import ItemsView
 from collections.abc import Iterator
 from collections.abc import KeysView
+from collections.abc import Sequence
 from collections.abc import ValuesView
 from dataclasses import replace
 from datetime import UTC
@@ -14464,3 +14465,99 @@ def test_full_protected_queue_refuses_an_unprotected_sequenced_repair(
     assert list(pub._pending_candle_repairs) == [first, second]
     assert sequenced not in pub._unprotected_candle_repairs
     assert sequenced not in pub._repair_drop_key_by_repair_key
+
+
+class _FailingItems:
+    """A publisher whose item handler fails on chosen stream items."""
+
+    def __init__(self, items: Sequence[object], failing: set[int]) -> None:
+        """Wire a stream of ``items`` whose handler fails at the ``failing`` positions."""
+        self.handled: list[object] = []
+        self.publisher = DummyPublisher(symbols=["BTC-USD"])
+        self.publisher.running = True
+        self.catchup = MagicMock()
+
+        async def stream() -> AsyncIterator[object]:
+            for item in items:
+                yield item
+
+        async def handle(item: object, *_args: object) -> bool:
+            if item in items:
+                self.handled.append(item)
+                if len(self.handled) - 1 in failing:
+                    raise RuntimeError("identity read failed")
+                return True
+            return False
+
+        publisher = cast(Any, self.publisher)
+        publisher._exchange_client = SimpleNamespace()
+        publisher._subscribe_candle_stream = lambda _symbols, _timeframe: stream()
+        publisher._handle_candle_stream_item = handle
+        publisher._request_candle_catchup = self.catchup
+
+    async def run(self) -> int:
+        """Run the candle loop to its end and return how many items it took."""
+        await self.publisher._candle_loop(["BTC-USD"], "1m")
+        return len(self.handled)
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_goes_on_after_one_failed_candle_or_mark() -> None:
+    """One failure costs that item and not the whole stream.
+
+    Given: Two candles and a completion mark, of which the first candle and the
+        mark fail.
+    When: The candle loop runs.
+    Then: It takes every item and asks for a refill twice, but only the candle
+        counts as a lost row.
+    """
+    minute = _candle_minute(10, 0)
+    run = _FailingItems(
+        [
+            _candle_update(begin=minute),
+            TradeCandleMark(through=minute, generation=1, produced_at=minute),
+            _candle_update(begin=_candle_minute(10, 1)),
+        ],
+        failing={0, 1},
+    )
+    assert await run.run() == 3
+    assert run.publisher._candle_rows_lost == 1
+    assert run.catchup.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_ends_after_five_failures_in_a_row() -> None:
+    """A lasting fault still ends the loop, so that it restarts after a pause.
+
+    Given: Twelve candles of which the fifth alone succeeds.
+    When: The candle loop runs.
+    Then: The success starts the count again, and the loop ends at the tenth candle.
+    """
+    candles = [_candle_update(begin=_candle_minute(10, minute)) for minute in range(12)]
+    run = _FailingItems(candles, failing=set(range(12)) - {4})
+    assert await run.run() == 10
+    assert run.publisher._candle_rows_lost == 9
+    assert run.publisher._candle_item_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_never_skips_a_failed_break() -> None:
+    """A break that could not be applied ends the stream at once.
+
+    Given: A stream break whose handling fails, followed by a candle.
+    When: The candle loop runs.
+    Then: The candle is not taken, and the break does not count as a lost row.
+    """
+    minute = _candle_minute(10, 0)
+    brk = TradeCandleBreak(
+        reason=TradeCandleBreakReason.RESET,
+        generation=2,
+        lost_bars=0,
+        lost_from=None,
+        lost_through=None,
+        builder_kept=False,
+        arm_after=None,
+    )
+    run = _FailingItems([brk, _candle_update(begin=minute)], failing={0})
+    assert await run.run() == 1
+    assert run.publisher._candle_rows_lost == 0

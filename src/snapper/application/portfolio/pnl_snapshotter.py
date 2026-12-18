@@ -584,7 +584,9 @@ class PortfolioPnlSnapshotter:
         self._tick_last_budgeted_wallet = None
         credentials = await repo.list_active_wallet_credentials(as_of)
         raw_pin = await self._read_mint_wallet_pin()
-        topology = await resolve_executor_topology(repo, credentials, raw_pin, self._clock)
+        topology = await resolve_executor_topology(
+            repo, credentials, raw_pin, self._clock, strict=True
+        )
         venues_by_wallet = resolve_spot_venues(credentials, topology)
         mint_excluded_wallets = _mint_excluded_spot_wallets(credentials, topology)
         self._prune_absent_scopes(set(venues_by_wallet))
@@ -691,16 +693,14 @@ class PortfolioPnlSnapshotter:
             self._replay_chunk_limits[wallet] = grown
 
     async def _read_mint_wallet_pin(self) -> JsonValue:
-        """Read the current mint pin directly from storage, failing open."""
+        """Read the current mint pin directly from storage.
+
+        A failed read is raised, so the loop skips this tick. Samples are stored,
+        and assuming "no mint wallet" could store them for the wrong wallets.
+        """
         if self._settings_service is None:
             return ""
-        try:
-            return await self._settings_service.get_setting_fresh(MINT_WALLET_PIN_SETTING_KEY)
-        except Exception:
-            logger.exception(
-                "PortfolioPnlSnapshotter: mint-pin lookup failed; applying unrestricted topology"
-            )
-            return ""
+        return await self._settings_service.get_setting_fresh(MINT_WALLET_PIN_SETTING_KEY)
 
     def _log_class(
         self, wallet: str, failure_class: str, *args: object, is_exception: bool = False

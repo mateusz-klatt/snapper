@@ -41,6 +41,7 @@ import datetime as dt
 import os
 import uuid
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
@@ -49,6 +50,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 from typing import Annotated
 from typing import Any
 from typing import cast
@@ -177,6 +179,7 @@ from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
 from snapper.config.settings_routes import router as settings_router
+from snapper.core.event_loop_watchdog import event_loop_watchdog
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import AllExchange
 from snapper.core.types import ComponentStatusEnum
@@ -556,11 +559,26 @@ async def _stop_system_metrics_snapshotter(app: FastAPI) -> None:
     await snapshotter.stop()
 
 
+def _trade_built_candle_exchanges(settings: AppSettings) -> frozenset[str]:
+    """Return the exchanges whose live candles are built here but refilled by the venue.
+
+    Args:
+        settings: Application settings, read on every call.
+
+    Returns:
+        Kraken spot in ``trade_built`` mode, otherwise nothing.
+    """
+    if settings.spot_candle_source != "trade_built":
+        return frozenset()
+    return frozenset({str(ExchangeEnum.KRAKEN)})
+
+
 async def _start_market_data_watchdog(
     app: FastAPI,
     *,
     db_url: str,
     msg_publisher: MessagePublisher | None = None,
+    live_candle_exchanges: Callable[[], frozenset[str]] | None = None,
 ) -> None:
     """Build + start the :class:`MarketDataWatchdog`.
 
@@ -577,12 +595,16 @@ async def _start_market_data_watchdog(
         db_url: SQLAlchemy URL for the freshness-query repository.
         msg_publisher: Shared ZMQ publisher for the synthetic silence
             heartbeats. ``None`` degrades to detection + logging only.
+        live_candle_exchanges: Exchanges whose candles must also come from
+            live trades, read on every tick.
     """
     try:
         watchdog = MarketDataWatchdog(
             repo=get_repository(db_url),
             msg_publisher=msg_publisher,
         )
+        if live_candle_exchanges is not None:
+            watchdog.require_live_candles(live_candle_exchanges)
         await watchdog.start()
     except Exception:
         logger.exception("MarketDataWatchdog startup failed — exchange-silence alerting is offline")
@@ -1378,7 +1400,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await _start_system_metrics_snapshotter(
             app, db_url=settings.db_url, msg_publisher=user_publisher
         )
-        await _start_market_data_watchdog(app, db_url=settings.db_url, msg_publisher=user_publisher)
+        await _start_market_data_watchdog(
+            app,
+            db_url=settings.db_url,
+            msg_publisher=user_publisher,
+            live_candle_exchanges=partial(_trade_built_candle_exchanges, settings),
+        )
         _start_trade_integrity_watchdog(
             app,
             db_url=settings.db_url,
@@ -1427,7 +1454,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         try:
             async with android_runtime_lifespan(
                 app, get_repository(settings.db_url)
-            ), mcp_sub_app.router.lifespan_context(mcp_sub_app):
+            ), mcp_sub_app.router.lifespan_context(mcp_sub_app), event_loop_watchdog():
                 logger.info("MCP sub-app session manager started")
                 yield
         except RuntimeError as exc:

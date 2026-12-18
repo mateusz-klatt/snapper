@@ -21,6 +21,7 @@ from loguru import logger
 
 from snapper.application.services.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
+from snapper.core.event_loop_watchdog import exits_when_loop_stops
 from snapper.infrastructure.network.egress_sidecar import install_signal_handlers
 from snapper.infrastructure.network.egress_sidecar import run_sidecar
 from snapper.utils.logging import setup_logging
@@ -40,6 +41,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@exits_when_loop_stops
 async def _async_main(args: argparse.Namespace) -> int:
     """Async entrypoint — initialise SettingsService, then orchestrator."""
     db_url = os.environ.get("DB_URL")

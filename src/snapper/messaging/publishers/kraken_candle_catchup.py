@@ -41,7 +41,11 @@ def _now() -> datetime:
 
 @dataclass(frozen=True)
 class CatchupPolicy:
-    """Finite history, symbol, wall-time and scheduling budgets for one worker."""
+    """Finite history, symbol, wall-time and scheduling budgets for one worker.
+
+    The priority symbols are the pairs that value wallets and convert currencies.
+    A minute of P&L stays incomplete while one of them has no recent candle.
+    """
 
     history_minutes: int = 120
     priority_history_minutes: int = 719
@@ -57,6 +61,11 @@ class CatchupPolicy:
         "BTC-USD",
         "ETH-USD",
         "ETH-EUR",
+        "USDC-EUR",
+        "USDC-USD",
+        "USDT-EUR",
+        "USDT-USD",
+        "XRP-USD",
     )
     sweep_spacing_seconds: float = 3.0
 
