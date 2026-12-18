@@ -103,16 +103,9 @@ from snapper.data.models import Base
 from snapper.data.models import Candle
 from snapper.data.models import Control
 from snapper.data.models import Instrument
-from snapper.data.models import InstrumentSpec
-from snapper.data.models import LiveHaltLatch
-from snapper.data.models import LiveLossAnchor
-from snapper.data.models import LiveLossFunding
-from snapper.data.models import LiveLossOutage
-from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
-from snapper.data.models import Order
 from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
@@ -513,7 +506,11 @@ async def test_two_principals_share_one_database_fence(wallet_case: WalletCase) 
 
 @contextlib.asynccontextmanager
 async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WalletCase]:
-    """Seed the wallet in a unique schema of the opt-in scratch database."""
+    """Seed the wallet in a unique schema of the opt-in scratch database.
+
+    The schema gets every table. A list of the tables that admission reads goes
+    stale unnoticed, because the hosted checks skip these cases.
+    """
     assert _WITNESS_URL is not None
     url = _WITNESS_URL.render_as_string(hide_password=False)
     control, primary, rival = (SQLAlchemyRepository(url) for _ in range(3))
@@ -523,31 +520,8 @@ async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Wal
             await connection.execute(CreateSchema(schema))
         _use_witness_schema(primary, schema)
         _use_witness_schema(rival, schema)
-        tables = [
-            model.__table__
-            for model in (
-                Wallet,
-                WalletCredential,
-                Setting,
-                Instrument,
-                InstrumentSpec,
-                Symbol,
-                Candle,
-                LiveHaltLatch,
-                Control,
-                Order,
-                TradeCommand,
-                LiveWalletReservation,
-                LiveWalletReservationFact,
-                LiveWalletObservation,
-                LiveLossAnchor,
-                LiveLossSample,
-                LiveLossFunding,
-                LiveLossOutage,
-            )
-        ]
         async with primary.engine.begin() as connection:
-            await connection.run_sync(lambda sync: Base.metadata.create_all(sync, tables=tables))
+            await connection.run_sync(Base.metadata.create_all)
         await add_rows(primary, live_halt_row(latched=False))
         yield await _seed_wallet_case(primary, rival, monkeypatch)
     finally:

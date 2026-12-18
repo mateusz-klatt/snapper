@@ -305,6 +305,7 @@ Executes the complete quality gate:
 | `make test` | Tests (parallel) |
 | `make test-serial` | Tests (sequential, debug) |
 | `make test-integration` | Paper-mode E2E tests (`tests/integration/`) |
+| `make test-pg-witness` | PostgreSQL cases the default suite skips (needs `SNAPPER_PG_WITNESS_URL`) |
 | `make test-coordinators` | Paper fills, closing to flat, reversals, partitioning and restart recovery |
 | `make cov` | Tests with coverage |
 | `make cov-xml` | Export coverage XML for SonarCloud (after `make cov`) |
@@ -739,6 +740,17 @@ make test TEST_DB_URL=postgresql+asyncpg://USER:PASS@HOST/DB
 Never point `TEST_DB_URL` at a live server's database: tests mutate
 state, and the `isolated_sqlite_db` conftest fixture only protects
 SQLite paths.
+
+The default suite and the hosted checks skip the PostgreSQL cases that read
+`SNAPPER_PG_WITNESS_URL`, among them the live wallet fence with two real
+connections. Run them before a release that changes live order admission:
+
+```bash
+make test-pg-witness SNAPPER_PG_WITNESS_URL=postgresql+asyncpg://USER:PASS@localhost/snapper_witness
+```
+
+The target fails when the variable is missing. The database must be a scratch
+one, migrated to the current head.
 
 ### Migration Strategy (Development)
 
