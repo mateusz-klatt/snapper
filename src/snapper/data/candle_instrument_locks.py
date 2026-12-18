@@ -1,15 +1,16 @@
 """Per-instrument advisory locks that let candle writers of different instruments run apart.
 
-Candle writers and reconcilers fence each other with a table lock on
-``candles`` today, so a reconciliation of one instrument stops the live
-writes of every other instrument. A transaction advisory lock per
-instrument narrows that to the instruments a transaction touches.
+Candle writers and reconcilers fence each other with a transaction advisory
+lock per instrument, so a reconciliation of one instrument leaves the live
+writes of every other instrument alone. A lock on the whole table would stop
+them all.
 
 Every candle writer and reconciler takes the lock of each instrument it
-writes, or reads to decide a write, in every timeframe. A writer that
-takes ``ROW EXCLUSIVE`` on the table takes the instrument locks shared,
-so writers never block one another. A reconciler takes them exclusive, so
-it excludes writers and reconcilers of the same instruments only. The
+writes, or reads to decide a write, in every timeframe. A writer takes
+the instrument locks shared, so writers never block one another. A
+reconciler takes them exclusive, so it excludes writers of the same
+instruments only. Both first take ``ROW EXCLUSIVE`` on the table, which
+conflicts with a partition step and not with each other. The
 table lock is always taken first and the instrument locks after it, in
 ascending key order, so every transaction acquires its locks in one
 global order and no two of them can wait for each other in a cycle.
@@ -35,7 +36,7 @@ key shared in place of its instrument keys. A reconciler takes the wide
 key exclusive before its instrument keys, so it excludes wide readers and
 writers too. It keeps every instrument key whatever their number, because
 a writer of few instruments does not take the wide key. Only one
-reconciler at a time gets past the wide key, as under the table lock, so
+reconciler at a time gets past the wide key, so
 at most one large exclusive set exists at once; the largest is an archive
 restore batch that spans every instrument. A writer of few instruments
 waits only for a reconciler of its own instruments.
@@ -61,6 +62,12 @@ instrument keys and waits only for a reconciler of its own instruments.
 
 CANDLE_INSTRUMENT_LOCK_BUDGET_MS: Final[int] = 1000
 """Longest a transaction waits for all its instrument locks together, the candle fence's lock wait."""
+
+CANDLE_FENCE_MODES: Final[dict[bool, str]] = {
+    True: "ROW EXCLUSIVE, INSTRUMENTS EXCLUSIVE",
+    False: "ROW EXCLUSIVE, INSTRUMENTS SHARED",
+}
+"""Name of a reconciler's (``True``) and a writer's (``False``) locks in the slow fence log."""
 
 _LOCK_FUNCTION: Final[dict[bool, str]] = {
     True: "pg_advisory_xact_lock",
@@ -104,6 +111,23 @@ def candle_instrument_lock_keys(instrument_public_ids: Iterable[str]) -> list[in
         checksum = zlib.crc32(canonical.encode())
         keys.add(checksum - (1 << 32) if checksum >= 1 << 31 else checksum)
     return sorted(keys)
+
+
+def candle_fence_sql(instrument_public_ids: Iterable[str], *, exclusive: bool) -> list[str]:
+    """Return the statements of a budgeted candle fence, the table lock first.
+
+    Args:
+        instrument_public_ids: Instruments the transaction writes or reads to decide a write.
+        exclusive: Take the instrument locks exclusive, for a reconciler, or shared, for a writer.
+
+    Returns:
+        The table lock, followed by the instrument locks when there is any instrument.
+    """
+    statements = ["LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"]
+    keys = candle_instrument_lock_keys(instrument_public_ids)
+    if keys:
+        statements.append(candle_instrument_lock_sql(keys, exclusive=exclusive))
+    return statements
 
 
 def candle_instrument_lock_sql(keys: list[int], *, exclusive: bool, budgeted: bool = True) -> str:

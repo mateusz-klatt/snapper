@@ -1791,9 +1791,18 @@ cumulatives include that conversion. A minute whose own close is non-positive,
 non-finite or conflicting stays `incomplete`, and no candle is ever written to
 represent a carried value. On these reads, a point whose unrealized buckets can
 only reconcile by moving one bucket by one unit in the last place publishes instead
-of being withheld. Responses report `calc_version` `5A.18`. Setting
+of being withheld. Responses report `calc_version` `5A.21`. Setting
 `PNL_CARRY_VALUATION_ENABLED=false` returns both routes to exact-minute valuation
 without a new image.
+
+**Fees and accruals in the instrument's base asset.** A fee or accrual charged in
+the base asset, such as a `BTC` fee on `BTC-EUR`, converts directly when the series
+has FX evidence for that pair. Without any such evidence it converts in two steps:
+first to the instrument's quote currency with the instrument's own finalized
+one-minute close, then to the valuation currency with the series' FX rate. Direct
+evidence always wins, even when it is missing or conflicting at that minute. If
+either step has no proven rate, the point stays `incomplete` with
+`fx_conversion_unproven`. Any other currency still needs a direct rate.
 
 **Flow publication.** After both historical total/absorber passes fail, the
 engine may recover a faithfully rounded realized, fee or accrual split by
@@ -1808,7 +1817,7 @@ only the last immutable exact-unit/key-order signature per family. A resource
 abort retains the historical incompleteness reason and is not cached as a
 mathematical impossibility.
 
-On public timeline reads (`5A.18`), when both historical passes and bounded
+On public timeline reads (since `5A.18`), when both historical passes and bounded
 faithful recovery complete without finding a common faithful total, the engine
 applies a bounded adjusted-total fallback `(a″)` rather than withholding the
 point. The coarser dimension fixes faithful bucket choices (up to `2^8 = 256`

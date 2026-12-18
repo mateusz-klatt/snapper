@@ -1,8 +1,9 @@
 """Measure how long transactions hold locks that block the live candle writer.
 
-The live candle writer takes ``ROW EXCLUSIVE`` on ``candles`` and waits at
-most one second for it. A transaction holding a conflicting lock (``SHARE
-ROW EXCLUSIVE`` for the reconciliation fence, ``ACCESS EXCLUSIVE`` for a
+The live candle writer takes ``ROW EXCLUSIVE`` on ``candles`` and then a
+shared advisory lock per instrument, and waits at most one second for each
+of the two steps. A transaction holding a conflicting lock (the exclusive
+instrument locks of a reconciler, ``ACCESS EXCLUSIVE`` for a
 partition step) for longer makes that write fail with a lock timeout, and
 so does one still waiting for such a lock, because PostgreSQL queues the
 writer behind it.

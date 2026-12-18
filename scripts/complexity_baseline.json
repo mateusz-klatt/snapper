@@ -1073,9 +1073,6 @@
       },
       "MarketDataPublisherService._seed_timeframe_from_db": {
         "PLR0913": 8
-      },
-      "MarketDataPublisherService.start": {
-        "PLR0915": 54
       }
     },
     "src/snapper/messaging/publishers/replay_publisher.py": {

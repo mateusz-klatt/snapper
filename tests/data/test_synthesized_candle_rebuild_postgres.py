@@ -59,6 +59,7 @@ from snapper.application.updaters.historical.guarded_candle_write import reconci
 from snapper.cli import synthesized_candle_rebuild as rebuild_cli
 from snapper.core.json_types import JsonObject
 from snapper.data import repository as repository_module
+from snapper.data.candle_instrument_locks import candle_fence_sql
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
@@ -377,13 +378,14 @@ async def test_competing_commits_between_preflight_and_lock_refuse_the_voted_win
     assert result.sample is None
 
 
-async def test_row_exclusive_writer_blocks_rebuild_for_approximately_one_second(
+async def test_same_instrument_writer_blocks_rebuild_for_approximately_one_second(
     repository: SQLAlchemyRepository, database: _Database, instrument: str
 ) -> None:
     """Witness the real transaction conflict and the driver's reported lock timeout."""
     row = _row(instrument, _DAY, "5m")
     async with database.admin.begin() as writer:
-        await writer.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+        for statement in candle_fence_sql((instrument,), exclusive=False):
+            await writer.execute(text(statement))
         dry_run = await repository.rebuild_synthesized_candles(
             [row], expected={_key(row): _expected()}, dry_run=True
         )
@@ -482,7 +484,7 @@ async def _lock_and_sample_for_daily_window(
             .scalars()
             .all()
         )
-        assert "ShareRowExclusiveLock" in modes
+        assert "RowExclusiveLock" in modes
         staged = (
             (
                 await session.execute(
