@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import AsyncIterator
+from collections.abc import Iterable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -325,10 +326,9 @@ async def test_dry_run_is_lock_free_and_insert_and_replacement_commit_together(
 
     committed = await repository.rebuild_synthesized_candles(rows, expected=expected)
     fence.assert_awaited_once()
-    assert fence.call_args.kwargs == {
-        "sqlite_write_lock": True,
-        "path": "rebuild_synthesized_candles",
-    }
+    assert set(fence.call_args.kwargs) == {"sqlite_write_lock", "path", "instruments"}
+    assert fence.call_args.kwargs["sqlite_write_lock"] is True
+    assert fence.call_args.kwargs["path"] == "rebuild_synthesized_candles"
     assert committed.sample is None
     assert committed.outcomes == {
         _key(replacement): SynthesizedRebuildOutcome("replaced"),
@@ -522,11 +522,17 @@ async def test_any_input_change_skips_a_voted_window(
     fence = repository._begin_candle_reconciliation_write
 
     async def change_then_lock(
-        session: AsyncSession, *, sqlite_write_lock: bool, path: str
+        session: AsyncSession,
+        *,
+        sqlite_write_lock: bool,
+        path: str,
+        instruments: Iterable[str],
     ) -> None:
         """Let a competing minute writer commit before taking the real fence."""
         await _change_input(repository, change, minute)
-        await fence(session, sqlite_write_lock=sqlite_write_lock, path=path)
+        await fence(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
 
     if during_fence:
         monkeypatch.setattr(repository, "_begin_candle_reconciliation_write", change_then_lock)
@@ -552,7 +558,11 @@ async def test_locked_read_detects_same_timestamp_new_physical_predecessor(
     fence = repository._begin_candle_reconciliation_write
 
     async def supersede_then_lock(
-        session: AsyncSession, *, sqlite_write_lock: bool, path: str
+        session: AsyncSession,
+        *,
+        sqlite_write_lock: bool,
+        path: str,
+        instruments: Iterable[str],
     ) -> None:
         """Substitute another physical row under the same public identity and timestamp."""
         async with repository.session() as concurrent:
@@ -561,7 +571,9 @@ async def test_locked_read_detects_same_timestamp_new_physical_predecessor(
             )
             await concurrent.commit()
         await _seed(repository, older)
-        await fence(session, sqlite_write_lock=sqlite_write_lock, path=path)
+        await fence(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
 
     monkeypatch.setattr(repository, "_begin_candle_reconciliation_write", supersede_then_lock)
     key = _key(row)
@@ -599,7 +611,11 @@ async def test_observation_loss_is_checked_again_under_the_fence(
     fence = repository._begin_candle_reconciliation_write
 
     async def change_then_lock(
-        session: AsyncSession, *, sqlite_write_lock: bool, path: str
+        session: AsyncSession,
+        *,
+        sqlite_write_lock: bool,
+        path: str,
+        instruments: Iterable[str],
     ) -> None:
         """Change observations before the fence while leaving identifying columns intact."""
         async with repository.session() as concurrent:
@@ -607,7 +623,9 @@ async def test_observation_loss_is_checked_again_under_the_fence(
                 update(Candle).where(Candle.id == original["id"]).values(**changed)
             )
             await concurrent.commit()
-        await fence(session, sqlite_write_lock=sqlite_write_lock, path=path)
+        await fence(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
 
     monkeypatch.setattr(repository, "_begin_candle_reconciliation_write", change_then_lock)
     key = _key(row)
@@ -629,13 +647,19 @@ async def test_locked_rebuild_keeps_preflight_refusals_and_samples_after_staging
     observed = ClientSample(2, _WRITE)
 
     async def delete_then_lock(
-        session: AsyncSession, *, sqlite_write_lock: bool, path: str
+        session: AsyncSession,
+        *,
+        sqlite_write_lock: bool,
+        path: str,
+        instruments: Iterable[str],
     ) -> None:
         """Allow a formerly protected key to become absent just before locking."""
         async with repository.session() as concurrent:
             await concurrent.execute(delete(Candle).where(Candle.id == current["id"]))
             await concurrent.commit()
-        await fence(session, sqlite_write_lock=sqlite_write_lock, path=path)
+        await fence(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
 
     async def sample_staged_rows(session: AsyncSession) -> ClientSample:
         """Observe the staged insert in the still-open writer transaction."""

@@ -265,6 +265,8 @@ from snapper.data.archive_symbols import resolve_archive_symbols
 from snapper.data.candle_fence_timing import FenceHold
 from snapper.data.candle_fence_timing import record_fence_granted
 from snapper.data.candle_fence_timing import report_fence_request_failed
+from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
+from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.candle_void_types import CandleRestoreCounts
 from snapper.data.candle_void_types import CandleVersionKey
 from snapper.data.candle_void_types import CandleVersionReading
@@ -4776,19 +4778,32 @@ def _active_known_to_literal() -> ColumnElement[datetime]:
 
 def _latest_active_1m_candle_query(
     instrument_public_id: str | ColumnElement[str],
+    *,
+    open_at_floor: datetime | None = None,
 ) -> Select[str, str, float, datetime, datetime]:
     """Build an index-ordered lookup for one instrument's newest active 1m row.
 
     The active sentinel and row limit are SQL literals so PostgreSQL generic
     plans can use the partial index and cost the single-row lookup. The unique
-    index key guarantees one active row per open time.
+    index key guarantees one active row per open time. When ``open_at_floor``
+    is supplied, PostgreSQL can prune older daily ``candles`` partitions before
+    probing the active partial index.
 
     Args:
         instrument_public_id: Exact instrument ID or correlated outer column.
+        open_at_floor: Optional inclusive lower bound on ``Candle.open_at`` for
+            partition-pruned Pass-1 lookups.
 
     Returns:
         Select of the newest active 1m row, including provisional bars.
     """
+    predicates: list[ColumnElement[bool]] = [
+        Candle.instrument_public_id == instrument_public_id,
+        Candle.timeframe == "1m",
+        Candle.known_to == literal(KNOWN_TO_MAX, type_=TZDateTime(), literal_execute=True),
+    ]
+    if open_at_floor is not None:
+        predicates.append(Candle.open_at >= open_at_floor)
     return (
         select(
             Candle.public_id,
@@ -4797,11 +4812,7 @@ def _latest_active_1m_candle_query(
             Candle.open_at,
             Candle.timestamp,
         )
-        .where(
-            Candle.instrument_public_id == instrument_public_id,
-            Candle.timeframe == "1m",
-            Candle.known_to == literal(KNOWN_TO_MAX, type_=TZDateTime(), literal_execute=True),
-        )
+        .where(*predicates)
         .order_by(Candle.open_at.desc())
         .limit(literal(1, literal_execute=True))
     )
@@ -4840,43 +4851,70 @@ def _active_usd_fx_instruments_query() -> Select[str, str, str, str, str | None]
 
 def _active_usd_fx_candle_candidates_query(
     currency: str,
+    *,
+    open_at_floor: datetime | None = None,
+    instrument_public_ids: Sequence[str] | None = None,
+    use_lateral: bool = False,
 ) -> Select[*_UsdFxCandleProjection]:
     """Build the clock-free active 1m candle query for USD forex planes.
 
-    Each candle field is an index probe correlated to an eligible plane.
-    Keeping candles out of the outer FROM prevents the planner from driving
-    the catalog join from candle history. The probes share the statement's
-    read snapshot and identify the same unique active row.
+    Keeping ``candles`` behind a correlated lookup prevents the planner from
+    driving the catalog join from candle history. On PostgreSQL
+    (``use_lateral=True``) a single ``LEFT OUTER JOIN LATERAL (...) ON true``
+    fetches ``public_id``, ``close``, and ``open_at`` in one index probe per
+    eligible FX plane instead of three correlated scalar subqueries. SQLite
+    lacks ``LATERAL`` and retains the three scalar subqueries.
 
     Args:
         currency: Quote currency paired directly or inversely with USD.
+        open_at_floor: Optional inclusive lower bound on ``Candle.open_at`` for
+            partition-pruned Pass-1 lookups.
+        instrument_public_ids: Optional subset of eligible instrument IDs to
+            re-query during an unfloored Pass-2 fallback.
+        use_lateral: Emit ``LEFT OUTER JOIN LATERAL`` (PostgreSQL) instead of
+            three correlated scalar subqueries (SQLite).
 
     Returns:
         One row per eligible forex instrument, with null candle fields where
-        the instrument has no active 1m candle.
+        the instrument has no qualifying active 1m candle.
     """
-    latest_candle = _latest_active_1m_candle_query(Instrument.public_id.expression).correlate(
-        Instrument
+    latest_candle = _latest_active_1m_candle_query(
+        Instrument.public_id.expression,
+        open_at_floor=open_at_floor,
+    ).correlate(Instrument)
+    base = _active_usd_fx_instruments_query().where(
+        or_(
+            (Symbol.base == currency) & (Symbol.quote == "USD"),
+            (Symbol.base == "USD") & (Symbol.quote == currency),
+        ),
     )
-    return (
-        _active_usd_fx_instruments_query()
-        .with_only_columns(
-            latest_candle.with_only_columns(Candle.public_id).scalar_subquery(),
-            Instrument.public_id,
-            Instrument.exchange,
-            Symbol.base,
-            Symbol.quote,
-            latest_candle.with_only_columns(Candle.close).scalar_subquery(),
-            latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+    if instrument_public_ids is not None:
+        base = base.where(Instrument.public_id.in_(instrument_public_ids))
+    if use_lateral:
+        latest_lateral = latest_candle.lateral("latest_candle")
+        return cast(
+            Select[*_UsdFxCandleProjection],
+            base.outerjoin(latest_lateral, true())
+            .with_only_columns(
+                latest_lateral.c.public_id,
+                Instrument.public_id,
+                Instrument.exchange,
+                Symbol.base,
+                Symbol.quote,
+                latest_lateral.c.close,
+                latest_lateral.c.open_at,
+            )
+            .order_by(Instrument.public_id.asc()),
         )
-        .where(
-            or_(
-                (Symbol.base == currency) & (Symbol.quote == "USD"),
-                (Symbol.base == "USD") & (Symbol.quote == currency),
-            ),
-        )
-        .order_by(Instrument.public_id.asc())
-    )
+    return base.with_only_columns(
+        latest_candle.with_only_columns(Candle.public_id).scalar_subquery(),
+        Instrument.public_id,
+        Instrument.exchange,
+        Symbol.base,
+        Symbol.quote,
+        latest_candle.with_only_columns(Candle.close).scalar_subquery(),
+        latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+    ).order_by(Instrument.public_id.asc())
 
 
 _MARKET_SNAPSHOT_REFRESH_EXCHANGES: Final[tuple[str, ...]] = (
@@ -6051,9 +6089,12 @@ class Repository(ABC):
         unfloored second pass coverage-preserving: the unfloored result
         is a strict superset under ``ORDER BY open_at DESC LIMIT n``.
 
-        Every statement runs inside ONE session, so the caller pays one
-        pooled checkout and one ``pool_pre_ping`` round-trip per call,
-        not per instrument.
+        Queries run as ONE set-based ``SELECT`` statement per bounded chunk
+        inside a single session (PostgreSQL ``unnest`` + ``CROSS JOIN LATERAL``
+        to preserve per-instrument ``ix_candle_instrument_open`` backward index
+        descents with ``LIMIT``, and a ``ROW_NUMBER()`` window query on
+        SQLite), so the caller pays one pooled checkout and one SQL round-trip
+        per chunk rather than one statement per instrument.
 
         Args:
             instrument_public_ids: Instruments to read. Empty is valid.
@@ -13603,10 +13644,55 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as session:
             return {(exchange, symbol) for exchange, symbol in (await session.execute(query)).all()}
 
+    @staticmethod
+    def _usd_fx_candidate_row(row: Row[*_UsdFxCandleProjection]) -> UsdFxCandleCandidateRow:
+        """Project one FX candle query row onto :class:`UsdFxCandleCandidateRow`."""
+        return UsdFxCandleCandidateRow(
+            candle_public_id=cast(str, row[0]),
+            instrument_public_id=row[1],
+            exchange=row[2],
+            base=row[3],
+            quote=cast(str, row[4]),
+            close=cast(float, row[5]),
+            open_at=cast(datetime, row[6]),
+        )
+
+    @staticmethod
+    async def _load_latest_active_1m_candle(
+        session: AsyncSession,
+        instrument_public_id: str,
+        *,
+        open_at_floor: datetime,
+    ) -> Row[str, str, float, datetime, datetime] | None:
+        """Read one instrument's newest active 1m candle with a two-pass partition bound.
+
+        Pass 1 bounds ``open_at >= open_at_floor`` so PostgreSQL prunes old
+        daily partitions. Pass 2 runs unfloored only when Pass 1 finds no row,
+        preserving exact semantics for aged or historical marks.
+        """
+        row = (
+            await session.execute(
+                _latest_active_1m_candle_query(
+                    instrument_public_id,
+                    open_at_floor=open_at_floor,
+                )
+            )
+        ).one_or_none()
+        if row is not None:
+            return row
+        return (
+            await session.execute(_latest_active_1m_candle_query(instrument_public_id))
+        ).one_or_none()
+
     async def get_active_usd_fx_candle_candidates(
         self, currency: str
     ) -> list[UsdFxCandleCandidateRow]:
         """Join current forex metadata, venue capability and newest active 1m candle.
+
+        Pass 1 bounds ``open_at`` by :data:`_CANDLE_ID_CACHE_LOOKBACK` so
+        PostgreSQL prunes old daily partitions and uses a single ``LATERAL``
+        probe per plane. Pass 2 queries unfloored only for planes that returned
+        no recent candle in Pass 1.
 
         Args:
             currency: Quote currency paired directly or inversely with USD.
@@ -13615,21 +13701,36 @@ class SQLAlchemyRepository(Repository):
             All current eligible planes with their newest active 1m candle close
             without choosing a venue or price in SQL.
         """
+        use_lateral = self.dialect_name == "postgresql"
+        open_at_floor = datetime.now(UTC) - _CANDLE_ID_CACHE_LOOKBACK
         async with self.session() as session:
-            result = await session.execute(_active_usd_fx_candle_candidates_query(currency))
-            return [
-                UsdFxCandleCandidateRow(
-                    candle_public_id=cast(str, row[0]),
-                    instrument_public_id=row[1],
-                    exchange=row[2],
-                    base=row[3],
-                    quote=cast(str, row[4]),
-                    close=row[5],
-                    open_at=row[6],
+            pass1_rows = (
+                await session.execute(
+                    _active_usd_fx_candle_candidates_query(
+                        currency,
+                        open_at_floor=open_at_floor,
+                        use_lateral=use_lateral,
+                    )
                 )
-                for row in result.all()
-                if row[6] is not None
-            ]
+            ).all()
+            resolved: dict[str, UsdFxCandleCandidateRow] = {
+                row[1]: self._usd_fx_candidate_row(row) for row in pass1_rows if row[6] is not None
+            }
+            missing_ids = [row[1] for row in pass1_rows if row[6] is None]
+            if missing_ids:
+                pass2_rows = (
+                    await session.execute(
+                        _active_usd_fx_candle_candidates_query(
+                            currency,
+                            instrument_public_ids=missing_ids,
+                            use_lateral=use_lateral,
+                        )
+                    )
+                ).all()
+                for row in pass2_rows:
+                    if row[6] is not None:
+                        resolved[row[1]] = self._usd_fx_candidate_row(row)
+            return [resolved[inst_id] for inst_id in sorted(resolved)]
 
     async def get_active_latest_1m_candle_price(
         self, instrument_public_id: str
@@ -13639,6 +13740,8 @@ class SQLAlchemyRepository(Repository):
         Uses ``known_to == KNOWN_TO_MAX`` without a caller-clock ``timestamp <= as_of``
         cutoff so a lagging reader never misses a newly written 1m bar. Includes
         provisional (``complete=False``), calculated, native, and synthesized bars.
+        Queries with a recent :data:`_CANDLE_ID_CACHE_LOOKBACK` partition-pruning
+        floor first and falls back unfloored only when no recent candle exists.
 
         Args:
             instrument_public_id: Instrument identity to resolve.
@@ -13646,9 +13749,13 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Newest active 1m candle row, or ``None`` when no active 1m row exists.
         """
+        open_at_floor = datetime.now(UTC) - _CANDLE_ID_CACHE_LOOKBACK
         async with self.session() as session:
-            result = await session.execute(_latest_active_1m_candle_query(instrument_public_id))
-            row = result.one_or_none()
+            row = await self._load_latest_active_1m_candle(
+                session,
+                instrument_public_id,
+                open_at_floor=open_at_floor,
+            )
             if row is None:
                 return None
             return ActiveCandlePriceRow(
@@ -14491,7 +14598,7 @@ class SQLAlchemyRepository(Repository):
         self, session: AsyncSession, key: _CandleNaturalKey
     ) -> str | None:
         """Wait under the existing writer protocol, then inspect at most two logical IDs."""
-        await self._prepare_live_candle_write(session, [])
+        await self._prepare_live_candle_write(session, [], instruments=(key[0],))
         instrument_public_id, timeframe, open_at = key
         result = await session.execute(
             select(Candle.public_id)
@@ -14573,7 +14680,7 @@ class SQLAlchemyRepository(Repository):
         Raises:
             RuntimeError: When one instrument's history holds multiple identities.
         """
-        await self._prepare_live_candle_write(session, [])
+        await self._prepare_live_candle_write(session, [], instruments=instruments)
         if self.dialect_name == "postgresql":
             await session.execute(text("SET LOCAL jit = off"))
             chunks = [instruments]
@@ -14825,7 +14932,10 @@ class SQLAlchemyRepository(Repository):
             return [row for row, _ in targets]
         async with self.session() as owned:
             await self._begin_candle_reconciliation_write(
-                owned, sqlite_write_lock=True, path="correct_false_zero_candles"
+                owned,
+                sqlite_write_lock=True,
+                path="correct_false_zero_candles",
+                instruments=(row["instrument_public_id"] for row, _ in targets),
             )
             targets = self._retain_expected_predecessors(
                 await self._false_zero_targets(owned, [row for row, _ in targets]),
@@ -15212,7 +15322,11 @@ class SQLAlchemyRepository(Repository):
         """
         statement = self._missing_candle_batch_insert_statement(rows)
         await self._begin_candle_reconciliation_write(
-            session, sqlite_write_lock=False, path=path, lock_mode=lock_mode
+            session,
+            sqlite_write_lock=False,
+            path=path,
+            instruments=(row["instrument_public_id"] for row in rows),
+            lock_mode=lock_mode,
         )
         if self.dialect_name == "sqlite":
             await self._prepare_live_candle_write(session, [])
@@ -15274,7 +15388,12 @@ class SQLAlchemyRepository(Repository):
             statement: The locking statement.
             mode: Lock mode it takes.
             path: Name of the repository method that asked for the fence.
+
+        The connection, whose statements are timed into the hold, is looked
+        up before the request, so nothing can fail between a granted lock
+        and its record.
         """
+        connection = await session.connection()
         requested_at = time.monotonic()
         try:
             await session.execute(text(statement))
@@ -15284,7 +15403,31 @@ class SQLAlchemyRepository(Repository):
         record_fence_granted(
             session.info,
             FenceHold(path, "candles", mode, requested_at, time.monotonic()),
+            connection.info,
         )
+
+    @staticmethod
+    async def _take_candle_instrument_locks(
+        session: AsyncSession,
+        instruments: Iterable[str],
+        *,
+        exclusive: bool,
+        budgeted: bool = True,
+    ) -> None:
+        """Take the PostgreSQL advisory lock of each instrument after the table lock.
+
+        Args:
+            session: Session holding the candle table lock.
+            instruments: Instruments the transaction writes or reads to decide a write.
+            exclusive: Exclusive for a reconciler, shared for a writer.
+            budgeted: Share one wait budget between the keys, see
+                :func:`snapper.data.candle_instrument_locks.candle_instrument_lock_sql`.
+        """
+        keys = candle_instrument_lock_keys(instruments)
+        if keys:
+            await session.execute(
+                text(candle_instrument_lock_sql(keys, exclusive=exclusive, budgeted=budgeted))
+            )
 
     async def _begin_candle_reconciliation_write(
         self,
@@ -15292,12 +15435,18 @@ class SQLAlchemyRepository(Repository):
         *,
         sqlite_write_lock: bool,
         path: str,
+        instruments: Iterable[str],
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> None:
         """Fence all concurrent candle writers after configuring local lock and planner bounds.
 
         The fence's wait and hold are measured under ``path``, the name of
         the operation taking it, see :mod:`snapper.data.candle_fence_timing`.
+        On PostgreSQL the table lock is followed by the advisory lock of
+        every instrument in ``instruments``, shared for ``ROW EXCLUSIVE``
+        and exclusive otherwise, see :mod:`snapper.data.candle_instrument_locks`.
+        ``instruments`` must name every instrument the transaction writes or
+        reads to decide a write, in any timeframe.
         """
         if self.dialect_name == "postgresql":
             isolation = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
@@ -15306,6 +15455,9 @@ class SQLAlchemyRepository(Repository):
             await session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
             await self._take_candle_fence(
                 session, f"LOCK TABLE public.candles IN {lock_mode} MODE", lock_mode, path
+            )
+            await self._take_candle_instrument_locks(
+                session, instruments, exclusive=lock_mode != "ROW EXCLUSIVE"
             )
         elif self.dialect_name == "sqlite":
             if sqlite_write_lock:
@@ -15362,7 +15514,10 @@ class SQLAlchemyRepository(Repository):
             return SynthesizedRebuildResult(outcomes)
         async with self.session() as owned:
             await self._begin_candle_reconciliation_write(
-                owned, sqlite_write_lock=True, path="rebuild_synthesized_candles"
+                owned,
+                sqlite_write_lock=True,
+                path="rebuild_synthesized_candles",
+                instruments=(key[0] for key in eligible),
             )
             locked, current = await self._synthesized_rebuild_targets(owned, eligible, expected)
             committed = await self._write_synthesized_rebuild_targets(
@@ -15549,7 +15704,10 @@ class SQLAlchemyRepository(Repository):
         )
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="upsert_historical_synthesized_candles"
+                session,
+                sqlite_write_lock=True,
+                path="upsert_historical_synthesized_candles",
+                instruments=(row["instrument_public_id"] for row in normalized),
             )
             changed = 0
             for row in normalized:
@@ -15581,7 +15739,10 @@ class SQLAlchemyRepository(Repository):
         key = self._candle_natural_key(normalized)
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="commit_repaired_synthesized_candle"
+                session,
+                sqlite_write_lock=True,
+                path="commit_repaired_synthesized_candle",
+                instruments=(key[0],),
             )
             inputs = await self._synthesized_rebuild_inputs(session, [key])
             if repair_source_versions(inputs[key]) != sources:
@@ -15710,20 +15871,32 @@ class SQLAlchemyRepository(Repository):
         return count
 
     async def _prepare_live_candle_write(
-        self, session: AsyncSession, rows: list[CandleUpsertRow]
+        self,
+        session: AsyncSession,
+        rows: list[CandleUpsertRow],
+        *,
+        instruments: Iterable[str] | None = None,
     ) -> list[CandleUpsertRow]:
         """Serialize a fresh current-author lookup without nesting caller transactions.
 
         SQLite's empty update acquires its writer reservation even when the
         caller already owns a transaction. It changes no rows, while ensuring
         a catchup commit is visible before the current-author read. PostgreSQL
-        retains its existing relation-lock and READ COMMITTED protocol.
+        retains its existing relation-lock and READ COMMITTED protocol and
+        takes shared per-instrument advisory locks for ``instruments`` (or for
+        ``rows`` when ``instruments`` is omitted).
         """
         if self.dialect_name == "postgresql":
+            lock_instruments = (
+                (row["instrument_public_id"] for row in rows)
+                if instruments is None
+                else instruments
+            )
             await self._begin_candle_reconciliation_write(
                 session,
                 sqlite_write_lock=False,
                 path="live_candle_write",
+                instruments=lock_instruments,
                 lock_mode="ROW EXCLUSIVE",
             )
         elif self.dialect_name == "sqlite":
@@ -16797,6 +16970,150 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("candle audit target identity is temporally ambiguous")
         return [_candle_row_from_result(row) for row in rows if row.open_at is not None]
 
+    _BATCH_LATEST_CANDLES_CHUNK_SIZE: Final[int] = 256
+
+    @staticmethod
+    def _latest_candles_postgresql_statement(
+        instrument_public_ids: Sequence[str],
+        timeframe: str,
+        as_of: datetime,
+        limit_per_instrument: int,
+        open_at_floor: datetime | None,
+    ) -> Select[Any]:
+        """Build one PostgreSQL ``unnest`` + ``LATERAL`` top-N candle query.
+
+        Each requested instrument runs its own backward index descent on
+        ``ix_candle_instrument_open (instrument_public_id, open_at)`` capped by
+        ``LIMIT``, preserving partition pruning when ``open_at_floor`` is set
+        while avoiding full-history scans when ``open_at_floor`` is ``None``.
+        """
+        instrument_col_type = Candle.__table__.c["instrument_public_id"].type
+        requested = select(
+            func.unnest(
+                bindparam(
+                    "requested_instrument_public_ids",
+                    list(instrument_public_ids),
+                    type_=ARRAY(instrument_col_type),
+                ),
+                type_=instrument_col_type,
+            ).label("instrument_public_id")
+        ).subquery("requested_instruments")
+        inner = select(
+            Candle.open_at,
+            Candle.timeframe,
+            Candle.open,
+            Candle.high,
+            Candle.low,
+            Candle.close,
+            Candle.volume,
+            Candle.vwap,
+            Candle.trades,
+            Candle.source,
+            Candle.complete,
+            Candle.public_id,
+            Candle.timestamp,
+            Candle.session_id,
+            Candle.sequence_id,
+        ).where(
+            Candle.instrument_public_id == requested.c.instrument_public_id,
+            Candle.timeframe == timeframe,
+            Candle.timestamp <= as_of,
+            Candle.known_to > as_of,
+        )
+        if open_at_floor is not None:
+            inner = inner.where(Candle.open_at >= open_at_floor)
+        lateral_rows = (
+            inner.order_by(Candle.open_at.desc())
+            .limit(limit_per_instrument)
+            .lateral("latest_candles")
+        )
+        return (
+            select(
+                lateral_rows.c.open_at,
+                lateral_rows.c.timeframe,
+                lateral_rows.c.open,
+                lateral_rows.c.high,
+                lateral_rows.c.low,
+                lateral_rows.c.close,
+                lateral_rows.c.volume,
+                lateral_rows.c.vwap,
+                lateral_rows.c.trades,
+                lateral_rows.c.source,
+                lateral_rows.c.complete,
+                lateral_rows.c.public_id,
+                lateral_rows.c.timestamp,
+                lateral_rows.c.session_id,
+                lateral_rows.c.sequence_id,
+                requested.c.instrument_public_id.label("batch_instrument_public_id"),
+            )
+            .select_from(requested.join(lateral_rows, true()))
+            .order_by(requested.c.instrument_public_id, lateral_rows.c.open_at.desc())
+        )
+
+    @staticmethod
+    def _latest_candles_sqlite_statement(
+        instrument_public_ids: Sequence[str],
+        timeframe: str,
+        as_of: datetime,
+        limit_per_instrument: int,
+        open_at_floor: datetime | None,
+    ) -> Select[Any]:
+        """Build one SQLite ``ROW_NUMBER()`` top-N candle query for a chunk."""
+        ranked = select(
+            Candle.open_at,
+            Candle.timeframe,
+            Candle.open,
+            Candle.high,
+            Candle.low,
+            Candle.close,
+            Candle.volume,
+            Candle.vwap,
+            Candle.trades,
+            Candle.source,
+            Candle.complete,
+            Candle.public_id,
+            Candle.timestamp,
+            Candle.session_id,
+            Candle.sequence_id,
+            Candle.instrument_public_id.label("batch_instrument_public_id"),
+            func.row_number()
+            .over(
+                partition_by=Candle.instrument_public_id,
+                order_by=(Candle.open_at.desc(), Candle.id.desc()),
+            )
+            .label("row_rank"),
+        ).where(
+            Candle.instrument_public_id.in_(instrument_public_ids),
+            Candle.timeframe == timeframe,
+            Candle.timestamp <= as_of,
+            Candle.known_to > as_of,
+        )
+        if open_at_floor is not None:
+            ranked = ranked.where(Candle.open_at >= open_at_floor)
+        ranked_sub = ranked.subquery("ranked_candles")
+        return (
+            select(
+                ranked_sub.c.open_at,
+                ranked_sub.c.timeframe,
+                ranked_sub.c.open,
+                ranked_sub.c.high,
+                ranked_sub.c.low,
+                ranked_sub.c.close,
+                ranked_sub.c.volume,
+                ranked_sub.c.vwap,
+                ranked_sub.c.trades,
+                ranked_sub.c.source,
+                ranked_sub.c.complete,
+                ranked_sub.c.public_id,
+                ranked_sub.c.timestamp,
+                ranked_sub.c.session_id,
+                ranked_sub.c.sequence_id,
+                ranked_sub.c.batch_instrument_public_id,
+            )
+            .where(ranked_sub.c.row_rank <= limit_per_instrument)
+            .order_by(ranked_sub.c.batch_instrument_public_id, ranked_sub.c.open_at.desc())
+        )
+
     async def get_latest_candles_for_instruments(
         self,
         instrument_public_ids: Sequence[str],
@@ -16805,11 +17122,14 @@ class SQLAlchemyRepository(Repository):
         limit_per_instrument: int,
         open_at_floor: datetime | None = None,
     ) -> dict[str, list[CandleRow]]:
-        """Latest-N active candles for several instruments in one session.
+        """Latest-N active candles for several instruments via set-based queries.
 
         Reuses the exact ``get_candles`` latest-as-of predicate, including
         the ``where_active`` SCD2 pair, so temporal semantics are
-        unchanged. The optional ``open_at_floor`` bounds the index descent
+        unchanged. Executes one set-based ``SELECT`` statement per chunk of
+        :attr:`_BATCH_LATEST_CANDLES_CHUNK_SIZE` instruments (PostgreSQL
+        ``unnest`` + ``LATERAL``; SQLite ``ROW_NUMBER()``) inside a single
+        session. The optional ``open_at_floor`` bounds the index descent
         the same way ``_CANDLE_ID_CACHE_LOOKBACK`` bounds
         :meth:`get_latest_candle_ids`; ``None`` reproduces the unbounded
         read exactly.
@@ -16827,39 +17147,23 @@ class SQLAlchemyRepository(Repository):
             ``open_at`` order. Instruments with no qualifying row are
             omitted rather than mapped to an empty list.
         """
-        if not instrument_public_ids:
+        if not instrument_public_ids or limit_per_instrument <= 0:
             return {}
+        unique_ids = list(dict.fromkeys(instrument_public_ids))
+        builder = (
+            self._latest_candles_postgresql_statement
+            if self.dialect_name == "postgresql"
+            else self._latest_candles_sqlite_statement
+        )
         result: dict[str, list[CandleRow]] = {}
         async with self.session() as s:
-            for instrument_public_id in instrument_public_ids:
-                q = select(
-                    Candle.open_at,
-                    Candle.timeframe,
-                    Candle.open,
-                    Candle.high,
-                    Candle.low,
-                    Candle.close,
-                    Candle.volume,
-                    Candle.vwap,
-                    Candle.trades,
-                    Candle.source,
-                    Candle.complete,
-                    Candle.public_id,
-                    Candle.timestamp,
-                    Candle.session_id,
-                    Candle.sequence_id,
-                ).where(
-                    Candle.instrument_public_id == instrument_public_id,
-                    Candle.timeframe == timeframe,
-                    Candle.timestamp <= as_of,
-                    Candle.known_to > as_of,
-                )
-                if open_at_floor is not None:
-                    q = q.where(Candle.open_at >= open_at_floor)
-                q = q.order_by(Candle.open_at.desc()).limit(limit_per_instrument)
-                rows = (await s.execute(q)).all()
-                if rows:
-                    result[instrument_public_id] = [_candle_row_from_result(r) for r in rows]
+            for index in range(0, len(unique_ids), self._BATCH_LATEST_CANDLES_CHUNK_SIZE):
+                chunk = unique_ids[index : index + self._BATCH_LATEST_CANDLES_CHUNK_SIZE]
+                statement = builder(chunk, timeframe, as_of, limit_per_instrument, open_at_floor)
+                for row in (await s.execute(statement)).all():
+                    result.setdefault(str(row.batch_instrument_public_id), []).append(
+                        _candle_row_from_result(row)
+                    )
         return result
 
     async def get_ticks(
@@ -27498,22 +27802,30 @@ class SQLAlchemyRepository(Repository):
                 }
                 for pos, inst, sym, cycle_pid in result.all()
             ]
-            if not current_marks:
+            if not current_marks or not rows:
                 return rows
-            return [await self._position_with_current_mark(s, row, as_of) for row in rows]
+            marks_by_instrument = await self._load_position_current_marks(
+                s,
+                [row["instrument_public_id"] for row in rows],
+                as_of,
+            )
+            return [
+                self._apply_position_current_mark(
+                    row,
+                    marks_by_instrument.get(row["instrument_public_id"]),
+                    as_of,
+                )
+                for row in rows
+            ]
 
-    async def _position_with_current_mark(
-        self,
-        session: AsyncSession,
+    @staticmethod
+    def _apply_position_current_mark(
         row: PositionRow,
+        quote: tuple[float, datetime] | None,
         as_of: datetime,
     ) -> PositionRow:
-        """Overlay one current position with the latest active 1m candle close."""
-        valuation_public_id = await self._position_valuation_instrument(
-            session, row["instrument_public_id"]
-        )
+        """Overlay one current position with a preloaded latest active 1m close."""
         marked = dict(row)
-        quote = await self._latest_position_candle_mark(session, valuation_public_id, as_of)
         if quote is None:
             marked["mark_price"] = None
             marked["marked_at"] = None
@@ -27533,55 +27845,115 @@ class SQLAlchemyRepository(Repository):
         return cast(PositionRow, marked)
 
     @staticmethod
+    async def _position_valuation_instruments(
+        session: AsyncSession,
+        instrument_public_ids: Sequence[str],
+    ) -> dict[str, str]:
+        """Resolve proven source valuation identities for a batch of instruments."""
+        unique_ids = list(dict.fromkeys(instrument_public_ids))
+        source_inst = aliased(Instrument)
+        stmt = (
+            select(
+                Instrument.public_id,
+                case(
+                    (Instrument.exchange != ExchangeEnum.PAPER.value, Instrument.public_id),
+                    else_=source_inst.public_id,
+                ),
+            )
+            .select_from(Instrument)
+            .outerjoin(
+                source_inst,
+                and_(
+                    Instrument.exchange == ExchangeEnum.PAPER.value,
+                    Instrument.source_exchange.is_not(None),
+                    source_inst.symbol_public_id == Instrument.symbol_public_id,
+                    source_inst.exchange == Instrument.source_exchange,
+                    source_inst.known_to == KNOWN_TO_MAX,
+                ),
+            )
+            .where(
+                Instrument.public_id.in_(unique_ids),
+                Instrument.known_to == KNOWN_TO_MAX,
+            )
+        )
+        rows = (await session.execute(stmt)).all()
+        return {inst_id: val_id for inst_id, val_id in rows if val_id is not None}
+
+    @classmethod
     async def _position_valuation_instrument(
+        cls,
         session: AsyncSession,
         instrument_public_id: str,
     ) -> str | None:
         """Resolve the proven source identity used to value one position."""
-        instrument = (
-            await session.execute(
-                select(
-                    Instrument.symbol_public_id,
-                    Instrument.exchange,
-                    Instrument.source_exchange,
-                ).where(
-                    Instrument.public_id == instrument_public_id,
-                    Instrument.known_to == KNOWN_TO_MAX,
-                )
-            )
-        ).one_or_none()
-        if instrument is None:
-            return None
-        symbol_public_id, exchange, source_exchange = instrument
-        if exchange != ExchangeEnum.PAPER.value:
-            return instrument_public_id
-        if source_exchange is None:
-            return None
-        return (
-            await session.execute(
-                select(Instrument.public_id).where(
-                    Instrument.symbol_public_id == symbol_public_id,
-                    Instrument.exchange == source_exchange,
-                    Instrument.known_to == KNOWN_TO_MAX,
-                )
-            )
-        ).scalar_one_or_none()
+        resolved = await cls._position_valuation_instruments(session, (instrument_public_id,))
+        return resolved.get(instrument_public_id)
 
     @staticmethod
-    async def _latest_position_candle_mark(
+    async def _latest_position_candle_marks(
         session: AsyncSession,
-        instrument_public_id: str | None,
+        valuation_public_ids: Sequence[str],
         as_of: datetime,
-    ) -> tuple[float, datetime] | None:
-        """Read the current candle mark using the position query's session."""
-        if instrument_public_id is None:
-            return None
-        row = (
-            await session.execute(_latest_active_1m_candle_query(instrument_public_id))
-        ).one_or_none()
-        if row is None:
-            return None
-        return candle_mark(row.close, row.open_at, as_of)
+    ) -> dict[str, tuple[float, datetime]]:
+        """Read latest active 1m candle marks for a batch of valuation instruments.
+
+        Pass 1 bounds ``open_at`` by :data:`_CANDLE_ID_CACHE_LOOKBACK` so
+        PostgreSQL prunes old daily partitions. Pass 2 repeats the query
+        without the bound only for instruments with no candle in Pass 1.
+
+        Args:
+            session: Session of the position query.
+            valuation_public_ids: Instruments whose candles value the positions.
+            as_of: Instant the marks are read for.
+
+        Returns:
+            Usable close and open time per instrument; instruments without one are absent.
+        """
+        pending = list(dict.fromkeys(valuation_public_ids))
+        quotes: dict[str, tuple[float, datetime]] = {}
+        for open_at_floor in (as_of - _CANDLE_ID_CACHE_LOOKBACK, None):
+            if not pending:
+                break
+            latest_candle = _latest_active_1m_candle_query(
+                Instrument.public_id.expression, open_at_floor=open_at_floor
+            ).correlate(Instrument)
+            stmt = select(
+                Instrument.public_id,
+                latest_candle.with_only_columns(Candle.close).scalar_subquery(),
+                latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+            ).where(
+                Instrument.public_id.in_(pending),
+                Instrument.known_to == KNOWN_TO_MAX,
+            )
+            pending = []
+            for inst_id, close, open_at in (await session.execute(stmt)).all():
+                if open_at is None:
+                    pending.append(inst_id)
+                    continue
+                quote = candle_mark(close, open_at, as_of)
+                if quote is not None:
+                    quotes[inst_id] = quote
+        return quotes
+
+    @classmethod
+    async def _load_position_current_marks(
+        cls,
+        session: AsyncSession,
+        instrument_public_ids: Sequence[str],
+        as_of: datetime,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Resolve current 1m candle marks for all positions in constant queries."""
+        valuation_by_instrument = await cls._position_valuation_instruments(
+            session, instrument_public_ids
+        )
+        quotes_by_valuation = await cls._latest_position_candle_marks(
+            session, list(valuation_by_instrument.values()), as_of
+        )
+        return {
+            inst_id: quotes_by_valuation[val_id]
+            for inst_id, val_id in valuation_by_instrument.items()
+            if val_id in quotes_by_valuation
+        }
 
     async def get_pnl_spot_order_minimum_window(
         self,
@@ -45020,6 +45392,11 @@ class SQLAlchemyRepository(Repository):
             .values(known_to=reference)
         )
         async with self.session() as s:
+            if self.dialect_name == "postgresql":
+                await s.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+                await self._take_candle_instrument_locks(
+                    s, (instrument_public_id,), exclusive=False, budgeted=False
+                )
             superseded = await self._execute_statement_count(s, statement)
             await s.commit()
             return superseded
@@ -45232,7 +45609,10 @@ class SQLAlchemyRepository(Repository):
             raise CandleVoidRefusedError("duplicate_keys")
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="void_candle_versions"
+                session,
+                sqlite_write_lock=True,
+                path="void_candle_versions",
+                instruments=request.instrument_public_ids,
             )
             current = await self._active_candle_version_keys(session, request.instrument_public_ids)
             if current != expected:
@@ -45273,7 +45653,10 @@ class SQLAlchemyRepository(Repository):
         """
         async with self.session() as session:
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="observe_candle_void"
+                session,
+                sqlite_write_lock=True,
+                path="observe_candle_void",
+                instruments=(key.instrument_public_id for key in keys),
             )
             readings = dict.fromkeys(keys, CandleVersionReading(known_to=None, active=False))
             for batch in _candle_key_batches(sorted(set(keys))):
@@ -46444,6 +46827,17 @@ class DatabaseRepository:
         )
         total = 0
         with self.get_session() as session:
+            if self.engine.dialect.name == "postgresql" and keys:
+                session.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+                session.execute(
+                    text(
+                        candle_instrument_lock_sql(
+                            candle_instrument_lock_keys(key[6] for key in keys),
+                            exclusive=False,
+                            budgeted=False,
+                        )
+                    )
+                )
             for i in range(0, len(keys), 90):
                 batch = keys[i : i + 90]
                 result = session.execute(
@@ -46580,7 +46974,9 @@ class DatabaseRepository:
         if not rows:
             return CandleRestoreCounts(inserted=0, skipped_exact=0, skipped_known_to_differs=0)
         with self.get_session() as session:
-            self._begin_sync_candle_fence(session)
+            self._begin_sync_candle_fence(
+                session, (str(row["instrument_public_id"]) for row in rows)
+            )
             identities = list(
                 dict.fromkeys(
                     (str(row["public_id"]), cast(datetime, row["timestamp"]).astimezone(UTC))
@@ -46623,11 +47019,15 @@ class DatabaseRepository:
             skipped_known_to_differs=skipped_differs,
         )
 
-    def _begin_sync_candle_fence(self, session: SyncSession) -> None:
+    def _begin_sync_candle_fence(self, session: SyncSession, instruments: Iterable[str]) -> None:
         """Take the candle writer fence in a synchronous session.
+
+        On PostgreSQL the table lock is followed by the exclusive advisory
+        lock of every instrument in ``instruments``.
 
         Args:
             session: Session about to start its transaction.
+            instruments: Instruments the transaction reads and writes.
 
         Raises:
             ValueError: If PostgreSQL does not run the session in READ COMMITTED.
@@ -46646,6 +47046,7 @@ class DatabaseRepository:
             statement, mode = "BEGIN IMMEDIATE", "IMMEDIATE"
         else:
             raise NotImplementedError("the candle restore supports only SQLite and PostgreSQL")
+        connection_info = session.connection().info
         requested_at = time.monotonic()
         try:
             session.execute(text(statement))
@@ -46655,7 +47056,11 @@ class DatabaseRepository:
         record_fence_granted(
             session.info,
             FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
+            connection_info,
         )
+        keys = candle_instrument_lock_keys(instruments)
+        if dialect == "postgresql" and keys:
+            session.execute(text(candle_instrument_lock_sql(keys, exclusive=True)))
 
     def dispose(self) -> None:
         """Dispose the engine and release open database resources."""

@@ -26,10 +26,12 @@ Routing decision tree (smart entry):
   cannot honour point-in-time queries; time-travel must never lie.
 - Cache unavailable → DB only.
 - ``timeframe in {"1h", "4h", "1d"}`` → DB only.
-- ``timeframe == "1m"`` → cache; backfill OLDER bars from DB if the
-  cache holds fewer than ``limit``. Cache rows win on overlap.
+- ``timeframe == "1m"`` → cache when warm and its tail is fresh
+  (within :data:`CACHE_TAIL_MAX_LAG_BARS` bar widths of wall-clock
+  UTC); otherwise merge with DB (``as_of=None``) so both older backfill
+  and newer catch-up rows appear. Cache rows win on overlap.
 - ``timeframe in {"5m", "15m", "30m"}`` → derive from the cache 1m
-  deque; backfill OLDER bars from DB if the derived series is short.
+  deque when warm and fresh; otherwise merge with DB.
 
 The returned :class:`CandleQueryResult` exposes a uniform
 ``list[CandleQueryRow]`` projection. Route handlers pick their own
@@ -83,6 +85,44 @@ VALID_TIMEFRAMES: frozenset[str] = CACHE_ELIGIBLE_TIMEFRAMES | DB_FALLBACK_TIMEF
 
 MINUTE_MS: int = 60_000
 """One 1m bar width in integer milliseconds."""
+
+CACHE_TAIL_MAX_LAG_BARS: int = 3
+"""Maximum lag in timeframe bar widths before a full cache falls through to DB merge.
+
+A healthy closed bar's ``open_at`` lags wall-clock by up to two bar widths
+(one in-flight open bar plus one just-closed bar finalizing at the boundary).
+Allowing three bar widths tolerates normal boundary jitter while catching
+stalled caches whose ZMQ stream fell behind database catch-up.
+"""
+
+
+def _utc_now() -> datetime:
+    """Return the current wall-clock instant in UTC."""
+    return datetime.now(UTC)
+
+
+def _cache_tail_is_fresh(
+    cache_snaps: Sequence[CandleSnap],
+    timeframe: str,
+    now: datetime,
+) -> bool:
+    """Return whether a cache series tail is fresh enough to bypass DB merge.
+
+    Args:
+        cache_snaps: Chronological snaps resolved from the cache (1m or derived).
+        timeframe: Cache-eligible timeframe label (``1m``, ``5m``, ``15m``, ``30m``).
+        now: Current UTC wall-clock instant.
+
+    Returns:
+        ``True`` when ``cache_snaps`` is non-empty and its newest bar's
+        ``open_at_ms`` lags ``now`` by at most :data:`CACHE_TAIL_MAX_LAG_BARS`
+        widths of ``timeframe``.
+    """
+    if not cache_snaps:
+        return False
+    bar_ms = DERIVED_AGGREGATION_MAP.get(timeframe, 1) * MINUTE_MS
+    now_ms = int(now.timestamp() * 1000)
+    return now_ms - cache_snaps[-1].open_at_ms <= CACHE_TAIL_MAX_LAG_BARS * bar_ms
 
 
 class CacheUnavailableError(RuntimeError):
@@ -813,7 +853,7 @@ async def fetch_candles(
             include_elapsed_current=True,
         ),
     )
-    if len(cache_snaps) >= limit:
+    if len(cache_snaps) >= limit and _cache_tail_is_fresh(cache_snaps, timeframe, _utc_now()):
         chrono = [row_from_snap(snap, timeframe) for snap in cache_snaps]
         return CandleQueryResult(
             rows=chrono,
@@ -845,7 +885,8 @@ async def fetch_candles(
     if timeframe == "1m":
         merged = densify_rows(merged, policy.gap_fill_minutes)
     trimmed = merged[-limit:] if len(merged) > limit else merged
-    final_source: CandleQuerySource = cache_source if cache_snaps else "db"
+    cache_in_trimmed = any(int(row.open_at.timestamp() * 1000) in cache_open_ms for row in trimmed)
+    final_source: CandleQuerySource = cache_source if cache_in_trimmed else "db"
     return CandleQueryResult(
         rows=trimmed,
         source=final_source,
