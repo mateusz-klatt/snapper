@@ -170,7 +170,7 @@ async def test_terminal_quantity_preserves_known_exchange_order_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key", "wallet_public_id"])
+@pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key"])
 async def test_terminal_quantity_warns_for_conflicting_reports(
     repository: SQLAlchemyRepository, conflict: str
 ) -> None:
@@ -187,8 +187,6 @@ async def test_terminal_quantity_warns_for_conflicting_reports(
     foreign["exchange_order_id"] = "other" if conflict == "exchange_order_id" else ""
     if conflict == "shard_key":
         foreign["shard_key"] = "other"
-    if conflict == "wallet_public_id":
-        foreign["wallet_public_id"] = _SESSION
     with patch("snapper.data.repository.logger.warning") as warning:
         foreign["cum_fill_size"] = 0.1
         assert not await repository.insert_order_terminal_once(foreign)
@@ -200,6 +198,30 @@ async def test_terminal_quantity_warns_for_conflicting_reports(
     assert conflict in warning.call_args.args
     events = await repository.get_order_lifecycle_events(["cid-1"])
     assert [row["cum_fill_size"] for row in events] == [0.25]
+
+
+@pytest.mark.asyncio
+async def test_another_wallet_keeps_its_own_terminal(repository: SQLAlchemyRepository) -> None:
+    """Scope terminal evidence to the wallet that owns the order.
+
+    Given: A terminal with a cumulative fill for one wallet,
+    When: Another wallet reports a higher fill under the same client order id,
+    Then: It gets its own terminal and the first wallet's quantity is unchanged.
+    """
+    first = _event()
+    first["cum_fill_size"] = 0.25
+    foreign = _event(sequence_id=2)
+    foreign["wallet_public_id"] = _SESSION
+    foreign["cum_fill_size"] = 0.5
+    assert await repository.insert_order_terminal_once(first)
+    assert await repository.insert_order_terminal_once(foreign)
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [
+        (row["event_type"], row["wallet_public_id"], row["cum_fill_size"]) for row in events
+    ] == [
+        ("order_terminal", first["wallet_public_id"], 0.25),
+        ("order_terminal", _SESSION, 0.5),
+    ]
 
 
 @pytest.mark.asyncio
@@ -318,7 +340,7 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
         ("fill_observed", "kraken", "live", True),
         ("order_terminal", "kraken", "live", True),
         ("order_terminal", "kraken", "paper", False),
-        ("order_terminal", "kraken-futures", "live", False),
+        ("order_terminal", "kraken-futures", "live", True),
         ("order_accepted", "kraken", "live", False),
         ("fill_observed", "kraken_futures", "live", True),
         ("fill_observed", "kraken", "paper", False),
@@ -331,6 +353,7 @@ async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
     repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
     session = AsyncMock(spec=AsyncSession, add=MagicMock())
     session.execute.return_value.first = MagicMock(return_value=None)
+    session.scalars.return_value.all = MagicMock(return_value=[])
     session.scalar.return_value = None
 
     @asynccontextmanager

@@ -1604,7 +1604,7 @@ async def test_placeholder_cancel_reply_leaves_order_terminal_cum_fill_size_unkn
     publish_cancel.assert_awaited_once_with(
         cancel, OrderEventEnum.CANCELLED, cumulative_filled_quantity=None, holder=ANY
     )
-    assert order.client_order_id not in executor.pending_orders
+    assert executor.pending_orders[order.client_order_id].awaiting_terminal_review()
 
 
 @pytest.mark.asyncio
@@ -1884,7 +1884,8 @@ async def test_native_kraken_incomplete_vol_exec_leaves_terminal_total_none(
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -2029,7 +2030,8 @@ async def test_ccxt_kraken_missing_vol_exec_leaves_terminal_total_none(
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -2252,7 +2254,8 @@ async def test_kraken_futures_incomplete_fill_leaves_terminal_total_none(
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -3098,7 +3101,8 @@ async def test_kraken_futures_conflicting_remaining_and_quantity_never_proves_ze
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
