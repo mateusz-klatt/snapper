@@ -1973,9 +1973,12 @@ buy that adds exposure never qualifies.
 To qualify at admission and again at the send claim, the entire order
 must fit the current position after booking base-asset fees and accounting
 for other orders on the same side. An oversized order keeps the cap on its
-full quantity. Missing or stale position evidence also leaves the cap in
-force. The [reduction proof](#orders-while-the-latch-is-set) applies even
-when the latch is released.
+full quantity. Missing, stale or slow evidence never lets an order through.
+While the opt-in is on or cannot be read, a possible reduction without a
+complete proof is refused with `live_cap_reduction_unproven`, and system
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+[reduction proof](#orders-while-the-latch-is-set) applies even when the latch
+is released.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and

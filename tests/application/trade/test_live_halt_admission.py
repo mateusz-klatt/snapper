@@ -24,6 +24,7 @@ from snapper.application.trade.live_halt_admission import require_live_halt_admi
 from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
@@ -494,7 +495,7 @@ async def test_pending_sale_claims_only_its_gross_size(
     await commit_exemption(halt_repo, close, refusal)
     excess = replace(close, quantity=1.51)
     assert await _refusal(halt_repo, excess) == LIVE_HALT_REDUCTION_UNPROVEN
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_CAP_REDUCTION_UNPROVEN):
         await commit_exemption(halt_repo, excess, refusal)
 
 
