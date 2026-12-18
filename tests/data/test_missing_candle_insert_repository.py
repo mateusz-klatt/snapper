@@ -395,7 +395,7 @@ async def test_postgres_serialization_commands_precede_insert_receipt_without_co
         assert "set_config('jit', 'off', true)" in commands[1]
         assert "set_config('plan_cache_mode', 'force_custom_plan', true)" in commands[1]
         assert "SHARE ROW EXCLUSIVE" in commands[2]
-        assert "pg_advisory_xact_lock(673, k)" in commands[3]
+        assert "pg_advisory_xact_lock(k[1], k[2])" in commands[3]
         assert "INSERT INTO candles" in commands[4] and "NOT (EXISTS" in commands[4]
         assert "UPDATE " not in commands[4]
         session.commit.assert_not_awaited()
@@ -567,7 +567,7 @@ async def test_caller_owned_postgres_live_write_fences_before_both_candle_lookup
         assert await repo.upsert_candles([_row()], session=cast(AsyncSession, session)) == 1
         commands = [str(call.args[0]) for call in session.execute.await_args_list]
         assert "ROW EXCLUSIVE" in commands[2] and "SHARE ROW" not in commands[2]
-        assert "pg_advisory_xact_lock_shared(673, k)" in commands[3]
+        assert "pg_advisory_xact_lock_shared(k[1], k[2])" in commands[3]
         assert "FOR UPDATE" not in commands[4]
         assert "FOR UPDATE" in commands[5]
         session.add.assert_called_once()
@@ -969,7 +969,7 @@ async def test_canonical_identity_postgres_fence_precedes_bounded_all_history_lo
         ]
         assert commands[0] == "SHOW transaction_isolation"
         assert "ROW EXCLUSIVE" in commands[2] and "SHARE ROW" not in commands[2]
-        assert "pg_advisory_xact_lock_shared(673, k)" in commands[3]
+        assert "pg_advisory_xact_lock_shared(k[1], k[2])" in commands[3]
         assert "SELECT DISTINCT candles.public_id" in commands[4]
         assert "LIMIT 2" in commands[4]
         assert "known_to" not in commands[4] and "timestamp" not in commands[4]
@@ -1407,7 +1407,7 @@ async def test_batch_identities_postgres_fence_then_jit_off_then_one_bound_array
         assert len(statements) == 6
         assert str(statements[0]) == "SHOW transaction_isolation"
         assert "ROW EXCLUSIVE" in str(statements[2])
-        assert "pg_advisory_xact_lock_shared(673, k)" in str(statements[3])
+        assert "pg_advisory_xact_lock_shared(k[1], k[2])" in str(statements[3])
         assert str(statements[4]) == "SET LOCAL jit = off"
         compiled = statements[5].compile(dialect=postgresql.dialect())
         assert "ANY" in str(compiled)

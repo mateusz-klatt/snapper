@@ -27,6 +27,18 @@ A key is the CRC-32 of the instrument's canonical lowercase UUID string (or
 the stripped string when not a UUID) in the advisory key space
 :data:`CANDLE_INSTRUMENT_LOCK_NAMESPACE`. Two instruments with the same
 CRC-32 only serialise with each other, which is safe.
+
+Every key held occupies an entry of PostgreSQL's lock table, which all
+sessions share. A writer or fenced read of more than
+:data:`CANDLE_WIDE_LOCK_THRESHOLD` instruments therefore takes one wide
+key shared in place of its instrument keys. A reconciler takes the wide
+key exclusive before its instrument keys, so it excludes wide readers and
+writers too. A reconciler keeps every instrument key
+whatever their number, because a writer of few instruments does not take
+the wide key. Only one reconciler at a time gets past the wide key, as
+under the table lock, so at most one large exclusive set exists at once;
+the largest is an archive restore batch that spans every instrument, while a writer of few instruments waits only for a
+reconciler of its own instruments.
 """
 
 import zlib
@@ -36,6 +48,16 @@ from uuid import UUID
 
 CANDLE_INSTRUMENT_LOCK_NAMESPACE: Final[int] = 673
 """First half of every candle instrument advisory key; keeps them apart from other advisory locks."""
+
+CANDLE_WIDE_LOCK_NAMESPACE: Final[int] = 672
+"""First half of the wide key, below the instrument namespace because it is taken first."""
+
+CANDLE_WIDE_LOCK_THRESHOLD: Final[int] = 128
+"""Most instrument keys a shared set holds before the wide key replaces them.
+
+Above the live writer's default batch of 100 rows, so a live batch keeps its
+instrument keys and waits only for a reconciler of its own instruments.
+"""
 
 CANDLE_INSTRUMENT_LOCK_BUDGET_MS: Final[int] = 1000
 """Longest a transaction waits for all its instrument locks together, the candle fence's lock wait."""
@@ -90,7 +112,9 @@ def candle_instrument_lock_sql(keys: list[int], *, exclusive: bool, budgeted: bo
     A loop in an anonymous code block takes the keys, so their order is
     the array's and does not depend on how a query would be evaluated.
     The keys are integers computed by :func:`candle_instrument_lock_keys`,
-    so they are written into the statement as literals.
+    so they are written into the statement as literals. An exclusive set
+    starts with the wide key; a shared set above
+    :data:`CANDLE_WIDE_LOCK_THRESHOLD` is the wide key alone.
 
     Args:
         keys: Ascending keys, at least one.
@@ -109,11 +133,18 @@ def candle_instrument_lock_sql(keys: list[int], *, exclusive: bool, budgeted: bo
     """
     if not keys:
         raise ValueError("candle_instrument_lock_sql requires at least one key")
-    take = f"PERFORM {_LOCK_FUNCTION[exclusive]}({CANDLE_INSTRUMENT_LOCK_NAMESPACE}, k); "
-    loop = f"FOREACH k IN ARRAY ARRAY[{','.join(str(key) for key in keys)}]::integer[] LOOP "
+    wide = (CANDLE_WIDE_LOCK_NAMESPACE, 0)
+    pairs = [(CANDLE_INSTRUMENT_LOCK_NAMESPACE, key) for key in keys]
+    if exclusive:
+        pairs = [wide, *pairs]
+    elif len(keys) > CANDLE_WIDE_LOCK_THRESHOLD:
+        pairs = [wide]
+    literals = ",".join(f"[{namespace},{key}]" for namespace, key in pairs)
+    take = f"PERFORM {_LOCK_FUNCTION[exclusive]}(k[1], k[2]); "
+    loop = f"FOREACH k SLICE 1 IN ARRAY ARRAY[{literals}]::integer[] LOOP "
     if not budgeted:
         return (
-            f"DO $candle_locks$ DECLARE k integer; BEGIN {loop}{take}END LOOP; END $candle_locks$"
+            f"DO $candle_locks$ DECLARE k integer[]; BEGIN {loop}{take}END LOOP; END $candle_locks$"
         )
     return (
         "DO $candle_locks$ DECLARE "
@@ -124,7 +155,7 @@ def candle_instrument_lock_sql(keys: list[int], *, exclusive: bool, budgeted: bo
         f"THEN {CANDLE_INSTRUMENT_LOCK_BUDGET_MS} * interval '1 millisecond' "
         "ELSE previous::interval END; "
         "deadline timestamptz := clock_timestamp() + budget; "
-        "remaining integer; k integer; "
+        "remaining integer; k integer[]; "
         f"BEGIN {loop}"
         "remaining := ceil(extract(epoch FROM deadline - clock_timestamp()) * 1000); "
         "IF remaining < 1 THEN RAISE EXCEPTION 'candle instrument locks not granted in time' "

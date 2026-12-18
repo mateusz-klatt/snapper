@@ -1065,7 +1065,7 @@ def test_postgresql_restore_fence_bounds_the_wait_and_locks_candles() -> None:
     assert statements[0] == "SHOW transaction_isolation"
     assert "lock_timeout" in statements[1]
     assert statements[2] == "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE"
-    assert "pg_advisory_xact_lock(673, k)" in statements[3]
+    assert "pg_advisory_xact_lock(k[1], k[2])" in statements[3]
     assert str(candle_instrument_lock_keys((instrument_id,))[0]) in statements[3]
 
 

@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.updaters.historical.candle_repair import classify_failure
 from snapper.application.updaters.historical.candle_repair import reconcile
+from snapper.data.candle_instrument_locks import CANDLE_WIDE_LOCK_THRESHOLD
 from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
 from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.models import KNOWN_TO_MAX
@@ -518,12 +519,12 @@ def _distinct_key_instrument_pair() -> tuple[str, str]:
 async def test_postgres_disjoint_instrument_advisory_locks_commit_in_both_orders(
     repository: SQLAlchemyRepository, commit_order: str
 ) -> None:
-    """Disjoint instruments never block each other under ROW EXCLUSIVE and commit in either order.
+    """A writer never waits for a reconciler of another instrument and commits in either order.
 
     Given: Two instruments with distinct advisory keys.
-    When: Session 1 holds ``ROW EXCLUSIVE`` plus an exclusive advisory lock on instrument A
-        while Session 2 takes ``ROW EXCLUSIVE`` plus an exclusive advisory lock on instrument B
-        and writes instrument B, committing in either order.
+    When: Session 1 holds ``ROW EXCLUSIVE`` plus a reconciler's exclusive locks on instrument A
+        while Session 2 takes ``ROW EXCLUSIVE`` plus a writer's shared lock on instrument B,
+        committing in either order.
     Then: Neither session waits for the other and both transactions commit cleanly.
     """
     inst_a, inst_b = _distinct_key_instrument_pair()
@@ -543,7 +544,7 @@ async def test_postgres_disjoint_instrument_advisory_locks_commit_in_both_orders
                 await second.execute(
                     text(
                         candle_instrument_lock_sql(
-                            candle_instrument_lock_keys((inst_b,)), exclusive=True
+                            candle_instrument_lock_keys((inst_b,)), exclusive=False
                         )
                     )
                 )
@@ -734,6 +735,44 @@ async def test_postgres_budgeted_multi_key_lock_exhausts_shared_budget_and_resto
         restored_timeout = str((await after.execute(text("SHOW lock_timeout"))).scalar_one())
         await after.commit()
     assert restored_timeout == "2s"
+
+
+@pytest.mark.asyncio
+async def test_postgres_wide_reads_share_one_lock_and_wait_for_any_reconciler(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Wide shared sets hold one advisory lock each, coexist, and exclude reconcilers.
+
+    Given: Two sessions taking shared sets of more instruments than the threshold.
+    When: Both hold their sets, and a reconciler of an unrelated instrument asks for its own.
+    Then: Each reader holds one advisory lock, the reconciler fails with ``55P03`` while they
+        are held, and it succeeds after both end.
+    """
+    identities = tuple(str(uuid4()) for _ in range(CANDLE_WIDE_LOCK_THRESHOLD + 50))
+    wide = text(
+        candle_instrument_lock_sql(candle_instrument_lock_keys(identities), exclusive=False)
+    )
+    reconcile = text(
+        candle_instrument_lock_sql(candle_instrument_lock_keys((str(uuid4()),)), exclusive=True)
+    )
+    held = text(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+    )
+    async with repository.session() as first, repository.session() as second:
+        await first.execute(wide)
+        await second.execute(wide)
+        assert (await first.execute(held)).scalar_one() == 1
+        assert (await second.execute(held)).scalar_one() == 1
+        async with repository.session() as reconciler:
+            with pytest.raises(DBAPIError) as caught:
+                await reconciler.execute(reconcile)
+            await reconciler.rollback()
+        assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+        await first.commit()
+        await second.commit()
+    async with repository.session() as after:
+        await after.execute(reconcile)
+        await after.commit()
 
 
 @pytest.mark.asyncio

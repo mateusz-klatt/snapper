@@ -1494,6 +1494,12 @@ the same PostgreSQL `UUID` map to the same key.
   instrument advisory locks **exclusive** (`pg_advisory_xact_lock`), so they
   serialise only against writers and reconcilers touching the same instruments
   once Stage B2 lowers their table lock mode to `ROW EXCLUSIVE`.
+- A shared set of more than 128 instruments, such as the canonical identity
+  snapshot a publisher reads at start, takes one wide key (namespace `672`)
+  shared in place of its instrument keys, so it uses one entry of PostgreSQL's
+  shared lock table. Reconcilers take the wide key exclusive before their
+  instrument keys. They therefore run one at a time, also after Stage B2, and
+  a wide read waits for any reconciler.
 - Budgeted callers share a single `1000 ms` total wait budget across all
   instrument keys in the statement (clamped to any tighter session
   `lock_timeout`, restoring the prior `lock_timeout` on return, and raising

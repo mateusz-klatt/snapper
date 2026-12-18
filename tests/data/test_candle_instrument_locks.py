@@ -21,6 +21,8 @@ from sqlalchemy.orm import Session as SyncSession
 
 from snapper.data.candle_instrument_locks import CANDLE_INSTRUMENT_LOCK_BUDGET_MS
 from snapper.data.candle_instrument_locks import CANDLE_INSTRUMENT_LOCK_NAMESPACE
+from snapper.data.candle_instrument_locks import CANDLE_WIDE_LOCK_NAMESPACE
+from snapper.data.candle_instrument_locks import CANDLE_WIDE_LOCK_THRESHOLD
 from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
 from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.repository import DatabaseRepository
@@ -482,8 +484,12 @@ def test_candle_instrument_lock_sql_variants_and_empty_rejection() -> None:
     """
     keys = [-123456, 789012]
     exclusive_budgeted = candle_instrument_lock_sql(keys, exclusive=True, budgeted=True)
-    assert f"pg_advisory_xact_lock({CANDLE_INSTRUMENT_LOCK_NAMESPACE}, k)" in exclusive_budgeted
-    assert "ARRAY[-123456,789012]::integer[]" in exclusive_budgeted
+    assert "pg_advisory_xact_lock(k[1], k[2])" in exclusive_budgeted
+    narrow = (
+        f"[{CANDLE_INSTRUMENT_LOCK_NAMESPACE},-123456],[{CANDLE_INSTRUMENT_LOCK_NAMESPACE},789012]"
+    )
+    wide = f"[{CANDLE_WIDE_LOCK_NAMESPACE},0]"
+    assert f"ARRAY[{wide},{narrow}]::integer[]" in exclusive_budgeted
     assert "previous text := current_setting('lock_timeout');" in exclusive_budgeted
     assert f"{CANDLE_INSTRUMENT_LOCK_BUDGET_MS} * interval '1 millisecond'" in exclusive_budgeted
     assert "ELSE previous::interval END;" in exclusive_budgeted
@@ -491,21 +497,42 @@ def test_candle_instrument_lock_sql_variants_and_empty_rejection() -> None:
     assert "PERFORM set_config('lock_timeout', previous, true);" in exclusive_budgeted
 
     shared_budgeted = candle_instrument_lock_sql(keys, exclusive=False, budgeted=True)
-    assert f"pg_advisory_xact_lock_shared({CANDLE_INSTRUMENT_LOCK_NAMESPACE}, k)" in shared_budgeted
+    assert "pg_advisory_xact_lock_shared(k[1], k[2])" in shared_budgeted
+    assert f"ARRAY[{narrow}]::integer[]" in shared_budgeted
 
     shared_unbudgeted = candle_instrument_lock_sql(keys, exclusive=False, budgeted=False)
-    assert (
-        f"pg_advisory_xact_lock_shared({CANDLE_INSTRUMENT_LOCK_NAMESPACE}, k)" in shared_unbudgeted
-    )
+    assert "pg_advisory_xact_lock_shared(k[1], k[2])" in shared_unbudgeted
     assert "lock_timeout" not in shared_unbudgeted
     assert "set_config" not in shared_unbudgeted
 
     exclusive_unbudgeted = candle_instrument_lock_sql(keys, exclusive=True, budgeted=False)
-    assert f"pg_advisory_xact_lock({CANDLE_INSTRUMENT_LOCK_NAMESPACE}, k)" in exclusive_unbudgeted
+    assert "pg_advisory_xact_lock(k[1], k[2])" in exclusive_unbudgeted
     assert "lock_timeout" not in exclusive_unbudgeted
 
     with pytest.raises(ValueError, match="at least one key"):
         candle_instrument_lock_sql([], exclusive=True)
+
+
+@pytest.mark.parametrize("budgeted", [True, False])
+def test_a_wide_shared_set_takes_one_key_and_a_reconciler_keeps_every_key(budgeted: bool) -> None:
+    """A shared set above the threshold holds one lock; an exclusive one stays complete.
+
+    Given: Key sets at the threshold and one above it.
+    When: Their shared and exclusive statements are built.
+    Then: The shared set at the threshold lists every instrument key, the one above it
+        only the wide key, and the exclusive one the wide key first and then every key.
+    """
+    wide = f"[{CANDLE_WIDE_LOCK_NAMESPACE},0]"
+    at_threshold = list(range(CANDLE_WIDE_LOCK_THRESHOLD))
+    above = list(range(CANDLE_WIDE_LOCK_THRESHOLD + 1))
+    narrow = candle_instrument_lock_sql(at_threshold, exclusive=False, budgeted=budgeted)
+    assert wide not in narrow
+    assert narrow.count(f"[{CANDLE_INSTRUMENT_LOCK_NAMESPACE},") == len(at_threshold)
+    collapsed = candle_instrument_lock_sql(above, exclusive=False, budgeted=budgeted)
+    assert f"ARRAY[{wide}]::integer[]" in collapsed
+    complete = candle_instrument_lock_sql(above, exclusive=True, budgeted=budgeted)
+    assert f"ARRAY[{wide},[{CANDLE_INSTRUMENT_LOCK_NAMESPACE},0]" in complete
+    assert complete.count(f"[{CANDLE_INSTRUMENT_LOCK_NAMESPACE},") == len(above)
 
 
 @pytest.mark.asyncio
@@ -523,8 +550,8 @@ async def test_begin_candle_reconciliation_write_orders_table_before_advisory_lo
     repo = _pg_async_repo()
     inst = "0195b6c4-8f2e-7a1d-9c3b-4e5f6a7b8c9d"
     cases: tuple[tuple[Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"], str], ...] = (
-        ("ROW EXCLUSIVE", "pg_advisory_xact_lock_shared(673, k)"),
-        ("SHARE ROW EXCLUSIVE", "pg_advisory_xact_lock(673, k)"),
+        ("ROW EXCLUSIVE", "pg_advisory_xact_lock_shared(k[1], k[2])"),
+        ("SHARE ROW EXCLUSIVE", "pg_advisory_xact_lock(k[1], k[2])"),
     )
 
     for lock_mode, expected_fn in cases:
@@ -591,7 +618,7 @@ async def test_supersede_current_candles_locks_table_then_instrument_shared_on_p
     assert superseded == 2
     statements = [str(call.args[0]) for call in session.execute.call_args_list]
     assert statements[0] == "LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"
-    assert "pg_advisory_xact_lock_shared(673, k)" in statements[1]
+    assert "pg_advisory_xact_lock_shared(k[1], k[2])" in statements[1]
     assert "lock_timeout" not in statements[1]
     assert str(candle_instrument_lock_keys((inst,))[0]) in statements[1]
     assert statements[2].startswith("UPDATE candles")
@@ -635,7 +662,7 @@ def test_delete_exported_closed_candles_and_empty_sync_fence_on_postgresql(
     assert repo.delete_exported_closed_candles([archive_key]) == 1
     statements = [str(call.args[0]) for call in non_empty_session.execute.call_args_list]
     assert statements[0] == "LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"
-    assert "pg_advisory_xact_lock_shared(673, k)" in statements[1]
+    assert "pg_advisory_xact_lock_shared(k[1], k[2])" in statements[1]
     assert "lock_timeout" not in statements[1]
     assert str(candle_instrument_lock_keys((inst,))[0]) in statements[1]
     assert statements[2].startswith("DELETE FROM candles")
