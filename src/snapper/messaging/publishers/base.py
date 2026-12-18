@@ -1473,8 +1473,57 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return symbols
 
+    async def _connect_broker_and_exchange(self, process_name: str) -> None:
+        """Open the broker sockets, then connect the exchange client.
+
+        Args:
+            process_name: Process name used in log messages.
+        """
+        self.context = zmq.asyncio.Context()
+        raw_pub_socket = self.context.socket(zmq.PUB)
+        apply_hwm(raw_pub_socket, sndhwm=HWM_MARKET_DATA)
+        raw_pub_socket.connect(self.pub_endpoint)
+        self.publisher = ValidatedPublisher(raw_pub_socket)
+        self.msg_publisher = MessagePublisher(self.publisher, self._tracker)
+        logger.info(f"{process_name}: Connected to broker: {self.pub_endpoint}")
+        raw_sub_socket = self.context.socket(zmq.SUB)
+        raw_sub_socket.connect(self.settings.zmq_broker_xpub)
+        self.subscriber = ValidatedSubscriber(raw_sub_socket)
+        self.subscriber.subscribe("system.symbol_aliases")
+        self.subscriber.subscribe("system.settings")
+        logger.info(
+            f"{process_name}: Subscribed to system.symbol_aliases, system.settings from "
+            f"{self.settings.zmq_broker_xpub}"
+        )
+        self._exchange_client = self._create_exchange_client()
+        self._public_egress_watchdog_since = await connect_publisher_exchange(self._exchange_client)
+        self._exchange_client.start_health_loop()
+        logger.info(f"{process_name}: Exchange client connected (anonymous, public data)")
+
+    def _release_zmq_resources(self) -> None:
+        """Destroy the context with every socket it owns and clear the references.
+
+        ``destroy(linger=0)`` also closes a socket that was never wrapped. With
+        ``term()`` such a socket would block the event loop for good, and so
+        would a context left for the garbage collector to terminate. The
+        references go last: a socket collected earlier would close with its own
+        linger and could block in the same way.
+        """
+        if self.context is not None:
+            self.context.destroy(linger=0)
+            self.context = None
+        self.publisher = None
+        self.msg_publisher = None
+        self.subscriber = None
+
     async def start(self) -> None:
-        """Start the publisher service and connect to exchange."""
+        """Start the publisher service and connect to exchange.
+
+        A start that fails or is cancelled before ``running`` is set releases
+        its ZMQ context here. The process launcher does not call :meth:`stop`
+        after a failed start, so a restart loop would otherwise leak one context
+        per attempt.
+        """
         exchange_name = self._get_exchange_name()
         process_name = self._get_process_name()
         set_log_context(process_name)
@@ -1507,26 +1556,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 f"Consider running multiple instances (first {max_symbols} symbols will be used)."
             )
         self._verify_persist_policy_safety_rail(process_name)
-        self.context = zmq.asyncio.Context()
-        raw_pub_socket = self.context.socket(zmq.PUB)
-        apply_hwm(raw_pub_socket, sndhwm=HWM_MARKET_DATA)
-        raw_pub_socket.connect(self.pub_endpoint)
-        self.publisher = ValidatedPublisher(raw_pub_socket)
-        self.msg_publisher = MessagePublisher(self.publisher, self._tracker)
-        logger.info(f"{process_name}: Connected to broker: {self.pub_endpoint}")
-        raw_sub_socket = self.context.socket(zmq.SUB)
-        raw_sub_socket.connect(self.settings.zmq_broker_xpub)
-        self.subscriber = ValidatedSubscriber(raw_sub_socket)
-        self.subscriber.subscribe("system.symbol_aliases")
-        self.subscriber.subscribe("system.settings")
-        logger.info(
-            f"{process_name}: Subscribed to system.symbol_aliases, system.settings from "
-            f"{self.settings.zmq_broker_xpub}"
-        )
-        self._exchange_client = self._create_exchange_client()
-        self._public_egress_watchdog_since = await connect_publisher_exchange(self._exchange_client)
-        self._exchange_client.start_health_loop()
-        logger.info(f"{process_name}: Exchange client connected (anonymous, public data)")
+        try:
+            await self._connect_broker_and_exchange(process_name)
+        except BaseException:
+            self._release_zmq_resources()
+            raise
         self.running = True
         tasks: list[asyncio.Task[None]] = []
         tasks.append(asyncio.create_task(self._heartbeat_loop()))
@@ -1924,14 +1958,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if self._exchange_client:
             await self._exchange_client.disconnect()
             self._exchange_client = None
-        if self.publisher:
-            self.publisher.setsockopt(zmq.LINGER, 0)
-            self.publisher.close()
-        if self.subscriber:
-            self.subscriber.setsockopt(zmq.LINGER, 0)
-            self.subscriber.close()
-        if self.context:
-            self.context.term()
+        self._release_zmq_resources()
 
     def _supports_public_trades(self) -> bool:
         """Return whether this exchange provides a public trade feed.
