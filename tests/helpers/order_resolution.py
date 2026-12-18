@@ -3,6 +3,7 @@
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from uuid import uuid4
 from uuid import uuid7
 
 from pytest import MonkeyPatch
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.data import repository as repository_module
+from snapper.data.models import Order
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_store import GuardKey
@@ -130,6 +132,62 @@ async def add_event(
             )
         )
         await session.commit()
+
+
+async def seed_filled_order(
+    session: AsyncSession,
+    shard: tuple[str, str, str],
+    signed_quantity: float,
+    leverage: int | None = None,
+) -> None:
+    """Add one filled live Kraken order and its fill, which prove cash or margin financing.
+
+    A checkpoint alone doesn't tell whether Kraken holds a long as cash or as
+    margin, so the live admission refuses every order on such a position.
+
+    Args:
+        session: Session the caller commits.
+        shard: Wallet, instrument ID and native symbol of the position.
+        signed_quantity: Filled size, negative for a sale.
+        leverage: Leverage of the order, None for cash.
+    """
+    wallet, instrument_id, symbol = shard
+    cid = f"filled-{uuid4()}"
+    side = "buy" if signed_quantity > 0 else "sell"
+    stamp = {"session_id": SESSION, "sequence_id": 1, "timestamp": NOW}
+    session.add_all(
+        (
+            Order(
+                instrument_public_id=instrument_id,
+                mode="live",
+                wallet_public_id=wallet,
+                client_order_id=cid,
+                created_at=NOW,
+                side=side,
+                order_type="market",
+                size=abs(signed_quantity),
+                status="filled",
+                leverage=leverage,
+                **stamp,
+            ),
+            VenueEvent(
+                event_type="fill_observed",
+                shard_key=f"kraken.{symbol}.live",
+                wallet_public_id=wallet,
+                exchange="kraken",
+                instrument=symbol,
+                mode="live",
+                client_order_id=cid,
+                side=side,
+                fill_price=1.0,
+                fill_size=abs(signed_quantity),
+                fee=0.0,
+                exec_id=f"exec-{cid}",
+                received_at=NOW,
+                **stamp,
+            ),
+        )
+    )
 
 
 async def open_tracked(

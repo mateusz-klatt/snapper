@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import Final
 from uuid import uuid7
 
 import zmq
@@ -169,6 +170,16 @@ ERROR_DECISION_ALREADY_RECORDED = "decision_already_recorded"
 
 Returned with ``error_code`` set so the client surfaces the duplicate as success
 (success=True), while still flagging the no-op for audit and metrics dashboards.
+"""
+
+ERROR_RATIONALE_TOO_LONG = "rationale_too_long"
+"""The rationale does not fit the ``ai_reviews.rationale`` column."""
+
+_RATIONALE_MAX_LENGTH: Final[int] = 4096
+"""Longest accepted decision rationale, in Unicode code points.
+
+Equals the width of ``ai_reviews.rationale``. PostgreSQL refuses a longer value
+with a database error, while SQLite stores it.
 """
 
 
@@ -914,8 +925,9 @@ class AiReviewService:
                 user submitting the decision; resolved to
                 ``ai_delegates.public_id`` via the operational side-table.
             decision: ``APPROVE`` or ``REJECT``.
-            rationale: Optional free-text (≤4096 chars; caller validates
-                before reaching this method).
+            rationale: Optional free-text. More than 4096 characters returns
+                :data:`ERROR_RATIONALE_TOO_LONG` before any database read,
+                so the review stays open for a corrected retry.
             repo: Repository handle. Passed in so the MCP tool keeps the
                 caller's transactional context.
             scope_grant_service: Scope-check service. Passed in so the
@@ -928,6 +940,15 @@ class AiReviewService:
             :class:`AiReviewDecisionResult` envelope.
         """
         wall_clock = now if now is not None else datetime.now(UTC)
+        if rationale is not None and len(rationale) > _RATIONALE_MAX_LENGTH:
+            return AiReviewDecisionResult(
+                error_code=ERROR_RATIONALE_TOO_LONG,
+                message=f"rationale must not exceed {_RATIONALE_MAX_LENGTH} characters.",
+                status=None,
+                resolution_mode=None,
+                dispatch_version=None,
+                details={"max_length": _RATIONALE_MAX_LENGTH, "actual_length": len(rationale)},
+            )
         delegate_row = await repo.get_ai_delegate_by_user_public_id(caller_user_public_id)
         if delegate_row is None:
             return AiReviewDecisionResult(

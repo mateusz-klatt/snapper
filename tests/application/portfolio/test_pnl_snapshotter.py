@@ -1667,19 +1667,55 @@ class TestTickDiscoveryAndIsolation:
         assert wallet_reasons.count("no_spot_venues") == 1
 
     @pytest.mark.asyncio
-    async def test_fresh_pin_lookup_failure_fails_open(self) -> None:
-        """A fresh setting query failure leaves the full venue sampled."""
+    async def test_failed_pin_lookup_skips_the_tick(self) -> None:
+        """An unreadable mint pin stores nothing.
+
+        Given: An anchored wallet and a settings read that fails.
+        When: One tick runs.
+        Then: The failure is raised to the loop and no sample is written.
+        """
         repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor())
         snap = _snapshotter(
             repo,
             _minute(5),
             settings_failure=RuntimeError("settings unavailable"),
         )
-        with _patched_series():
+        with _patched_series(), pytest.raises(RuntimeError, match="settings unavailable"):
             await snap._tick_once()
-        assert len(repo.persisted) == 3
-        assert repo.observation_scopes
-        assert repo.order_count_requests == []
+        assert repo.persisted == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failing_read",
+        ["list_active_wallets", "get_orders_total_count", "list_active_scope_grants_for_wallet"],
+    )
+    async def test_failed_mint_evidence_read_skips_the_tick_until_it_recovers(
+        self, monkeypatch: pytest.MonkeyPatch, failing_read: str
+    ) -> None:
+        """A failed lookup never samples the mint wallet as a normal one.
+
+        Given: A pinned mint wallet and one failing read used to verify it.
+        When: One tick runs, and another after the read recovers.
+        Then: The first stores nothing; the second samples only the trading wallet.
+        """
+        repo = _FakeRepo(
+            credentials=[_cred("kraken"), _cred("kraken", wallet=_MINT_WALLET)],
+            anchor=_anchor(),
+        )
+        repo.active_wallets = [_wallet_row(_MINT_WALLET, "market-data")]
+        snap = _snapshotter(repo, _minute(5), mint_pin="label:market-data")
+        with _patched_series():
+            with monkeypatch.context() as broken:
+                broken.setattr(
+                    repo,
+                    failing_read,
+                    mock.AsyncMock(side_effect=ConnectionError("database is down")),
+                )
+                with pytest.raises(ConnectionError, match="database is down"):
+                    await snap._tick_once()
+            assert repo.persisted == []
+            await snap._tick_once()
+        assert {row["wallet_public_id"] for row in repo.persisted} == {_WALLET}
 
     @pytest.mark.asyncio
     async def test_scope_failure_logs_once_then_aggregates(

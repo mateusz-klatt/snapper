@@ -7,11 +7,16 @@ mint-versus-executor nonce contention the pin was introduced to eliminate, so
 every topology consumer must agree that its eligible credentials have no order
 executor.
 
-Pin resolution deliberately fails open. An empty or non-string value, a blank
-or ambiguous label, a repository failure, or trading evidence all produce an
-unrestricted topology because silently dropping a trading executor is the
-worse failure. The per-exchange sole-holder belt provides the final guard: even
-a successfully resolved pin cannot leave an exchange without any executor.
+For process launch, pin resolution deliberately fails open. An empty or
+non-string value, a blank or ambiguous label, a repository failure, or trading
+evidence all produce an unrestricted topology because silently dropping a
+trading executor is the worse failure. The per-exchange sole-holder belt
+provides the final guard: even a successfully resolved pin cannot leave an
+exchange without any executor.
+
+Consumers that record what the topology implies, such as P&L sampling, pass
+``strict=True``. For them a failed read is an error and not an answer: they skip
+the work instead of storing results for a topology nobody established.
 
 The pin remains an explicit operator declaration. An admin manual order aimed
 at an eligible declared mint wallet is intentionally left without an executor;
@@ -85,14 +90,16 @@ async def resolve_executor_topology(
     credentials: Sequence[WalletCredentialRow],
     raw_pin: JsonValue,
     clock: Callable[[], datetime],
+    *,
+    strict: bool = False,
 ) -> ExecutorTopology:
     """Resolve the executor topology for one active credential catalogue.
 
-    Pin resolution fails open. Empty or non-string pins, invalid label pins,
-    repository errors, order history, or active scope grants all resolve to an
-    unrestricted topology. That direction is intentional: losing a trading
-    executor is more dangerous than temporarily running an executor for a mint
-    identity. The coverage belt is derived from the already-loaded complete
+    By default pin resolution fails open. Empty or non-string pins, invalid
+    label pins, repository errors, order history, or active scope grants all
+    resolve to an unrestricted topology. That direction is intentional: losing
+    a trading executor is more dangerous than temporarily running an executor
+    for a mint identity. The coverage belt is derived from the already-loaded complete
     credential catalogue and is deliberately exchange-class agnostic so it
     exactly matches process-launch behavior.
 
@@ -102,11 +109,16 @@ async def resolve_executor_topology(
         raw_pin: Parsed mint-wallet setting payload.
         clock: Current-time source sampled separately for catalogue and
             trading-evidence reads.
+        strict: Re-raise a failed repository read instead of resolving to an
+            unrestricted topology. An unusable pin and trading evidence still
+            mean no exclusion.
 
     Returns:
         Resolved topology used to classify every credential.
     """
-    mint_wallet_public_id = await _resolve_mint_wallet_public_id(repository, raw_pin, clock)
+    mint_wallet_public_id = await _resolve_mint_wallet_public_id(
+        repository, raw_pin, clock, strict=strict
+    )
     exchanges_with_other_wallets = frozenset(
         credential["exchange"]
         for credential in credentials
@@ -119,14 +131,19 @@ async def resolve_executor_topology(
 
 
 async def _resolve_mint_wallet_public_id(
-    repository: Repository, raw_pin: JsonValue, clock: Callable[[], datetime]
+    repository: Repository,
+    raw_pin: JsonValue,
+    clock: Callable[[], datetime],
+    *,
+    strict: bool,
 ) -> str:
-    """Resolve and vet the declared token-mint wallet, failing open.
+    """Resolve and vet the declared token-mint wallet.
 
     Args:
         repository: Repository exposing wallet and trading evidence reads.
         raw_pin: Parsed mint-wallet setting payload.
         clock: Current-time source for active-row reads.
+        strict: Re-raise a failed read instead of failing open.
 
     Returns:
         Vetted mint wallet public id, or an empty string for no exclusion.
@@ -135,13 +152,17 @@ async def _resolve_mint_wallet_public_id(
     if not pin:
         return ""
     if not pin.startswith(_WALLET_LABEL_PIN_PREFIX):
-        return await _reject_mint_wallet_with_trading_evidence(repository, pin, clock())
+        return await _reject_mint_wallet_with_trading_evidence(
+            repository, pin, clock(), strict=strict
+        )
     label = pin.removeprefix(_WALLET_LABEL_PIN_PREFIX)
     if not label.strip():
         return ""
     try:
         wallets = await repository.list_active_wallets(clock())
     except Exception as exc:
+        if strict:
+            raise
         logger.warning(
             f"Per-wallet spawner: wallet catalogue lookup for mint-pin label failed "
             f"({exc}); spawning executors for every wallet"
@@ -153,7 +174,9 @@ async def _resolve_mint_wallet_public_id(
         if wallet["label"] == label and not wallet["is_paper"]
     ]
     if len(matches) == 1:
-        return await _reject_mint_wallet_with_trading_evidence(repository, matches[0], clock())
+        return await _reject_mint_wallet_with_trading_evidence(
+            repository, matches[0], clock(), strict=strict
+        )
     logger.warning(
         f"Per-wallet spawner: mint-pin label {label!r} matched {len(matches)} live "
         "wallets; spawning executors for every wallet"
@@ -162,7 +185,7 @@ async def _resolve_mint_wallet_public_id(
 
 
 async def _reject_mint_wallet_with_trading_evidence(
-    repository: Repository, wallet_public_id: str, as_of: datetime
+    repository: Repository, wallet_public_id: str, as_of: datetime, *, strict: bool
 ) -> str:
     """Refuse exclusion when the declared wallet has trading evidence.
 
@@ -171,13 +194,15 @@ async def _reject_mint_wallet_with_trading_evidence(
     Either signal contradicts the declaration. The scope-grant probe closes the
     fresh-wallet bootstrap hole: a mis-pinned trading wallet can have zero orders
     while already carrying grants, so exclusion is refused before its missing
-    executor could prevent the first order forever. Both probes fail open on any
-    query error for the same reason as every other guard in this policy.
+    executor could prevent the first order forever. Unless ``strict`` is set, both
+    probes fail open on any query error for the same reason as every other guard
+    in this policy.
 
     Args:
         repository: Repository exposing order and scope-grant evidence.
         wallet_public_id: Candidate mint wallet to vet.
         as_of: Temporal horizon for evidence reads.
+        strict: Re-raise a failed read instead of failing open.
 
     Returns:
         Candidate id only when both evidence sets are empty, else an empty
@@ -189,6 +214,8 @@ async def _reject_mint_wallet_with_trading_evidence(
         )
         grants = await repository.list_active_scope_grants_for_wallet(wallet_public_id, as_of)
     except Exception as exc:
+        if strict:
+            raise
         logger.warning(
             f"Per-wallet spawner: trading-evidence probe for mint-pin wallet failed "
             f"({exc}); spawning executors for every wallet"

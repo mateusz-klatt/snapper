@@ -189,6 +189,7 @@ from snapper.config.settings import BootstrapSettingsLoader
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
+from snapper.core.event_loop_watchdog import exits_when_loop_stops
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
@@ -674,6 +675,7 @@ async def _await_feed_shutdown_or_failure(launcher: ProcessLauncherService) -> s
     return None
 
 
+@exits_when_loop_stops
 async def _run_feed_engine() -> str | None:
     """Run the dedicated market-data feed container until shutdown.
 
@@ -784,6 +786,7 @@ def feed_engine() -> None:
         raise typer.Exit(code=1)
 
 
+@exits_when_loop_stops
 async def _run_strategies_engine() -> None:
     """Run the dedicated strategies container until shutdown.
 
@@ -1058,6 +1061,7 @@ def strategies_engine() -> None:
         raise typer.Exit(code=1) from exc
 
 
+@exits_when_loop_stops
 async def _run_delegate_engine() -> None:
     """Run the dedicated delegate coordinator until shutdown.
 

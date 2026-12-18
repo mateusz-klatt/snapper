@@ -8,9 +8,12 @@ as output from the current rules.
 """
 
 import math
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 from typing import Literal
+
+from loguru import logger
 
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
@@ -40,8 +43,60 @@ binary rounding without admitting a two-step remainder.
 
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
-PROJECTION_CALC_VERSION = 4
-FUTURES_PROJECTION_CALC_VERSION = 3
+PROJECTION_CALC_VERSION = 5
+FUTURES_PROJECTION_CALC_VERSION = 4
+
+
+@dataclass(frozen=True)
+class FillBookingInput:
+    """Normalized fill fields required to resolve position and fee booking.
+
+    Attributes:
+        instrument: Canonical native instrument symbol.
+        exchange: Immutable execution venue identity.
+        side: Fill side, already normalized to BUY or SELL.
+        fill_size: Gross traded quantity.
+        fill_price: Execution fill price in the quote currency.
+        fee: Fee quantity reported by the venue.
+        fee_asset: Canonical asset in which the venue charged the fee.
+    """
+
+    instrument: str
+    exchange: str
+    side: str
+    fill_size: float
+    fill_price: float
+    fee: float
+    fee_asset: str | None
+
+
+@dataclass(frozen=True)
+class FillBooking:
+    """Resolved position, cash-fee, realized-fee, and unpriced-fee effects of one fill.
+
+    Attributes:
+        signed_quantity: Signed inventory or contract delta booked to the
+            position.
+        cash_fee: Fee charged against quote-currency cash. Zero when booked
+            against base inventory or denominated in a non-quote currency.
+        realized_fee: Fee deducted from quote-currency realized P&L. Equals
+            ``cash_fee`` for quote-denominated fees, ``fee * fill_price`` when
+            a spot base-asset fee reduced booked inventory, and ``0.0`` when
+            denominated in an unpriced third currency or non-quote collateral.
+        fee_unpriced: True when the fill carried a non-zero or non-finite fee
+            that could not be booked in either the base or quote asset.
+        unpriced_fee_amount: Raw reported fee quantity when ``fee_unpriced``
+            is True, otherwise ``0.0``.
+        unpriced_fee_asset: Reported fee asset when ``fee_unpriced`` is True,
+            otherwise an empty string.
+    """
+
+    signed_quantity: float
+    cash_fee: float
+    realized_fee: float
+    fee_unpriced: bool = False
+    unpriced_fee_amount: float = 0.0
+    unpriced_fee_asset: str = ""
 
 
 def linear_contract_size(
@@ -344,6 +399,26 @@ def native_base_asset(instrument: str) -> str:
     return ""
 
 
+def native_quote_asset(instrument: str) -> str:
+    """Return the quote asset from a valid canonical native symbol.
+
+    Supports both two-token spot pairs (``BASE-QUOTE``) and three-token
+    derivative symbols (``BASE-QUOTE-SUFFIX``, such as ``ETH-USD-PERP``).
+    Malformed symbols fail closed with an empty string.
+
+    Args:
+        instrument: Snapper native instrument symbol.
+
+    Returns:
+        The exact quote asset identity, or an empty string for a malformed
+        symbol.
+    """
+    parts = instrument.split("-")
+    if len(parts) in (2, 3) and all(parts):
+        return parts[1]
+    return ""
+
+
 def _base_fee_reduces_quantity(
     fill_size: float,
     fee: float,
@@ -416,30 +491,190 @@ def booked_signed_quantity(
     return gross_delta - fee
 
 
+def _quote_fee_applies_to_cash(
+    fee: float,
+    fee_asset: str | None,
+    quote_asset: str,
+) -> bool:
+    """Return whether a fee is denominated in the instrument's quote asset.
+
+    Args:
+        fee: Fee quantity reported by the venue.
+        fee_asset: Canonical asset in which the venue charged the fee.
+        quote_asset: Canonical quote asset of the traded instrument.
+
+    Returns:
+        True when the fee is finite and denominated in the resolved quote asset.
+    """
+    return bool(quote_asset) and fee_asset == quote_asset and math.isfinite(fee)
+
+
+def _base_fee_in_quote(fill_price: float, fee: float) -> float:
+    """Return the quote-currency value of a base-asset fee at the fill price.
+
+    Args:
+        fill_price: Execution fill price in the quote currency.
+        fee: Base-denominated fee quantity that reduced booked inventory.
+
+    Returns:
+        Finite quote-currency fee cost, or ``0.0`` when the price is non-positive
+        or the quote valuation is non-finite.
+    """
+    if not math.isfinite(fill_price) or fill_price <= 0.0:
+        return 0.0
+    fee_in_quote = fee * fill_price
+    if not math.isfinite(fee_in_quote):
+        return 0.0
+    return fee_in_quote
+
+
 def cash_fee(
     fill_size: float,
     fee: float,
     fee_asset: str | None,
-    base_asset: str,
+    instrument: str,
     quantity_unit: str,
 ) -> float:
-    """Return the fee charged against the cash leg after base-asset booking.
+    """Return the fee charged against quote cash after asset verification.
 
-    Zero exactly when the fee was booked against base inventory by
-    :func:`booked_signed_quantity`, so a base-asset fee is never subtracted from
-    both position quantity and cash; otherwise the full fee, which the cash leg
-    charges as a quote-denominated cost.
+    Zero when the fee was booked against base inventory by
+    :func:`booked_signed_quantity`, when ``fee`` is non-finite, or when
+    ``fee_asset`` does not match the instrument's canonical quote asset
+    (preventing third-currency fee credits such as ``KFEE`` or non-quote
+    collateral fees from being subtracted 1:1 from quote cash).
 
     Args:
         fill_size: Gross traded base quantity.
         fee: Fee quantity in ``fee_asset``.
         fee_asset: Canonical asset in which the venue charged the fee.
-        base_asset: Canonical base asset of the traded instrument.
+        instrument: Canonical native instrument symbol.
         quantity_unit: Unit represented by the position quantity.
 
     Returns:
-        ``0.0`` when the fee reduced booked base quantity, otherwise ``fee``.
+        ``fee`` when the fee belongs on the quote cash leg, otherwise ``0.0``.
     """
+    base_asset = native_base_asset(instrument)
     if _base_fee_reduces_quantity(fill_size, fee, fee_asset, base_asset, quantity_unit):
         return 0.0
-    return fee
+    quote_asset = native_quote_asset(instrument)
+    if _quote_fee_applies_to_cash(fee, fee_asset, quote_asset):
+        return fee
+    return 0.0
+
+
+def _fee_requires_booking(fee: float) -> bool:
+    """Return whether a reported fill fee is non-zero or non-finite.
+
+    Args:
+        fee: Raw fee quantity reported by the venue.
+
+    Returns:
+        True when the fee is non-finite or non-zero, False for an exact zero
+        fee.
+    """
+    return not math.isfinite(fee) or not math.isclose(fee, 0.0, abs_tol=0.0)
+
+
+def record_unpriced_fee(
+    instrument: str,
+    booking: FillBooking,
+    unpriced_fees: dict[str, float],
+) -> bool:
+    """Log an unpriced fill fee and accumulate it on the position map.
+
+    Args:
+        instrument: Canonical native instrument symbol of the fill.
+        booking: Resolved fill booking from :func:`resolve_fill_booking`.
+        unpriced_fees: Mutable per-position accumulator keyed by fee asset.
+
+    Returns:
+        True when ``booking`` carried an unpriced fee, False otherwise.
+    """
+    if not booking.fee_unpriced:
+        return False
+    asset_key = booking.unpriced_fee_asset or "UNKNOWN"
+    if math.isfinite(booking.unpriced_fee_amount):
+        unpriced_fees[asset_key] = unpriced_fees.get(asset_key, 0.0) + booking.unpriced_fee_amount
+    logger.warning(
+        "Unpriced fill fee on {}: amount={} fee_asset={!r}; "
+        "position fee accounting marked incomplete",
+        instrument,
+        booking.unpriced_fee_amount,
+        booking.unpriced_fee_asset,
+    )
+    return True
+
+
+def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
+    """Resolve signed position delta, quote cash fee, and realized fee together.
+
+    Keeps position quantity, quote cash, and quote realized P&L mutually
+    consistent for every fill:
+
+    - Spot base-asset fees that reduce booked base inventory charge ``0.0`` to
+      quote cash and realize ``fee * fill_price`` in quote realized P&L (or
+      flag ``fee_unpriced=True`` when the quote valuation cannot be computed).
+    - Quote-asset fees leave booked quantity gross and charge ``fee`` to both
+      quote cash and quote realized P&L.
+    - Third-currency, missing-asset, non-finite, or non-quote collateral fees
+      charge ``0.0`` to both quote cash and quote realized P&L so foreign units
+      are never mixed 1:1 with quote currency, and set ``fee_unpriced=True``
+      so callers log and mark the position's fee accounting incomplete instead
+      of silently treating the charge as zero.
+
+    Args:
+        fill: Normalized fill inputs for booking resolution.
+
+    Returns:
+        A :class:`FillBooking` carrying the resolved signed quantity delta,
+        quote cash fee, quote realized fee, and unpriced-fee metadata.
+    """
+    base_asset = native_base_asset(fill.instrument)
+    quantity_unit = resolve_position_quantity_unit(fill.exchange)
+    signed_qty = booked_signed_quantity(
+        fill.side,
+        fill.fill_size,
+        fill.fee,
+        fill.fee_asset,
+        base_asset,
+        quantity_unit,
+    )
+    if _base_fee_reduces_quantity(
+        fill.fill_size, fill.fee, fill.fee_asset, base_asset, quantity_unit
+    ):
+        realized = _base_fee_in_quote(fill.fill_price, fill.fee)
+        if _fee_requires_booking(fill.fee) and math.isclose(realized, 0.0, abs_tol=0.0):
+            return FillBooking(
+                signed_quantity=signed_qty,
+                cash_fee=0.0,
+                realized_fee=0.0,
+                fee_unpriced=True,
+                unpriced_fee_amount=fill.fee,
+                unpriced_fee_asset=fill.fee_asset or "",
+            )
+        return FillBooking(
+            signed_quantity=signed_qty,
+            cash_fee=0.0,
+            realized_fee=realized,
+        )
+    quote_asset = native_quote_asset(fill.instrument)
+    if _quote_fee_applies_to_cash(fill.fee, fill.fee_asset, quote_asset):
+        return FillBooking(
+            signed_quantity=signed_qty,
+            cash_fee=fill.fee,
+            realized_fee=fill.fee,
+        )
+    if _fee_requires_booking(fill.fee):
+        return FillBooking(
+            signed_quantity=signed_qty,
+            cash_fee=0.0,
+            realized_fee=0.0,
+            fee_unpriced=True,
+            unpriced_fee_amount=fill.fee,
+            unpriced_fee_asset=fill.fee_asset or "",
+        )
+    return FillBooking(
+        signed_quantity=signed_qty,
+        cash_fee=0.0,
+        realized_fee=0.0,
+    )

@@ -1021,15 +1021,15 @@ class TestCheckpointRecovery:
     async def test_flat_position_no_portfolio_position(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Flat checkpoint (qty=0) does not create portfolio position entry.
+        """Flat checkpoint (qty=0, realized_pnl=0) does not create portfolio position entry.
 
-        Given: checkpoint with position_qty=0 and entry_price=None,
+        Given: checkpoint with position_qty=0, entry_price=None, and realized_pnl=0,
         When: _recover_engine_state runs,
         Then: engine portfolio has no position for the instrument.
         """
         coord = _make_coord(monkeypatch)
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
-        cp = _make_checkpoint(position_qty=0.0, entry_price=None)
+        cp = _make_checkpoint(position_qty=0.0, entry_price=None, realized_pnl=0.0)
         mock_repo.get_all_checkpoints = AsyncMock(return_value=[cp])
         mock_repo.get_venue_events_after = AsyncMock(return_value=[])
         mock_repo.get_executions_for_recovery = AsyncMock(return_value=[])
@@ -1731,8 +1731,9 @@ class TestR9GapRecovery:
         Given: an engine with a stale non-flat portfolio position and a venue
             history that nets to flat (buy 0.5 then sell 0.5),
         When: _rebuild_shard_if_gapped reuses the engine,
-        Then: the engine is flat and carries no portfolio position entry, so a
-            later live fill cannot book from a stale quantity/price.
+        Then: the engine is flat with zeroed portfolio quantity/average_price
+            so a later live fill cannot book from stale exposure, while
+            preserving the rebuilt cumulative realized PnL.
         """
         coord = _make_coord(monkeypatch)
         coord._wallet_short_to_id = {"aabbccddeeff": "00000000-0000-7000-8000-aabbccddeeff"}
@@ -1774,7 +1775,10 @@ class TestR9GapRecovery:
 
         assert coord.engines["BTC-USD@kraken-live-waabbccddeeff"] is existing
         assert existing.position_qty == pytest.approx(0.0)
-        assert "BTC-USD" not in existing.portfolio.positions
+        rebuilt_pos = existing.portfolio.positions["BTC-USD"]
+        assert rebuilt_pos.quantity == pytest.approx(0.0)
+        assert rebuilt_pos.average_price == pytest.approx(0.0)
+        assert rebuilt_pos.realized_pnl == pytest.approx(4.98)
 
     @pytest.mark.asyncio
     async def test_rebuild_shard_if_gapped_read_failure_does_not_wipe_shard(
@@ -1840,7 +1844,7 @@ class TestRecoveryCertification:
             entry_price=50000.0,
             position_opened_at=datetime(2024, 6, 1, 1, tzinfo=UTC),
             cash=10000.0 - (0.5 * 50000.0 + 0.01),
-            realized_pnl=0.0,
+            realized_pnl=-0.01,
             turnover=25000.0,
             last_venue_event_id=1,
             seen_exec_ids='["E-1"]',
@@ -2076,7 +2080,7 @@ class TestDurableExecutionLineage:
             entry_price=50000.0,
             position_opened_at=datetime(2024, 6, 1, 1, tzinfo=UTC),
             cash=10000.0 - (0.5 * 50000.0 + 0.01),
-            realized_pnl=0.0,
+            realized_pnl=-0.01,
             turnover=25000.0,
             last_venue_event_id=1,
             seen_exec_ids='["E-1"]',
@@ -3115,7 +3119,7 @@ class TestNoGapFillEvidence:
             entry_price=50000.0,
             position_opened_at=datetime(2024, 6, 1, 1, tzinfo=UTC),
             cash=10000.0 - (0.5 * 50000.0 + 0.01),
-            realized_pnl=0.0,
+            realized_pnl=-0.01,
             turnover=25000.0,
             last_venue_event_id=1,
             seen_exec_ids='["E-1"]',
@@ -4251,3 +4255,246 @@ class TestRoundThreeFailClosed:
         assert coord._recovery_certification_failed is False
         assert ("inst-pid", "live", wallet) in coord._failed_recovery_identities
         assert shard not in coord.trade_service.known_shard_keys()
+
+
+class TestUnpricedFeeAndFlatRestartRecovery:
+    """Verify unpriced-fee evidence and flat realized PnL survive checkpoint recovery."""
+
+    _SHARD = "kraken.BTC-EUR.live"
+    _WALLET = "00000000-0000-7000-8000-aabbccddeeff"
+
+    @classmethod
+    def _btc_eur_event(
+        cls,
+        event_id: int,
+        side: str,
+        *,
+        fill: tuple[float, float],
+        fee: tuple[float, str],
+    ) -> VenueEventRow:
+        """Build an attributed BTC-EUR fill event for checkpoint recovery tests."""
+        fill_price, fill_size = fill
+        fee_amount, fee_asset = fee
+        exec_id = f"e-{event_id}"
+        event = _make_venue_event(
+            event_id=event_id,
+            shard_key=cls._SHARD,
+            fill_price=fill_price,
+            fill_size=fill_size,
+            side=side,
+            exec_id=exec_id,
+            trade_id=exec_id,
+        )
+        event.update(
+            {
+                "instrument": "BTC-EUR",
+                "fee": fee_amount,
+                "fee_asset": fee_asset,
+                "wallet_public_id": cls._WALLET,
+            }
+        )
+        return event
+
+    @classmethod
+    def _checkpoint_from_events(cls, events: list[VenueEventRow]) -> TradeProjectionCheckpointRow:
+        """Build a certified v3 checkpoint matching a prefix of durable fill events."""
+        ts = TradeService()
+        for event in events:
+            ts.apply_venue_event(event)
+        snap = ts.snapshot_for_checkpoint(cls._SHARD)
+        checkpoint = _make_checkpoint(
+            shard_key=cls._SHARD,
+            position_qty=cast(float, snap["position_qty"]),
+            entry_price=cast(float | None, snap["entry_price"]),
+            position_opened_at=cast(datetime | None, snap["position_opened_at"]),
+            cash=cast(float, snap["cash"]),
+            peak_equity=cast(float, snap["peak_equity"]),
+            realized_pnl=cast(float, snap["realized_pnl"]),
+            turnover=cast(float, snap["turnover"]),
+            last_venue_event_id=cast(int, snap["last_venue_event_id"]),
+            seen_exec_ids=cast(str, snap["seen_exec_ids"]),
+        )
+        checkpoint["wallet_public_id"] = cls._WALLET
+        return checkpoint
+
+    @classmethod
+    def _configure_coord(
+        cls,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        delta_events: list[VenueEventRow],
+        all_events: list[VenueEventRow],
+    ) -> TraderCoordinator:
+        """Create a coordinator wired with SQLAlchemy mock repo for checkpoint recovery."""
+        coord = _make_coord(monkeypatch)
+        mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+        _set_sqlalchemy_repo(coord, mock_repo)
+        mock_repo.get_venue_events_after = AsyncMock(side_effect=[delta_events, all_events])
+        mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-btc-eur")
+        mock_repo.shard_has_fill_gap = AsyncMock(return_value=False)
+        mock_repo.shard_has_any_accruals = AsyncMock(return_value=False)
+        mock_repo.shard_has_accruals = AsyncMock(return_value=False)
+        mock_repo.get_accruals = AsyncMock(return_value=[])
+        coord._projection_identities[cls._SHARD] = ("inst-btc-eur", "live", cls._WALLET)
+        return coord
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("fee", "fee_asset"), [(0.70, "USD"), (100.0, "KFEE")])
+    async def test_nonflat_no_gap_checkpoint_preserves_unpriced_fee_across_planes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fee: float,
+        fee_asset: str,
+    ) -> None:
+        """No-gap checkpoint recovery preserves unpriced fees on shard and engine.
+
+        Given: a nonflat BTC-EUR checkpoint backed by a durable buy fill with a
+            USD or KFEE unpriced fee and no intervening delta fills,
+        When: _recover_checkpoint_row certifies the checkpoint against durable
+            venue events and restores the engine,
+        Then: both TradeService and TradingEngineService.portfolio preserve
+            fee_accounting_incomplete=True and the exact unpriced fee map.
+        """
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(fee, fee_asset))
+        checkpoint = self._checkpoint_from_events([buy])
+        coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[buy])
+
+        engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+
+        assert engine_key is not None
+        assert self._SHARD in coord._trusted_recovery_shards
+        shard_pos = coord.trade_service.get_position(self._SHARD)
+        engine_pos = coord.engines[engine_key].portfolio.positions["BTC-EUR"]
+        assert shard_pos.fee_accounting_incomplete is True
+        assert shard_pos.unpriced_fees == pytest.approx({fee_asset: fee})
+        assert engine_pos.quantity == pytest.approx(1.0)
+        assert engine_pos.average_price == pytest.approx(100.0)
+        assert engine_pos.realized_pnl == pytest.approx(0.0)
+        assert engine_pos.fee_accounting_incomplete is True
+        assert engine_pos.unpriced_fees == pytest.approx({fee_asset: fee})
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_with_delta_suffix_preserves_pre_and_post_unpriced_fees(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Checkpoint plus delta suffix retains both pre- and post-checkpoint unpriced fees.
+
+        Given: a BTC-EUR checkpoint containing a 0.70 USD unpriced fee followed
+            by a post-checkpoint delta partial sell carrying a 100 KFEE fee,
+        When: _recover_checkpoint_row restores the checkpoint, replays the delta
+            suffix, and certifies against full durable venue history,
+        Then: both TradeService and TradingEngineService.portfolio preserve
+            fee_accounting_incomplete=True and both USD and KFEE amounts.
+        """
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(0.70, "USD"))
+        delta_sell = self._btc_eur_event(2, "sell", fill=(110.0, 0.4), fee=(100.0, "KFEE"))
+        checkpoint = self._checkpoint_from_events([buy])
+        coord = self._configure_coord(
+            monkeypatch, delta_events=[delta_sell], all_events=[buy, delta_sell]
+        )
+
+        engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+
+        assert engine_key is not None
+        assert self._SHARD in coord._trusted_recovery_shards
+        shard_pos = coord.trade_service.get_position(self._SHARD)
+        engine_pos = coord.engines[engine_key].portfolio.positions["BTC-EUR"]
+        expected_unpriced = {"USD": 0.70, "KFEE": 100.0}
+        assert shard_pos.position_qty == pytest.approx(0.6)
+        assert shard_pos.realized_pnl == pytest.approx(4.0)
+        assert shard_pos.fee_accounting_incomplete is True
+        assert shard_pos.unpriced_fees == pytest.approx(expected_unpriced)
+        assert engine_pos.quantity == pytest.approx(0.6)
+        assert engine_pos.realized_pnl == pytest.approx(4.0)
+        assert engine_pos.fee_accounting_incomplete is True
+        assert engine_pos.unpriced_fees == pytest.approx(expected_unpriced)
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_without_durable_fill_evidence_refuses_certification(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Missing durable fill evidence prevents checkpoint certification.
+
+        Given: a fill-bearing BTC-EUR checkpoint from an unpriced-fee buy whose
+            exact shard has no durable venue events available at startup,
+        When: _recover_checkpoint_row runs,
+        Then: the shard is never added to _trusted_recovery_shards.
+        """
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(0.70, "USD"))
+        checkpoint = self._checkpoint_from_events([buy])
+        coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[])
+
+        engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+
+        assert engine_key is not None
+        assert self._SHARD not in coord._trusted_recovery_shards
+
+    @pytest.mark.asyncio
+    async def test_flat_round_trip_restart_preserves_realized_pnl_parity_on_next_buy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Flat restart preserves cumulative realized PnL across subsequent fills.
+
+        Given: a BTC-EUR round-trip (buy 1 and sell 1 at 100 EUR with 1 EUR fee
+            each) ending flat at realized_pnl=-2.0 and recovered from checkpoint,
+        When: a subsequent zero-fee live buy executes on the restarted engine
+            and TradeService,
+        Then: PortfolioTracker and TradeService stay bit-for-bit aligned at
+            realized_pnl=-2.0 rather than resetting PortfolioTracker to 0.0.
+        """
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(1.0, "EUR"))
+        sell = self._btc_eur_event(2, "sell", fill=(100.0, 1.0), fee=(1.0, "EUR"))
+        checkpoint = self._checkpoint_from_events([buy, sell])
+        coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[buy, sell])
+
+        engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+
+        assert engine_key is not None
+        assert self._SHARD in coord._trusted_recovery_shards
+        engine = coord.engines[engine_key]
+        assert engine.position_qty == pytest.approx(0.0)
+        assert "BTC-EUR" in engine.portfolio.positions
+        assert engine.portfolio.positions["BTC-EUR"].quantity == pytest.approx(0.0)
+        assert engine.portfolio.positions["BTC-EUR"].realized_pnl == pytest.approx(-2.0)
+
+        reentry = self._btc_eur_event(3, "buy", fill=(105.0, 1.0), fee=(0.0, "EUR"))
+        coord.trade_service.apply_venue_event(reentry)
+        engine.portfolio.update_fill("BTC-EUR", "buy", 1.0, 105.0, 0.0)
+        assert coord.trade_service.get_position(self._SHARD).realized_pnl == pytest.approx(-2.0)
+        assert engine.portfolio.positions["BTC-EUR"].realized_pnl == pytest.approx(-2.0)
+
+    @pytest.mark.asyncio
+    async def test_flat_unpriced_fee_round_trip_restart_preserves_incomplete_marker(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Flat round-trip with zero realized PnL still preserves unpriced-fee state.
+
+        Given: a BTC-EUR round-trip ending flat at realized_pnl=0.0 with a
+            0.70 USD unpriced fee on the opening leg,
+        When: _recover_checkpoint_row restores the checkpoint and engine,
+        Then: both TradeService and TradingEngineService.portfolio keep
+            fee_accounting_incomplete=True and unpriced_fees={"USD": 0.70}.
+        """
+        buy = self._btc_eur_event(1, "buy", fill=(100.0, 1.0), fee=(0.70, "USD"))
+        sell = self._btc_eur_event(2, "sell", fill=(100.0, 1.0), fee=(0.0, "EUR"))
+        checkpoint = self._checkpoint_from_events([buy, sell])
+        coord = self._configure_coord(monkeypatch, delta_events=[], all_events=[buy, sell])
+
+        engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+
+        assert engine_key is not None
+        assert self._SHARD in coord._trusted_recovery_shards
+        shard_pos = coord.trade_service.get_position(self._SHARD)
+        engine_pos = coord.engines[engine_key].portfolio.positions["BTC-EUR"]
+        assert shard_pos.position_qty == pytest.approx(0.0)
+        assert shard_pos.realized_pnl == pytest.approx(0.0)
+        assert shard_pos.fee_accounting_incomplete is True
+        assert shard_pos.unpriced_fees == pytest.approx({"USD": 0.70})
+        assert engine_pos.quantity == pytest.approx(0.0)
+        assert engine_pos.realized_pnl == pytest.approx(0.0)
+        assert engine_pos.fee_accounting_incomplete is True
+        assert engine_pos.unpriced_fees == pytest.approx({"USD": 0.70})

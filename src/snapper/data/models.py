@@ -1580,9 +1580,11 @@ class Position(TemporalMixin, Base):
     venue-event WATERMARK consumed into this state, not the exact causal
     fill: recovery may advance it over non-fill lifecycle events and
     funding changes ``realized_pnl`` without advancing it (funding
-    provenance lives in the accrual ledger). ``realized_pnl`` is
-    execution-fee-exclusive but funding-inclusive, mirroring
-    TradeService semantics.
+    provenance lives in the accrual ledger). ``realized_pnl`` is net of
+    quote- and base-denominated execution fees and funding accruals,
+    mirroring TradeService semantics. Unpriced third-currency fees are
+    excluded from quote cash and ``realized_pnl`` and handled in the
+    P&L timeline via FX conversion.
     """
 
     __tablename__ = "positions"

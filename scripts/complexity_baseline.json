@@ -270,7 +270,7 @@
     },
     "src/snapper/application/portfolio/models.py": {
       "PortfolioTracker.update_fill": {
-        "PLR0913": 7
+        "PLR0913": 6
       }
     },
     "src/snapper/application/portfolio/pnl_timeline.py": {
@@ -1073,9 +1073,6 @@
       },
       "MarketDataPublisherService._seed_timeframe_from_db": {
         "PLR0913": 8
-      },
-      "MarketDataPublisherService.start": {
-        "PLR0915": 66
       }
     },
     "src/snapper/messaging/publishers/replay_publisher.py": {
