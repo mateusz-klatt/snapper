@@ -90,10 +90,13 @@ looks for the newest 1m candle built from live trades
 exchange's own threshold if that is shorter, it sends the same burst with `reason = live_candles_stopped`. `meta` then also
 holds `last_trade_age_seconds`, how long ago the newest stored trade was
 received, and `last_trade_late_seconds`, how late that trade arrived after it
-happened. A small age and a small delay mean that trades arrive but no candle
-is built from them. A large delay means that the feed is behind. Both are
-`null` when no trade was received within the threshold. After a start the
-clock begins at the first check.
+happened. A small age and a small delay mean that trades arrive on time, so
+either no candle is built from them or the candle consumer is minutes behind.
+The consumer's delay is visible afterwards, when its late candles are stored.
+A large delay means that the feed itself is behind. Both are `null` when no
+trade was received within the threshold. After a start the clock begins at the
+first check. A restart of the feed usually takes 5 to 9 minutes to bring live
+candles back, so expect about one alert per restart.
 
 Scheduled venue closures are suppressed via the shared CME calendar
 (`core/market_hours.py`), whose schedule is defined in Chicago wall
