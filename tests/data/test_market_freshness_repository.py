@@ -27,6 +27,7 @@ import pytest
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
+from snapper.data.models import Trade
 from snapper.data.repository import SQLAlchemyRepository
 
 _NOW = datetime(2026, 7, 2, 12, 0, tzinfo=UTC)
@@ -297,3 +298,105 @@ class TestBoundedFreshnessFallback:
         )
         rows = await _repo.get_latest_candle_open_at_by_exchange(exchanges=("kraken",), now=_NOW)
         assert rows == [{"exchange": "kraken", "latest_open_at": _NOW - timedelta(hours=1)}]
+
+
+def _minute(
+    public_id: str, instrument_public_id: str, age_minutes: int, timeframe: str, source: str
+) -> Candle:
+    """Build one candle row of the given origin, opened ``age_minutes`` ago."""
+    return Candle(
+        public_id=public_id,
+        instrument_public_id=instrument_public_id,
+        open_at=_NOW - timedelta(minutes=age_minutes),
+        timeframe=timeframe,
+        open=1.0,
+        high=1.2,
+        low=0.9,
+        close=1.1,
+        volume=5.0,
+        source=source,
+        session_id="s-1",
+        sequence_id=1,
+        timestamp=_PAST,
+    )
+
+
+class TestLiveCandleEvidence:
+    """Contract of the query behind the live-candle alert."""
+
+    @pytest.mark.asyncio
+    async def test_only_recent_minutes_built_from_trades_count(
+        self, _repo: SQLAlchemyRepository
+    ) -> None:
+        """Refilled and repaired candles do not prove that the live stream works.
+
+        Given: A live-built candle, newer refilled, repaired and flat ones, and a
+            newer live-built candle of another exchange.
+        When: The evidence is read with the live-built candle inside the window.
+        Then: That candle is reported, and no trade is looked up.
+        """
+        await _add_instrument(_repo, public_id="i-k1", exchange="kraken")
+        await _add_instrument(_repo, public_id="i-f1", exchange="kraken_futures")
+        live = _NOW - timedelta(minutes=8)
+        async with _repo.session() as s:
+            s.add_all(
+                [
+                    _minute("c-live", "i-k1", 8, "1m", "calculated"),
+                    _minute("c-refilled", "i-k1", 2, "1m", "native"),
+                    _minute("c-flat", "i-k1", 3, "1m", "synthesized"),
+                    _minute("c-higher", "i-k1", 5, "5m", "calculated"),
+                    _minute("c-futures", "i-f1", 1, "1m", "calculated"),
+                ]
+            )
+            await s.commit()
+        evidence = await _repo.get_live_candle_evidence(
+            exchange="kraken", since=_NOW - timedelta(minutes=11), now=_NOW
+        )
+        assert evidence == {
+            "latest_open_at": live,
+            "trade_received_at": None,
+            "trade_executed_at": None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_without_a_live_candle_the_newest_received_trade_is_reported(
+        self, _repo: SQLAlchemyRepository
+    ) -> None:
+        """The trade tells a stopped stream from late trades.
+
+        Given: A live-built candle before the window, and two stored trades.
+        When: The evidence is read, also for an exchange without any data.
+        Then: The trade received last is reported with its venue time, or nothing.
+        """
+        await _add_instrument(_repo, public_id="i-k1", exchange="kraken")
+        received = _NOW - timedelta(seconds=5)
+        executed = _NOW - timedelta(seconds=174)
+        async with _repo.session() as s:
+            s.add(_minute("c-old", "i-k1", 12, "1m", "calculated"))
+            for index, (received_at, executed_at) in enumerate(
+                ((_NOW - timedelta(minutes=3), _NOW - timedelta(minutes=3)), (received, executed))
+            ):
+                s.add(
+                    Trade(
+                        public_id=f"t-{index}",
+                        instrument_public_id="i-k1",
+                        price=1.0,
+                        size=1.0,
+                        side="buy",
+                        trade_id=str(index),
+                        executed_at=executed_at,
+                        session_id="s-1",
+                        sequence_id=index + 1,
+                        timestamp=received_at,
+                    )
+                )
+            await s.commit()
+        since = _NOW - timedelta(minutes=11)
+        evidence = await _repo.get_live_candle_evidence(exchange="kraken", since=since, now=_NOW)
+        assert evidence == {
+            "latest_open_at": None,
+            "trade_received_at": received,
+            "trade_executed_at": executed,
+        }
+        empty = await _repo.get_live_candle_evidence(exchange="walutomat", since=since, now=_NOW)
+        assert list(empty.values()) == [None, None, None]

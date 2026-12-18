@@ -56,6 +56,7 @@ from snapper.application.ai_delegates.service import DelegateOperatorBindingErro
 from snapper.application.ai_delegates.service import DelegateProliferationError
 from snapper.application.ai_delegates.service import DelegateService
 from snapper.application.ai_delegates.service import OAuthGrantReplacementRequiredError
+from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.auth.dependencies import _extract_bearer_token
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
@@ -94,7 +95,6 @@ CONSENT_REQUEST_HEADER = "X-MCP-OAuth-Request"
 """Header carrying the opaque pending request to the consent read; never a query."""
 
 _REST_STREAM = "rest.control"
-_AI_INTEGRATION_FLAG_KEY = "ai_integration_enabled"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer"}
 _SUPPORTED_SCOPES = [SNAPPER_READ, OFFLINE_ACCESS]
 _AUTH_METHODS = ["client_secret_basic", "client_secret_post"]
@@ -238,12 +238,10 @@ def oauth_service(
 _SERVICE = Depends(oauth_service)
 
 
-def _integration_enabled(request: Request) -> bool:
+async def _integration_enabled(request: Request) -> bool:
     """Read the live database AI-integration flag without raising."""
     settings_service = getattr(request.app.state, "settings_service", None)
-    if settings_service is None:
-        return True
-    return bool(settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=True))
+    return await ai_integration_enabled(settings_service)
 
 
 @router.get("/.well-known/oauth-protected-resource/api/mcp")
@@ -356,7 +354,7 @@ async def authorize(
         code = "invalid_client" if str(untrusted) == "invalid_client" else "invalid_request"
         raise OAuthProtocolError(code) from untrusted
     issuer = settings.mcp_oauth_issuer
-    refusal = _authorize_precondition(request)
+    refusal = await _authorize_precondition(request)
     if refusal is None:
         try:
             pending = await service.create_authorization_request(_authorization_command(request))
@@ -369,14 +367,14 @@ async def authorize(
     return _redirect(_with_query(callback, {"error": refusal, "state": state, "iss": issuer}))
 
 
-def _authorize_precondition(request: Request) -> str | None:
+async def _authorize_precondition(request: Request) -> str | None:
     """Return the RFC 6749 error for a request that must not create a pending row."""
     params = request.query_params
     if params.get("response_type") != "code":
         return "unsupported_response_type"
     if "scope" not in params:
         return "invalid_scope"
-    if not _integration_enabled(request):
+    if not await _integration_enabled(request):
         return "temporarily_unavailable"
     return None
 
@@ -541,7 +539,7 @@ async def token(
         form = await _form(request)
         credentials = _client_credentials(request, form)
         method = credentials.method
-        if not _integration_enabled(request):
+        if not await _integration_enabled(request):
             raise OAuthProtocolError("temporarily_unavailable", status.HTTP_503_SERVICE_UNAVAILABLE)
         result = await _exchange(build_oauth_service(repo, settings), form, credentials)
     except MCPOAuthError as error:

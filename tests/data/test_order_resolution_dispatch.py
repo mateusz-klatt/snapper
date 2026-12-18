@@ -5,6 +5,7 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import and_
@@ -25,9 +26,11 @@ from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.data import order_resolution_dispatch as dispatch
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import Instrument
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderResolutionGuard
+from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
@@ -194,6 +197,24 @@ async def test_wallet_claim_rechecks_after_successful_publish(
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
 
 
+async def _seed_instrument(repository: SQLAlchemyRepository) -> None:
+    """Store the one Kraken instrument whose financing the final wallet claim checks."""
+    stamp = {"timestamp": NOW, "session_id": SESSION, "sequence_id": 1}
+    symbol = Symbol(
+        public_id=str(uuid7()),
+        native_symbol="BTC-USD",
+        base="BTC",
+        quote="USD",
+        created_at=NOW,
+        **stamp,
+    )
+    async with repository.session() as session:
+        session.add_all(
+            (symbol, Instrument(symbol_public_id=symbol.public_id, exchange="kraken", **stamp))
+        )
+        await session.commit()
+
+
 async def _queue_before_reopen(repository: SQLAlchemyRepository, terms: WalletOrderTerms) -> None:
     """Admit and publish the candidate while the preceding guard is still released."""
     guards = OrderResolutionStore(repository)
@@ -255,6 +276,7 @@ async def test_reopened_guard_blocks_a_queued_increase_at_the_final_claim(
     Then: the fresh guard check prevents the send and records no claim.
     """
     terms = WalletOrderTerms("BTC-USD", side, "market", Decimal(1), None, leverage)
+    await _seed_instrument(repository)
     await seed_loss_anchor(repository, WALLET, account_id="account")
     await _queue_before_reopen(repository, terms)
     monkeypatch.setattr(
@@ -288,6 +310,7 @@ async def test_reopened_guard_allows_only_the_freshly_covered_wire_exit(
     Then: a fresh 1.29 BTC is insufficient and 1.3 BTC covers the exact wire sale.
     """
     terms = WalletOrderTerms("BTC-USD", "sell", "market", Decimal(1), None, None)
+    await _seed_instrument(repository)
     await seed_loss_anchor(repository, WALLET, account_id="account")
     await _queue_before_reopen(repository, terms)
     await require_dispatch_guard(repository, key(), "BTC-USD", "sell", 1.0)

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from collections.abc import ItemsView
 from collections.abc import Iterator
 from collections.abc import KeysView
+from collections.abc import Sequence
 from collections.abc import ValuesView
 from dataclasses import replace
 from datetime import UTC
@@ -28,6 +29,7 @@ from unittest.mock import patch
 
 import pytest
 import zmq
+import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
@@ -36,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.launcher import _TOTAL_RESET_UPTIME_S
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.core.process_exit import UpstreamUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -66,6 +69,7 @@ from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
+from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers.base import _CANDLE_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
@@ -123,11 +127,6 @@ def _isolate_egress_state() -> Iterator[None]:
     reset_egress_pool()
     yield
     reset_egress_pool()
-
-
-def zmq_socket_stub(**kwargs: Any) -> SimpleNamespace:
-    """Create a stub ZMQ socket for testing."""
-    return SimpleNamespace(setsockopt=lambda o, v: None, **kwargs)
 
 
 class DummyClient(SimpleNamespace):
@@ -740,6 +739,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
         "symbol_count": 1,
         "running": False,
         "candle_rows_lost": 0,
+        "tick_writer": pub._tick_writer_snapshot(),
     }
 
 
@@ -854,7 +854,7 @@ async def test_start_warns_on_symbol_limit(monkeypatch: pytest.MonkeyPatch) -> N
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -929,7 +929,7 @@ def _mock_start_runtime(pub: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -2940,17 +2940,71 @@ async def test_stop_disconnects_and_closes() -> None:
         disconnect=disconnect,
         stop_health_loop=stop_health_loop,
     )
-    pub.publisher = zmq_socket_stub(close=Mock())
-    pub.subscriber = zmq_socket_stub(close=Mock())
-    term = Mock()
-    pub.context = SimpleNamespace(term=term)
+    context = zmq.asyncio.Context()
+    publisher = context.socket(zmq.PUB)
+    subscriber = context.socket(zmq.SUB)
+    pub.context = context
+    pub.publisher = ValidatedPublisher(publisher)
+    pub.subscriber = ValidatedSubscriber(subscriber)
     await pub.stop()
     stop_health_loop.assert_awaited_once()
     disconnect.assert_awaited_once()
     assert pub._exchange_client is None
-    assert pub.publisher.close.called
-    assert pub.subscriber.close.called
-    assert term.called
+    assert (publisher.closed, subscriber.closed, context.closed) == (True, True, True)
+    assert (pub.publisher, pub.subscriber, pub.context) == (None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [
+        (ConnectionError("venue is down"), UpstreamUnavailableError),
+        (asyncio.CancelledError(), asyncio.CancelledError),
+    ],
+)
+async def test_failed_start_releases_every_context(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException, raised: type[BaseException]
+) -> None:
+    """A restart loop leaves no open ZMQ context behind.
+
+    Given: An exchange connection that fails or is cancelled on every attempt.
+    When: The publisher is started three times and never stopped.
+    Then: Each error is raised, and every context and socket is closed.
+    """
+    contexts: list[zmq.asyncio.Context] = []
+    sockets: list[zmq.asyncio.Socket] = []
+    real_context = zmq.asyncio.Context
+    real_wrappers = (base_module.ValidatedPublisher, base_module.ValidatedSubscriber)
+
+    def tracked_context() -> zmq.asyncio.Context:
+        contexts.append(real_context())
+        return contexts[-1]
+
+    def tracked_publisher(socket: zmq.asyncio.Socket) -> ValidatedPublisher:
+        sockets.append(socket)
+        return real_wrappers[0](socket)
+
+    def tracked_subscriber(socket: zmq.asyncio.Socket) -> ValidatedSubscriber:
+        sockets.append(socket)
+        return real_wrappers[1](socket)
+
+    for _ in range(3):
+        pub: Any = DummyPublisher(symbols=["BTC-USD"])
+        _mock_start_runtime(pub, monkeypatch)
+        monkeypatch.setattr(base_module.zmq.asyncio, "Context", tracked_context)
+        monkeypatch.setattr(base_module, "ValidatedPublisher", tracked_publisher)
+        monkeypatch.setattr(base_module, "ValidatedSubscriber", tracked_subscriber)
+        client: Any = DummyClient()
+        client.connect = AsyncMock(side_effect=failure)
+        pub._create_exchange_client = lambda client=client: client
+        with pytest.raises(raised):
+            await pub.start()
+        assert pub.running is False
+        assert (pub.publisher, pub.msg_publisher, pub.subscriber) == (None, None, None)
+        assert pub.context is None
+
+    assert [context.closed for context in contexts] == [True] * 3
+    assert [socket.closed for socket in sockets] == [True] * 6
 
 
 @pytest.mark.asyncio
@@ -2984,7 +3038,7 @@ async def test_start_handles_cancelled_tasks(monkeypatch: pytest.MonkeyPatch) ->
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -3626,7 +3680,7 @@ async def test_start_skips_trade_loop_when_unsupported(monkeypatch: pytest.Monke
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -4407,7 +4461,7 @@ class TestFeedPublisherCoverage:
 
         Given: A running publisher with LVC,
         When: stop is called,
-        Then: Sockets closed and context terminated.
+        Then: The context is destroyed with its sockets.
         """
         mock_settings = MagicMock()
         mock_settings.zmq_broker_xsub = "tcp://127.0.0.1:7500"
@@ -4426,8 +4480,8 @@ class TestFeedPublisherCoverage:
         publisher.running = True
         await publisher.stop()
         assert publisher.running is False
-        mock_pub_socket.close.assert_called_once()
-        mock_context.term.assert_called_once()
+        mock_context.destroy.assert_called_once_with(linger=0)
+        assert publisher.publisher is None
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -7185,7 +7239,9 @@ async def test_tick_writer_queue_drop_oldest_balances_task_done() -> None:
     for i in range(3):
         await queue.put(_dummy_tick_row(i))
     _tick_writer_drop_counters.clear()
-    _enqueue_or_drop_oldest_tick_write(queue, _dummy_tick_row(99), "test-label")
+    evicted = _enqueue_or_drop_oldest_tick_write(queue, _dummy_tick_row(99), "test-label")
+    assert evicted is not None
+    assert evicted["sequence_id"] == 0
     assert queue.qsize() == 3
     while not queue.empty():
         queue.get_nowait()
@@ -14409,3 +14465,99 @@ def test_full_protected_queue_refuses_an_unprotected_sequenced_repair(
     assert list(pub._pending_candle_repairs) == [first, second]
     assert sequenced not in pub._unprotected_candle_repairs
     assert sequenced not in pub._repair_drop_key_by_repair_key
+
+
+class _FailingItems:
+    """A publisher whose item handler fails on chosen stream items."""
+
+    def __init__(self, items: Sequence[object], failing: set[int]) -> None:
+        """Wire a stream of ``items`` whose handler fails at the ``failing`` positions."""
+        self.handled: list[object] = []
+        self.publisher = DummyPublisher(symbols=["BTC-USD"])
+        self.publisher.running = True
+        self.catchup = MagicMock()
+
+        async def stream() -> AsyncIterator[object]:
+            for item in items:
+                yield item
+
+        async def handle(item: object, *_args: object) -> bool:
+            if item in items:
+                self.handled.append(item)
+                if len(self.handled) - 1 in failing:
+                    raise RuntimeError("identity read failed")
+                return True
+            return False
+
+        publisher = cast(Any, self.publisher)
+        publisher._exchange_client = SimpleNamespace()
+        publisher._subscribe_candle_stream = lambda _symbols, _timeframe: stream()
+        publisher._handle_candle_stream_item = handle
+        publisher._request_candle_catchup = self.catchup
+
+    async def run(self) -> int:
+        """Run the candle loop to its end and return how many items it took."""
+        await self.publisher._candle_loop(["BTC-USD"], "1m")
+        return len(self.handled)
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_goes_on_after_one_failed_candle_or_mark() -> None:
+    """One failure costs that item and not the whole stream.
+
+    Given: Two candles and a completion mark, of which the first candle and the
+        mark fail.
+    When: The candle loop runs.
+    Then: It takes every item and asks for a refill twice, but only the candle
+        counts as a lost row.
+    """
+    minute = _candle_minute(10, 0)
+    run = _FailingItems(
+        [
+            _candle_update(begin=minute),
+            TradeCandleMark(through=minute, generation=1, produced_at=minute),
+            _candle_update(begin=_candle_minute(10, 1)),
+        ],
+        failing={0, 1},
+    )
+    assert await run.run() == 3
+    assert run.publisher._candle_rows_lost == 1
+    assert run.catchup.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_ends_after_five_failures_in_a_row() -> None:
+    """A lasting fault still ends the loop, so that it restarts after a pause.
+
+    Given: Twelve candles of which the fifth alone succeeds.
+    When: The candle loop runs.
+    Then: The success starts the count again, and the loop ends at the tenth candle.
+    """
+    candles = [_candle_update(begin=_candle_minute(10, minute)) for minute in range(12)]
+    run = _FailingItems(candles, failing=set(range(12)) - {4})
+    assert await run.run() == 10
+    assert run.publisher._candle_rows_lost == 9
+    assert run.publisher._candle_item_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_never_skips_a_failed_break() -> None:
+    """A break that could not be applied ends the stream at once.
+
+    Given: A stream break whose handling fails, followed by a candle.
+    When: The candle loop runs.
+    Then: The candle is not taken, and the break does not count as a lost row.
+    """
+    minute = _candle_minute(10, 0)
+    brk = TradeCandleBreak(
+        reason=TradeCandleBreakReason.RESET,
+        generation=2,
+        lost_bars=0,
+        lost_from=None,
+        lost_through=None,
+        builder_kept=False,
+        arm_after=None,
+    )
+    run = _FailingItems([brk, _candle_update(begin=minute)], failing={0})
+    assert await run.run() == 1
+    assert run.publisher._candle_rows_lost == 0

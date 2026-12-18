@@ -28,6 +28,8 @@ from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import marked_kraken_notional
 from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.spot_financing_admission import SpotFinancingContext
+from snapper.application.trade.spot_financing_admission import require_spot_financing_admission
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_order_risk import parse_live_risk_setting
@@ -93,10 +95,19 @@ class _ReservationClaims:
 
     counted: list[WalletReservation]
     unconfirmed: list[WalletReservation]
+    contradicted_ids: frozenset[str] = frozenset()
 
     def exits(self, evidence: WalletEvidence) -> list[WalletOrderTerms]:
         """Return full exit claims from held reservations and unreserved open orders."""
         return exit_claims(evidence, [*self.counted, *self.unconfirmed])
+
+    def financing_context(self, evidence: WalletEvidence) -> SpotFinancingContext:
+        """Build the shard financing-admission context from sibling reservations and venue state."""
+        return SpotFinancingContext(
+            [*self.counted, *self.unconfirmed],
+            evidence,
+            self.contradicted_ids,
+        )
 
 
 async def _reservation_claims(
@@ -107,7 +118,9 @@ async def _reservation_claims(
     counted = reservations | contradicted
     counted.pop(candidate, None)
     return _ReservationClaims(
-        list(counted.values()), [item for item in unconfirmed if item.client_id != candidate]
+        list(counted.values()),
+        [item for item in unconfirmed if item.client_id != candidate],
+        frozenset(contradicted),
     )
 
 
@@ -207,6 +220,9 @@ async def reserve_wallet_order(
     if episode is not None:
         intent["halt_episode_id"] = episode
     claims = await _reservation_claims(store, reservations, client_id)
+    await require_spot_financing_admission(
+        store, client_id, terms, claims.financing_context(evidence)
+    )
     if episode is not None or await _loss_stops_contested_exit(
         store, halt_order, snapshot, terms, claims
     ):
@@ -263,6 +279,9 @@ async def claim_wallet_send(
     episode = await require_fenced_live_halt_admission(store.session, halt_order)
     await require_live_loss_admission(store.session, halt_order, snapshot.account_id)
     claims = await _reservation_claims(store, reservations, client_id)
+    await require_spot_financing_admission(
+        store, client_id, terms, claims.financing_context(snapshot.evidence)
+    )
     stopped = episode is not None or await _loss_stops_contested_exit(
         store, halt_order, snapshot, terms, claims
     )

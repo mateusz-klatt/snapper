@@ -452,6 +452,8 @@ async def test_disabled_has_no_tracker_or_heartbeat_code(
         "market.kraken.BTC-USD.candles.1m",
         "market.kraken.AAPL.candles.1h",
         "market.kraken.AAPLX-USD.candles.1h",
+        "market.kraken.AAPLSPV-EUR.candles.1h",
+        "market.kraken.FSPV-EUR.candles.1h",
     ],
 )
 def test_subscription_without_reliable_closed_candles_is_excluded(
@@ -459,16 +461,46 @@ def test_subscription_without_reliable_closed_candles_is_excluded(
 ) -> None:
     """Only higher-timeframe currency candles are expected on a continuous schedule.
 
-    Given: A native minute topic or a tokenized equity identified by the Kraken catalog or alias.
+    Given: A native minute topic or a tokenized equity identified by the Kraken catalog or WS alias.
     When: The tracker evaluates an elapsed weekend with no receipts.
     Then: The subscription cannot create a missing-candle alert.
     """
     mapper = SymbolMapperService.get_instance()
-    monkeypatch.setitem(mapper.native_to_kraken_ws, "AAPL", "opaqueSPV/USD")
+    monkeypatch.setitem(mapper.native_to_kraken_ws, "AAPL", "OPAQUE/USD")
     monkeypatch.setitem(mapper.native_to_kraken_ws, "AAPLX-USD", "AAPLx/USD")
+    monkeypatch.setitem(mapper.native_to_kraken_ws, "AAPLSPV-EUR", "AAPLSPV/EUR")
+    monkeypatch.setitem(mapper.native_to_kraken_ws, "FSPV-EUR", "FSPV/EUR")
+    assert "AAPLX-USD" not in mapper.kraken_asset_classes
+    assert "AAPLSPV-EUR" not in mapper.kraken_asset_classes
+    assert "FSPV-EUR" not in mapper.kraken_asset_classes
     tracker = MissingCandleTracker([topic], START)
     assert not tracker
     assert tracker.overdue(START + 48 * HOUR) is None
+
+
+@pytest.mark.parametrize(
+    ("instrument", "ws_alias"),
+    [
+        ("SPV-EUR", "SPV/EUR"),
+        ("ZRX-USD", "ZRX/USD"),
+    ],
+)
+def test_bare_spv_and_uppercase_x_crypto_subscriptions_remain_tracked(
+    instrument: str, ws_alias: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standard crypto tickers named SPV or ending in uppercase X stay eligible for alerts.
+
+    Given: A WebSocket-only Kraken currency pair whose base is bare SPV or ends in uppercase X.
+    When: The first full higher-timeframe window passes its grace deadline without a candle.
+    Then: The tracker reports that window as overdue rather than excluding it as tokenized.
+    """
+    mapper = SymbolMapperService.get_instance()
+    monkeypatch.setitem(mapper.native_to_kraken_ws, instrument, ws_alias)
+    assert instrument not in mapper.kraken_asset_classes
+    topic = f"market.kraken.{instrument}.candles.1h"
+    tracker = MissingCandleTracker([topic], START)
+    assert tracker
+    assert tracker.overdue(START + HOUR + 20 * MINUTE) == MissingCandle(topic, START + HOUR)
 
 
 @pytest.mark.parametrize(

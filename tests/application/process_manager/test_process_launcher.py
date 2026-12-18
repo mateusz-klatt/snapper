@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import time
 from collections.abc import AsyncIterator
@@ -11586,6 +11587,511 @@ class TestMonitorTickSamplesAndEmits:
         await factory._monitor_native_processes()
         sample_mock.assert_called()
         emit_mock.assert_awaited()
+
+
+class TestCoordinatorSelfMetrics:
+    """In-process API and strategy coordinators self-sample container RSS/CPU."""
+
+    @pytest.mark.parametrize(
+        ("profile", "expected_name"),
+        [
+            (ProcessAutostartProfileEnum.API, "api"),
+            (ProcessAutostartProfileEnum.STRATEGY, "strategies"),
+        ],
+    )
+    def test_inprocess_profiles_sample_self_pid_and_reuse_handle(
+        self,
+        profile: ProcessAutostartProfileEnum,
+        expected_name: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """API and STRATEGY coordinators sample os.getpid() and reuse the handle.
+
+        Given: A launcher configured with the API or STRATEGY autostart profile
+            and a patched psutil.Process for the current PID.
+        When: _sample_coordinator_metrics runs twice.
+        Then: psutil.Process(os.getpid()) is constructed once, cached, and reused
+            so subsequent reads compute real inter-tick CPU deltas.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = profile
+        factory = ProcessLauncherService(settings)
+        own_pid = os.getpid()
+        handle = MagicMock()
+        handle.pid = own_pid
+        handle.cpu_percent.side_effect = [0.0, 14.5]
+        handle.memory_info.side_effect = [
+            SimpleNamespace(rss=100_000_000),
+            SimpleNamespace(rss=104_000_000),
+        ]
+        process_factory = MagicMock(return_value=handle)
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        assert factory._coordinator_host_process_name() == expected_name
+        factory._sample_coordinator_metrics()
+        assert factory._coordinator_metrics == (100_000_000, 0.0)
+        assert factory._coordinator_psutil_handle is handle
+        assert factory._coordinator_metrics_sampled is True
+
+        factory._sample_coordinator_metrics()
+        assert factory._coordinator_metrics == (104_000_000, 14.5)
+        process_factory.assert_called_once_with(own_pid)
+        assert handle.cpu_percent.call_count == 2
+
+    def test_pid_change_recreates_coordinator_handle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A mismatched cached PID replaces the coordinator psutil handle.
+
+        Given: An API launcher holding a stale coordinator psutil handle whose
+            PID differs from os.getpid().
+        When: _sample_coordinator_metrics runs.
+        Then: A fresh psutil.Process(os.getpid()) handle is created and sampled.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        factory = ProcessLauncherService(settings)
+        own_pid = os.getpid()
+        stale_handle = MagicMock()
+        stale_handle.pid = own_pid + 1
+        factory._coordinator_psutil_handle = cast("psutil.Process", stale_handle)
+        fresh_handle = MagicMock()
+        fresh_handle.pid = own_pid
+        fresh_handle.cpu_percent.return_value = 3.5
+        fresh_handle.memory_info.return_value = SimpleNamespace(rss=65_536)
+        process_factory = MagicMock(return_value=fresh_handle)
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        factory._sample_coordinator_metrics()
+
+        process_factory.assert_called_once_with(own_pid)
+        assert factory._coordinator_psutil_handle is fresh_handle
+        assert factory._coordinator_metrics == (65_536, 3.5)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_cls",
+        [psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess],
+    )
+    async def test_psutil_error_records_none_and_does_not_resample_in_summary(
+        self,
+        error_cls: type[Exception],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A psutil failure records (None, None) and prunes the handle cleanly.
+
+        Given: An API launcher whose self psutil handle raises NoSuchProcess,
+            AccessDenied, or ZombieProcess.
+        When: _sample_coordinator_metrics runs followed by
+            build_process_summary_items.
+        Then: The coordinator metrics fall back to (None, None), the handle is
+            pruned, and summary assembly surfaces None without resampling.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        factory = ProcessLauncherService(settings)
+        factory.get_process_configs = AsyncMock(return_value=[])
+        own_pid = os.getpid()
+        handle = MagicMock()
+        handle.pid = own_pid
+        handle.cpu_percent.side_effect = error_cls(own_pid)
+        process_factory = MagicMock(return_value=handle)
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        factory._sample_coordinator_metrics()
+
+        assert factory._coordinator_metrics == (None, None)
+        assert factory._coordinator_psutil_handle is None
+        assert factory._coordinator_metrics_sampled is True
+        items = await factory.build_process_summary_items()
+        assert len(items) == 1
+        assert items[0].name == "api"
+        assert items[0].rss_bytes is None
+        assert items[0].cpu_percent is None
+        process_factory.assert_called_once_with(own_pid)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            ProcessAutostartProfileEnum.ALL,
+            ProcessAutostartProfileEnum.FEED,
+            ProcessAutostartProfileEnum.DELEGATE,
+            None,
+            MagicMock(),
+        ],
+    )
+    async def test_non_inprocess_profiles_skip_coordinator_self_sampling(
+        self,
+        profile: object,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Profiles outside API and STRATEGY emit no synthetic coordinator row.
+
+        Given: A launcher with ALL, FEED, DELEGATE, None, or mock autostart profile.
+        When: _sample_coordinator_metrics and build_process_summary_items run.
+        Then: psutil.Process is never constructed and no coordinator host row
+            is appended.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = profile
+        factory = ProcessLauncherService(settings)
+        factory.get_process_configs = AsyncMock(return_value=[])
+        process_factory = MagicMock()
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        factory._sample_coordinator_metrics()
+        items = await factory.build_process_summary_items()
+
+        assert items == []
+        process_factory.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("profile", "host_name"),
+        [
+            (ProcessAutostartProfileEnum.API, "api"),
+            (ProcessAutostartProfileEnum.STRATEGY, "strategies"),
+        ],
+    )
+    async def test_build_summary_keeps_thread_workloads_none_and_exposes_host_row(
+        self,
+        profile: ProcessAutostartProfileEnum,
+        host_name: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Thread-mode workloads remain unsampled while the host row reports RSS/CPU.
+
+        Given: An API or STRATEGY launcher tracking one thread-mode workload and
+            one runtime instance config without native subprocess children.
+        When: build_process_summary_items runs twice without an explicit prior
+            sample.
+        Then: The workload rows keep (None, None), the synthetic host row carries
+            the self-sampled RSS/CPU with owned=True and running=True, and the
+            second summary call reuses the cached sample without resampling.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = profile
+        factory = ProcessLauncherService(settings)
+        workload = ProcessConfigModel(
+            name="heartbeat_consult_paper",
+            enabled=True,
+            mode="thread",
+            class_path="x.Y",
+            method="start",
+            parameters={},
+            note=None,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.STRATEGY,
+            tags=(),
+            parameters_schema=None,
+        )
+        instance_cfg = ProcessConfigModel(
+            name="executor_paper_w000000000001",
+            enabled=True,
+            mode="thread",
+            class_path="x.Z",
+            method="start",
+            parameters={"wallet_public_id": "wal-1"},
+            note=None,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=(),
+            parameters_schema=None,
+        )
+        factory.get_process_configs = AsyncMock(return_value=[workload])
+        factory.instance_configs[instance_cfg.name] = instance_cfg
+        factory.started_processes[workload.name] = cast(RegisterableProcess, SimpleNamespace())
+        handle = MagicMock()
+        handle.pid = os.getpid()
+        handle.cpu_percent.return_value = 6.25
+        handle.memory_info.return_value = SimpleNamespace(rss=128_000_000)
+        process_factory = MagicMock(return_value=handle)
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        first = await factory.build_process_summary_items()
+        second = await factory.build_process_summary_items()
+
+        by_name = {item.name: item for item in first}
+        assert by_name[workload.name].rss_bytes is None
+        assert by_name[workload.name].cpu_percent is None
+        assert by_name[instance_cfg.name].rss_bytes is None
+        assert by_name[instance_cfg.name].cpu_percent is None
+        host = by_name[host_name]
+        assert host.running is True
+        assert host.enabled is True
+        assert host.owned is True
+        assert host.role == ProcessRoleEnum.CORE.value
+        assert host.lifecycle == ProcessLifecycleEnum.LONG_RUNNING.value
+        assert host.active_public_id is None
+        assert host.rss_bytes == 128_000_000
+        assert host.cpu_percent == pytest.approx(6.25)
+        assert {item.name: (item.rss_bytes, item.cpu_percent) for item in second}[host_name] == (
+            128_000_000,
+            6.25,
+        )
+        handle.cpu_percent.assert_called_once_with(interval=None)
+
+    @pytest.mark.asyncio
+    async def test_build_summary_skips_host_row_when_name_already_present(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An existing config matching the coordinator host name is not duplicated.
+
+        Given: An API launcher whose persisted configs already contain a row
+            named 'api'.
+        When: build_process_summary_items runs.
+        Then: Only one 'api' row is emitted and psutil.Process is not called.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        factory = ProcessLauncherService(settings)
+        existing = ProcessConfigModel(
+            name="api",
+            enabled=True,
+            mode="thread",
+            class_path="x.Y",
+            method="start",
+            parameters={},
+            note=None,
+            lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+            role=ProcessRoleEnum.CORE,
+            tags=(),
+            parameters_schema=None,
+        )
+        factory.get_process_configs = AsyncMock(return_value=[existing])
+        process_factory = MagicMock()
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        items = await factory.build_process_summary_items()
+
+        assert [item.name for item in items] == ["api"]
+        process_factory.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_emit_summary_snapshot_samples_strategy_coordinator_before_publishing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """emit_summary_snapshot refreshes strategy coordinator metrics before publish.
+
+        Given: A STRATEGY launcher with an attached message publisher, mirroring
+            the periodic strategies-engine summary loop.
+        When: emit_summary_snapshot runs twice.
+        Then: Each snapshot samples the coordinator handle before emitting and
+            publishes the updated 'strategies' RSS and CPU% values.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.STRATEGY
+        settings.coordinator_instance_id = 2
+        settings.coordinator_label = "Strategies"
+        factory = ProcessLauncherService(settings)
+        factory.get_process_configs = AsyncMock(return_value=[])
+        sent: list[tuple[str, Any]] = []
+        publisher = MagicMock()
+        publisher.tracker = SimpleNamespace(session_id="s-2", next_sequence=lambda _topic: 1)
+
+        async def _record(topic: str, payload: Any) -> None:
+            sent.append((topic, payload))
+
+        publisher.send = _record
+        factory.set_msg_publisher(publisher)
+        handle = MagicMock()
+        handle.pid = os.getpid()
+        handle.cpu_percent.side_effect = [0.0, 2.5]
+        handle.memory_info.side_effect = [
+            SimpleNamespace(rss=150_000_000),
+            SimpleNamespace(rss=152_000_000),
+        ]
+        monkeypatch.setattr(launcher_module.psutil, "Process", MagicMock(return_value=handle))
+
+        await factory.emit_summary_snapshot()
+        await factory.emit_summary_snapshot()
+
+        assert len(sent) == 2
+        assert sent[0][0] == "processes.events.summary.coord-2"
+        first_row = {item.name: item for item in sent[0][1].processes}["strategies"]
+        second_row = {item.name: item for item in sent[1][1].processes}["strategies"]
+        assert (first_row.rss_bytes, first_row.cpu_percent) == (150_000_000, 0.0)
+        assert (second_row.rss_bytes, second_row.cpu_percent) == (152_000_000, 2.5)
+
+    def test_sample_process_metrics_samples_native_child_and_api_coordinator(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """_sample_process_metrics samples both native children and the API host.
+
+        Given: An API launcher with one native ProcessInstanceInfo child.
+        When: _sample_process_metrics runs.
+        Then: Both the child PID and os.getpid() are sampled independently.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        factory = ProcessLauncherService(settings)
+        proc_info = _make_proc_info("backtest_runner", 0)
+        factory.started_processes["backtest_runner"] = proc_info
+        own_pid = os.getpid()
+        child_handle = MagicMock()
+        child_handle.pid = proc_info.pid
+        child_handle.cpu_percent.return_value = 40.0
+        child_handle.memory_info.return_value = SimpleNamespace(rss=64_000_000)
+        host_handle = MagicMock()
+        host_handle.pid = own_pid
+        host_handle.cpu_percent.return_value = 4.0
+        host_handle.memory_info.return_value = SimpleNamespace(rss=200_000_000)
+
+        def _make_handle(pid: int) -> MagicMock:
+            return child_handle if pid == proc_info.pid else host_handle
+
+        monkeypatch.setattr(launcher_module.psutil, "Process", _make_handle)
+
+        factory._sample_process_metrics()
+
+        assert factory._process_metrics["backtest_runner"] == (64_000_000, 40.0)
+        assert factory._coordinator_metrics == (200_000_000, 4.0)
+
+
+class TestCoordinatorMetricsMonitoring:
+    """Periodic self-metrics monitoring lifecycle for API and STRATEGY coordinators."""
+
+    @pytest.mark.asyncio
+    async def test_start_monitoring_primes_strategy_without_spawning_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """STRATEGY profile primes self-metrics without spawning a duplicate loop.
+
+        Given: A STRATEGY launcher whose summary loop is owned by
+            strategies-engine.
+        When: _start_coordinator_metrics_monitoring runs.
+        Then: Self-metrics are primed immediately and no '_coordinator_monitor'
+            task is created.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.STRATEGY
+        factory = ProcessLauncherService(settings)
+        handle = MagicMock()
+        handle.pid = os.getpid()
+        handle.cpu_percent.return_value = 0.0
+        handle.memory_info.return_value = SimpleNamespace(rss=90_000_000)
+        monkeypatch.setattr(launcher_module.psutil, "Process", MagicMock(return_value=handle))
+
+        factory._start_coordinator_metrics_monitoring()
+
+        assert factory._coordinator_metrics == (90_000_000, 0.0)
+        assert "_coordinator_monitor" not in factory.process_tasks
+
+    def test_start_monitoring_noops_for_non_inprocess_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Non-in-process profiles skip coordinator monitor startup.
+
+        Given: A FEED launcher.
+        When: _start_coordinator_metrics_monitoring runs.
+        Then: psutil.Process is untouched and no monitor task is registered.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.FEED
+        factory = ProcessLauncherService(settings)
+        process_factory = MagicMock()
+        monkeypatch.setattr(launcher_module.psutil, "Process", process_factory)
+
+        factory._start_coordinator_metrics_monitoring()
+
+        process_factory.assert_not_called()
+        assert "_coordinator_monitor" not in factory.process_tasks
+
+    @pytest.mark.asyncio
+    async def test_start_all_arms_idempotent_api_monitor_and_stop_cleans_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """start_all_processes arms the API coordinator monitor and stop cleans it.
+
+        Given: An API launcher with no configured processes to autostart.
+        When: start_all_processes runs, _start_coordinator_metrics_monitoring is
+            called again, and stop_all_processes tears down the launcher.
+        Then: A single '_coordinator_monitor' task is created and reused, then
+            cancelled and coordinator self-metrics state is reset on stop.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        factory = ProcessLauncherService(settings)
+        factory.get_process_configs = AsyncMock(return_value=[])
+        handle = MagicMock()
+        handle.pid = os.getpid()
+        handle.cpu_percent.return_value = 0.0
+        handle.memory_info.return_value = SimpleNamespace(rss=180_000_000)
+        monkeypatch.setattr(launcher_module.psutil, "Process", MagicMock(return_value=handle))
+
+        await factory.start_all_processes()
+        try:
+            task = factory.process_tasks.get("_coordinator_monitor")
+            assert task is not None
+            assert not task.done()
+            assert factory._coordinator_metrics == (180_000_000, 0.0)
+            factory._start_coordinator_metrics_monitoring()
+            assert factory.process_tasks.get("_coordinator_monitor") is task
+        finally:
+            await factory.stop_all_processes()
+
+        assert "_coordinator_monitor" not in factory.process_tasks
+        assert factory._coordinator_psutil_handle is None
+        assert factory._coordinator_metrics == (None, None)
+        assert factory._coordinator_metrics_sampled is False
+
+    @pytest.mark.asyncio
+    async def test_monitor_loop_samples_skips_under_native_monitor_recovers_and_cancels(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The API monitor loop yields to _native_monitor, recovers, and cleans up.
+
+        Given: An API launcher running _monitor_coordinator_metrics with a
+            controlled asyncio.sleep schedule.
+        When: Tick 1 runs normally, tick 2 sees a live _native_monitor, tick 3
+            raises a transient emit error, and tick 4 is cancelled.
+        Then: Tick 1 samples and emits, tick 2 skips to avoid double-sampling,
+            tick 3 logs and backs off for 10s, and cancellation pops
+            '_coordinator_monitor'.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        factory = ProcessLauncherService(settings)
+        fake_native = asyncio.create_task(asyncio.sleep(60))
+        sleep_calls: list[float] = []
+        tick = {"n": 0}
+
+        async def _fake_sleep(delay: float) -> None:
+            sleep_calls.append(delay)
+            if delay == 10:
+                return
+            tick["n"] += 1
+            if tick["n"] == 2:
+                factory.process_tasks["_native_monitor"] = fake_native
+            elif tick["n"] == 3:
+                factory.process_tasks.pop("_native_monitor", None)
+            elif tick["n"] >= 4:
+                raise asyncio.CancelledError
+
+        sample_mock = MagicMock()
+        emit_calls = {"n": 0}
+
+        async def _fake_emit() -> None:
+            emit_calls["n"] += 1
+            if emit_calls["n"] == 2:
+                raise RuntimeError("transient emit failure")
+
+        monkeypatch.setattr(launcher_module.asyncio, "sleep", _fake_sleep)
+        monkeypatch.setattr(factory, "_sample_coordinator_metrics", sample_mock)
+        monkeypatch.setattr(factory, "_emit_summary_snapshot", _fake_emit)
+        factory.process_tasks["_coordinator_monitor"] = cast(asyncio.Task[object], MagicMock())
+
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await factory._monitor_coordinator_metrics()
+        finally:
+            fake_native.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await fake_native
+
+        assert sample_mock.call_count == 2
+        assert emit_calls["n"] == 2
+        assert 10 in sleep_calls
+        assert "_coordinator_monitor" not in factory.process_tasks
 
 
 class TestRestartLockFor:

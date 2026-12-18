@@ -1131,12 +1131,12 @@ async def test_catchup_prioritizes_cached_exact_inputs_and_bounds_broad_subscrip
         ]
         assert publisher._catchup_strategy_priority(ordinary[:2], static) == ordinary[:1]
         fixture.client.get_closed_1m_candles.reset_mock()
-        for _ in range(6):
+        for _ in range(9):
             await worker.run_pass()
     regular = fixture.client.get_closed_1m_candles.await_args_list
     visited = [call.args[0] for call in regular]
     assert set(static).issubset(visited)
-    assert visited[::3] == ordinary[5:11]
+    assert visited[::3] == [*ordinary[5:], *ordinary[5:7]]
     assert (regular[0].args[2] - regular[0].args[1]).total_seconds() == 120 * 60
 
 
@@ -1906,7 +1906,7 @@ async def test_a_snapshot_reservation_is_returned_again_within_the_bound(
 
 @pytest.mark.asyncio
 async def test_an_expired_snapshot_is_read_again(monotonic_clock: _MonotonicClock) -> None:
-    """No answer is used more than two monotonic seconds after its read began.
+    """No answer is used more than two monotonic seconds after its read returned.
 
     Given: A window snapshot and a key whose write was since acknowledged.
     When: The key is resolved again two and a half seconds later.
@@ -1922,28 +1922,60 @@ async def test_an_expired_snapshot_is_read_again(monotonic_clock: _MonotonicCloc
 
 
 @pytest.mark.asyncio
-async def test_a_read_that_outlasts_the_bound_installs_nothing(
+async def test_a_slow_read_answers_every_key_that_waited_for_it(
     monotonic_clock: _MonotonicClock,
 ) -> None:
-    """A window read that itself takes longer than the lifetime is never trusted.
+    """A read slower than the lifetime is used, so the next key does not repeat it.
 
     Given: A window read that takes three monotonic seconds.
-    When: A key of that window is resolved.
-    Then: No snapshot is installed and the key takes the per-key lookup.
+    When: Two keys of that window are resolved one after the other.
+    Then: The one read answers both, no per-key lookup runs, and an absent key
+        gets the deterministic ID that every other writer would give it.
+    """
+    publisher, repository = _snapshot_publisher({OTHER_INSTRUMENT_ID: "stored-id"})
+
+    async def _slow_read(*_args: object) -> dict[str, str]:
+        """Return the stored window after advancing the clock past the bound."""
+        monotonic_clock.now += 3.0
+        return {OTHER_INSTRUMENT_ID: "stored-id"}
+
+    repository.get_canonical_candle_public_ids.side_effect = _slow_read
+    reserved = await _resolve_test_identity(publisher)
+    assert await _resolve_other_identity(publisher) == "stored-id"
+    assert reserved == deterministic_candle_public_id(INSTRUMENT_ID, "1m", START)
+    repository.get_canonical_candle_public_ids.assert_awaited_once()
+    repository.get_canonical_candle_public_id.assert_not_awaited()
+    assert publisher._identity_last_read_ms == 3000.0
+    assert publisher._identity_counters == {
+        "snapshot_answers": 2,
+        "snapshot_reads": 1,
+        "snapshot_reads_slow": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_slow_failed_read_is_not_repeated_by_the_next_key(
+    monotonic_clock: _MonotonicClock,
+) -> None:
+    """The pause after a failed read counts from the failure, not from the read's start.
+
+    Given: A window read that fails after three monotonic seconds.
+    When: Two keys of that window are resolved one after the other.
+    Then: The read runs once and both keys take the per-key lookup.
     """
     publisher, repository = _snapshot_publisher()
 
-    async def _slow_read(*_args: object) -> dict[str, str]:
-        """Return an empty window after advancing the clock past the bound."""
+    async def _failing_read(*_args: object) -> dict[str, str]:
+        """Fail after advancing the clock past the bound."""
         monotonic_clock.now += 3.0
-        return {}
+        raise TimeoutError
 
-    repository.get_canonical_candle_public_ids.side_effect = _slow_read
+    repository.get_canonical_candle_public_ids.side_effect = _failing_read
     await _resolve_test_identity(publisher)
-    assert publisher._identity_snapshots == {}
-    repository.get_canonical_candle_public_id.assert_awaited_once_with(INSTRUMENT_ID, "1m", START)
-    assert publisher._identity_counters["per_key_lookups.read_expired"] == 1
-    assert publisher._identity_counters["snapshot_reads_expired"] == 1
+    await _resolve_other_identity(publisher)
+    repository.get_canonical_candle_public_ids.assert_awaited_once()
+    assert repository.get_canonical_candle_public_id.await_count == 2
+    assert publisher._identity_counters["per_key_lookups.read_failed"] == 2
 
 
 @pytest.mark.asyncio
@@ -2731,7 +2763,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
         pass and each attempt.
     """
     fixture = _Fixture()
-    fixture.symbols = ["XRP-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
+    fixture.symbols = ["TRX-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         if symbol == "DOT-USD":
@@ -2751,7 +2783,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     ):
         await worker.run_sweep()
     requested = [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list]
-    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "XRP-USD"]
+    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "TRX-USD"]
     end = NOW.replace(second=0)
     assert {call.args[1:] for call in fixture.client.get_closed_1m_candles.await_args_list} == {
         (end - timedelta(minutes=120), end)
@@ -2759,7 +2791,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     assert [call.args[0] for call in fixture.committed.await_args_list] == [
         "ADA-USD",
         "SOL-USD",
-        "XRP-USD",
+        "TRX-USD",
     ]
     assert [call.args[0] for call in sleep.await_args_list if call.args[0]] == [0.001] * 5
 
@@ -5858,6 +5890,32 @@ async def test_eth_eur_heals_over_five_hour_gap_without_running_strategy() -> No
     fixture.committed.assert_awaited_once_with(
         "ETH-EUR", horizon - timedelta(minutes=719), horizon, frozenset({stale_open})
     )
+
+
+@pytest.mark.asyncio
+async def test_valuation_pairs_are_served_within_five_passes_on_a_wildcard_roster() -> None:
+    """Pairs late in the alphabet do not wait for the roster sweep to heal.
+
+    Given: A 1,500-symbol wildcard roster with every default priority pair and no strategy.
+    When: Five default regular passes run.
+    Then: Each priority pair, the stablecoin pairs and XRP-USD included, is requested
+        once with the 719-minute lookback.
+    """
+    fixture = _Fixture()
+    pairs = CatchupPolicy.priority_symbols
+    assert {"USDC-EUR", "USDC-USD", "USDT-EUR", "USDT-USD", "XRP-USD"} <= set(pairs)
+    fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(pairs)
+    fixture.client.get_closed_1m_candles.return_value = []
+    worker = fixture.worker()
+    for _ in range(5):
+        await worker.run_pass()
+    horizon = NOW.replace(second=0)
+    served = [
+        call.args
+        for call in fixture.client.get_closed_1m_candles.call_args_list
+        if call.args[0] in pairs
+    ]
+    assert served == [(pair, horizon - timedelta(minutes=719), horizon) for pair in pairs]
 
 
 def test_eth_eur_receives_priority_reconnect_replay_dark_recovery_and_repair_protection() -> None:
