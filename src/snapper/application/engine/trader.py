@@ -5228,7 +5228,9 @@ class TraderCoordinator(RegisterableProcess):
         durable recovery. ``old_qty`` is sampled BEFORE
         :meth:`TradeService.apply_venue_event` and ``new_qty`` AFTER so
         that :meth:`_sync_position_cycle_on_fill` can classify the
-        transition via :meth:`TradeService._detect_cycle_transition`.
+        transition via :meth:`TradeService._detect_cycle_transition`. A fill
+        that supersedes a dust remainder first closes that remainder's cycle,
+        so the new financing opens its own.
 
         Args:
             fill: Execution fill data from ZMQ.
@@ -5238,6 +5240,9 @@ class TraderCoordinator(RegisterableProcess):
         shard_key = engine._shard_key
         old_qty = self.trade_service.get_position(shard_key).position_qty
         await self._resolve_live_fill_aliases(venue_event)
+        if self.trade_service.close_superseded_spot_dust(venue_event):
+            await self._sync_position_cycle_on_fill(engine, old_qty, 0.0, fill)
+            old_qty = 0.0
         self.trade_service.apply_venue_event(venue_event)
         await self._project_paired_execution_leg_fill(fill, venue_event)
         pos = self.trade_service.get_position(shard_key)
@@ -6890,6 +6895,7 @@ class TraderCoordinator(RegisterableProcess):
             created_at=cmd["created_at"],
             leverage=request.leverage,
             reduce_only=request.reduce_only,
+            post_only=request.post_only,
             wallet_public_id=request.wallet_public_id,
             operator_public_id=request.operator_public_id,
             user_public_id=request.user_public_id,

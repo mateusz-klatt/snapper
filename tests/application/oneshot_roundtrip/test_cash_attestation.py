@@ -142,6 +142,8 @@ async def test_attestation_is_exact_and_idempotent(
     revision = CredentialVersion(original[0], WALLET, EXCHANGE, "api_key_secret", rotated_at)
     client = MagicMock(spec=OneShotVenue)
     client.has_oneshot_open_orders = AsyncMock(return_value=False)
+    client.read_wallet_open_orders = AsyncMock(return_value=())
+    client.read_wallet_margin_sizes = AsyncMock(return_value={})
     await refresh_venue_evidence(repo, client, revision, rotated_at)
     assert (await advance_oneshot(repo, later)).envelope is not None
 

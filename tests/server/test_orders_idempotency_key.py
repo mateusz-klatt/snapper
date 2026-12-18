@@ -126,17 +126,22 @@ async def test_no_lookup_for_an_empty_page() -> None:
     repo.get_owned_idempotency_keys.assert_not_awaited()
 
 
-def test_orders_endpoint_returns_the_key_in_the_payload() -> None:
+@pytest.mark.parametrize("query", ["", "?order_terms=0", "?order_terms=1"])
+def test_orders_endpoint_returns_the_key_in_the_payload(query: str) -> None:
     """Serialise the key on GET /api/orders for the caller's own plan.
 
     Given: An authenticated admin whose repository reports a key for the
-        plan of the only order,
-    When: GET /api/orders is called,
-    Then: The payload row carries that ``idempotency_key``.
+        plan of the live order and a paper order requesting maker-only execution,
+    When: GET /api/orders is called with or without the explicit capability,
+    Then: The key is preserved but only opted-in clients get the new order fields.
     """
     app = create_app()
     repo = AsyncMock(spec=Repository)
-    repo.get_orders.return_value = [_order_row("o1", None)]
+    paper = _order_row("paper", None)
+    paper["mode"] = "paper"
+    paper["exchange"] = "paper"
+    paper["post_only"] = True
+    repo.get_orders.return_value = [_order_row("o1", None), paper]
     repo.get_owned_idempotency_keys.return_value = {"o1": "key-own"}
     app.dependency_overrides[validate_csrf_token] = lambda: None
     app.dependency_overrides[require_authentication] = lambda: AuthPrincipal(
@@ -144,9 +149,20 @@ def test_orders_endpoint_returns_the_key_in_the_payload() -> None:
     )
     app.dependency_overrides[get_repository_dependency] = lambda: repo
     try:
-        response = TestClient(app).get("/api/orders")
+        response = TestClient(app).get("/api/orders" + query)
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
-    assert response.json()["payload"][0]["idempotency_key"] == "key-own"
+    live, simulated = response.json()["payload"]
+    assert live["idempotency_key"] == "key-own"
+    assert simulated["idempotency_key"] is None
+    if query == "?order_terms=1":
+        assert live["post_only"] is False
+        assert live["inert_flags"] == []
+        assert simulated["post_only"] is True
+        assert simulated["inert_flags"] == ["post_only"]
+    else:
+        for item in (live, simulated):
+            assert "post_only" not in item
+            assert "inert_flags" not in item

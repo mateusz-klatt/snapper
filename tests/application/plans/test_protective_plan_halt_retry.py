@@ -309,14 +309,24 @@ def _build_service(repo: SQLAlchemyRepository) -> PlanExecutorService:
 
 
 class _ExitClock(datetime):
-    """Advance the dispatch and wallet clocks without moving market-data marks."""
+    """Advance the dispatch and wallet clocks without moving market-data marks.
+
+    ``held_at`` detaches the clock from real time, so a slow runner cannot let a
+    short backoff expire between two passes. Each reading still moves it by one
+    microsecond, which keeps successive row versions ordered.
+    """
 
     elapsed: ClassVar[timedelta] = timedelta()
+    held_at: ClassVar[datetime | None] = None
 
     @classmethod
     def now(cls, tz: tzinfo | None = None) -> Self:
         """Return the simulated wall time."""
-        return cls.fromisoformat((datetime.now(tz) + cls.elapsed).isoformat())
+        wall_time = datetime.now(tz)
+        if cls.held_at is not None:
+            cls.held_at += timedelta(microseconds=1)
+            wall_time = cls.held_at.astimezone(tz)
+        return cls.fromisoformat((wall_time + cls.elapsed).isoformat())
 
 
 @dataclass
@@ -540,9 +550,11 @@ async def test_fired_protective_exit_retries_after_restart_and_ttl(
                 [fired_exit.frame.client_order_id]
             )
             assert [event["event_type"] for event in events] == ["order_interlock_blocked"]
-            await fired_exit.recover_at_market_price()
-            first_backoff = fired_exit.service._halt_retry_state[fired_exit.plan_id]
-            await fired_exit.recover_at_market_price()
+            with monkeypatch.context() as held_clock:
+                held_clock.setattr(_ExitClock, "held_at", datetime.now(UTC))
+                await fired_exit.recover_at_market_price()
+                first_backoff = fired_exit.service._halt_retry_state[fired_exit.plan_id]
+                await fired_exit.recover_at_market_price()
             assert fired_exit.service._halt_retry_state[fired_exit.plan_id] is first_backoff
             assert first_backoff.attempts == 1
             assert len(await fired_exit.children()) == 1

@@ -18,6 +18,7 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Coroutine
 from collections.abc import Iterator
+from functools import partial
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -454,6 +455,7 @@ def test_main_logs_to_container_subprocess_logfile(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr("sys.argv", ["process_runner", "--config", "not-json"])
     assert process_runner.main() == 1
     assert captured["logfile"] == expected_logfile
+    assert captured["diagnose"] is False
 
 
 def _wrapped_startup_error(wrapper: Exception, cause: Exception) -> Exception:
@@ -596,6 +598,9 @@ def test_main_classifies_only_the_publishers_exchange_connect(
     publisher.pub_endpoint = "inproc://publisher"
     publisher._tracker = publisher_base.SequenceTracker()
     publisher._get_max_symbols_per_connection.return_value = 1
+    publisher._connect_broker_and_exchange = partial(
+        publisher_base.MarketDataPublisherService._connect_broker_and_exchange, publisher
+    )
     client = publisher._create_exchange_client.return_value
     client.connect = AsyncMock(side_effect=TimeoutError())
 

@@ -492,7 +492,7 @@ def setup_logging(
     logfile: str | None = None,
     *,
     console_to_stderr: bool = False,
-    diagnose: bool = True,
+    diagnose: bool = False,
 ) -> None:
     """Configure application-wide logging.
 
@@ -520,8 +520,9 @@ def setup_logging(
         console_to_stderr: Preserve stdout for a machine-readable command by
             routing its console logs to stderr. File logging is unchanged.
         diagnose: Whether exception traces may display variable values.
-            The egress sidecar passes false so a WireGuard private key in a
-            traceback local cannot reach the log. True leaves Loguru's own
+            Defaults to False so frame-local secrets (passwords, DB URLs,
+            exchange keys, OAuth secrets, WireGuard keys) cannot reach
+            application or subprocess logs. True leaves Loguru's own
             defaults, including ``LOGURU_DIAGNOSE``, in place.
     """
     _LOGGING_SETUP_COMPLETE[0] = False

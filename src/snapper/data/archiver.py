@@ -49,6 +49,7 @@ from sqlalchemy import Integer
 from sqlalchemy import String
 from sqlalchemy import cast
 from sqlalchemy import delete
+from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.types import TypeDecorator
@@ -78,6 +79,7 @@ from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import Telemetry
 from snapper.data.models import Tick
 from snapper.data.models import Trade
+from snapper.data.models import TradeCommand
 from snapper.data.models import UnderlyingAsset
 from snapper.data.models import User
 from snapper.data.models import UserLoginEvent
@@ -1086,13 +1088,17 @@ class EventArchiver:
         )
 
     def _purge_events(self, spec: EventTableSpec, row_ids: list[int]) -> int:
-        """Check loss references in the delete, even for an operator's manual purge.
+        """Protect live ownership signals and live loss references during purge.
 
-        A new anchor can only cite a fresh sample. The watch can only cite
-        the latest valid one or an anchor. Keep the latest identified account
-        too, so pruning old evidence cannot reactivate a moved account, and
-        every reference a funding entry was detected against.
+        Signals cited by live strategy trade commands prove strategy inventory
+        ownership across multi-week holds and must not be purged. For live
+        loss samples, a new anchor can only cite a fresh sample, the watch can
+        only cite the latest valid one or an anchor, the latest identified
+        account prevents reactivating a moved account, and every reference a
+        funding entry was detected against must survive.
         """
+        if spec.model is Signal:
+            return self._purge_unreferenced_signals(row_ids)
         if spec.model is not LiveLossSample:
             return self._repo.delete_rows_by_id(spec.model, row_ids)
         sample = LiveLossSample
@@ -1130,6 +1136,21 @@ class EventArchiver:
             count = 0
             for batch in batched(row_ids, 500, strict=False):
                 count += len(session.scalars(expired.where(sample.id.in_(batch))).all())
+            session.commit()
+        return count
+
+    def _purge_unreferenced_signals(self, row_ids: list[int]) -> int:
+        """Delete exported signals except those proving live strategy ownership."""
+        referenced = exists().where(
+            TradeCommand.mode == "live",
+            TradeCommand.source_surface == "strategy",
+            TradeCommand.signal_public_id == Signal.public_id,
+        )
+        purgeable = delete(Signal).where(~referenced).returning(Signal.id)
+        with self._repo.get_session() as session:
+            count = 0
+            for batch in batched(row_ids, 500, strict=False):
+                count += len(session.scalars(purgeable.where(Signal.id.in_(batch))).all())
             session.commit()
         return count
 

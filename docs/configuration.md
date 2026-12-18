@@ -980,7 +980,7 @@ injected persistence policy; its live writes then persist every row, and the
 worker covers the whole subscribed roster to match. Each pass visits at most
 three symbols, with a five-second attempt bound and a twenty-second pass bound.
 The typed `CatchupPolicy.priority_symbols` defaults to `XRP-EUR`, `EUR-USD`,
-`BTC-EUR`, `BTC-USD` and `ETH-USD`, restricted to the actual persisted
+`BTC-EUR`, `BTC-USD`, `ETH-USD` and `ETH-EUR`, restricted to the actual persisted
 subscription roster. The list is fixed in code and does not follow the wallet's
 holdings. The first pass visits the first three priority symbols immediately. Later passes
 reserve two rotating priority slots and one independent fair slot, reusing spare

@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -887,3 +888,160 @@ async def test_command_shard_lineage_maps_and_drops_ambiguity(tmp_path: Path) ->
     assert resolved == {"cid-ok": (tagged, _WALLET)}
     assert ambiguous == {"cid-dup", "cid-wallet", "cid-empty"}
     assert await repo.get_command_shard_keys_by_client_order_ids([]) == ({}, set())
+
+
+async def _seed_position_fixture(
+    repo: SQLAlchemyRepository,
+    now: datetime,
+    *,
+    pair: tuple[str, str, str],
+    exchange: str,
+    source_exchange: str | None = None,
+) -> tuple[str, str]:
+    """Create a symbol and active instrument for position mark scaling tests."""
+    native_symbol, base, quote = pair
+    async with repo.session() as s:
+        symbol = Symbol(
+            native_symbol=native_symbol,
+            base=base,
+            quote=quote,
+            asset_type="crypto",
+            created_at=now,
+            timestamp=now,
+            session_id="s1",
+            sequence_id=1,
+        )
+        s.add(symbol)
+        await s.commit()
+        await s.refresh(symbol)
+    _, instrument_public_id = await repo.ensure_instrument(
+        symbol_public_id=symbol.public_id,
+        exchange=exchange,
+        session_id="s1",
+        sequence_id=2,
+        timestamp=now,
+        source_exchange=source_exchange,
+    )
+    return symbol.public_id, instrument_public_id
+
+
+async def _count_selects_for_get_positions(
+    repo: SQLAlchemyRepository,
+    as_of: datetime,
+    *,
+    current_marks: bool,
+) -> tuple[list[dict[str, object]], int]:
+    """Run get_positions and count SQL SELECT statements issued on the engine."""
+    selects: list[str] = []
+
+    def _on_execute(*args: object) -> None:
+        statement = args[2]
+        if isinstance(statement, str) and statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(repo.engine.sync_engine, "before_cursor_execute", _on_execute)
+    try:
+        rows = await repo.get_positions(as_of=as_of, current_marks=current_marks)
+    finally:
+        event.remove(repo.engine.sync_engine, "before_cursor_execute", _on_execute)
+    return [dict(row) for row in rows], len(selects)
+
+
+async def test_current_position_marks_query_count_stays_constant(tmp_path: Path) -> None:
+    """Current-mark overlays keep SQL query count constant as positions grow.
+
+    Given: an empty repository, then one marked spot position, then six
+        positions mixing live spot, mapped paper sharing a source instrument,
+        unmapped paper, and a candle-less spot instrument,
+    When: get_positions runs with current_marks=True and current_marks=False,
+    Then: current reads take 3 SELECTs when every candle is recent and one more,
+        whatever the position count, when some instrument has no recent candle;
+        empty current reads execute 1 SELECT, and every row preserves exact
+        current vs historical valuation semantics.
+    """
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    close_at = now + timedelta(minutes=1)
+
+    empty_rows, empty_selects = await _count_selects_for_get_positions(
+        repo, close_at, current_marks=True
+    )
+    assert empty_rows == []
+    assert empty_selects == 1
+
+    btc_sym, btc_spot = await _seed_position_fixture(
+        repo, now, pair=("BTC-EUR", "BTC", "EUR"), exchange="kraken"
+    )
+    await repo.upsert_position_projection(
+        _row(now, instrument_public_id=btc_spot, quantity=1.0, average_price=100.0, mark_price=95.0)
+    )
+    await _seed_mark_candle(repo, btc_spot, close_at, 110.0, 10)
+
+    one_rows, one_selects = await _count_selects_for_get_positions(
+        repo, close_at, current_marks=True
+    )
+    assert len(one_rows) == 1
+    assert one_rows[0]["mark_price"] == 110.0
+    assert one_rows[0]["unrealized_pnl"] == pytest.approx(10.0)
+    assert one_selects == 3
+
+    _, btc_paper = await repo.ensure_instrument(
+        symbol_public_id=btc_sym,
+        exchange="paper",
+        session_id="s1",
+        sequence_id=3,
+        timestamp=now,
+        source_exchange="kraken",
+    )
+    _, eth_spot = await _seed_position_fixture(
+        repo, now, pair=("ETH-EUR", "ETH", "EUR"), exchange="kraken"
+    )
+    _, sol_spot = await _seed_position_fixture(
+        repo, now, pair=("SOL-EUR", "SOL", "EUR"), exchange="kraken"
+    )
+    _, xrp_unmapped_paper = await _seed_position_fixture(
+        repo, now, pair=("XRP-EUR", "XRP", "EUR"), exchange="paper", source_exchange=None
+    )
+    _, ada_no_candle = await _seed_position_fixture(
+        repo, now, pair=("ADA-EUR", "ADA", "EUR"), exchange="kraken"
+    )
+    await _seed_mark_candle(repo, eth_spot, close_at, 220.0, 11)
+    await _seed_mark_candle(repo, sol_spot, close_at, 330.0, 12)
+    extra_positions = (
+        (btc_paper, 2.0, 105.0),
+        (eth_spot, 1.5, 200.0),
+        (sol_spot, 0.5, 300.0),
+        (xrp_unmapped_paper, 4.0, 2.0),
+        (ada_no_candle, 10.0, 1.0),
+    )
+    for inst_id, qty, avg in extra_positions:
+        await repo.upsert_position_projection(
+            _row(now, instrument_public_id=inst_id, quantity=qty, average_price=avg, mark_price=avg)
+        )
+
+    six_rows, six_selects = await _count_selects_for_get_positions(
+        repo, close_at, current_marks=True
+    )
+    assert len(six_rows) == 6
+    assert one_selects == 3
+    assert six_selects == 4
+    by_inst = {str(r["instrument_public_id"]): r for r in six_rows}
+    assert by_inst[btc_spot]["mark_price"] == 110.0
+    assert by_inst[btc_paper]["mark_price"] == 110.0
+    assert by_inst[btc_paper]["unrealized_pnl"] == pytest.approx(10.0)
+    assert by_inst[eth_spot]["mark_price"] == 220.0
+    assert by_inst[eth_spot]["unrealized_pnl"] == pytest.approx(30.0)
+    assert by_inst[sol_spot]["mark_price"] == 330.0
+    assert by_inst[sol_spot]["unrealized_pnl"] == pytest.approx(15.0)
+    assert by_inst[xrp_unmapped_paper]["mark_price"] is None
+    assert by_inst[xrp_unmapped_paper]["unrealized_pnl"] is None
+    assert by_inst[ada_no_candle]["mark_price"] is None
+    assert by_inst[ada_no_candle]["unrealized_pnl"] is None
+
+    historical_rows, historical_selects = await _count_selects_for_get_positions(
+        repo, close_at, current_marks=False
+    )
+    assert len(historical_rows) == 6
+    assert historical_selects == 1
+    hist_by_inst = {str(r["instrument_public_id"]): r for r in historical_rows}
+    assert hist_by_inst[btc_spot]["mark_price"] == 95.0
