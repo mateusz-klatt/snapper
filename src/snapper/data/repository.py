@@ -15274,7 +15274,12 @@ class SQLAlchemyRepository(Repository):
             statement: The locking statement.
             mode: Lock mode it takes.
             path: Name of the repository method that asked for the fence.
+
+        The connection, whose statements are timed into the hold, is looked
+        up before the request, so nothing can fail between a granted lock
+        and its record.
         """
+        connection = await session.connection()
         requested_at = time.monotonic()
         try:
             await session.execute(text(statement))
@@ -15284,6 +15289,7 @@ class SQLAlchemyRepository(Repository):
         record_fence_granted(
             session.info,
             FenceHold(path, "candles", mode, requested_at, time.monotonic()),
+            connection.info,
         )
 
     async def _begin_candle_reconciliation_write(
@@ -46641,6 +46647,7 @@ class DatabaseRepository:
             statement, mode = "BEGIN IMMEDIATE", "IMMEDIATE"
         else:
             raise NotImplementedError("the candle restore supports only SQLite and PostgreSQL")
+        connection_info = session.connection().info
         requested_at = time.monotonic()
         try:
             session.execute(text(statement))
@@ -46650,6 +46657,7 @@ class DatabaseRepository:
         record_fence_granted(
             session.info,
             FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
+            connection_info,
         )
 
     def dispose(self) -> None:

@@ -21,6 +21,7 @@ from uuid import uuid7
 import pytest
 from freezegun import freeze_time
 from freezegun.api import FrozenDateTimeFactory
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
@@ -351,6 +352,37 @@ async def test_attempt_timeout_does_not_retry_the_same_symbol_inline() -> None:
     await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
     assert fixture.client.get_closed_1m_candles.await_count == 1
     fixture.committed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["fetch", "read"])
+async def test_a_timed_out_attempt_names_the_phase_it_stalled_in(phase: str) -> None:
+    """A timeout says whether it stalled fetching history or reading under the database.
+
+    Given: An attempt that stalls either in the REST fetch or in the missing-candle read.
+    When: Its attempt deadline expires.
+    Then: The unresolved warning names that phase and how long it had run.
+    """
+    fixture = _Fixture()
+
+    async def stall(*_args: object) -> list[CandleUpdate]:
+        await asyncio.Event().wait()
+        return []
+
+    if phase == "fetch":
+        fixture.client.get_closed_1m_candles.side_effect = stall
+    else:
+        fixture.client.get_closed_1m_candles.return_value = []
+        fixture.repository.filter_missing_candles = AsyncMock(side_effect=stall)
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
+    finally:
+        logger.remove(sink)
+    unresolved = [m for m in messages if "catchup symbol unresolved" in m]
+    assert len(unresolved) == 1
+    assert f"error=TimeoutError phase={phase} phase_s=" in unresolved[0]
 
 
 @pytest.mark.asyncio
