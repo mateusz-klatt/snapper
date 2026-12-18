@@ -963,6 +963,7 @@ class PnlTimelineExecutionRow(TypedDict):
     timestamp: datetime
     exec_id: str | None
     trade_id: str | None
+    spot_financing: NotRequired[Literal["spot", "margin", "unknown", "conflict"]]
 
 
 class PnlTimelineOpeningExecutionRow(PnlTimelineExecutionRow):
@@ -2439,6 +2440,28 @@ class InstrumentSourceResolution(TypedDict):
     mapped: bool
 
 
+class InstrumentTickRouteRow(TypedDict):
+    """Authoritative active instrument and feed-source binding at a snapshot time.
+
+    Attributes:
+        instrument_public_id: Active instrument UUID queried.
+        exchange: Execution venue stored on the active ``Instrument`` row.
+        source_exchange: Authoritative market-data feed venue for a paper
+            instrument, or ``None`` for non-paper or unmapped paper rows.
+        native_symbol: Active canonical symbol joined from ``Symbol``.
+        source_instrument_public_id: Active source twin instrument UUID for a
+            mapped paper instrument (or ``instrument_public_id`` itself for a
+            non-paper venue); ``None`` when a paper instrument lacks an active
+            source twin at the requested snapshot time.
+    """
+
+    instrument_public_id: str
+    exchange: str
+    source_exchange: str | None
+    native_symbol: str
+    source_instrument_public_id: str | None
+
+
 class UserRecentSubmitRow(TypedDict):
     """Row returned by ``get_user_recent_submits`` for notional-cap math.
 
@@ -2495,6 +2518,7 @@ class VenueEventRow(TypedDict):
     liquidity_role: NotRequired[str]
     paired_group_id: NotRequired[str | None]
     linear_contract_size: NotRequired[Decimal]
+    spot_financing: NotRequired[Literal["spot", "margin", "unknown", "conflict"]]
 
 
 class TradeProjectionCheckpointRow(TypedDict):

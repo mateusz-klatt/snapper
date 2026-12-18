@@ -37,6 +37,7 @@ from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import ExecutionAnnulmentVisibility
 from snapper.data.models import Order
+from snapper.data.models import TradeCommand
 from snapper.data.models import User
 from snapper.data.models import VenueEvent
 from snapper.data.repository import ExecutionAnnulmentActorError
@@ -287,6 +288,7 @@ async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     db_path = tmp_path / "execution-annulments.db"
     schema_engine = create_engine(f"sqlite:///{db_path}")
     Order.__table__.create(schema_engine)
+    TradeCommand.__table__.create(schema_engine)
     Execution.__table__.create(schema_engine)
     VenueEvent.__table__.create(schema_engine)
     ExecutionAnnulment.__table__.create(schema_engine)

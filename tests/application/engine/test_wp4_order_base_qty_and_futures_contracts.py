@@ -1142,7 +1142,8 @@ async def test_reversal_closes_first_and_reassertion_opens_from_flat(
     engine.apply_fill(
         _execution_fill(
             instrument=_SPOT_INSTRUMENT, side=entry_side, size=float(quantity), price=50_000.0
-        )
+        ),
+        leverage=2,
     )
     target = -direction * quantity
     decisions: list[str] = []
