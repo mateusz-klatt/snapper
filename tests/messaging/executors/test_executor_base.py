@@ -19542,8 +19542,9 @@ async def test_weak_terminal_correlation_expires_without_second_report(native: b
     """Retain a weak confirmation through a bounded reconciliation interval.
 
     Given: A live order cancelled without a reported fill,
-    When: No stronger confirmation follows and the next reconciliation runs,
-    Then: Correlation survives the race but is released with one terminal publication.
+    When: No stronger confirmation follows and every venue read fails,
+    Then: Correlation survives the race but is released with one terminal publication,
+        after the interval for Futures and after the fill timeout for spot.
     """
     exchange: OrderExchange = "kraken_futures" if native else "kraken"
     ex, _repo = _cancel_executor(tracked=True, live=True, exchange=exchange)
@@ -19557,6 +19558,9 @@ async def test_weak_terminal_correlation_expires_without_second_report(native: b
         await _retry_terminals(ex, exchange)
         assert _CANCEL_CID in ex.pending_orders
         clock.monotonic.return_value = 161.0
+        await _retry_terminals(ex, exchange)
+        assert (_CANCEL_CID in ex.pending_orders) is not native
+        clock.monotonic.return_value = 521.0
         await _retry_terminals(ex, exchange)
     assert not ex.pending_orders
     assert not ex.client_by_exchange
@@ -19955,11 +19959,12 @@ def test_unread_startup_snapshot_is_reported() -> None:
 async def test_restarted_review_closes_when_the_venue_cannot_answer(
     exchange: OrderExchange,
 ) -> None:
-    """Close a restored review after the interval even if the venue read fails.
+    """Close a restored review in the end even if every venue read fails.
 
     Given: A durable terminal without a quantity and an active order row,
     When: The executor restarts and the venue keeps refusing the order read,
-    Then: The order stays tracked for the interval and then closes as expired.
+    Then: Spot retries until the fill timeout, Futures stops after the interval,
+        and both close the order as expired.
     """
     ex = _retained_restart_executor(exchange, "unavailable")
     repo = cast(AsyncMock, ex.repository)
@@ -19973,6 +19978,9 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
         await _retry_terminals(ex, exchange)
         assert "c1" in ex.pending_orders
         clock.monotonic.return_value = 161.0
+        await _retry_terminals(ex, exchange)
+        assert ("c1" in ex.pending_orders) is (exchange == "kraken")
+        clock.monotonic.return_value = 521.0
         await _retry_terminals(ex, exchange)
     assert not ex.pending_orders and not ex.client_by_exchange
     assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] is None
@@ -20126,7 +20134,7 @@ async def test_review_projection_failure_survives_unavailable_snapshot() -> None
     client.get_order = AsyncMock(side_effect=OSError("purged"))
     client._log_order_update_to_db.side_effect = [None, 6]
     await ex._process_cancel(_cancel_request())
-    due = time_module.monotonic() - 1
+    due = time_module.monotonic() - 361
     holder.terminal_review_at = due
     await ex._reconcile_tracked_orders("kraken", {})
     assert holder.terminal_review_at == due
@@ -20969,3 +20977,101 @@ async def test_only_decisive_presend_refusals_are_recorded(
             make_order(exchange="kraken", mode="live", wallet_public_id=_INTENT_WALLET)
         )
     assert record.await_count == int(failure == "rotation")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("review_due", [True, False])
+async def test_deferred_gap_keeps_tracking(review_due: bool) -> None:
+    """Keep an order whose missing fill could not be booked yet.
+
+    Given: A cancel without a quantity, and a venue read with an unbooked half unit,
+    When: The fee lookup defers the booking and the venue repeats the cancel reply,
+    Then: The order stays tracked, and the next read with a fee books the fill first.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    await ex._process_cancel(_cancel_request())
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = time_module.monotonic() - 1 if review_due else None
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert ex._gap_fee_deferrals == {"ex-cancel": 1}
+    await ex._process_cancel(_cancel_request())
+    assert ex.pending_orders.get(_CANCEL_CID) is holder
+    assert holder.last_seen_cum_qty == 0.0
+    ex._gap_fee_deferrals["ex-cancel"] = 100
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert holder.last_seen_cum_qty == 0.5
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["open", "unproven"])
+async def test_due_review_waits_for_a_final_venue_answer(answer: str) -> None:
+    """Close nothing while the venue read is not final.
+
+    Given: A due review after a cancel without a quantity,
+    When: The venue still shows the order open, or marks its filled quantity unproven,
+    Then: The order stays tracked and no fill is invented.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    await ex._process_cancel(_cancel_request())
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = time_module.monotonic() - 1
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    snapshot = ex.exchange_client.get_order.return_value
+    if answer == "open":
+        snapshot.status = ExchangeOrderStatusEnum.OPEN
+    else:
+        snapshot.filled_reported = False
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert (holder.last_seen_cum_qty, holder.cancel_reported_filled) == (0.0, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_due_review_retries_a_failed_venue_read() -> None:
+    """Give one failed read another chance before the order is closed.
+
+    Given: A due review after a cancel without a quantity,
+    When: The first venue read fails and the next one proves that nothing filled,
+    Then: The order stays tracked after the failure and closes after the proof.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    await ex._process_cancel(_cancel_request())
+    ex.pending_orders[_CANCEL_CID].terminal_review_at = time_module.monotonic() - 1
+    ex.exchange_client.get_order = AsyncMock(side_effect=OSError("rate limited"))
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert _CANCEL_CID in ex.pending_orders
+    _terminal_poll_client(ex.exchange_client, 0.0, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["open", "unproven", "filled"])
+async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
+    """Keep a Futures order that the venue does not confirm as finished and booked.
+
+    Given: A due Futures review after a cancel without a quantity,
+    When: The venue shows the order open, or finished with more filled than is booked,
+    Then: The review is postponed, or the terminal is held until the fill is booked.
+    """
+    ex, _repo = _cancel_executor(tracked=True, exchange="kraken_futures", live=True)
+    await ex._process_cancel(_cancel_request(exchange="kraken_futures"))
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = time_module.monotonic() - 1
+    client = MagicMock(spec=KrakenFuturesExchangeClient)
+    _terminal_poll_client(client, 0.5, 100.0)
+    snapshot = client.get_order.return_value
+    snapshot.remaining = 0.0
+    client.get_order_fills = AsyncMock(return_value=[])
+    if answer == "open":
+        snapshot.status = ExchangeOrderStatusEnum.OPEN
+    elif answer == "filled":
+        snapshot.status = ExchangeOrderStatusEnum.CLOSED
+        snapshot.filled = 1.0
+    ex.exchange_client = client
+    await ex._retry_native_confirmed_terminals("kraken_futures")
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert holder.awaiting_terminal_review() is (answer == "open")
+    assert holder.cancel_reported_filled == {"open": 0.0, "unproven": 0.5, "filled": 1.0}[answer]

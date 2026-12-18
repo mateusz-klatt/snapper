@@ -132,6 +132,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.numeric import covers_fill_quantity
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
+from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import TERMINAL_REVIEW_SECONDS
 from snapper.core.types import CancelEventType
 from snapper.core.types import ExchangeEnum
@@ -1082,6 +1083,18 @@ class PendingOrderState:
             and time.monotonic() < self.terminal_review_at
             and self.cancel_proven_filled is None
             and covers_fill_quantity(self.last_seen_cum_qty, self.cancel_reported_filled)
+        )
+
+    def may_retry_review_read(self) -> bool:
+        """Check whether a due review may wait for another venue read.
+
+        Returns:
+            True until the fill timeout, counted from the cancel, has passed.
+        """
+        return (
+            self.terminal_review_at is not None
+            and time.monotonic() - self.terminal_review_at
+            < TERMINAL_FILL_TIMEOUT_SECONDS - TERMINAL_REVIEW_SECONDS
         )
 
 
@@ -8260,15 +8273,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"{exchange_oid}: {exc}"
             )
             return
-        if snapshot.status in (ExchangeOrderStatusEnum.CANCELED, ExchangeOrderStatusEnum.EXPIRED):
-            proven = _proven_cancelled_fill(snapshot)
-            if proven is not None:
-                async with pending.fill_lock:
-                    self._update_cancel_fill_floor(
-                        pending,
-                        reported_filled=snapshot.filled,
-                        proven_filled=proven,
-                    )
+        if snapshot.status in (
+            ExchangeOrderStatusEnum.CLOSED,
+            ExchangeOrderStatusEnum.CANCELED,
+            ExchangeOrderStatusEnum.EXPIRED,
+        ):
+            await self._hold_for_reported_fill(pending, snapshot)
+        elif pending.terminal_review_at is not None:
+            pending.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
 
     @staticmethod
     def _build_native_recovered_fill_update(
@@ -8621,8 +8633,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 continue
 
             if exchange_oid not in exchange_by_id:
-                await self._reconcile_disappeared_order(exchange_name, exchange_oid, pending)
-                await self._finish_due_review(pending, exchange_name)
+                if await self._reconcile_disappeared_order(exchange_name, exchange_oid, pending):
+                    await self._finish_due_review(pending, exchange_name)
             else:
                 exchange_order = exchange_by_id[exchange_oid]
                 await self._reconcile_fill_gap(exchange_name, exchange_oid, pending, exchange_order)
@@ -9360,12 +9372,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: str,
         exchange_oid: str,
         pending: PendingOrderState,
-    ) -> None:
+    ) -> bool:
         """Handle an order absent from the open-orders snapshot.
 
         Attempt the missing fill even for an already confirmed quantity.
         A covered snapshot adds no terminal evidence and cannot substitute
         for a private stream confirmation.
+
+        Args:
+            exchange_name: Exchange identifier for logging.
+            exchange_oid: Venue-assigned order id.
+            pending: Tracked state of the disappeared order.
+
+        Returns:
+            False while the order must stay tracked, so a due review may not
+            close it: the venue has not called it final, its fill is not booked
+            yet, or a failed read may still be retried.
         """
         self._require_exchange_client()
         try:
@@ -9378,7 +9400,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning(
                 f"[{exchange_name}] Recon: get_order failed for {exchange_oid}, skipping this cycle"
             )
-            return
+            return not pending.may_retry_review_read()
 
         if snapshot.status not in (
             ExchangeOrderStatusEnum.CLOSED,
@@ -9389,7 +9411,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Recon: order {exchange_oid} not in open list "
                 f"but status={snapshot.status}, deferring"
             )
-            return
+            return False
 
         if (
             not self._corrective_committed(pending, snapshot)
@@ -9407,11 +9429,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"blocked fill recovery) and the terminal would pop the entry "
                     f"before the retry"
                 )
-                return
+                await self._hold_for_reported_fill(pending, snapshot)
+                return False
 
         if self.pending_orders.get(pending.request.client_order_id) is not pending:
-            return
+            return True
         await self._emit_disappeared_terminal(exchange_name, exchange_oid, pending, snapshot)
+        return True
+
+    async def _hold_for_reported_fill(
+        self, pending: PendingOrderState, snapshot: ExchangeOrderSnapshot
+    ) -> None:
+        """Hold a confirmed terminal until the fill that the venue reports is booked.
+
+        Without this a repeated cancel reply or stream frame that states no
+        quantity could close the order before the deferred booking runs.
+
+        Args:
+            pending: Tracked order with a requested cancel or stream terminal.
+            snapshot: Venue read whose filled quantity is not booked yet.
+        """
+        if not getattr(snapshot, "filled_reported", True) or (
+            pending.confirmed_requested_cancel is None and pending.stream_terminal_pending is None
+        ):
+            return
+        async with pending.fill_lock:
+            self._update_cancel_fill_floor(
+                pending,
+                reported_filled=snapshot.filled,
+                proven_filled=_proven_cancelled_fill(snapshot),
+            )
 
     async def _emit_disappeared_terminal(
         self,

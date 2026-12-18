@@ -167,6 +167,24 @@ async def test_terminal_fill_clear_does_not_release_unresolved_order(
     await assert_increase_refused(guard, engine)
 
 
+async def test_terminal_fill_timeout_does_not_release_unresolved_order(
+    guard: OrderResolutionGuard,
+) -> None:
+    """The 420 s fill timeout releases sizing, but not new exposure.
+
+    Given: an unresolved buy that the venue cancelled with an unbooked fill,
+    When: the fill is still missing after 420 s and a signal asks to add exposure,
+    Then: the in-flight gate is clear, yet the buy is refused.
+    """
+    engine = live_engine(guard)
+    assert engine.hold_terminal_fill("cid-1", 0.3)
+    assert engine.order_in_flight is True
+    engine.pending_intents["cid-1"].since = time.monotonic() - engine.TERMINAL_FILL_TIMEOUT - 1.0
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight is False
+    await assert_increase_refused(guard, engine)
+
+
 async def test_cancelled_alone_does_not_release_unresolved_order(
     guard: OrderResolutionGuard,
 ) -> None:
