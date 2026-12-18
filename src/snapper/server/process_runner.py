@@ -63,6 +63,7 @@ from snapper.application.ai_review.service import get_ai_review_service
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.config.settings import get_settings
+from snapper.core.event_loop_watchdog import exits_when_loop_stops
 from snapper.core.process_exit import EX_TEMPFAIL
 from snapper.core.process_exit import UpstreamUnavailableError
 from snapper.core.types import ProcessRoleEnum
@@ -97,6 +98,12 @@ async def _await_result[Result](awaitable: Awaitable[Result]) -> Result:
     Returns:
         Result of the awaited operation.
     """
+    return await awaitable
+
+
+@exits_when_loop_stops
+async def _await_watched[Result](awaitable: Awaitable[Result]) -> Result:
+    """Await the process target and exit the process if its event loop stops."""
     return await awaitable
 
 
@@ -147,13 +154,13 @@ def _run_event_loop[Result](awaitable: Awaitable[Result]) -> Result:
         Result returned by the awaited operation.
     """
     if _use_asyncio_runner():
-        return asyncio.run(_await_result(awaitable), loop_factory=asyncio.SelectorEventLoop)
+        return asyncio.run(_await_watched(awaitable), loop_factory=asyncio.SelectorEventLoop)
     event_loop_module = importlib.import_module("uvloop")
     run_event_loop = cast(
         Callable[[Awaitable[Result]], Result],
         event_loop_module.run,
     )
-    return run_event_loop(_await_result(awaitable))
+    return run_event_loop(_await_watched(awaitable))
 
 
 async def _run_with_sigterm_drain[Result](

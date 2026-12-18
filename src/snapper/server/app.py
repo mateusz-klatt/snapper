@@ -179,6 +179,7 @@ from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
 from snapper.config.settings_routes import router as settings_router
+from snapper.core.event_loop_watchdog import event_loop_watchdog
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import AllExchange
 from snapper.core.types import ComponentStatusEnum
@@ -1453,7 +1454,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         try:
             async with android_runtime_lifespan(
                 app, get_repository(settings.db_url)
-            ), mcp_sub_app.router.lifespan_context(mcp_sub_app):
+            ), mcp_sub_app.router.lifespan_context(mcp_sub_app), event_loop_watchdog():
                 logger.info("MCP sub-app session manager started")
                 yield
         except RuntimeError as exc:

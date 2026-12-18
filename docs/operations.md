@@ -330,6 +330,19 @@ See [Android push operations](android-push.md) for credential-file resolution,
 FCM-only startup, fixed expiry and validation limits.
 
 
+### Frozen event loop
+
+A blocking call can stop a service without an error. The container then stays up and turns
+`unhealthy`, but Docker does not restart an unhealthy container. Each service therefore watches its
+own event loop: the API after its startup, the feed, strategies and delegate engines, the egress
+sidecar, and every native subprocess. If the loop stands still for `EVENT_LOOP_WATCHDOG_SECONDS`
+(120 by default), the process writes `Timeout` and the stack of every thread to stderr and exits with
+code `1`. Docker restarts the container, and the process launcher restarts a subprocess.
+
+The exit is immediate, like a crash: nothing is drained and no order is cancelled. Find the blocking
+call at the top of the `most recent call first` stack in `docker logs`. Set the variable to `0` only
+to inspect a frozen process. The broker container is not covered.
+
 ### Flat-restart discipline (MANDATORY until venue-truth reconciliation lands)
 
 A strategies-container restart orphans every standing target: the target
