@@ -46,6 +46,7 @@ from snapper.data.models import Order
 from snapper.data.models import PortfolioPnlPoint
 from snapper.data.models import Position
 from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import User
 from snapper.data.models import VenueEvent
@@ -414,6 +415,7 @@ async def _build_repository(
     Symbol.__table__.create(schema_engine)
     Instrument.__table__.create(schema_engine)
     Order.__table__.create(schema_engine)
+    TradeCommand.__table__.create(schema_engine)
     Execution.__table__.create(schema_engine)
     ExecutionAnnulment.__table__.create(schema_engine)
     ExecutionAnnulmentVisibility.__table__.create(schema_engine)

@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -34,11 +35,29 @@ def _ts() -> datetime:
     return datetime(2026, 4, 13, tzinfo=UTC)
 
 
+def _paper_tick_route(
+    *,
+    instrument_public_id: str = "inst-1",
+    exchange: str = "paper",
+    source_exchange: str | None = "kraken",
+    native_symbol: str = "BTC-USD",
+    source_instrument_public_id: str | None = "src-inst-1",
+) -> dict[str, Any]:
+    return {
+        "instrument_public_id": instrument_public_id,
+        "exchange": exchange,
+        "source_exchange": source_exchange,
+        "native_symbol": native_symbol,
+        "source_instrument_public_id": source_instrument_public_id,
+    }
+
+
 def _make_cycle_row(
     public_id: str = "cycle-1",
     status: str = "open",
-    direction: str = "long",
     operator_public_id: str | None = None,
+    exchange: str = "paper",
+    mode: str = "paper",
 ) -> dict[str, Any]:
     now = _ts()
     return {
@@ -47,12 +66,12 @@ def _make_cycle_row(
         "session_id": "s1",
         "sequence_id": 1,
         "instrument_public_id": "inst-1",
-        "exchange": "kraken_futures",
-        "mode": "paper",
-        "shard_key": "kraken_futures.BTC-USD.paper",
+        "exchange": exchange,
+        "mode": mode,
+        "shard_key": f"{exchange}.BTC-USD.{mode}",
         "wallet_public_id": "wallet-1",
         "operator_public_id": operator_public_id,
-        "direction": direction,
+        "direction": "long",
         "max_qty": 1.0,
         "status": status,
         "opened_at": now,
@@ -78,9 +97,9 @@ def _make_plan_row(
         "created_by_strategy": None,
         "created_via": "api",
         "instrument_public_id": "inst-1",
-        "exchange": "kraken_futures",
+        "exchange": "paper",
         "mode": "paper",
-        "shard_key": "kraken_futures.BTC-USD.paper",
+        "shard_key": "paper.BTC-USD.paper",
         "wallet_public_id": "wallet-1",
         "operator_public_id": operator_public_id,
         "total_quantity": 1.0,
@@ -90,6 +109,7 @@ def _make_plan_row(
         "position_cycle_public_id": "cycle-1",
         "params": {
             "native_instrument": "BTC-USD",
+            "source_exchange": "kraken",
             "trailing_pct": 5.0,
             "min_lock_pct": 0.0,
             "entry_price": 50000.0,
@@ -188,15 +208,16 @@ class TestCreateTrailingStop:
     """Tests for POST /api/trailing-stops."""
 
     def test_create_success(self) -> None:
-        """Given valid params and open cycle, Then 200 with armed trailing stop."""
+        """Given valid paper cycle with kraken source, Then 200 and bound to kraken:BTC-USD."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -216,6 +237,61 @@ class TestCreateTrailingStop:
         data = response.json()
         assert data["payload"]["plan_type"] == "trailing_stop"
         assert data["payload"]["status"] == "armed"
+        inserted_row = repo.insert_execution_plan.await_args.args[0]
+        assert inserted_row["exchange"] == "paper"
+        assert inserted_row["mode"] == "paper"
+        assert inserted_row["params"]["source_exchange"] == "kraken"
+        reg_kwargs = client.app.state.plan_executor._register_plan.call_args.kwargs
+        assert reg_kwargs["tick_route"].route_key == "kraken:BTC-USD"
+        assert reg_kwargs["tick_route"].execution_exchange == "paper"
+
+    def test_create_live_success_omits_source_exchange_param(self) -> None:
+        """Live cycle creates trailing stop without a paper source_exchange param.
+
+        Given: an open live walutomat cycle whose DB route has source_exchange=None,
+        When: POST /api/trailing-stops runs,
+        Then: HTTP 200 arms the plan on walutomat:BTC-USD without source_exchange in params.
+        """
+        repo = AsyncMock()
+        repo.get_position_cycle_by_public_id = AsyncMock(
+            return_value=_make_cycle_row(exchange="walutomat", mode="live")
+        )
+        repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(
+                exchange="walutomat",
+                source_exchange=None,
+                source_instrument_public_id=None,
+            )
+        )
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "walutomat",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "live",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": 1.0,
+                    "average_price": 50000.0,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "ts-live"))
+        repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
+        live_plan = _make_plan_row(public_id="ts-live")
+        live_plan["exchange"] = "walutomat"
+        live_plan["mode"] = "live"
+        repo.get_execution_plan = AsyncMock(return_value=live_plan)
+        client = _create_client(repo)
+        response = client.post("/api/trailing-stops", json=_create_body())
+        assert response.status_code == 200
+        inserted = repo.insert_execution_plan.await_args.args[0]
+        assert "source_exchange" not in inserted["params"]
+        reg_kwargs = client.app.state.plan_executor._register_plan.call_args.kwargs
+        assert reg_kwargs["tick_route"].route_key == "walutomat:BTC-USD"
+        client.close()
 
     def test_create_closed_cycle_returns_409(self) -> None:
         """Given closed cycle, Then 409."""
@@ -237,7 +313,7 @@ class TestCreateTrailingStop:
     def test_create_no_position_returns_422(self) -> None:
         """Given no open position for cycle, Then 422."""
         repo = AsyncMock()
-        repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(return_value=[])
         cycle = _make_cycle_row()
@@ -251,12 +327,13 @@ class TestCreateTrailingStop:
         """Given unique constraint violation, Then 409."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -276,12 +353,13 @@ class TestCreateTrailingStop:
         """Given non-unique insert failure, Then 500."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -301,12 +379,13 @@ class TestCreateTrailingStop:
         """Given position without average_price, Then 422."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -326,12 +405,13 @@ class TestCreateTrailingStop:
         """Given plan inserted but not readable, Then 500."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -352,12 +432,13 @@ class TestCreateTrailingStop:
         """Given decision insert fails, Then 200 still returned (logged only)."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -379,12 +460,13 @@ class TestCreateTrailingStop:
         """Given positions for different instruments, Then correct one used."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-2",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "ETH-USD",
                     "instrument_public_id": "inst-eth",
                     "mode": "paper",
@@ -395,7 +477,7 @@ class TestCreateTrailingStop:
                 },
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",
@@ -417,6 +499,7 @@ class TestCreateTrailingStop:
         """Given venue missing reduce_only, Then 422."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         client = _create_client(repo)
 
         app = client.app
@@ -430,17 +513,146 @@ class TestCreateTrailingStop:
     def test_create_kraken_cash_refused_422_even_with_cap_row(self) -> None:
         """Given Kraken Spot cash cycle and supports_reduce_only=True row, Then 422."""
         repo = AsyncMock()
-        cycle = _make_cycle_row()
-        cycle["exchange"] = "kraken"
+        cycle = _make_cycle_row(exchange="kraken", mode="live")
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=cycle)
+        repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(
+                exchange="kraken",
+                source_exchange=None,
+                source_instrument_public_id=None,
+            )
+        )
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         client = _create_client(repo)
         real_executor = PlanExecutorService.__new__(PlanExecutorService)
         real_executor.repository = repo
         client.app.state.plan_executor._check_capabilities = real_executor._check_capabilities
-        response = client.post("/api/trailing-stops", json=_create_body())
+        with patch(
+            "snapper.application.trade.execution_products.native_to_kraken_asset_class",
+            return_value="currency",
+        ):
+            response = client.post("/api/trailing-stops", json=_create_body())
         assert response.status_code == 422
         assert "supports_reduce_only" in response.json()["detail"]
+        client.close()
+
+    def test_create_inconsistent_mode_venue_refused_422(self) -> None:
+        """Inconsistent (mode, exchange) is rejected before arming.
+
+        Given: cycles with kraken_futures+paper and paper+live,
+        When: POST /api/trailing-stops runs,
+        Then: HTTP 422 with error_code=inconsistent_mode_venue and no insert occurs.
+        """
+        for exchange, mode in (("kraken_futures", "paper"), ("paper", "live")):
+            repo = AsyncMock()
+            repo.get_position_cycle_by_public_id = AsyncMock(
+                return_value=_make_cycle_row(exchange=exchange, mode=mode)
+            )
+            client = _create_client(repo)
+            response = client.post("/api/trailing-stops", json=_create_body())
+            assert response.status_code == 422
+            assert response.json()["detail"]["error_code"] == "inconsistent_mode_venue"
+            repo.insert_execution_plan.assert_not_awaited()
+            client.close()
+
+    def test_create_paper_missing_source_exchange_refused_422(self) -> None:
+        """Paper cycle without authoritative source_exchange cannot arm.
+
+        Given: a paper cycle whose Instrument has source_exchange=None,
+        When: POST /api/trailing-stops runs,
+        Then: HTTP 422 with error_code=paper_source_feed_unavailable and no plan inserted.
+        """
+        repo = AsyncMock()
+        repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(source_exchange=None, source_instrument_public_id=None)
+        )
+        client = _create_client(repo)
+        response = client.post("/api/trailing-stops", json=_create_body())
+        assert response.status_code == 422
+        assert response.json()["detail"]["error_code"] == "paper_source_feed_unavailable"
+        repo.insert_execution_plan.assert_not_awaited()
+        client.close()
+
+    def test_create_disabled_live_execution_products_refused_422(self) -> None:
+        """Live trailing stop refuses disabled kraken_futures and Kraken tokenized assets.
+
+        Given: live cycles on kraken_futures and a Kraken tokenized asset,
+        When: POST /api/trailing-stops runs,
+        Then: HTTP 422 refuses both up front so neither can appear protected.
+        """
+        futures_repo = AsyncMock()
+        futures_repo.get_position_cycle_by_public_id = AsyncMock(
+            return_value=_make_cycle_row(exchange="kraken_futures", mode="live")
+        )
+        futures_repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(
+                exchange="kraken_futures",
+                source_exchange=None,
+                native_symbol="BTC-USD-PERP",
+                source_instrument_public_id=None,
+            )
+        )
+        futures_client = _create_client(futures_repo)
+        futures_resp = futures_client.post("/api/trailing-stops", json=_create_body())
+        assert futures_resp.status_code == 422
+        assert futures_resp.json()["detail"]["error_code"] == "derivative_accounting_unavailable"
+        futures_repo.insert_execution_plan.assert_not_awaited()
+        futures_client.close()
+
+        token_repo = AsyncMock()
+        token_repo.get_position_cycle_by_public_id = AsyncMock(
+            return_value=_make_cycle_row(exchange="kraken", mode="live")
+        )
+        token_repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(
+                exchange="kraken",
+                source_exchange=None,
+                native_symbol="AAPLX-USD",
+                source_instrument_public_id=None,
+            )
+        )
+        token_client = _create_client(token_repo)
+        with patch(
+            "snapper.application.trade.execution_products.native_to_kraken_asset_class",
+            return_value="tokenized_asset",
+        ):
+            token_resp = token_client.post("/api/trailing-stops", json=_create_body())
+        assert token_resp.status_code == 422
+        assert token_resp.json()["detail"]["error_code"] == "tokenized_unit_accounting_unavailable"
+        token_repo.insert_execution_plan.assert_not_awaited()
+        token_client.close()
+
+    def test_create_position_symbol_mismatch_refused_422(self) -> None:
+        """Position native symbol disagreeing with authoritative DB symbol refuses with 422.
+
+        Given: a paper cycle whose DB route resolves BTC-USD while position carries XBT-USD,
+        When: POST /api/trailing-stops runs,
+        Then: HTTP 422 with error_code=instrument_symbol_mismatch and no plan inserted.
+        """
+        repo = AsyncMock()
+        repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "paper",
+                    "instrument": "XBT-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "paper",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": 1.0,
+                    "average_price": 50000.0,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        client = _create_client(repo)
+        response = client.post("/api/trailing-stops", json=_create_body())
+        assert response.status_code == 422
+        assert response.json()["detail"]["error_code"] == "instrument_symbol_mismatch"
+        repo.insert_execution_plan.assert_not_awaited()
         client.close()
 
     def test_create_executor_unavailable_returns_503(self) -> None:
@@ -468,12 +680,13 @@ class TestCreateTrailingStop:
         """Given min_lock_pct > 0, Then decision evidence has warning."""
         repo = AsyncMock()
         repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
         repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
         repo.get_positions = AsyncMock(
             return_value=[
                 {
                     "public_id": "pos-1",
-                    "exchange": "kraken_futures",
+                    "exchange": "paper",
                     "instrument": "BTC-USD",
                     "instrument_public_id": "inst-1",
                     "mode": "paper",

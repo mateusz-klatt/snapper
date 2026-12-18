@@ -25,7 +25,16 @@ from snapper.data.models import ProcessRun
 from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
+from snapper.data.repository import where_current_revision
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+
+_TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
+    {
+        ProcessRunStatusEnum.SUCCEEDED.value,
+        ProcessRunStatusEnum.FAILED.value,
+        ProcessRunStatusEnum.CANCELLED.value,
+    }
+)
 
 
 async def list_running_strategy_inputs(repository: Repository) -> set[str]:
@@ -139,31 +148,53 @@ class ProcessRunRecorder:
         *,
         result: JsonObject | None = None,
         error: str | None = None,
-    ) -> None:
-        """Update an existing process run record.
+    ) -> bool:
+        """Update an existing active process run record at most once.
+
+        Locks the current SCD2 version with ``FOR UPDATE`` so concurrent
+        writers on PostgreSQL serialize cleanly, skips runs whose active
+        version is already terminal, and guards the close ``UPDATE`` on the
+        current-revision predicate so overlapping finalizers cannot insert a
+        second active row for ``public_id``.
 
         Args:
             public_id: Public ID to update.
             status: New status to set.
             result: Optional result data dict.
             error: Optional error message (truncated to 1024 chars).
+
+        Returns:
+            True when an active non-terminal version was closed and replaced;
+            False when the run was missing, already closed, or already terminal.
         """
         repository = get_repository(self.settings.db_url)
         now = datetime.now(UTC)
         async with repository.session() as session:
             result_row = await session.execute(
-                select(ProcessRun).where(
+                select(ProcessRun)
+                .where(
                     ProcessRun.public_id == public_id,
-                    *where_active_now(ProcessRun),
+                    where_current_revision(ProcessRun.known_to),
                 )
+                .with_for_update()
             )
             process_run = result_row.scalar_one_or_none()
             if process_run is None:
                 logger.warning("Process run '{}' not found for status update", public_id)
-                return
-            await session.execute(
-                update(ProcessRun).where(ProcessRun.id == process_run.id).values(known_to=now)
+                return False
+            if process_run.status in _TERMINAL_RUN_STATUSES:
+                return False
+            close_result = await session.execute(
+                update(ProcessRun)
+                .where(
+                    ProcessRun.id == process_run.id,
+                    where_current_revision(ProcessRun.known_to),
+                )
+                .values(known_to=now)
             )
+            closed_rows = getattr(close_result, "rowcount", None)
+            if isinstance(closed_rows, int) and closed_rows == 0:
+                return False
             new_run = ProcessRun(
                 public_id=process_run.public_id,
                 process_name=process_run.process_name,
@@ -183,6 +214,7 @@ class ProcessRunRecorder:
             )
             session.add(new_run)
             await session.commit()
+            return True
 
     async def get_recent_runs(
         self,

@@ -487,6 +487,7 @@ from snapper.data.repository_types import InstrumentSpecObservationSpanRow
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import InstrumentSymbolRefRow
 from snapper.data.repository_types import InstrumentSymbolRow
+from snapper.data.repository_types import InstrumentTickRouteRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import MarketDataCoverageRow
@@ -4775,19 +4776,32 @@ def _active_known_to_literal() -> ColumnElement[datetime]:
 
 def _latest_active_1m_candle_query(
     instrument_public_id: str | ColumnElement[str],
+    *,
+    open_at_floor: datetime | None = None,
 ) -> Select[str, str, float, datetime, datetime]:
     """Build an index-ordered lookup for one instrument's newest active 1m row.
 
     The active sentinel and row limit are SQL literals so PostgreSQL generic
     plans can use the partial index and cost the single-row lookup. The unique
-    index key guarantees one active row per open time.
+    index key guarantees one active row per open time. When ``open_at_floor``
+    is supplied, PostgreSQL can prune older daily ``candles`` partitions before
+    probing the active partial index.
 
     Args:
         instrument_public_id: Exact instrument ID or correlated outer column.
+        open_at_floor: Optional inclusive lower bound on ``Candle.open_at`` for
+            partition-pruned Pass-1 lookups.
 
     Returns:
         Select of the newest active 1m row, including provisional bars.
     """
+    predicates: list[ColumnElement[bool]] = [
+        Candle.instrument_public_id == instrument_public_id,
+        Candle.timeframe == "1m",
+        Candle.known_to == literal(KNOWN_TO_MAX, type_=TZDateTime(), literal_execute=True),
+    ]
+    if open_at_floor is not None:
+        predicates.append(Candle.open_at >= open_at_floor)
     return (
         select(
             Candle.public_id,
@@ -4796,11 +4810,7 @@ def _latest_active_1m_candle_query(
             Candle.open_at,
             Candle.timestamp,
         )
-        .where(
-            Candle.instrument_public_id == instrument_public_id,
-            Candle.timeframe == "1m",
-            Candle.known_to == literal(KNOWN_TO_MAX, type_=TZDateTime(), literal_execute=True),
-        )
+        .where(*predicates)
         .order_by(Candle.open_at.desc())
         .limit(literal(1, literal_execute=True))
     )
@@ -4839,43 +4849,70 @@ def _active_usd_fx_instruments_query() -> Select[str, str, str, str, str | None]
 
 def _active_usd_fx_candle_candidates_query(
     currency: str,
+    *,
+    open_at_floor: datetime | None = None,
+    instrument_public_ids: Sequence[str] | None = None,
+    use_lateral: bool = False,
 ) -> Select[*_UsdFxCandleProjection]:
     """Build the clock-free active 1m candle query for USD forex planes.
 
-    Each candle field is an index probe correlated to an eligible plane.
-    Keeping candles out of the outer FROM prevents the planner from driving
-    the catalog join from candle history. The probes share the statement's
-    read snapshot and identify the same unique active row.
+    Keeping ``candles`` behind a correlated lookup prevents the planner from
+    driving the catalog join from candle history. On PostgreSQL
+    (``use_lateral=True``) a single ``LEFT OUTER JOIN LATERAL (...) ON true``
+    fetches ``public_id``, ``close``, and ``open_at`` in one index probe per
+    eligible FX plane instead of three correlated scalar subqueries. SQLite
+    lacks ``LATERAL`` and retains the three scalar subqueries.
 
     Args:
         currency: Quote currency paired directly or inversely with USD.
+        open_at_floor: Optional inclusive lower bound on ``Candle.open_at`` for
+            partition-pruned Pass-1 lookups.
+        instrument_public_ids: Optional subset of eligible instrument IDs to
+            re-query during an unfloored Pass-2 fallback.
+        use_lateral: Emit ``LEFT OUTER JOIN LATERAL`` (PostgreSQL) instead of
+            three correlated scalar subqueries (SQLite).
 
     Returns:
         One row per eligible forex instrument, with null candle fields where
-        the instrument has no active 1m candle.
+        the instrument has no qualifying active 1m candle.
     """
-    latest_candle = _latest_active_1m_candle_query(Instrument.public_id.expression).correlate(
-        Instrument
+    latest_candle = _latest_active_1m_candle_query(
+        Instrument.public_id.expression,
+        open_at_floor=open_at_floor,
+    ).correlate(Instrument)
+    base = _active_usd_fx_instruments_query().where(
+        or_(
+            (Symbol.base == currency) & (Symbol.quote == "USD"),
+            (Symbol.base == "USD") & (Symbol.quote == currency),
+        ),
     )
-    return (
-        _active_usd_fx_instruments_query()
-        .with_only_columns(
-            latest_candle.with_only_columns(Candle.public_id).scalar_subquery(),
-            Instrument.public_id,
-            Instrument.exchange,
-            Symbol.base,
-            Symbol.quote,
-            latest_candle.with_only_columns(Candle.close).scalar_subquery(),
-            latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+    if instrument_public_ids is not None:
+        base = base.where(Instrument.public_id.in_(instrument_public_ids))
+    if use_lateral:
+        latest_lateral = latest_candle.lateral("latest_candle")
+        return cast(
+            Select[*_UsdFxCandleProjection],
+            base.outerjoin(latest_lateral, true())
+            .with_only_columns(
+                latest_lateral.c.public_id,
+                Instrument.public_id,
+                Instrument.exchange,
+                Symbol.base,
+                Symbol.quote,
+                latest_lateral.c.close,
+                latest_lateral.c.open_at,
+            )
+            .order_by(Instrument.public_id.asc()),
         )
-        .where(
-            or_(
-                (Symbol.base == currency) & (Symbol.quote == "USD"),
-                (Symbol.base == "USD") & (Symbol.quote == currency),
-            ),
-        )
-        .order_by(Instrument.public_id.asc())
-    )
+    return base.with_only_columns(
+        latest_candle.with_only_columns(Candle.public_id).scalar_subquery(),
+        Instrument.public_id,
+        Instrument.exchange,
+        Symbol.base,
+        Symbol.quote,
+        latest_candle.with_only_columns(Candle.close).scalar_subquery(),
+        latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+    ).order_by(Instrument.public_id.asc())
 
 
 _MARKET_SNAPSHOT_REFRESH_EXCHANGES: Final[tuple[str, ...]] = (
@@ -5277,6 +5314,29 @@ class Repository(ABC):
             source-keyed caps for unmapped paper identities.
         """
         ...
+
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Default implementation returns ``None`` so test doubles that do not
+        override this method fail closed. Concrete SQL repositories resolve the
+        active ``Instrument`` + ``Symbol`` rows (and active source twin for
+        paper instruments) atomically at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        del instrument_public_id, as_of
+        return None
 
     @abstractmethod
     async def get_fill_venue_events_for_order_identity(
@@ -13348,6 +13408,76 @@ class SQLAlchemyRepository(Repository):
                 "mapped": True,
             }
 
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Joins the active ``Instrument`` and ``Symbol`` rows at ``as_of`` in one
+        session. For paper instruments carrying ``source_exchange``, also
+        verifies that an active source twin ``Instrument`` row exists for the
+        same ``symbol_public_id`` on ``source_exchange`` at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        async with self.session() as s:
+            i_ts, i_kt = where_active(Instrument, as_of)
+            s_ts, s_kt = where_active(Symbol, as_of)
+            row = (
+                await s.execute(
+                    select(
+                        Instrument.symbol_public_id,
+                        Instrument.exchange,
+                        Instrument.source_exchange,
+                        Symbol.native_symbol,
+                    )
+                    .select_from(Instrument)
+                    .join(Symbol, Instrument.symbol_public_id == Symbol.public_id)
+                    .where(
+                        Instrument.public_id == instrument_public_id,
+                        i_ts,
+                        i_kt,
+                        s_ts,
+                        s_kt,
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            symbol_public_id, exchange, source_exchange, native_symbol = row
+            source_instrument_public_id: str | None
+            if exchange == ExchangeEnum.PAPER.value:
+                if source_exchange:
+                    source_instrument_public_id = (
+                        await s.execute(
+                            select(Instrument.public_id).where(
+                                Instrument.symbol_public_id == symbol_public_id,
+                                Instrument.exchange == source_exchange,
+                                i_ts,
+                                i_kt,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                else:
+                    source_instrument_public_id = None
+            else:
+                source_instrument_public_id = instrument_public_id
+            return {
+                "instrument_public_id": instrument_public_id,
+                "exchange": exchange,
+                "source_exchange": source_exchange,
+                "native_symbol": native_symbol,
+                "source_instrument_public_id": source_instrument_public_id,
+            }
+
     async def get_fill_venue_events_for_order_identity(
         self,
         client_order_id: str,
@@ -13509,10 +13639,55 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as session:
             return {(exchange, symbol) for exchange, symbol in (await session.execute(query)).all()}
 
+    @staticmethod
+    def _usd_fx_candidate_row(row: Row[*_UsdFxCandleProjection]) -> UsdFxCandleCandidateRow:
+        """Project one FX candle query row onto :class:`UsdFxCandleCandidateRow`."""
+        return UsdFxCandleCandidateRow(
+            candle_public_id=cast(str, row[0]),
+            instrument_public_id=row[1],
+            exchange=row[2],
+            base=row[3],
+            quote=cast(str, row[4]),
+            close=cast(float, row[5]),
+            open_at=cast(datetime, row[6]),
+        )
+
+    @staticmethod
+    async def _load_latest_active_1m_candle(
+        session: AsyncSession,
+        instrument_public_id: str,
+        *,
+        open_at_floor: datetime,
+    ) -> Row[str, str, float, datetime, datetime] | None:
+        """Read one instrument's newest active 1m candle with a two-pass partition bound.
+
+        Pass 1 bounds ``open_at >= open_at_floor`` so PostgreSQL prunes old
+        daily partitions. Pass 2 runs unfloored only when Pass 1 finds no row,
+        preserving exact semantics for aged or historical marks.
+        """
+        row = (
+            await session.execute(
+                _latest_active_1m_candle_query(
+                    instrument_public_id,
+                    open_at_floor=open_at_floor,
+                )
+            )
+        ).one_or_none()
+        if row is not None:
+            return row
+        return (
+            await session.execute(_latest_active_1m_candle_query(instrument_public_id))
+        ).one_or_none()
+
     async def get_active_usd_fx_candle_candidates(
         self, currency: str
     ) -> list[UsdFxCandleCandidateRow]:
         """Join current forex metadata, venue capability and newest active 1m candle.
+
+        Pass 1 bounds ``open_at`` by :data:`_CANDLE_ID_CACHE_LOOKBACK` so
+        PostgreSQL prunes old daily partitions and uses a single ``LATERAL``
+        probe per plane. Pass 2 queries unfloored only for planes that returned
+        no recent candle in Pass 1.
 
         Args:
             currency: Quote currency paired directly or inversely with USD.
@@ -13521,21 +13696,36 @@ class SQLAlchemyRepository(Repository):
             All current eligible planes with their newest active 1m candle close
             without choosing a venue or price in SQL.
         """
+        use_lateral = self.dialect_name == "postgresql"
+        open_at_floor = datetime.now(UTC) - _CANDLE_ID_CACHE_LOOKBACK
         async with self.session() as session:
-            result = await session.execute(_active_usd_fx_candle_candidates_query(currency))
-            return [
-                UsdFxCandleCandidateRow(
-                    candle_public_id=cast(str, row[0]),
-                    instrument_public_id=row[1],
-                    exchange=row[2],
-                    base=row[3],
-                    quote=cast(str, row[4]),
-                    close=row[5],
-                    open_at=row[6],
+            pass1_rows = (
+                await session.execute(
+                    _active_usd_fx_candle_candidates_query(
+                        currency,
+                        open_at_floor=open_at_floor,
+                        use_lateral=use_lateral,
+                    )
                 )
-                for row in result.all()
-                if row[6] is not None
-            ]
+            ).all()
+            resolved: dict[str, UsdFxCandleCandidateRow] = {
+                row[1]: self._usd_fx_candidate_row(row) for row in pass1_rows if row[6] is not None
+            }
+            missing_ids = [row[1] for row in pass1_rows if row[6] is None]
+            if missing_ids:
+                pass2_rows = (
+                    await session.execute(
+                        _active_usd_fx_candle_candidates_query(
+                            currency,
+                            instrument_public_ids=missing_ids,
+                            use_lateral=use_lateral,
+                        )
+                    )
+                ).all()
+                for row in pass2_rows:
+                    if row[6] is not None:
+                        resolved[row[1]] = self._usd_fx_candidate_row(row)
+            return [resolved[inst_id] for inst_id in sorted(resolved)]
 
     async def get_active_latest_1m_candle_price(
         self, instrument_public_id: str
@@ -13545,6 +13735,8 @@ class SQLAlchemyRepository(Repository):
         Uses ``known_to == KNOWN_TO_MAX`` without a caller-clock ``timestamp <= as_of``
         cutoff so a lagging reader never misses a newly written 1m bar. Includes
         provisional (``complete=False``), calculated, native, and synthesized bars.
+        Queries with a recent :data:`_CANDLE_ID_CACHE_LOOKBACK` partition-pruning
+        floor first and falls back unfloored only when no recent candle exists.
 
         Args:
             instrument_public_id: Instrument identity to resolve.
@@ -13552,9 +13744,13 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Newest active 1m candle row, or ``None`` when no active 1m row exists.
         """
+        open_at_floor = datetime.now(UTC) - _CANDLE_ID_CACHE_LOOKBACK
         async with self.session() as session:
-            result = await session.execute(_latest_active_1m_candle_query(instrument_public_id))
-            row = result.one_or_none()
+            row = await self._load_latest_active_1m_candle(
+                session,
+                instrument_public_id,
+                open_at_floor=open_at_floor,
+            )
             if row is None:
                 return None
             return ActiveCandlePriceRow(
@@ -25189,19 +25385,19 @@ class SQLAlchemyRepository(Repository):
             s,
             [annulment.target_execution_public_id for annulment in annulment_rows],
         )
-        executions, annulments = self._validate_pnl_timeline_execution_prefix(
-            _PnlTimelineExecutionPrefixSource(
-                wallet_public_id=wallet_public_id,
-                mode=mode,
-                watermarks=watermarks,
-                source_rows=source_rows,
-                fill_rows=fill_rows,
-                native_symbols_by_symbol_public_id=native_symbols_by_symbol_public_id,
-                order_instrument_ids_by_scope=order_instrument_ids_by_scope,
-                annulment_rows=annulment_rows,
-                annulment_witnesses=annulment_witnesses,
-            )
+        prefix_source = _PnlTimelineExecutionPrefixSource(
+            wallet_public_id=wallet_public_id,
+            mode=mode,
+            watermarks=watermarks,
+            source_rows=source_rows,
+            fill_rows=fill_rows,
+            native_symbols_by_symbol_public_id=native_symbols_by_symbol_public_id,
+            order_instrument_ids_by_scope=order_instrument_ids_by_scope,
+            annulment_rows=annulment_rows,
+            annulment_witnesses=annulment_witnesses,
         )
+        executions, annulments = self._validate_pnl_timeline_execution_prefix(prefix_source)
+        await self._attach_pnl_timeline_spot_financing(s, prefix_source, executions)
         prefix = PnlTimelineExecutionPrefix(
             watermarks=watermarks, executions=executions, annulments=annulments
         )
@@ -25446,20 +25642,20 @@ class SQLAlchemyRepository(Repository):
             s,
             [row.target_execution_public_id for row in annulment_rows],
         )
-        return self._validate_pnl_timeline_execution_suffix(
-            _PnlTimelineExecutionPrefixSource(
-                wallet_public_id=request.wallet_public_id,
-                mode=request.mode,
-                watermarks=dict(request.generation_watermarks),
-                source_rows=source_rows,
-                fill_rows=fill_rows,
-                native_symbols_by_symbol_public_id=native_symbols,
-                order_instrument_ids_by_scope=order_instrument_ids_by_scope,
-                annulment_rows=annulment_rows,
-                annulment_witnesses=witnesses,
-            ),
-            request,
+        suffix_source = _PnlTimelineExecutionPrefixSource(
+            wallet_public_id=request.wallet_public_id,
+            mode=request.mode,
+            watermarks=dict(request.generation_watermarks),
+            source_rows=source_rows,
+            fill_rows=fill_rows,
+            native_symbols_by_symbol_public_id=native_symbols,
+            order_instrument_ids_by_scope=order_instrument_ids_by_scope,
+            annulment_rows=annulment_rows,
+            annulment_witnesses=witnesses,
         )
+        suffix = self._validate_pnl_timeline_execution_suffix(suffix_source, request)
+        await self._attach_pnl_timeline_spot_financing(s, suffix_source, suffix["executions"])
+        return suffix
 
     async def get_pnl_timeline_execution_suffix_at_watermarks(
         self,
@@ -27492,28 +27688,44 @@ class SQLAlchemyRepository(Repository):
         valuation_public_ids: Sequence[str],
         as_of: datetime,
     ) -> dict[str, tuple[float, datetime]]:
-        """Read latest active 1m candle marks for a batch of valuation instruments."""
-        unique_ids = list(dict.fromkeys(valuation_public_ids))
-        if not unique_ids:
-            return {}
-        latest_candle = _latest_active_1m_candle_query(Instrument.public_id.expression).correlate(
-            Instrument
-        )
-        stmt = select(
-            Instrument.public_id,
-            latest_candle.with_only_columns(Candle.close).scalar_subquery(),
-            latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
-        ).where(
-            Instrument.public_id.in_(unique_ids),
-            Instrument.known_to == KNOWN_TO_MAX,
-        )
+        """Read latest active 1m candle marks for a batch of valuation instruments.
+
+        Pass 1 bounds ``open_at`` by :data:`_CANDLE_ID_CACHE_LOOKBACK` so
+        PostgreSQL prunes old daily partitions. Pass 2 repeats the query
+        without the bound only for instruments with no candle in Pass 1.
+
+        Args:
+            session: Session of the position query.
+            valuation_public_ids: Instruments whose candles value the positions.
+            as_of: Instant the marks are read for.
+
+        Returns:
+            Usable close and open time per instrument; instruments without one are absent.
+        """
+        pending = list(dict.fromkeys(valuation_public_ids))
         quotes: dict[str, tuple[float, datetime]] = {}
-        for inst_id, close, open_at in (await session.execute(stmt)).all():
-            if open_at is None:
-                continue
-            quote = candle_mark(close, open_at, as_of)
-            if quote is not None:
-                quotes[inst_id] = quote
+        for open_at_floor in (as_of - _CANDLE_ID_CACHE_LOOKBACK, None):
+            if not pending:
+                break
+            latest_candle = _latest_active_1m_candle_query(
+                Instrument.public_id.expression, open_at_floor=open_at_floor
+            ).correlate(Instrument)
+            stmt = select(
+                Instrument.public_id,
+                latest_candle.with_only_columns(Candle.close).scalar_subquery(),
+                latest_candle.with_only_columns(Candle.open_at).scalar_subquery(),
+            ).where(
+                Instrument.public_id.in_(pending),
+                Instrument.known_to == KNOWN_TO_MAX,
+            )
+            pending = []
+            for inst_id, close, open_at in (await session.execute(stmt)).all():
+                if open_at is None:
+                    pending.append(inst_id)
+                    continue
+                quote = candle_mark(close, open_at, as_of)
+                if quote is not None:
+                    quotes[inst_id] = quote
         return quotes
 
     @classmethod
@@ -32141,20 +32353,14 @@ class SQLAlchemyRepository(Repository):
             )
             return list(result.scalars().all())
 
-    async def get_shard_fill_financing(
+    async def _load_shard_fill_financing_classifications(
         self,
         shard_key: str,
         wallet_public_id: str,
         since: datetime | None = None,
-    ) -> Literal["spot", "margin"] | None:
-        """Classify every witnessed fill from consistent, fully scoped order intent.
-
-        NULL leverage means no borrowing; a positive integral leverage means
-        margin, including leverage one. Missing, foreign, mixed or conflicting
-        evidence never authorizes either classification. Current versions are
-        selected without coordinator-clock filters. An optional current-cycle
-        boundary retains unknown venue timestamps so uncertainty fails closed.
-        """
+        until_venue_event_id: int | None = None,
+    ) -> set[Literal["spot", "margin", "unknown", "conflict"]] | None:
+        """Load per-fill durable financing classifications for one shard window."""
         parsed = parse_shard_key(shard_key)
         if parsed is None or not wallet_public_id:
             return None
@@ -32168,22 +32374,67 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(
                     or_(VenueEvent.venue_timestamp >= since, VenueEvent.venue_timestamp.is_(None))
                 )
+            if until_venue_event_id is not None:
+                query = query.where(VenueEvent.id <= until_venue_event_id)
             events = list((await session.execute(query)).scalars().all())
             scope = (wallet_public_id, parsed[0], parsed[1], parsed[2], shard_key)
-            if not events or not all(
-                self._financing_fill_scope_matches(event, scope, since) for event in events
-            ):
+            if not events:
                 return None
-            evidence = await self._get_fill_financing_orders(session, events)
-            evidence.extend(await self._get_fill_financing_commands(session, events))
-        classifications = {
-            self._fill_financing_from_evidence(event, evidence, scope) for event in events
-        }
+            if not all(self._financing_fill_scope_matches(event, scope, since) for event in events):
+                return {"conflict"}
+            client_ids = {event.client_order_id for event in events if event.client_order_id}
+            command_ids = {event.command_public_id for event in events if event.command_public_id}
+            evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
+        return {self._fill_financing_from_evidence(event, evidence, scope) for event in events}
+
+    async def get_shard_fill_financing(
+        self,
+        shard_key: str,
+        wallet_public_id: str,
+        since: datetime | None = None,
+        until_venue_event_id: int | None = None,
+    ) -> Literal["spot", "margin"] | None:
+        """Classify every witnessed fill from consistent, fully scoped order intent.
+
+        NULL leverage means no borrowing; a positive integral leverage means
+        margin, including leverage one. Missing, foreign, mixed or conflicting
+        evidence never authorizes either classification. Current versions are
+        selected without coordinator-clock filters. An optional current-cycle
+        boundary retains unknown venue timestamps so uncertainty fails closed,
+        and an optional venue-event watermark bounds checkpoint queries to fills
+        at or before that checkpoint.
+        """
+        classifications = await self._load_shard_fill_financing_classifications(
+            shard_key,
+            wallet_public_id,
+            since=since,
+            until_venue_event_id=until_venue_event_id,
+        )
         if classifications == {"spot"}:
             return "spot"
         if classifications == {"margin"}:
             return "margin"
         return None
+
+    async def get_shard_pool_spot_financing(
+        self,
+        shard_key: str,
+        wallet_public_id: str,
+        since: datetime | None = None,
+        until_venue_event_id: int | None = None,
+    ) -> Literal["spot", "margin", "unknown", "conflict"] | None:
+        """Classify active checkpoint pool financing, distinguishing conflicts from absence."""
+        classifications = await self._load_shard_fill_financing_classifications(
+            shard_key,
+            wallet_public_id,
+            since=since,
+            until_venue_event_id=until_venue_event_id,
+        )
+        if classifications is None:
+            return None
+        if "conflict" in classifications or len(classifications) != 1:
+            return "conflict"
+        return next(iter(classifications))
 
     @staticmethod
     def _financing_fill_scope_matches(
@@ -32200,13 +32451,247 @@ class SQLAlchemyRepository(Repository):
             event.shard_key,
         ) == scope and (since is None or event.venue_timestamp is not None)
 
-    @staticmethod
-    async def _get_fill_financing_orders(
+    async def get_fill_financing(
+        self,
+        events: Sequence[VenueEventRow],
+    ) -> dict[int, Literal["spot", "margin", "unknown", "conflict"]]:
+        """Classify durable scoped cash/margin financing for fill venue events.
+
+        Matches each fill against current ``Order`` and ``TradeCommand`` rows
+        within the exact ``(wallet, exchange, instrument, mode, shard_key)``
+        scope. Unanimous ``None`` leverage yields ``"spot"``, unanimous positive
+        integer leverage yields ``"margin"``, absent legacy witnesses yield
+        ``"unknown"``, and contradictory, foreign, or malformed witnesses fail
+        closed to ``"conflict"``.
+        """
+        if not events:
+            return {}
+        client_ids = {
+            cid for event in events if (cid := event.get("client_order_id")) is not None and cid
+        }
+        command_ids = {
+            cmd for event in events if (cmd := event.get("command_public_id")) is not None and cmd
+        }
+        if not client_ids and not command_ids:
+            return {event["id"]: "unknown" for event in events}
+        async with self.session() as session:
+            evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
+        return {
+            event["id"]: self._venue_event_financing_from_evidence(event, evidence)
+            for event in events
+        }
+
+    async def _attach_pnl_timeline_spot_financing(
+        self,
         session: AsyncSession,
-        events: list[VenueEvent],
+        source: _PnlTimelineExecutionPrefixSource,
+        executions: list[PnlTimelineOpeningExecutionRow],
+    ) -> None:
+        """Attach scoped cash/margin financing onto Kraken Spot timeline executions."""
+        spot_rows = [row for row in executions if row["exchange"] == ExchangeEnum.KRAKEN]
+        if not spot_rows:
+            return
+        symbols_by_exec = self._pnl_timeline_symbols_by_execution(source)
+        commands_by_key = self._pnl_timeline_commands_by_fill_key(source.fill_rows)
+        client_ids = {cid for row in spot_rows if (cid := row.get("client_order_id"))}
+        command_ids = {
+            cmd
+            for row in spot_rows
+            for cmd in commands_by_key.get((row["client_order_id"], row["shard_key"]), set())
+        }
+        evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
+        for row in spot_rows:
+            row["spot_financing"] = self._classify_pnl_timeline_spot_row(
+                row,
+                source=source,
+                native_symbol=symbols_by_exec.get(row["public_id"]),
+                witness_commands=commands_by_key.get(
+                    (row["client_order_id"], row["shard_key"]),
+                    set(),
+                ),
+                evidence=evidence,
+            )
+
+    @staticmethod
+    def _pnl_timeline_symbols_by_execution(
+        source: _PnlTimelineExecutionPrefixSource,
+    ) -> dict[str, str]:
+        """Map each certified execution to its unique native symbol when proven."""
+        symbols: dict[str, str] = {}
+        for execution, _order, instrument in source.source_rows:
+            if instrument is None:
+                continue
+            names = source.native_symbols_by_symbol_public_id.get(instrument.symbol_public_id, ())
+            if len(names) == 1:
+                symbols[execution.public_id] = next(iter(names))
+        return symbols
+
+    @staticmethod
+    def _pnl_timeline_commands_by_fill_key(
+        fill_rows: Sequence[VenueEvent],
+    ) -> dict[tuple[str | None, str], set[str]]:
+        """Group durable witness command identifiers by ``(client_order_id, shard_key)``."""
+        commands: dict[tuple[str | None, str], set[str]] = {}
+        for witness in fill_rows:
+            if witness.command_public_id:
+                commands.setdefault((witness.client_order_id, witness.shard_key), set()).add(
+                    witness.command_public_id
+                )
+        return commands
+
+    @staticmethod
+    def _classify_pnl_timeline_spot_row(
+        row: PnlTimelineOpeningExecutionRow,
+        *,
+        source: _PnlTimelineExecutionPrefixSource,
+        native_symbol: str | None,
+        witness_commands: set[str],
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
+        """Classify one Kraken Spot timeline execution using the shared financing rules."""
+        if len(witness_commands) > 1:
+            return "conflict"
+        if native_symbol is None or not source.wallet_public_id:
+            return "unknown"
+        command_id = next(iter(witness_commands)) if witness_commands else None
+        scope = (
+            source.wallet_public_id,
+            row["exchange"],
+            native_symbol,
+            source.mode,
+            row["shard_key"],
+        )
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=row["client_order_id"],
+            command_id=command_id,
+            scope=scope,
+            evidence=evidence,
+        )
+
+    @staticmethod
+    def _venue_event_financing_from_evidence(
+        event: VenueEventRow,
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
+        """Classify one fill VenueEventRow using the shared scoped financing rules."""
+        wallet_public_id = event.get("wallet_public_id") or ""
+        if not wallet_public_id:
+            return "unknown"
+        scope = (
+            wallet_public_id,
+            event["exchange"],
+            event["instrument"],
+            event["mode"],
+            event["shard_key"],
+        )
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=event.get("client_order_id"),
+            command_id=event.get("command_public_id"),
+            scope=scope,
+            evidence=evidence,
+        )
+
+    @staticmethod
+    def _resolve_financing_client_id(
+        client_id: str | None,
+        command_id: str | None,
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> tuple[Literal["ok", "unknown", "conflict"], str | None]:
+        """Resolve explicit or uniquely command-derived client order identity."""
+        if client_id:
+            return "ok", client_id
+        if not command_id:
+            return "unknown", None
+        cmd_matches = [item for item in evidence if item.command_public_id == command_id]
+        if not cmd_matches:
+            return "unknown", None
+        if len(cmd_matches) != 1 or not cmd_matches[0].client_order_id:
+            return "conflict", None
+        return "ok", cmd_matches[0].client_order_id
+
+    @staticmethod
+    def _classify_fill_financing(
+        *,
+        client_id: str | None,
+        command_id: str | None,
+        scope: tuple[str, str, str, str, str],
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
+        """Require every matching witness to agree on scope and exact leverage."""
+        status, effective_client_id = SQLAlchemyRepository._resolve_financing_client_id(
+            client_id,
+            command_id,
+            evidence,
+        )
+        if status != "ok":
+            return status
+        matches = [
+            item
+            for item in evidence
+            if item.client_order_id == effective_client_id
+            or (command_id and item.command_public_id == command_id)
+        ]
+        if not matches:
+            return "unknown"
+        if not all(
+            SQLAlchemyRepository._financing_row_scope_matches(
+                item,
+                effective_client_id,
+                command_id,
+                scope,
+            )
+            for item in matches
+        ):
+            return "conflict"
+        command_ids = {item.command_public_id for item in matches if item.command_public_id}
+        if len(command_ids) > 1 or (command_id and not command_ids):
+            return "conflict"
+        leverages = {item.leverage for item in matches}
+        if leverages == {None}:
+            return "spot"
+        if len(leverages) != 1:
+            return "conflict"
+        leverage = next(iter(leverages))
+        return "margin" if type(leverage) is int and leverage > 0 else "conflict"
+
+    @staticmethod
+    async def _load_fill_financing_evidence(
+        session: AsyncSession,
+        client_ids: set[str],
+        command_ids: set[str],
     ) -> list[_FillFinancingEvidence]:
-        """Load current order evidence, retaining unresolved or foreign identities."""
-        client_ids = {event.client_order_id for event in events if event.client_order_id}
+        """Load commands first, then sibling commands and orders for derived client ids."""
+        if not client_ids and not command_ids:
+            return []
+        commands = await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+            session,
+            client_ids,
+            command_ids,
+        )
+        derived_client_ids = {
+            item.client_order_id
+            for item in commands
+            if item.client_order_id and item.client_order_id not in client_ids
+        }
+        all_client_ids = client_ids | derived_client_ids
+        if derived_client_ids:
+            commands = await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+                session,
+                all_client_ids,
+                command_ids,
+            )
+        orders = await SQLAlchemyRepository._get_fill_financing_orders_by_ids(
+            session,
+            all_client_ids,
+        )
+        return [*orders, *commands]
+
+    @staticmethod
+    async def _get_fill_financing_orders_by_ids(
+        session: AsyncSession,
+        client_ids: set[str],
+    ) -> list[_FillFinancingEvidence]:
+        """Load current order financing evidence for a set of client order ids."""
         result = await session.execute(
             select(Order, Instrument.exchange, Symbol.native_symbol)
             .outerjoin(
@@ -32240,13 +32725,12 @@ class SQLAlchemyRepository(Repository):
         ]
 
     @staticmethod
-    async def _get_fill_financing_commands(
+    async def _get_fill_financing_commands_by_ids(
         session: AsyncSession,
-        events: list[VenueEvent],
+        client_ids: set[str],
+        command_ids: set[str],
     ) -> list[_FillFinancingEvidence]:
-        """Load current create/submit intents by either durable fill identifier."""
-        client_ids = {event.client_order_id for event in events if event.client_order_id}
-        command_ids = {event.command_public_id for event in events if event.command_public_id}
+        """Load current create/submit intents for explicit client or command ids."""
         result = await session.execute(
             select(TradeCommand).where(
                 or_(
@@ -32276,47 +32760,31 @@ class SQLAlchemyRepository(Repository):
         event: VenueEvent,
         evidence: list[_FillFinancingEvidence],
         scope: tuple[str, str, str, str, str],
-    ) -> Literal["spot", "margin"] | None:
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
         """Require every matching witness to agree on identity and exact leverage."""
-        matches = [
-            item
-            for item in evidence
-            if (event.client_order_id and item.client_order_id == event.client_order_id)
-            or (event.command_public_id and item.command_public_id == event.command_public_id)
-        ]
-        if not matches or not all(
-            SQLAlchemyRepository._financing_intent_scope_matches(item, event, scope)
-            for item in matches
-        ):
-            return None
-        command_ids = {item.command_public_id for item in matches if item.command_public_id}
-        if len(command_ids) > 1 or (event.command_public_id and not command_ids):
-            return None
-        leverages = {item.leverage for item in matches}
-        if leverages == {None}:
-            return "spot"
-        if len(leverages) != 1:
-            return None
-        leverage = next(iter(leverages))
-        if type(leverage) is int and leverage > 0:
-            return "margin"
-        return None
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=event.client_order_id,
+            command_id=event.command_public_id,
+            scope=scope,
+            evidence=evidence,
+        )
 
     @staticmethod
-    def _financing_intent_scope_matches(
+    def _financing_row_scope_matches(
         item: _FillFinancingEvidence,
-        event: VenueEvent,
+        client_id: str | None,
+        command_id: str | None,
         scope: tuple[str, str, str, str, str],
     ) -> bool:
         """Reject foreign witnesses and conflicting explicit command identifiers."""
         return (
             (item.wallet_public_id, item.exchange, item.instrument, item.mode) == scope[:4]
             and (item.shard_key is None or item.shard_key == scope[4])
-            and (not event.client_order_id or item.client_order_id == event.client_order_id)
+            and (not client_id or item.client_order_id == client_id)
             and (
-                not event.command_public_id
+                not command_id
                 or item.command_public_id is None
-                or item.command_public_id == event.command_public_id
+                or item.command_public_id == command_id
             )
         )
 

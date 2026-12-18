@@ -954,7 +954,8 @@ async def test_current_position_marks_query_count_stays_constant(tmp_path: Path)
         positions mixing live spot, mapped paper sharing a source instrument,
         unmapped paper, and a candle-less spot instrument,
     When: get_positions runs with current_marks=True and current_marks=False,
-    Then: query count stays constant at 3 SELECTs regardless of position count,
+    Then: current reads take 3 SELECTs when every candle is recent and one more,
+        whatever the position count, when some instrument has no recent candle;
         empty current reads execute 1 SELECT, and every row preserves exact
         current vs historical valuation semantics.
     """
@@ -1022,7 +1023,8 @@ async def test_current_position_marks_query_count_stays_constant(tmp_path: Path)
         repo, close_at, current_marks=True
     )
     assert len(six_rows) == 6
-    assert six_selects == one_selects == 3
+    assert one_selects == 3
+    assert six_selects == 4
     by_inst = {str(r["instrument_public_id"]): r for r in six_rows}
     assert by_inst[btc_spot]["mark_price"] == 110.0
     assert by_inst[btc_paper]["mark_price"] == 110.0
