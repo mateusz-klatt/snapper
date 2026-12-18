@@ -674,7 +674,7 @@ class TestLiveCandles:
         live = _NOW - timedelta(minutes=2)
         repo.get_live_candle_evidence.return_value = _evidence(live)
         await watchdog._tick(now=_NOW)
-        reached = live + timedelta(seconds=660)
+        reached = live + timedelta(seconds=360)
         repo.get_live_candle_evidence.return_value = _evidence(
             None, reached - timedelta(seconds=4), reached - timedelta(seconds=173)
         )
@@ -685,11 +685,12 @@ class TestLiveCandles:
         frame = publisher.send.await_args.args[1]
         assert frame.status is HealthStatusEnum.WARNING
         assert frame.meta["reason"] == "live_candles_stopped"
-        assert frame.meta["silent_seconds"] == 600
+        assert frame.meta["silent_seconds"] == 300
+        assert frame.meta["threshold_seconds"] == 300
         assert frame.meta["last_trade_age_seconds"] == 4
         assert frame.meta["last_trade_late_seconds"] == 169
         repo.get_live_candle_evidence.assert_awaited_with(
-            exchange="kraken", since=reached - timedelta(seconds=660), now=reached
+            exchange="kraken", since=reached - timedelta(seconds=360), now=reached
         )
 
     @pytest.mark.asyncio
@@ -703,7 +704,7 @@ class TestLiveCandles:
         watchdog, _repo, publisher = self._watchdog(monkeypatch)
         await watchdog._tick(now=_NOW)
         publisher.send.assert_not_awaited()
-        await watchdog._tick(now=_NOW + timedelta(seconds=600))
+        await watchdog._tick(now=_NOW + timedelta(seconds=300))
         frame = publisher.send.await_args.args[1]
         assert frame.meta["last_trade_age_seconds"] is None
         assert frame.meta["last_trade_late_seconds"] is None

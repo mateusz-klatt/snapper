@@ -102,6 +102,11 @@ MIN_THRESHOLD_SECONDS: Final = 120
 healthy pipeline (a candle for minute M lands around M+1m plus flush
 lag), so thresholds under two minutes would page on normal operation."""
 
+LIVE_CANDLE_THRESHOLD_SECONDS: Final = 300
+"""Upper limit of the threshold for candles built from live trades. A
+strategy on 5m bars refuses a bar older than five minutes, so after that
+time without live candles it can neither buy nor sell."""
+
 _CANDLE_MINUTE_SECONDS: Final = 60
 """A candle's ``open_at`` marks its minute START; the exchange was
 provably alive until ``open_at + 60 s``, so silence is measured from
@@ -515,7 +520,7 @@ class MarketDataWatchdog:
         """
         exchange = row["exchange"]
         latest_open_at = row["latest_open_at"]
-        threshold_seconds = self.threshold_for(exchange)
+        threshold_seconds = min(self.threshold_for(exchange), LIVE_CANDLE_THRESHOLD_SECONDS)
         if threshold_seconds <= 0 or latest_open_at is None:
             return None
         minute = timedelta(seconds=_CANDLE_MINUTE_SECONDS)
