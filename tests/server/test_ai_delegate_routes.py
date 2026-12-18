@@ -12,6 +12,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta as _td
 from typing import Any
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock as _Magic
 from unittest.mock import patch as _patch
 
@@ -1826,66 +1827,47 @@ class TestAiDelegatesFeatureFlagGate:
     rest of the AI surface is disabled.
     """
 
-    def test_flag_off_raises_custom_error(self) -> None:
+    @pytest.mark.asyncio
+    async def test_flag_off_raises_custom_error(self) -> None:
         """Flag off → :class:`AiIntegrationDisabledError` raised.
 
-        Given: a settings service whose ``get_setting`` returns
-            ``False`` for ``ai_integration_enabled``,
+        Given: a settings service that reports the integration as off,
         When: the dependency runs,
         Then: it raises :class:`AiIntegrationDisabledError` so the
             app-level handler can translate it to the structured
             503 envelope that mirrors the MCP sub-app.
         """
-        settings_service = _Magic()
-        settings_service.get_setting.return_value = False
         request = _Magic()
-        request.app.state.settings_service = settings_service
+        request.app.state.settings_service.ai_integration_enabled = AsyncMock(return_value=False)
         with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError) as exc:
-            ai_delegate_routes.require_ai_integration_enabled(request)
+            await ai_delegate_routes.require_ai_integration_enabled(request)
         assert "AI integration is disabled" in str(exc.value)
 
-    def test_flag_on_returns_none(self) -> None:
+    @pytest.mark.asyncio
+    async def test_flag_on_passes(self) -> None:
         """Flag on → the dependency passes through silently.
 
-        Given: the setting resolves to ``True``,
+        Given: a settings service that reports the integration as on,
         When: the dependency runs,
-        Then: it returns ``None`` so the downstream route body runs.
+        Then: it does not raise, so the route body runs.
         """
-        settings_service = _Magic()
-        settings_service.get_setting.return_value = True
         request = _Magic()
-        request.app.state.settings_service = settings_service
-        ai_delegate_routes.require_ai_integration_enabled(request)
+        request.app.state.settings_service.ai_integration_enabled = AsyncMock(return_value=True)
+        await ai_delegate_routes.require_ai_integration_enabled(request)
 
-    def test_settings_service_missing_defaults_to_on(self) -> None:
-        """Pre-lifespan startup (no settings service) → default-on.
+    @pytest.mark.asyncio
+    async def test_settings_service_missing_refuses(self) -> None:
+        """Pre-lifespan startup (no settings service) → refused.
 
         Given: ``app.state.settings_service`` is absent (lifespan
             has not populated the singleton yet),
         When: the dependency runs,
-        Then: it returns ``None`` because the flag defaults to
-            enabled — matches the MCP middleware's default-on
-            startup behaviour.
+        Then: it raises, like the MCP middleware's startup behaviour.
         """
         request = _Magic()
         request.app.state = _Magic(spec=["rest_tracker"])
-        ai_delegate_routes.require_ai_integration_enabled(request)
-
-    def test_flag_absent_defaults_to_on(self) -> None:
-        """Settings service returns the ``default`` kwarg → default-on.
-
-        Given: ``get_setting`` is called with
-            ``default=True`` and the key is absent from the DB so
-            the default is returned,
-        When: the dependency runs,
-        Then: it returns ``None`` and the downstream route runs.
-        """
-        settings_service = _Magic()
-        settings_service.get_setting.side_effect = lambda key, default=None: default
-        request = _Magic()
-        request.app.state.settings_service = settings_service
-        ai_delegate_routes.require_ai_integration_enabled(request)
-        settings_service.get_setting.assert_called_with("ai_integration_enabled", default=True)
+        with pytest.raises(ai_delegate_routes.AiIntegrationDisabledError):
+            await ai_delegate_routes.require_ai_integration_enabled(request)
 
     def test_handler_returns_mcp_parity_envelope(self) -> None:
         """Envelope must match MCP 503 parity.

@@ -341,7 +341,9 @@ async def seed(repository: SQLAlchemyRepository, *, trading: str = "enabled") ->
     await seed_loss_anchor(repository, WALLET)
     await attest_cash_credential(repository, WALLET, (credential_id, NOW), NOW)
     prefix = _buy_prefix(WALLET, EXCHANGE, (credential_id, NOW))
-    proof = BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict="ready")
+    proof = BuyVenueProbe(
+        instrument=INSTRUMENT, checked_at=NOW, verdict="ready", scope="account-v1"
+    )
     await persist(
         repository,
         Setting(
@@ -621,7 +623,12 @@ async def record_venue_observation(
     run = await journal(repository)
     assert run is not None
     payload = VenueObservation.model_validate(
-        {"command_id": command_public_id, "checked_at": at, "verdict": verdict}
+        {
+            "command_id": command_public_id,
+            "checked_at": at,
+            "verdict": verdict,
+            "scope": "account-v1",
+        }
     ).model_dump_json()
     async with repository.session() as session:
         key = _key(run.id)

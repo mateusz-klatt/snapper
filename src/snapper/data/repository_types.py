@@ -578,6 +578,7 @@ class OrderInsertRow(TypedDict):
     mode: NotRequired[str]
     leverage: NotRequired[int | None]
     reduce_only: NotRequired[bool]
+    post_only: NotRequired[bool]
     plan_public_id: NotRequired[str | None]
 
 
@@ -639,6 +640,7 @@ class OrderRow(TypedDict):
     error: str | None
     leverage: int | None
     reduce_only: bool
+    post_only: NotRequired[bool]
     wallet_public_id: str | None
     operator_public_id: str | None
     plan_public_id: str | None
@@ -4893,6 +4895,25 @@ class MarketDataFreshnessRow(TypedDict):
 
     exchange: str
     latest_open_at: datetime | None
+
+
+class LiveCandleEvidence(TypedDict):
+    """What an exchange's live trade stream has produced lately.
+
+    Returned by :meth:`Repository.get_live_candle_evidence`. All datetimes are
+    aware UTC.
+
+    Attributes:
+        latest_open_at: ``open_at`` of the newest 1m candle built from live
+            trades in the requested window, or ``None``.
+        trade_received_at: When the newest stored trade was received. Read only
+            when there is no such candle, otherwise ``None``.
+        trade_executed_at: When that trade happened at the venue, or ``None``.
+    """
+
+    latest_open_at: datetime | None
+    trade_received_at: datetime | None
+    trade_executed_at: datetime | None
 
 
 class InstrumentFeedHealthUpsertRow(TypedDict):

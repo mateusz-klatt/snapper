@@ -232,18 +232,21 @@ class PlanExecutorService(RegisterableProcess):
         brief slow-joiner stabilization sleep gives the XPUB/XSUB
         broker time to propagate the subscription before recovery
         starts emitting commands.
+
+        A start that fails or is cancelled before the loops run, for example
+        because recovery cannot read the database, stops the service first.
+        The process launcher does not do it, and each retry would otherwise
+        leak a ZMQ context.
         """
         logger.info("PlanExecutorService starting")
         if self._caps_enforcer is None and isinstance(self.repository, SQLAlchemyRepository):
             pricing = USDConverter(repository=self.repository)
             self._caps_enforcer = TradingCapsEnforcer(repository=self.repository, pricing=pricing)
-        self._setup_subscriber()
-        self._setup_publisher()
-        await self._drain_decision_outbox_once()
-        self._start_decision_outbox_drainer()
-        if self._subscriber is not None:
-            await asyncio.sleep(_SLOW_JOINER_STABILIZATION_S)
-        await self._recover_plans()
+        try:
+            await self._connect_and_recover()
+        except BaseException:
+            await self.stop()
+            raise
         self._running = True
         logger.info(
             "PlanExecutorService started with {} active plans",
@@ -254,6 +257,16 @@ class PlanExecutorService(RegisterableProcess):
         finally:
             await self._stop_decision_outbox_drainer()
 
+    async def _connect_and_recover(self) -> None:
+        """Open the sockets and the decision outbox, then recover active plans."""
+        self._setup_subscriber()
+        self._setup_publisher()
+        await self._drain_decision_outbox_once()
+        self._start_decision_outbox_drainer()
+        if self._subscriber is not None:
+            await asyncio.sleep(_SLOW_JOINER_STABILIZATION_S)
+        await self._recover_plans()
+
     async def stop(self) -> None:
         """Gracefully stop the plan executor."""
         self._running = False
@@ -262,11 +275,11 @@ class PlanExecutorService(RegisterableProcess):
             with contextlib.suppress(Exception):
                 self._subscriber.close()
             self._subscriber = None
-        self._publisher = None
         if self._zmq_context is not None:
             with contextlib.suppress(Exception):
-                self._zmq_context.term()
+                self._zmq_context.destroy(linger=0)
             self._zmq_context = None
+        self._publisher = None
         logger.info("PlanExecutorService stopped")
 
     def _setup_subscriber(self) -> None:

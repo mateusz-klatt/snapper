@@ -788,8 +788,7 @@ class TestRealTransport:
             handshake spends only its own bucket, and the tool call
             spends the per-token bucket.
         """
-        svc = Mock()
-        svc.get_setting.return_value = True
+        svc = Mock(ai_integration_enabled=AsyncMock(return_value=True))
         app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
         claims = _claims(user_public_id="real-transport", jti="real-1").model_copy(
             update={"role": UserRole.AI_REVIEWER, "permissions": [], "permission_scope_version": 2}
@@ -938,8 +937,7 @@ class TestComposedDisconnect:
         Then: no exception escapes, the limiter's ``client_disconnected``
             response is what leaves the stack, and no 500 is attempted.
         """
-        svc = Mock()
-        svc.get_setting.return_value = True
+        svc = Mock(ai_integration_enabled=AsyncMock(return_value=True))
         app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
         claims = _claims(user_public_id="composed-disconnect", jti="cd-1")
         sent: list[Message] = []

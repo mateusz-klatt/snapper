@@ -2782,9 +2782,10 @@ class TestSubscribeCandles:
         """A second subscribe_candles call does not spawn a duplicate aggregator.
 
         Given: A pre-existing aggregator task that is still running,
-        When: subscribe_candles is iterated and immediately closed,
-        Then: The same task object remains the client's aggregator
-            handle (the ``is None or .done()`` guard short-circuits).
+        When: subscribe_candles is iterated and then cancelled,
+        Then: The same task object serves the open stream (the
+            ``is None or .done()`` guard short-circuits), and the stream
+            cancels it when it ends.
         """
 
         async def never_returns() -> None:
@@ -2795,9 +2796,14 @@ class TestSubscribeCandles:
         original_task = client._candle_aggregator_task
         try:
             iterator = client.subscribe_candles(["BTC-USD-PERP"], "1m")
-            with _ctx.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(iterator.__anext__(), timeout=0.05)
+            pending = asyncio.ensure_future(anext(iterator))
+            await asyncio.sleep(0)
             assert client._candle_aggregator_task is original_task
+            assert not original_task.done()
+            pending.cancel()
+            with _ctx.suppress(asyncio.CancelledError):
+                await pending
+            assert original_task.cancelled()
         finally:
             original_task.cancel()
             with _ctx.suppress(asyncio.CancelledError):

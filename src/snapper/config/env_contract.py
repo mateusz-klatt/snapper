@@ -38,7 +38,11 @@ import this module.
 """
 
 import difflib
+from collections.abc import Mapping
 from pathlib import Path
+
+from dotenv.parser import Binding
+from dotenv.parser import parse_stream
 
 from snapper.application.ai_research.trigger import ENV_VARS as AI_RESEARCH_TRIGGER_ENV_VARS
 from snapper.application.ai_review.maintenance import ENV_VARS as AI_REVIEW_MAINTENANCE_ENV_VARS
@@ -59,6 +63,7 @@ from snapper.application.retention.policies import ENV_VARS as RETENTION_ENV_VAR
 from snapper.application.system_metrics.snapshotter import ENV_VARS as SYSTEM_METRICS_ENV_VARS
 from snapper.config.android_push import ENV_VARS as ANDROID_PUSH_ENV_VARS
 from snapper.config.delegate_profile import ENV_VARS as DELEGATE_PROFILE_ENV_VARS
+from snapper.core.event_loop_watchdog import ENV_VARS as EVENT_LOOP_WATCHDOG_ENV_VARS
 from snapper.data.repository import ENV_VARS as DB_ENGINE_ENV_VARS
 from snapper.messaging.infrastructure.tick_probe import ENV_VARS as TICK_PROBE_ENV_VARS
 from snapper.messaging.infrastructure.trade_probe import ENV_VARS as TRADE_PROBE_ENV_VARS
@@ -149,9 +154,27 @@ KNOWN_ENV_KEYS: frozenset[str] = (
     | TICK_PROBE_ENV_VARS
     | TRADE_PROBE_ENV_VARS
     | STRATEGIES_LIVENESS_ENV_VARS
+    | EVENT_LOOP_WATCHDOG_ENV_VARS
     | LOGGING_ENV_VARS
 )
 """Union of every subsystem's env-var contract."""
+
+
+def _format_location(lines: tuple[int, ...]) -> str:
+    """Format one or more 1-based line numbers for an unknown-key diagnostic.
+
+    Args:
+        lines: Ordered 1-based line numbers where an unknown key appeared.
+
+    Returns:
+        Formatted location suffix, or an empty string when no line numbers are present.
+    """
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return f" (line {lines[0]})"
+    joined = ", ".join(str(line) for line in lines)
+    return f" (lines {joined})"
 
 
 class UnknownEnvKeyError(ValueError):
@@ -162,21 +185,37 @@ class UnknownEnvKeyError(ValueError):
         suggestions: Mapping of ``unknown_key -> closest allowlist match``
             from :func:`difflib.get_close_matches`. Empty when no key
             scored above :data:`SUGGESTION_CUTOFF`.
+        locations: Mapping of ``unknown_key -> ordered 1-based line numbers``
+            recorded when auditing a ``.env`` file. Empty when called without
+            line locations.
     """
 
-    def __init__(self, unknown_keys: list[str], suggestions: dict[str, str]) -> None:
-        """Build a human-readable error listing each unknown key.
+    def __init__(
+        self,
+        unknown_keys: list[str],
+        suggestions: dict[str, str],
+        locations: Mapping[str, tuple[int, ...]] | None = None,
+    ) -> None:
+        """Build a human-readable error listing each unknown key and its location.
 
         Args:
             unknown_keys: Offending keys, in first-seen order.
             suggestions: ``unknown_key -> closest allowlist match`` map.
+            locations: Optional mapping of ``unknown_key -> line numbers``.
         """
         self.unknown_keys: list[str] = list(unknown_keys)
         self.suggestions: dict[str, str] = dict(suggestions)
+        self.locations: dict[str, tuple[int, ...]] = (
+            {key: tuple(locations[key]) for key in self.unknown_keys if key in locations}
+            if locations
+            else {}
+        )
         lines: list[str] = ["Unknown env keys in .env (not in shared allowlist):"]
         for key in self.unknown_keys:
+            location = _format_location(self.locations.get(key, ()))
             hint = suggestions.get(key)
-            lines.append(f"  - {key}  (did you mean {hint}?)" if hint else f"  - {key}")
+            suffix = f"  (did you mean {hint}?)" if hint else ""
+            lines.append(f"  - {key}{location}{suffix}")
         lines.append(
             "Register new keys on the owning subsystem's ENV_VARS "
             "frozenset, or as a field on BootstrapSettingsLoader."
@@ -184,12 +223,60 @@ class UnknownEnvKeyError(ValueError):
         super().__init__("\n".join(lines))
 
 
+def _binding_line(binding: Binding) -> int:
+    """Return the 1-based line number where a dotenv assignment begins.
+
+    ``python-dotenv`` includes preceding blank lines inside
+    ``binding.original.string``, so ``binding.original.line`` can point at a
+    leading blank line rather than the assignment itself.
+
+    Args:
+        binding: Parsed dotenv binding from :func:`dotenv.parser.parse_stream`.
+
+    Returns:
+        1-based line number of the first non-blank line in the binding.
+    """
+    raw = binding.original.string
+    leading_ws = raw[: len(raw) - len(raw.lstrip())]
+    return binding.original.line + leading_ws.count("\n")
+
+
+def _parse_env_assignments(path: Path | str) -> list[tuple[str, int]]:
+    """Parse a ``.env`` file using python-dotenv grammar and return ``(KEY, line)`` pairs.
+
+    Skips blank lines, ``#`` comment lines, malformed lines without a valid
+    assignment, lines without ``=``, and continuation lines inside quoted
+    multiline values. Keys are upper-cased so matches honour pydantic's
+    ``case_sensitive=False`` contract.
+
+    Args:
+        path: Path to the ``.env`` file.
+
+    Returns:
+        Ordered list of ``(upper_key, one_based_line)`` tuples. Empty when
+        the file does not exist.
+    """
+    assignments: list[tuple[str, int]] = []
+    env_path = Path(path)
+    if not env_path.exists():
+        return assignments
+    with env_path.open("r", encoding="utf-8") as stream:
+        for binding in parse_stream(stream):
+            key = (binding.key or "").strip().upper()
+            if binding.error or not key or binding.value is None:
+                continue
+            assignments.append((key, _binding_line(binding)))
+    return assignments
+
+
 def parse_env_file(path: Path | str) -> list[str]:
     """Parse a ``.env`` file and return its KEY names (in declaration order).
 
-    Skips blank lines, ``#`` comment lines, and lines without ``=``.
-    Empty keys (``=value`` style) are dropped. Keys are upper-cased so
-    matches honour pydantic's ``case_sensitive=False`` contract.
+    Uses :func:`dotenv.parser.parse_stream` so quoted multiline values are
+    parsed with the same dotenv grammar that :class:`BootstrapSettingsLoader`
+    uses, while skipping blank lines, comments, malformed assignments, and
+    lines without ``=``. Keys are upper-cased so matches honour pydantic's
+    ``case_sensitive=False`` contract.
 
     Args:
         path: Path to the ``.env`` file.
@@ -198,23 +285,15 @@ def parse_env_file(path: Path | str) -> list[str]:
         Ordered list of upper-cased env var names. Empty list when the
         file does not exist.
     """
-    keys: list[str] = []
-    p = Path(path)
-    if not p.exists():
-        return keys
-    for raw_line in p.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        key = line.split("=", 1)[0].strip()
-        if key:
-            keys.append(key.upper())
-    return keys
+    return [key for key, _ in _parse_env_assignments(path)]
 
 
-def validate_env_keys(keys: list[str], allowed: frozenset[str] = KNOWN_ENV_KEYS) -> None:
+def validate_env_keys(
+    keys: list[str],
+    allowed: frozenset[str] = KNOWN_ENV_KEYS,
+    *,
+    locations: Mapping[str, tuple[int, ...]] | None = None,
+) -> None:
     """Validate a list of env var names against the allowlist.
 
     Args:
@@ -223,12 +302,14 @@ def validate_env_keys(keys: list[str], allowed: frozenset[str] = KNOWN_ENV_KEYS)
             upper-case themselves).
         allowed: Allowlist of permitted keys. Defaults to
             :data:`KNOWN_ENV_KEYS`.
+        locations: Optional mapping of ``key -> ordered 1-based line numbers``
+            included in :class:`UnknownEnvKeyError` diagnostics.
 
     Raises:
         UnknownEnvKeyError: If any key falls outside ``allowed``. The
-            exception lists every offender with a :mod:`difflib`
-            suggestion when a close match (>= :data:`SUGGESTION_CUTOFF`)
-            exists.
+            exception lists every offender with its line location (when
+            provided) and a :mod:`difflib` suggestion when a close match
+            (>= :data:`SUGGESTION_CUTOFF`) exists.
     """
     unknown: list[str] = []
     seen: set[str] = set()
@@ -245,7 +326,7 @@ def validate_env_keys(keys: list[str], allowed: frozenset[str] = KNOWN_ENV_KEYS)
         matches = difflib.get_close_matches(key, allowed_list, n=1, cutoff=SUGGESTION_CUTOFF)
         if matches:
             suggestions[key] = matches[0]
-    raise UnknownEnvKeyError(unknown, suggestions)
+    raise UnknownEnvKeyError(unknown, suggestions, locations=locations)
 
 
 def validate_env_file(path: Path | str = DEFAULT_ENV_FILE) -> None:
@@ -264,6 +345,13 @@ def validate_env_file(path: Path | str = DEFAULT_ENV_FILE) -> None:
         UnknownEnvKeyError: If the file contains keys outside the
             shared allowlist.
     """
-    keys = parse_env_file(path)
-    if keys:
-        validate_env_keys(keys)
+    assignments = _parse_env_assignments(path)
+    if not assignments:
+        return
+    keys: list[str] = []
+    lines_by_key: dict[str, list[int]] = {}
+    for key, line in assignments:
+        keys.append(key)
+        lines_by_key.setdefault(key, []).append(line)
+    locations = {key: tuple(lines) for key, lines in lines_by_key.items()}
+    validate_env_keys(keys, locations=locations)

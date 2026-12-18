@@ -50,6 +50,9 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.candle_identity import deterministic_candle_public_id
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_TICK_PERSISTENCE_LOSS
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import FrameOrigin
@@ -104,6 +107,7 @@ from snapper.messaging.publishers.native_candle_finalizer import NativeCandleFin
 from snapper.messaging.publishers.native_candle_finalizer import is_complete_historical_minute
 from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.publishers.startup import connect_publisher_exchange
+from snapper.messaging.publishers.tick_writer_telemetry import TickWriterTelemetry
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import SettingChangedData
@@ -119,7 +123,7 @@ _REPO_NOT_INIT_MSG = "Repository not initialized"
 _STREAM_END: Final = object()
 
 _TICK_WRITE_QUEUE_MAX = 20_000
-_TICK_WRITER_DROP_LOG_INTERVAL_S = 1.0
+_TICK_WRITER_DROP_LOG_INTERVAL_S = 30.0
 _TICK_WRITER_SHUTDOWN_POLL_S = 0.5
 _tick_writer_drop_counters: dict[str, list[float]] = {}
 
@@ -159,6 +163,11 @@ _TRADE_DEDUP_DROP_LOG_INTERVAL_S: Final = 60.0
 _TRADE_MISSING_EXECUTED_AT_DROP_LOG_INTERVAL_S: Final = 60.0
 
 _CONSUMER_RESTART_BACKOFF_S = 2.0
+
+_CANDLE_ITEM_FAILURE_LIMIT = 5
+"""Failures in a row after which the candle loop ends and is restarted. One failed
+candle must not end it, because closing the stream drops the queued bars and makes
+every pair start over; a lasting fault still needs the restart and its pause."""
 _LIVENESS_RECOVERY_THRESHOLD_S_DEFAULT = 300
 _MIN_RECOVERY_INTERVAL_S = 60.0
 _RECOVERY_BACKOFF_INITIAL_S: Final = 1.0
@@ -668,8 +677,12 @@ class VenueFeedHealth:
 
 
 def _enqueue_or_drop_oldest_tick_write(
-    queue: asyncio.Queue[TickUpsertRow], row: TickUpsertRow, label: str
-) -> None:
+    queue: asyncio.Queue[TickUpsertRow],
+    row: TickUpsertRow,
+    label: str,
+    *,
+    emit_log: bool = True,
+) -> TickUpsertRow | None:
     """Put a tick row on the writer queue, dropping the oldest if full.
 
     Distinct from the exchange-client-level drop helper because:
@@ -688,25 +701,34 @@ def _enqueue_or_drop_oldest_tick_write(
         queue: Bounded writer queue.
         row: Tick row to enqueue for persistence.
         label: Human-readable label (typically the exchange name).
+        emit_log: When ``True``, emit the standalone rate-limited warning.
+            Publishers using :class:`TickWriterTelemetry` pass ``False``
+            so enriched telemetry logs are emitted without duplication.
+
+    Returns:
+        The evicted oldest row when the queue was full, otherwise ``None``.
     """
     try:
         queue.put_nowait(row)
+        return None
     except asyncio.QueueFull:
-        counters = _tick_writer_drop_counters.setdefault(label, [0.0, 0.0])
-        counters[0] += 1
-        now = monotonic()
-        if now - counters[1] >= _TICK_WRITER_DROP_LOG_INTERVAL_S:
-            logger.warning(
-                f"{label}:tick-writer queue full, dropped {int(counters[0])} rows "
-                f"in last {now - counters[1]:.1f}s "
-                f"(persistence backlog — ticks delivered to ZMQ subscribers but not persisted)"
-            )
-            counters[0] = 0.0
-            counters[1] = now
+        if emit_log:
+            counters = _tick_writer_drop_counters.setdefault(label, [0.0, 0.0])
+            counters[0] += 1
+            now = monotonic()
+            if counters[1] <= 0.0 or now - counters[1] >= _TICK_WRITER_DROP_LOG_INTERVAL_S:
+                elapsed_s = 0.0 if counters[1] <= 0.0 else now - counters[1]
+                logger.warning(
+                    f"{label}:tick-writer queue full, dropped {int(counters[0])} rows "
+                    f"in last {elapsed_s:.1f}s "
+                    f"(persistence backlog — ticks delivered to ZMQ subscribers but not persisted)"
+                )
+                counters[0] = 0.0
+                counters[1] = now
         evicted = queue.get_nowait()
         queue.task_done()
-        del evicted
         queue.put_nowait(row)
+        return evicted
 
 
 def _enqueue_or_drop_oldest_candle_write(
@@ -932,7 +954,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         )
         self._tick_consumer_task: asyncio.Task[None] | None = None
         self._tick_writer_task: asyncio.Task[None] | None = None
-        self._tick_writer_session: AsyncSession | None = None
+        self._initialize_tick_pipeline_state()
         self._candle_write_queue: asyncio.Queue[CandleUpsertRow] = asyncio.Queue(
             maxsize=_CANDLE_WRITE_QUEUE_MAX
         )
@@ -961,6 +983,17 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._extra_background_tasks: list[asyncio.Task[None]] = []
         self._egress_snapshot_publisher: EgressSnapshotPublisher | None = None
 
+    def _initialize_tick_pipeline_state(self) -> None:
+        """Initialize tick writer session, in-flight batch reference, and telemetry."""
+        self._tick_writer_session: AsyncSession | None = None
+        self._tick_writer_pending_batch: list[TickUpsertRow] = []
+        self._tick_writer_backoff_s: float = _WRITER_RECONNECT_INITIAL_BACKOFF_S
+        self._instrument_id_to_symbol: dict[str, str] = {}
+        self._tick_writer_telemetry: TickWriterTelemetry = TickWriterTelemetry(
+            label=str(self._get_exchange_name()),
+            capacity=self._tick_write_queue.maxsize,
+        )
+
     def _initialize_candle_write_tracking(self) -> None:
         """Initialize exact candle write identities, repair acknowledgements, retry timing and loss counts."""
         self._candle_writer_backoff_s: float = _WRITER_RECONNECT_INITIAL_BACKOFF_S
@@ -973,6 +1006,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
         self._candle_rows_lost: int = 0
+        self._candle_item_failures: int = 0
         self._candle_timeout_retries: int = 0
 
     def _initialize_completion_state(self) -> None:
@@ -1473,8 +1507,57 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return symbols
 
+    async def _connect_broker_and_exchange(self, process_name: str) -> None:
+        """Open the broker sockets, then connect the exchange client.
+
+        Args:
+            process_name: Process name used in log messages.
+        """
+        self.context = zmq.asyncio.Context()
+        raw_pub_socket = self.context.socket(zmq.PUB)
+        apply_hwm(raw_pub_socket, sndhwm=HWM_MARKET_DATA)
+        raw_pub_socket.connect(self.pub_endpoint)
+        self.publisher = ValidatedPublisher(raw_pub_socket)
+        self.msg_publisher = MessagePublisher(self.publisher, self._tracker)
+        logger.info(f"{process_name}: Connected to broker: {self.pub_endpoint}")
+        raw_sub_socket = self.context.socket(zmq.SUB)
+        raw_sub_socket.connect(self.settings.zmq_broker_xpub)
+        self.subscriber = ValidatedSubscriber(raw_sub_socket)
+        self.subscriber.subscribe("system.symbol_aliases")
+        self.subscriber.subscribe("system.settings")
+        logger.info(
+            f"{process_name}: Subscribed to system.symbol_aliases, system.settings from "
+            f"{self.settings.zmq_broker_xpub}"
+        )
+        self._exchange_client = self._create_exchange_client()
+        self._public_egress_watchdog_since = await connect_publisher_exchange(self._exchange_client)
+        self._exchange_client.start_health_loop()
+        logger.info(f"{process_name}: Exchange client connected (anonymous, public data)")
+
+    def _release_zmq_resources(self) -> None:
+        """Destroy the context with every socket it owns and clear the references.
+
+        ``destroy(linger=0)`` also closes a socket that was never wrapped. With
+        ``term()`` such a socket would block the event loop for good, and so
+        would a context left for the garbage collector to terminate. The
+        references go last: a socket collected earlier would close with its own
+        linger and could block in the same way.
+        """
+        if self.context is not None:
+            self.context.destroy(linger=0)
+            self.context = None
+        self.publisher = None
+        self.msg_publisher = None
+        self.subscriber = None
+
     async def start(self) -> None:
-        """Start the publisher service and connect to exchange."""
+        """Start the publisher service and connect to exchange.
+
+        A start that fails or is cancelled before ``running`` is set releases
+        its ZMQ context here. The process launcher does not call :meth:`stop`
+        after a failed start, so a restart loop would otherwise leak one context
+        per attempt.
+        """
         exchange_name = self._get_exchange_name()
         process_name = self._get_process_name()
         set_log_context(process_name)
@@ -1507,26 +1590,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 f"Consider running multiple instances (first {max_symbols} symbols will be used)."
             )
         self._verify_persist_policy_safety_rail(process_name)
-        self.context = zmq.asyncio.Context()
-        raw_pub_socket = self.context.socket(zmq.PUB)
-        apply_hwm(raw_pub_socket, sndhwm=HWM_MARKET_DATA)
-        raw_pub_socket.connect(self.pub_endpoint)
-        self.publisher = ValidatedPublisher(raw_pub_socket)
-        self.msg_publisher = MessagePublisher(self.publisher, self._tracker)
-        logger.info(f"{process_name}: Connected to broker: {self.pub_endpoint}")
-        raw_sub_socket = self.context.socket(zmq.SUB)
-        raw_sub_socket.connect(self.settings.zmq_broker_xpub)
-        self.subscriber = ValidatedSubscriber(raw_sub_socket)
-        self.subscriber.subscribe("system.symbol_aliases")
-        self.subscriber.subscribe("system.settings")
-        logger.info(
-            f"{process_name}: Subscribed to system.symbol_aliases, system.settings from "
-            f"{self.settings.zmq_broker_xpub}"
-        )
-        self._exchange_client = self._create_exchange_client()
-        self._public_egress_watchdog_since = await connect_publisher_exchange(self._exchange_client)
-        self._exchange_client.start_health_loop()
-        logger.info(f"{process_name}: Exchange client connected (anonymous, public data)")
+        try:
+            await self._connect_broker_and_exchange(process_name)
+        except BaseException:
+            self._release_zmq_resources()
+            raise
         self.running = True
         tasks: list[asyncio.Task[None]] = []
         tasks.append(asyncio.create_task(self._heartbeat_loop()))
@@ -1796,14 +1864,54 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._feed_health_loop_task = None
 
     async def _stop_tick_pipeline(self) -> None:
-        """Stop and drain the tick consumer and writer pipeline."""
+        """Stop and drain the tick consumer and writer pipeline without deadlocking."""
         if self._tick_consumer_task is not None:
             self._tick_consumer_task.cancel()
         await self._await_shutdown_task(self._tick_consumer_task)
         self._tick_consumer_task = None
-        await self._join_shutdown_queue(self._tick_write_queue)
+        await self._join_tick_shutdown_queue()
         await self._await_shutdown_task(self._tick_writer_task)
         self._tick_writer_task = None
+
+    async def _join_tick_shutdown_queue(self) -> bool:
+        """Join the tick writer queue without waiting behind a dead writer.
+
+        Returns:
+            True when the queue joined cleanly, False when the writer finished
+            before draining remaining rows.
+        """
+        task = self._tick_writer_task
+        queue = self._tick_write_queue
+        if queue is None:
+            return True
+        if task is None or task.done():
+            self._abandon_undrained_tick_rows("dead tick writer")
+            return False
+        join_task = asyncio.create_task(queue.join())
+        done, pending = await asyncio.wait({join_task, task}, return_when=asyncio.FIRST_COMPLETED)
+        if join_task in done:
+            await join_task
+            return True
+        for pending_task in pending:
+            pending_task.cancel()
+            await self._await_shutdown_task(pending_task)
+        self._abandon_undrained_tick_rows("tick writer exited before queue join")
+        return False
+
+    def _abandon_undrained_tick_rows(self, reason: str) -> None:
+        """Drain and account for unpersisted tick rows left behind a dead writer."""
+        abandoned: list[TickUpsertRow] = list(self._tick_writer_pending_batch)
+        self._tick_writer_pending_batch.clear()
+        while not self._tick_write_queue.empty():
+            abandoned.append(self._tick_write_queue.get_nowait())
+            self._tick_write_queue.task_done()
+        if abandoned:
+            self._tick_writer_telemetry.sync_bounds(
+                str(self._get_exchange_name()), self._tick_write_queue.maxsize
+            )
+            self._tick_writer_telemetry.record_shutdown_abandonment(
+                abandoned, self._resolve_tick_instrument_label, reason
+            )
 
     async def _stop_candle_pipeline(self) -> None:
         """Stop and drain candle consumers, the flush loops, and the writer pipeline.
@@ -1924,14 +2032,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if self._exchange_client:
             await self._exchange_client.disconnect()
             self._exchange_client = None
-        if self.publisher:
-            self.publisher.setsockopt(zmq.LINGER, 0)
-            self.publisher.close()
-        if self.subscriber:
-            self.subscriber.setsockopt(zmq.LINGER, 0)
-            self.subscriber.close()
-        if self.context:
-            self.context.term()
+        self._release_zmq_resources()
 
     def _supports_public_trades(self) -> bool:
         """Return whether this exchange provides a public trade feed.
@@ -2905,11 +3006,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
         The guard is not defensive padding. ``_candle_loop``'s handler is
         TERMINAL — it logs and lets the ``while`` loop exit — so a single
-        raise anywhere in a sweep of roughly 1500 symbols would permanently
-        stop 1m candle consumption for the whole venue until the liveness
-        watchdog noticed. Trading a lost bar for a dead feed is never the
-        right exchange, so each bar is isolated and the remaining symbols
-        still publish.
+        raise anywhere in a wall-clock sweep of roughly 1500 symbols would
+        close the stream for the whole venue. Trading a lost bar for a dead
+        feed is never the right exchange, so each bar is isolated and the
+        remaining symbols still publish.
 
         The loss is genuinely permanent and is recorded as such: the symbol's
         floor advanced when the bar was BUILT, so the next sweep refuses this
@@ -2969,6 +3069,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             source_exchange=self._get_instrument_source_exchange(),
         )
         self._instrument_cache[native_symbol] = instrument_public_id
+        self._instrument_id_to_symbol[instrument_public_id] = native_symbol
         return instrument_public_id
 
     def _get_instrument_source_exchange(self) -> str | None:
@@ -3312,7 +3413,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     continue
                 next_fut = None
                 candle = done.pop().result()
-                should_continue = await self._handle_candle_stream_item(
+                should_continue = await self._consume_candle_stream_item(
                     candle, exchange, exchange_label, timeframe
                 )
                 if not should_continue:
@@ -3324,6 +3425,57 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             logger.error(f"Candle loop error for {symbols}: {e}")
         finally:
             _cleanup_pending_future(next_fut)
+
+    async def _consume_candle_stream_item(
+        self,
+        candle: CandleUpdate | object,
+        exchange: MarketDataExchange,
+        exchange_label: str,
+        timeframe: str,
+    ) -> bool:
+        """Handle one stream item, so that a single failure does not end the loop.
+
+        The catch-up is asked to refill what the item did not publish, and a
+        failed candle counts as a lost row. After a failed completion mark the
+        state has not moved, so the next mark certifies its minutes too. A
+        failed break is never skipped, because windows with lost minutes could
+        then be published as complete.
+
+        Args:
+            candle: Stream item returned by the candle iterator.
+            exchange: Data exchange stamped on outbound/persisted rows.
+            exchange_label: Exchange label used for write-queue drop logging.
+            timeframe: Native timeframe of the stream being consumed.
+
+        Returns:
+            ``False`` when the iterator sentinel was observed, otherwise ``True``.
+
+        Raises:
+            Exception: The failure of a break, or the last one of
+                ``_CANDLE_ITEM_FAILURE_LIMIT`` failures in a row.
+        """
+        try:
+            should_continue = await self._handle_candle_stream_item(
+                candle, exchange, exchange_label, timeframe
+            )
+        except Exception as exc:
+            if not isinstance(candle, TradeCandleMark | TradeCandleBreak):
+                self._candle_rows_lost += 1
+            self._request_candle_catchup()
+            self._candle_item_failures += 1
+            if (
+                isinstance(candle, TradeCandleBreak)
+                or self._candle_item_failures >= _CANDLE_ITEM_FAILURE_LIMIT
+            ):
+                self._candle_item_failures = 0
+                raise
+            logger.error(
+                f"{exchange_label}: {type(candle).__name__} failed "
+                f"({self._candle_item_failures} in a row); the candle loop goes on: {exc!r}"
+            )
+            return True
+        self._candle_item_failures = 0
+        return should_continue
 
     async def _handle_candle_stream_item(
         self,
@@ -5391,7 +5543,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     break
                 row = await self._process_tick(message, exchange)
                 if row is not None and self._should_persist_row("ticks", exchange, message.symbol):
-                    _enqueue_or_drop_oldest_tick_write(self._tick_write_queue, row, exchange_label)
+                    self._enqueue_tick_write(row, message.symbol, exchange_label)
                 t_iter_end = perf_counter_ns()
                 probe.record("tick_iter_total", t_iter_end - t_iter_start)
                 probe.maybe_flush()
@@ -5400,6 +5552,47 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             raise
         except Exception as e:
             logger.error(f"Tick loop error for {symbols}: {e}")
+
+    def _resolve_tick_instrument_label(self, instrument_public_id: str) -> str:
+        """Resolve an instrument public ID to its native symbol when cached."""
+        return self._instrument_id_to_symbol.get(instrument_public_id, instrument_public_id)
+
+    def _enqueue_tick_write(
+        self,
+        row: TickUpsertRow,
+        native_symbol: str,
+        exchange_label: str,
+    ) -> None:
+        """Enqueue one tick row and record depth, age, or drop-oldest eviction telemetry.
+
+        Args:
+            row: Tick row ready for DB persistence.
+            native_symbol: Native symbol string for per-instrument attribution.
+            exchange_label: Human-readable exchange label for logs.
+        """
+        self._instrument_id_to_symbol[row["instrument_public_id"]] = native_symbol
+        self._tick_writer_telemetry.sync_bounds(exchange_label, self._tick_write_queue.maxsize)
+        evicted = _enqueue_or_drop_oldest_tick_write(
+            self._tick_write_queue, row, exchange_label, emit_log=False
+        )
+        if evicted is None:
+            self._tick_writer_telemetry.record_enqueue(self._tick_write_queue.qsize())
+            return
+        self._tick_writer_telemetry.record_eviction(
+            evicted,
+            self._resolve_tick_instrument_label(evicted["instrument_public_id"]),
+            self._tick_write_queue.qsize(),
+        )
+
+    def _tick_writer_snapshot(self) -> JsonObject:
+        """Return the current tick-writer telemetry snapshot for heartbeats and status."""
+        self._tick_writer_telemetry.sync_bounds(
+            str(self._get_exchange_name()), self._tick_write_queue.maxsize
+        )
+        return self._tick_writer_telemetry.snapshot(
+            queue_depth=self._tick_write_queue.qsize(),
+            in_flight_rows=len(self._tick_writer_pending_batch),
+        )
 
     async def _tick_writer_loop(self) -> None:
         """Drain :attr:`_tick_write_queue` and flush ticks to the database.
@@ -5424,28 +5617,39 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         current batch immediately and `continue`s instead.
         """
         state = _WriterBatchState[TickUpsertRow]([])
-        backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
-        while True:
-            try:
-                async with self._open_tick_writer_session() as writer_session:
-                    self._tick_writer_session = writer_session
-                    try:
-                        await self._drain_writer_session(
-                            self._tick_write_queue,
-                            state,
-                            self._tick_batch_max_rows,
-                            _TICK_WRITER_SHUTDOWN_POLL_S,
-                            self._flush_tick_writer_batch,
-                        )
-                    finally:
-                        self._tick_writer_session = None
-                return
-            except _WriterSessionLostError as exc:
-                if self._writer_recovery_finished(self._tick_write_queue, state):
+        self._tick_writer_pending_batch = state.batch
+        self._tick_writer_backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
+        try:
+            while True:
+                try:
+                    async with self._open_tick_writer_session() as writer_session:
+                        self._tick_writer_session = writer_session
+                        try:
+                            await self._drain_writer_session(
+                                self._tick_write_queue,
+                                state,
+                                self._tick_batch_max_rows,
+                                _TICK_WRITER_SHUTDOWN_POLL_S,
+                                self._flush_tick_writer_batch,
+                            )
+                        finally:
+                            self._tick_writer_session = None
                     return
-                backoff_s = await self._writer_recovery_backoff(
-                    "tick", backoff_s, len(state.batch), exc
-                )
+                except _WriterSessionLostError as exc:
+                    state.started_at = 0.0
+                    self._tick_writer_telemetry.sync_bounds(
+                        str(self._get_exchange_name()), self._tick_write_queue.maxsize
+                    )
+                    self._tick_writer_telemetry.record_retry_delay(
+                        len(state.batch), self._tick_write_queue.qsize()
+                    )
+                    if self._writer_recovery_finished(self._tick_write_queue, state):
+                        return
+                    self._tick_writer_backoff_s = await self._writer_recovery_backoff(
+                        "tick", self._tick_writer_backoff_s, len(state.batch), exc
+                    )
+        finally:
+            self._tick_writer_pending_batch = []
 
     @contextlib.asynccontextmanager
     async def _open_tick_writer_session(self) -> AsyncIterator[AsyncSession | None]:
@@ -5980,7 +6184,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "symbol_count": len(self.symbols),
             "running": self.running,
             "candle_rows_lost": self._candle_rows_lost,
+            "tick_writer": self._tick_writer_snapshot(),
         }
+        tick_degraded_reason = self._tick_writer_telemetry.degraded_reason()
+        if tick_degraded_reason is not None:
+            hb_meta[DEGRADED_CODE_META_KEY] = DEGRADED_TICK_PERSISTENCE_LOSS
+            hb_meta[DEGRADED_REASON_META_KEY] = tick_degraded_reason
         if venue_health.meta:
             hb_meta[_VENUE_META_KEY] = dict(venue_health.meta)
         hb_msg = HeartbeatData(
@@ -5992,7 +6201,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             sequence=self.heartbeat_seq,
             status=(
                 HealthStatusEnum.WARNING
-                if any(self._flush_errors.values()) or venue_health.degraded
+                if any(self._flush_errors.values())
+                or venue_health.degraded
+                or tick_degraded_reason is not None
                 else HealthStatusEnum.HEALTHY
             ),
             lag_ms=max_lag_ms,
@@ -6433,20 +6644,43 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Falls back to the repository's own-session path when called
         outside the writer loop (tests, ad-hoc flushes).
 
+        Records flush latency and recovery on success, raises
+        :class:`_WriterSessionLostError` on disconnect (delaying the batch for
+        retry without loss), and records permanent batch loss on non-retryable
+        errors.
+
         Args:
             batch: List of tick rows to persist.
         """
         if not batch:
             return
         repository = self._require_repository()
+        probe = get_probe()
+        t_flush_start = perf_counter_ns()
         try:
             writer_session = self._tick_writer_session
+            t_upsert_start = perf_counter_ns()
             if writer_session is not None:
                 await repository.upsert_ticks(batch, session=writer_session)
+                probe.record("writer_upsert_call", perf_counter_ns() - t_upsert_start)
                 await writer_session.commit()
             else:
                 await repository.upsert_ticks(batch)
+                probe.record("writer_upsert_call", perf_counter_ns() - t_upsert_start)
+            t_flush_end = perf_counter_ns()
+            probe.record("writer_flush_total", t_flush_end - t_flush_start)
+            probe.maybe_flush()
             self._flush_errors["tick"] = 0
+            self._tick_writer_backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
+            self._tick_writer_telemetry.sync_bounds(
+                str(self._get_exchange_name()), self._tick_write_queue.maxsize
+            )
+            self._tick_writer_telemetry.record_flush_success(
+                len(batch),
+                (t_flush_end - t_flush_start) / 1_000_000.0,
+                queue_depth=self._tick_write_queue.qsize(),
+                flush_error_count=self._flush_errors["tick"],
+            )
         except Exception as e:
             self._flush_errors["tick"] += 1
             logger.error(f"Tick batch flush failed ({len(batch)} rows): {e}")
@@ -6456,6 +6690,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     await writer_session.rollback()
             if _is_disconnect_error(e):
                 raise _WriterSessionLostError(str(e)) from e
+            self._tick_writer_telemetry.sync_bounds(
+                str(self._get_exchange_name()), self._tick_write_queue.maxsize
+            )
+            self._tick_writer_telemetry.record_flush_drop(
+                batch,
+                self._resolve_tick_instrument_label,
+                sqlstate=_database_sqlstate(e),
+                queue_depth=self._tick_write_queue.qsize(),
+            )
 
     async def _commit_trade_rows(self, batch: list[TradeUpsertRow]) -> None:
         """Persist and commit one trade batch or bisection partition.
@@ -6791,4 +7034,5 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "exchange": self._get_exchange_name(),
             "flush_errors": dict(self._flush_errors),
             "candle_rows_lost": self._candle_rows_lost,
+            "tick_writer": self._tick_writer_snapshot(),
         }
