@@ -320,7 +320,7 @@ async def test_a_fenced_session_that_rolls_back_reports_the_rollback(
     try:
         async with repo.session() as session:
             await repo._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=True, path="probe"
+                session, sqlite_write_lock=True, path="probe", instruments=()
             )
             await session.rollback()
     finally:
@@ -359,12 +359,12 @@ def test_the_restore_fence_is_reported_after_commit_and_on_a_failed_request(
     repo = DatabaseRepository(f"sqlite:///{tmp_path / 'restore.db'}")
     try:
         with repo.session_factory() as session:
-            repo._begin_sync_candle_fence(session)
+            repo._begin_sync_candle_fence(session, ())
             session.commit()
         failing = MagicMock(spec=Session)
         failing.execute.side_effect = OperationalError("BEGIN", {}, Exception("locked"))
         with pytest.raises(OperationalError):
-            repo._begin_sync_candle_fence(failing)
+            repo._begin_sync_candle_fence(failing, ())
     finally:
         repo.engine.dispose()
     assert any("path=candle_restore" in m and "outcome=commit" in m for m in warnings)

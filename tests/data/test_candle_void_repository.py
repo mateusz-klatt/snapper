@@ -27,6 +27,7 @@ from sqlalchemy.sql.dml import Update
 
 from snapper.application.portfolio.pnl_timeline_service import _PlaneCoverage
 from snapper.application.portfolio.pnl_timeline_service import _preferred_fx_plane
+from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
 from snapper.data.candle_void_types import CandleVersionKey
 from snapper.data.candle_void_types import CandleVersionReading
 from snapper.data.candle_void_types import CandleVoidRefusedError
@@ -1048,19 +1049,24 @@ def _fenced_repo(dialect: str) -> DatabaseRepository:
 def test_postgresql_restore_fence_bounds_the_wait_and_locks_candles() -> None:
     """On PostgreSQL the restore fence checks READ COMMITTED and takes SHARE ROW EXCLUSIVE.
 
-    Given: A PostgreSQL-flavoured repository and a READ COMMITTED session.
+    Given: A PostgreSQL-flavoured repository, a READ COMMITTED session and one instrument.
     When: The fence is taken.
-    Then: It reads the isolation, bounds lock_timeout and locks public.candles.
+    Then: It reads the isolation, bounds lock_timeout, locks public.candles and takes
+        the exclusive per-instrument advisory lock after the table lock.
     """
     session = MagicMock(spec=SyncSession)
     session.execute.return_value = MagicMock(scalar_one=MagicMock(return_value="read committed"))
+    instrument_id = "00000000-0000-4000-8000-000000000001"
 
-    _fenced_repo("postgresql")._begin_sync_candle_fence(session)
+    _fenced_repo("postgresql")._begin_sync_candle_fence(session, (instrument_id,))
 
     statements = [str(call.args[0]) for call in session.execute.call_args_list]
+    assert len(statements) == 4
     assert statements[0] == "SHOW transaction_isolation"
     assert "lock_timeout" in statements[1]
     assert statements[2] == "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE"
+    assert "pg_advisory_xact_lock(k[1], k[2])" in statements[3]
+    assert str(candle_instrument_lock_keys((instrument_id,))[0]) in statements[3]
 
 
 def test_postgresql_restore_fence_refuses_another_isolation() -> None:
@@ -1074,7 +1080,7 @@ def test_postgresql_restore_fence_refuses_another_isolation() -> None:
     session.execute.return_value = MagicMock(scalar_one=MagicMock(return_value="repeatable read"))
 
     with pytest.raises(ValueError, match="READ COMMITTED"):
-        _fenced_repo("postgresql")._begin_sync_candle_fence(session)
+        _fenced_repo("postgresql")._begin_sync_candle_fence(session, ())
 
     assert session.execute.call_count == 1
 
@@ -1089,7 +1095,7 @@ def test_restore_fence_refuses_an_unknown_dialect() -> None:
     session = MagicMock(spec=SyncSession)
 
     with pytest.raises(NotImplementedError, match="SQLite and PostgreSQL"):
-        _fenced_repo("mysql")._begin_sync_candle_fence(session)
+        _fenced_repo("mysql")._begin_sync_candle_fence(session, ())
 
     session.execute.assert_not_called()
 
