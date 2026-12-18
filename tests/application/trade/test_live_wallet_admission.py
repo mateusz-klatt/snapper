@@ -49,6 +49,7 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.trade import live_cap_exemption
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -73,6 +74,7 @@ from snapper.application.trade.trade_service import TradeService
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
@@ -3666,7 +3668,8 @@ async def test_over_cap_buy_requires_full_short_proof(
 
     Given: The venue reports a larger short than the local 1.2 BTC position.
     When: An order lacks opt-in, size, booking or reduce-only evidence at either gate.
-    Then: The original cap refusal survives without an exemption audit or venue call.
+    Then: The order is refused without an exemption audit or venue call, and only
+        missing booking evidence gets the retryable code.
     """
     await wallet_case.observation("0", short="1.3")
     await seed_cap_reduction_exemption(
@@ -3689,9 +3692,10 @@ async def test_over_cap_buy_requires_full_short_proof(
         async with wallet_case.primary.session() as session:
             await session.execute(update(Position).values(source_venue_event_id=None))
             await session.commit()
-    expected = (
-        LIVE_SPOT_FINANCING_CONFLICT if reason == "spot" else LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
-    )
+    expected = {
+        "spot": LIVE_SPOT_FINANCING_CONFLICT,
+        "unproven": LIVE_CAP_REDUCTION_UNPROVEN,
+    }.get(reason, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
     if at_claim:
         with pytest.raises(LiveSubmitRefusalError, match=expected):
             await wallet_case.gate().submit(request)
@@ -3761,6 +3765,7 @@ async def test_short_cover_exemption_cannot_be_reused_at_claim(
         sibling.instrument = _PAIR
         sibling.reduce_only = True
         await add_rows(wallet_case.primary, sibling)
+        refusal = LIVE_CAP_REDUCTION_UNPROVEN
     else:
         wallet_case.venue.positions = {"sell": margin_position("sell", "1.1")}
         refusal = LIVE_WALLET_EXIT_NOT_COVERED
@@ -3769,6 +3774,37 @@ async def test_short_cover_exemption_cannot_be_reused_at_claim(
     assert await _buy_exemptions(wallet_case) == [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
     assert not await wallet_case.facts(request.client_order_id)
     wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_slow_exemption_read_rolls_back_the_whole_reservation(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave nothing behind when the opt-in times out inside the wallet transaction.
+
+    Given: An opted-in short cover above only the wallet cap.
+    When: The opt-in read times out once while the command is stored, then the
+        same command is sent again.
+    Then: The first attempt is retryable and stores no command, reservation or
+        audit row. The second one is stored with one exemption.
+    """
+    await wallet_case.observation("0", short="0.4")
+    await _store_booked_short(wallet_case)
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await seed_cap_reduction_exemption(wallet_case.primary, "true")
+    request = _margin(wallet_case.request(1.2), 2)
+    read = AsyncMock(side_effect=TimeoutError)
+    with monkeypatch.context() as slow:
+        slow.setattr(live_cap_exemption, "_read_opt_in", read)
+        with pytest.raises(CapsViolationError, match=LIVE_CAP_REDUCTION_UNPROVEN):
+            await wallet_case.command(request)
+    read.assert_awaited_once()
+    assert await _buy_exemptions(wallet_case) == []
+    async with wallet_case.primary.session() as session:
+        for column in (TradeCommand.client_order_id, LiveWalletReservation.client_id):
+            stored = await session.scalars(select(column).where(column == request.client_order_id))
+            assert stored.all() == []
+    assert await wallet_case.command(request)
+    assert await _buy_exemptions(wallet_case) == [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED]
 
 
 @pytest.mark.parametrize("enabled", [True, False])

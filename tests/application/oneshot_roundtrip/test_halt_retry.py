@@ -28,6 +28,7 @@ from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt_sweep import stop_live_trading
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
@@ -374,13 +375,14 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", [LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN])
 async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     """Release the sell claim when _over_cap_close_is_exempt refuses with a retryable code.
 
     Given: A proven one-shot long with a claimed sell over the strategy cap.
-    When: commit_exemption raises LIVE_HALT_REDUCTION_UNPROVEN inside _send_order.
+    When: commit_exemption raises a retryable code inside _send_order.
     Then: The claim returns to buy_filled with no incident so the sale can retry.
     """
     sell_time = NOW + timedelta(seconds=6)
@@ -391,7 +393,7 @@ async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
 
     monkeypatch.setattr(
         "snapper.application.engine.service.commit_exemption",
-        AsyncMock(side_effect=LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN)),
+        AsyncMock(side_effect=LiveSubmitRefusalError(code)),
     )
     engine = await _real_engine(repo)
     over_cap_qty = _LiveQuantity(QUANTITY, float(QUANTITY), over_cap=True)
