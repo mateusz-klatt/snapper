@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from types import TracebackType
@@ -19,6 +20,7 @@ from typing import Any
 from typing import Literal
 from typing import TypedDict
 from typing import cast
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -39,6 +41,7 @@ import snapper.messaging.executors.base as base_module
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.application.oneshot_roundtrip.evidence import _order_verdict
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
@@ -55,6 +58,7 @@ from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
+from snapper.data.models import Order
 from snapper.data.models import Symbol
 from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
 from snapper.data.order_resolution_store import GuardKey
@@ -95,6 +99,7 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
 from snapper.messaging.executors.paper import PaperOrderExecutor
+from snapper.messaging.executors.walutomat import WalutomatOrderExecutor
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
@@ -2498,6 +2503,9 @@ class TestProcessExecution:
             timestamp=datetime.now(UTC),
         )
         await service_any._process_execution(execution)
+        with patch.object(base_module, "time", wraps=time_module) as clock:
+            clock.monotonic.return_value = time_module.monotonic() + 61.0
+            await service._reconcile_tracked_orders("kraken", {})
         assert len(published_fills) == 0
         assert order.client_order_id not in service_any.pending_orders
         assert "exchange_order_456" not in service_any.client_by_exchange
@@ -2553,6 +2561,9 @@ class TestProcessExecution:
             timestamp=datetime.now(UTC),
         )
         await service_any._process_execution(execution)
+        with patch.object(base_module, "time", wraps=time_module) as clock:
+            clock.monotonic.return_value = time_module.monotonic() + 61.0
+            await service._reconcile_tracked_orders("kraken", {})
         assert len(published_fills) == 0
         assert order.client_order_id not in service_any.pending_orders
         assert "exchange_order_789" not in service_any.client_by_exchange
@@ -5298,6 +5309,9 @@ class TestExecutorWebSocketExecutions:
         )
         with patch.object(service, "_publish_execution", new_callable=AsyncMock) as mock_publish:
             await service._process_execution(execution)
+            with patch.object(base_module, "time", wraps=time_module) as clock:
+                clock.monotonic.return_value = time_module.monotonic() + 61.0
+                await service._reconcile_tracked_orders("kraken", {})
             mock_publish.assert_not_called()
             assert order.client_order_id not in service.pending_orders
             assert "KRAKEN-CANCEL-ABC" not in service.client_by_exchange
@@ -5854,7 +5868,9 @@ class TestCancelReplaceHandlers:
             client_order_id="client_456",
         )
         await service_any._process_cancel(cancel_envelope)
-        service_any._publish_cancel_event.assert_awaited_with(cancel_envelope, "cancelled")
+        service_any._publish_cancel_event.assert_awaited_with(
+            cancel_envelope, "cancelled", cumulative_filled_quantity=None, holder=None
+        )
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -5896,7 +5912,8 @@ class TestCancelReplaceHandlers:
         mock_result = MagicMock()
         mock_result.status = ExchangeOrderStatusEnum.CANCELED
         mock_result.filled = 0.0
-        mock_result.amount = 0.0
+        mock_result.amount = 1.0
+        mock_result.remaining = 1.0
         mock_client.cancel_order = AsyncMock(return_value=mock_result)
         service_any.exchange_client = mock_client
         cancel_envelope = OrderCancelData(
@@ -5912,7 +5929,9 @@ class TestCancelReplaceHandlers:
         await service_any._process_cancel(cancel_envelope)
         assert order.client_order_id not in service_any.pending_orders
         assert "KRAKEN-123" not in service_any.client_by_exchange
-        service_any._publish_cancel_event.assert_awaited_with(cancel_envelope, "cancelled")
+        service_any._publish_cancel_event.assert_awaited_with(
+            cancel_envelope, "cancelled", cumulative_filled_quantity=None, holder=ANY
+        )
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -6025,7 +6044,9 @@ class TestCancelReplaceHandlers:
         read_back.assert_awaited_once_with("order-1", "EUR-PLN")
         expected = OrderEventEnum.CANCELLED if status == "cancelled" else OrderEventEnum.UNKNOWN
         if status == "cancelled":
-            publish.assert_awaited_once_with(cancel, expected)
+            publish.assert_awaited_once_with(
+                cancel, expected, cumulative_filled_quantity=None, holder=None
+            )
         elif status == "open":
             publish.assert_awaited_once_with(
                 cancel, expected, reason="redirect; read-back status: open"
@@ -7455,7 +7476,7 @@ async def test_handle_cancellation_records_terminal_venue_event() -> None:
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     mock_repo.insert_order_terminal_once = AsyncMock(return_value=True)
     ex.repository = mock_repo
-    order_req = SimpleNamespace(instrument="BTC-USD", client_order_id="cid-1", strategy_tag=None)
+    order_req = make_order(client_order_id="cid-1", instrument="BTC-USD")
     ex.pending_orders["cid-1"] = base_module.PendingOrderState(
         request=order_req, db_order_id=1, order_public_id="op-1"
     )
@@ -10832,6 +10853,7 @@ async def test_kraken_unpublished_fee_survives_recovery(route: str, fee: float, 
         client = MagicMock(spec=KrakenExchangeClient)
         client.get_order.side_effect = RuntimeError("offline")
         executor.exchange_client = client
+        executor.pending_orders.clear()
         published.return_value = False
         db_order = _make_db_order(instrument=order.instrument, side=order.side)
         assert await executor._recover_single_order(db_order, {}, "kraken")
@@ -10981,6 +11003,7 @@ async def test_kraken_unpublished_restart_tail_stops_at_failed_row(route: str) -
     client = MagicMock(spec=KrakenExchangeClient)
     client.get_order.side_effect = RuntimeError("offline")
     executor.exchange_client = client
+    executor.pending_orders.clear()
     published.side_effect = [False, True, True]
     db_order = _make_db_order(instrument=order.instrument, side=order.side)
     assert await executor._recover_single_order(db_order, {}, "kraken")
@@ -16553,12 +16576,15 @@ def _cancel_request(
     )
 
 
-def _cancel_executor(*, tracked: bool, exchange: str = "kraken") -> tuple[Any, Any]:
+def _cancel_executor(
+    *, tracked: bool, exchange: str = "kraken", live: bool = False
+) -> tuple[Any, Any]:
     """Build an executor whose venue confirms every cancel.
 
     Args:
         tracked: Whether the target order is tracked in ``pending_orders``.
         exchange: Exchange name the executor reports.
+        live: Use a tracked live order and exercise the real cancel publisher.
 
     Returns:
         The executor and its repository double.
@@ -16578,13 +16604,21 @@ def _cancel_executor(*, tracked: bool, exchange: str = "kraken") -> tuple[Any, A
         )
     )
     ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=6)
-    ex._publish_cancel_event = AsyncMock()
+    if live:
+        ex.msg_publisher = AsyncMock()
+    else:
+        ex._publish_cancel_event = AsyncMock()
     if tracked:
         order = make_order(
             client_order_id=_CANCEL_CID, exchange=exchange, mode="paper", instrument="BTC-USD"
         )
         order.strategy_tag = "scalp"
-        ex.pending_orders[_CANCEL_CID] = base_module.PendingOrderState(request=order, db_order_id=5)
+        holder = base_module.PendingOrderState(request=order, db_order_id=5)
+        if live:
+            holder.request.mode = "live"
+            holder.exchange_order_id = "ex-cancel"
+            holder.oneshot = False
+        ex.pending_orders[_CANCEL_CID] = holder
         ex.client_by_exchange["ex-cancel"] = _CANCEL_CID
     return ex, repo
 
@@ -16690,7 +16724,9 @@ class TestConfirmedCancelTerminal:
             assert ex.client_by_exchange["ex-cancel"] == _CANCEL_CID
             return 6
 
-        async def publish(_cancel: OrderCancelData, _event: OrderEventEnum) -> None:
+        async def publish(
+            _cancel: OrderCancelData, _event: OrderEventEnum, **_evidence: object
+        ) -> None:
             """Log the publish step and check the entries are gone."""
             steps.append("publish")
             assert _CANCEL_CID not in ex.pending_orders
@@ -17644,6 +17680,7 @@ async def _seed_open_order_and_commands(
     repository: SQLAlchemyRepository,
     wallet_pid: str,
     now: datetime,
+    exchange: OrderExchange = "paper",
 ) -> tuple[int, str, str]:
     """Seed an open Order, accepted create, dispatched cancel, and order_accepted event.
 
@@ -17651,10 +17688,12 @@ async def _seed_open_order_and_commands(
         repository: Target SQLite repository.
         wallet_pid: Wallet public id owning the order and commands.
         now: Base UTC timestamp for seeded rows.
+        exchange: Venue for the order and command history.
 
     Returns:
         Tuple of (db_order_id, order_public_id, shard_key).
     """
+    mode: Literal["paper", "live"] = "paper" if exchange == "paper" else "live"
     async with repository.session() as s:
         sym = Symbol(
             native_symbol="BTC-USD",
@@ -17673,7 +17712,7 @@ async def _seed_open_order_and_commands(
 
     _, inst_pid = await repository.ensure_instrument(
         symbol_public_id=sym_pid,
-        exchange="paper",
+        exchange=exchange,
         session_id="s-conv",
         sequence_id=2,
         timestamp=now,
@@ -17689,7 +17728,7 @@ async def _seed_open_order_and_commands(
         price=50000.0,
         size=1.0,
         status="open",
-        mode="paper",
+        mode=mode,
         session_id="s-conv",
         sequence_id=3,
         timestamp=now,
@@ -17699,7 +17738,7 @@ async def _seed_open_order_and_commands(
     accepted = probe._venue_event_row(
         {
             "event_type": "order_accepted",
-            "exchange_name": "paper",
+            "exchange_name": exchange,
             "instrument": "BTC-USD",
             "exchange_order_id": "ex-cancel",
             "client_order_id": _CANCEL_CID,
@@ -17711,14 +17750,16 @@ async def _seed_open_order_and_commands(
     await repository.insert_venue_event(accepted)
     create_cmd = _paper_create_command(shard_key)
     create_cmd["wallet_public_id"] = wallet_pid
+    create_cmd["exchange"] = exchange
+    create_cmd["mode"] = mode
     await repository.insert_trade_command(create_cmd)
     cancel_time = now + timedelta(seconds=1)
     cancel_cmd: TradeCommandInsertRow = {
         "command_type": "cancel",
         "shard_key": shard_key,
-        "exchange": "paper",
+        "exchange": exchange,
         "instrument": "BTC-USD",
-        "mode": "paper",
+        "mode": mode,
         "strategy_id": "scalp",
         "client_order_id": _CANCEL_CID,
         "venue_client_id": _CANCEL_CID,
@@ -17917,7 +17958,7 @@ class TestRequestedCancelEvidenceFirst:
         assert ex._unrecorded_order_terminals == {}
         assert ex.pending_orders == {}
         assert ex.client_by_exchange == {}
-        assert publish.await_count == 2
+        publish.assert_awaited_once()
         for publication in publish.await_args_list:
             topic, payload = publication.args
             assert topic == "orders.events.paper.BTC-USD.cancelled"
@@ -18005,9 +18046,9 @@ class TestRequestedCancelEvidenceFirst:
         project.assert_not_awaited()
         assert record.await_count == 4
         assert client.get_order.await_args_list == [call("ex-cancel", "BTC-USD")] * 3
-        stream_terminal.assert_awaited_once()
-        assert publish.await_count == 2
-        assert holder.stream_terminal_published
+        stream_terminal.assert_not_awaited()
+        publish.assert_awaited_once()
+        assert holder.terminal_published
         assert ex.pending_orders[_CANCEL_CID] is holder
         assert ex.client_by_exchange["ex-cancel"] == _CANCEL_CID
         assert await repository.has_venue_event(_CANCEL_CID, "order_terminal")
@@ -19038,6 +19079,1726 @@ class TestStreamCancellationEvidenceFirst:
         assert ex._unrecorded_order_terminal_dropped_cids == set()
 
 
+def _report_cancel_fill(client: MagicMock, filled: float) -> None:
+    """Make the venue confirm the cancel with a proven final quantity."""
+    client.cancel_order.return_value = SimpleNamespace(
+        status=ExchangeOrderStatusEnum.CANCELED,
+        amount=1.0,
+        filled=filled,
+        remaining=1.0 - filled,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_partial_cancel_preserves_order_for_fill_reconciliation(ambiguous: bool) -> None:
+    """Verify reconciliation can book a missing REST cancel fill.
+
+    Given: A tracked live order whose cancel result reports a partial fill,
+    When: REST confirms it directly or through an ambiguous-cancel read-back,
+    Then: The active row and correlation survive for reconciliation to book the fill.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    pending = ex.pending_orders[_CANCEL_CID]
+    snapshot = ExchangeOrderSnapshot(
+        id="ex-cancel",
+        client_order_id=_CANCEL_CID,
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=1.0,
+        price=100.0,
+        status=ExchangeOrderStatusEnum.CANCELED,
+        filled=0.5,
+        remaining=0.5,
+        timestamp=datetime.now(UTC).timestamp(),
+        fee=0.01,
+        fee_currency="USD",
+    )
+    ex.exchange_client.cancel_order.return_value = snapshot
+    if ambiguous:
+        ex.exchange_client.cancel_order.side_effect = AmbiguousOrderCancelError("unknown")
+    ex.exchange_client.get_order = AsyncMock(return_value=snapshot)
+    cancel = _cancel_request(exchange="kraken")
+    await ex._process_cancel(cancel)
+    ex.msg_publisher.send.assert_not_awaited()
+    repo.insert_order_terminal_once.assert_not_awaited()
+    assert ex.pending_orders[_CANCEL_CID] is pending
+    await ex._reconcile_tracked_orders("kraken", {})
+    fill, terminal = [entry.args[1] for entry in ex.msg_publisher.send.await_args_list]
+    assert isinstance(fill, ExecutionData) and fill.last_size == 0.5
+    assert isinstance(terminal, OrderEventData)
+    assert terminal.cumulative_filled_quantity == 0.5
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "oneshot", "expected"),
+    [("live", False, 0.5), ("live", True, None), ("paper", False, None)],
+)
+async def test_stream_expiry_states_quantity_only_for_live_non_journaled_orders(
+    mode: str, oneshot: bool, expected: float | None
+) -> None:
+    """Verify expiry can carry live fill evidence without changing the other paths.
+
+    Given: A stream expiry whose reported partial fill is already booked,
+    When: A normal live, journaled one-shot, or paper order expires,
+    Then: Every order closes and only the normal live one states its quantity.
+    """
+    ex, _repo = _cancel_executor(tracked=True, exchange="paper" if mode == "paper" else "kraken")
+    ex.msg_publisher = AsyncMock()
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.request = holder.request.model_copy(update={"mode": mode})
+    holder.oneshot = oneshot
+    holder.last_seen_cum_qty = 0.5
+    execution = _stream_execution_update("expired")
+    execution.cum_qty = 0.5
+    await ex._process_execution(execution)
+    topic, terminal = ex.msg_publisher.send.await_args.args
+    assert topic.endswith(".expired")
+    assert terminal.cumulative_filled_quantity == expected
+    assert ("cumulative_filled_quantity" in terminal.publish_to(topic).decode()) == (
+        expected is not None
+    )
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+async def test_retry_preserves_quantity_when_terminal_already_exists() -> None:
+    """Retry a failed quantity write even if another source recorded the terminal.
+
+    Given: A live stream reports a partial fill and its durable write fails,
+    When: A weaker terminal already exists at retry time,
+    Then: The writer still receives the cumulative for comparison.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    repo.insert_order_terminal_once.side_effect = [OSError("offline"), False]
+    repo.has_venue_event.return_value = True
+    ex.pending_orders[_CANCEL_CID].last_seen_cum_qty = 0.5
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.5
+    await ex._process_execution(stream)
+    await ex._retry_unrecorded_order_terminals()
+    assert repo.insert_order_terminal_once.await_count == 2
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    assert not ex._unrecorded_order_terminals
+
+
+@pytest.mark.asyncio
+async def test_weaker_cancel_keeps_the_known_terminal_quantity() -> None:
+    """Keep a proven final quantity when a later cancel reply states less.
+
+    Given: A booked stream terminal of 0.5 whose publish failed,
+    When: The requested cancel returns without quantities,
+    Then: The durable terminal and the published event both state 0.5.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    ex.msg_publisher.send.side_effect = [OSError("offline"), None]
+    ex.exchange_client._log_order_update_to_db.return_value = None
+    ex.pending_orders[_CANCEL_CID].last_seen_cum_qty = 0.5
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.5
+    await ex._process_execution(stream)
+    await ex._process_cancel(_cancel_request())
+    assert ex.msg_publisher.send.await_args.args[1].cumulative_filled_quantity == 0.5
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("booked", "reported", "covered"),
+    [
+        (5000.2 + 5000.4, 10000.6, True),
+        (10000.6 - 1e-8, 10000.6, False),
+        (100000000.0 - 1e-8, 100000000.0, False),
+        (0.0, 1e-13, False),
+        (1.0, 1.0 + 5e-13, False),
+    ],
+)
+async def test_terminal_quantity_and_corrections_agree(
+    booked: float, reported: float, covered: bool
+) -> None:
+    """Check all cumulative comparisons at the same boundaries.
+
+    Given: A float sum, a real lot gap or a small positive fill,
+    When: The executor checks terminal coverage, duplicates and correction,
+    Then: Only roundoff counts as already published.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.last_seen_cum_qty = booked
+    update = _stream_execution_update()
+    update.exec_type = "trade"
+    update.cum_qty = reported
+    update.last_qty = reported - booked
+    snapshot = SimpleNamespace(filled=reported, price=100.0)
+    holder.cancel_reported_filled = reported
+    assert ex._cancel_fill_unbooked(holder, "kraken") is not covered
+    assert ex._is_duplicate_fill(update, _CANCEL_CID) is covered
+    assert ex._corrective_committed(holder, snapshot) is covered
+    if covered:
+        assert await ex._reconcile_fill_gap("kraken", "ex-cancel", holder, snapshot) == "no_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["cancel", "expiry"])
+async def test_recovered_oneshot_terminal_projects_partial_fill(source: str) -> None:
+    """Classify a journaled order even when no fill was seen after restart.
+
+    Given: An unclassified recovered one-shot order and a partial fill,
+    When: A cancel or expiry arrives before the first post-restart trade,
+    Then: The journal sees a terminal partial fill immediately.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.recovered = True
+    holder.oneshot = None
+    holder.last_seen_cum_qty = 0.5
+    with patch.object(base_module, "is_oneshot_client", return_value=True):
+        if source == "cancel":
+            _report_cancel_fill(ex.exchange_client, 0.5)
+            await ex._process_cancel(_cancel_request())
+        else:
+            stream = _stream_execution_update("expired")
+            stream.cum_qty = 0.5
+            await ex._process_execution(stream)
+    assert _CANCEL_CID not in ex.pending_orders
+    status = ex.exchange_client._log_order_update_to_db.await_args.kwargs["status"]
+    assert _order_verdict(Order(status=status, filled_size=0.5), Decimal(1)) == "partial-fill"
+    assert ex.msg_publisher.send.await_args.args[1].cumulative_filled_quantity is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["cancel", "expiry"])
+async def test_late_stream_fill_finishes_terminal_once(source: str) -> None:
+    """Finish a retained terminal after reviewing the last partial.
+
+    Given: A confirmed cancel or expiry reporting two missing trades,
+    When: Two stream trades complete that cumulative,
+    Then: The successor row closes after a final check without duplicate publication.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    if source == "cancel":
+        _report_cancel_fill(ex.exchange_client, 0.5)
+        await ex._process_cancel(_cancel_request())
+    else:
+        terminal = _stream_execution_update("expired")
+        terminal.cum_qty = 0.5
+        await ex._process_execution(terminal)
+    trade = _stream_execution_update()
+    trade.exec_type = "trade"
+    trade.order_status = ExchangeOrderStatusEnum.OPEN
+    trade.last_price = 100.0
+    trade.last_qty = trade.cum_qty = 0.25
+    await ex._process_execution(trade)
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    trade.cum_qty = 0.5
+    await ex._process_execution(trade)
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert _CANCEL_CID not in ex.pending_orders
+    assert "ex-cancel" not in ex.client_by_exchange
+    expected = (
+        ExchangeOrderStatusEnum.CANCELED if source == "cancel" else ExchangeOrderStatusEnum.EXPIRED
+    )
+    ex.exchange_client._log_order_update_to_db.assert_awaited_with(db_order_id=6, status=expected)
+    assert [type(c.args[1]) for c in ex.msg_publisher.send.await_args_list] == [
+        ExecutionData,
+        ExecutionData,
+        OrderEventData,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_untracked_cancel_still_publishes_positive_quantity() -> None:
+    """Forward live evidence even if the executor no longer has the order.
+
+    Given: A cancel confirmed for an untracked order,
+    When: The response supplies a cumulative fill,
+    Then: The engine and the durable terminal receive that quantity.
+    """
+    ex, repo = _cancel_executor(tracked=False)
+    _report_cancel_fill(ex.exchange_client, 0.5)
+    await ex._process_cancel(_cancel_request())
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    assert ex._publish_cancel_event.await_args.kwargs["cumulative_filled_quantity"] == 0.5
+
+
+def _retained_restart_executor(exchange: OrderExchange, scenario: str) -> MergedDummyExecutor:
+    """Build a live executor recovering mixed terminal evidence for a single order."""
+    booked = scenario == "covered"
+    order = _make_db_order(exchange=exchange)
+    order["id"] = 5
+    ex = TestRecoveryWatermarkSeeding()._executor(
+        [_fill_row(0.5, 0.5, "old")] if booked else [],
+        [("old", 0.5)] if booked else [],
+        snap_status=ExchangeOrderStatusEnum.CANCELED,
+        db_order=order,
+    )
+    ex._recovered_oneshot = AsyncMock(return_value=False)
+    ex._get_exchange_name = lambda: exchange
+    client = ex.exchange_client
+    if exchange == "kraken_futures":
+        client = MagicMock(spec=base_module.KrakenFuturesExchangeClient)
+        ex.exchange_client = client
+        ex._current_native_inventory = AsyncMock(
+            return_value=base_module.CurrentFuturesInventoryRead(None, None, "offline")
+        )
+    client.repository = ex.repository
+    client._tracker = ex._tracker
+    client._log_order_update_to_db = AsyncMock(return_value=6)
+    client.get_order = AsyncMock(side_effect=OSError("purged"))
+    if scenario in ("regressed", "raised"):
+        client.get_order = AsyncMock(
+            return_value=SimpleNamespace(
+                status=ExchangeOrderStatusEnum.CANCELED,
+                filled=0.75 if scenario == "raised" else 0.0,
+                amount=0.0,
+                remaining=0.0,
+            )
+        )
+    terminal = {
+        "client_order_id": "c1",
+        "exchange_order_id": "",
+        "shard_key": f"{exchange}.BTC-USD.live",
+        "wallet_public_id": "",
+        "event_type": "order_terminal",
+        "status": "expired",
+        "cum_fill_size": 0.25,
+    }
+    ex.repository.get_order_lifecycle_events.return_value = [
+        terminal,
+        {
+            **terminal,
+            "event_type": "order_terminal_quantity",
+            "cum_fill_size": 0.5,
+            "exchange_order_id": "ex-1",
+        },
+        {**terminal, "wallet_public_id": "foreign", "cum_fill_size": 9.0},
+        {**terminal, "exchange_order_id": "wrong", "cum_fill_size": 8.0},
+        {**terminal, "shard_key": "other", "cum_fill_size": 7.0},
+    ]
+    ex.repository.get_active_create_command_by_client_order_id.return_value = None
+    return cast(MergedDummyExecutor, ex)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["watermarks", "replay"])
+async def test_retained_restart_rechecks_identity_after_await(phase: str) -> None:
+    """Leave a successor intact if it arrives during native recovery.
+
+    Given: A confirmed terminal awaiting a database read or fill replay,
+    When: Another path registers a replacement before recovery resumes,
+    Then: The old row cannot replace, close or publish against the new holder.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    successor = base_module.PendingOrderState(request=make_order(client_order_id="c1"))
+    method = (
+        "_read_recovery_watermarks" if phase == "watermarks" else "_republish_recovery_fill_rows"
+    )
+    with patch.object(ex, method, new_callable=AsyncMock) as suspended:
+        suspended.side_effect = lambda *_, **__: ex.pending_orders.update({"c1": successor})
+        await ex._recover_pending_orders("kraken_futures")
+    assert ex.pending_orders["c1"] is successor
+    assert successor.stream_terminal_pending is None
+    assert ex.msg_publisher is not None
+    assert ex.msg_publisher is not None
+    cast(AsyncMock, ex.msg_publisher.send).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures", "walutomat"])
+@pytest.mark.parametrize("scenario", ["unavailable", "regressed", "covered", "late", "raised"])
+async def test_retained_restart_uses_scoped_terminal_evidence(
+    exchange: OrderExchange, scenario: str
+) -> None:
+    """Recover a confirmed terminal separately from ordinary inventory.
+
+    Given: A weaker REST confirmation and a higher stream target on an active row,
+    When: Recovery sees an unavailable or regressed snapshot, a booked or late fill,
+    Then: The order closes after review or at the first deadline, retaining its original status.
+    """
+    ex = _retained_restart_executor(exchange, scenario)
+    await ex._recover_pending_orders(exchange)
+    if scenario == "covered":
+        assert not ex.pending_orders and not ex.client_by_exchange
+        client = cast(MagicMock, ex.exchange_client)
+        assert client._log_order_update_to_db.await_args.kwargs["status"] == (
+            ExchangeOrderStatusEnum.EXPIRED
+        )
+        return
+    pending = ex.pending_orders["c1"]
+    assert pending.cancel_reported_filled == (0.75 if scenario == "raised" else 0.5)
+    assert ex.client_by_exchange == {"ex-1": "c1"}
+    if scenario == "late":
+        await ex._process_execution(_review_trade(0.5, "ex-1"))
+        assert pending.last_seen_cum_qty == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rest_first", [False, True])
+@pytest.mark.parametrize("booked", [0.0, 0.25])
+async def test_weak_terminal_cannot_orphan_stronger_report(rest_first: bool, booked: float) -> None:
+    """Keep live correlation when the first terminal implies no missing fills.
+
+    Given: The first source reports zero, no quantity or only what was already booked,
+    When: The other source reports a larger cumulative followed by the missing trade,
+    Then: The order stays active until that trade and the correct delta publishes.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.recovered = booked > 0
+    holder.last_seen_cum_qty = holder.last_recorded_cum_qty = booked
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.5 if rest_first else booked or None
+    _report_cancel_fill(ex.exchange_client, booked if rest_first else 0.5)
+    if rest_first:
+        ex.exchange_client.cancel_order.return_value.amount = 0.0
+    if rest_first:
+        await ex._process_cancel(_cancel_request())
+        await ex._process_execution(stream)
+    else:
+        await ex._process_execution(stream)
+        await ex._process_cancel(_cancel_request())
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert holder.cancel_reported_filled == 0.5
+    fill = _stream_execution_update()
+    fill.exec_type = "trade"
+    fill.order_status = ExchangeOrderStatusEnum.OPEN
+    fill.last_price = 100.0
+    fill.cum_qty = 0.5
+    fill.last_qty = 0.5 - booked
+    await ex._process_execution(fill)
+    assert ex.msg_publisher.send.await_args.args[1].last_size == 0.5 - booked
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert _CANCEL_CID not in ex.pending_orders
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    assert ex.msg_publisher.send.await_args.args[1].cumulative_filled_quantity == 0.5
+
+
+@pytest.mark.asyncio
+async def test_native_terminal_retry_keeps_covered_quantity() -> None:
+    """Preserve a covered cumulative on retry without a retry-map entry.
+
+    Given: The requested cancel reports a booked partial and its insert fails,
+    When: Native reconciliation retries the confirmed cancel,
+    Then: The durable writer receives the quantity and no duplicate is published.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True, exchange="kraken_futures")
+    ex.pending_orders[_CANCEL_CID].last_seen_cum_qty = 0.5
+    repo.insert_order_terminal_once.side_effect = [OSError("offline"), True]
+    _report_cancel_fill(ex.exchange_client, 0.5)
+    await ex._process_cancel(_cancel_request(exchange="kraken_futures"))
+    ex._unrecorded_order_terminals.clear()
+    await ex._retry_native_confirmed_terminals("kraken_futures")
+    assert repo.insert_order_terminal_once.await_count == 2
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    ex.msg_publisher.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_late_fill_after_an_unproven_cancel_is_booked(exchange: OrderExchange) -> None:
+    """Book the last trade when the cancel reply did not state a quantity.
+
+    Given: A live order whose cancel reply carries no quantities,
+    When: The trade that beat the cancel arrives, then the stream reports the final quantity,
+    Then: CANCELLED is sent at once, the trade books, and the order closes with that quantity.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True, exchange=exchange)
+    await ex._process_cancel(_cancel_request(exchange=exchange))
+    ex.msg_publisher.send.assert_awaited_once()
+    assert ex.pending_orders[_CANCEL_CID].awaiting_terminal_review()
+    trade = _stream_execution_update()
+    trade.exec_type = "trade"
+    trade.order_status = ExchangeOrderStatusEnum.OPEN
+    trade.last_price = 100.0
+    trade.last_qty = trade.cum_qty = 0.5
+    await ex._process_execution(trade)
+    assert ex.msg_publisher.send.await_args.args[1].last_size == 0.5
+    final = _stream_execution_update()
+    final.cum_qty = 0.5
+    await ex._process_execution(final)
+    assert ex.msg_publisher.send.await_args.args[1].cumulative_filled_quantity == 0.5
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+    assert not ex.pending_orders and not ex.client_by_exchange and not ex.orphaned_executions
+
+
+async def _retry_terminals(ex: Any, exchange: OrderExchange) -> None:
+    """Run the terminal half of one reconciliation cycle."""
+    if exchange == "kraken_futures":
+        await ex._retry_native_confirmed_terminals(exchange)
+    else:
+        await ex._reconcile_tracked_orders(exchange, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_weak_terminal_correlation_expires_without_second_report(native: bool) -> None:
+    """Retain a weak confirmation through a bounded reconciliation interval.
+
+    Given: A live order cancelled without a reported fill,
+    When: No stronger confirmation follows and every venue read fails,
+    Then: Correlation survives the race but is released with one terminal publication,
+        after the interval for Futures and after the fill timeout for spot.
+    """
+    exchange: OrderExchange = "kraken_futures" if native else "kraken"
+    ex, _repo = _cancel_executor(tracked=True, live=True, exchange=exchange)
+    ex.exchange_client.cancel_order.return_value.filled = 0.0
+    ex.exchange_client.get_order = AsyncMock(side_effect=OSError("purged"))
+    with patch.object(base_module, "time", wraps=time_module) as clock:
+        clock.monotonic.return_value = 100.0
+        await ex._process_cancel(_cancel_request(exchange=exchange))
+        assert _CANCEL_CID in ex.pending_orders
+        clock.monotonic.return_value = 101.0
+        await _retry_terminals(ex, exchange)
+        assert _CANCEL_CID in ex.pending_orders
+        clock.monotonic.return_value = 161.0
+        await _retry_terminals(ex, exchange)
+        assert (_CANCEL_CID in ex.pending_orders) is not native
+        clock.monotonic.return_value = 521.0
+        await _retry_terminals(ex, exchange)
+    assert not ex.pending_orders
+    assert not ex.client_by_exchange
+    ex.msg_publisher.send.assert_awaited_once()
+
+
+def _review_trade(cumulative: float, venue_id: str = "ex-cancel") -> ExecutionUpdate:
+    """Build a distinct quarter-unit trade with a cumulative watermark."""
+    trade = _stream_execution_update()
+    trade.order_id = venue_id
+    trade.exec_type = "trade"
+    trade.exec_id = f"fill-{cumulative}"
+    trade.order_status = ExchangeOrderStatusEnum.PARTIALLY_FILLED
+    trade.last_price = 100.0
+    trade.last_qty = 0.25
+    trade.cum_qty = cumulative
+    return trade
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed", [10, 61])
+async def test_terminal_review_reads_venue_before_projection(elapsed: int) -> None:
+    """A missing stream correction can still be found during the review interval.
+
+    Given: A zero-fill REST confirmation and a missed half-unit execution,
+    When: The next reconciliation runs before or after the interval expires,
+    Then: The executor reads the order before closing it and publishes the missing fill.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True, exchange="kraken")
+    client = ex.exchange_client
+    client.cancel_order.return_value.filled = 0.0
+    client.get_order = AsyncMock(
+        return_value=ExchangeOrderSnapshot(
+            id="ex-cancel",
+            client_order_id=_CANCEL_CID,
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=100.0,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            filled=0.5,
+            remaining=0.5,
+            timestamp=1.0,
+            fee=0.01,
+            fee_currency="USD",
+        )
+    )
+    with patch.object(base_module, "time", wraps=time_module) as clock:
+        clock.monotonic.return_value = 100.0
+        await ex._process_cancel(_cancel_request(exchange="kraken"))
+        clock.monotonic.return_value += elapsed
+        await ex._reconcile_tracked_orders("kraken", {})
+    if elapsed < 60:
+        client.get_order.assert_not_awaited()
+        assert _CANCEL_CID in ex.pending_orders
+        return
+    client.get_order.assert_awaited_once_with("ex-cancel", "BTC-USD")
+    messages = [entry.args[1] for entry in ex.msg_publisher.send.await_args_list]
+    assert [event.last_size for event in messages if isinstance(event, ExecutionData)] == [0.5]
+    assert messages[-1].cumulative_filled_quantity == 0.5
+
+
+@pytest.mark.asyncio
+async def test_native_tick_racing_stream_fill_never_replays_startup() -> None:
+    """A live reconciliation must not resurrect the snapshot of a just-closed order.
+
+    Given: Native startup has restored a terminal gap,
+    When: A fill settles while the periodic inventory read is returning a stale active row,
+    Then: No second lifecycle lookup, registration or replay occurs.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    await ex._recover_pending_orders("kraken_futures")
+    cancel = _cancel_request(exchange="kraken_futures").model_copy(
+        update={"client_order_id": "c1", "exchange_order_id": "ex-1"}
+    )
+    cast(MagicMock, ex.exchange_client).cancel_order = AsyncMock(
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.5, amount=0.0, remaining=0.0
+        )
+    )
+    await ex._process_cancel(cancel)
+    confirmation = _stream_execution_update("expired")
+    confirmation.order_id = "ex-1"
+    confirmation.cum_qty = 0.5
+    await ex._process_execution(confirmation)
+    repo = cast(AsyncMock, ex.repository)
+    stale: list[OrderRow] = repo.get_active_orders_for_recovery.return_value
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_read(**_kwargs: object) -> list[OrderRow]:
+        """Pause the active snapshot until the final trade arrives."""
+        entered.set()
+        await release.wait()
+        return stale
+
+    repo.get_active_orders_for_recovery.side_effect = delayed_read
+    tick = asyncio.create_task(ex._reconcile_with_exchange())
+    await entered.wait()
+    await ex._process_execution(_review_trade(0.25, "ex-1"))
+    await ex._process_execution(_review_trade(0.5, "ex-1"))
+    release.set()
+    await tick
+    await ex._retry_native_confirmed_terminals("kraken_futures")
+    repo.get_order_lifecycle_events.assert_awaited_once_with(["c1"])
+    assert "c1" not in ex.pending_orders
+    assert "ex-1" not in ex.client_by_exchange
+
+
+async def _restart_terminal_trader(
+    repository: SQLAlchemyRepository,
+) -> tuple[TraderCoordinator, TradingEngineService]:
+    """Recover a fresh coordinator and its dispatched live wallet from SQLite."""
+    with patch("snapper.application.engine.trader.get_repository", return_value=repository):
+        trader = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=_REQUESTED_CANCEL_WALLET
+    )
+    key = trader._build_engine_key("BTC-USD", "kraken", "live", _REQUESTED_CANCEL_WALLET)
+    trader.engines[key] = engine
+    trader._project_paired_execution_leg_terminal = AsyncMock()
+    trader._sync_fill_to_trade_service = AsyncMock()
+    await trader._recover_active_orders(datetime.now(UTC))
+    return trader, engine
+
+
+async def _restart_terminal_executor(
+    repository: SQLAlchemyRepository, trader: TraderCoordinator
+) -> MergedDummyExecutor:
+    """Recover the live order and deliver its published frames to the trader."""
+    ex = MergedDummyExecutor()
+    ex.running = True
+    ex.wallet_public_id = _REQUESTED_CANCEL_WALLET
+    ex.repository = repository
+    client = PaperExchangeClient(repository=repository, fill_delay=0.1, initial_balance=10000.0)
+    client.set_tracker(ex._tracker)
+    client.get_orders = AsyncMock(return_value=[])
+    client.get_order = AsyncMock(side_effect=OSError("purged"))
+    ex.exchange_client = client
+
+    async def deliver(topic: str, message: ExecutionData | OrderEventData) -> None:
+        """Serialize through the same schema and topic dispatcher as the broker."""
+        await trader._dispatch_order_event(topic, message.publish_to(topic))
+
+    ex.msg_publisher = AsyncMock(send=AsyncMock(side_effect=deliver))
+    await ex._recover_pending_orders("kraken")
+    return ex
+
+
+@pytest.mark.asyncio
+async def test_journaled_order_is_not_reviewed() -> None:
+    """Leave one-shot orders to their journal.
+
+    Given: A live one-shot order whose cancel reply carries no quantities,
+    When: The cancel is processed,
+    Then: The order closes at once, because the journal reads the venue itself.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    ex.pending_orders[_CANCEL_CID].oneshot = True
+    await ex._process_cancel(_cancel_request())
+    assert not ex.pending_orders
+    ex.msg_publisher.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_review_without_a_terminal_keeps_the_order_tracked() -> None:
+    """Close nothing when no confirmed terminal exists.
+
+    Given: A due review on an order with neither a confirmed cancel nor a stream terminal,
+    When: The review is finished,
+    Then: The order stays tracked and nothing is recorded.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = 0.0
+    await ex._finish_due_review(holder, "kraken")
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    repo.insert_order_terminal_once.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_confirmation_closes_a_booked_expiry_as_expired() -> None:
+    """Let a cancel reply finish an expiry that was waiting for its fill.
+
+    Given: A held stream expiry whose trade has since been booked,
+    When: The requested cancel returns with the same proven quantity,
+    Then: The order closes once, as expired, with that quantity.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    expiry = _stream_execution_update("expired")
+    expiry.cum_qty = 0.25
+    await ex._process_execution(expiry)
+    await ex._process_execution(_review_trade(0.25))
+    _report_cancel_fill(ex.exchange_client, 0.25)
+    await ex._process_cancel(_cancel_request())
+    assert not ex.pending_orders
+    row = repo.insert_order_terminal_once.await_args.args[0]
+    assert (row["status"], row["cum_fill_size"]) == ("expired", 0.25)
+    event = ex.msg_publisher.send.await_args.args[1]
+    assert (event.event, event.cumulative_filled_quantity) == ("expired", 0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopened", [8, None])
+async def test_stronger_stream_terminal_after_cleanup_resumes_tracking(
+    reopened: int | None,
+) -> None:
+    """Track an order again when a waiting terminal proves more was filled.
+
+    Given: A stream terminal of 0.5 waiting on the lock while the order closes with 0.25,
+    When: The lock is released and the missing trade then arrives,
+    Then: The order is tracked until that trade books, even if reopening its row failed.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    client = ex.exchange_client
+    await ex._process_execution(_review_trade(0.25))
+    terminal = _stream_execution_update()
+    terminal.cum_qty = 0.5
+    async with holder.fill_lock:
+        task = asyncio.create_task(ex._process_execution(terminal))
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert await ex._project_terminal_order_row(
+            holder, ExchangeOrderStatusEnum.CANCELED, "ex-cancel", "kraken"
+        )
+        ex._forget_pending_order(_CANCEL_CID)
+        ex.client_by_exchange.clear()
+        client._log_order_update_to_db.side_effect = [reopened, 9, 10]
+    await task
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert client._log_order_update_to_db.await_args.kwargs["status"] == (
+        ExchangeOrderStatusEnum.OPEN
+    )
+    await ex._process_execution(_review_trade(0.5))
+    _terminal_poll_client(client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert holder.last_seen_cum_qty == 0.5
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_stronger_unproven_cancel_resumes_without_a_terminal_row() -> None:
+    """Resume a retired order on a larger fill whose total is not proven.
+
+    Given: A retired order that never closed its row and has no venue id,
+    When: A cancel reply reports more fill but contradictory quantities,
+    Then: Tracking resumes, nothing is reopened and no terminal is recorded.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders.pop(_CANCEL_CID)
+    ex.client_by_exchange.clear()
+    holder.exchange_order_id = ""
+    ex._retired_pending[_CANCEL_CID] = holder
+    ex.exchange_client.cancel_order.return_value.filled = 0.5
+    cancel = _cancel_request().model_copy(update={"exchange_order_id": ""})
+    await ex._process_cancel(cancel)
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert holder.cancel_event_held
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+    repo.insert_order_terminal_once.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cancels_pin_the_order_until_the_last_returns() -> None:
+    """Count overlapping cancels of one order and release an unnamed one.
+
+    Given: Two cancels of the same order and one cancel without any order id,
+    When: They return one after another,
+    Then: The pin survives the first return and goes with the second.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    reply = ex.exchange_client.cancel_order.return_value
+    gates = [asyncio.Event(), asyncio.Event()]
+    waiting = iter(gates)
+
+    async def slow(*_args: object, **_kwargs: object) -> object:
+        """Hold each venue reply until its gate opens."""
+        await next(waiting).wait()
+        return reply
+
+    ex.exchange_client.cancel_order = AsyncMock(side_effect=slow)
+    tasks = [asyncio.create_task(ex._process_cancel(_cancel_request())) for _ in gates]
+    await asyncio.sleep(0)
+    assert ex._in_flight_cancel_cids == {_CANCEL_CID: 2}
+    gates[0].set()
+    await tasks[0]
+    assert ex._in_flight_cancel_cids == {_CANCEL_CID: 1}
+    gates[1].set()
+    await tasks[1]
+    assert ex._in_flight_cancel_cids == {}
+    ex.exchange_client.cancel_order = AsyncMock(return_value=reply)
+    unnamed = _cancel_request().model_copy(
+        update={"client_order_id": "", "exchange_order_id": "unknown"}
+    )
+    await ex._process_cancel(unnamed)
+    assert ex._in_flight_cancel_cids == {}
+
+
+def test_retired_orders_with_a_cancel_in_flight_are_not_evicted() -> None:
+    """Keep every retired order a running cancel can still need.
+
+    Given: A full set of retired orders that all have a cancel in flight,
+    When: One more order retires,
+    Then: None is evicted.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.confirmed_requested_cancel = _cancel_request()
+    with patch.object(base_module, "_RETIRED_PENDING_MAX", 0):
+        ex._in_flight_cancel_cids[_CANCEL_CID] = 1
+        ex._retire_pending(holder)
+        assert _CANCEL_CID in ex._retired_pending
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("status", "open", "invalid durable terminal status"),
+        ("cum_fill_size", -1.0, "invalid durable terminal cum_fill_size"),
+        ("cum_fill_size", float("nan"), "invalid durable terminal cum_fill_size"),
+    ],
+)
+def test_invalid_durable_terminal_is_refused(field: str, value: str | float, message: str) -> None:
+    """Refuse to restore from a terminal row that cannot be true.
+
+    Given: A durable terminal with an impossible status or quantity,
+    When: Its fields are validated for recovery,
+    Then: ValueError names the bad field.
+    """
+    row = cast(VenueEventRow, {"status": "canceled", "cum_fill_size": 0.5, field: value})
+    with pytest.raises(ValueError, match=message):
+        MergedDummyExecutor()._validated_terminal_restore_fields(row, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", [False, True])
+async def test_failed_open_order_recovery_removes_only_its_own_route(successor: bool) -> None:
+    """Undo a failed recovery without touching an order that replaced it.
+
+    Given: An open order whose recovery fails while its fills are replayed,
+    When: The holder is still registered, or another one took its place,
+    Then: Only the failed holder's route is removed and the error is raised.
+    """
+    ex = TestRecoveryWatermarkSeeding()._executor([], [])
+    other = base_module.PendingOrderState(request=make_order(client_order_id="c1"))
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        """Optionally replace the holder, then fail the replay."""
+        if successor:
+            ex.pending_orders["c1"] = other
+        raise OSError("replay failed")
+
+    ex._republish_recovery_fill_rows = fail
+    with pytest.raises(OSError, match="replay failed"):
+        await ex._recover_single_order(_make_db_order(), {}, "kraken")
+    assert ex.pending_orders == ({"c1": other} if successor else {})
+
+
+@pytest.mark.asyncio
+async def test_recovery_keeps_an_order_registered_while_it_read_the_venue() -> None:
+    """Keep the live holder when an order is registered during recovery.
+
+    Given: A recovery that is reading the venue,
+    When: The same order is registered by another path,
+    Then: Recovery reports it as tracked and keeps that holder.
+    """
+    ex = TestRecoveryWatermarkSeeding()._executor([], [])
+    live = base_module.PendingOrderState(request=make_order(client_order_id="c1"))
+
+    async def register(*_args: object) -> tuple[None, str]:
+        """Register the order while the venue is being read."""
+        ex.pending_orders["c1"] = live
+        return None, "unverifiable"
+
+    ex._resolve_recovery_snapshot = register
+    assert await ex._recover_single_order(_make_db_order(), {}, "kraken")
+    assert ex.pending_orders == {"c1": live}
+
+
+def test_unread_startup_snapshot_is_reported() -> None:
+    """Warn while the startup scan has not been read once.
+
+    Given: An executor whose startup read of active orders failed,
+    When: Health reasons are collected,
+    Then: They say that startup recovery is still pending.
+    """
+    ex = MergedDummyExecutor()
+    ex._spot_restore_ids = None
+    assert ex._recovery_warning_reasons() == ["order recovery retries pending: startup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_restarted_review_closes_when_the_venue_cannot_answer(
+    exchange: OrderExchange,
+) -> None:
+    """Close a restored review in the end even if every venue read fails.
+
+    Given: A durable terminal without a quantity and an active order row,
+    When: The executor restarts and the venue keeps refusing the order read,
+    Then: Spot retries until the fill timeout, Futures stops after the interval,
+        and both close the order as expired.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    events = repo.get_order_lifecycle_events.return_value
+    events[:] = [{**events[0], "cum_fill_size": None}]
+    with patch.object(base_module, "time", wraps=time_module) as clock:
+        clock.monotonic.return_value = 100.0
+        await ex._recover_pending_orders(exchange)
+        assert ex.pending_orders["c1"].cancel_proven_filled is None
+        clock.monotonic.return_value = 159.0
+        await _retry_terminals(ex, exchange)
+        assert "c1" in ex.pending_orders
+        clock.monotonic.return_value = 161.0
+        await _retry_terminals(ex, exchange)
+        assert ("c1" in ex.pending_orders) is (exchange == "kraken")
+        clock.monotonic.return_value = 521.0
+        await _retry_terminals(ex, exchange)
+    assert not ex.pending_orders and not ex.client_by_exchange
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] is None
+
+
+@pytest.mark.asyncio
+async def test_restart_inside_review_window_still_books_the_late_fill(tmp_path: Path) -> None:
+    """Keep the review across a restart of the executor and the trader.
+
+    Given: A live cancel without quantities, so CANCELLED is out and the review is open,
+    When: Both services restart and the trades arrive before the final stream terminal,
+    Then: Both trades book, the order closes with 0.5 and the engine frees its guard.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'terminal-restart.db'}")
+    await repo.create_all()
+    try:
+        await _seed_open_order_and_commands(
+            repo, _REQUESTED_CANCEL_WALLET, datetime.now(UTC) - timedelta(minutes=5), "kraken"
+        )
+        trader, engine = await _restart_terminal_trader(repo)
+        assert engine.order_in_flight
+        ex = await _restart_terminal_executor(repo, trader)
+        cast(MagicMock, ex.exchange_client).cancel_order = AsyncMock(
+            return_value=SimpleNamespace(
+                status=ExchangeOrderStatusEnum.CANCELED, filled=0.0, amount=0.0, remaining=0.0
+            )
+        )
+        await ex._process_cancel(_cancel_request())
+        assert not engine.order_in_flight
+        trader, engine = await _restart_terminal_trader(repo)
+        ex = await _restart_terminal_executor(repo, trader)
+        assert ex.pending_orders[_CANCEL_CID].awaiting_terminal_review()
+        await ex._process_execution(_review_trade(0.25))
+        terminal = _stream_execution_update()
+        terminal.cum_qty = 0.5
+        await ex._process_execution(terminal)
+        assert _CANCEL_CID in ex.pending_orders
+        await ex._process_execution(_review_trade(0.5))
+        _terminal_poll_client(cast(MagicMock, ex.exchange_client), 0.5, 100.0)
+        await ex._reconcile_tracked_orders("kraken", {})
+        assert not ex.pending_orders and not ex.orphaned_executions
+        assert engine.order_in_flight
+        with patch("snapper.application.engine.service.time", wraps=time_module) as clock:
+            clock.monotonic.return_value = time_module.monotonic() + 61.0
+            engine._check_in_flight_timeout()
+        assert not engine.order_in_flight
+        assert engine.booked_by_order[_CANCEL_CID] == Decimal("0.50")
+        assert engine.position_qty == pytest.approx(0.5)
+        orders = await repo.get_orders(limit=10, offset=0, as_of=datetime.now(UTC))
+        assert [(row["status"], row["filled_size"]) for row in orders] == [("canceled", 0.5)]
+        events = await repo.get_order_lifecycle_events([_CANCEL_CID])
+        assert [
+            row["cum_fill_size"] for row in events if row["event_type"] == "order_terminal_quantity"
+        ] == [0.5]
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures", "walutomat"])
+@pytest.mark.parametrize(
+    ("core", "wire"),
+    [
+        ("stop", ExchangeOrderTypeEnum.STOP_LOSS),
+        ("stop_limit", ExchangeOrderTypeEnum.STOP_LOSS_LIMIT),
+    ],
+)
+async def test_terminal_stop_recovery_maps_core_order_type(
+    exchange: OrderExchange, core: str, wire: ExchangeOrderTypeEnum
+) -> None:
+    """Restore stopped orders with the correct wire vocabulary.
+
+    Given: An active stop order with durable expiry and a missing fill,
+    When: The executor restores its terminal and the gap times out,
+    Then: The restored update carries the venue type and the row closes.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_active_orders_for_recovery.return_value[0]["order_type"] = core
+    await ex._recover_pending_orders(exchange)
+    pending = ex.pending_orders["c1"]
+    assert pending.stream_terminal_pending is not None
+    assert pending.stream_terminal_pending.order_type == wire
+    assert pending.cancel_reported_filled == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken_futures", "kraken"])
+async def test_terminal_invalid_row_does_not_strand_its_neighbor(exchange: OrderExchange) -> None:
+    """Isolate failures preparing a terminal before installing its correlation.
+
+    Given: Two active orders with confirmed terminals,
+    When: The first terminal update cannot be constructed,
+    Then: Only the second order is registered with a live recovery deadline.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    bad = _make_db_order("bad", "ex-bad", exchange=exchange)
+    bad["order_type"] = "unsupported"
+    repo.get_active_orders_for_recovery.return_value.insert(0, bad)
+    events = repo.get_order_lifecycle_events.return_value
+    events.append({**events[0], "client_order_id": "bad", "exchange_order_id": "ex-bad"})
+
+    await ex._recover_pending_orders(exchange)
+    assert set(ex.pending_orders) == {"c1"}
+    assert ex.client_by_exchange == {"ex-1": "c1"}
+    assert ex.pending_orders["c1"].cancel_reported_filled == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["cancel", "fill"])
+async def test_terminal_waiter_successor_rejects_stale_work(source: str) -> None:
+    """Keep stale frames and terminal quantities away from a replacement.
+
+    Given: A higher REST confirmation or an unbooked trade waiting for the lock,
+    When: A successor takes the client id before the waiter resumes,
+    Then: No write, orphan or publication can affect the successor.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    ex.exchange_client.cancel_order.return_value.filled = 0.5
+    async with holder.fill_lock:
+        task = asyncio.create_task(
+            ex._process_cancel(_cancel_request())
+            if source == "cancel"
+            else ex._process_execution(_review_trade(0.5))
+        )
+        await asyncio.sleep(0)
+        assert not task.done()
+        successor = base_module.PendingOrderState(request=holder.request, exchange_order_id="other")
+        ex.pending_orders[_CANCEL_CID] = successor
+    await task
+    assert ex.pending_orders[_CANCEL_CID] is successor
+    assert not ex.orphaned_executions
+    repo.insert_order_terminal_once.assert_not_awaited()
+    assert repo.insert_venue_event.await_count == int(source == "fill")
+    assert ex.msg_publisher.send.await_count == int(source == "fill")
+
+
+@pytest.mark.asyncio
+async def test_review_projection_failure_survives_unavailable_snapshot() -> None:
+    """Keep a confirmed projection retryable after the review interval.
+
+    Given: A weak confirmation with no usable read-back,
+    When: The first terminal database update fails and reconciliation repeats,
+    Then: The original review remains due until the retry closes the row once.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    client = ex.exchange_client
+    client.get_order = AsyncMock(side_effect=OSError("purged"))
+    client._log_order_update_to_db.side_effect = [None, 6]
+    await ex._process_cancel(_cancel_request())
+    due = time_module.monotonic() - 361
+    holder.terminal_review_at = due
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert holder.terminal_review_at == due
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders and not ex.client_by_exchange
+    assert holder.terminal_review_at is None
+    assert client._log_order_update_to_db.await_count == 2
+    ex.msg_publisher.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["active", "lifecycle", "watermarks", "replay"])
+async def test_failed_native_startup_retries_only_active_failures(failure: str) -> None:
+    """Retry a failed startup without rearming a completed terminal.
+
+    Given: One retained Futures terminal and a transient recovery read or replay failure,
+    When: The next inventory cycle succeeds and the original deadline passes,
+    Then: The order recovers once and even a stale active snapshot cannot revive it.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    read = {
+        "active": repo.get_active_orders_for_recovery,
+        "lifecycle": repo.get_order_lifecycle_events,
+        "watermarks": repo.get_fill_venue_events_for_order,
+        "replay": AsyncMock(return_value=None),
+    }[failure]
+    if failure == "replay":
+        ex._republish_recovery_fill_rows = read
+    read.side_effect = [OSError("temporary"), read.return_value]
+    await ex._recover_pending_orders("kraken_futures")
+    assert not ex.pending_orders and not ex.client_by_exchange
+    await ex._reconcile_with_exchange()
+    assert "c1" in ex.pending_orders
+    assert ex.client_by_exchange == {"ex-1": "c1"}
+    pending = ex.pending_orders["c1"]
+    assert pending.cancel_reported_filled == 0.5
+    read.side_effect = None
+    await ex._reconcile_with_exchange()
+    await ex._reconcile_with_exchange()
+    assert ex.pending_orders == {"c1": pending}
+    assert repo.get_order_lifecycle_events.await_count == (1 if failure == "active" else 2)
+
+
+@pytest.mark.asyncio
+async def test_failed_native_startup_excludes_disappeared_and_new_rows() -> None:
+    """Retire a retry if its row disappears between cycles.
+
+    Given: Two failed startup rows,
+    When: One disappears, a new one appears, and later the old snapshot returns,
+    Then: Only the still-active startup identity is retried.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    first = repo.get_active_orders_for_recovery.return_value[0]
+    second = _make_db_order("gone", "ex-gone", exchange="kraken_futures")
+    new = _make_db_order("new", "ex-new", exchange="kraken_futures")
+    repo.get_active_orders_for_recovery.side_effect = [[first, second], [first, new], [second]]
+    events = repo.get_order_lifecycle_events
+    events.side_effect = [OSError("temporary"), OSError("temporary"), events.return_value]
+    await ex._recover_pending_orders("kraken_futures")
+    await ex._reconcile_with_exchange()
+    await ex._reconcile_with_exchange()
+    assert events.await_args_list == [call(["c1"]), call(["gone"]), call(["c1"])]
+    assert set(ex.pending_orders) == {"c1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_failed_terminal_replay_rolls_back_maps(exchange: OrderExchange) -> None:
+    """Leave no incomplete holder if replay raises.
+
+    Given: A confirmed terminal whose recorded fill cannot be replayed,
+    When: Startup catches the error for this order,
+    Then: Both correlation maps are empty and the row remains recoverable.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    ex._republish_recovery_fill_rows = AsyncMock(side_effect=OSError("replay"))
+    await ex._recover_pending_orders(exchange)
+    assert not ex.pending_orders
+    assert not ex.client_by_exchange
+    cast(AsyncMock, ex.exchange_client)._log_order_update_to_db.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_again", [False, True])
+async def test_failed_native_startup_serializes_replay_with_stream(fail_again: bool) -> None:
+    """Ensure a live fill cannot overtake the original recovered fill.
+
+    Given: The lifecycle read failed at startup and a quarter unit needs replay,
+    When: Another quarter arrives on the stream during the retry,
+    Then: Replay and the terminal run under the same lock before the stream delta.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    client = cast(MagicMock, ex.exchange_client)
+    client._log_execution_to_db = AsyncMock()
+    read = repo.get_order_lifecycle_events
+    read.side_effect = [OSError("startup"), read.return_value]
+    repo.get_fill_venue_events_for_order.return_value = [_fill_row(0.25, 0.25, "first")]
+    await ex._recover_pending_orders("kraken_futures")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    replay = ex._republish_recovery_fill_rows
+
+    async def delayed(*args: Any, **kwargs: Any) -> None:
+        """Pause while recovery owns the venue route."""
+        entered.set()
+        await release.wait()
+        if fail_again:
+            raise OSError("retry replay failed")
+        await replay(*args, **kwargs)
+
+    ex._republish_recovery_fill_rows = delayed
+    tick = asyncio.create_task(ex._reconcile_with_exchange())
+    await entered.wait()
+    task = asyncio.create_task(ex._process_execution(_review_trade(0.5, "ex-1")))
+    await asyncio.sleep(0)
+    blocked = not task.done()
+    release.set()
+    await asyncio.gather(tick, task)
+    assert blocked
+    if fail_again:
+        assert not ex.pending_orders and not ex.client_by_exchange
+        assert "ex-1" in ex.orphaned_executions
+        read.side_effect = None
+        ex._republish_recovery_fill_rows = replay
+        await ex._reconcile_with_exchange()
+        assert not ex.orphaned_executions
+    assert [
+        fill.last_size for fill in _recovery_sent_fills(ex) if isinstance(fill, ExecutionData)
+    ] == [0.25, 0.25]
+    assert ex.pending_orders["c1"].last_seen_cum_qty == 0.5
+
+
+@pytest.mark.asyncio
+async def test_failed_native_startup_rollback_preserves_successor() -> None:
+    """Never remove a new holder when a recovery retry fails.
+
+    Given: A lifecycle read failure at startup,
+    When: An independent registration supersedes the failed replay,
+    Then: The next inventory pass leaves the new correlation intact.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    read = repo.get_order_lifecycle_events
+    read.side_effect = [OSError("startup"), read.return_value]
+    await ex._recover_pending_orders("kraken_futures")
+    successor = base_module.PendingOrderState(
+        request=make_order(client_order_id="c1"), exchange_order_id="ex-1"
+    )
+
+    async def replaced(*_args: object, **_kwargs: object) -> None:
+        """Replace the holder during a failed replay."""
+        ex.pending_orders["c1"] = successor
+        raise OSError("replay failed")
+
+    ex._republish_recovery_fill_rows = replaced
+    await ex._reconcile_with_exchange()
+    await ex._reconcile_with_exchange()
+    assert ex.pending_orders.get("c1") is successor
+    assert ex.client_by_exchange == {"ex-1": "c1"}
+    assert read.await_count == 2
+
+
+def _terminal_poll_client(client: MagicMock, filled: float, price: float | None) -> None:
+    """Supply a cancelled snapshot and fail the separate fee and VWAP lookup."""
+    client.get_order = AsyncMock(
+        return_value=ExchangeOrderSnapshot(
+            id="ex-cancel",
+            client_order_id=_CANCEL_CID,
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.MARKET if price is None else ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=price,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            filled=filled,
+            remaining=1.0 - filled,
+            timestamp=1.0,
+        )
+    )
+    client.get_order_fill_summary = AsyncMock(side_effect=OSError("fee lookup unavailable"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("polled", [0.25, 0.5])
+async def test_poll_keeps_first_terminal_expiry(polled: float) -> None:
+    """Keep the stream's expiry when a later poll reports a cancel.
+
+    Given: A held stream expiry whose fills are not booked yet,
+    When: Reconciliation reads the order as cancelled and the trades then arrive,
+    Then: One expired terminal is recorded and published with the highest quantity.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    expiry = _stream_execution_update("expired")
+    expiry.cum_qty = 0.25
+    await ex._process_execution(expiry)
+    _terminal_poll_client(ex.exchange_client, polled, None)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert holder.stream_terminal_pending is expiry
+    ex.msg_publisher.send.assert_not_awaited()
+    await ex._process_execution(_review_trade(0.25))
+    if polled > 0.25:
+        await ex._process_execution(_review_trade(0.5))
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders
+    assert repo.insert_order_terminal_once.await_args.args[0]["status"] == "expired"
+    event = ex.msg_publisher.send.await_args.args[1]
+    assert (event.event, event.cumulative_filled_quantity) == ("expired", polled)
+    ex.exchange_client._log_order_update_to_db.assert_awaited_with(
+        db_order_id=6, status=ExchangeOrderStatusEnum.EXPIRED
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures", "walutomat"])
+@pytest.mark.parametrize(
+    ("wire", "core"),
+    [
+        (ExchangeOrderTypeEnum.STOP_LOSS, "stop"),
+        (ExchangeOrderTypeEnum.STOP_LOSS_LIMIT, "stop_limit"),
+    ],
+)
+async def test_legacy_stop_terminal_restores_both_vocabularies(
+    exchange: OrderExchange, wire: ExchangeOrderTypeEnum, core: str
+) -> None:
+    """Recover a legacy stop using each vocabulary at its own boundary.
+
+    Given: A stored venue type and a confirmed partial expiry,
+    When: Startup reconstructs the request and its terminal,
+    Then: The request uses the core type and the execution uses the original venue type.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_active_orders_for_recovery.return_value[0]["order_type"] = wire.value
+    await ex._recover_pending_orders(exchange)
+    assert "c1" in ex.pending_orders
+    pending = ex.pending_orders["c1"]
+    assert pending.request.order_type == core
+    assert pending.stream_terminal_pending is not None
+    assert pending.stream_terminal_pending.order_type == wire
+    assert pending.cancel_reported_filled == 0.5
+
+
+@pytest.mark.asyncio
+async def test_recovered_terminal_is_not_stream_confirmation() -> None:
+    """Replaying the durable terminal cannot stand in for a live stream update.
+
+    Given: A restored half-unit terminal with no post-restart stream confirmation,
+    When: A REST cancellation repeats the quantity and the trades book,
+    Then: The executor retains correlation for review.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    await ex._recover_pending_orders("kraken_futures")
+    client = cast(MagicMock, ex.exchange_client)
+    client._log_execution_to_db = AsyncMock()
+    client.cancel_order = AsyncMock(
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.5, amount=0.0, remaining=0.0
+        )
+    )
+    cancel = _cancel_request(exchange="kraken_futures").model_copy(
+        update={"client_order_id": "c1", "exchange_order_id": "ex-1"}
+    )
+    await ex._process_cancel(cancel)
+    await ex._process_execution(_review_trade(0.25, "ex-1"))
+    await ex._process_execution(_review_trade(0.5, "ex-1"))
+    assert "c1" in ex.pending_orders
+    assert ex.pending_orders["c1"].stream_terminal_seen is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["expiry", "cancel"])
+async def test_first_terminal_across_requested_cancel(first: str) -> None:
+    """Let the first confirmed terminal decide the status.
+
+    Given: An expiry and a requested cancel for one order, with different quantities,
+    When: Both wait for the same fills and reconciliation then closes the order,
+    Then: One terminal carries the first status and the higher quantity.
+    """
+    ex, repo = _cancel_executor(tracked=True, live=True)
+    expiry = _stream_execution_update("expired")
+    expiry.cum_qty = 0.25 if first == "expiry" else 0.5
+    _report_cancel_fill(ex.exchange_client, 0.5 if first == "expiry" else 0.25)
+    if first == "expiry":
+        await ex._process_execution(expiry)
+        await ex._process_cancel(_cancel_request())
+        expected = ExchangeOrderStatusEnum.EXPIRED
+    else:
+        await ex._process_cancel(_cancel_request())
+        await ex._process_execution(expiry)
+        expected = ExchangeOrderStatusEnum.CANCELED
+    await ex._process_execution(_review_trade(0.25))
+    await ex._process_execution(_review_trade(0.5))
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders
+    repo.insert_order_terminal_once.assert_awaited_once()
+    assert repo.insert_order_terminal_once.await_args.args[0]["status"] == expected.value
+    event = ex.msg_publisher.send.await_args.args[1]
+    assert event.cumulative_filled_quantity == 0.5
+    assert event.event == ("expired" if first == "expiry" else "cancelled")
+    ex.exchange_client._log_order_update_to_db.assert_awaited_with(db_order_id=6, status=expected)
+
+
+async def _reconcile_once(ex: Any, exchange: OrderExchange) -> None:
+    """Run the order part of one reconciliation cycle for either venue family."""
+    if exchange == "kraken_futures":
+        await ex._reconcile_with_exchange()
+    else:
+        await ex._reconcile_order_reads(ex.exchange_client, exchange)
+
+
+def _fail_first(ex: Any, name: str, failures: int, *, skip: int = 0) -> None:
+    """Make an executor coroutine method raise for a run of calls after ``skip`` calls."""
+    original = getattr(ex, name)
+    calls = {"count": 0}
+
+    async def flaky(*args: object, **kwargs: object) -> object:
+        """Raise until the configured failures are used up."""
+        calls["count"] += 1
+        if skip < calls["count"] <= skip + failures:
+            raise OSError(f"{name} failed")
+        return await original(*args, **kwargs)
+
+    setattr(ex, name, flaky)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lifecycle", "replay", "terminal"])
+@pytest.mark.parametrize("outcome", ["restored", "successor", "settled"])
+async def test_failed_spot_startup_retries_terminal_restore(failure: str, outcome: str) -> None:
+    """Retry a rolled-back spot restore until its row settles or is tracked.
+
+    Given: A spot terminal whose startup restore fails and rolls back,
+    When: Reconciliation cannot read rows, fails again and then retries,
+    Then: The row is restored once, or left to its successor or settlement.
+    """
+    ex = _retained_restart_executor("kraken", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    rows = repo.get_active_orders_for_recovery.return_value
+    if failure == "lifecycle":
+        events = repo.get_order_lifecycle_events
+        events.side_effect = [OSError("startup"), OSError("again"), events.return_value]
+    else:
+        _fail_first(
+            ex,
+            "_republish_recovery_fill_rows" if failure == "replay" else "_handle_cancellation",
+            2,
+        )
+    await ex._recover_pending_orders("kraken")
+    assert not ex.pending_orders and not ex.client_by_exchange
+    assert ex._recovery_warning_reasons() == ["order recovery retries pending: 1"]
+    other = _make_db_order("other", "ex-other")
+    last = [other] if outcome == "settled" else [*rows, other]
+    repo.get_active_orders_for_recovery.side_effect = [OSError("db"), [*rows, other], last]
+    with patch.object(base_module.logger, "warning") as warn:
+        await _reconcile_once(ex, "kraken")
+        await _reconcile_once(ex, "kraken")
+    assert any("Recovery retry for order" in str(entry) for entry in warn.call_args_list)
+    assert not ex.pending_orders and ex._spot_restore_ids == {"pub-c1"}
+    successor = base_module.PendingOrderState(
+        request=make_order(client_order_id="c1"), exchange_order_id="ex-1"
+    )
+    if outcome == "successor":
+        ex.pending_orders["c1"] = successor
+    await _reconcile_once(ex, "kraken")
+    assert not ex._spot_restore_ids
+    assert ex._recovery_warning_reasons() == []
+    if outcome == "restored":
+        pending = ex.pending_orders["c1"]
+        assert pending.cancel_reported_filled == 0.5
+        assert ex.client_by_exchange == {"ex-1": "c1"}
+    elif outcome == "successor":
+        assert ex.pending_orders["c1"] is successor
+    else:
+        assert not ex.pending_orders
+    assert "other" not in ex.pending_orders
+    ex._spot_restore_ids = {"pub-c1"}
+    ex.repository = None
+    await ex._retry_failed_spot_recoveries("kraken")
+    assert ex._spot_restore_ids == {"pub-c1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures", "walutomat"])
+@pytest.mark.parametrize(("field", "value"), [("order_type", "trailing-stop"), ("side", "short")])
+async def test_unrebuildable_terminal_restore_is_held_for_review(
+    exchange: OrderExchange, field: str, value: str
+) -> None:
+    """Fail closed when a durable row cannot be rebuilt without inventing data.
+
+    Given: A confirmed terminal on a row with a wire-only type or an unknown side,
+    When: Startup restores it and reconciliation runs twice,
+    Then: It is reported once for review, never retried and never rebuilt as market.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_active_orders_for_recovery.return_value[0][field] = value
+    with patch.object(base_module.logger, "critical") as critical:
+        await ex._recover_pending_orders(exchange)
+        for _ in range(2):
+            await _reconcile_once(ex, exchange)
+        await ex._recover_pending_orders(exchange)
+    assert not ex.pending_orders and not ex.client_by_exchange
+    critical.assert_called_once()
+    assert "needs operator review" in critical.call_args.args[0]
+    assert repo.get_order_lifecycle_events.await_count == 2
+    assert ex._recovery_warning_reasons() == ["order recovery needs review: 1"]
+    reasons = ex._heartbeat_warning_reasons(0.0, 0.0, {})
+    assert "order recovery needs review: 1" in reasons
+    assert ex.msg_publisher is not None
+    cast(AsyncMock, ex.msg_publisher.send).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_native_retry_logs_one_warning_per_cycle() -> None:
+    """Report a transient Futures restore failure without repeating its traceback.
+
+    Given: A lifecycle read that keeps failing after startup,
+    When: Two inventory cycles retry it,
+    Then: Only the first failure logs a traceback and the heartbeat reports the retry.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    repo.get_order_lifecycle_events.side_effect = OSError("down")
+    with (
+        patch.object(base_module.logger, "opt") as opt,
+        patch.object(base_module.logger, "warning") as warn,
+    ):
+        await ex._recover_pending_orders("kraken_futures")
+        await ex._reconcile_with_exchange()
+        await ex._reconcile_with_exchange()
+    opt.return_value.error.assert_called_once()
+    retries = [entry for entry in warn.call_args_list if "Recovery retry" in str(entry)]
+    assert len(retries) == 2
+    assert ex._recovery_warning_reasons() == ["order recovery retries pending: 1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["kraken", "kraken_futures"])
+async def test_cancel_result_cannot_revive_failed_restore(exchange: OrderExchange) -> None:
+    """Record a stronger REST confirmation without reviving a rolled-back holder.
+
+    Given: A startup restore whose replay fails while a cancel result waits on its lock,
+    When: The cancel result reports more than the restore had replayed,
+    Then: It is recorded and published untracked, and the retry restores the route.
+    """
+    ex = _retained_restart_executor(exchange, "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    client = cast(MagicMock, ex.exchange_client)
+    client.cancel_order = AsyncMock(
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.75, amount=1.0, remaining=0.25
+        )
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    replay = ex._republish_recovery_fill_rows
+
+    async def delayed(*_args: object, lock_held: bool = False) -> None:
+        """Fail the replay once the cancel result is waiting."""
+        entered.set()
+        await release.wait()
+        raise OSError("replay failed")
+
+    ex._republish_recovery_fill_rows = delayed
+    startup = asyncio.create_task(ex._recover_pending_orders(exchange))
+    await entered.wait()
+    cancel = _cancel_request(exchange=exchange).model_copy(
+        update={"client_order_id": "c1", "exchange_order_id": "ex-1"}
+    )
+    task = asyncio.create_task(ex._process_cancel(cancel))
+    await asyncio.sleep(0)
+    assert not task.done()
+    release.set()
+    await asyncio.gather(startup, task)
+    assert not ex.pending_orders and not ex.client_by_exchange
+    assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] == 0.75
+    assert ex.msg_publisher is not None
+    sent = cast(AsyncMock, ex.msg_publisher.send).await_args
+    assert sent is not None and sent.args[1].cumulative_filled_quantity == 0.75
+    ex._republish_recovery_fill_rows = replay
+    await _reconcile_once(ex, exchange)
+    assert ex.pending_orders["c1"].cancel_reported_filled == 0.5
+
+
+@pytest.mark.asyncio
+async def test_failed_restore_forgets_replayed_exec_ids() -> None:
+    """Let a retry republish the fill a failed restore had already sent.
+
+    Given: A restore that republishes a quarter-unit row and then fails on its terminal,
+    When: The next inventory cycle retries the restore,
+    Then: The row is republished under its own id and counted, so no gap remains.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    cast(MagicMock, ex.exchange_client)._log_execution_to_db = AsyncMock()
+    repo.get_fill_venue_events_for_order.return_value = [_fill_row(0.25, 0.25, "first")]
+    _fail_first(ex, "_handle_cancellation", 1, skip=1)
+    await ex._recover_pending_orders("kraken_futures")
+    assert not ex.pending_orders
+    assert "first" not in ex._seen_exec_ids
+    await ex._reconcile_with_exchange()
+    pending = ex.pending_orders["c1"]
+    assert pending.last_seen_cum_qty == 0.25
+    assert "first" in ex._seen_exec_ids
+    fills = [fill for fill in _recovery_sent_fills(ex) if isinstance(fill, ExecutionData)]
+    assert [fill.trade_id for fill in fills] == ["first", "first"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_replay_stops_after_completing_fill() -> None:
+    """Skip covered rows once a replayed fill completes and forgets the order.
+
+    Given: Two recorded rows for one completing fill,
+    When: The first replay closes the order,
+    Then: The second row is skipped instead of failing the restore.
+    """
+    ex = TestRecoveryWatermarkSeeding()._executor([], [])
+    order = _make_db_order()
+    rows = [_fill_row(1.0, 1.0, "done"), _fill_row(1.0, 1.0, "done")]
+    pending, _ = ex._register_recovered_pending(
+        order,
+        "ex-1",
+        None,
+        base_module._RecoveryWatermarks(0.0, 0.0, rows, {}, set(), None),
+        "kraken",
+    )
+
+    async def complete(*_args: object) -> None:
+        """Close the order as a completing fill would."""
+        ex.pending_orders.pop("c1")
+
+    ex._apply_correlated_execution = AsyncMock(side_effect=complete)
+    await ex._republish_recovery_fill_rows(rows, "ex-1", pending, "kraken")
+    ex._apply_correlated_execution.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stronger_rest_result_after_cleanup_resumes_tracking() -> None:
+    """Resume a closed order when the REST cancel result reports more.
+
+    Given: A quarter-unit stream cancel whose trade booked and whose review closed,
+    When: The requested cancel returns half a unit after cleanup,
+    Then: The row reopens, the trailing trade books, and the row closes again.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    holder = ex.pending_orders[_CANCEL_CID]
+    client = ex.exchange_client
+    _terminal_poll_client(client, 0.25, 100.0)
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.25
+    await ex._process_execution(stream)
+    await ex._process_execution(_review_trade(0.25))
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders and not ex.client_by_exchange
+    _report_cancel_fill(client, 0.5)
+    await ex._process_cancel(_cancel_request())
+    assert ex.pending_orders.get(_CANCEL_CID) is holder
+    assert ex.client_by_exchange == {"ex-cancel": _CANCEL_CID}
+    assert _CANCEL_CID not in ex._retired_pending
+    assert client._log_order_update_to_db.await_args.kwargs["status"] == (
+        ExchangeOrderStatusEnum.OPEN
+    )
+    await ex._process_execution(_review_trade(0.5))
+    _terminal_poll_client(client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders and not ex.orphaned_executions
+    statuses = [entry.kwargs["status"] for entry in client._log_order_update_to_db.await_args_list]
+    open_, cancelled = ExchangeOrderStatusEnum.OPEN, ExchangeOrderStatusEnum.CANCELED
+    assert statuses == [open_, cancelled, open_, open_, cancelled]
+    events = [entry.args[1] for entry in ex.msg_publisher.send.await_args_list]
+    assert [event.last_size for event in events if isinstance(event, ExecutionData)] == [0.25, 0.25]
+    targets = [
+        event.cumulative_filled_quantity for event in events if isinstance(event, OrderEventData)
+    ]
+    assert targets == [0.25, 0.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filled", [0.25, None])
+async def test_covered_rest_result_after_cleanup_stays_untracked(filled: float | None) -> None:
+    """Keep a repeated REST confirmation on the untracked path after cleanup.
+
+    Given: A requested cancel whose quarter-unit trade booked and closed the order,
+    When: The same cancel result arrives again,
+    Then: It is published without reinstalling the route.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    client = ex.exchange_client
+    _report_cancel_fill(client, 0.25)
+    _terminal_poll_client(client, 0.25, 100.0)
+    stream = _stream_execution_update()
+    stream.cum_qty = 0.25
+    await ex._process_cancel(_cancel_request())
+    await ex._process_execution(stream)
+    await ex._process_execution(_review_trade(0.25))
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders
+    assert _CANCEL_CID in ex._retired_pending
+    sent = ex.msg_publisher.send.await_count
+    _report_cancel_fill(client, filled or 0.0)
+    if filled is None:
+        client.cancel_order.return_value.amount = 0.0
+    await ex._process_cancel(_cancel_request())
+    assert not ex.pending_orders and not ex.client_by_exchange
+    assert ex.msg_publisher.send.await_count == sent + 1
+
+
+def test_retired_holders_are_bounded() -> None:
+    """Keep only recent closed terminals and ignore holders without terminal evidence.
+
+    Given: More closed live terminals than the bound, and orders without a terminal,
+    When: They are retired,
+    Then: Only the most recent terminals remain.
+    """
+    ex: Any = MergedDummyExecutor()
+    terminal = _stream_execution_update()
+    for index in range(base_module._RETIRED_PENDING_MAX + 2):
+        order = make_order(client_order_id=f"o{index}", mode="live")
+        holder = base_module.PendingOrderState(request=order, stream_terminal_pending=terminal)
+        ex._retire_pending(holder)
+    ex._retire_pending(holder)
+    ex._retire_pending(
+        base_module.PendingOrderState(request=make_order(client_order_id="x", mode="live"))
+    )
+    paper = make_order(client_order_id="p", mode="paper")
+    ex._retire_pending(
+        base_module.PendingOrderState(request=paper, stream_terminal_pending=terminal)
+    )
+    assert len(ex._retired_pending) == base_module._RETIRED_PENDING_MAX
+    assert "o0" not in ex._retired_pending and "o1" not in ex._retired_pending
+    assert next(reversed(ex._retired_pending)) == holder.request.client_order_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("polled", [False, True])
+async def test_polled_cancel_frame_is_not_stream_confirmation(polled: bool) -> None:
+    """Review a polled requested cancel even when two REST reads agree.
+
+    Given: A requested quarter-unit cancel and a matching terminal frame,
+    When: The quarter-unit trade books,
+    Then: A private stream frame closes the order, but a polled frame waits for review.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True, exchange="walutomat")
+    if polled:
+        ex.PRIVATE_TERMINAL_STREAM = WalutomatOrderExecutor.PRIVATE_TERMINAL_STREAM
+    holder = ex.pending_orders[_CANCEL_CID]
+    _report_cancel_fill(ex.exchange_client, 0.25)
+    _terminal_poll_client(ex.exchange_client, 0.25, 100.0)
+    frame = _stream_execution_update()
+    frame.cum_qty = 0.25
+    await ex._process_cancel(_cancel_request(exchange="walutomat"))
+    await ex._process_execution(frame)
+    await ex._process_execution(_review_trade(0.25))
+    assert holder.stream_terminal_seen is not polled
+    await ex._reconcile_tracked_orders("walutomat", {})
+    assert not ex.pending_orders
+
+
 @pytest.fixture
 async def resolution_repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     """Provide a SQLite repository with the order-resolution schema."""
@@ -19216,3 +20977,101 @@ async def test_only_decisive_presend_refusals_are_recorded(
             make_order(exchange="kraken", mode="live", wallet_public_id=_INTENT_WALLET)
         )
     assert record.await_count == int(failure == "rotation")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("review_due", [True, False])
+async def test_deferred_gap_keeps_tracking(review_due: bool) -> None:
+    """Keep an order whose missing fill could not be booked yet.
+
+    Given: A cancel without a quantity, and a venue read with an unbooked half unit,
+    When: The fee lookup defers the booking and the venue repeats the cancel reply,
+    Then: The order stays tracked, and the next read with a fee books the fill first.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    await ex._process_cancel(_cancel_request())
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = time_module.monotonic() - 1 if review_due else None
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert ex._gap_fee_deferrals == {"ex-cancel": 1}
+    await ex._process_cancel(_cancel_request())
+    assert ex.pending_orders.get(_CANCEL_CID) is holder
+    assert holder.last_seen_cum_qty == 0.0
+    ex._gap_fee_deferrals["ex-cancel"] = 100
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert holder.last_seen_cum_qty == 0.5
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["open", "unproven"])
+async def test_due_review_waits_for_a_final_venue_answer(answer: str) -> None:
+    """Close nothing while the venue read is not final.
+
+    Given: A due review after a cancel without a quantity,
+    When: The venue still shows the order open, or marks its filled quantity unproven,
+    Then: The order stays tracked and no fill is invented.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    await ex._process_cancel(_cancel_request())
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = time_module.monotonic() - 1
+    _terminal_poll_client(ex.exchange_client, 0.5, 100.0)
+    snapshot = ex.exchange_client.get_order.return_value
+    if answer == "open":
+        snapshot.status = ExchangeOrderStatusEnum.OPEN
+    else:
+        snapshot.filled_reported = False
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert (holder.last_seen_cum_qty, holder.cancel_reported_filled) == (0.0, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_due_review_retries_a_failed_venue_read() -> None:
+    """Give one failed read another chance before the order is closed.
+
+    Given: A due review after a cancel without a quantity,
+    When: The first venue read fails and the next one proves that nothing filled,
+    Then: The order stays tracked after the failure and closes after the proof.
+    """
+    ex, _repo = _cancel_executor(tracked=True, live=True)
+    await ex._process_cancel(_cancel_request())
+    ex.pending_orders[_CANCEL_CID].terminal_review_at = time_module.monotonic() - 1
+    ex.exchange_client.get_order = AsyncMock(side_effect=OSError("rate limited"))
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert _CANCEL_CID in ex.pending_orders
+    _terminal_poll_client(ex.exchange_client, 0.0, 100.0)
+    await ex._reconcile_tracked_orders("kraken", {})
+    assert not ex.pending_orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["open", "unproven", "filled"])
+async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
+    """Keep a Futures order that the venue does not confirm as finished and booked.
+
+    Given: A due Futures review after a cancel without a quantity,
+    When: The venue shows the order open, or finished with more filled than is booked,
+    Then: The review is postponed, or the terminal is held until the fill is booked.
+    """
+    ex, _repo = _cancel_executor(tracked=True, exchange="kraken_futures", live=True)
+    await ex._process_cancel(_cancel_request(exchange="kraken_futures"))
+    holder = ex.pending_orders[_CANCEL_CID]
+    holder.terminal_review_at = time_module.monotonic() - 1
+    client = MagicMock(spec=KrakenFuturesExchangeClient)
+    _terminal_poll_client(client, 0.5, 100.0)
+    snapshot = client.get_order.return_value
+    snapshot.remaining = 0.0
+    client.get_order_fills = AsyncMock(return_value=[])
+    if answer == "open":
+        snapshot.status = ExchangeOrderStatusEnum.OPEN
+    elif answer == "filled":
+        snapshot.status = ExchangeOrderStatusEnum.CLOSED
+        snapshot.filled = 1.0
+    ex.exchange_client = client
+    await ex._retry_native_confirmed_terminals("kraken_futures")
+    assert ex.pending_orders[_CANCEL_CID] is holder
+    assert holder.awaiting_terminal_review() is (answer == "open")
+    assert holder.cancel_reported_filled == {"open": 0.0, "unproven": 0.5, "filled": 1.0}[answer]

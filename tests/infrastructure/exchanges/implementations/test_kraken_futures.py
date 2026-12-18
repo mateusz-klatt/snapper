@@ -40,6 +40,7 @@ from snapper.infrastructure.exchanges.contracts import OpenPositionSnapshot
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.implementations import kraken_futures as kf
@@ -2417,6 +2418,48 @@ class TestOrderMethods:
             await auth_client.create_order(request)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [False, True])
+    async def test_cancel_without_order_details_requires_readback(
+        self, auth_client: KrakenFuturesExchangeClient, failure: bool
+    ) -> None:
+        """Read the actual cumulative when the cancellation lacks an order.
+
+        Given: A cancellation acknowledgement without order events,
+        When: The status read reports a partial fill or fails,
+        Then: Preserve the partial or report uncertainty without asserting a zero fill.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"cancelStatus": {"status": "cancelled", "orderEvents": []}}
+        )
+        snapshot = ExchangeOrderSnapshot(
+            id="ord-123",
+            client_order_id=None,
+            symbol="BTC-USD-PERP",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=100.0,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            filled=0.5,
+            remaining=0.5,
+            timestamp=1.0,
+        )
+        read = AsyncMock(return_value=snapshot, side_effect=OSError("offline") if failure else None)
+        with patch.object(auth_client, "get_order", read):
+            if failure:
+                with pytest.raises(AmbiguousOrderCancelError):
+                    await auth_client.cancel_order("ord-123", "BTC-USD-PERP")
+            else:
+                assert await auth_client.cancel_order("ord-123", "BTC-USD-PERP") is snapshot
+            auth_client._trade_client.cancel_order = MagicMock(
+                return_value={"cancelStatus": {"status": "rejected"}}
+            )
+            rejected = await auth_client.cancel_order("ord-123", "BTC-USD-PERP")
+            assert rejected.status != ExchangeOrderStatusEnum.CANCELED
+        read.assert_awaited_once_with("ord-123", "BTC-USD-PERP")
+
+    @pytest.mark.asyncio
     async def test_cancel_order_returns_snapshot(
         self, auth_client: KrakenFuturesExchangeClient
     ) -> None:
@@ -2427,6 +2470,18 @@ class TestOrderMethods:
         Then: Returns snapshot with cancelled status.
         """
         assert auth_client._trade_client is not None
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "orderId": "ord-123",
+                        "symbol": "BTC-USD-PERP",
+                        "status": "cancelled",
+                        "filled": 0.0,
+                    }
+                ]
+            }
+        )
         auth_client._trade_client.cancel_order = MagicMock(
             return_value={"cancelStatus": {"status": "cancelled"}}
         )
@@ -4860,6 +4915,18 @@ class TestKrakenFuturesLiveFixtures:
         Then: Snapshot has status=canceled.
         """
         assert client._trade_client is not None
+        client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "orderId": "0f3e7d8a-pass-lmt-open-kraken00000",
+                        "symbol": "ETH-USD-PERP",
+                        "status": "cancelled",
+                        "filled": 0.0,
+                    }
+                ]
+            }
+        )
         client._trade_client.cancel_order = MagicMock(
             return_value={"cancelStatus": {"status": "cancelled"}}
         )
@@ -4950,6 +5017,18 @@ class TestKrakenFuturesLiveFixtures:
         Then: Snapshot has status=canceled.
         """
         assert client._trade_client is not None
+        client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "orderId": "1a2b3c4d-tbok-lmt-open-kraken00000",
+                        "symbol": "ETH-USD-PERP",
+                        "status": "cancelled",
+                        "filled": 0.0,
+                    }
+                ]
+            }
+        )
         client._trade_client.cancel_order = MagicMock(
             return_value={"cancelStatus": {"status": "cancelled"}}
         )
@@ -5140,6 +5219,18 @@ class TestKrakenFuturesLiveFixtures:
         assert snap_create.status == ExchangeOrderStatusEnum.OPEN
         assert snap_create.id == "d3e4f5a6-cinf-lmt-kraken0000000000"
 
+        client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "orderId": "d3e4f5a6-cinf-lmt-kraken0000000000",
+                        "symbol": "ETH-USD-PERP",
+                        "status": "cancelled",
+                        "filled": 0.0,
+                    }
+                ]
+            }
+        )
         client._trade_client.cancel_order = MagicMock(
             return_value={"cancelStatus": {"status": "cancelled"}}
         )

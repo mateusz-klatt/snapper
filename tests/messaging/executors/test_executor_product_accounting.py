@@ -326,7 +326,9 @@ async def test_existing_unsupported_product_order_can_still_be_cancelled(
     )
     await executor._process_cancel(cancel)
     client.cancel_order.assert_awaited_once_with("existing-product-order", "AAPL")
-    publish.assert_awaited_once_with(cancel, OrderEventEnum.CANCELLED)
+    publish.assert_awaited_once_with(
+        cancel, OrderEventEnum.CANCELLED, cumulative_filled_quantity=None, holder=None
+    )
     policy.assert_not_called()
 
 

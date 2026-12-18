@@ -387,6 +387,7 @@ from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
 from snapper.data.order_resolution_store import scoped_events
@@ -1717,6 +1718,7 @@ _ORDER_LIFECYCLE_EVENT_TYPES: tuple[str, ...] = (
     "order_accepted",
     "order_rejected",
     "order_terminal",
+    "order_terminal_quantity",
     "fill_observed",
     "order_submit_unknown",
     "order_breaker_open",
@@ -33675,6 +33677,11 @@ class SQLAlchemyRepository(Repository):
         it reached the database is resolved by calling this method again,
         which then finds the row and returns ``False``.
 
+        A later observation may raise the cumulative fill. Append only
+        that evidence as ``order_terminal_quantity`` under the same lock.
+        Recovery can then see the higher target without changing the
+        original terminal time or replaying a second state transition.
+
         Args:
             row: Complete ``order_terminal`` event with a client order id.
 
@@ -33693,32 +33700,141 @@ class SQLAlchemyRepository(Repository):
             )
         async with self.session() as s:
             wallet_id = row.get("wallet_public_id") or ""
+            live_scoped = bool(wallet_id) and row["mode"] == "live"
             await self._begin_order_terminal_transaction(
                 s,
                 wallet_id,
                 client_order_id,
-                fence=bool(wallet_id)
-                and row["mode"] == "live"
-                and row["exchange"] == ExchangeEnum.KRAKEN.value,
+                fence=live_scoped,
             )
-            existing = await s.execute(
-                select(VenueEvent.id)
-                .where(
-                    VenueEvent.client_order_id == client_order_id,
-                    VenueEvent.event_type == "order_terminal",
-                    VenueEvent.mode == row["mode"],
-                    VenueEvent.exchange == row["exchange"],
-                    _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
-                    == _scope_value(row.get("wallet_public_id") or ""),
+            existing_rows = (
+                await s.scalars(
+                    select(VenueEvent)
+                    .where(
+                        VenueEvent.client_order_id == client_order_id,
+                        VenueEvent.event_type.in_(("order_terminal", "order_terminal_quantity")),
+                        VenueEvent.mode == row["mode"],
+                        VenueEvent.exchange == row["exchange"],
+                        _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
+                        == _scope_value(wallet_id),
+                    )
+                    .order_by(VenueEvent.id.asc())
                 )
-                .limit(1)
-            )
-            if existing.first() is not None:
+            ).all()
+            if existing_rows:
+                appended = self._append_terminal_quantity(s, existing_rows, row)
+                if appended is not None:
+                    await s.flush()
+                    if live_scoped:
+                        await reopen_released_guard(
+                            s,
+                            GuardKey(wallet_id, row["exchange"], client_order_id),
+                            appended.received_at,
+                            check_replay=True,
+                        )
                 await s.commit()
                 return False
-            s.add(VenueEvent(**row))
+            event = VenueEvent(**row)
+            s.add(event)
+            await s.flush()
+            if live_scoped:
+                await reopen_released_guard(
+                    s,
+                    GuardKey(wallet_id, row["exchange"], client_order_id),
+                    event.received_at,
+                    check_replay=True,
+                )
             await s.commit()
             return True
+
+    @staticmethod
+    def _append_terminal_quantity(
+        session: AsyncSession, existing_rows: Sequence[VenueEvent], row: VenueEventInsertRow
+    ) -> VenueEvent | None:
+        """Append a distinct terminal cumulative while preserving original status and venue ID.
+
+        Records any finite non-negative cumulative that disagrees with already
+        stored terminal rows — whether higher, chained, or lower — so recovery
+        and durable order-resolution proof retain the complete evidence history
+        without rewriting the original ``order_terminal`` timestamp or status.
+
+        Args:
+            session: Active transaction holding the order lock.
+            existing_rows: Scoped ``order_terminal`` / ``order_terminal_quantity`` rows
+                ordered oldest first.
+            row: Newly observed terminal row.
+
+        Returns:
+            The appended ``VenueEvent`` when stored, or ``None`` for duplicates,
+            missing/invalid amounts, or identity conflicts.
+        """
+        amount = row.get("cum_fill_size")
+        if amount is None:
+            return None
+        first = existing_rows[0]
+        if not isinstance(amount, int | float) or not math.isfinite(amount) or amount < 0.0:
+            logger.warning(
+                "Refusing invalid terminal quantity {} for client order {}",
+                amount,
+                first.client_order_id,
+            )
+            return None
+        recorded_cums = [
+            float(item.cum_fill_size) for item in existing_rows if item.cum_fill_size is not None
+        ]
+        known_venue_ids = {
+            item.exchange_order_id for item in existing_rows if item.exchange_order_id
+        }
+        venue_id = row.get("exchange_order_id")
+        conflict = SQLAlchemyRepository._terminal_quantity_conflict(
+            first, known_venue_ids, row, venue_id
+        )
+        if conflict is not None:
+            logger.warning(
+                "Refusing terminal quantity {} for client order {} due to a {} mismatch "
+                "(previous quantity {})",
+                amount,
+                first.client_order_id,
+                conflict,
+                first.cum_fill_size,
+            )
+            return None
+        if any(quantities_match(existing_cum, float(amount)) for existing_cum in recorded_cums):
+            return None
+        observation = row.copy()
+        observation["event_type"] = "order_terminal_quantity"
+        observation["status"] = first.status or row.get("status")
+        if not venue_id and len(known_venue_ids) == 1:
+            observation["exchange_order_id"] = next(iter(known_venue_ids))
+        event = VenueEvent(**observation)
+        session.add(event)
+        return event
+
+    @staticmethod
+    def _terminal_quantity_conflict(
+        first: VenueEvent,
+        known_venue_ids: set[str],
+        row: VenueEventInsertRow,
+        venue_id: str | None,
+    ) -> str | None:
+        """Identify any scope or venue-order mismatch against existing terminal evidence.
+
+        Args:
+            first: Original ``order_terminal`` row for the order scope.
+            known_venue_ids: Non-empty venue order IDs already recorded on terminal rows.
+            row: Candidate terminal observation.
+            venue_id: Candidate venue order ID, if present.
+
+        Returns:
+            Conflicting field name, or ``None`` when the observation matches the scope.
+        """
+        if row.get("shard_key") != first.shard_key:
+            return "shard_key"
+        if row.get("instrument") != first.instrument:
+            return "instrument"
+        if venue_id and known_venue_ids and venue_id not in known_venue_ids:
+            return "exchange_order_id"
+        return None
 
     async def _begin_order_terminal_transaction(
         self, s: AsyncSession, wallet_public_id: str, client_order_id: str, *, fence: bool = False

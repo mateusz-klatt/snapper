@@ -241,8 +241,9 @@ When a stream cancellation or expiry is held for retry, the executor leaves
 the `Order` row non-terminal, skips the stream terminal publish, and keeps the
 order tracked. On executors that recheck disappeared orders, the next
 reconciliation cycle (about 60 s) can record the evidence and publish the
-stream terminal to release the engine's in-flight guard. Once evidence is
-recorded, the executor attempts the `Order` row update before publishing.
+stream terminal. The executor attempts the `Order` row update after it
+records the evidence, publishes any reported fills and finishes any
+review of the terminal quantity.
 If the update fails, the executor still publishes and keeps the order tracked
 so reconciliation can retry the update. After a successful publish, later
 attempts to update that row skip the publish. After a restart that loses the
@@ -1736,24 +1737,48 @@ Executor:
     (`order_interlock_blocked`) observations. An order's `order_terminal`
     is recorded once: the venue stream, a venue-confirmed requested cancel
     and the reconciliation retry all write it through one serialised
-    repository insert, so several executors never add a second row. A
-    confirmed cancel never turns into `REJECTED`; when its terminal cannot
-    be recorded at once, it waits in a bounded retry map that the next
-    reconciliation cycle drains.
+    repository insert. If a later report raises the cumulative fill for
+    the same venue order, shard and wallet, the writer appends an
+    `order_terminal_quantity` observation. This preserves the original
+    terminal time and lets recovery see the higher quantity. Replaying
+    the observation advances the watermark without booking a fill or
+    closing a newer order. A confirmed cancel never turns into `REJECTED`.
+    If the write fails, the next reconciliation cycle retries it from a
+    bounded queue.
 5.  Publishes `ExecutionData`, `OrderData`, or lightweight `OrderEventData`
 
 For a tracked, venue-confirmed requested cancel, the executor keeps the
 order tracked until it has recorded `order_terminal` and updated the `Order`
-row to `CANCELED`. A hold leaves the row active for startup recovery, which
+row to `CANCELED` unless the venue already confirmed an expiry. The first
+terminal status remains authoritative when later reports increase the
+filled quantity. A hold leaves the row active for startup recovery, which
 uses the durable command's shard when recording a recovered terminal.
 Reconciliation retries held evidence. For exchanges that recheck disappeared
 orders, this also retries the row update, including when terminal evidence
 was already recorded. Before observing native inventory, Kraken Futures
 reconciliation retries locally retained cancel confirmations and stream
-terminals whose evidence was recorded. On restart it parks active orders
-because inventory absence alone cannot establish terminal status.
-The executor still publishes `CANCELLED` on the cancel-result topic so the
-engine releases its in-flight guard on the venue confirmation. A held
+terminals whose evidence was recorded. On startup, before the private
+stream starts, it restores confirmed terminals from durable events.
+Recovery accepts both core stop types (`stop`, `stop_limit`) and their
+legacy venue spellings (`stop-loss`, `stop-loss-limit`). A venue type
+without a core equivalent, or an unknown side, fails closed: the order is
+not rebuilt, the executor logs one CRITICAL naming it, and the heartbeat
+reports `order recovery needs review` until the executor restarts. Such an
+order is never retried, so reconcile its fills and position manually.
+Other failures are retried on the next reconciliation or inventory cycle,
+on spot and Futures alike. The first failure logs a traceback and later
+ones a single warning, and the heartbeat reports
+`order recovery retries pending`. If the startup query fails, Futures
+retries it on the next inventory cycle. After a successful query, only
+failed startup identities still present in the latest active rows qualify
+for another attempt. The executor holds the order's fill lock across replay
+and terminal handling. A failed replay removes its own registration and
+forgets the exec ids it marked as seen, so the retry republishes them under
+their original ids. A cancel result waiting on that lock is recorded and
+published without tracking, and the retry reads it back. A settled order
+leaves the retry set. Inventory absence alone cannot establish terminal
+status.
+The executor publishes `CANCELLED` on the cancel-result topic. A held
 requested cancel logs one G3-C WARN per episode, including when the executor
 has no tracked order for that cancel. For both requested and stream cancels,
 if an order has a database row and the exchange client lacks a repository or
@@ -1763,6 +1788,75 @@ missing from the open-order snapshot and publishes any trailing fills it finds.
 If the stream path already sent a terminal notification, re-entry skips that
 publish. The row stays active for recovery after the configuration is repaired
 and the executor restarts.
+
+For live orders outside the one-shot journal, `cancelled` and `expired`
+events can include `cumulative_filled_quantity` in venue units. Deploy
+readers before live executors because readers validate the payload strictly.
+The executor uses the highest quantity reported by REST or the stream.
+Kraken Futures reads back the order when a cancel reply lacks order details.
+If that read fails, the executor follows the ambiguous-cancel path.
+The 60-second submission timeout leaves the dispatch shard and full wallet
+available to identify the owner of a resting order. A positive terminal
+blocks sizing until the engine books the reported quantity and reviews it
+for 60 seconds. If the quantity is already booked, review begins immediately.
+The event carries no source count, so the trader also waits this interval
+when both sources have already reported. A zero or missing quantity alone
+does not start a sizing guard.
+A strategy signal that arrives while a sizing guard is active is dropped, not
+deferred. Plans and commands do not use this guard.
+
+After 420 seconds the engine logs an error and releases the sizing guard, even
+though its position may lack the missing fill. The durable order resolution
+guard is separate and has no timer. While it holds the order, new exposure on
+that wallet, exchange and instrument is still refused, and exits stay allowed.
+
+The first positive report starts a single 420-second budget per order in
+each process. Booking, review and any subsequent increase share that budget.
+For example, a fill booked after 410 seconds leaves ten seconds for review.
+A duplicate does not extend review. After release, the trader remembers
+the shard, wallet and reported quantity for up to 420 seconds in its bounded
+retired-order index. Late fills still reach the owner. A higher cumulative
+can block sizing again only for the time left in the original budget.
+
+The executor withholds the terminal while the venue reports more than it has
+booked. The order stays tracked and its row stays active, with no time limit.
+Reconciliation fetches the missing fill, books it, and then records the
+terminal and publishes `cancelled` or `expired` with the final quantity. If the
+fill cannot be proven, the executor logs an error and keeps holding the order.
+
+A cancel reply that does not prove the final quantity is different. The
+executor records the terminal without a quantity and publishes `CANCELLED` at
+once, but keeps a live order tracked for 60 seconds, because the last trade
+can arrive after the reply. The review ends early when the private stream
+proves the final quantity. A reported fill that is not booked yet also ends
+the wait, and reconciliation acts on it. Once the interval has passed,
+reconciliation reads the venue order before it closes the row. The order stays
+tracked while the venue does not call it final or reports a fill that is not
+booked yet. If the read fails, reconciliation retries it until seven minutes
+after the cancel, and then closes the order on the confirmed cancel. Kraken
+Futures is not retried, because it reports a closed order's status only for a
+few seconds. If the database update
+fails, the review stays due and reconciliation retries it. One-shot orders are
+not reviewed, because their journal reads the venue itself.
+
+Recovery uses the highest recorded terminal quantity for the same client
+order, shard and wallet. Venue IDs must agree when both are present. A lower
+or unavailable venue snapshot cannot erase that evidence. A terminal recorded
+without a quantity stays unproven after a restart, so the review starts again.
+A cancellation frame from a polling venue such as Walutomat does not count as
+private stream confirmation.
+
+The executor also keeps the 256 most recently closed live terminals. A REST
+cancel result or a stream terminal that arrives after cleanup with a higher
+quantity restores the route and reopens the row as `OPEN`, so its trailing
+fill is booked instead of being dropped as an orphan. Recovery in both
+processes picks that row up again.
+Both handlers discard stale work if another order has taken the client ID.
+
+An untracked cancel or an id-less fill discarded as a duplicate can leave
+the engine waiting the full 420 seconds. The engine logs an error on
+timeout. Check the position against venue fill history before relying on
+its accuracy.
 
 Before the venue order-placement call, each submit passes the pre-placement
 safety checks. The duplicate-submit guard drops outbox replays of an
