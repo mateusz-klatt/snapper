@@ -106,6 +106,7 @@ either value.
 | `STRATEGIES_LIVENESS_FILE` | `/run/snapper/strategies-liveness.json` | Atomic JSON heartbeat file updated on every `strategies-engine` summary tick and checked by the `snapper-strategies` Docker healthcheck (status visibility only; the healthcheck does not auto-restart or page on its own). |
 | `STRATEGIES_LIVENESS_MAX_AGE_SECONDS` | `60` | Maximum allowed age (seconds, floor `30`) of the `strategies-engine` liveness tick before the container healthcheck exits `1`. |
 | `STRATEGY_STALL_TIMEOUT_SECONDS` | `300` | Maximum silence (seconds, floor `60`, `0` disables) on a live market-subscribed strategy's ZMQ subscriber loop before it closes and reconnects an empty subscriber socket in place and before the healthcheck flags live-strategy silence. |
+| `EVENT_LOOP_WATCHDOG_SECONDS` | `120` | How long (seconds, floor `60`, `0` disables) the event loop of a service may stand still before its process writes the stack of every thread to stderr and exits with code `1`. See [Frozen event loop](operations.md#frozen-event-loop). |
 
 Bind endpoints exist because ZMQ `bind()` requires a local interface
 while cross-container clients connect through the Docker service name.
