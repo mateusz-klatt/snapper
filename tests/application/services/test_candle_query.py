@@ -18,12 +18,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from snapper.application.services import candle_query
 from snapper.application.services.candle_query import CACHE_ELIGIBLE_TIMEFRAMES
+from snapper.application.services.candle_query import CACHE_TAIL_MAX_LAG_BARS
 from snapper.application.services.candle_query import DB_FALLBACK_TIMEFRAMES
+from snapper.application.services.candle_query import MINUTE_MS
 from snapper.application.services.candle_query import VALID_TIMEFRAMES
 from snapper.application.services.candle_query import CacheUnavailableError
 from snapper.application.services.candle_query import CandleQueryResult
 from snapper.application.services.candle_query import CandleReadPolicy
+from snapper.application.services.candle_query import _cache_tail_is_fresh
+from snapper.application.services.candle_query import _utc_now
 from snapper.application.services.candle_query import densify_range_result
 from snapper.application.services.candle_query import densify_rows
 from snapper.application.services.candle_query import densify_snaps
@@ -605,9 +610,16 @@ class TestFetchCandlesSmartRouter:
         assert result.sample_count == 3
 
     @pytest.mark.asyncio
-    async def test_warm_cache_serves_one_minute_directly(self) -> None:
-        """Cache has enough 1m bars → returns them without touching DB."""
+    async def test_warm_cache_serves_one_minute_directly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fresh warm 1m cache returns bars directly without touching DB."""
         snaps = [_snap(i * 60_000, float(i)) for i in range(100)]
+        monkeypatch.setattr(
+            candle_query,
+            "_utc_now",
+            lambda: datetime.fromtimestamp(100 * 60, tz=UTC),
+        )
         cache = _stub_cache(snaps)
         repo = _stub_repo([])
         result = await fetch_candles(
@@ -624,9 +636,16 @@ class TestFetchCandlesSmartRouter:
         repo.get_candles.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_derived_serves_five_minute_directly(self) -> None:
-        """Cache aggregates 5m bars without DB backfill when long enough."""
+    async def test_derived_serves_five_minute_directly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fresh warm cache aggregates 5m bars without DB backfill when long enough."""
         snaps = [_snap(i * 60_000, float(i)) for i in range(100)]
+        monkeypatch.setattr(
+            candle_query,
+            "_utc_now",
+            lambda: datetime.fromtimestamp(100 * 60, tz=UTC),
+        )
         cache = _stub_cache(snaps)
         repo = _stub_repo([])
         result = await fetch_candles(
@@ -1229,3 +1248,293 @@ class TestElapsedCurrentReachesOnlyTheFacade:
             limit=10,
         )
         assert [row.close for row in result.rows] == [1.0]
+
+
+class TestFetchCandlesStaleCacheFallback:
+    """Stale full caches fall through to DB merge rather than pinning a frozen tail."""
+
+    def test_utc_now_returns_timezone_aware_utc(self) -> None:
+        """The default wall-clock helper returns an aware UTC datetime.
+
+        Given: No clock monkeypatch.
+        When: ``_utc_now`` is called.
+        Then: It returns a timezone-aware datetime bound to ``UTC``.
+        """
+        current = _utc_now()
+        assert current.tzinfo is UTC
+
+    @pytest.mark.parametrize(
+        ("timeframe", "bar_minutes"),
+        [("1m", 1), ("5m", 5), ("15m", 15), ("30m", 30)],
+    )
+    def test_cache_tail_is_fresh_honours_empty_and_timeframe_lag_bound(
+        self, timeframe: str, bar_minutes: int
+    ) -> None:
+        """Tail freshness allows up to ``CACHE_TAIL_MAX_LAG_BARS`` widths and rejects older tails.
+
+        Given: An empty snap sequence, a snap at the exact freshness boundary, a snap 1 ms
+            past the boundary, and a snap slightly ahead of local wall clock.
+        When: ``_cache_tail_is_fresh`` evaluates each case for ``timeframe``.
+        Then: Empty and over-bound tails return ``False`` while in-bound and ahead tails
+            return ``True``.
+        """
+        now = datetime(2026, 12, 17, 9, 36, 35, tzinfo=UTC)
+        now_ms = int(now.timestamp() * 1000)
+        max_lag_ms = CACHE_TAIL_MAX_LAG_BARS * bar_minutes * MINUTE_MS
+
+        assert _cache_tail_is_fresh([], timeframe, now) is False
+        assert _cache_tail_is_fresh([_snap(now_ms - max_lag_ms, 1.0)], timeframe, now) is True
+        assert _cache_tail_is_fresh([_snap(now_ms - max_lag_ms - 1, 1.0)], timeframe, now) is False
+        assert _cache_tail_is_fresh([_snap(now_ms + 5_000, 1.0)], timeframe, now) is True
+
+    @pytest.mark.asyncio
+    async def test_fresh_warm_cache_preserves_zero_db_fast_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fresh 1m and derived caches with ``len >= limit`` perform zero DB reads.
+
+        Given: Wall clock at ``09:36:35Z`` and a 100-minute 1m cache ending at ``09:35:00Z``.
+        When: ``fetch_candles`` serves ``1m`` (limit 60) and ``5m`` (limit 10).
+        Then: Both return warm RAM results without calling ``repo.get_candles``.
+        """
+        now = datetime(2026, 12, 17, 9, 36, 35, tzinfo=UTC)
+        monkeypatch.setattr(candle_query, "_utc_now", lambda: now)
+        end_ms = int(datetime(2026, 12, 17, 9, 35, 0, tzinfo=UTC).timestamp() * 1000)
+        snaps = [_snap(end_ms - (99 - i) * MINUTE_MS, float(i + 1)) for i in range(100)]
+        cache = _stub_cache(snaps)
+        repo = _stub_repo([])
+
+        res_1m = await fetch_candles(
+            cache=cache,
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="BTC-EUR",
+            timeframe="1m",
+            limit=60,
+        )
+        res_5m = await fetch_candles(
+            cache=cache,
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="BTC-EUR",
+            timeframe="5m",
+            limit=10,
+        )
+
+        assert res_1m.source == "cache"
+        assert res_1m.sample_count == 60
+        assert res_1m.is_warm is True
+        assert res_5m.source == "derived"
+        assert res_5m.sample_count == 10
+        assert res_5m.is_warm is True
+        repo.get_candles.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stale_1m_cache_falls_through_to_db_merge_for_newer_catchup_rows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A full 1m cache lagging 28 minutes behind wall clock merges newer catch-up DB rows.
+
+        Given: Wall clock at ``09:36:35Z``, a 60-bar cache ending at ``09:08:00Z`` (stale),
+            and PostgreSQL holding overlapping rows plus 21 newer catch-up rows through
+            ``09:32:00Z``.
+        When: ``fetch_candles`` runs with ``limit=60`` and ``as_of=None``.
+        Then: It queries the DB with ``as_of=None`` and returns 60 chronological bars ending
+            at ``09:32:00Z`` with cache values retained on overlapping minutes.
+        """
+        now = datetime(2026, 12, 17, 9, 36, 35, tzinfo=UTC)
+        monkeypatch.setattr(candle_query, "_utc_now", lambda: now)
+        cache_start_ms = int(datetime(2026, 12, 17, 8, 9, 0, tzinfo=UTC).timestamp() * 1000)
+        snaps = [_snap(cache_start_ms + i * MINUTE_MS, 100.0 + i) for i in range(60)]
+        catchup_start_ms = int(datetime(2026, 12, 17, 9, 12, 0, tzinfo=UTC).timestamp() * 1000)
+        overlap_start_ms = int(datetime(2026, 12, 17, 8, 33, 0, tzinfo=UTC).timestamp() * 1000)
+        db_chrono = [
+            *[_row(overlap_start_ms + i * MINUTE_MS, 999.0) for i in range(36)],
+            *[_row(catchup_start_ms + i * MINUTE_MS, 200.0 + i) for i in range(21)],
+        ]
+        repo = _stub_repo(list(reversed(db_chrono)))
+
+        result = await fetch_candles(
+            cache=_stub_cache(snaps),
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="BTC-EUR",
+            timeframe="1m",
+            limit=60,
+        )
+
+        repo.get_candles.assert_awaited_once()
+        assert repo.get_candles.await_args.kwargs["as_of"] is None
+        assert repo.get_candles.await_args.kwargs["limit"] == 60
+        assert repo.get_candles.await_args.kwargs["order"] == "desc"
+        assert result.sample_count == 60
+        assert result.is_warm is True
+        assert result.source == "cache"
+        assert result.rows[-1].open_at == datetime(2026, 12, 17, 9, 32, 0, tzinfo=UTC)
+        assert result.rows[-1].close == pytest.approx(220.0)
+        overlap_row = next(
+            row for row in result.rows if row.open_at == datetime(2026, 12, 17, 9, 8, 0, tzinfo=UTC)
+        )
+        assert overlap_row.close == pytest.approx(159.0)
+
+    @pytest.mark.asyncio
+    async def test_stale_cache_fully_superseded_by_db_reports_db_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When newer DB rows push every stale cache bar out of the trailing window, source is ``db``.
+
+        Given: A 60-bar cache stuck two hours behind wall clock and 60 fresh DB rows.
+        When: ``fetch_candles`` runs with ``limit=60``.
+        Then: All 60 returned rows come from DB and ``source`` is ``"db"``.
+        """
+        now = datetime(2026, 12, 17, 9, 36, 35, tzinfo=UTC)
+        monkeypatch.setattr(candle_query, "_utc_now", lambda: now)
+        stale_start_ms = int(datetime(2026, 12, 17, 7, 0, 0, tzinfo=UTC).timestamp() * 1000)
+        snaps = [_snap(stale_start_ms + i * MINUTE_MS, 50.0 + i) for i in range(60)]
+        fresh_start_ms = int(datetime(2026, 12, 17, 8, 37, 0, tzinfo=UTC).timestamp() * 1000)
+        db_chrono = [_row(fresh_start_ms + i * MINUTE_MS, 300.0 + i) for i in range(60)]
+        repo = _stub_repo(list(reversed(db_chrono)))
+
+        result = await fetch_candles(
+            cache=_stub_cache(snaps),
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="BTC-EUR",
+            timeframe="1m",
+            limit=60,
+        )
+
+        assert result.sample_count == 60
+        assert result.source == "db"
+        assert result.is_warm is True
+        assert result.rows[0].open_at == datetime(2026, 12, 17, 8, 37, 0, tzinfo=UTC)
+        assert result.rows[-1].open_at == datetime(2026, 12, 17, 9, 36, 0, tzinfo=UTC)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("timeframe", "minutes_per_bar"), [("5m", 5), ("15m", 15)])
+    async def test_stale_derived_cache_falls_through_to_db_merge(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        timeframe: str,
+        minutes_per_bar: int,
+    ) -> None:
+        """Stale derived 5m and 15m caches fall through and include newer persisted bars.
+
+        Given: A 1m cache deriving at least ``limit`` bars whose tail sits more than three
+            ``timeframe`` widths behind wall clock, plus newer persisted bars in the DB.
+        When: ``fetch_candles`` runs with ``single_source=False``.
+        Then: It queries the DB for ``timeframe`` and returns the trailing ``limit`` window
+            ending on the newest persisted bar.
+        """
+        bar_ms = minutes_per_bar * MINUTE_MS
+        limit = 4
+        stale_start = datetime(2026, 12, 17, 6, 0, 0, tzinfo=UTC)
+        stale_start_ms = int(stale_start.timestamp() * 1000)
+        snaps = [
+            _snap(stale_start_ms + i * MINUTE_MS, 10.0 + i) for i in range(limit * minutes_per_bar)
+        ]
+        last_derived_ms = stale_start_ms + (limit - 1) * bar_ms
+        newer_1_ms = last_derived_ms + bar_ms
+        newer_2_ms = last_derived_ms + 2 * bar_ms
+        now = datetime.fromtimestamp((last_derived_ms + 4 * bar_ms) / 1000.0, tz=UTC)
+        monkeypatch.setattr(candle_query, "_utc_now", lambda: now)
+
+        repo = _stub_repo(
+            [
+                _row(newer_2_ms, 502.0, timeframe=timeframe),
+                _row(newer_1_ms, 501.0, timeframe=timeframe),
+            ]
+        )
+
+        result = await fetch_candles(
+            cache=_stub_cache(snaps),
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="ETH-EUR",
+            timeframe=timeframe,
+            limit=limit,
+        )
+
+        repo.get_candles.assert_awaited_once()
+        assert repo.get_candles.await_args.kwargs["timeframe"] == timeframe
+        assert result.sample_count == limit
+        assert result.is_warm is True
+        assert result.source == "derived"
+        assert [int(row.open_at.timestamp() * 1000) for row in result.rows] == [
+            stale_start_ms + 2 * bar_ms,
+            last_derived_ms,
+            newer_1_ms,
+            newer_2_ms,
+        ]
+        assert result.rows[-1].close == pytest.approx(502.0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_older_db_rows", [False, True])
+    async def test_stale_cache_on_unpersisted_or_quiet_instrument_returns_cached_series(
+        self, monkeypatch: pytest.MonkeyPatch, with_older_db_rows: bool
+    ) -> None:
+        """Unpersisted or quiet instruments with stale caches fall back to cached rows cleanly.
+
+        Given: A 60-bar cache lagging 30 minutes behind wall clock and a DB returning either
+            no rows (unpersisted) or only rows at-or-before the cache tail (quiet market).
+        When: ``fetch_candles`` runs with ``limit=60``.
+        Then: It returns all 60 cached bars without error, preserving ``source="cache"`` and
+            ``is_warm=True``.
+        """
+        now = datetime(2026, 12, 17, 9, 36, 35, tzinfo=UTC)
+        monkeypatch.setattr(candle_query, "_utc_now", lambda: now)
+        cache_start_ms = int(datetime(2026, 12, 17, 8, 7, 0, tzinfo=UTC).timestamp() * 1000)
+        snaps = [_snap(cache_start_ms + i * MINUTE_MS, 75.0 + i) for i in range(60)]
+        db_rows = (
+            [_row(cache_start_ms + i * MINUTE_MS, 1.0) for i in reversed(range(10))]
+            if with_older_db_rows
+            else []
+        )
+        repo = _stub_repo(db_rows)
+
+        result = await fetch_candles(
+            cache=_stub_cache(snaps),
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="QUIET-EUR",
+            timeframe="1m",
+            limit=60,
+        )
+
+        repo.get_candles.assert_awaited_once()
+        assert result.sample_count == 60
+        assert result.source == "cache"
+        assert result.is_warm is True
+        assert result.rows[0].close == pytest.approx(75.0)
+        assert result.rows[-1].close == pytest.approx(134.0)
+
+    @pytest.mark.asyncio
+    async def test_fetch_cache_only_stays_literal_when_cache_tail_is_stale(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``/api/candles/cache`` stays literal and never queries DB on a stale 1m deque.
+
+        Given: A 60-bar cache lagging 30 minutes behind wall clock and newer rows in DB.
+        When: ``fetch_cache_only`` runs with ``limit=60``.
+        Then: It returns the raw stale deque without calling ``repo.get_candles``.
+        """
+        now = datetime(2026, 12, 17, 9, 36, 35, tzinfo=UTC)
+        monkeypatch.setattr(candle_query, "_utc_now", lambda: now)
+        cache_start_ms = int(datetime(2026, 12, 17, 8, 7, 0, tzinfo=UTC).timestamp() * 1000)
+        snaps = [_snap(cache_start_ms + i * MINUTE_MS, 75.0 + i) for i in range(60)]
+        repo = _stub_repo([_row(int(now.timestamp() * 1000), 999.0)])
+
+        result = await fetch_cache_only(
+            cache=_stub_cache(snaps),
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="BTC-EUR",
+            timeframe="1m",
+            limit=60,
+        )
+
+        repo.get_candles.assert_not_called()
+        assert result.source == "cache"
+        assert result.sample_count == 60
+        assert result.is_warm is True
+        assert result.rows[-1].open_at == datetime(2026, 12, 17, 9, 6, 0, tzinfo=UTC)
