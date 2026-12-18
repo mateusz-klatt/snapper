@@ -66,6 +66,7 @@ class CatchupPolicy:
         "USDT-EUR",
         "USDT-USD",
         "XRP-USD",
+        "SOL-USD",
     )
     sweep_spacing_seconds: float = 3.0
 
