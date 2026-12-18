@@ -80,7 +80,6 @@ from snapper.core.engine_orders import ENGINE_BUY_ID
 from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
-from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -1339,10 +1338,10 @@ async def _insert_admitted_command(
             session,
         )
     except LiveSubmitRefusalError as exc:
-        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and isinstance(
-            exc.__cause__, (OSError, SQLAlchemyError)
-        ):
-            return await _recover_interrupted_halt_refusal(repository, session, request)
+        if _interrupted_the_transaction(exc):
+            return await _recover_interrupted_refusal(
+                repository, session, request, exc.refusal_reason
+            )
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
@@ -1385,6 +1384,10 @@ async def _insert_admitted_command(
         async with session.begin_nested():
             await admission(session)
     except LiveSubmitRefusalError as exc:
+        if _interrupted_the_transaction(exc):
+            return await _recover_interrupted_refusal(
+                repository, session, request, exc.refusal_reason
+            )
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     session.add(TradeCommand(**command, public_id=identity.command_public_id))
     if side == "buy":
@@ -1396,8 +1399,16 @@ async def _insert_admitted_command(
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
 
 
-async def _recover_interrupted_halt_refusal(
-    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest
+def _interrupted_the_transaction(refusal: LiveSubmitRefusalError) -> bool:
+    """Return whether a timeout or a database error caused the refusal."""
+    return isinstance(refusal.__cause__, (OSError, SQLAlchemyError))
+
+
+async def _recover_interrupted_refusal(
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    request: AdmissionRequest,
+    reason: str,
 ) -> AdmissionResult:
     """Release the interrupted transaction before refusing the exact signal.
 
@@ -1409,6 +1420,7 @@ async def _recover_interrupted_halt_refusal(
         repository: Repository that owns the journal.
         session: Admission transaction that was interrupted.
         request: Original routed signal and shard scope.
+        reason: Stable refusal code of the interrupted check.
 
     Returns:
         The handled result without a command.
@@ -1423,7 +1435,7 @@ async def _recover_interrupted_halt_refusal(
             exchange=request.exchange,
             instrument=request.instrument,
             shard_key=request.shard_key,
-            reason=LIVE_HALT_STATE_UNAVAILABLE,
+            reason=reason,
             ownership=request.ownership,
         ),
     )

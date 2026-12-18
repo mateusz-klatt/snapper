@@ -29,6 +29,7 @@ from snapper.application.plans.settlement import settlement_code_revision
 from snapper.application.plans.settlement import settlement_database_endpoint
 from snapper.application.plans.settlement import verify_plan_child_settlement_candidate
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import TradeCommand
@@ -910,8 +911,13 @@ async def _seed_fired_bracket(repo: SQLAlchemyRepository, refusal: str | None) -
 
 @pytest.mark.parametrize(
     "refusal",
-    [LIVE_HALT_REDUCTION_UNPROVEN, PROTECTIVE_DISPATCH_EXPIRED, None],
-    ids=["reduction_unproven", "executor_expiry", "outbox_expiry"],
+    [
+        LIVE_HALT_REDUCTION_UNPROVEN,
+        LIVE_CAP_REDUCTION_UNPROVEN,
+        PROTECTIVE_DISPATCH_EXPIRED,
+        None,
+    ],
+    ids=["reduction_unproven", "cap_unproven", "executor_expiry", "outbox_expiry"],
 )
 async def test_settlement_preview_and_locked_apply_preserve_fired_protection(
     sqlite_repo: SQLAlchemyRepository, refusal: str | None

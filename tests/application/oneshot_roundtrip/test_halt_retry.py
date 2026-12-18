@@ -28,9 +28,12 @@ from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt_sweep import stop_live_trading
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -55,6 +58,7 @@ from tests.application.oneshot_roundtrip.support import Fill
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
 from tests.application.oneshot_roundtrip.support import fill_command
+from tests.application.oneshot_roundtrip.support import interrupt_cap_exemption
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
@@ -266,6 +270,64 @@ async def test_oneshot_latch_read_recovers_the_exact_claim_after_connection_loss
         assert retried.envelope.public_id != claim.envelope.public_id
 
 
+@pytest.mark.parametrize("stage", ["order cap", "reservation"])
+@pytest.mark.parametrize("side", ["buy", "sell"])
+async def test_oneshot_exemption_read_recovers_the_claim_after_connection_loss(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, side: str, stage: str
+) -> None:
+    """Keep the journal usable when the exemption's read invalidates the transaction.
+
+    Given: A claimed leg that a size cap refuses.
+    When: The opt-in read times out after invalidating the admission connection.
+    Then: The buy records the cap as its incident and the sell can claim a fresh signal.
+    """
+    now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    selling = side == "sell"
+    if selling:
+        await _prove_buy(repo)
+    claim = await advance_oneshot(repo, request(Poll(now=now)))
+    assert claim.envelope is not None
+    attempt = admission(
+        claim.envelope.public_id,
+        Admit(
+            now=now,
+            command_side=side,
+            strength=claim.envelope.strength,
+            position=float(QUANTITY) if selling else 0.0,
+        ),
+    )
+
+    async def interrupted_read(session: AsyncSession) -> bool:
+        """Invalidate the admission transaction before surfacing the timeout."""
+        connection = await session.connection()
+        await connection.invalidate()
+        raise TimeoutError("interrupted opt-in read")
+
+    read = AsyncMock(side_effect=interrupted_read)
+    with monkeypatch.context() as fault:
+        await interrupt_cap_exemption(repo, fault, stage, read)
+        result = await admit_oneshot(repo, attempt)
+
+    read.assert_awaited_once()
+    assert result.handled and result.command_public_id is None
+    row = await journal(repo)
+    assert row is not None
+    cap = (
+        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+        if stage == "order cap"
+        else LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+    )
+    assert (row.phase, row.outcome, row.incident_reason) == (
+        ("buy_filled", None, None) if selling else ("done", "incident", cap)
+    )
+    assert row.sell_signal_public_id is None and row.sell_command_public_id is None
+    if selling:
+        retried = await advance_oneshot(repo, request(Poll(now=now)))
+        assert retried.envelope is not None and retried.phase == "sell_sent"
+        assert retried.envelope.public_id != claim.envelope.public_id
+
+
 @pytest.mark.asyncio
 async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforcer(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
@@ -374,13 +436,14 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", [LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN])
 async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     """Release the sell claim when _over_cap_close_is_exempt refuses with a retryable code.
 
     Given: A proven one-shot long with a claimed sell over the strategy cap.
-    When: commit_exemption raises LIVE_HALT_REDUCTION_UNPROVEN inside _send_order.
+    When: commit_exemption raises a retryable code inside _send_order.
     Then: The claim returns to buy_filled with no incident so the sale can retry.
     """
     sell_time = NOW + timedelta(seconds=6)
@@ -391,7 +454,7 @@ async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
 
     monkeypatch.setattr(
         "snapper.application.engine.service.commit_exemption",
-        AsyncMock(side_effect=LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN)),
+        AsyncMock(side_effect=LiveSubmitRefusalError(code)),
     )
     engine = await _real_engine(repo)
     over_cap_qty = _LiveQuantity(QUANTITY, float(QUANTITY), over_cap=True)
