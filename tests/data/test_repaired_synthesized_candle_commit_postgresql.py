@@ -15,6 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
+from snapper.data.candle_instrument_locks import candle_fence_sql
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
@@ -84,7 +85,7 @@ async def _wait_for_candle_fence(repository: SQLAlchemyRepository, application_n
     """
     statement = text(
         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = :name "
-        "AND wait_event_type = 'Lock' AND query LIKE '%LOCK TABLE public.candles%')"
+        "AND wait_event_type = 'Lock' AND wait_event = 'advisory')"
     )
     async with asyncio.timeout(5):
         while True:
@@ -143,7 +144,8 @@ async def test_a_repair_waiting_on_the_fence_rechecks_after_the_revision_commits
     stale = await _read_sources(repository)
     before = await _current_bars(repository)
     async with repository.session() as holder:
-        await holder.execute(text("LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE"))
+        for statement in candle_fence_sql((BTC,), exclusive=True):
+            await holder.execute(text(statement))
         attempt = asyncio.create_task(
             repository.commit_repaired_synthesized_candle(_bar(author=_REPAIRED, close=1.1), stale)
         )
