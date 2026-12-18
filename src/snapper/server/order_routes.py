@@ -47,6 +47,7 @@ from snapper.application.plans.cancel_service import PlanScopeError
 from snapper.application.plans.manual_once import ManualOnceEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.execution_modifiers import inert_flags
 from snapper.application.trade.execution_modifiers import modifier_refusal
 from snapper.application.trade.execution_venue import ExecutionVenueError
 from snapper.application.trade.execution_venue import resolve_execution_venue
@@ -573,6 +574,16 @@ def _build_create_order_plan_params(
         plan_params["stop_price"] = body.stop_price
     if body.leverage is not None:
         plan_params["leverage"] = body.leverage
+    if execution_exchange == ExchangeEnum.PAPER:
+        plan_params["reduce_only"] = body.reduce_only
+        plan_params["inert_flags"] = [
+            *inert_flags(
+                execution_exchange,
+                leverage=body.leverage,
+                post_only=body.post_only,
+                reduce_only=body.reduce_only,
+            )
+        ]
     return plan_params
 
 
