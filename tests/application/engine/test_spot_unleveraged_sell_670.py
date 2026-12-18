@@ -770,6 +770,7 @@ async def _seed_conflicting_spot_sell(
                     instrument="ETH-EUR",
                     mode="live",
                     client_order_id="cid-conflict-e2e",
+                    exchange_order_id="exch-trade-conflict-e2e",
                     side="sell",
                     status="filled",
                     fill_price=2000.0,
@@ -878,7 +879,7 @@ async def test_conflicting_spot_financing_holds_live_restart_recovery_and_timeli
             2000.0,
             trade_id="trade-conflict-e2e",
             client_order_id="cid-conflict-e2e",
-        )
+        ).model_copy(update={"executed_at": _T1})
         await live_coord._handle_execution_fill("orders.events.kraken.ETH-EUR.executed", live_fill)
         assert engine.position_qty == 0.0
         assert not engine.seen_exec_ids
