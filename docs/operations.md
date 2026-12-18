@@ -1973,9 +1973,12 @@ buy that adds exposure never qualifies.
 To qualify at admission and again at the send claim, the entire order
 must fit the current position after booking base-asset fees and accounting
 for other orders on the same side. An oversized order keeps the cap on its
-full quantity. Missing or stale position evidence also leaves the cap in
-force. The [reduction proof](#orders-while-the-latch-is-set) applies even
-when the latch is released.
+full quantity. Missing, stale or slow evidence never lets an order through.
+While the opt-in is on or cannot be read, a possible reduction without a
+complete proof is refused with `live_cap_reduction_unproven`, and system
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+[reduction proof](#orders-while-the-latch-is-set) applies even when the latch
+is released.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
@@ -2423,6 +2426,16 @@ downgrade can simply be rerun. If a stop is set between the two checks, the
 downgrade is refused with the latch intact and only the two indexes gone.
 
 ### Exits waiting for settlement
+
+Outside a halt the same wait is reported as `live_wallet_exit_contested`.
+It does not count as evidence of a stop. The send claim raises it, so the
+order is stored already and the executor holds it for its dispatch TTL. What
+follows when the TTL ends depends on the order:
+
+- A bracket or trailing stop gets a fresh child.
+- A paired compensation reopens its leg, and a later scan stores a new order.
+- A one-shot exit ends the round trip as an incident. The position stays open.
+- Any other closing order fails.
 
 1. Check the order and remaining position at Kraken. A sibling can hold back
     a larger exit even after Kraken reports it terminal. A smaller exit can

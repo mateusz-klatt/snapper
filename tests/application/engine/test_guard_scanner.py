@@ -30,8 +30,10 @@ from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt_sweep import stop_live_trading
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.paired_execution import paired_halt_reason
@@ -2500,6 +2502,72 @@ async def test_live_halt_stopping_one_leg_never_flattens_the_other(
     assert not await _flatten_commands(_repo, "grp-1")
     group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
     assert group is not None and group["status"] == "manual_intervention"
+
+
+@pytest.mark.parametrize("code", [LIVE_CAP_REDUCTION_UNPROVEN, LIVE_WALLET_EXIT_CONTESTED])
+async def test_unproven_cap_exemption_is_no_evidence_of_a_stop(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """Flatten a broken pair whose second leg ended on an unreadable cap proof.
+
+    Given: No halt, one filled leg and a second order that ended with the cap's
+        retryable code after its last retry.
+    When: The scanner runs.
+    Then: It flattens the filled leg, because nothing stopped live trading.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _insert_leg(
+        _repo,
+        public_id="leg-1",
+        group_public_id="grp-1",
+        leg_index=1,
+        shard_key=_ETH_SHARD,
+        instrument="ETH-USD",
+        status="cancelled",
+        command_public_id="cmd-1",
+    )
+    await _insert_command(
+        _repo, public_id="cmd-1", correlation_id="c", shard_key=_ETH_SHARD, status="accepted"
+    )
+    assert await _repo.update_trade_command_status(
+        "cmd-1",
+        "rejected",
+        datetime.now(UTC),
+        _SESSION,
+        9,
+        last_error=code,
+    )
+    await _scanner(_repo)._scan_cycle(_T0)
+    assert len(await _flatten_commands(_repo, "grp-1")) == 1
+
+
+@pytest.mark.parametrize("code", [LIVE_CAP_REDUCTION_UNPROVEN, LIVE_WALLET_EXIT_CONTESTED])
+async def test_unproven_cap_exemption_delays_the_compensation_for_a_while(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """Wait for a cap proof as long as for a halt proof, then ask an operator.
+
+    Given: A filled leg of a broken pair whose cap proof stays unreadable.
+    When: The scanner runs at once and again after its patience has passed.
+    Then: It first keeps waiting, then escalates, and never writes a flatten order.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    monkeypatch.setattr(
+        guard_scanner,
+        "require_live_notional_or_reduction",
+        AsyncMock(side_effect=LiveSubmitRefusalError(code)),
+    )
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "broken"
+    await _scanner(_repo)._scan_cycle(_T0 + timedelta(minutes=21))
+    group = await _repo.get_paired_execution_group("grp-1", _T0 + timedelta(minutes=30))
+    assert group is not None and group["status"] == "manual_intervention"
+    assert not await _flatten_commands(_repo, "grp-1")
 
 
 async def test_transient_halt_refusal_retries_the_compensation(

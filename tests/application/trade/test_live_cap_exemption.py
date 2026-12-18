@@ -1,5 +1,6 @@
 """Prove that only a proven reduction passes a live size cap."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -19,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_halt_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_cap_exemption import LIVE_CAP_EXEMPT_REDUCTION
@@ -33,6 +36,7 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
@@ -58,6 +62,13 @@ _SELL = LiveHaltOrder("kraken", HALT_WALLET, "sell", 1, instrument_public_id=HAL
 _REFUSAL = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
 
 
+@pytest.fixture(autouse=True)
+def _patient_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a slow test machine from running into the production time limits."""
+    monkeypatch.setattr(live_cap_exemption, "_EXEMPTION_TIMEOUT_SECONDS", 60.0)
+    monkeypatch.setattr(live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", 60.0)
+
+
 @pytest.fixture
 async def halt_repo(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     """Provide an isolated schema without any cap settings, so every cap refuses."""
@@ -79,47 +90,58 @@ async def _audits(repository: SQLAlchemyRepository) -> list[dict[str, str]]:
 
 
 @pytest.mark.parametrize(
-    ("order", "sibling", "exempt"),
+    ("order", "sibling", "code"),
     [
-        (_SELL, 0.0, True),
-        (_SELL, 0.5, False),
-        (replace(_SELL, quantity=1.5), 0.0, False),
-        (replace(_SELL, side="buy"), 0.0, False),
-        (replace(_SELL, leverage=2, reduce_only=True), 0.0, False),
-        (replace(_SELL, wallet_public_id="other"), 0.0, False),
+        (_SELL, 0.0, None),
+        (_SELL, 0.5, LIVE_CAP_REDUCTION_UNPROVEN),
+        (replace(_SELL, quantity=1.5), 0.0, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+        (replace(_SELL, side="buy"), 0.0, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+        (
+            replace(_SELL, leverage=2, reduce_only=True),
+            0.0,
+            LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,
+        ),
+        (replace(_SELL, wallet_public_id="other"), 0.0, LIVE_CAP_REDUCTION_UNPROVEN),
     ],
 )
 async def test_only_a_proven_reduction_is_exempt(
-    halt_repo: SQLAlchemyRepository, order: LiveHaltOrder, sibling: float, exempt: bool
+    halt_repo: SQLAlchemyRepository, order: LiveHaltOrder, sibling: float, code: str | None
 ) -> None:
     """Replace a cap refusal only with the proof the halt uses, and audit it.
 
     Given: A cash position of one unit, with or without a resting sell.
     When: A cap refused an order and the exemption is asked for.
     Then: Only a sell that fits the unclaimed position passes, with one audit row.
+        A sell held back by a sibling or by missing evidence can retry. Every other
+        refusal is final.
     """
     await seed_position(halt_repo, 1.0)
     await seed_cap_reduction_exemption(halt_repo, "true")
     if sibling:
         await add_rows(halt_repo, halt_order("resting", quantity=sibling))
-    if exempt:
+    if code is None:
         await commit_exemption(halt_repo, order, _REFUSAL)
     else:
         with pytest.raises(LiveSubmitRefusalError) as caught:
             await commit_exemption(halt_repo, order, _REFUSAL)
-        assert caught.value is _REFUSAL
+        assert caught.value.refusal_reason == code
     audits = await _audits(halt_repo)
     assert [(a["reason_code"], a["cap"], a["quantity"]) for a in audits] == (
-        [(LIVE_CAP_EXEMPT_REDUCTION, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, "1")] if exempt else []
+        [(LIVE_CAP_EXEMPT_REDUCTION, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, "1")] if code is None else []
     )
 
 
 @pytest.mark.parametrize(
-    ("quantity", "committed", "exempt"),
-    [(1.0, 0.0, True), (0.6, 0.4, True), (1.01, 0.0, False), (1.0, 0.1, False)],
+    ("quantity", "committed", "code"),
+    [
+        (1.0, 0.0, None),
+        (0.6, 0.4, None),
+        (1.01, 0.0, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+        (1.0, 0.1, LIVE_CAP_REDUCTION_UNPROVEN),
+    ],
 )
 async def test_short_cover_exemption_respects_unclaimed_quantity(
-    halt_repo: SQLAlchemyRepository, quantity: float, committed: float, exempt: bool
+    halt_repo: SQLAlchemyRepository, quantity: float, committed: float, code: str | None
 ) -> None:
     """Apply the same position and sibling proof to a short cover at both gates.
 
@@ -133,7 +155,7 @@ async def test_short_cover_exemption_respects_unclaimed_quantity(
     if committed:
         await add_rows(halt_repo, halt_order("sibling", side="buy", leverage=2, quantity=committed))
     cover = replace(_SELL, side="buy", quantity=quantity, leverage=2, reduce_only=True)
-    if exempt:
+    if code is None:
         assert await require_live_halt_admission(halt_repo, cover)
         await commit_exemption(halt_repo, cover, _REFUSAL)
         assert [(a["side"], a["quantity"]) for a in await _audits(halt_repo)] == [
@@ -142,22 +164,78 @@ async def test_short_cover_exemption_respects_unclaimed_quantity(
         return
     with pytest.raises(LiveSubmitRefusalError):
         await require_live_halt_admission(halt_repo, cover)
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+    with pytest.raises(LiveSubmitRefusalError, match=code):
         await commit_exemption(halt_repo, cover, _REFUSAL)
     assert await _audits(halt_repo) == []
 
 
-async def test_exemption_that_cannot_be_stored_keeps_the_cap() -> None:
-    """Keep the refusal when the proof or its audit row cannot be handled.
+@pytest.mark.parametrize(
+    ("side", "code"),
+    [("sell", LIVE_CAP_REDUCTION_UNPROVEN), ("buy", LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)],
+)
+async def test_unreachable_database_is_final_only_for_new_exposure(side: str, code: str) -> None:
+    """Let a possible reduction retry when no session can be opened.
 
     Given: A repository whose session fails.
-    When: The exemption is asked for.
-    Then: The cap's own refusal is raised.
+    When: A sell or a buy asks for the exemption.
+    Then: The sell is refused as not proven yet, and the buy keeps the cap's refusal.
     """
     repository = MagicMock(spec=Repository)
     repository.session.side_effect = RuntimeError("offline")
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
-        await commit_exemption(repository, _SELL, _REFUSAL)
+    with pytest.raises(LiveSubmitRefusalError, match=code):
+        await commit_exemption(repository, replace(_SELL, side=side), _REFUSAL)
+
+
+async def _hang(*_args: AsyncSession | LiveHaltOrder) -> bool:
+    """Stand in for a read that never answers."""
+    await asyncio.Event().wait()
+    raise AssertionError("The read must be cancelled")
+
+
+@pytest.mark.parametrize("cause", ["slow opt-in", "broken opt-in", "slow proof", "broken audit"])
+async def test_failed_read_delays_a_reduction_without_ending_it(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """Give a reduction another chance after the database answered too late or not at all.
+
+    Given: An opted-in full close and one step of the exemption that hangs or fails.
+    When: The close asks for the exemption, and asks again once the step works.
+    Then: The first refusal is retryable and leaves no audit row. The second attempt passes.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    step, failure = {
+        "slow opt-in": ("_read_opt_in", _hang),
+        "broken opt-in": ("_read_opt_in", AsyncMock(side_effect=OSError)),
+        "slow proof": ("order_verdict", _hang),
+        "broken audit": ("audit_live_halt", MagicMock(side_effect=OSError)),
+    }[cause]
+    with monkeypatch.context() as broken:
+        broken.setattr(live_cap_exemption, step, failure)
+        if cause.startswith("slow"):
+            broken.setattr(live_cap_exemption, "_EXEMPTION_TIMEOUT_SECONDS", 0.05)
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_CAP_REDUCTION_UNPROVEN):
+            await commit_exemption(halt_repo, _SELL, _REFUSAL)
+    assert await _audits(halt_repo) == []
+    await commit_exemption(halt_repo, _SELL, _REFUSAL)
+    assert len(await _audits(halt_repo)) == 1
+
+
+async def test_contested_reduction_stays_final_without_the_opt_in(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Do not retry what the opt-in can never allow.
+
+    Given: An opt-in that is off and a sibling that claims part of the position.
+    When: A full close asks for the exemption.
+    Then: The cap's own final refusal is raised.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "false")
+    await add_rows(halt_repo, halt_order("resting", quantity=0.5))
+    with pytest.raises(LiveSubmitRefusalError) as caught:
+        await commit_exemption(halt_repo, _SELL, _REFUSAL)
+    assert caught.value is _REFUSAL
 
 
 @pytest.mark.parametrize(("side", "quantity"), [("sell", 1.0), ("sell", 1.1), ("buy", 1.0)])

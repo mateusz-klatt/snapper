@@ -815,8 +815,10 @@ receive the page.
 Cash and margin do not cover each other. A margin order without
 `reduce_only` could open the opposite side, so it counts in full. A market buy
 of `EUR-USD` has no price to measure, so it counts in full too. A cash sell or
-reduce-only order that exceeds available coverage is refused with
-`live_wallet_exit_not_covered` at the send boundary. Under the live halt latch,
+reduce-only order that exceeds the holding is refused with
+`live_wallet_exit_not_covered` at the send boundary. If it fits the holding but
+exceeds the holding minus sibling claims, it is refused with
+`live_wallet_exit_contested` and can retry. Under the live halt latch,
 an exit that fits the holding but exceeds the holding minus sibling claims
 defers as `live_halt_reduction_unproven` and can retry. The observed settlement
 wait is 60–300 seconds under normal operation. See

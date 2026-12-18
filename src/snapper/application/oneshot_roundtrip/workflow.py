@@ -79,7 +79,6 @@ from snapper.application.trade.live_wallet_admission import wallet_command_admis
 from snapper.core.engine_orders import ENGINE_BUY_ID
 from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
-from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -1341,7 +1340,7 @@ async def _insert_admitted_command(
             session,
         )
     except LiveSubmitRefusalError as exc:
-        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and _read_was_interrupted(exc):
+        if _interrupted_the_transaction(exc):
             return await _recover_interrupted_refusal(
                 repository, session, request, exc.refusal_reason
             )
@@ -1388,7 +1387,7 @@ async def _insert_admitted_command(
             await admission(session)
             await admit_live_create(session, command)
     except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
-        if _read_was_interrupted(exc):
+        if _interrupted_the_transaction(exc):
             return await _recover_interrupted_refusal(
                 repository, session, request, exc.refusal_reason
             )
@@ -1407,20 +1406,16 @@ async def _insert_admitted_command(
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
 
 
-def _read_was_interrupted(exc: Exception) -> bool:
-    """Return whether a timeout or database failure caused the refusal.
-
-    Args:
-        exc: Refusal raised while the admission transaction was open.
-
-    Returns:
-        True when the session may no longer be able to commit.
-    """
-    return isinstance(exc.__cause__, (OSError, SQLAlchemyError))
+def _interrupted_the_transaction(refusal: Exception) -> bool:
+    """Return whether a timeout or a database error caused the refusal."""
+    return isinstance(refusal.__cause__, (OSError, SQLAlchemyError))
 
 
 async def _recover_interrupted_refusal(
-    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest, reason: str
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    request: AdmissionRequest,
+    reason: str,
 ) -> AdmissionResult:
     """Release the interrupted transaction before refusing the exact signal.
 
@@ -1432,7 +1427,7 @@ async def _recover_interrupted_refusal(
         repository: Repository that owns the journal.
         session: Admission transaction that was interrupted.
         request: Original routed signal and shard scope.
-        reason: Stable refusal code to record.
+        reason: Stable refusal code of the interrupted check.
 
     Returns:
         The handled result without a command.
