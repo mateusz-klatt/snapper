@@ -32,7 +32,6 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
-from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
@@ -460,7 +459,7 @@ async def test_sell_needs_wallet_inventory_while_buy_is_unresolved(
 
     Given: the journal and checkpoint both confirm the BUY.
     When: a fresh private observation shows no BTC before SELL admission.
-    Then: the journal records the refusal and only the BUY guard and reservation remain.
+    Then: the SELL goes back to the next poll and only the BUY guard and reservation remain.
     """
     client, instrument_id = await _admitted_buy(repo)
     row = await journal(repo)
@@ -483,7 +482,9 @@ async def test_sell_needs_wallet_inventory_while_buy_is_unresolved(
     )
     assert admitted.handled and admitted.command_public_id is None
     refused = await journal(repo)
-    assert refused is not None and refused.incident_reason == REFUSAL_CODE
+    assert refused is not None
+    assert (refused.phase, refused.outcome, refused.incident_reason) == ("buy_filled", None, None)
+    assert refused.sell_signal_public_id is None
     assert refused.sell_command_public_id is None
     async with repo.session() as session:
         assert [guard.key.client_order_id for guard in await list_open_guards(session)] == [client]

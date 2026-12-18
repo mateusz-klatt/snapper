@@ -938,7 +938,11 @@ closed order with conflicting fill evidence still count. A sibling with
 multiple claims counts once. Margin exits also require reduce-only. The
 command needs its own matching reservation. A projection checkpoint, a cached guard or
 the reduce-only flag alone cannot establish inventory. A failed proof
-raises `order-resolution-pending` or places the one-shot leg in an incident.
+raises `order-resolution-pending`. An exit does not give up on that code. A
+stop or trailing plan stays armed, retries with backoff and alerts after 60
+seconds. A one-shot sell returns to the next poll until its exit deadline. A
+refused paired compensation goes to an operator at once, and a refused one-shot
+buy is an incident. Other orders are refused at once.
 Paper commands and cancels do not require a live CREATE guard.
 
 The outbox and executor both check the original admission. A legacy command
