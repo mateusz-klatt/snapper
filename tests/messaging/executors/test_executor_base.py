@@ -17155,7 +17155,7 @@ class TestConfirmedCancelTerminal:
         assert ex.client_by_exchange == {}
         assert ex._unrecorded_order_terminals == {}
         assert ex._recover_native_inventory_orders.await_count == 4
-        client.cancel_order.assert_awaited_once_with("ex-cancel", "BTC-USD")
+        client.cancel_order.assert_awaited_once_with("ex-cancel", "BTC-USD", expected_amount=1.0)
         client._log_order_update_to_db.assert_awaited_with(
             db_order_id=5, status=ExchangeOrderStatusEnum.CANCELED
         )

@@ -27,6 +27,7 @@ from pydantic import StrictInt
 from pydantic import model_validator
 
 from snapper.application.portfolio.exact_sum import ExactSum
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.pnl_timeline import AttributionKey
 from snapper.application.portfolio.pnl_timeline import OriginBucket
 from snapper.application.portfolio.pnl_timeline import PnlIncompletenessReason
@@ -319,6 +320,7 @@ class CheckpointPoolPayload(BaseModel):
     shard_key: NonEmptyStr
     position_qty: CarriedNumberPayload
     entry_price: CarriedNumberPayload | None = None
+    spot_financing: SpotPoolFinancing | None = None
 
 
 class AttributionWeightPayload(BaseModel):
@@ -838,6 +840,7 @@ def checkpoint_to_payload(checkpoint: TimelineCheckpointOpening) -> PnlOpeningCh
                 entry_price=(
                     None if pool.entry_price is None else _encode_carried_number(pool.entry_price)
                 ),
+                spot_financing=pool.spot_financing,
             )
             for pool in checkpoint.pools
         ),
@@ -932,6 +935,7 @@ def checkpoint_from_payload(payload: PnlOpeningCheckpointState) -> TimelineCheck
                 entry_price=(
                     None if pool.entry_price is None else _decode_carried_number(pool.entry_price)
                 ),
+                spot_financing=pool.spot_financing,
             )
             for pool in payload.pools
         ),

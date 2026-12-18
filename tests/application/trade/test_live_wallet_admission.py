@@ -3789,6 +3789,9 @@ async def _book_wallet_fill(
         row.shard_key = f"kraken.{_PAIR}.live"
     await add_rows(case.primary, command, fill)
     events = await case.primary.get_venue_events_after(fill.shard_key, 0)
+    financing = await case.primary.get_fill_financing(events)
+    for venue_event in events:
+        venue_event["spot_financing"] = financing.get(venue_event["id"], "unknown")
     return TradeService().project_fill_state_from_events(events)
 
 
@@ -4208,8 +4211,12 @@ async def test_cross_pair_exit_defers_then_retries_on_settlement(
         wallet_case, sibling.client_order_id, ("0.6=E1",), None, instrument="BTC-USD"
     )
     events = await wallet_case.primary.get_venue_events_after("kraken.BTC-USD.live", 0)
+    assert sibling.leverage is None
+    for venue_event in events:
+        venue_event["spot_financing"] = "spot"
     projection = TradeService().project_fill_state_from_events(events)
-    assert projection["position_qty"] == pytest.approx(-0.6)
+    assert projection["position_qty"] == pytest.approx(0.0)
+    assert projection["last_venue_event_id"] == events[-1]["id"]
     await _store_projection(wallet_case, usd_instrument, projection)
     await wallet_case.refresh_after(1)
     if reported == "0.6":

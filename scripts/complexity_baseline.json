@@ -71,7 +71,7 @@
     },
     "scripts/test_live_orders.py": {
       "run_kraken_futures": {
-        "PLR0915": 63
+        "PLR0915": 62
       },
       "run_kraken_spot": {
         "PLR0915": 59

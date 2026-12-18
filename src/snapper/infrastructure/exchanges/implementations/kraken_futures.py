@@ -29,8 +29,10 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from time import monotonic
 from typing import Any
 from typing import Literal
@@ -53,6 +55,7 @@ from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_dr
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _ORDER_TYPE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _SIDE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _STATUS_MAP
+from snapper.infrastructure.exchanges.adapters.kraken_futures import _raw_fill_decimal
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_fill
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_instrument
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_ticker
@@ -71,6 +74,7 @@ from snapper.infrastructure.exchanges.contracts import ExecutionObservationConte
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import FundingRateSnapshot
 from snapper.infrastructure.exchanges.contracts import InstrumentPairDescriptor
+from snapper.infrastructure.exchanges.contracts import LiquidityIndicator
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import NativeBalanceObservation
 from snapper.infrastructure.exchanges.contracts import OhlcvSnapshot
@@ -394,6 +398,388 @@ def _map_kraken_side(raw: str) -> OrderSideEnum:
         Corresponding OrderSideEnum value.
     """
     return _SIDE_MAP.get(raw, OrderSideEnum.BUY)
+
+
+def _parse_nonneg_finite_float(raw: object) -> float | None:
+    """Return a non-negative finite float from a raw venue field, or None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+    if not isinstance(raw, int | float | str):
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError, OverflowError:
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+_SDK_EXPLICIT_TOTAL_KEYS: tuple[str, ...] = ("size", "qty")
+_SDK_TOTAL_SIZE_KEYS: tuple[str, ...] = ("size", "quantity", "qty")
+
+
+@dataclass(frozen=True, slots=True)
+class KrakenFuturesOrderFill:
+    """One validated venue execution row from Kraken Futures ``get_fills()``."""
+
+    fill_id: str
+    order_id: str
+    price: float
+    size: float
+    timestamp: datetime
+    fee_paid: float | None = None
+    fee_currency: str | None = None
+    liquidity_ind: LiquidityIndicator | None = None
+    price_decimal: str | None = None
+    size_decimal: str | None = None
+    fee_decimal: str | None = None
+
+
+def _canonical_fill_decimal(value: Decimal) -> str:
+    """Return an order-independent canonical plain decimal string for ``value``."""
+    if value == 0:
+        return "0"
+    plain = format(value, "f")
+    return plain.rstrip("0").rstrip(".") if "." in plain else plain
+
+
+def _merge_fill_number(
+    left_val: float,
+    left_dec: str | None,
+    right_val: float,
+    right_dec: str | None,
+) -> tuple[bool, str | None]:
+    """Compare and merge one numeric fill field across duplicate ``fill_id`` rows.
+
+    When both rows supply exact decimal operands, compare normalized exact
+    ``Decimal`` values so float-alias conflicts fail closed while numerically
+    equivalent representations deduplicate identically in either row order.
+    When only one row supplies exact decimal evidence, retain it if compatible
+    with the other row's float representation.
+    """
+    if left_dec is not None and right_dec is not None:
+        left_d = Decimal(left_dec)
+        right_d = Decimal(right_dec)
+        if not left_d.compare(right_d).is_zero():
+            return False, None
+        merged = left_dec if left_dec == right_dec else _canonical_fill_decimal(left_d)
+        return True, merged
+    if left_val != right_val:
+        return False, None
+    return True, left_dec if left_dec is not None else right_dec
+
+
+def _merge_fill_fee(
+    left: KrakenFuturesOrderFill,
+    right: KrakenFuturesOrderFill,
+) -> tuple[bool, str | None]:
+    """Compare and merge optional fee evidence across duplicate ``fill_id`` rows."""
+    if left.fee_paid is None and right.fee_paid is None and left.fee_currency == right.fee_currency:
+        return True, None
+    if left.fee_paid is None or right.fee_paid is None or left.fee_currency != right.fee_currency:
+        return False, None
+    return _merge_fill_number(left.fee_paid, left.fee_decimal, right.fee_paid, right.fee_decimal)
+
+
+def _merge_duplicate_order_fill(
+    left: KrakenFuturesOrderFill,
+    right: KrakenFuturesOrderFill,
+) -> KrakenFuturesOrderFill | None:
+    """Merge two REST fill rows sharing one ``fill_id``, or return ``None`` on conflict."""
+    if left.timestamp != right.timestamp or left.liquidity_ind != right.liquidity_ind:
+        return None
+    price_ok, price_decimal = _merge_fill_number(
+        left.price, left.price_decimal, right.price, right.price_decimal
+    )
+    size_ok, size_decimal = _merge_fill_number(
+        left.size, left.size_decimal, right.size, right.size_decimal
+    )
+    fee_ok, fee_decimal = _merge_fill_fee(left, right)
+    if not (price_ok and size_ok and fee_ok):
+        return None
+    return KrakenFuturesOrderFill(
+        fill_id=left.fill_id,
+        order_id=left.order_id,
+        price=left.price,
+        size=left.size,
+        timestamp=left.timestamp,
+        fee_paid=left.fee_paid,
+        fee_currency=left.fee_currency,
+        liquidity_ind=left.liquidity_ind,
+        price_decimal=price_decimal,
+        size_decimal=size_decimal,
+        fee_decimal=fee_decimal,
+    )
+
+
+def _parse_futures_fill_time(raw: object) -> datetime | None:
+    """Parse a timezone-aware ISO-8601 Kraken Futures REST ``fillTime`` into UTC."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or not any(sep in text for sep in ("T", "t", " ")):
+        return None
+    iso_value = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso_value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _parse_futures_liquidity_ind(raw: object) -> LiquidityIndicator | None:
+    """Map Kraken Futures REST ``fillType`` to a canonical liquidity indicator."""
+    if raw == "maker":
+        return "m"
+    if raw == "taker":
+        return "t"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _SdkSizeFields:
+    """Parsed size and remaining fields extracted from a Kraken Futures SDK order."""
+
+    explicit_totals: dict[str, float]
+    quantity: float | None
+    unfilled: float | None
+    all_valid: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _QuantityResolutionContext:
+    """Endpoint-specific context for normalizing Kraken Futures SDK order quantities."""
+
+    status: ExchangeOrderStatusEnum = ExchangeOrderStatusEnum.OPEN
+    quantity_role: Literal["total", "status"] = "total"
+    expected_amount: float | None = None
+
+
+def _resolve_sdk_order_filled(data: dict[str, Any]) -> tuple[float | None, float]:
+    """Return ``(proven_filled, observed_filled)`` for a Kraken Futures SDK order.
+
+    A proven fill requires at least one fill field (``filledSize`` / ``filled``),
+    every present fill field parsing as a non-negative finite number, and mutual
+    agreement when both are present. Conflicting or partially invalid fill fields
+    still retain the highest valid positive fill in ``observed_filled`` so
+    downstream missing-fill gates never erase a positive execution observation.
+
+    Args:
+        data: Raw SDK order dictionary.
+
+    Returns:
+        Tuple of ``(proven_filled, observed_filled)``.
+    """
+    present_keys = [key for key in ("filledSize", "filled") if key in data]
+    if not present_keys:
+        return None, 0.0
+    parsed = [_parse_nonneg_finite_float(data[key]) for key in present_keys]
+    valid = [value for value in parsed if value is not None]
+    observed = max(valid) if valid else 0.0
+    if len(valid) != len(present_keys):
+        return None, observed
+    if len(valid) == 2 and not math.isclose(valid[0], valid[1]):
+        return None, observed
+    return valid[0], observed
+
+
+def _parse_sdk_size_fields(data: dict[str, Any]) -> _SdkSizeFields:
+    """Parse explicit total-size, ``quantity``, and ``unfilledSize`` fields.
+
+    Args:
+        data: Raw SDK order dictionary.
+
+    Returns:
+        :class:`_SdkSizeFields` whose ``all_valid`` is False whenever any present
+        non-null size field fails non-negative finite parsing.
+    """
+    explicit_totals: dict[str, float] = {}
+    all_valid = True
+    for key in _SDK_EXPLICIT_TOTAL_KEYS:
+        if key in data and data[key] is not None:
+            parsed = _parse_nonneg_finite_float(data[key])
+            if parsed is None:
+                all_valid = False
+            else:
+                explicit_totals[key] = parsed
+    quantity: float | None = None
+    if "quantity" in data and data["quantity"] is not None:
+        quantity = _parse_nonneg_finite_float(data["quantity"])
+        if quantity is None:
+            all_valid = False
+    unfilled: float | None = None
+    if "unfilledSize" in data and data["unfilledSize"] is not None:
+        unfilled = _parse_nonneg_finite_float(data["unfilledSize"])
+        if unfilled is None:
+            all_valid = False
+    return _SdkSizeFields(
+        explicit_totals=explicit_totals,
+        quantity=quantity,
+        unfilled=unfilled,
+        all_valid=all_valid,
+    )
+
+
+def _matches_expected_amount(amount: float, expected_amount: float | None) -> bool:
+    """Return whether ``amount`` matches an optional caller-known order size."""
+    return expected_amount is None or math.isclose(amount, expected_amount)
+
+
+def _quantity_matches_status_fields(
+    quantity: float | None, amount: float, remaining: float
+) -> bool:
+    """Return whether a status-endpoint ``quantity`` agrees with either remaining or total."""
+    return quantity is None or math.isclose(quantity, remaining) or math.isclose(quantity, amount)
+
+
+def _resolve_total_role_quantities(
+    proven_filled: float | None,
+    filled: float,
+    fields: _SdkSizeFields,
+    expected_amount: float | None,
+) -> tuple[float, float, float, bool]:
+    """Resolve quantities where ``quantity`` is total order size (cancel schema)."""
+    totals = dict(fields.explicit_totals)
+    if fields.quantity is not None:
+        totals["quantity"] = fields.quantity
+    if fields.unfilled is not None:
+        amount = filled + fields.unfilled
+        consistent = (
+            fields.all_valid
+            and amount > 0.0
+            and _matches_expected_amount(amount, expected_amount)
+            and all(math.isclose(v, amount) for v in totals.values())
+        )
+        return amount, filled, fields.unfilled, proven_filled is not None and consistent
+    if totals:
+        amount = next(totals[k] for k in _SDK_TOTAL_SIZE_KEYS if k in totals)
+        within_order = filled <= amount or math.isclose(filled, amount)
+        consistent = (
+            fields.all_valid
+            and amount > 0.0
+            and within_order
+            and _matches_expected_amount(amount, expected_amount)
+            and all(math.isclose(v, amount) for v in totals.values())
+        )
+        return amount, filled, max(0.0, amount - filled), proven_filled is not None and consistent
+    return filled, filled, 0.0, False
+
+
+def _resolve_status_quantity_only(
+    filled_pair: tuple[float | None, float],
+    qty: float,
+    all_valid: bool,
+    context: _QuantityResolutionContext,
+) -> tuple[float, float, float, bool]:
+    """Resolve a status-endpoint payload carrying only ``quantity`` and fill fields.
+
+    Kraken Futures ``get_orders_status`` leaves ``quantity`` unspecified and
+    live testing observed remaining semantics (including ``quantity=0`` on full
+    execution and ``quantity < filled`` when more than half filled). When both
+    ``filled > 0`` and ``quantity > 0`` with no other size field, require
+    ``expected_amount`` corroboration (``filled + quantity == expected`` for
+    remaining or ``quantity == expected`` for total) before proving the fill.
+    """
+    proven_filled, filled = filled_pair
+    if not filled:
+        consistent = (
+            all_valid and qty > 0.0 and _matches_expected_amount(qty, context.expected_amount)
+        )
+        return qty, 0.0, qty, proven_filled is not None and consistent
+    if not qty:
+        zero_corroborated = context.status == ExchangeOrderStatusEnum.CLOSED or (
+            context.expected_amount is not None and math.isclose(filled, context.expected_amount)
+        )
+        consistent = (
+            all_valid
+            and zero_corroborated
+            and _matches_expected_amount(filled, context.expected_amount)
+        )
+        return filled, filled, 0.0, proven_filled is not None and consistent
+    if context.expected_amount is not None:
+        if math.isclose(filled + qty, context.expected_amount):
+            return filled + qty, filled, qty, proven_filled is not None and all_valid
+        if math.isclose(qty, context.expected_amount) and (
+            filled <= qty or math.isclose(filled, qty)
+        ):
+            return qty, filled, max(0.0, qty - filled), proven_filled is not None and all_valid
+    return filled + qty, filled, qty, False
+
+
+def _resolve_status_role_quantities(
+    proven_filled: float | None,
+    filled: float,
+    fields: _SdkSizeFields,
+    context: _QuantityResolutionContext,
+) -> tuple[float, float, float, bool]:
+    """Resolve quantities for ``get_orders_status`` / open-orders endpoints."""
+    if fields.unfilled is not None:
+        amount = filled + fields.unfilled
+        consistent = (
+            fields.all_valid
+            and amount > 0.0
+            and _matches_expected_amount(amount, context.expected_amount)
+            and all(math.isclose(v, amount) for v in fields.explicit_totals.values())
+            and _quantity_matches_status_fields(fields.quantity, amount, fields.unfilled)
+        )
+        return amount, filled, fields.unfilled, proven_filled is not None and consistent
+    if fields.explicit_totals:
+        amount = next(
+            fields.explicit_totals[k]
+            for k in _SDK_EXPLICIT_TOTAL_KEYS
+            if k in fields.explicit_totals
+        )
+        within_order = filled <= amount or math.isclose(filled, amount)
+        remaining = max(0.0, amount - filled)
+        consistent = (
+            fields.all_valid
+            and amount > 0.0
+            and within_order
+            and _matches_expected_amount(amount, context.expected_amount)
+            and all(math.isclose(v, amount) for v in fields.explicit_totals.values())
+            and _quantity_matches_status_fields(fields.quantity, amount, remaining)
+        )
+        return amount, filled, remaining, proven_filled is not None and consistent
+    if fields.quantity is not None:
+        return _resolve_status_quantity_only(
+            (proven_filled, filled), fields.quantity, fields.all_valid, context
+        )
+    return filled, filled, 0.0, False
+
+
+def _resolve_sdk_order_quantities(
+    data: dict[str, Any],
+    *,
+    context: _QuantityResolutionContext | None = None,
+) -> tuple[float, float, float, bool]:
+    """Resolve normalized amount, filled, remaining, and venue fill provenance.
+
+    Preserves the endpoint distinction between Kraken Futures cancel events
+    (where ``quantity`` is documented total order size) and cached order-status
+    responses (where ``quantity`` is unspecified and live testing observed
+    remaining semantics, requiring explicit size-field or ``expected_amount``
+    corroboration whenever both ``filled`` and ``quantity`` are positive).
+
+    Args:
+        data: Raw SDK order dictionary.
+        context: Endpoint status, ``quantity`` role, and optional expected size.
+
+    Returns:
+        Tuple of ``(amount, filled, remaining, filled_reported)``.
+    """
+    ctx = context or _QuantityResolutionContext()
+    proven_filled, filled = _resolve_sdk_order_filled(data)
+    fields = _parse_sdk_size_fields(data)
+    if ctx.quantity_role == "status":
+        return _resolve_status_role_quantities(proven_filled, filled, fields, ctx)
+    return _resolve_total_role_quantities(proven_filled, filled, fields, ctx.expected_amount)
 
 
 _MALFORMED_WALLETS_MSG = "Kraken Futures get_wallets returned a malformed accounts envelope"
@@ -1511,6 +1897,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             filled=0.0,
             remaining=request.amount,
             timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=False,
         )
         db_result = await self._log_order_to_db(request, order)
         if db_result is not None:
@@ -1553,12 +1940,31 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
                 message="Kraken Futures SDK could not establish the CREATE outcome (order may exist)",
             ) from None
 
-    async def cancel_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
+    async def _read_back_cancelled_order(
+        self,
+        order_id: str,
+        symbol: str | None,
+        expected_amount: float | None,
+    ) -> ExchangeOrderSnapshot:
+        """Read back an order after cancel, forwarding ``expected_amount`` only when set."""
+        if expected_amount is not None:
+            return await self.get_order(order_id, symbol, expected_amount=expected_amount)
+        return await self.get_order(order_id, symbol)
+
+    async def cancel_order(
+        self,
+        order_id: str,
+        symbol: str | None = None,
+        *,
+        expected_amount: float | None = None,
+    ) -> ExchangeOrderSnapshot:
         """Cancel an existing order on Kraken Futures.
 
         Args:
             order_id: Exchange order ID to cancel.
             symbol: Native symbol (optional, used for response).
+            expected_amount: Optional caller-known original order size for
+                corroborating cancel or read-back quantities.
 
         Returns:
             ExchangeOrderSnapshot with venue-reported cancellation or read-back state.
@@ -1580,7 +1986,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         status_str = cancel_status.get("status") if isinstance(cancel_status, dict) else None
         if not isinstance(status_str, str) or not status_str.strip():
             try:
-                return await self.get_order(order_id, symbol)
+                return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
             except Exception:
                 logger.warning(
                     "cancel_order: cancel sent but reply carried no status, "
@@ -1593,14 +1999,17 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         if events:
             order_data = events[0].get("order", {})
         if order_data:
-            order_data["status"] = status_str
-            return self._convert_sdk_order(order_data)
+            return self._convert_sdk_order(
+                {**order_data, "status": status_str},
+                quantity_role="total",
+                expected_amount=expected_amount,
+            )
         if (
             status_str == "notFound"
             or _map_kraken_status(status_str) == ExchangeOrderStatusEnum.CANCELED
         ):
             try:
-                return await self.get_order(order_id, symbol)
+                return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
             except Exception as exc:
                 if status_str != "notFound":
                     raise AmbiguousOrderCancelError(
@@ -1619,14 +2028,23 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             filled=0.0,
             remaining=0.0,
             timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=False,
         )
 
-    async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
+    async def get_order(
+        self,
+        order_id: str,
+        symbol: str | None = None,
+        *,
+        expected_amount: float | None = None,
+    ) -> ExchangeOrderSnapshot:
         """Fetch order details from Kraken Futures.
 
         Args:
             order_id: Exchange order ID.
             symbol: Native symbol (unused, kept for interface compatibility).
+            expected_amount: Optional caller-known original order size used to
+                disambiguate ``get_orders_status`` ``quantity`` semantics.
 
         Returns:
             ExchangeOrderSnapshot with current order state.
@@ -1647,9 +2065,109 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         orders = result.get("orders", [])
         if not orders:
             raise ValueError(f"Order {order_id} not found")
-        return self._convert_status_entry(orders[0])
+        return self._convert_status_entry(orders[0], expected_amount=expected_amount)
 
     supports_fill_summary: bool = True
+
+    async def get_order_fills(self, order_id: str) -> list[KrakenFuturesOrderFill] | None:
+        """Return validated per-fill execution records for ``order_id`` from ``get_fills()``.
+
+        Unlike :meth:`get_order_fill_summary`, this preserves each fill's venue
+        ``fill_id``, individual execution price, individual fee, and timestamp so
+        native held-cancel recovery books only unmatched fills under their real
+        venue execution IDs (deduplicating cleanly against WebSocket deliveries
+        and never smearing whole-order VWAP across a partial fill gap).
+
+        Fails closed (returns ``None``) when the fills envelope is malformed, no
+        fills exist for ``order_id``, any row belonging to ``order_id`` lacks a
+        valid ``fill_id``, valid timezone-aware ``fillTime``, or valid positive
+        price/size, or duplicate ``fill_id`` rows disagree on normalized venue
+        evidence. Fee-less items keep ``fee_paid=None`` and ``fee_currency=None``
+        without guessing.
+
+        Args:
+            order_id: Exchange order ID whose fills should be returned.
+
+        Returns:
+            Chronologically ordered list of :class:`KrakenFuturesOrderFill`, or
+            ``None`` when unusable or absent.
+        """
+        self._require_authenticated()
+        self._record_rest_call()
+        trade_client = cast(Trade, self._trade_client)
+        result = await self._dispatch_routed_rest(
+            operation="get_fills",
+            kind="private_idempotent_read",
+            target=futures_sdk_proxy_target(trade_client),
+            sync_call=trade_client.get_fills,
+        )
+        raw_fills = result.get("fills")
+        if not isinstance(raw_fills, list):
+            return None
+        return self._collect_order_fills(raw_fills, order_id)
+
+    @classmethod
+    def _collect_order_fills(
+        cls,
+        raw_fills: list[object],
+        order_id: str,
+    ) -> list[KrakenFuturesOrderFill] | None:
+        """Validate, deduplicate equivalent copies, fail closed on conflicts, and sort fills."""
+        row_order: list[tuple[datetime, int, str]] = []
+        seen_by_id: dict[str, KrakenFuturesOrderFill] = {}
+        for idx, entry in enumerate(raw_fills):
+            if not isinstance(entry, dict) or entry.get("order_id") != order_id:
+                continue
+            record = cls._parse_order_fill_record(entry, order_id)
+            if record is None:
+                return None
+            prior = seen_by_id.get(record.fill_id)
+            if prior is not None:
+                merged = _merge_duplicate_order_fill(prior, record)
+                if merged is None:
+                    return None
+                seen_by_id[record.fill_id] = merged
+                continue
+            seen_by_id[record.fill_id] = record
+            row_order.append((record.timestamp, idx, record.fill_id))
+        if not row_order:
+            return None
+        row_order.sort(key=lambda item: (item[0], item[1]))
+        return [seen_by_id[fill_id] for _, _, fill_id in row_order]
+
+    @classmethod
+    def _parse_order_fill_record(
+        cls,
+        fill: dict[str, Any],
+        order_id: str,
+    ) -> KrakenFuturesOrderFill | None:
+        """Validate one raw ``get_fills()`` row for ``order_id`` into a typed fill record."""
+        raw_fill_id = fill.get("fill_id")
+        if not isinstance(raw_fill_id, str) or not raw_fill_id.strip():
+            return None
+        fill_time = _parse_futures_fill_time(fill.get("fillTime"))
+        if fill_time is None:
+            return None
+        price_size = cls._parse_fill_price_size(fill)
+        if price_size is None:
+            return None
+        price, size = price_size
+        fee_result = cls._extract_order_fill_fee(fill, None)
+        fee_paid = fee_result[0] if fee_result is not None else None
+        fee_currency = fee_result[1] if fee_result is not None else None
+        return KrakenFuturesOrderFill(
+            fill_id=raw_fill_id,
+            order_id=order_id,
+            price=price,
+            size=size,
+            timestamp=fill_time,
+            fee_paid=fee_paid,
+            fee_currency=fee_currency,
+            liquidity_ind=_parse_futures_liquidity_ind(fill.get("fillType")),
+            price_decimal=_raw_fill_decimal(fill.get("price")),
+            size_decimal=_raw_fill_decimal(fill.get("size", fill.get("qty"))),
+            fee_decimal=_raw_fill_decimal(fill.get("fee_paid")) if fee_result is not None else None,
+        )
 
     async def get_order_fill_summary(self, order_id: str) -> OrderFillSummary | None:
         """Return the venue-true price/fee aggregate of an order's recent fills.
@@ -1820,7 +2338,12 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             return None
         return price, size
 
-    def _convert_status_entry(self, entry: dict[str, Any]) -> ExchangeOrderSnapshot:
+    def _convert_status_entry(
+        self,
+        entry: dict[str, Any],
+        *,
+        expected_amount: float | None = None,
+    ) -> ExchangeOrderSnapshot:
         """Convert one get_orders_status entry to an order snapshot.
 
         The endpoint nests the order payload under ``order`` with the
@@ -1830,16 +2353,22 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
 
         Args:
             entry: One element of the response ``orders`` list.
+            expected_amount: Optional caller-known original order size used to
+                corroborate ambiguous ``quantity``/``filled`` status payloads.
 
         Returns:
             ExchangeOrderSnapshot for the entry.
         """
         inner = entry.get("order", {})
         if inner:
-            inner["status"] = entry.get("status", inner.get("status", "placed"))
+            merged = {**inner, "status": entry.get("status", inner.get("status", "placed"))}
         else:
-            inner = entry
-        return self._convert_sdk_order(inner)
+            merged = entry
+        return self._convert_sdk_order(
+            merged,
+            quantity_role="status",
+            expected_amount=expected_amount,
+        )
 
     async def find_order_by_client_id(
         self, client_order_id: str, symbol: str | None = None
@@ -1938,7 +2467,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             sync_call=user_client.get_open_orders,
         )
         raw_orders: list[dict[str, Any]] = result.get("openOrders", [])
-        snapshots = [self._convert_sdk_order(o) for o in raw_orders]
+        snapshots = [self._convert_sdk_order(o, quantity_role="status") for o in raw_orders]
         if symbol:
             snapshots = [s for s in snapshots if s.symbol == symbol]
         if status:
@@ -2488,7 +3017,13 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             source="exchange_api",
         )
 
-    def _convert_sdk_order(self, data: dict[str, Any]) -> ExchangeOrderSnapshot:
+    def _convert_sdk_order(
+        self,
+        data: dict[str, Any],
+        *,
+        quantity_role: Literal["total", "status"] = "total",
+        expected_amount: float | None = None,
+    ) -> ExchangeOrderSnapshot:
         """Convert a Kraken Futures SDK order dict to ExchangeOrderSnapshot.
 
         Handles both documented field variants from the SDK:
@@ -2498,6 +3033,11 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
 
         Args:
             data: Raw order dictionary from SDK.
+            quantity_role: Whether ``quantity`` follows cancel total-size
+                semantics (``"total"``) or status-endpoint semantics
+                (``"status"``).
+            expected_amount: Optional caller-known original order size used to
+                corroborate status-endpoint ``quantity`` payloads.
 
         Returns:
             ExchangeOrderSnapshot with mapped fields.
@@ -2508,17 +3048,15 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             native_symbol = kraken_futures_ws_to_native(kraken_symbol)
         except ValueError:
             native_symbol = kraken_symbol
-        filled = float(data.get("filledSize", data.get("filled", 0)))
-        unfilled = data.get("unfilledSize")
-        if unfilled is not None:
-            qty = filled + float(unfilled)
-        elif "quantity" in data:
-            qty = filled + float(data["quantity"])
-        elif "size" in data:
-            qty = float(data["size"])
-        else:
-            qty_raw = data.get("qty")
-            qty = float(qty_raw) if qty_raw is not None else filled
+        status = _map_kraken_status(data.get("status", "placed"))
+        amount, filled, remaining, filled_reported = _resolve_sdk_order_quantities(
+            data,
+            context=_QuantityResolutionContext(
+                status=status,
+                quantity_role=quantity_role,
+                expected_amount=expected_amount,
+            ),
+        )
         order_type_raw = data.get("orderType") or data.get("type", "lmt")
         return ExchangeOrderSnapshot(
             id=order_id,
@@ -2526,12 +3064,13 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             symbol=native_symbol,
             side=_map_kraken_side(data.get("side", "buy")),
             type=_map_kraken_order_type(order_type_raw),
-            amount=qty,
+            amount=amount,
             price=data.get("limitPrice"),
-            status=_map_kraken_status(data.get("status", "placed")),
+            status=status,
             filled=filled,
-            remaining=qty - filled,
+            remaining=remaining,
             timestamp=datetime.now(UTC).timestamp(),
+            filled_reported=filled_reported,
             reduce_only=data.get("reduceOnly") is True,
         )
 

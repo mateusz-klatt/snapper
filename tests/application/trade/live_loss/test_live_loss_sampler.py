@@ -146,18 +146,18 @@ def _booked(side: str, closed: bool, price: float) -> AccountReading:
     for index, direction in enumerate(
         (side, "sell" if side == "buy" else "buy") if closed else (side,), 1
     ):
-        service.apply_venue_event(
-            _make_venue_event(
-                index,
-                shard_key=shard,
-                instrument="BTC-EUR",
-                side=direction,
-                fill_size=1,
-                fill_price=100 if index == 1 else price,
-                fee_asset="EUR",
-                fee=0.5,
-            )
+        event = _make_venue_event(
+            index,
+            shard_key=shard,
+            instrument="BTC-EUR",
+            side=direction,
+            fill_size=1,
+            fill_price=100 if index == 1 else price,
+            fee_asset="EUR",
+            fee=0.5,
         )
+        event["spot_financing"] = "margin"
+        service.apply_venue_event(event)
     service.add_funding_accrual(shard, 0.5)
     equity = D(str(service.mark_to_market(shard, price)))
     position = service.get_position(shard)
