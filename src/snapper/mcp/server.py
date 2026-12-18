@@ -3,12 +3,11 @@
 Constructs the Starlette sub-app mounted under ``/api/mcp``. The
 sub-app is ALWAYS mounted; the :class:`FeatureFlagMiddleware`
 returns HTTP 503 with ``{"error_code": "feature_disabled"}`` when
-the ``ai_integration_enabled`` DB setting is explicitly ``False``.
-The flag defaults to ``True`` — both when the key is absent and
-before the settings service has finished initialising — so the
-MCP endpoint is reachable on a fresh install without manual setup.
-Operators flip the flag at runtime to disable it without
-restarting the API server.
+the ``ai_integration_enabled`` DB setting holds anything but ``true``,
+when it cannot be read, and before the settings service has finished
+initialising. A missing key keeps the default, which is on, so the MCP
+endpoint is reachable on a fresh install without manual setup.
+Operators flip the flag at runtime without restarting the API server.
 The parent app normalizes the exact mount path without a redirect. The
 auth middleware reuses the REST bearer-header extractor and token manager,
 then translates missing or invalid credentials into MCP-compatible JSON
@@ -37,6 +36,8 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 from starlette.types import Scope
 
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.auth.dependencies import _extract_bearer_token
@@ -60,7 +61,6 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 _MCP_SERVER_NAME = "snapper"
 _MCP_SERVER_VERSION = "0.1.0"
 _MCP_MOUNT_PATH = "/api/mcp"
-_FEATURE_FLAG_KEY = "ai_integration_enabled"
 _MISSING_BEARER_CHALLENGE = "Bearer"
 _INVALID_BEARER_CHALLENGE = 'Bearer error="invalid_token"'
 
@@ -174,10 +174,8 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
             app: Downstream ASGI app this middleware wraps.
             settings_service_getter: Zero-arg callable returning the
                 initialized :class:`SettingsService`, or ``None`` if
-                the service hasn't been initialized yet. The flag
-                defaults to on, so a missing service is treated as
-                pass-through; real misconfiguration surfaces at the
-                downstream handlers which themselves need the service.
+                the service hasn't been initialized yet. A missing
+                service refuses the request like a disabled flag.
         """
         super().__init__(app)
         self._settings_service_getter = settings_service_getter
@@ -193,18 +191,14 @@ class FeatureFlagMiddleware(BaseHTTPMiddleware):
             Either a 503 :class:`JSONResponse` or the downstream
             response, depending on the flag value.
         """
-        settings_service = self._settings_service_getter()
-        if settings_service is None:
-            return await call_next(request)
-        enabled = settings_service.get_setting(_FEATURE_FLAG_KEY, default=True)
-        if not enabled:
+        if not await ai_integration_enabled(self._settings_service_getter()):
             return JSONResponse(
                 status_code=503,
                 content={
                     "error_code": "feature_disabled",
                     "detail": (
                         "AI integration is disabled. Enable the "
-                        f"'{_FEATURE_FLAG_KEY}' setting to activate "
+                        f"'{AI_INTEGRATION_FLAG_KEY}' setting to activate "
                         "the /api/mcp endpoint."
                     ),
                 },
