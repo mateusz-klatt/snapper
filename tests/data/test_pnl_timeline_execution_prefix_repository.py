@@ -41,6 +41,7 @@ from snapper.data.models import ExecutionAnnulmentVisibility
 from snapper.data.models import Instrument
 from snapper.data.models import Order
 from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _ExecutionKnowledgeHorizon
@@ -490,6 +491,7 @@ async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     Symbol.__table__.create(schema_engine)
     Instrument.__table__.create(schema_engine)
     Order.__table__.create(schema_engine)
+    TradeCommand.__table__.create(schema_engine)
     Execution.__table__.create(schema_engine)
     ExecutionAnnulment.__table__.create(schema_engine)
     ExecutionAnnulmentVisibility.__table__.create(schema_engine)

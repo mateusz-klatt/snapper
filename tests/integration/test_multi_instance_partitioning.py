@@ -1,326 +1,251 @@
-"""Integration tests — N=2 partitioning end-to-end.
+"""Verify two-coordinator signal routing and checkpoint recovery over loopback ZMQ.
 
-Covers:
-    1. ``test_paper_signals_under_partitioning_are_refused``: two
-       coordinators, 10 paper signals spanning both instances' shards,
-       assert NEITHER builds an engine — the trader refuses paper
-       signals under N>1 because paper orders are not durable (no
-       Order-table persistence), so an in-flight paper order could not
-       be recovered after a crash. Positive broker-path hash-split
-       coverage lives in ``test_live_signals_split_across_coordinators``
-       (live-mode signals are not subject to the exclusion), scenario
-       #3, and the engine unit tests.
-    2. ``test_coordinator_restart_only_recovers_owned``: after the
-       split, stop coordinator 1 and start a fresh one with the same
-       settings. Assert it recovers ONLY its own shards from
-       checkpoints + the original coordinator 0 is unaffected.
-    3. ``test_coordinator_ownership_from_bootstrap_env``: real
-       ``BootstrapSettingsLoader`` → ``AppSettings`` → ``_build_ownership``
-       path via env-var mutation + cache_clear, proving per-instance
-       topology resolves without the ``settings=`` kwarg injection.
-
-The scenarios use the ``two_coordinator_stack`` fixture from
-:mod:`tests.integration.conftest` for scenarios #1 and #2, and the
-``@pytest.mark.real_settings`` escape for scenario #3 (narrow
-ownership-only pass, no broker pipeline).
+The live routing case creates an isolated strategy with a flat target. No
+executor or venue connection participates in these partitioning tests.
 """
 
-import asyncio
 from datetime import UTC
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any
 from typing import cast
+from uuid import uuid7
 
 import pytest
-import zmq
-import zmq.asyncio
+from loguru import logger
+from sqlalchemy import select
 
 from snapper.application.engine.trader import TraderCoordinator
-from snapper.config.app import AppSettings
+from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings
 from snapper.core.partitioning import ShardOwnership
-from snapper.data.repository import get_repository
+from snapper.core.partitioning import compute_shard_key
+from snapper.core.types import ProcessLifecycleEnum
+from snapper.core.types import ProcessRoleEnum
+from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
+from snapper.data.models import Operator
+from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
+from snapper.data.models import Wallet
+from snapper.data.models import WalletOperatorScopeGrant
+from snapper.data.repository import Repository
 from snapper.messaging.schemas.data import SignalData
 from tests.integration.conftest import TwoCoordinatorStack
-from tests.integration.conftest import _per_coordinator_settings
-from tests.integration.conftest import _stop_background_process
 
 pytestmark = pytest.mark.integration
 
+_PAPER_WALLET = "019d0000-0000-7000-8000-000000000001"
+_LIVE_WALLET = "019d0000-0000-7000-8000-000000000002"
+_OPERATOR = "019d0000-0000-7000-8000-000000000003"
+_STRATEGY = "partition_strategy"
+_LIVE_INSTRUMENTS = ("BTC-USD", "ETH-USD", "BTC-EUR", "EUR-USD")
+_PAPER_INSTRUMENTS = (*_LIVE_INSTRUMENTS, "AAPL")
 
-def _make_signal_topic(instrument: str) -> str:
-    """Build the ``signals.paper.{instrument}.live`` topic."""
-    return f"signals.paper.{instrument}.live"
 
-
-def _make_signal(instrument: str, price: float = 100.0) -> SignalData:
-    """Build a minimal paper-mode BUY signal for the given instrument."""
-    now = datetime.now(UTC)
-    return SignalData(
-        type="signal",
-        public_id=f"sig-{instrument}",
-        timestamp=now,
-        session_id="s-phase4",
-        sequence_id=1,
+def _shard(instrument: str, *, paper: bool) -> str:
+    """Use deterministic wallet suffixes that split both instrument sets."""
+    return compute_shard_key(
+        exchange="paper" if paper else "kraken",
         instrument=instrument,
-        exchange="paper",
-        side="buy",
-        strength=0.5,
-        reason="phase4-integration",
-        price=price,
-        strategy_name="phase4-integration",
-        fired_at=now,
+        mode="paper" if paper else "live",
+        wallet_public_id=_PAPER_WALLET if paper else _LIVE_WALLET,
+        strategy_tag="live" if paper else None,
     )
 
 
-_TEST_INSTRUMENTS: tuple[str, ...] = (
-    "BTC-USD",
-    "ETH-USD",
-    "BTC-EUR",
-    "EUR-USD",
-    "AAPL",
-)
+def _expected_keys(instance: int, *, paper: bool) -> set[str]:
+    """Independently derive the wallet-qualified engine keys owned by one instance."""
+    instruments = _PAPER_INSTRUMENTS if paper else _LIVE_INSTRUMENTS
+    exchange = "paper" if paper else "kraken"
+    short = compute_wallet_short(_PAPER_WALLET if paper else _LIVE_WALLET)
+    return {
+        f"{instrument}@{exchange}-live-w{short}"
+        for instrument in instruments
+        if ShardOwnership._hash(_shard(instrument, paper=paper)) % 2 == instance
+    }
 
 
-def _pick_instruments_per_instance() -> tuple[list[str], list[str]]:
-    """Partition the test instruments across the two coordinator instances.
-
-    Uses only instruments present in the root conftest's
-    ``_TEST_SYMBOL_MAPPINGS`` so paper-mode ``is_tradeable`` passes.
-    The shard_key for a paper signal is
-    ``paper.{instrument}.paper.{signal_type}`` because:
-
-        - ``TradingEngineService.mode`` returns ``PAPER`` for paper
-          exchange, so the base is ``paper.{instrument}.paper``.
-        - ``_on_signal`` sets ``strategy_tag = parsed.signal_type`` for
-          paper exchange, and ``compute_shard_key`` appends the tag.
-
-    Tests publish on ``signals.paper.{instrument}.live``, so
-    ``signal_type = "live"``. Hence the canonical shard_key is
-    ``paper.{instrument}.paper.live``.
-    """
-    for_0: list[str] = []
-    for_1: list[str] = []
-    for instrument in _TEST_INSTRUMENTS:
-        shard_key = f"paper.{instrument}.paper.live"
-        bucket = ShardOwnership._hash(shard_key) % 2
-        if bucket == 0:
-            for_0.append(instrument)
-        else:
-            for_1.append(instrument)
-    return for_0, for_1
-
-
-_LIVE_TEST_INSTRUMENTS: tuple[str, ...] = (
-    "BTC-USD",
-    "ETH-USD",
-    "BTC-EUR",
-    "EUR-USD",
-)
-
-
-def _make_live_signal(instrument: str, price: float = 100.0) -> SignalData:
-    """Build a minimal kraken live-mode BUY signal for the given instrument.
-
-    Args:
-        instrument: Native instrument symbol.
-        price: Signal price (must be positive for routing validation).
-
-    Returns:
-        SignalData targeting the kraken exchange.
-    """
+def _signal(instrument: str, *, paper: bool) -> SignalData:
+    """Exercise native routing with valid provenance and a flat live target."""
     now = datetime.now(UTC)
     return SignalData(
-        type="signal",
-        public_id=f"sig-live-{instrument}",
+        public_id=str(uuid7()),
         timestamp=now,
-        session_id="s-phase4",
+        session_id="partition-test",
         sequence_id=1,
         instrument=instrument,
-        exchange="kraken",
+        exchange="paper" if paper else "kraken",
         side="buy",
-        strength=0.5,
-        reason="phase4-integration-live",
-        price=price,
-        strategy_name="phase4-integration",
+        strength=0.5 if paper else 0.0,
+        reason="partition integration",
+        price=100.0,
+        strategy_name="live" if paper else _STRATEGY,
         fired_at=now,
+        operator_public_id=_OPERATOR,
+        wallet_public_id=_PAPER_WALLET if paper else _LIVE_WALLET,
     )
 
 
-def _pick_live_instruments_per_instance() -> tuple[list[str], list[str]]:
-    """Partition the live test instruments across the two coordinator instances.
+async def _seed_scope(stack: TwoCoordinatorStack, *, paper: bool) -> None:
+    """Create the owner, instrument catalog and grants on the private ledger."""
+    now = datetime.now(UTC)
+    provenance = {"timestamp": now, "session_id": "partition-scope", "sequence_id": 1}
+    wallet = _PAPER_WALLET if paper else _LIVE_WALLET
+    async with stack.repository.session() as session:
+        session.add(Operator(public_id=_OPERATOR, label="trader", **provenance))
+        session.add(Wallet(public_id=wallet, label="test", is_paper=paper, **provenance))
+        for native in (_PAPER_INSTRUMENTS if paper else _LIVE_INSTRUMENTS):
+            base, _, quote = native.partition("-")
+            symbol_id, instrument_id = str(uuid7()), str(uuid7())
+            session.add(
+                Symbol(
+                    public_id=symbol_id,
+                    native_symbol=native,
+                    base=base,
+                    quote=quote or None,
+                    asset_type={"AAPL": "equity", "EUR-USD": "forex"}.get(native, "crypto"),
+                    created_at=now,
+                    **provenance,
+                )
+            )
+            session.add(
+                Instrument(
+                    public_id=instrument_id,
+                    symbol_public_id=symbol_id,
+                    exchange="paper" if paper else "kraken",
+                    **provenance,
+                )
+            )
+            session.add(
+                WalletOperatorScopeGrant(
+                    wallet_public_id=wallet,
+                    operator_public_id=_OPERATOR,
+                    granted_by_user_public_id=str(uuid7()),
+                    scope_kind="instrument",
+                    instrument_public_id=instrument_id,
+                    **provenance,
+                )
+            )
+            if not paper:
+                session.add(
+                    InstrumentSpec(
+                        instrument_public_id=instrument_id,
+                        tick_size=0.1,
+                        lot_size=1e-8,
+                        quantity_unit="base_asset",
+                        native_order_quantity_unit="base_asset",
+                        **provenance,
+                    )
+                )
+        await session.commit()
 
-    Live (non-paper) signals with an empty wallet shard on the plain
-    ``kraken.{instrument}.live`` key (no strategy tag, no wallet
-    segment), so the split is computed over exactly that key shape.
 
-    Returns:
-        Two instrument lists: those owned by instance 0 and instance 1.
-    """
-    for_0: list[str] = []
-    for_1: list[str] = []
-    for instrument in _LIVE_TEST_INSTRUMENTS:
-        shard_key = f"kraken.{instrument}.live"
-        bucket = ShardOwnership._hash(shard_key) % 2
-        if bucket == 0:
-            for_0.append(instrument)
-        else:
-            for_1.append(instrument)
-    return for_0, for_1
-
-
-async def _publish_live_signal(
-    ctx: zmq.asyncio.Context, xsub_endpoint: str, signal: SignalData
-) -> None:
-    """Publish a single ``signals.kraken.{instrument}.live`` frame.
-
-    Args:
-        ctx: ZMQ context owned by the test.
-        xsub_endpoint: Broker XSUB endpoint to connect the publisher to.
-        signal: Live-mode signal payload to publish.
-    """
-    pub = ctx.socket(zmq.PUB)
-    pub.connect(xsub_endpoint)
-    await asyncio.sleep(0.15)
-    topic = f"signals.kraken.{signal.instrument}.live".encode()
-    await pub.send_multipart([topic, signal.to_json().encode()])
-    await asyncio.sleep(0.05)
-    pub.setsockopt(zmq.LINGER, 0)
-    pub.close()
+async def _seed_live_strategy(stack: TwoCoordinatorStack) -> None:
+    """Register one enabled and capped owner for the live routing exercise."""
+    await _seed_scope(stack, paper=False)
+    await ProcessRegistrySyncer(stack.settings).create_process_config(
+        name=_STRATEGY,
+        class_path="snapper.strategies.process_wrapper.StrategyProcess",
+        method="start",
+        enabled=True,
+        mode="thread",
+        parameters={
+            "name": _STRATEGY,
+            "inputs": [f"market.kraken.{instrument}.ticks" for instrument in _LIVE_INSTRUMENTS],
+            "outputs": list(_LIVE_INSTRUMENTS),
+            "exchange": "kraken",
+            "operator_public_id": _OPERATOR,
+            "wallet_public_id": _LIVE_WALLET,
+            "max_order_base_qty": 0.0001,
+            "order_base_qty": 0.0001,
+        },
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.STRATEGY,
+        tags=(),
+    )
 
 
-async def _publish_signal(ctx: zmq.asyncio.Context, xsub_endpoint: str, signal: SignalData) -> None:
-    """Publish a single ``signals.paper.{instrument}.live`` frame."""
-    pub = ctx.socket(zmq.PUB)
-    pub.connect(xsub_endpoint)
-    await asyncio.sleep(0.15)
-    topic = _make_signal_topic(signal.instrument).encode()
-    await pub.send_multipart([topic, signal.to_json().encode()])
-    await asyncio.sleep(0.05)
-    pub.setsockopt(zmq.LINGER, 0)
-    pub.close()
+async def _assert_paper_refusal(stack: TwoCoordinatorStack) -> None:
+    """Require each coordinator to consume and explicitly refuse each paper signal."""
+    refusals: list[str] = []
+    sink = logger.add(
+        refusals.append,
+        format="{message}",
+        level="ERROR",
+        filter=lambda record: "refusing paper signal" in record["message"],
+    )
+    try:
+        await stack.publish([_signal(inst, paper=True) for inst in _PAPER_INSTRUMENTS])
+    finally:
+        logger.remove(sink)
+    for index, trader in enumerate(stack.traders):
+        assert _expected_keys(index, paper=True)
+        assert not trader.engines
+        assert sum(f"instance {index}/2" in message for message in refusals) == len(
+            _PAPER_INSTRUMENTS
+        )
 
 
-async def _wait_for_engines(
-    trader: TraderCoordinator, expected_keys: set[str], timeout: float = 10.0
-) -> None:
-    """Poll ``trader.engines`` until the expected keys appear (or timeout)."""
-    deadline = asyncio.get_event_loop().time() + timeout
-    while asyncio.get_event_loop().time() < deadline:
-        current = set(trader.engines.keys())
-        if expected_keys.issubset(current):
-            return
-        await asyncio.sleep(0.1)
+async def _assert_no_orders(stack: TwoCoordinatorStack) -> None:
+    """All scenarios are routing-only, so the outbox must remain empty."""
+    async with stack.repository.session() as session:
+        assert await session.scalar(select(TradeCommand.id).limit(1)) is None
 
 
 class TestTwoCoordinatorsSplitSignals:
-    """Scenario #1 — paper signals under N>1 partitioning are refused."""
+    """Verify both the paper refusal and positive live routing path."""
 
     async def test_paper_signals_under_partitioning_are_refused(
         self, two_coordinator_stack: TwoCoordinatorStack
     ) -> None:
-        """Paper signals under N=2 never build engines on either instance.
+        """Both healthy instances refuse valid paper signals under partitioning.
 
-        Given: a healthy two-coordinator stack (N=2) and 10 paper
-            signals spanning shards owned by both instances,
-        When: all signals are published and a delivery grace period
-            elapses,
-        Then: NEITHER coordinator builds an engine. The trader refuses
-            paper signals under N>1 partitioning by design: paper
-            orders have no Order-table persistence, so an in-flight
-            paper order could not be recovered after a crash and its
-            fills would be silently lost. This e2e locks that
-            money-safety contract end-to-end (broker pipeline included);
-            the positive hash-split math is covered by scenario #3 and
-            the engine unit tests.
+        Given: Two coordinators and a paper wallet with instruments on both partitions.
+        When: Both listeners finish routing every paper signal from the broker.
+        Then: Each records a partitioning refusal per signal and creates no engines or orders.
         """
-        trader_0, trader_1 = two_coordinator_stack.traders
-        instruments_0, instruments_1 = _pick_instruments_per_instance()
-        all_instruments = instruments_0 + instruments_1
-        for inst in all_instruments:
-            await _publish_signal(
-                two_coordinator_stack.client_context,
-                two_coordinator_stack.xsub_endpoint,
-                _make_signal(inst),
-            )
-        any_key = {f"{all_instruments[0]}@paper-live"}
-        await _wait_for_engines(trader_0, any_key, timeout=3.0)
-        engines_0 = set(trader_0.engines.keys())
-        engines_1 = set(trader_1.engines.keys())
-        assert engines_0 == set(), f"trader_0 must refuse paper signals under N>1: {engines_0}"
-        assert engines_1 == set(), f"trader_1 must refuse paper signals under N>1: {engines_1}"
+        await _seed_scope(two_coordinator_stack, paper=True)
+        await _assert_paper_refusal(two_coordinator_stack)
+        await _assert_no_orders(two_coordinator_stack)
 
     async def test_live_signals_split_across_coordinators(
         self, two_coordinator_stack: TwoCoordinatorStack
     ) -> None:
-        """Live-mode signals hash-partition across two coordinators e2e.
+        """One enabled live strategy builds engines only on each shard's owner.
 
-        Given: a two-coordinator stack (N=2) and live-mode kraken
-            signals spanning shards owned by both instances,
-        When: all signals are published through the real broker,
-        Then: each coordinator builds engines for exactly its owned
-            shards (subset present, no foreign keys). This is the
-            POSITIVE broker-path dispatch coverage complementing the
-            paper-refusal test above: live signals shard on the plain
-            ``kraken.{instrument}.live`` key and are NOT subject to the
-            paper N>1 exclusion. No live executor runs in this stack —
-            engine creation on the coordinator is the assertion target,
-            not order execution.
+        Given: One capped strategy with an operator and grants covering both partitions.
+        When: Both coordinators consume the strategy's zero-target signals.
+        Then: Each builds exactly its own engines and reaches the target without orders.
         """
-        trader_0, trader_1 = two_coordinator_stack.traders
-        instruments_0, instruments_1 = _pick_live_instruments_per_instance()
-        assert instruments_0, "live instrument set must span both instances"
-        assert instruments_1, "live instrument set must span both instances"
-        for inst in instruments_0 + instruments_1:
-            await _publish_live_signal(
-                two_coordinator_stack.client_context,
-                two_coordinator_stack.xsub_endpoint,
-                _make_live_signal(inst),
-            )
-        expected_0 = {f"{inst}@kraken-live" for inst in instruments_0}
-        expected_1 = {f"{inst}@kraken-live" for inst in instruments_1}
-        await _wait_for_engines(trader_0, expected_0, timeout=10.0)
-        await _wait_for_engines(trader_1, expected_1, timeout=10.0)
-        engines_0 = set(trader_0.engines.keys())
-        engines_1 = set(trader_1.engines.keys())
-        assert expected_0.issubset(engines_0), f"trader_0 missing keys: {expected_0 - engines_0}"
-        assert expected_1.issubset(engines_1), f"trader_1 missing keys: {expected_1 - engines_1}"
-        assert not (
-            engines_0 & expected_1
-        ), f"trader_0 should NOT host trader_1's shards: {engines_0 & expected_1}"
-        assert not (
-            engines_1 & expected_0
-        ), f"trader_1 should NOT host trader_0's shards: {engines_1 & expected_0}"
+        stack = two_coordinator_stack
+        await _seed_live_strategy(stack)
+        await stack.publish([_signal(inst, paper=False) for inst in _LIVE_INSTRUMENTS])
+        for instance, trader in enumerate(stack.traders):
+            expected = _expected_keys(instance, paper=False)
+            assert expected
+            assert set(trader.engines) == expected
+            for engine in trader.engines.values():
+                assert engine.wallet_public_id == _LIVE_WALLET
+                assert engine.operator_public_id == _OPERATOR
+                assert engine._ownership == ShardOwnership(instance, 2)
+                assert engine._ownership.owns(engine._shard_key)
+                assert engine.last_sizing_refusal_reason == "target-reached"
+                assert not engine.order_in_flight
+        await _assert_no_orders(stack)
 
 
 @pytest.mark.real_settings
 def test_coordinator_ownership_from_bootstrap_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Scenario #3 — production topology config via env vars.
+    """Read both production instance IDs through the real bootstrap settings loader.
 
-    Given: two coordinators constructed back-to-back with
-        different ``SNAPPER_COORDINATOR_INSTANCE_ID`` env values
-        (0, 1) AND explicit ``get_bootstrap_settings.cache_clear`` +
-        ``get_settings.cache_clear`` between them
-        (``@pytest.mark.real_settings`` opts out of the autouse
-        mock so the real ``BootstrapSettingsLoader`` →
-        ``AppSettings`` → ``_build_ownership`` chain runs),
-    When: each coordinator calls ``_build_ownership`` and the
-        resulting :class:`ShardOwnership` is applied to a sample
-        key set,
-    Then: the two ownerships produce disjoint + complete coverage
-        of the sample — proving the production env-var topology
-        path works without the test-only ``settings=`` kwarg
-        injection that scenarios #1/#2 rely on.
-
-    Scope: ownership-only, no signal
-    pipeline (scenarios #1/#2 cover the pipeline via the injection
-    path). The autouse session-scoped ``isolated_sqlite_db``
-    fixture has already pointed ``DB_URL`` at an isolated copy by
-    the time this test runs.
+    Given: Two instance IDs configured through environment variables.
+    When: Each coordinator builds ownership with a PostgreSQL dialect descriptor.
+    Then: The two partitions are disjoint and jointly cover the entire sample.
     """
 
     def _make_coordinator(inst_id: int, inst_count: int) -> ShardOwnership:
@@ -328,10 +253,14 @@ def test_coordinator_ownership_from_bootstrap_env(
         monkeypatch.setenv("SNAPPER_COORDINATOR_INSTANCE_COUNT", str(inst_count))
         get_bootstrap_settings.cache_clear()
         get_settings.cache_clear()
-        trader = TraderCoordinator(signal_topics=["signals."])
+        try:
+            trader = TraderCoordinator(signal_topics=["signals."])
+        finally:
+            get_settings.cache_clear()
+            get_bootstrap_settings.cache_clear()
         assert trader.settings.coordinator_instance_id == inst_id
         assert trader.settings.coordinator_instance_count == inst_count
-        trader.repository = cast(Any, SimpleNamespace(dialect_name="postgresql"))
+        trader.repository = cast(Repository, SimpleNamespace(dialect_name="postgresql"))
         return trader._build_ownership()
 
     ownership_0 = _make_coordinator(0, 2)
@@ -346,165 +275,82 @@ def test_coordinator_ownership_from_bootstrap_env(
     assert owned_by_0 | owned_by_1 == {"a", "b", "c", "d", "e", "f"}
 
 
-async def _force_checkpoint(
-    stack: TwoCoordinatorStack,
-    shard_key: str,
-    wallet_public_id: str = "",
-) -> None:
-    """Force a checkpoint for ``shard_key`` via direct repository write.
-
-    Circumvents the trade-runtime's async checkpoint emission policy
-    so scenario #2's positive-recovery variant can assert deterministic
-    state restoration after restart without fighting the 60s
-    checkpoint tick.
-    """
-    repo = get_repository(stack.base_mock.db_url)
+async def _force_checkpoint(stack: TwoCoordinatorStack, instrument: str) -> None:
+    """Persist a current, flat checkpoint for a wallet with no prior venue events."""
     now = datetime.now(UTC)
-    await repo.upsert_checkpoint(
+    await stack.repository.upsert_checkpoint(
         {
-            "shard_key": shard_key,
+            "shard_key": _shard(instrument, paper=True),
+            "projection_calc_version": PROJECTION_CALC_VERSION,
             "position_qty": 0.0,
             "entry_price": None,
             "position_opened_at": None,
-            "cash": 1_000_000.0,
-            "peak_equity": 1_000_000.0,
+            "cash": 10_000.0,
+            "peak_equity": 10_000.0,
             "realized_pnl": 0.0,
             "turnover": 0.0,
-            "last_venue_event_id": 1,
-            "last_venue_event_at": now,
+            "last_venue_event_id": 0,
+            "last_venue_event_at": None,
             "open_command_ids": None,
             "seen_exec_ids": "[]",
             "checkpoint_at": now,
-            "session_id": "phase4-forced-checkpoint",
+            "session_id": str(uuid7()),
             "sequence_id": 1,
             "bus_time": now,
-            "wallet_public_id": wallet_public_id,
+            "wallet_public_id": _PAPER_WALLET,
+            "operator_public_id": _OPERATOR,
         }
     )
 
 
+async def _assert_restart(stack: TwoCoordinatorStack, expected: set[str]) -> None:
+    """Wait for full recovery and verify certification as well as ownership."""
+    first = stack.traders[0]
+    first_keys = set(first.engines)
+    await stack.restart_second()
+    restarted = stack.traders[1]
+    assert set(restarted.engines) == expected
+    assert set(restarted.engines).isdisjoint(_expected_keys(0, paper=True))
+    for engine in restarted.engines.values():
+        assert engine._ownership == ShardOwnership(1, 2)
+        assert engine._shard_key in restarted._trusted_recovery_shards
+        assert engine.wallet_public_id == _PAPER_WALLET
+        assert engine.operator_public_id == _OPERATOR
+    assert stack.traders[0] is first
+    assert set(first.engines) == first_keys
+    await _assert_no_orders(stack)
+
+
 class TestCoordinatorRestartOnlyRecoversOwned:
-    """Scenario #2 — restart recovers exactly the owned shards."""
+    """Require both positive and negative checkpoint ownership evidence."""
 
     async def test_coordinator_restart_positively_recovers_forced_checkpoint(
         self, two_coordinator_stack: TwoCoordinatorStack
     ) -> None:
-        """Positive recovery: a forced checkpoint for an owned shard IS recovered.
+        """An owned checkpoint restores a certified engine on the replacement instance.
 
-        Complements ``test_coordinator_restart_only_recovers_owned``
-        (which only proves the exclusion invariant). Writes a
-        checkpoint directly via the repository for a shard owned by
-        instance 1, restarts instance 1, asserts the restored
-        coordinator HAS that shard's engine in memory after the
-        recovery cycle completes.
-
-        This exercises the checkpoint sub-method recovery path
-        end-to-end under N>1 — the contract that paper-N>1 recovery
-        relies on because the other sub-methods are disabled for paper.
+        Given: A current BTC-USD paper checkpoint assigned to instance one.
+        When: A fresh coordinator starts with the same instance ID.
+        Then: It certifies the wallet's engine and leaves instance zero unchanged.
         """
-        trader_0, trader_1 = two_coordinator_stack.traders
-        _, instruments_1 = _pick_instruments_per_instance()
-        assert instruments_1, "test requires at least one shard owned by instance 1"
-        target_instrument = instruments_1[0]
-        target_shard = f"paper.{target_instrument}.paper.live"
-
-        await _force_checkpoint(two_coordinator_stack, target_shard)
-
-        trader_1_tasks = two_coordinator_stack.trader_tasks
-
-        await _stop_background_process(trader_1.stop(), trader_1_tasks[1])
-
-        trader_0_keys_before = set(trader_0.engines.keys())
-
-        trader_1_new = TraderCoordinator(
-            signal_topics=["signals."],
-            settings=cast(
-                AppSettings,
-                _per_coordinator_settings(two_coordinator_stack.base_mock, 1),
-            ),
-        )
-        trader_1_new_task = asyncio.create_task(trader_1_new.start())
-        try:
-            expected_key = f"{target_instrument}@paper-live"
-            await _wait_for_engines(trader_1_new, {expected_key}, timeout=10.0)
-            restored = set(trader_1_new.engines.keys())
-            assert expected_key in restored, (
-                f"trader_1_new failed to recover forced-checkpoint shard "
-                f"{target_shard} (expected engine_key={expected_key}, "
-                f"got engines={restored})"
-            )
-            recovered_engine = trader_1_new.engines[expected_key]
-            assert recovered_engine._ownership is not None
-            assert recovered_engine._ownership.instance_id == 1
-            assert recovered_engine._ownership.instance_count == 2
-            assert set(trader_0.engines.keys()) == trader_0_keys_before
-        finally:
-            await _stop_background_process(trader_1_new.stop(), trader_1_new_task)
+        stack = two_coordinator_stack
+        await _seed_scope(stack, paper=True)
+        await _force_checkpoint(stack, "BTC-USD")
+        assert ShardOwnership(1, 2).owns(_shard("BTC-USD", paper=True))
+        await _assert_restart(stack, {f"BTC-USD@paper-live-w{compute_wallet_short(_PAPER_WALLET)}"})
 
     async def test_coordinator_restart_only_recovers_owned(
         self, two_coordinator_stack: TwoCoordinatorStack
     ) -> None:
-        """Restart does not recover foreign-shard state from the DB.
+        """The restarted instance restores exactly its own subset of a mixed ledger.
 
-        Step 1: publish signals for all test instruments (refused
-        under N>1 paper mode — engines stay empty; the wait is a
-        bounded grace period, not an arrival guarantee).
-        Step 2: stop trader_1 and start a fresh trader_1_new with
-        the same settings (instance_id=1, instance_count=2).
-
-        Assertions (partitioned-recovery contract):
-
-            - trader_1_new MUST NOT recover any of trader_0's shards.
-              This is the ownership-split invariant the paper N>1
-              exclusion exists to protect.
-            - Whatever engines trader_1_new does recover MUST carry
-              ``_ownership`` with instance_id=1, instance_count=2 —
-              proves the recovery-path engine wiring.
-            - trader_0 is untouched by the restart.
-
-        The test does NOT require trader_1_new to re-recover
-        trader_1's original engines: under N>1 paper mode the
-        recovery path excludes paper ExecutionRow/OrderRow rows
-        (strategy_tag unavailable on those tables) and recovery is
-        checkpoint-only. Checkpoints take time to emit and this test
-        does not force a checkpoint tick, so the recovered set is
-        allowed to be empty.
+        Given: Both coordinators refused paper signals and both partitions have checkpoints.
+        When: Only instance one restarts and completes recovery.
+        Then: Its certified engines match its partition and the first coordinator is unchanged.
         """
-        trader_0, trader_1 = two_coordinator_stack.traders
-        instruments_0, instruments_1 = _pick_instruments_per_instance()
-        for inst in instruments_0 + instruments_1:
-            await _publish_signal(
-                two_coordinator_stack.client_context,
-                two_coordinator_stack.xsub_endpoint,
-                _make_signal(inst),
-            )
-        expected_0 = {f"{inst}@paper-live" for inst in instruments_0}
-        expected_1 = {f"{inst}@paper-live" for inst in instruments_1}
-        await _wait_for_engines(trader_1, expected_1, timeout=10.0)
-        trader_0_keys_before = set(trader_0.engines.keys())
-
-        trader_1_tasks = two_coordinator_stack.trader_tasks
-
-        await _stop_background_process(trader_1.stop(), trader_1_tasks[1])
-
-        trader_1_new = TraderCoordinator(
-            signal_topics=["signals."],
-            settings=cast(
-                AppSettings,
-                _per_coordinator_settings(two_coordinator_stack.base_mock, 1),
-            ),
-        )
-        trader_1_new_task = asyncio.create_task(trader_1_new.start())
-        try:
-            await asyncio.sleep(1.0)
-            restored = set(trader_1_new.engines.keys())
-            assert restored.isdisjoint(
-                expected_0
-            ), f"trader_1_new recovered trader_0's shards: {restored & expected_0}"
-            for engine in trader_1_new.engines.values():
-                assert engine._ownership is not None
-                assert engine._ownership.instance_id == 1
-                assert engine._ownership.instance_count == 2
-            assert set(trader_0.engines.keys()) == trader_0_keys_before
-        finally:
-            await _stop_background_process(trader_1_new.stop(), trader_1_new_task)
+        stack = two_coordinator_stack
+        await _seed_scope(stack, paper=True)
+        await _assert_paper_refusal(stack)
+        for instrument in _PAPER_INSTRUMENTS:
+            await _force_checkpoint(stack, instrument)
+        await _assert_restart(stack, _expected_keys(1, paper=True))
