@@ -738,6 +738,23 @@ _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
 """Wire order types that REQUIRE a trigger price on submit (#156)."""
 
 
+def _is_usable_venue_order_id(value: object) -> bool:
+    """Check whether a venue order id can address the order.
+
+    A blank id is worse than a missing one. Accepting it would record
+    ``order_accepted``, which ends the search for the command, while the venue
+    can never answer for that id. The id itself is not trimmed, because fills
+    and cancels must match it exactly.
+
+    Args:
+        value: The order id as the venue returned it.
+
+    Returns:
+        True for a string that is not blank.
+    """
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _exchange_order_request_from_core(
     order: OrderRequestData, wallet_public_id: str
 ) -> ExchangeOrderRequest:
@@ -3336,7 +3353,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             pending = PendingOrderState(request=order)
             self.pending_orders[order.client_order_id] = pending
-            await self._adopt_found_order(order, pending, snapshot)
+            if not await self._adopt_found_order(order, pending, snapshot):
+                self.pending_orders.pop(order.client_order_id, None)
             return True
         if await self._disposition_stale_protective_child(order, pending=pending):
             return True
@@ -4493,8 +4511,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"[{exchange_name}] Order {order.client_order_id} VERIFIED on venue "
                     f"as {snapshot.id} (status={snapshot.status}) after ambiguous submit"
                 )
-                await self._adopt_found_order(order, pending, snapshot)
-                return True
+                if await self._adopt_found_order(order, pending, snapshot):
+                    return True
+                not_found_streak = 0
+                continue
             not_found_streak += 1
             if not_found_streak >= 2:
                 return await self._reject_verified_absent_order(order, error)
@@ -4599,12 +4619,35 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             reason = f"{reason}; originating failure: {error}"
         return reason[:512]
 
+    def _can_address_snapshot(self, snapshot: ExchangeOrderSnapshot, client_order_id: str) -> bool:
+        """Refuse to adopt a venue order whose id is unusable, and alert.
+
+        The venue answered, so this is not proof that the order is absent. The
+        command stays unresolved and later sweeps ask again.
+
+        Args:
+            snapshot: Venue order found under the client id.
+            client_order_id: Client id the lookup used.
+
+        Returns:
+            True when the snapshot's id can address the order.
+        """
+        if _is_usable_venue_order_id(snapshot.id):
+            return True
+        logger.critical(
+            f"[{self._get_exchange_name()}] Venue found {client_order_id} "
+            f"(status={snapshot.status}) but returned an unusable order id "
+            f"({snapshot.id!r}) — not adopting it. The order exists on the venue and "
+            f"needs operator attention"
+        )
+        return False
+
     async def _adopt_found_order(
         self,
         order: OrderRequestData,
         pending: PendingOrderState,
         snapshot: ExchangeOrderSnapshot,
-    ) -> None:
+    ) -> bool:
         """Adopt an order the venue confirmed exists under our client id.
 
         Shared by the ambiguous-submit verifier and the stale-frame
@@ -4663,7 +4706,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             order: The original order request.
             pending: The pending entry tracking the order.
             snapshot: The venue's order snapshot for the client id.
+
+        Returns:
+            False when the snapshot's id cannot address the order, so nothing
+            was adopted.
         """
+        if not self._can_address_snapshot(snapshot, order.client_order_id):
+            return False
         exchange_name = self._get_exchange_name()
         pending.submit_ambiguous = False
         pending.exchange_order_id = snapshot.id
@@ -4680,6 +4729,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not is_live:
             await self._flush_orphaned_inline(snapshot.id)
             await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
+        return True
 
     async def _handle_ambiguous_submit(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError
@@ -6152,17 +6202,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except OrderLimitPriceUnconfirmedError as price_error:
             await self._record_unconfirmed_limit(order_request, price_error)
             raise
-        exchange_order_id = result.id if result else None
-        if not exchange_order_id:
+        if result is None or not _is_usable_venue_order_id(result.id):
             raise AmbiguousOrderSubmitError(
                 client_order_id=order.client_order_id,
                 instrument=order.instrument,
                 message=(
                     f"{exchange_name} answered the submit without a usable exchange order id "
-                    "(order may exist)"
+                    f"({None if result is None else result.id!r}; order may exist)"
                 ),
                 venue_answered=True,
             )
+        exchange_order_id = result.id
         pending = self.pending_orders.get(order.client_order_id)
         if pending is not None:
             pending.exchange_order_id = exchange_order_id
@@ -8849,7 +8899,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
     ) -> None:
         """Run adoption work after a command has consumed the cycle budget."""
-        if cid in self.pending_orders:
+        if cid in self.pending_orders or not self._can_address_snapshot(snapshot, cid):
             return
         order = self._reconstruct_ghost_order(cmd, cid, exchange_name)
         if order is None:
@@ -9228,7 +9278,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Adopt an unresolved dispatched command that venue lookup found."""
         self._dispatched_absence_counts.pop(cid, None)
-        if cid in self.pending_orders:
+        if cid in self.pending_orders or not self._can_address_snapshot(snapshot, cid):
             return
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)

@@ -211,12 +211,20 @@ def _kraken_time_nonce() -> int:
     return int(time.time() * 100_000_000)
 
 
-def _kraken_native_txid(payload: dict[str, Any]) -> Any:
-    """Return the first native transaction id from a raw SDK payload."""
-    txid = payload.get("txid", "")
+def _kraken_native_txid(payload: dict[str, Any]) -> str:
+    """Return the first native transaction id from a raw SDK payload.
+
+    Only a string that is not blank counts as an id. Other values are never
+    converted to text: ``str(None)`` would become ``"None"``, an id the venue
+    never issued.
+
+    Returns:
+        The id as received, or ``""`` when the payload has no usable one.
+    """
+    txid = payload.get("txid")
     if isinstance(txid, list):
-        return txid[0] if txid else ""
-    return txid
+        txid = txid[0] if txid else None
+    return txid if isinstance(txid, str) and txid.strip() else ""
 
 
 _STOP_ORDER_TYPES = frozenset(
@@ -5367,7 +5375,7 @@ class KrakenExchangeClient(ExchangeClientBase):
     ) -> ExchangeOrderSnapshot:
         txid = _kraken_native_txid(kraken_response)
         return ExchangeOrderSnapshot(
-            id=str(txid),
+            id=txid,
             client_order_id=request.client_order_id,
             symbol=request.symbol,
             side=request.side,
