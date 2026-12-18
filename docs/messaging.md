@@ -366,7 +366,7 @@ content remain unchanged.
 | Topic | Description |
 | ----- | ----------- |
 | `alerts.<user_public_id>.order_fill_full` | Order filled in full |
-| `alerts.<user_public_id>.order_rejected` | The venue or a Snapper safety check rejected the order (safety-critical). A live order without a user that could only reduce a position notifies the wallet's owners, or the users with `read:system_status` when it has none, at most once every 15 minutes per wallet and instrument. The same alert covers a live strategy close that the coordinator refused before an order existed |
+| `alerts.<user_public_id>.order_rejected` | The venue or a Snapper safety check rejected the order (safety-critical). A live order without a user that could only reduce a position notifies the wallet's owners, or the users with `read:system_status` when it has none, at most once every 15 minutes per wallet and instrument. A refusal that may still be retried counts separately, so it never hides a final one. The same alert covers a live strategy close that the coordinator refused before an order existed |
 | `alerts.<user_public_id>.order_unknown` | Order submit (`OrderData`) or cancel (`OrderEventData`) outcome ambiguous — non-terminal UNKNOWN pending venue verification (safety-critical; user-scoped, with `read:system_status` recipient fan-out for strategy orders) |
 | `alerts.<user_public_id>.position_stop_loss_fired` | Stop-loss fired on an open position |
 | `alerts.<user_public_id>.margin_warning` | Margin-related rejection, with the recipients of `order_rejected` |
@@ -471,7 +471,7 @@ Internal cross-service event bus over the shared broker.
 | `bus.ai_review_decision` | AI review decision recorded — fast-path fanout to the in-process AI review bus listener that resolves the strategy's await future (WS fanout of the operator's ack is the separate external `ai_reviews.<user>.<strategy>.decision_ack` topic). The matching `bus.ai_review_request` topic is intentionally NOT published today |
 | `bus.caps_violation_after_ai_approve` | Caps violation post-approval |
 | `bus.portfolio_drift_episode` | Notify-only committed drift episode `opened` / `resolved` transition; emitted after reconciliation commit and never used to trade, rebase, or mutate portfolio truth |
-| `bus.strategy_close_refused` | Notify-only notice that the coordinator refused a live strategy close before an order existed; a lost frame means no alert |
+| `bus.strategy_close_refused` | Notify-only notice that the coordinator refused a live strategy close before an order existed; a lost frame means no alert. While recovery is uncertified and no engine exists, a repeated flat target is reported even if nothing is open |
 
 Shape: `bus.{name}` (2 segments) where `name` matches
 `[a-z][a-z0-9_]*` (snake_case). The payload's

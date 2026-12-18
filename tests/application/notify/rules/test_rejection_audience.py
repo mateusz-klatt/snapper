@@ -21,7 +21,7 @@ from snapper.messaging.schemas.data import OrderData
 
 NOW = datetime(2026, 12, 18, 18, 0, tzinfo=UTC)
 TOPIC = "orders.events.kraken.BTC-USD.rejected"
-KEY = "refused_reduction.wallet-1.kraken.BTC-USD"
+KEY = "refused_reduction.final.wallet-1.kraken.BTC-USD"
 
 
 @dataclass(frozen=True)

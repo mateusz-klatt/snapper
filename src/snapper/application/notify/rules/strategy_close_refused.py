@@ -15,10 +15,17 @@ from snapper.api.schemas.base import StrictDataSchema
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.rejection_audience import RefusedReduction
 from snapper.application.notify.rules.rejection_audience import resolve_reduction_audience
+from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 
 STRATEGY_CLOSE_REFUSED_TOPIC: Final[str] = "bus.strategy_close_refused"
+
+CLOSE_NOT_SENT: Final[str] = "not-sent"
+"""Reason of a close for which the engine returned no order and no code."""
+
+_TEMPORARY_REASONS: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {CLOSE_NOT_SENT}
+"""Refusals that a later attempt may overcome."""
 
 
 class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"]]):
@@ -43,8 +50,9 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
 class StrategyCloseRefusedRule(AlertRule):
     """Tell the wallet's owners that a strategy could not close a live position.
 
-    It shares the recipients and the 15-minute spacing with a close that the
-    executor refused, so one stuck position does not page twice.
+    A final refusal shares the recipients and the 15-minute spacing with a
+    close that the executor refused, so one stuck position does not page twice.
+    A refusal that may still be retried is spaced on its own.
     """
 
     alert_type = "order_rejected"
@@ -78,7 +86,14 @@ class StrategyCloseRefusedRule(AlertRule):
         except ValidationError:
             return []
         audience = await resolve_reduction_audience(
-            RefusedReduction(page.wallet_public_id, page.exchange, page.instrument), repo, now
+            RefusedReduction(
+                page.wallet_public_id,
+                page.exchange,
+                page.instrument,
+                temporary=page.reason in _TEMPORARY_REASONS,
+            ),
+            repo,
+            now,
         )
         return [
             AlertEventInsertRow(

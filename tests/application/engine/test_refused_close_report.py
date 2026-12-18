@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+import zmq
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
@@ -15,6 +16,7 @@ from snapper.application.notify.rules.strategy_close_refused import StrategyClos
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.config.app import AppSettings
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSide
 from snapper.data.repository import SQLAlchemyRepository
@@ -72,6 +74,7 @@ class _Desk:
         pages: list[str] = []
         for call in self.send.await_args_list:
             topic, page = call.args
+            assert call.kwargs == {"flags": zmq.NOBLOCK}
             assert topic == STRATEGY_CLOSE_REFUSED_TOPIC
             assert isinstance(page, StrategyCloseRefusedPage)
             pages.append(page.reason)
@@ -135,6 +138,40 @@ async def test_refused_admission_notifies_the_owner(
         f"sma50 could not close BTC-USD on kraken: {reason}. The position may still be open."
     )
     assert await rules[0].evaluate(STRATEGY_CLOSE_REFUSED_TOPIC, b"{}", repo, NOW) == []
+
+
+async def test_temporary_refusal_never_hides_the_final_one(desk: _Desk) -> None:
+    """Alert when a close is given up, even right after a retried attempt.
+
+    Given: A close that was refused with a retryable code and caused an alert.
+    When: The same refusal repeats and then a final refusal follows within 15 minutes.
+    Then: The repeat stays silent and the final refusal alerts again.
+    """
+    stored: list[str] = []
+
+    async def earlier(
+        *, user_public_id: str, dedup_key: str, since: datetime
+    ) -> list[dict[str, str]]:
+        """Return an alert when this key already fired."""
+        assert (user_public_id, since < NOW) == ("owner-1", True)
+        return [{"public_id": "earlier"}] if dedup_key in stored else []
+
+    repo = MagicMock(
+        list_active_scope_grants_for_wallet=AsyncMock(
+            return_value=[{"operator_public_id": "desk-1"}]
+        ),
+        list_users_with_operator_membership=AsyncMock(return_value=["owner-1"]),
+        list_alert_events_with_dedup_key=AsyncMock(side_effect=earlier),
+    )
+    rule = load_default_registry().get_longest_match(STRATEGY_CLOSE_REFUSED_TOPIC)[0]
+    alerts: list[int] = []
+    for code in (LIVE_HALT_REDUCTION_UNPROVEN, LIVE_HALT_REDUCTION_UNPROVEN, LIVE_HALT_LATCHED):
+        await desk.coordinator._report_refused_close(_signal(), code)
+        payload = desk.send.await_args_list[-1].args[1].to_json().encode("utf-8")
+        rows = await rule.evaluate(STRATEGY_CLOSE_REFUSED_TOPIC, payload, repo, NOW)
+        stored.extend(str(row.get("dedup_key")) for row in rows)
+        alerts.append(len(rows))
+    assert alerts == [1, 0, 1]
 
 
 @pytest.mark.parametrize(

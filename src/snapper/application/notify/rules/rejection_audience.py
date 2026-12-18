@@ -55,11 +55,14 @@ class RefusedReduction:
         wallet_public_id: Wallet that holds it, or an empty string.
         exchange: Execution venue.
         instrument: Instrument symbol.
+        temporary: Whether the close may still be retried. Such a refusal has a
+            window of its own, so it never hides a final one.
     """
 
     wallet_public_id: str
     exchange: str
     instrument: str
+    temporary: bool = False
 
 
 def _is_live_reduction(data: OrderData) -> bool:
@@ -109,11 +112,13 @@ async def resolve_reduction_audience(
 
     Returns:
         The wallet's owners, or the system observers when it has none, without
-        users who got an alert about this position in the last 15 minutes.
+        users who got an alert of the same kind, temporary or final, about
+        this position in the last 15 minutes.
     """
     key = ".".join(
         (
             REFUSED_REDUCTION_KEY_PREFIX,
+            "temporary" if position.temporary else "final",
             position.wallet_public_id,
             position.exchange,
             position.instrument,

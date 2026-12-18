@@ -53,6 +53,7 @@ from snapper.application.engine.service import StrategySignalOrderOptions
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.service import prepare_configured_strategy_order
+from snapper.application.notify.rules.strategy_close_refused import CLOSE_NOT_SENT
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
@@ -7431,7 +7432,7 @@ class TraderCoordinator(RegisterableProcess):
         """Ask the notify service to tell the owners that a live close did not happen.
 
         A reached target needs no order, and an order in flight reports its own
-        end. A failed report never reaches the signal path.
+        end. The send never waits, and a failed report never reaches the signal path.
 
         Args:
             signal: Refused strategy signal.
@@ -7454,7 +7455,7 @@ class TraderCoordinator(RegisterableProcess):
                 instrument=signal.instrument,
                 reason=reason,
             )
-            await publisher.send(STRATEGY_CLOSE_REFUSED_TOPIC, page)
+            await publisher.send(STRATEGY_CLOSE_REFUSED_TOPIC, page, flags=zmq.NOBLOCK)
         except Exception as exc:
             logger.warning("Could not report a refused close: {}", type(exc).__name__)
 
@@ -7710,7 +7711,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         if command_public_id is None:
             await self._report_refused_close(
-                signal, getattr(engine, "last_sizing_refusal_reason", None) or "not-sent"
+                signal, getattr(engine, "last_sizing_refusal_reason", None) or CLOSE_NOT_SENT
             )
         new_oid = engine.pending_client_order_id
         if new_oid and new_oid != prev_oid:
