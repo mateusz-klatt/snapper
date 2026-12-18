@@ -917,7 +917,8 @@ async def test_live_routing_refuses_spoofed_envelopes(
     await _create(live_db, "process_btc", enabled=True)
     trader = _trader(live_db)
     trader._current_topic = topic
-    await trader._on_signal(_signal().model_copy(update={"origin": origin}))
+    stored = await _store_signal(live_db.repo, _signal())
+    await trader._on_signal(stored.model_copy(update={"origin": origin}))
     assert not trader.engines
     async with live_db.repo.session() as session:
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
@@ -1460,16 +1461,23 @@ async def test_live_route_refuses_conflicting_recovered_engine_wallet(
 ) -> None:
     """Live route refuses conflicting recovered engine wallet.
 
-    Given: A conflicting engine owner at the routed key.
+    Given: A conflicting engine owner at the routed key and a stored signal.
     When: Signaled.
-    Then: Refuse.
+    Then: Refuse because of the wallet conflict, without any order row.
     """
     await _create(live_db, "process_btc", enabled=True)
     trader = _trader(live_db)
     engine = _engine()
     engine.wallet_public_id = str(uuid4())
     trader.engines[trader._build_engine_key(_INSTRUMENT, "kraken", "live", _WALLET)] = engine
-    await trader._on_signal(_signal(grouped=True))
+    signal = await _store_signal(live_db.repo, _signal(grouped=True))
+    errors: list[str] = []
+    sink_id = logger.add(errors.append, format="{message}", level="ERROR")
+    try:
+        await trader._on_signal(signal)
+    finally:
+        logger.remove(sink_id)
+    assert any("wallet conflicts with the registered engine" in message for message in errors)
     async with live_db.repo.session() as session:
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
         assert await session.scalar(select(func.count()).select_from(PairedExecutionGroup)) == 0
