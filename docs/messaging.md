@@ -1531,6 +1531,13 @@ integrity skip, and rows a full write queue evicts before the writer reaches
 them, are counted in the heartbeat's `meta.candle_rows_lost` and
 logged with their SQLSTATE.
 
+A live candle that fails before it reaches the writer, for example on a
+statement timeout of its identity read, is counted there too. The history
+catch-up, where the venue has one, is asked to refill it, and the candle loop
+goes on with the next item. Only five failures in a row, or the failure of a
+stream break, end the loop. It then restarts after two seconds with a new
+stream, and the bars still waiting in the old one are lost.
+
 Every transaction that takes a lock on `candles` (or on another table the
 daily partition cutover locks) that blocks the live candle writer records
 when it asked for the lock and when it got it. Once the database has
