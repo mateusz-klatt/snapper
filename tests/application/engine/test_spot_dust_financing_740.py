@@ -268,20 +268,30 @@ def test_engine_without_a_portfolio_entry_still_starts_from_flat() -> None:
     assert engine.portfolio.positions["XRP-EUR"].quantity == 3.0
 
 
-def test_redelivered_fill_does_not_end_a_dust_cycle() -> None:
-    """A duplicate fill leaves the dust and its cycle alone.
+@pytest.mark.parametrize(
+    ("event_id", "identity"),
+    [
+        pytest.param(3, 1, id="known-fill-under-a-new-event"),
+        pytest.param(2, 9, id="event-below-the-watermark"),
+    ],
+)
+def test_skipped_event_does_not_end_a_dust_cycle(event_id: int, identity: int) -> None:
+    """An event that the fold would skip leaves the dust and its cycle alone.
 
-    Given: cash dust whose shard has already seen the arriving fill,
-    When: the trader asks whether the fill ends the dust cycle,
-    Then: the answer is no and the remainder stays.
+    Given: cash dust after two applied events,
+    When: a margin fill arrives that was already booked, or whose event id is
+        not above the shard's watermark,
+    Then: the dust cycle stays open, and applying the event changes nothing.
     """
     service = TradeService()
     for index, fill in enumerate(_CASH_DUST_THEN_MARGIN[:2]):
         service.apply_venue_event(_event(index, fill))
-    repeated = _event(1, _CASH_DUST_THEN_MARGIN[1])
-    repeated["spot_financing"] = "margin"
-    assert service.close_superseded_spot_dust(repeated) is False
-    assert service.get_position(_shard_key()).position_qty > 0.0
+    dust = service.get_position(_shard_key()).position_qty
+    skipped = _event(identity, _CASH_DUST_THEN_MARGIN[2])
+    skipped["id"] = event_id
+    assert service.close_superseded_spot_dust(skipped) is False
+    service.apply_venue_event(skipped)
+    assert service.get_position(_shard_key()).position_qty == dust > 0.0
 
 
 def test_two_steps_are_still_refused() -> None:
