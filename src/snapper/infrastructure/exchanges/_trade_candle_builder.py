@@ -19,8 +19,11 @@ implementation in :mod:`snapper.infrastructure.exchanges.implementations.walutom
 
 import asyncio
 import contextlib
+from abc import ABC
+from abc import abstractmethod
 from collections import Counter
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
@@ -34,6 +37,7 @@ from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 
 _DROP_LOG_INTERVAL_S = 1.0
+_QUEUE_DRAIN_TIMEOUT_S = 0.1
 _drop_counters: dict[str, list[float]] = {}
 
 
@@ -66,6 +70,77 @@ async def stop_candle_producer(task: asyncio.Task[None] | None) -> None:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+class QueuedCandleStream(ABC):
+    """Candle subscription of a client whose own task fills a candle queue.
+
+    Attributes:
+        _candle_venue: Venue name used in the unsupported-interval error.
+        _candle_queue: Bounded queue the producer task fills.
+        _candle_aggregator_task: Running producer, if any.
+        _candle_stream_owner: Token of the newest iterator, which owns the producer.
+    """
+
+    _candle_venue: str
+    _candle_queue: asyncio.Queue[CandleUpdate]
+    _candle_aggregator_task: asyncio.Task[None] | None
+    _candle_stream_owner: object | None = None
+
+    @abstractmethod
+    async def _candle_aggregator(self) -> None:
+        """Route completed candles into :attr:`_candle_queue` until cancelled."""
+
+    async def _subscribe_candles_impl(
+        self,
+        symbols: list[str],
+        timeframe: str,
+    ) -> AsyncIterator[CandleUpdate]:
+        """Implement candle streaming by yielding from :attr:`_candle_queue`.
+
+        Starts the background :meth:`_candle_aggregator` task on first
+        call. Cancels it cleanly on iterator close so a publisher
+        shutdown does not leak the task.
+
+        The newest iterator owns that task. A failed consumer's iterator can be
+        closed long after its replacement started, because the raised error
+        keeps it alive until a garbage collection, so an iterator that no
+        longer owns the task leaves it running.
+
+        Args:
+            symbols: Native symbols (advisory; the builder emits whatever
+                trades it has actually seen).
+            timeframe: Candle interval. Must be ``"1m"``.
+
+        Yields:
+            ``CandleUpdate`` for each completed 1-minute bucket.
+
+        Raises:
+            ValueError: When ``timeframe`` is not ``"1m"``.
+        """
+        if timeframe != "1m":
+            raise ValueError(
+                f"{self._candle_venue} only supports 1m candles (synthesized from trades). "
+                f"Got {timeframe!r}; use get_ohlcv() for other intervals."
+            )
+        owner = object()
+        self._candle_stream_owner = owner
+        if self._candle_aggregator_task is None or self._candle_aggregator_task.done():
+            self._candle_aggregator_task = asyncio.create_task(self._candle_aggregator())
+        try:
+            while True:
+                try:
+                    candle = await asyncio.wait_for(
+                        self._candle_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT_S
+                    )
+                    yield candle
+                except TimeoutError:
+                    await asyncio.sleep(0.01)
+        finally:
+            if self._candle_stream_owner is owner:
+                self._candle_stream_owner = None
+                task, self._candle_aggregator_task = self._candle_aggregator_task, None
+                await stop_candle_producer(task)
 
 
 def enqueue_or_drop_oldest_candle(

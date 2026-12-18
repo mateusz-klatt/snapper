@@ -50,9 +50,9 @@ from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
+from snapper.infrastructure.exchanges._trade_candle_builder import QueuedCandleStream
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_drop_oldest_candle
-from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _ORDER_TYPE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _SIDE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _STATUS_MAP
@@ -792,7 +792,7 @@ _NON_FINITE_POSITION_MSG = "Kraken Futures position field is not finite"
 _UNKNOWN_POSITION_SIDE_MSG = "Kraken Futures position has a missing or unknown side"
 
 
-class KrakenFuturesExchangeClient(ExchangeClientBase):
+class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
     """Kraken Futures exchange client.
 
     Bridges the callback-driven FuturesWSClient to asyncio.Queue-based
@@ -806,7 +806,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
 
     _prepared_private_source_token: PreparedKeyToken | None = None
     _private_frame_sink_factory: _PrivateFrameSinkFactory | None = None
-    _candle_stream_owner: object | None = None
+    _candle_venue = "Kraken Futures"
     supports_websocket_executions: bool = False
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
@@ -3259,56 +3259,6 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
             ValueError: When ``timeframe`` is not ``"1m"``.
         """
         return self._subscribe_candles_impl(symbols, timeframe)
-
-    async def _subscribe_candles_impl(
-        self,
-        symbols: list[str],
-        timeframe: str,
-    ) -> AsyncIterator[CandleUpdate]:
-        """Implement candle streaming by yielding from :attr:`_candle_queue`.
-
-        Starts the background :meth:`_candle_aggregator` task on first
-        call. Cancels it cleanly on iterator close so a publisher
-        shutdown does not leak the task.
-
-        The newest iterator owns that task. A failed consumer's iterator can be
-        closed long after its replacement started, because the raised error
-        keeps it alive until a garbage collection, so an iterator that no
-        longer owns the task leaves it running.
-
-        Args:
-            symbols: Native symbols (advisory; see ``subscribe_candles``).
-            timeframe: Candle interval. Must be ``"1m"``.
-
-        Yields:
-            ``CandleUpdate`` for each completed 1-minute bucket.
-
-        Raises:
-            ValueError: When ``timeframe`` is not ``"1m"``.
-        """
-        if timeframe != "1m":
-            raise ValueError(
-                f"Kraken Futures only supports 1m candles (synthesized from trades). "
-                f"Got {timeframe!r}; use get_ohlcv() for other intervals."
-            )
-        owner = object()
-        self._candle_stream_owner = owner
-        if self._candle_aggregator_task is None or self._candle_aggregator_task.done():
-            self._candle_aggregator_task = asyncio.create_task(self._candle_aggregator())
-        try:
-            while True:
-                try:
-                    candle = await asyncio.wait_for(
-                        self._candle_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT
-                    )
-                    yield candle
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
-        finally:
-            if self._candle_stream_owner is owner:
-                self._candle_stream_owner = None
-                task, self._candle_aggregator_task = self._candle_aggregator_task, None
-                await stop_candle_producer(task)
 
     async def _candle_aggregator(self) -> None:
         """Emit completed 1-minute candles roughly once per second.
