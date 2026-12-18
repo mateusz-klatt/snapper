@@ -1666,8 +1666,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         The launcher builds a new instance after a crash and never stops the old
         one, whose other loops and sockets would stay next to the new ones. The
         normal stop drains the queued rows first. It can wait without end for a
-        writer that has died, and its drain steps swallow a cancellation, so it
-        gets a deadline and is then cancelled step by step.
+        writer that is stuck or has died, and some of its drain steps swallow a
+        cancellation, so it gets a deadline and is then cancelled step by step.
+        Other steps pass the cancellation on and end the stop before it
+        disconnects the exchange client, so that is done here if it is left.
 
         Args:
             process_name: Process name used in log messages.
@@ -1689,6 +1691,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 task.cancel()
             self._release_zmq_resources()
         await asyncio.wait({stopping, *tasks}, timeout=_CRASH_CANCEL_STEP_S)
+        await self._disconnect_failed_client(process_name)
         if stopping.done() and not stopping.cancelled() and (error := stopping.exception()):
             logger.warning(f"{process_name}: Stop after a crash failed: {error!r}")
 
@@ -1705,7 +1708,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 return
 
     async def _disconnect_failed_client(self, process_name: str) -> None:
-        """Disconnect the exchange client of a start that failed, within a deadline."""
+        """Disconnect the exchange client that a failed start or stop left, within a deadline."""
         client = self._exchange_client
         self._exchange_client = None
         if client is None:
@@ -1714,7 +1717,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             async with asyncio.timeout(_FAILED_START_DISCONNECT_TIMEOUT_S):
                 await client.disconnect()
         except Exception as exc:
-            logger.warning(f"{process_name}: Disconnect after a failed start failed: {exc!r}")
+            logger.warning(f"{process_name}: Disconnect after a failure failed: {exc!r}")
 
     async def stop(self) -> None:
         """Stop the publisher service and disconnect from exchange.

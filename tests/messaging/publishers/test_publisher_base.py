@@ -3124,7 +3124,7 @@ async def test_crashed_publisher_does_not_wait_for_a_dead_writer(
 ) -> None:
     """The drain has a deadline, because a dead writer never empties its queue.
 
-    Given: A queued tick and a tick writer that dies.
+    Given: A queued trade and a trade writer that dies.
     When: The crash cleanup waits for the queue past its deadline.
     Then: The abandoned row is logged, all resources are released, and the error is raised.
     """
@@ -3132,17 +3132,49 @@ async def test_crashed_publisher_does_not_wait_for_a_dead_writer(
     monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.05)
 
     async def die() -> None:
-        run.pub._tick_write_queue.put_nowait("tick")
+        run.pub._trade_write_queue.put_nowait({})
         raise RuntimeError("writer died")
 
-    run.pub._tick_writer_loop = die
+    run.pub._trade_writer_loop = die
     sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
     try:
         with pytest.raises(RuntimeError, match="writer died"):
             await asyncio.wait_for(run.pub.start(), 10)
     finally:
         logger.remove(sink_id)
-    assert "abandoned rows: ticks=1 candles=0 trades=0" in caplog.text
+    assert "abandoned rows: ticks=0 candles=0 trades=1" in caplog.text
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pipeline", ["tick", "candle", "trade"])
+async def test_crashed_publisher_does_not_wait_for_a_stuck_writer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, pipeline: str
+) -> None:
+    """A writer that lives but makes no progress doesn't keep the client connected.
+
+    Given: A queued row and a writer that waits without end, as on a blocked database.
+    When: Another loop crashes and the cleanup waits for the queue past its deadline.
+    Then: The abandoned row is logged, all resources are released, and the error is raised.
+    """
+    run = _CrashRun(monkeypatch)
+    monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.05)
+    queue = getattr(run.pub, f"_{pipeline}_write_queue")
+
+    async def crash() -> None:
+        await asyncio.sleep(0)
+        queue.put_nowait({"instrument_public_id": "instrument", "timestamp": datetime.now(UTC)})
+        raise RuntimeError("heartbeat failed")
+
+    run.pub._heartbeat_loop = crash
+    setattr(run.pub, f"_{pipeline}_writer_loop", run._endless_loop)
+    sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(RuntimeError, match="heartbeat failed"):
+            await asyncio.wait_for(run.pub.start(), 10)
+    finally:
+        logger.remove(sink_id)
+    assert f"{pipeline}s=1" in caplog.text
     run.assert_released()
 
 
