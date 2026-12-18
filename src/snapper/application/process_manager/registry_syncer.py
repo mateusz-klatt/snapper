@@ -21,6 +21,7 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.process_manager.config_resolver import parse_process_config
 from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
 )
@@ -60,7 +61,10 @@ def _validate_write(
         candidate = decide(existing)
         if candidate is not None:
             config = cast(JsonObject, json.loads(cast(str, candidate["value"])))
-            await validate_process_config_write(repository, session, name, config)
+            previous = None if existing is None else parse_process_config(existing)
+            await validate_process_config_write(
+                repository, session, name, config, previous=previous
+            )
         return candidate
 
     return validate

@@ -354,6 +354,7 @@ class TestSubmitDecisionRoute:
             ("not_selected_before_fanout", 409),
             ("review_already_resolved_by_peer", 409),
             ("review_id_expired", 410),
+            ("rationale_too_long", 422),
             ("review_state_race", 503),
         ],
     )

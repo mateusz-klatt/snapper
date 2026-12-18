@@ -1366,7 +1366,9 @@ async def resolve_live_wallet_scope(
         Sorted expected venues and non-secret credential classification evidence.
     """
     credentials = await repository.list_active_wallet_credentials(as_of)
-    topology = await resolve_executor_topology(repository, credentials, raw_pin, lambda: as_of)
+    topology = await resolve_executor_topology(
+        repository, credentials, raw_pin, lambda: as_of, strict=True
+    )
     venues_by_wallet = resolve_spot_venues(credentials, topology)
     if wallet_public_id not in venues_by_wallet:
         raise ValueError("wallet has no active credential catalogue entry")

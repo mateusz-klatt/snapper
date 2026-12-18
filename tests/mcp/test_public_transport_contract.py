@@ -1,13 +1,18 @@
 """Public routing contract for the mounted MCP transport."""
 
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
+
 from fastapi.testclient import TestClient
 
 from snapper.server.app import create_app
 
 
 def _build_client() -> TestClient:
-    """Return a parent-app client that exposes redirects as responses."""
-    return TestClient(create_app(), follow_redirects=False)
+    """Return a parent-app client with AI integration on, exposing redirects as responses."""
+    app = create_app()
+    app.state.settings_service = Mock(ai_integration_enabled=AsyncMock(return_value=True))
+    return TestClient(app, follow_redirects=False)
 
 
 class TestPublicTransportContract:

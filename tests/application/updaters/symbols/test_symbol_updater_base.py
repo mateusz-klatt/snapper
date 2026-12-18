@@ -15,6 +15,8 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+import zmq
+import zmq.asyncio
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -167,7 +169,7 @@ class StubContext:
         self.socket_calls.append(socket_type)
         return self.socket_instance
 
-    def term(self) -> None:
+    def destroy(self, linger: int | None = None) -> None:
         """Mark context as terminated."""
         self.terminated = True
 
@@ -496,6 +498,32 @@ async def test_broadcast_cache_invalidation_stamped_envelope(
     assert data["sequence_id"] >= 1
     stamped = SymbolAliasUpdateData.model_validate_json(raw)
     assert isinstance(stamped, SymbolAliasUpdateData)
+
+
+def test_cleanup_closes_a_socket_whose_setup_failed(
+    updater_factory: Callable[[int, bool], DummySymbolUpdater],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cleanup does not wait for a socket that was never wrapped.
+
+    Given: A ZMQ setup that fails right after its socket was created.
+    When: The updater cleans up.
+    Then: The socket and its context are closed.
+    """
+    updater = updater_factory(1, False)
+    sockets: list[zmq.asyncio.Socket] = []
+
+    def refuse(socket: zmq.asyncio.Socket, *, sndhwm: int) -> None:
+        sockets.append(socket)
+        raise zmq.ZMQError(zmq.EINVAL)
+
+    monkeypatch.setattr("snapper.application.updaters.symbols.base.apply_hwm", refuse)
+    with pytest.raises(zmq.ZMQError):
+        updater.setup_zmq_public()
+    context = updater.context
+    assert context is not None
+    updater.cleanup_zmq_public()
+    assert (sockets[0].closed, context.closed, updater.context) == (True, True, None)
 
 
 @pytest.mark.asyncio

@@ -192,6 +192,43 @@ class TestParseEnvFile:
         env.write_text("DB_URL=sqlite\n")
         assert parse_env_file(str(env)) == ["DB_URL"]
 
+    @pytest.mark.parametrize(
+        ("quote", "body"),
+        [
+            ('"', 'synthetic-line-1\\nescaped \\"quote\\"\nINNER_ASSIGNMENT=secret-44102\nline-3'),
+            ("'", "synthetic-line-1\nINNER_SINGLE=secret-55209\n  PADDED_KEY = secret-66301\nend"),
+        ],
+        ids=["double_quoted", "single_quoted"],
+    )
+    def test_ignores_equals_inside_quoted_multiline_values(
+        self, tmp_path: Path, quote: str, body: str
+    ) -> None:
+        """Keep continuation lines of quoted multiline values out of parsed key names.
+
+        Given: A .env file with a normal assignment, a quoted multiline value whose
+            continuation lines contain ``=``, and a trailing export assignment,
+        When: parse_env_file scans the file,
+        Then: Only the real assignment names are returned and no continuation fragment
+            is mistaken for a key.
+        """
+        env = tmp_path / ".env"
+        env.write_text(
+            f"# comment\n\nMASTER_PASSWORD={quote}{body}{quote}\nexport SERVER_PORT=8000\n",
+            encoding="utf-8",
+        )
+        assert parse_env_file(env) == ["MASTER_PASSWORD", "SERVER_PORT"]
+
+    def test_keeps_empty_value_assignments(self, tmp_path: Path) -> None:
+        """Preserve valid assignments whose value is empty after ``=``.
+
+        Given: A .env file containing an empty assignment alongside a regular one,
+        When: parse_env_file scans the file,
+        Then: Both assignment names are returned in declaration order.
+        """
+        env = tmp_path / ".env"
+        env.write_text("MASTER_PASSWORD=\nDB_URL=sqlite\n", encoding="utf-8")
+        assert parse_env_file(env) == ["MASTER_PASSWORD", "DB_URL"]
+
 
 class TestValidateEnvKeys:
     """Allowlist enforcement with :mod:`difflib` suggestions."""
@@ -260,6 +297,81 @@ class TestValidateEnvFile:
         with pytest.raises(UnknownEnvKeyError) as exc_info:
             validate_env_file(env)
         assert exc_info.value.suggestions.get("MASTER_PASWORD") == "MASTER_PASSWORD"
+        assert exc_info.value.locations == {"MASTER_PASWORD": (1,)}
+        assert "MASTER_PASWORD (line 1)" in str(exc_info.value)
+
+    def test_accepts_quoted_multiline_values_with_equals_in_standalone_audit(
+        self, tmp_path: Path
+    ) -> None:
+        """Accept supported quoted multiline values containing ``=`` in standalone audits.
+
+        Given: A .env file containing double-quoted and single-quoted multiline values
+            whose continuation lines include ``=`` alongside normal assignments,
+        When: validate_env_file audits the file directly,
+        Then: Validation succeeds without raising UnknownEnvKeyError.
+        """
+        env = tmp_path / ".env"
+        env.write_text(
+            'MASTER_PASSWORD="synthetic-first\n'
+            "INNER_DOUBLE=synthetic-secret-71001\n"
+            'synthetic-last"\n'
+            "STRATEGY_EXTRA_PACKAGES='pkg_a\n"
+            "INNER_SINGLE=synthetic-secret-71002\n"
+            "pkg_b'\n"
+            "SERVER_PORT=8000\n",
+            encoding="utf-8",
+        )
+        validate_env_file(env)
+
+    def test_reports_unknown_keys_with_exact_locations_without_leaking_values(
+        self, tmp_path: Path
+    ) -> None:
+        """Report genuine unknown assignments by name and line only after multiline values.
+
+        Given: A .env file containing a leading comment, blank line, quoted multiline
+            supported secret with ``=`` on continuation lines, and genuine unknown keys
+            (including one repeated key and one multiline unknown assignment),
+        When: validate_env_file audits the file,
+        Then: UnknownEnvKeyError names only the genuine unknown keys and their exact
+            1-based line numbers without leaking any value or continuation fragment.
+        """
+        env = tmp_path / ".env"
+        env.write_text(
+            "# leading comment\n"
+            "\n"
+            'MASTER_PASSWORD="synthetic-pass-head-88101\n'
+            "CONTINUATION_FRAG=synthetic-pass-body-88102\n"
+            'synthetic-pass-tail-88103"\n'
+            "UNKNOWN_SINGLE_KEY=synthetic-unknown-val-88104\n"
+            'UNKNOWN_REPEAT_KEY="synthetic-repeat-1-88105\n'
+            'INNER_UNKNOWN=synthetic-repeat-2-88106"\n'
+            "SERVER_PORT=8000\n"
+            "UNKNOWN_REPEAT_KEY=synthetic-repeat-3-88107\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(UnknownEnvKeyError) as exc_info:
+            validate_env_file(env)
+        err = exc_info.value
+        assert err.unknown_keys == ["UNKNOWN_SINGLE_KEY", "UNKNOWN_REPEAT_KEY"]
+        assert err.locations == {
+            "UNKNOWN_SINGLE_KEY": (6,),
+            "UNKNOWN_REPEAT_KEY": (7, 10),
+        }
+        rendered = str(err)
+        assert "UNKNOWN_SINGLE_KEY (line 6)" in rendered
+        assert "UNKNOWN_REPEAT_KEY (lines 7, 10)" in rendered
+        for leaked in (
+            "CONTINUATION_FRAG",
+            "INNER_UNKNOWN",
+            "88101",
+            "88102",
+            "88103",
+            "88104",
+            "88105",
+            "88106",
+            "88107",
+        ):
+            assert leaked not in rendered
 
 
 class TestRealEnvExample:
@@ -324,3 +436,51 @@ class TestBootstrapTriggersValidation:
         monkeypatch.chdir(tmp_path)
         loader = BootstrapSettingsLoader()
         assert isinstance(loader, BootstrapSettingsLoader)
+
+    def test_loader_accepts_quoted_multiline_value_and_redacts_unknown_after_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Exercise BootstrapSettingsLoader with multiline quoted values and genuine unknowns.
+
+        Given: A .env file containing a quoted multiline MASTER_PASSWORD with ``=`` on
+            a continuation line, first clean and then followed by a genuine unknown key,
+        When: BootstrapSettingsLoader loads each file,
+        Then: The clean multiline file loads the full multiline value, and the file with
+            a genuine unknown key fails naming only the unknown key and its line number
+            without exposing any secret or continuation fragment.
+        """
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MASTER_PASSWORD", raising=False)
+        monkeypatch.delenv("SERVER_PORT", raising=False)
+        env = tmp_path / ".env"
+        clean_content = (
+            'MASTER_PASSWORD="synthetic-boot-head-99201\n'
+            "CONTINUATION_BOOT=synthetic-boot-body-99202\n"
+            'synthetic-boot-tail-99203"\n'
+            "SERVER_PORT=8123\n"
+        )
+        env.write_text(clean_content, encoding="utf-8")
+        loader = BootstrapSettingsLoader()
+        assert loader.master_password == (
+            "synthetic-boot-head-99201\n"
+            "CONTINUATION_BOOT=synthetic-boot-body-99202\n"
+            "synthetic-boot-tail-99203"
+        )
+        assert loader.server_port == 8123
+
+        env.write_text(
+            clean_content + "GENUINE_UNKNOWN_724=synthetic-unknown-secret-99204\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            BootstrapSettingsLoader()
+        error_msg = exc_info.value.errors()[0]["msg"]
+        assert "GENUINE_UNKNOWN_724 (line 5)" in error_msg
+        for leaked in (
+            "CONTINUATION_BOOT",
+            "99201",
+            "99202",
+            "99203",
+            "99204",
+        ):
+            assert leaked not in error_msg
