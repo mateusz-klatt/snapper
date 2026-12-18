@@ -805,6 +805,7 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
 
     _prepared_private_source_token: PreparedKeyToken | None = None
     _private_frame_sink_factory: _PrivateFrameSinkFactory | None = None
+    _candle_stream_owner: object | None = None
     supports_websocket_executions: bool = False
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
@@ -3269,6 +3270,11 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         call. Cancels it cleanly on iterator close so a publisher
         shutdown does not leak the task.
 
+        The newest iterator owns that task. A failed consumer's iterator can be
+        closed long after its replacement started, because the raised error
+        keeps it alive until a garbage collection, so an iterator that no
+        longer owns the task leaves it running.
+
         Args:
             symbols: Native symbols (advisory; see ``subscribe_candles``).
             timeframe: Candle interval. Must be ``"1m"``.
@@ -3284,6 +3290,8 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
                 f"Kraken Futures only supports 1m candles (synthesized from trades). "
                 f"Got {timeframe!r}; use get_ohlcv() for other intervals."
             )
+        owner = object()
+        self._candle_stream_owner = owner
         if self._candle_aggregator_task is None or self._candle_aggregator_task.done():
             self._candle_aggregator_task = asyncio.create_task(self._candle_aggregator())
         try:
@@ -3296,11 +3304,14 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
                 except TimeoutError:
                     await asyncio.sleep(0.01)
         finally:
-            task = self._candle_aggregator_task
-            if task and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            if self._candle_stream_owner is owner:
+                self._candle_stream_owner = None
+                task = self._candle_aggregator_task
+                self._candle_aggregator_task = None
+                if task and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
     async def _candle_aggregator(self) -> None:
         """Emit completed 1-minute candles roughly once per second.

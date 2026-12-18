@@ -936,6 +936,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         sandbox: Whether to use sandbox/demo environment.
     """
 
+    _trade_candle_stream_owner: object | None = None
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     """Observe unambiguous Kraken margin positions and fail closed otherwise."""
@@ -3562,7 +3563,20 @@ class KrakenExchangeClient(ExchangeClientBase):
             refused. A reset detected while this iterator waits for an item is
             yielded before that item, which already belongs to the new
             generation because the reset emptied the queue.
+
+        The newest iterator owns the shared flag and producer. A failed
+        consumer's iterator can be closed long after its replacement started,
+        because the raised error keeps it alive until a garbage collection, so
+        an iterator that no longer owns them leaves them alone. An owner that
+        closes stops trade folding, and the next iterator starts a new
+        generation, because the minutes in between lack trades.
         """
+        owner = object()
+        self._trade_candle_stream_owner = owner
+        if not self._trade_built_candles_enabled and (
+            self._trade_built_candle_builder.update_count > 0
+        ):
+            self._reset_trade_candle_epoch_for_feed_break()
         self._trade_built_candles_enabled = True
         if (
             self._trade_built_candle_aggregator_task is None
@@ -3587,12 +3601,15 @@ class KrakenExchangeClient(ExchangeClientBase):
                     yield pending
                 yield item
         finally:
-            self._trade_built_candles_enabled = False
-            task = self._trade_built_candle_aggregator_task
-            if task and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            if self._trade_candle_stream_owner is owner:
+                self._trade_candle_stream_owner = None
+                self._trade_built_candles_enabled = False
+                task = self._trade_built_candle_aggregator_task
+                self._trade_built_candle_aggregator_task = None
+                if task and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
     async def _trade_built_candle_aggregator(self) -> None:
         """Emit completed trade-built 1m candles roughly once per second.
