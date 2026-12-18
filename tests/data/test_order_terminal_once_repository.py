@@ -170,7 +170,7 @@ async def test_terminal_quantity_preserves_known_exchange_order_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key"])
+@pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key", "instrument"])
 async def test_terminal_quantity_warns_for_conflicting_reports(
     repository: SQLAlchemyRepository, conflict: str
 ) -> None:
@@ -187,6 +187,8 @@ async def test_terminal_quantity_warns_for_conflicting_reports(
     foreign["exchange_order_id"] = "other" if conflict == "exchange_order_id" else ""
     if conflict == "shard_key":
         foreign["shard_key"] = "other"
+    if conflict == "instrument":
+        foreign["instrument"] = "ETH-USD"
     with patch("snapper.data.repository.logger.warning") as warning:
         foreign["cum_fill_size"] = 0.1
         assert not await repository.insert_order_terminal_once(foreign)
@@ -198,6 +200,56 @@ async def test_terminal_quantity_warns_for_conflicting_reports(
     assert conflict in warning.call_args.args
     events = await repository.get_order_lifecycle_events(["cid-1"])
     assert [row["cum_fill_size"] for row in events] == [0.25]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", [-0.1, float("inf"), float("nan")])
+async def test_terminal_quantity_refuses_an_impossible_amount(
+    repository: SQLAlchemyRepository, amount: float
+) -> None:
+    """Keep an amount no order can have out of the evidence.
+
+    Given: A terminal with a cumulative fill,
+    When: A later report carries a negative or non-finite cumulative,
+    Then: It is not stored and the refusal emits one warning.
+    """
+    first = _event()
+    first["cum_fill_size"] = 0.25
+    assert await repository.insert_order_terminal_once(first)
+    later = _event(sequence_id=2)
+    later["cum_fill_size"] = amount
+    with patch("snapper.data.repository.logger.warning") as warning:
+        assert not await repository.insert_order_terminal_once(later)
+    warning.assert_called_once()
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [row["cum_fill_size"] for row in events] == [0.25]
+
+
+@pytest.mark.asyncio
+async def test_paper_terminal_quantity_is_stored_without_touching_guards(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Order guards belong to live orders only.
+
+    Given: A paper order with a recorded terminal,
+    When: A later report raises its cumulative fill,
+    Then: The quantity is stored and no guard is looked up or reopened.
+    """
+    first = _event()
+    first["mode"] = "paper"
+    first["cum_fill_size"] = 0.25
+    later = _event(sequence_id=2)
+    later["mode"] = "paper"
+    later["cum_fill_size"] = 0.5
+    with patch("snapper.data.repository.reopen_released_guard", AsyncMock()) as reopen:
+        assert await repository.insert_order_terminal_once(first)
+        assert not await repository.insert_order_terminal_once(later)
+    reopen.assert_not_called()
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [(row["event_type"], row["cum_fill_size"]) for row in events] == [
+        ("order_terminal", 0.25),
+        ("order_terminal_quantity", 0.5),
+    ]
 
 
 @pytest.mark.asyncio

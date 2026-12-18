@@ -847,6 +847,36 @@ async def test_status_only_execution_completes_intent_without_booking(
     assert not guard.has_unbookable_fill(live.resolution_scope)
 
 
+async def test_cancel_settles_a_guard_the_mirror_had_not_seen(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A cancel reads the durable guards before it offers its order to proof.
+
+    Given: an open guard in the database that this process does not track yet, and a
+        recorded terminal that proves nothing was filled.
+    When: the order's cancel confirmation arrives.
+    Then: the guard is found and released at once, without waiting for the sweep.
+    """
+    coord = coordinator(monkeypatch, repository)
+    await OrderResolutionStore(repository).open_guard(guard_row())
+    await add_event(repository, "order_terminal", status="canceled", cum_fill_size=0.0)
+    assert not guard_of(coord).is_unresolved("cid-1")
+    event = OrderEventData(
+        public_id=SESSION,
+        timestamp=NOW,
+        session_id=SESSION,
+        sequence_id=1,
+        event="cancelled",
+        client_order_id="cid-1",
+        exchange_order_id="ex-1",
+        instrument="BTC-USD",
+        exchange="kraken",
+        wallet_public_id=WALLET,
+    )
+    await coord._handle_order_event("orders.events.kraken.BTC-USD.cancelled", event)
+    assert await OrderResolutionStore(repository).list_open() == []
+
+
 async def test_zero_delta_cannot_reopen_or_retire_another_order(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
