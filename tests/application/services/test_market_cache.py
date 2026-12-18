@@ -31,6 +31,7 @@ from snapper.application.services.market_cache import CandleSnap
 from snapper.application.services.market_cache import MarketCacheService
 from snapper.application.services.market_cache import PairStats
 from snapper.application.services.market_cache import _format_stale_age
+from snapper.application.services.market_cache import _merge_gap_fill
 from snapper.application.services.market_cache import _snap_from_candle_data
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository_types import CandleRow
@@ -1022,9 +1023,11 @@ class TestLifecycle:
         await service.start("inproc://market-cache-test")
         try:
             assert service._ingest_task is not None
+            assert service._heal_task is not None
             assert service._subscriber is not None
         finally:
             await service.stop()
+        assert service._heal_task is None
 
     @pytest.mark.asyncio
     async def test_pair_stats_round_trip_through_accessors(self) -> None:
@@ -1309,3 +1312,489 @@ class TestElapsedCurrentIsReadable:
         )
 
         assert [snap.close for snap in result] == [4.0]
+
+
+_RECENT_BASE = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(hours=1)
+
+
+def _minute(minute: int) -> datetime:
+    """Return a recent UTC base minute plus ``minute`` minutes."""
+    return _RECENT_BASE + timedelta(minutes=minute)
+
+
+def _ms(minute: int) -> int:
+    """Return :func:`_minute` as an integer millisecond epoch."""
+    return int(_minute(minute).timestamp() * 1000)
+
+
+def _desc_rows(minutes: Sequence[int], *, complete: bool = True) -> list[CandleRow]:
+    """Build database rows for ``minutes`` in descending ``open_at`` order."""
+    rows = [_row(open_at=_minute(minute)) for minute in sorted(minutes, reverse=True)]
+    for row in rows:
+        row["complete"] = complete
+    return rows
+
+
+_BTC = (ExchangeEnum.KRAKEN, "BTC-EUR")
+_ETH = (ExchangeEnum.KRAKEN, "ETH-EUR")
+_SOL = (ExchangeEnum.KRAKEN, "SOL-EUR")
+
+
+async def _restarted(
+    database: dict[str, list[CandleRow]],
+    live_minute: int | None,
+    *,
+    pairs: Sequence[tuple[ExchangeEnum, str]] = (_BTC, _ETH),
+) -> tuple[MarketCacheService, MagicMock]:
+    """Prewarm ``pairs`` from ``database`` and optionally open a live minute on BTC-EUR.
+
+    Args:
+        database: Rows per native symbol, mutated later to model catch-up.
+        live_minute: Minute of the first live BTC-EUR frame, or ``None``.
+        pairs: Persisted ``(exchange, symbol)`` pairs to prewarm.
+
+    Returns:
+        The service after prewarm and its repository mock.
+    """
+    service, repo, _ = _build_service(
+        persist_pairs=list(pairs),
+        candles_by_instrument=database,
+    )
+    await service._prewarm()
+    if live_minute is not None:
+        await service.record_candle_for_test(
+            _candle(instrument="BTC-EUR", open_at=_minute(live_minute))
+        )
+    repo.get_latest_candles_for_instruments.reset_mock()
+    return service, repo
+
+
+def _held(service: MarketCacheService, key: tuple[ExchangeEnum, str] = _BTC) -> list[int]:
+    """Return a deque's open times as minutes after :data:`_RECENT_BASE`."""
+    base = _ms(0)
+    return [(snap.open_at_ms - base) // 60_000 for snap in service._candles[key]]
+
+
+class TestRestartHoleHeal:
+    """Issue #709: the restart hole is read back from the database after prewarm."""
+
+    @pytest.mark.asyncio
+    async def test_catch_up_minutes_fill_the_hole_before_the_first_live_minute(self) -> None:
+        """Fill the hole between the prewarm tail and the first live minute.
+
+        Given prewarm stopped at minute 0 and the first live frame is minute 8,
+        when catch-up has since written minutes 1..7, then one pass adds them.
+        """
+        database = {"BTC-EUR": _desc_rows([-2, -1, 0]), "ETH-EUR": _desc_rows([-1, 0])}
+        service, repo = await _restarted(database, live_minute=8)
+        database["BTC-EUR"] = _desc_rows(range(-2, 8))
+
+        await service._heal_restart_hole()
+
+        assert _held(service) == list(range(-2, 8))
+        call = repo.get_latest_candles_for_instruments.await_args
+        assert call is not None
+        assert call.args[0] == ["pid-BTC-EUR"]
+        assert call.args[3] == 100
+        assert call.args[4] == _minute(0)
+
+    @pytest.mark.asyncio
+    async def test_dormant_instrument_tail_clamps_floor_to_prewarm_lookback(self) -> None:
+        """Clamp old prewarm tails to the lookback floor for partition pruning.
+
+        Given a long-dormant instrument whose prewarm tail is 30 days old and
+        a live bar that opens a restart hole, when the pass runs, then the
+        batch reader floor is clamped to ``as_of - _PREWARM_LOOKBACK``.
+        """
+        dormant_ts = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(days=30)
+        database = {"BTC-EUR": [_row(open_at=dormant_ts)], "ETH-EUR": []}
+        service, repo = await _restarted(database, live_minute=5)
+        before = datetime.now(UTC)
+
+        await service._heal_restart_hole()
+
+        after = datetime.now(UTC)
+        call = repo.get_latest_candles_for_instruments.await_args
+        assert call is not None
+        floor = call.args[4]
+        assert before - timedelta(days=2) <= floor <= after - timedelta(days=2)
+
+    @pytest.mark.asyncio
+    async def test_a_provisional_row_is_not_taken(self) -> None:
+        """Leave a provisional minute out so its final value can still arrive.
+
+        Given catch-up has written minute 1 as not yet complete, when the pass
+        runs, then the gap stays.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=2)
+        database["BTC-EUR"] = _desc_rows([1], complete=False) + _desc_rows([0])
+
+        await service._heal_restart_hole()
+
+        assert _held(service) == [0]
+
+    @pytest.mark.asyncio
+    async def test_gaps_inside_the_prewarm_range_cause_no_read(self) -> None:
+        """Skip no-trade gaps that prewarm already read from the database.
+
+        Given a sparse instrument with gaps only up to its prewarm tail, when
+        the pass runs, then the database is not read at all.
+        """
+        database = {"BTC-EUR": _desc_rows([0, 5, 9]), "ETH-EUR": _desc_rows([0, 3])}
+        service, repo = await _restarted(database, live_minute=10)
+
+        await service._heal_restart_hole()
+
+        repo.get_latest_candles_for_instruments.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_batches_follow_the_prewarm_slice(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Read the affected instruments in prewarm-sized batches.
+
+        Given two instruments with a restart hole and a batch size of one,
+        when the pass runs, then it issues one bounded read per batch.
+        """
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache._PREWARM_INSTRUMENT_SLICE", 1
+        )
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": _desc_rows([0])}
+        service, repo = await _restarted(database, live_minute=3)
+        await service.record_candle_for_test(_candle(instrument="ETH-EUR", open_at=_minute(4)))
+        database["BTC-EUR"] = _desc_rows([0, 1, 2])
+        database["ETH-EUR"] = _desc_rows([0, 1, 2, 3])
+
+        await service._heal_restart_hole()
+
+        assert repo.get_latest_candles_for_instruments.await_count == 2
+        assert _held(service) == [0, 1, 2]
+        assert _held(service, _ETH) == [0, 1, 2, 3]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_read_is_logged_and_adds_nothing(self) -> None:
+        """Keep the cache as it is when the batch read raises.
+
+        Given a restart hole, when the batch read fails, then the deque is
+        unchanged and the pass does not raise.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, repo = await _restarted(database, live_minute=3)
+        repo.get_latest_candles_for_instruments.side_effect = RuntimeError("database down")
+
+        await service._heal_restart_hole()
+
+        assert _held(service) == [0]
+
+    @pytest.mark.asyncio
+    async def test_a_timed_out_slice_is_bounded_and_later_pass_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Abort a stalled database read at the slice timeout without wedging later passes.
+
+        Given a repository read that stalls indefinitely on the first pass and
+        recovers on the second, when both passes run, then the first returns
+        within the slice timeout and the second fills the gap.
+        """
+        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_SLICE_TIMEOUT_S", 0.02)
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, repo = await _restarted(database, live_minute=3)
+        database["BTC-EUR"] = _desc_rows([0, 1, 2])
+        calls = 0
+
+        async def _stall_once(ids: Sequence[str], *_args: object) -> dict[str, list[CandleRow]]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await asyncio.Event().wait()
+            return {"pid-BTC-EUR": database["BTC-EUR"]} if "pid-BTC-EUR" in ids else {}
+
+        repo.get_latest_candles_for_instruments = AsyncMock(side_effect=_stall_once)
+
+        await service._heal_restart_hole()
+        assert _held(service) == [0]
+
+        await service._heal_restart_hole()
+        assert _held(service) == [0, 1, 2]
+
+    @pytest.mark.asyncio
+    async def test_timed_out_slice_rotates_so_later_instruments_are_not_starved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rotate timed-out slices behind unvisited instruments on the next pass.
+
+        Given the first instrument visited always stalls past the pass deadline
+        and the second instrument is healthy behind it, when two passes run,
+        then pass 2 starts with the second instrument and fills its gap instead
+        of starving behind the stalled one.
+        """
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache._PREWARM_INSTRUMENT_SLICE", 1
+        )
+        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_SLICE_TIMEOUT_S", 0.02)
+        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_PASS_DEADLINE_S", 0.02)
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": _desc_rows([0])}
+        service, repo = await _restarted(database, live_minute=3)
+        await service.record_candle_for_test(_candle(instrument="ETH-EUR", open_at=_minute(4)))
+        database["BTC-EUR"] = _desc_rows([0, 1, 2])
+        database["ETH-EUR"] = _desc_rows([0, 1, 2, 3])
+        seen: list[list[str]] = []
+        stalled_id: str | None = None
+
+        async def _first_hangs(ids: Sequence[str], *_args: object) -> dict[str, list[CandleRow]]:
+            nonlocal stalled_id
+            seen.append(list(ids))
+            if stalled_id is None:
+                stalled_id = ids[0]
+            if stalled_id in ids:
+                await asyncio.Event().wait()
+            symbol = ids[0].removeprefix("pid-")
+            return {ids[0]: database[symbol]}
+
+        repo.get_latest_candles_for_instruments = AsyncMock(side_effect=_first_hangs)
+
+        await service._heal_restart_hole()
+        assert stalled_id is not None
+        assert seen == [[stalled_id]]
+        healthy_key = _ETH if stalled_id == "pid-BTC-EUR" else _BTC
+        healthy_id = "pid-ETH-EUR" if healthy_key == _ETH else "pid-BTC-EUR"
+        expected_minutes = [0, 1, 2, 3] if healthy_key == _ETH else [0, 1, 2]
+        assert _held(service, healthy_key) == [0]
+
+        await service._heal_restart_hole()
+        assert seen[1] == [healthy_id]
+        assert _held(service, healthy_key) == expected_minutes
+
+    @pytest.mark.asyncio
+    async def test_slice_cap_bounds_pass_and_rotates_deferred_instruments_first(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bound statements per pass and visit deferred targets first on the next pass.
+
+        Given three instruments with restart holes and a pass cap of two slices
+        of one instrument each, when two passes run, then pass 1 issues two
+        reads and pass 2 visits the deferred third instrument first.
+        """
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache._PREWARM_INSTRUMENT_SLICE", 1
+        )
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache._HEAL_MAX_SLICES_PER_PASS", 2
+        )
+        database = {
+            "BTC-EUR": _desc_rows([0]),
+            "ETH-EUR": _desc_rows([0]),
+            "SOL-EUR": _desc_rows([0]),
+        }
+        service, repo = await _restarted(database, live_minute=3, pairs=(_BTC, _ETH, _SOL))
+        await service.record_candle_for_test(_candle(instrument="ETH-EUR", open_at=_minute(3)))
+        await service.record_candle_for_test(_candle(instrument="SOL-EUR", open_at=_minute(3)))
+        seen: list[list[str]] = []
+
+        async def _empty_capture(ids: Sequence[str], *_args: object) -> dict[str, list[CandleRow]]:
+            seen.append(list(ids))
+            return {}
+
+        repo.get_latest_candles_for_instruments = AsyncMock(side_effect=_empty_capture)
+
+        await service._heal_restart_hole()
+        assert len(seen) == 2
+        deferred = ({"pid-BTC-EUR", "pid-ETH-EUR", "pid-SOL-EUR"} - {s[0] for s in seen}).pop()
+
+        await service._heal_restart_hole()
+        assert seen[2] == [deferred]
+
+    @pytest.mark.asyncio
+    async def test_live_bars_win_and_the_in_flight_minute_is_left_alone(self) -> None:
+        """Add only missing minutes older than the in-flight bar.
+
+        Given database rows overlapping held bars and the in-flight minute,
+        when merged, then the held bar keeps its live value.
+        """
+        service, _, _ = _build_service()
+        service._candles[_BTC] = deque([_snap_at(_ms(0), close=7.0)], maxlen=100)
+        service._current[_BTC] = _snap_at(_ms(3), close=2.0)
+
+        added = await service._apply_heal_rows(_BTC, _desc_rows([0, 1, 2, 3]))
+
+        assert added == 2
+        assert _held(service) == [0, 1, 2]
+        assert service._candles[_BTC][0].close == 7.0
+
+    @pytest.mark.asyncio
+    async def test_rows_for_a_pruned_or_unknown_instrument_are_ignored(self) -> None:
+        """Do nothing for an instrument that is gone or got no rows.
+
+        Given an instrument no longer cached, or an empty row list, when rows
+        are applied, then nothing is recreated or counted.
+        """
+        service, _, _ = _build_service()
+
+        assert await service._apply_heal_rows(_BTC, _desc_rows([1])) == 0
+        assert await service._apply_heal_rows(_BTC, []) == 0
+        assert _BTC not in service._candles
+
+    @pytest.mark.asyncio
+    async def test_targets_skip_instruments_without_a_tail_or_deque(self) -> None:
+        """List only prewarmed instruments that still have a deque.
+
+        Given one instrument that prewarmed empty and one whose deque was
+        dropped, when targets are listed, then neither is read.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, repo = await _restarted(database, live_minute=3)
+        service._candles.pop(_BTC)
+
+        await service._heal_restart_hole()
+
+        repo.get_latest_candles_for_instruments.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_heal_loop_runs_each_scheduled_pass_once_and_exits(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Run each scheduled pass once in order and stop once exhausted.
+
+        Given four due timestamps scheduled by prewarm, when the heal loop
+        runs, then it invokes the heal pass four times and exits cleanly.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=None)
+        assert len(service._heal_due) == 4
+        service._running = True
+        heal = AsyncMock()
+        monkeypatch.setattr(service, "_heal_restart_hole", heal)
+
+        async def _instant_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache.asyncio.sleep", _instant_sleep
+        )
+
+        await service._heal_loop()
+
+        assert heal.await_count == 4
+        assert service._heal_due == []
+
+    @pytest.mark.asyncio
+    async def test_heal_loop_stops_when_service_stops_during_sleep(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Exit without running a pass if the service stops while sleeping.
+
+        Given a scheduled heal pass, when the service flips ``_running`` to
+        False during sleep, then the loop exits without touching the database.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=None)
+        service._running = True
+        heal = AsyncMock()
+        monkeypatch.setattr(service, "_heal_restart_hole", heal)
+
+        async def _stop_during_sleep(_seconds: float) -> None:
+            service._running = False
+
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache.asyncio.sleep", _stop_during_sleep
+        )
+
+        await service._heal_loop()
+
+        heal.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_heal_loop_propagates_cancellation(self) -> None:
+        """Propagate task cancellation cleanly from the heal loop.
+
+        Given a running heal loop awaiting its next due pass, when cancelled,
+        then ``CancelledError`` propagates out of the task.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=None)
+        service._running = True
+
+        task = asyncio.create_task(service._heal_loop())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    @pytest.mark.asyncio
+    async def test_stalled_heal_read_does_not_block_stale_key_eviction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep periodic stale-key eviction running while a heal DB read is suspended.
+
+        Given a restart-heal repository call suspended on a stalled database
+        pool and an idle instrument past the staleness cutoff, when both the
+        heal loop and prune loop run concurrently, then the prune loop evicts
+        the stale instrument while the heal call is still blocked.
+        """
+        monkeypatch.setattr(
+            "snapper.application.services.market_cache._PRUNE_LOOP_INTERVAL_S", 0.01
+        )
+        monkeypatch.setattr("snapper.application.services.market_cache._HEAL_SLICE_TIMEOUT_S", 5.0)
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": _desc_rows([0])}
+        service, repo = await _restarted(database, live_minute=3)
+        service.force_stale_for_test(_ETH, age_s=service.staleness_window_seconds() + 60)
+        service._heal_due = [0.0]
+        service._running = True
+
+        read_started = asyncio.Event()
+        release_read = asyncio.Event()
+
+        async def _suspended_read(
+            *_args: object,
+        ) -> dict[str, list[CandleRow]]:
+            read_started.set()
+            await release_read.wait()
+            return {}
+
+        repo.get_latest_candles_for_instruments = AsyncMock(side_effect=_suspended_read)
+        heal_task = asyncio.create_task(service._heal_loop())
+        prune_task = asyncio.create_task(service._prune_loop())
+        service._prune_task = prune_task
+        service._heal_task = heal_task
+        try:
+            await asyncio.wait_for(read_started.wait(), timeout=1.0)
+            eviction_deadline = asyncio.get_event_loop().time() + 1.0
+            while _ETH in service._candles and asyncio.get_event_loop().time() < eviction_deadline:
+                await asyncio.sleep(0.01)
+
+            assert _ETH not in service._candles
+            assert _BTC in service._candles
+            assert not release_read.is_set()
+            assert not heal_task.done()
+        finally:
+            release_read.set()
+            await service.stop()
+
+    @pytest.mark.asyncio
+    async def test_prune_forgets_the_prewarm_tail_and_heal_attempts(self) -> None:
+        """Drop prewarm tail and heal attempt counters with the pruned instrument.
+
+        Given a prewarmed instrument gone stale with recorded heal attempts,
+        when prune runs, then both its tail and attempt counter are forgotten.
+        """
+        database = {"BTC-EUR": _desc_rows([0]), "ETH-EUR": []}
+        service, _ = await _restarted(database, live_minute=None)
+        service._heal_attempts[_BTC] = 2
+        service.force_stale_for_test(_BTC, age_s=service.staleness_window_seconds() + 60)
+
+        await service._prune_once()
+
+        assert _BTC not in service._prewarm_tail_ms
+        assert _BTC not in service._heal_attempts
+
+    def test_merge_into_an_empty_deque_takes_every_bar(self) -> None:
+        """Take every database bar when the deque is empty.
+
+        Given an empty deque and no in-flight bar, when merged, then the bars
+        come out in chronological order.
+        """
+        merged, added = _merge_gap_fill(
+            [], [_snap_at(_ms(1), close=1.0), _snap_at(_ms(0), close=1.0)], None
+        )
+
+        assert added == 2
+        assert [snap.open_at_ms for snap in merged] == [_ms(0), _ms(1)]

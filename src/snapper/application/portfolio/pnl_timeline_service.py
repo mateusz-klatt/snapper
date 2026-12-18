@@ -92,6 +92,7 @@ from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.fx_conversion_shadow import FxShadowEvaluation
 from snapper.application.portfolio.fx_conversion_shadow import PointwiseFxShadowRequirement
@@ -233,7 +234,7 @@ _timed_build_pnl_timeline = pnl_read_core(build_pnl_timeline)
 PNL_TIMELINE_MARK_SOURCE = "finalized_1m_candle_close"
 """Provenance label for the mark plane the timeline values against."""
 
-PNL_TIMELINE_CALC_VERSION = "5A.19"
+PNL_TIMELINE_CALC_VERSION = "5A.20"
 """Reconstruction algorithm version stamped on every series response.
 
 Bumped whenever the pool replay, decomposition, mark resolution, or public point
@@ -258,6 +259,11 @@ absorber ULP deviations and chosen absorber identities additively.
 ``5A.19`` clamps unleveraged spot SELL fills so sales of unrecorded pre-existing
 spot holdings cannot open a phantom short position or fabricate unrealized P&L
 while preserving leveraged spot margin shorts and derivative shorts.
+
+``5A.20`` lets a Kraken Spot fill with the other proven financing start from flat
+when the open pool holds no more than one venue step. ``5A.19`` withheld every
+later point of such a wallet, so points it published keep their exact bits. The
+bump discards checkpoints that may have latched the withheld instrument.
 """
 
 PNL_ANCHOR_CALC_VERSION: Final[str] = "5A.13"
@@ -3241,8 +3247,14 @@ def _add_execution_fx_requirements(
     if not math.isfinite(size) or size < 0.0 or not row["shard_key"]:
         state.untrusted_at[instrument_public_id] = effective_time
         return
-    old_qty = state.position_qty.get(pool_key, 0.0)
-    old_financing = state.pool_spot_financing.get(pool_key)
+    old_qty, old_financing = spot_pool_before_fill(
+        row["exchange"],
+        state.position_qty.get(pool_key, 0.0),
+        state.pool_spot_financing.get(pool_key),
+        row.get("spot_financing"),
+    )
+    if is_exact_zero(old_qty):
+        state.basis_unknown.discard(pool_key)
     raw_signed_size = booked_signed_quantity(
         row["side"],
         size,
@@ -3572,8 +3584,12 @@ def _advance_mark_replay(
     while state.event_index < len(events) and events[state.event_index][0] <= mark_minute:
         event = events[state.event_index]
         shard_key = event[3]
-        old_quantity = state.pool_quantities.get(shard_key, 0.0)
-        old_financing = state.pool_spot_financing.get(shard_key)
+        old_quantity, old_financing = spot_pool_before_fill(
+            event[1],
+            state.pool_quantities.get(shard_key, 0.0),
+            state.pool_spot_financing.get(shard_key),
+            event[7],
+        )
         try:
             validate_spot_pool_financing(
                 event[1],
@@ -6216,8 +6232,12 @@ def _opening_nonflat_instruments(
         )
         if not math.isfinite(delta):
             raise PnlAnchorEvidenceError("opening execution quantity arithmetic is invalid")
-        old_quantity = quantities.get(pool_key, 0.0)
-        old_financing = financing.get(pool_key)
+        old_quantity, old_financing = spot_pool_before_fill(
+            row["exchange"],
+            quantities.get(pool_key, 0.0),
+            financing.get(pool_key),
+            row.get("spot_financing"),
+        )
         try:
             validate_spot_pool_financing(
                 row["exchange"],
@@ -6977,8 +6997,12 @@ def _replay_anchor_kraken_spot_pools(
     for row in anchor_kraken_rows:
         instrument_public_id = row["instrument_public_id"]
         pool_key = (instrument_public_id, row["shard_key"])
-        old_qty = quantities.get(pool_key, 0.0)
-        old_financing = financing.get(pool_key)
+        old_qty, old_financing = spot_pool_before_fill(
+            row["exchange"],
+            quantities.get(pool_key, 0.0),
+            financing.get(pool_key),
+            row.get("spot_financing"),
+        )
         raw_delta = booked_signed_quantity(
             row["side"],
             row["size"],

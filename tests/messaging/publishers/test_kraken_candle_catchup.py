@@ -21,6 +21,7 @@ from uuid import uuid7
 import pytest
 from freezegun import freeze_time
 from freezegun.api import FrozenDateTimeFactory
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
@@ -351,6 +352,37 @@ async def test_attempt_timeout_does_not_retry_the_same_symbol_inline() -> None:
     await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
     assert fixture.client.get_closed_1m_candles.await_count == 1
     fixture.committed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["fetch", "read"])
+async def test_a_timed_out_attempt_names_the_phase_it_stalled_in(phase: str) -> None:
+    """A timeout says whether it stalled fetching history or reading under the database.
+
+    Given: An attempt that stalls either in the REST fetch or in the missing-candle read.
+    When: Its attempt deadline expires.
+    Then: The unresolved warning names that phase and how long it had run.
+    """
+    fixture = _Fixture()
+
+    async def stall(*_args: object) -> list[CandleUpdate]:
+        await asyncio.Event().wait()
+        return []
+
+    if phase == "fetch":
+        fixture.client.get_closed_1m_candles.side_effect = stall
+    else:
+        fixture.client.get_closed_1m_candles.return_value = []
+        fixture.repository.filter_missing_candles = AsyncMock(side_effect=stall)
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
+    finally:
+        logger.remove(sink)
+    unresolved = [m for m in messages if "catchup symbol unresolved" in m]
+    assert len(unresolved) == 1
+    assert f"error=TimeoutError phase={phase} phase_s=" in unresolved[0]
 
 
 @pytest.mark.asyncio
@@ -5785,3 +5817,65 @@ def test_kraken_early_recovery_waits_for_a_client() -> None:
     publisher, _send = _live_hour_publisher()
     publisher._exchange_client = None
     publisher._apply_fast_dark_recovery()
+
+
+@pytest.mark.asyncio
+async def test_eth_eur_heals_over_five_hour_gap_without_running_strategy() -> None:
+    """Include ETH-EUR in default priority catchup so >5h gaps heal without a running strategy.
+
+    Given: A 1,500-symbol wildcard roster containing ETH-EUR with no running strategy
+        and a missing ETH-EUR minute 5 hours 5 minutes before the closed horizon.
+    When: Three default regular passes run.
+    Then: ETH-EUR is visited within three passes using the 719-minute priority lookback,
+        commits the >5h-old candle, and notifies repair.
+    """
+    fixture = _Fixture()
+    fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(CatchupPolicy.priority_symbols)
+    horizon = NOW.replace(second=0)
+    stale_open = horizon - timedelta(minutes=305)
+    stale_candle = replace(_candle(symbol="ETH-EUR"), interval_begin=stale_open)
+
+    async def fetch(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        """Return a >5h-old ETH-EUR candle only when requested inside the window."""
+        if symbol == "ETH-EUR" and start <= stale_open < end:
+            return [stale_candle]
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = fetch
+    fixture.repository.insert_missing_candles.side_effect = lambda rows: list(rows)
+    worker = fixture.worker()
+    for _ in range(3):
+        await worker.run_pass()
+    eth_calls = [
+        call
+        for call in fixture.client.get_closed_1m_candles.call_args_list
+        if call.args[0] == "ETH-EUR"
+    ]
+    assert len(eth_calls) == 1
+    assert eth_calls[0].args == ("ETH-EUR", horizon - timedelta(minutes=719), horizon)
+    fixture.repository.insert_missing_candles.assert_awaited_once()
+    assert fixture.repository.insert_missing_candles.call_args.args[0][0]["open_at"] == stale_open
+    fixture.committed.assert_awaited_once_with(
+        "ETH-EUR", horizon - timedelta(minutes=719), horizon, frozenset({stale_open})
+    )
+
+
+def test_eth_eur_receives_priority_reconnect_replay_dark_recovery_and_repair_protection() -> None:
+    """Protect ETH-EUR across reconnect replay, fast dark recovery, and repair eviction.
+
+    Given: A Kraken publisher with no running strategies cached.
+    When: Reconnect replay ordering, fast dark recovery, and repair protection are checked.
+    Then: ETH-EUR is included through the default catchup priority pool.
+    """
+    publisher, _send = _live_hour_publisher()
+    client = MagicMock()
+    publisher._exchange_client = client
+    publisher._apply_fast_dark_recovery()
+    assert "ETH-EUR" in CatchupPolicy.priority_symbols
+    assert "ETH-EUR" in client.set_fast_trade_dark_recovery.call_args.args[0]
+    assert publisher._candle_repair_key_protected(_CandleRepairKey("ETH-EUR", "1h", START))
+    with patch(
+        "snapper.messaging.publishers.kraken.kraken_websocket_to_native",
+        lambda wire: wire.replace("/", "-"),
+    ):
+        assert publisher._replay_subscription_first({"channel": "trade", "symbol": ["ETH/EUR"]})
