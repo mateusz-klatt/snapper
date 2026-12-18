@@ -43,6 +43,7 @@ from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.risk.models import RiskConfigModel
@@ -666,6 +667,29 @@ class TradingEngineService:
         intent.unknown = False
         return True
 
+    def _close_superseded_spot_dust(self, spot_financing: SpotFillFinancing | None) -> None:
+        """Flatten a one-step remainder that a differently financed fill supersedes.
+
+        Both the engine and its portfolio restart from flat, because the
+        remainder belongs to the other venue inventory. Nothing after this can
+        refuse the fill: superseding requires proven financing.
+        """
+        quantity, _ = spot_pool_before_fill(
+            self.exchange,
+            self.position_qty,
+            self.pool_spot_financing,
+            spot_financing,
+        )
+        if quantity == self.position_qty:
+            return
+        self.position_qty = 0.0
+        self.entry_price = None
+        self.pool_spot_financing = None
+        held = self.portfolio.positions.get(self.instrument)
+        if held is not None:
+            held.quantity = 0.0
+            held.average_price = 0.0
+
     def apply_fill(
         self,
         fill: ExecutionData,
@@ -709,6 +733,7 @@ class TradingEngineService:
             base_asset,
             quantity_unit,
         )
+        self._close_superseded_spot_dust(spot_financing)
         validate_spot_pool_financing(
             self.exchange,
             self.position_qty,

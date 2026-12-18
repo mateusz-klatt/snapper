@@ -1491,7 +1491,75 @@ held_s=... wait_s=...`, where `path` is the repository method or partition
 step that took the lock. A lock request that fails after waiting that long
 is logged too, as `outcome=lock_failed`, because a waiting request already
 queues the writer behind it. This names the holder behind a burst of candle
-writer lock timeouts.
+writer lock timeouts. Each line also gives `db_s`, the time from sending each
+statement the holder ran after the grant until its cursor returned (driver,
+network and database waits included; failed statements and the commit left
+out), and their count, `statements`. A hold much longer than `db_s` was spent
+between statements while the lock stayed held, in the process or in the
+commit. A Kraken candle catch-up attempt
+that times out names the step it stalled in, `phase=resolve`, `fetch` (REST
+history through the egress pool), `read` or `commit` (writes under the fence),
+and `phase_s`, how long that step had run.
+
+**Per-instrument PostgreSQL candle locks (Stage B1 -> B2).** Every PostgreSQL
+transaction that writes to `candles`, or reads `candles` under the writer fence
+to decide a write, acquires locks in one global order: first the table lock on
+`public.candles`, and then transaction-scoped advisory locks in namespace `673`
+(`snapper.data.candle_instrument_locks`) for every touched instrument in
+ascending signed 32-bit CRC-32 order. Valid UUID strings are normalised to
+canonical lowercase hyphenated form before hashing so different spellings of
+the same PostgreSQL `UUID` map to the same key.
+
+- Writers that take `ROW EXCLUSIVE` on `public.candles` take their instrument
+  advisory locks **shared** (`pg_advisory_xact_lock_shared`), so live writers
+  and additive inserts do not block each other on the same or different
+  instruments.
+- Reconcilers and fenced reads (`SHARE ROW EXCLUSIVE` in Stage B1) take their
+  instrument advisory locks **exclusive** (`pg_advisory_xact_lock`), so they
+  serialise only against writers and reconcilers touching the same instruments
+  once Stage B2 lowers their table lock mode to `ROW EXCLUSIVE`.
+- A shared set of more than 128 instruments, such as the canonical identity
+  snapshot a publisher reads at start, takes one wide key (namespace `672`)
+  shared in place of its instrument keys, so it uses one entry of PostgreSQL's
+  shared lock table. Reconcilers take the wide key exclusive before their
+  instrument keys. They therefore run one at a time, also after Stage B2, and
+  a wide read waits for any reconciler.
+- Budgeted callers share a single `1000 ms` total wait budget across all
+  instrument keys in the statement (clamped to any tighter session
+  `lock_timeout`, restoring the prior `lock_timeout` on return, and raising
+  `lock_not_available` / `55P03` on expiry). Maintenance writers that wait
+  without a lock-timeout bound (`supersede_current_candles` and
+  `delete_exported_closed_candles`) explicitly take `LOCK TABLE public.candles
+  IN ROW EXCLUSIVE MODE` first and then unbudgeted shared advisory locks, so
+  they preserve both their wait semantics and the global table-before-advisory
+  order.
+- Partition cutover steps (`daily_partitions`) keep `ACCESS EXCLUSIVE` on
+  `public.candles`, which still conflicts with every writer's `ROW EXCLUSIVE`
+  table lock.
+- **Two-stage deployment:** Stage B1 deploys these advisory locks while
+  reconcilers still hold `SHARE ROW EXCLUSIVE` on `public.candles`. Once every
+  running process and scheduled command runs Stage B1, Stage B2 lowers
+  reconcilers to `ROW EXCLUSIVE` with zero mixed-binary window.
+
+| Repository operation / scheduled path | Stage B1 table lock | Advisory lock mode | Wait budget | Planned Stage B2 table lock |
+| --- | --- | --- | --- | --- |
+| `upsert_candles` (live feed writers) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `get_canonical_candle_public_id` (fenced identity read) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `get_canonical_candle_public_ids` (fenced window snapshot) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_native_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_calculated_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_synthesized_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_candles` (catchup) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `correct_false_zero_candles` (repair) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `rebuild_synthesized_candles` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `upsert_historical_synthesized_candles` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `commit_repaired_synthesized_candle` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `void_candle_versions` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `observe_candle_void` (fenced read) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `restore_candle_archive_batch` (archiver restore) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `supersede_current_candles` | `ROW EXCLUSIVE` | shared | unbudgeted | `ROW EXCLUSIVE` |
+| `delete_exported_closed_candles` (archiver prune) | `ROW EXCLUSIVE` | shared | unbudgeted | `ROW EXCLUSIVE` |
+| `daily_partitions` attach / detach / cutover | `ACCESS EXCLUSIVE` | none | step timeout | `ACCESS EXCLUSIVE` |
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.
@@ -1676,44 +1744,39 @@ the shard, wallet and reported quantity for up to 420 seconds in its bounded
 retired-order index. Late fills still reach the owner. A higher cumulative
 can block sizing again only for the time left in the original budget.
 
-Unless a requested cancel and a private stream terminal have both arrived,
-the executor keeps the order active for review for 60 seconds after the
-reported amount is booked. For a zero, missing or already booked quantity
-the review starts at confirmation. Neither a REST poll nor a durable replay
-counts as private stream confirmation, and neither does a cancellation
-frame from a polling venue such as Walutomat. Polls still try to recover missing
-trades, but only a higher cumulative warrants another terminal report.
-Reconciliation reads the venue order during review and checks it before
-closing the row, even if its first poll comes after the interval. This
-preserves the original fill watermarks for a higher report or missed trade.
-If the database update fails, the review stays due and reconciliation
-retries the update even when the venue can no longer return the order.
-Reconciliation retries a failed terminal notification
-with the highest reported quantity while the fill gap is still open.
+The executor withholds the terminal while the venue reports more than it has
+booked. The order stays tracked and its row stays active, with no time limit.
+Reconciliation fetches the missing fill, books it, and then records the
+terminal and publishes `cancelled` or `expired` with the final quantity. If the
+fill cannot be proven, the executor logs an error and keeps holding the order.
 
-The executor keeps the row active for late stream fills and reconciliation.
-It closes tracking on the first reconciliation after the deadline if the
-gap persists. Each process starts a fresh 420-second window when it
-recovers a gap. Both use the highest recorded terminal quantity for the
-same client order, shard and wallet. Venue IDs must agree when both
-are present. A lower or unavailable venue snapshot cannot erase that
-evidence. Duplicate reports and deferred corrections do not reset the
-deadline. A fill already waiting on the order lock when cleanup wins
-uses the original order's published quantity and fees to book only the
-missing delta. The updated row keeps its terminal status. A higher
-terminal quantity waiting on the same lock restores the route, reopens
-the row for any missing fill and publishes the new target. If the budget
-has expired, the executor makes one final venue read on reconciliation
-without restarting the trader's guard. The executor also keeps the 256
-most recently closed live terminals. A REST cancel result that arrives
-after cleanup and reports a higher quantity restores that route the same
-way, so its trailing fill is booked instead of being dropped as an orphan.
-The reopened row is `OPEN`, the same state it holds through any first
-terminal gap, so recovery in both processes picks it up again.
+A cancel reply that does not prove the final quantity is different. The
+executor records the terminal without a quantity and publishes `CANCELLED` at
+once, but keeps a live order tracked for 60 seconds, because the last trade
+can arrive after the reply. The review ends early when the private stream
+proves the final quantity. A reported fill that is not booked yet also ends
+the wait, and reconciliation acts on it. Once the interval has passed,
+reconciliation reads the venue order before it closes the row. If that read
+fails, it closes the order on the confirmed cancel. If the database update
+fails, the review stays due and reconciliation retries it. One-shot orders are
+not reviewed, because their journal reads the venue itself.
+
+Recovery uses the highest recorded terminal quantity for the same client
+order, shard and wallet. Venue IDs must agree when both are present. A lower
+or unavailable venue snapshot cannot erase that evidence. A terminal recorded
+without a quantity stays unproven after a restart, so the review starts again.
+A cancellation frame from a polling venue such as Walutomat does not count as
+private stream confirmation.
+
+The executor also keeps the 256 most recently closed live terminals. A REST
+cancel result or a stream terminal that arrives after cleanup with a higher
+quantity restores the route and reopens the row as `OPEN`, so its trailing
+fill is booked instead of being dropped as an orphan. Recovery in both
+processes picks that row up again.
 Both handlers discard stale work if another order has taken the client ID.
 
 An untracked cancel or an id-less fill discarded as a duplicate can leave
-the engine waiting the full 420 seconds. Both processes log an error on
+the engine waiting the full 420 seconds. The engine logs an error on
 timeout. Check the position against venue fill history before relying on
 its accuracy.
 

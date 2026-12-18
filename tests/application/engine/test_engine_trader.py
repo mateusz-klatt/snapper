@@ -7072,6 +7072,13 @@ async def test_recover_terminal_and_working_order_independently(
             "received_at": now - timedelta(seconds=120),
         }
     ]
+    witnesses = {
+        fill.client_order_id: {**coord._live_fill_event(fill, engine), "exec_id": fill.trade_id}
+        for fill in (late, working)
+    }
+    repo.get_fill_venue_events_for_order_identity.side_effect = lambda **scope: [
+        witnesses[scope["client_order_id"]]
+    ]
     coord._load_active_orders_for_recovery = AsyncMock(
         return_value=rows if terminal_first else rows[::-1]
     )

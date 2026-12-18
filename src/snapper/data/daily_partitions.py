@@ -2509,6 +2509,7 @@ def _lock_for_partition_step(connection: Connection, table: str, path: str) -> N
     record_fence_granted(
         connection.info,
         FenceHold(path, table, "ACCESS EXCLUSIVE", requested_at, time.monotonic()),
+        connection.info,
     )
 
 

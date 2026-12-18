@@ -166,6 +166,7 @@ from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.pnl_adjusted_total import AdjustedFlowProjection
 from snapper.application.portfolio.pnl_faithful_recovery import MAX_RECOVERY_KEY_VISITS
@@ -1112,6 +1113,17 @@ def _validate_opening_execution(
     )
 
 
+def _pool_before_execution(pool: _Pool, execution: TimelineExecution) -> _Pool:
+    """Return the pool one execution books against, empty when it supersedes dust."""
+    quantity, _ = spot_pool_before_fill(
+        execution.exchange,
+        pool.position_qty,
+        pool.spot_financing,
+        execution.spot_financing,
+    )
+    return pool if quantity == pool.position_qty else _Pool(0.0, None)
+
+
 def _apply_opening_execution(
     state: _OpeningReplayState,
     execution: TimelineExecution,
@@ -1120,7 +1132,7 @@ def _apply_opening_execution(
     if _is_exactly_zero(execution.position_delta):
         return
     pool_key = (execution.instrument_public_id, execution.shard_key)
-    pool = state.pools.get(pool_key, _Pool(0.0, None))
+    pool = _pool_before_execution(state.pools.get(pool_key, _Pool(0.0, None)), execution)
     validate_spot_pool_financing(
         execution.exchange,
         pool.position_qty,
@@ -1870,7 +1882,10 @@ def _has_simultaneous_position_change(
             execution.position_delta
         ):
             continue
-        pool = state.pools.get((instrument_public_id, execution.shard_key), _Pool(0.0, None))
+        pool = _pool_before_execution(
+            state.pools.get((instrument_public_id, execution.shard_key), _Pool(0.0, None)),
+            execution,
+        )
         try:
             validate_spot_pool_financing(
                 execution.exchange,
@@ -3728,7 +3743,12 @@ def _begin_execution_application(
             "execution_size_invalid",
         )
         return None
-    pool = state.pools.get(pool_key, _Pool(0.0, None))
+    held_pool = state.pools.get(pool_key, _Pool(0.0, None))
+    pool = _pool_before_execution(held_pool, execution)
+    if pool is not held_pool:
+        state.pools[pool_key] = pool
+        state.weights_by_pool.pop(pool_key, None)
+        state.basis_reasons_by_pool.pop(pool_key, None)
     try:
         validate_spot_pool_financing(
             execution.exchange,
