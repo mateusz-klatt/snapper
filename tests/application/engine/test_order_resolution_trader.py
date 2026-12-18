@@ -1,6 +1,7 @@
 """Coordinator wiring of the order-resolution guard and the durable fill dedupe."""
 
 import asyncio
+import math
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import UTC
@@ -879,20 +880,21 @@ async def test_zero_delta_cannot_reopen_or_retire_another_order(
     assert await repository.get_checkpoint(live._shard_key, datetime.now(UTC)) is None
 
 
-async def test_zero_delta_with_an_unidentified_fee_still_requires_review(
-    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+@pytest.mark.parametrize("amounts", [{"last_size": 0.0, "fee": 0.25}, {"last_price": math.nan}])
+async def test_unusable_unidentified_fill_still_requires_review(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, amounts: dict[str, float]
 ) -> None:
-    """A nonzero fee cannot pass through the status-only path.
+    """Unusable amounts do not replace the durable hold of an unidentified fill.
 
-    Given: a pending live order and an unidentified fee.
-    When: the executor publishes a terminal with no quantity delta.
+    Given: a pending live order and a fill without an execution id.
+    When: the fill carries a fee without a quantity, or a price that is not a number.
     Then: the unbookable fill remains held without clearing the pending order.
     """
     coord = coordinator(monkeypatch, repository)
     live = engine()
     coord.engines["live"] = live
     live.rearm_pending_intent("cid-1")
-    frame = fill(None).model_copy(update={"last_size": 0.0, "fee": 0.25})
+    frame = fill(None).model_copy(update=amounts)
     await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", frame)
     assert live.order_in_flight
     assert guard_of(coord).has_unbookable_fill(live.resolution_scope)

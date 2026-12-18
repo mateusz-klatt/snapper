@@ -1043,6 +1043,16 @@ it withholds the fill and marks the projection uncertified. Conflicting
 spot financing evidence also prevents the fill from entering the booking
 queue.
 
+Unusable fill amounts: a fill is refused before it changes any state when its
+size or price is not a positive finite number, or when its fee or its value
+(size times price) is not finite. The coordinator logs an ERROR with the
+amounts, marks the shard's projection as uncertified and refuses further
+orders on it until a restart recovers it. The order's guard stays open. If the
+wallet or instrument cannot be identified, the whole process stops dispatching
+orders. Recovery applies the same rule to recorded fills, so a restart alone
+does not clear a fill that was recorded with such amounts. Compare it with the
+venue's fill history first.
+
 Recovery review: when the executor cannot restore a live order on start-up,
 it opens or reopens the order's guard and holds it (`recovery_review`). New
 exposure on that wallet and instrument stays refused until an owner reset,

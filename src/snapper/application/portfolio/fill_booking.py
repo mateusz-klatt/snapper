@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Final
 from typing import Literal
 
+from snapper.core.numeric import is_positive_finite
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -21,6 +22,29 @@ type SpotFillFinancing = Literal["spot", "margin", "unknown", "conflict"]
 
 type SpotPoolFinancing = Literal["spot", "margin", "unknown"]
 """Active financing regime held by a non-flat Kraken Spot inventory pool."""
+
+
+class UnusableFillAmountError(ValueError):
+    """Raised when a fill's size, price or fee cannot be booked."""
+
+
+def fill_amounts_are_usable(size: object, price: object, fee: object) -> bool:
+    """Check that a fill can change a position without corrupting it.
+
+    Args:
+        size: Filled quantity of this fill alone.
+        price: Price of this fill alone.
+        fee: Signed fee, or None when the venue reported none.
+
+    Returns:
+        True when size and price are positive, and they, their product and the
+        fee are finite.
+    """
+    if not isinstance(size, int | float) or not isinstance(price, int | float):
+        return False
+    if fee is not None and not (isinstance(fee, int | float) and math.isfinite(fee)):
+        return False
+    return is_positive_finite(size) and is_positive_finite(price) and math.isfinite(size * price)
 
 
 class AmbiguousSpotFinancingError(ValueError):
