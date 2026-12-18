@@ -106,6 +106,8 @@ logger.add(sys.stderr, level="INFO")
 DELAY_BETWEEN_SCENARIOS = 2.0
 DELAY_AFTER_CREATE = 1.0
 _LIVE_ORDERS_FLAG = "--allow-live-orders"
+KRAKEN_FUTURES_DEMO_CREDENTIAL_REFUSED = "kraken_futures_demo_credential_refused"
+KRAKEN_FUTURES_ENVIRONMENT_UNSUPPORTED = "kraken_futures_environment_unsupported"
 
 
 @dataclass(frozen=True)
@@ -279,6 +281,8 @@ class ProbeSettings:
     kraken_api_secret: str = ""
     kraken_futures_api_key: str = ""
     kraken_futures_api_secret: str = ""
+    kraken_futures_environment: object = "production"
+    kraken_futures_ambiguous: bool = False
     live_orders: LiveOrderProbe | None = None
     kraken_credential: CredentialVersion | None = None
 
@@ -369,14 +373,16 @@ async def get_settings() -> ProbeSettings:
     etc.) the per-exchange runners downstream expect.
 
     Returns:
-        Probe settings with six credential attributes (empty
-        string when the corresponding wallet credential row is absent).
+        Probe settings with decrypted venue credentials and the declared
+        Kraken Futures environment (empty key strings when the corresponding
+        wallet credential row is absent).
     """
     bootstrap = get_bootstrap_settings()
     repository = get_repository(bootstrap.db_url)
     rows = await repository.list_active_wallet_credentials(as_of=datetime.now(UTC))
     encryption = get_encryption_service()
     credentials = ProbeSettings()
+    has_kraken_futures = False
     for row in rows:
         if row["credential_type"] == "paper":
             continue
@@ -395,8 +401,16 @@ async def get_settings() -> ProbeSettings:
                 row["timestamp"],
             )
         elif exchange == "kraken_futures":
-            credentials.kraken_futures_api_key = envelope.get("api_key", "")
-            credentials.kraken_futures_api_secret = envelope.get("api_secret", "")
+            if has_kraken_futures:
+                credentials.kraken_futures_ambiguous = True
+                credentials.kraken_futures_api_key = ""
+                credentials.kraken_futures_api_secret = ""
+                credentials.kraken_futures_environment = "production"
+            else:
+                has_kraken_futures = True
+                credentials.kraken_futures_api_key = envelope.get("api_key", "")
+                credentials.kraken_futures_api_secret = envelope.get("api_secret", "")
+                credentials.kraken_futures_environment = envelope.get("environment", "production")
         elif exchange == "walutomat":
             credentials.walutomat_api_key = envelope.get("api_key", "")
             credentials.walutomat_private_key = envelope.get("private_key_pem", "")
@@ -673,6 +687,39 @@ async def run_kraken_spot(settings: ProbeSettings, scenarios: list[str] | None =
                 emit("kraken", "cancel_inflight", "cancel", snapshot_to_dict(canceled))
 
 
+def _build_kraken_futures_client(settings: ProbeSettings) -> KrakenFuturesExchangeClient | None:
+    """Validate the Kraken Futures credential environment and build a client.
+
+    Refuses ``demo``, non-production, or ambiguous Futures credentials before
+    constructing a client or touching any exchange endpoint. Diagnostic tokens
+    never include API credentials or wallet identifiers.
+
+    Args:
+        settings: Loaded probe credentials for this invocation.
+
+    Returns:
+        Configured production client, or None when Futures keys are absent.
+
+    Raises:
+        LiveSubmitRefusalError: When multiple Futures credentials are active or
+            the declared environment is ``demo`` or otherwise non-production.
+    """
+    if settings.kraken_futures_ambiguous:
+        raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+    environment = settings.kraken_futures_environment
+    if type(environment) is str and environment == "demo":
+        raise LiveSubmitRefusalError(KRAKEN_FUTURES_DEMO_CREDENTIAL_REFUSED)
+    if type(environment) is not str or environment != "production":
+        raise LiveSubmitRefusalError(KRAKEN_FUTURES_ENVIRONMENT_UNSUPPORTED)
+    if not settings.kraken_futures_api_key or not settings.kraken_futures_api_secret:
+        logger.warning("Kraken Futures: no API keys, skipping")
+        return None
+    return KrakenFuturesExchangeClient(
+        api_key=settings.kraken_futures_api_key,
+        api_secret=settings.kraken_futures_api_secret,
+    )
+
+
 async def run_kraken_futures(settings: ProbeSettings, scenarios: list[str] | None = None) -> None:
     """Test order lifecycle on Kraken Futures BTC-USD-PERP.
 
@@ -688,8 +735,8 @@ async def run_kraken_futures(settings: ProbeSettings, scenarios: list[str] | Non
         settings: Credential namespace returned by :func:`get_settings`.
         scenarios: Optional list of scenarios to run.
     """
-    if not settings.kraken_futures_api_key or not settings.kraken_futures_api_secret:
-        logger.warning("Kraken Futures: no API keys, skipping")
+    client = _build_kraken_futures_client(settings)
+    if client is None:
         return
     all_scenarios = [
         "passive_buy",
@@ -700,10 +747,6 @@ async def run_kraken_futures(settings: ProbeSettings, scenarios: list[str] | Non
     ]
     run = scenarios or all_scenarios
     symbol = "BTC-USD-PERP"
-    client = KrakenFuturesExchangeClient(
-        api_key=settings.kraken_futures_api_key,
-        api_secret=settings.kraken_futures_api_secret,
-    )
     async with client:
 
         ccxt_symbol = native_to_ccxt(symbol)

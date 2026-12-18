@@ -18,6 +18,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import NotRequired
 from typing import TypedDict
 
 from loguru import logger
@@ -25,10 +26,14 @@ from loguru import logger
 from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import native_base_asset
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
@@ -113,6 +118,7 @@ class ShardState:
     recon_failure_count: int = 0
     active_cycle_public_id: str | None = None
     active_cycle_max_qty: float = 0.0
+    pool_spot_financing: SpotPoolFinancing | None = None
 
 
 class FillProjection(TypedDict):
@@ -132,6 +138,7 @@ class FillProjection(TypedDict):
     turnover: float
     seen_exec_ids: OrderedDict[str, None]
     last_venue_event_id: int
+    pool_spot_financing: NotRequired[SpotPoolFinancing | None]
 
 
 class TradeService:
@@ -358,11 +365,11 @@ class TradeService:
         """Drop redelivered duplicate fill_observed rows by identity, order-preserving.
 
         A from-scratch venue replay can span a shard's whole history. The live
-        ``_dedup_fill`` set is bounded (10k, FIFO-evicted), so two duplicate
+        ``seen_exec_ids`` set is bounded (10k, FIFO-evicted), so two duplicate
         fill rows (the same fill redelivered after a publish retry) separated by
         more than that window would each apply and double-book. This collapses
         later duplicates UP FRONT with an unbounded set — mirroring
-        ``_dedup_fill``'s either-key identity (exec_id OR trade_id, else the
+        ``_is_duplicate_fill``'s either-key identity (exec_id OR trade_id, else the
         client_order_id+size+price fallback) — so a single-pass replay is exact
         regardless of history length. Non-fill lifecycle events pass through.
 
@@ -423,6 +430,7 @@ class TradeService:
             "turnover": temp.turnover,
             "seen_exec_ids": temp.seen_exec_ids,
             "last_venue_event_id": temp.last_venue_event_id,
+            "pool_spot_financing": temp.pool_spot_financing,
         }
 
     def overlay_fill_state(self, shard_key: str, projection: FillProjection) -> None:
@@ -449,6 +457,7 @@ class TradeService:
         shard.turnover = projection["turnover"]
         shard.seen_exec_ids = projection["seen_exec_ids"]
         shard.last_venue_event_id = projection["last_venue_event_id"]
+        shard.pool_spot_financing = projection.get("pool_spot_financing")
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
         """Update command state on venue acceptance."""
@@ -476,7 +485,7 @@ class TradeService:
     def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
         """Apply a fill to position and cash projection."""
         multiplier = self._fill_multiplier(event)
-        if not self._dedup_fill(shard, event):
+        if self._is_duplicate_fill(shard, event):
             return
 
         fill_size = event.get("fill_size") or 0.0
@@ -490,6 +499,8 @@ class TradeService:
         )
         side_lower = side.lower()
         event_time = event.get("venue_timestamp") or event["received_at"]
+        effective_qty: float | None = None
+        booked_cash_fee = 0.0
 
         if side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL):
             fee_asset = event.get("fee_asset")
@@ -503,18 +514,40 @@ class TradeService:
                 base_asset,
                 quantity_unit,
             )
+            validate_spot_pool_financing(
+                event["exchange"],
+                shard.position.position_qty,
+                shard.pool_spot_financing,
+                event.get("spot_financing"),
+            )
+            effective_qty = resolve_effective_signed_quantity(
+                event["exchange"],
+                shard.position.position_qty,
+                signed_qty,
+                spot_financing=event.get("spot_financing"),
+            )
+            booked_cash_fee = cash_fee(fill_size, fee, fee_asset, base_asset, quantity_unit)
+
+        self._record_seen_fill(shard, event)
+        if effective_qty is not None:
             self._update_position(
                 shard.position,
-                signed_qty,
+                effective_qty,
                 fill_price,
                 event_time,
                 multiplier,
+            )
+            shard.pool_spot_financing = next_spot_pool_financing(
+                event["exchange"],
+                shard.position.position_qty,
+                shard.pool_spot_financing,
+                event.get("spot_financing"),
             )
             self._update_cash(
                 shard,
                 side_lower,
                 notional,
-                cash_fee(fill_size, fee, fee_asset, base_asset, quantity_unit),
+                booked_cash_fee,
             )
 
         shard.turnover += notional
@@ -530,35 +563,33 @@ class TradeService:
             raise ValueError(f"Missing linear contract terms for {event['instrument']}")
         return multiplier
 
-    def _dedup_fill(self, shard: ShardState, event: VenueEventRow) -> bool:
-        """Return True if the fill is new and should be applied.
+    @staticmethod
+    def _is_duplicate_fill(shard: ShardState, event: VenueEventRow) -> bool:
+        """Return True if any fill identity key was already recorded on the shard.
 
         A fill is a duplicate if EITHER its ``exec_id`` OR its ``trade_id``
         was already seen, not merely the preferred key. The execution plane
         (full replay) carries only ``trade_id`` (its ``exec_id`` is ``None``)
         while the venue-events plane (delta replay) carries both, so probing
         only the preferred key let the SAME fill re-apply across planes once a
-        conservative recovery watermark replayed it again. Both keys are
-        recorded on apply and both are probed on dedup so cross-plane
-        re-replay is idempotent regardless of which plane recorded it first.
+        conservative recovery watermark replayed it again.
 
         The id-less fallback key mirrors the live engine's apply_fill
         fallback shape (client_order_id + fill size + fill price) instead
         of the venue_events row PK: id-less fills (Walutomat cumulative
-        polls carry no venue exec id) must dedupe ACROSS planes — a
-        recovery republish seen live by the engine and the same row seen
-        by checkpoint replay have no common row id, so a row-PK fallback
-        let the two planes double-apply the same quantity after a
-        coordinator restart.
+        polls carry no venue exec id) must dedupe ACROSS planes, and a
+        recovery republish and the same row seen by checkpoint replay have
+        no common row id.
         """
-        aliases = fill_aliases(event)
-        if not shard.seen_exec_ids.keys().isdisjoint(aliases):
-            return False
-        for alias in aliases:
+        return not shard.seen_exec_ids.keys().isdisjoint(fill_aliases(event))
+
+    @staticmethod
+    def _record_seen_fill(shard: ShardState, event: VenueEventRow) -> None:
+        """Record every alias of a validated fill on the shard's bounded cache."""
+        for alias in fill_aliases(event):
             shard.seen_exec_ids[alias] = None
         while len(shard.seen_exec_ids) > 10_000:
             shard.seen_exec_ids.popitem(last=False)
-        return True
 
     @staticmethod
     def _detect_cycle_transition(old_qty: float, new_qty: float) -> CycleTransition | None:
@@ -708,6 +739,7 @@ class TradeService:
         shard.turnover = turnover
         shard.last_venue_event_id = last_venue_event_id
         shard.seen_exec_ids = seen_exec_ids
+        shard.pool_spot_financing = None
         if open_command_ids:
             shard.command.in_flight = True
             shard.command.command_public_id = open_command_ids[-1]

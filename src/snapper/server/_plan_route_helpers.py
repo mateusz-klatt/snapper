@@ -14,6 +14,10 @@ from loguru import logger
 
 from snapper.api.schemas.orders import ExecutionPlanResponse
 from snapper.application.plans.params import core_order_type_from_plan_params
+from snapper.application.plans.routing import PlanRouteRefusal
+from snapper.application.plans.routing import PlanTickRouteQuery
+from snapper.application.plans.routing import ResolvedPlanTickRoute
+from snapper.application.plans.routing import resolve_plan_tick_route
 from snapper.application.plans.service import PlanExecutorService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -47,13 +51,14 @@ class PlanRouteContext:
 
 @dataclass(frozen=True)
 class CycleTradingContext:
-    """Resolved cycle and live-position context for plan creation."""
+    """Resolved cycle, verified tick route, and live-position context for plan creation."""
 
     cycle: PositionCycleRow
     positions: list[PositionRow]
     native_instrument: str
     total_quantity: float
     side: str
+    tick_route: ResolvedPlanTickRoute
 
 
 @dataclass(frozen=True)
@@ -277,18 +282,37 @@ async def load_cycle_trading_context(
     cycle: PositionCycleRow,
     capability_name: str,
 ) -> CycleTradingContext:
-    """Load an open, wallet-accessible cycle and current position state.
+    """Load an open, wallet-accessible cycle, verified tick route, and live position state.
+
+    Verifies mode/venue consistency, authoritative tick routing (binding paper
+    instruments to their active ``source_exchange`` and source twin), live
+    execution product support, required venue capabilities, and live position
+    sizing truth before allowing any protective plan to arm.
 
     Args:
         service: Plan executor used to validate venue capabilities.
-        repo: Repository used for cycle and position lookups.
+        repo: Repository used for instrument-route, cycle, and position lookups.
         route_context: Request-scoped timing and sequencing metadata.
         cycle: Open, wallet-accessible cycle resolved by the route.
         capability_name: Capability bundle required for the plan type.
 
     Returns:
-        Resolved cycle, position, and side context for plan creation.
+        Resolved cycle, verified tick route, position, and side context.
     """
+    route_outcome = await resolve_plan_tick_route(
+        repo,
+        PlanTickRouteQuery(
+            instrument_public_id=cycle["instrument_public_id"],
+            exchange=cycle["exchange"],
+            mode=cycle["mode"],
+            as_of=route_context.now,
+        ),
+    )
+    if isinstance(route_outcome, PlanRouteRefusal):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=route_outcome.to_http_detail(),
+        )
     missing = await service._check_capabilities(
         capability_name,
         cycle["exchange"],
@@ -304,6 +328,19 @@ async def load_cycle_trading_context(
         wallet_public_ids=[cycle["wallet_public_id"]],
     )
     position = resolve_plan_position(positions, cycle)
+    if position["instrument"] != route_outcome.native_instrument:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "error_code": "instrument_symbol_mismatch",
+                "message": (
+                    f"Position instrument {position['instrument']!r} disagrees with "
+                    f"authoritative symbol {route_outcome.native_instrument!r}."
+                ),
+                "position_instrument": position["instrument"],
+                "authoritative_native_symbol": route_outcome.native_instrument,
+            },
+        )
     total_quantity = abs(position["quantity"])
     return CycleTradingContext(
         cycle=cycle,
@@ -311,6 +348,7 @@ async def load_cycle_trading_context(
         native_instrument=position["instrument"],
         total_quantity=total_quantity,
         side="buy" if cycle["direction"] == "long" else "sell",
+        tick_route=route_outcome,
     )
 
 

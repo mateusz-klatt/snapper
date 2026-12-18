@@ -1016,14 +1016,20 @@ it records the hold in the same transaction as the command update. This
 also protects a guarded order whose acceptance notification was lost.
 A held guard requires an audited reset.
 
-Fill after release: a fill can still arrive after its order's guard was
-released, for example a trailing fill after a cancel was proven terminal.
-The coordinator books it normally, logs a WARNING (`Fill for ... arrived
-after its guard was released`) and, before applying it, reopens the guard as
-a new generation without a hold. New exposure on that wallet and instrument
-is refused again until proof shows the booked quantity matches the venue's
-cumulative fill once more. If the reopen cannot be written, the fill is not
-applied and the projection is no longer certified.
+A fill can still arrive after a cancellation or an owner reset released the
+guard. The venue event writer reopens the guard in the same transaction as
+the new fill evidence. This includes a redelivered execution that was never
+booked. A consistent replay of an already booked execution leaves the guard
+released. The coordinator also checks the guard before applying a live fill
+and logs a warning if it reopens the guard itself.
+
+The new generation blocks increases in exposure until the recorded fills
+and the venue's cumulative quantity agree again. If a guard reopens after
+a reset, reconcile the venue executions with the latest checkpoint before
+considering another reset. If the coordinator cannot persist the reopen,
+it withholds the fill and marks the projection uncertified. Conflicting
+spot financing evidence also prevents the fill from entering the booking
+queue.
 
 Recovery review: when the executor cannot restore a live order on start-up,
 it opens or reopens the order's guard and holds it (`recovery_review`). New

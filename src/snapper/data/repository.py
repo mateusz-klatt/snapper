@@ -69,6 +69,7 @@ import json
 import math
 import os
 import sqlite3
+import time
 import weakref
 from abc import ABC
 from abc import abstractmethod
@@ -261,6 +262,9 @@ from snapper.data.android_devices import RegistrationWrite
 from snapper.data.android_devices import android_device_info
 from snapper.data.android_devices import registration_revision
 from snapper.data.archive_symbols import resolve_archive_symbols
+from snapper.data.candle_fence_timing import FenceHold
+from snapper.data.candle_fence_timing import record_fence_granted
+from snapper.data.candle_fence_timing import report_fence_request_failed
 from snapper.data.candle_void_types import CandleRestoreCounts
 from snapper.data.candle_void_types import CandleVersionKey
 from snapper.data.candle_void_types import CandleVersionReading
@@ -501,6 +505,7 @@ from snapper.data.repository_types import InstrumentSpecObservationSpanRow
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import InstrumentSymbolRefRow
 from snapper.data.repository_types import InstrumentSymbolRow
+from snapper.data.repository_types import InstrumentTickRouteRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import MarketDataCoverageRow
@@ -5370,6 +5375,29 @@ class Repository(ABC):
             source-keyed caps for unmapped paper identities.
         """
         ...
+
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Default implementation returns ``None`` so test doubles that do not
+        override this method fail closed. Concrete SQL repositories resolve the
+        active ``Instrument`` + ``Symbol`` rows (and active source twin for
+        paper instruments) atomically at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        del instrument_public_id, as_of
+        return None
 
     @abstractmethod
     async def get_fill_venue_events_for_order_identity(
@@ -13451,6 +13479,76 @@ class SQLAlchemyRepository(Repository):
                 "mapped": True,
             }
 
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Joins the active ``Instrument`` and ``Symbol`` rows at ``as_of`` in one
+        session. For paper instruments carrying ``source_exchange``, also
+        verifies that an active source twin ``Instrument`` row exists for the
+        same ``symbol_public_id`` on ``source_exchange`` at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        async with self.session() as s:
+            i_ts, i_kt = where_active(Instrument, as_of)
+            s_ts, s_kt = where_active(Symbol, as_of)
+            row = (
+                await s.execute(
+                    select(
+                        Instrument.symbol_public_id,
+                        Instrument.exchange,
+                        Instrument.source_exchange,
+                        Symbol.native_symbol,
+                    )
+                    .select_from(Instrument)
+                    .join(Symbol, Instrument.symbol_public_id == Symbol.public_id)
+                    .where(
+                        Instrument.public_id == instrument_public_id,
+                        i_ts,
+                        i_kt,
+                        s_ts,
+                        s_kt,
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            symbol_public_id, exchange, source_exchange, native_symbol = row
+            source_instrument_public_id: str | None
+            if exchange == ExchangeEnum.PAPER.value:
+                if source_exchange:
+                    source_instrument_public_id = (
+                        await s.execute(
+                            select(Instrument.public_id).where(
+                                Instrument.symbol_public_id == symbol_public_id,
+                                Instrument.exchange == source_exchange,
+                                i_ts,
+                                i_kt,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                else:
+                    source_instrument_public_id = None
+            else:
+                source_instrument_public_id = instrument_public_id
+            return {
+                "instrument_public_id": instrument_public_id,
+                "exchange": exchange,
+                "source_exchange": source_exchange,
+                "native_symbol": native_symbol,
+                "source_instrument_public_id": source_instrument_public_id,
+            }
+
     async def get_fill_venue_events_for_order_identity(
         self,
         client_order_id: str,
@@ -14781,13 +14879,17 @@ class SQLAlchemyRepository(Repository):
             return []
         normalized = self._validate_missing_candle_batch(rows)
         if session is not None:
-            return await self._insert_missing_candles_in_session(session, normalized)
+            return await self._insert_missing_candles_in_session(
+                session, normalized, path="insert_missing_candles"
+            )
         async with self.session() as preflight:
             normalized = await self._filter_missing_candle_rows(preflight, normalized)
         if not normalized:
             return []
         async with self.session() as owned:
-            inserted = await self._insert_missing_candles_in_session(owned, normalized)
+            inserted = await self._insert_missing_candles_in_session(
+                owned, normalized, path="insert_missing_candles"
+            )
             await owned.commit()
             return inserted
 
@@ -14829,7 +14931,9 @@ class SQLAlchemyRepository(Repository):
         if dry_run or not targets:
             return [row for row, _ in targets]
         async with self.session() as owned:
-            await self._begin_candle_reconciliation_write(owned, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                owned, sqlite_write_lock=True, path="correct_false_zero_candles"
+            )
             targets = self._retain_expected_predecessors(
                 await self._false_zero_targets(owned, [row for row, _ in targets]),
                 expected_predecessors,
@@ -15050,7 +15154,7 @@ class SQLAlchemyRepository(Repository):
                 existing = set(result.all())
                 return [row for row in normalized if self._candle_natural_key(row) not in existing]
             inserted = await self._insert_missing_candles_in_session(
-                session, normalized, lock_mode="ROW EXCLUSIVE"
+                session, normalized, path="repair_missing_candles", lock_mode="ROW EXCLUSIVE"
             )
             await session.commit()
             return inserted
@@ -15201,6 +15305,7 @@ class SQLAlchemyRepository(Repository):
         session: AsyncSession,
         rows: list[CandleUpsertRow],
         *,
+        path: str,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> list[CandleUpsertRow]:
         """Prepare the pruned set-based INSERT before fencing, then execute it under the lock.
@@ -15214,7 +15319,7 @@ class SQLAlchemyRepository(Repository):
         """
         statement = self._missing_candle_batch_insert_statement(rows)
         await self._begin_candle_reconciliation_write(
-            session, sqlite_write_lock=False, lock_mode=lock_mode
+            session, sqlite_write_lock=False, path=path, lock_mode=lock_mode
         )
         if self.dialect_name == "sqlite":
             await self._prepare_live_candle_write(session, [])
@@ -15265,23 +15370,53 @@ class SQLAlchemyRepository(Repository):
             .returning(Candle.instrument_public_id, Candle.timeframe, Candle.open_at)
         )
 
+    @staticmethod
+    async def _take_candle_fence(
+        session: AsyncSession, statement: str, mode: str, path: str
+    ) -> None:
+        """Take the candle fence and record its wait, also when the request fails.
+
+        Args:
+            session: Session whose transaction takes the fence.
+            statement: The locking statement.
+            mode: Lock mode it takes.
+            path: Name of the repository method that asked for the fence.
+        """
+        requested_at = time.monotonic()
+        try:
+            await session.execute(text(statement))
+        except BaseException:
+            report_fence_request_failed(path, "candles", mode, requested_at)
+            raise
+        record_fence_granted(
+            session.info,
+            FenceHold(path, "candles", mode, requested_at, time.monotonic()),
+        )
+
     async def _begin_candle_reconciliation_write(
         self,
         session: AsyncSession,
         *,
         sqlite_write_lock: bool,
+        path: str,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> None:
-        """Fence all concurrent candle writers after configuring local lock and planner bounds."""
+        """Fence all concurrent candle writers after configuring local lock and planner bounds.
+
+        The fence's wait and hold are measured under ``path``, the name of
+        the operation taking it, see :mod:`snapper.data.candle_fence_timing`.
+        """
         if self.dialect_name == "postgresql":
             isolation = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
             if isolation != "read committed":
                 raise ValueError("missing candle insertion requires PostgreSQL READ COMMITTED")
             await session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            await session.execute(text(f"LOCK TABLE public.candles IN {lock_mode} MODE"))
+            await self._take_candle_fence(
+                session, f"LOCK TABLE public.candles IN {lock_mode} MODE", lock_mode, path
+            )
         elif self.dialect_name == "sqlite":
             if sqlite_write_lock:
-                await session.execute(text("BEGIN IMMEDIATE"))
+                await self._take_candle_fence(session, "BEGIN IMMEDIATE", "IMMEDIATE", path)
         else:
             raise NotImplementedError(
                 "missing candle insertion supports only SQLite and PostgreSQL"
@@ -15333,7 +15468,9 @@ class SQLAlchemyRepository(Repository):
         if dry_run or not eligible:
             return SynthesizedRebuildResult(outcomes)
         async with self.session() as owned:
-            await self._begin_candle_reconciliation_write(owned, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                owned, sqlite_write_lock=True, path="rebuild_synthesized_candles"
+            )
             locked, current = await self._synthesized_rebuild_targets(owned, eligible, expected)
             committed = await self._write_synthesized_rebuild_targets(
                 owned, eligible, locked, current
@@ -15518,7 +15655,9 @@ class SQLAlchemyRepository(Repository):
             rows, "synthesized", allow_unknown_statistics=True
         )
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="upsert_historical_synthesized_candles"
+            )
             changed = 0
             for row in normalized:
                 changed += await self._upsert_historical_synthesized_row(session, row)
@@ -15548,7 +15687,9 @@ class SQLAlchemyRepository(Repository):
         )
         key = self._candle_natural_key(normalized)
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="commit_repaired_synthesized_candle"
+            )
             inputs = await self._synthesized_rebuild_inputs(session, [key])
             if repair_source_versions(inputs[key]) != sources:
                 await session.rollback()
@@ -15687,7 +15828,10 @@ class SQLAlchemyRepository(Repository):
         """
         if self.dialect_name == "postgresql":
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=False, lock_mode="ROW EXCLUSIVE"
+                session,
+                sqlite_write_lock=False,
+                path="live_candle_write",
+                lock_mode="ROW EXCLUSIVE",
             )
         elif self.dialect_name == "sqlite":
             await session.execute(
@@ -25246,19 +25390,19 @@ class SQLAlchemyRepository(Repository):
             s,
             [annulment.target_execution_public_id for annulment in annulment_rows],
         )
-        executions, annulments = self._validate_pnl_timeline_execution_prefix(
-            _PnlTimelineExecutionPrefixSource(
-                wallet_public_id=wallet_public_id,
-                mode=mode,
-                watermarks=watermarks,
-                source_rows=source_rows,
-                fill_rows=fill_rows,
-                native_symbols_by_symbol_public_id=native_symbols_by_symbol_public_id,
-                order_instrument_ids_by_scope=order_instrument_ids_by_scope,
-                annulment_rows=annulment_rows,
-                annulment_witnesses=annulment_witnesses,
-            )
+        prefix_source = _PnlTimelineExecutionPrefixSource(
+            wallet_public_id=wallet_public_id,
+            mode=mode,
+            watermarks=watermarks,
+            source_rows=source_rows,
+            fill_rows=fill_rows,
+            native_symbols_by_symbol_public_id=native_symbols_by_symbol_public_id,
+            order_instrument_ids_by_scope=order_instrument_ids_by_scope,
+            annulment_rows=annulment_rows,
+            annulment_witnesses=annulment_witnesses,
         )
+        executions, annulments = self._validate_pnl_timeline_execution_prefix(prefix_source)
+        await self._attach_pnl_timeline_spot_financing(s, prefix_source, executions)
         prefix = PnlTimelineExecutionPrefix(
             watermarks=watermarks, executions=executions, annulments=annulments
         )
@@ -25503,20 +25647,20 @@ class SQLAlchemyRepository(Repository):
             s,
             [row.target_execution_public_id for row in annulment_rows],
         )
-        return self._validate_pnl_timeline_execution_suffix(
-            _PnlTimelineExecutionPrefixSource(
-                wallet_public_id=request.wallet_public_id,
-                mode=request.mode,
-                watermarks=dict(request.generation_watermarks),
-                source_rows=source_rows,
-                fill_rows=fill_rows,
-                native_symbols_by_symbol_public_id=native_symbols,
-                order_instrument_ids_by_scope=order_instrument_ids_by_scope,
-                annulment_rows=annulment_rows,
-                annulment_witnesses=witnesses,
-            ),
-            request,
+        suffix_source = _PnlTimelineExecutionPrefixSource(
+            wallet_public_id=request.wallet_public_id,
+            mode=request.mode,
+            watermarks=dict(request.generation_watermarks),
+            source_rows=source_rows,
+            fill_rows=fill_rows,
+            native_symbols_by_symbol_public_id=native_symbols,
+            order_instrument_ids_by_scope=order_instrument_ids_by_scope,
+            annulment_rows=annulment_rows,
+            annulment_witnesses=witnesses,
         )
+        suffix = self._validate_pnl_timeline_execution_suffix(suffix_source, request)
+        await self._attach_pnl_timeline_spot_financing(s, suffix_source, suffix["executions"])
+        return suffix
 
     async def get_pnl_timeline_execution_suffix_at_watermarks(
         self,
@@ -32302,20 +32446,14 @@ class SQLAlchemyRepository(Repository):
             )
             return list(result.scalars().all())
 
-    async def get_shard_fill_financing(
+    async def _load_shard_fill_financing_classifications(
         self,
         shard_key: str,
         wallet_public_id: str,
         since: datetime | None = None,
-    ) -> Literal["spot", "margin"] | None:
-        """Classify every witnessed fill from consistent, fully scoped order intent.
-
-        NULL leverage means no borrowing; a positive integral leverage means
-        margin, including leverage one. Missing, foreign, mixed or conflicting
-        evidence never authorizes either classification. Current versions are
-        selected without coordinator-clock filters. An optional current-cycle
-        boundary retains unknown venue timestamps so uncertainty fails closed.
-        """
+        until_venue_event_id: int | None = None,
+    ) -> set[Literal["spot", "margin", "unknown", "conflict"]] | None:
+        """Load per-fill durable financing classifications for one shard window."""
         parsed = parse_shard_key(shard_key)
         if parsed is None or not wallet_public_id:
             return None
@@ -32329,22 +32467,67 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(
                     or_(VenueEvent.venue_timestamp >= since, VenueEvent.venue_timestamp.is_(None))
                 )
+            if until_venue_event_id is not None:
+                query = query.where(VenueEvent.id <= until_venue_event_id)
             events = list((await session.execute(query)).scalars().all())
             scope = (wallet_public_id, parsed[0], parsed[1], parsed[2], shard_key)
-            if not events or not all(
-                self._financing_fill_scope_matches(event, scope, since) for event in events
-            ):
+            if not events:
                 return None
-            evidence = await self._get_fill_financing_orders(session, events)
-            evidence.extend(await self._get_fill_financing_commands(session, events))
-        classifications = {
-            self._fill_financing_from_evidence(event, evidence, scope) for event in events
-        }
+            if not all(self._financing_fill_scope_matches(event, scope, since) for event in events):
+                return {"conflict"}
+            client_ids = {event.client_order_id for event in events if event.client_order_id}
+            command_ids = {event.command_public_id for event in events if event.command_public_id}
+            evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
+        return {self._fill_financing_from_evidence(event, evidence, scope) for event in events}
+
+    async def get_shard_fill_financing(
+        self,
+        shard_key: str,
+        wallet_public_id: str,
+        since: datetime | None = None,
+        until_venue_event_id: int | None = None,
+    ) -> Literal["spot", "margin"] | None:
+        """Classify every witnessed fill from consistent, fully scoped order intent.
+
+        NULL leverage means no borrowing; a positive integral leverage means
+        margin, including leverage one. Missing, foreign, mixed or conflicting
+        evidence never authorizes either classification. Current versions are
+        selected without coordinator-clock filters. An optional current-cycle
+        boundary retains unknown venue timestamps so uncertainty fails closed,
+        and an optional venue-event watermark bounds checkpoint queries to fills
+        at or before that checkpoint.
+        """
+        classifications = await self._load_shard_fill_financing_classifications(
+            shard_key,
+            wallet_public_id,
+            since=since,
+            until_venue_event_id=until_venue_event_id,
+        )
         if classifications == {"spot"}:
             return "spot"
         if classifications == {"margin"}:
             return "margin"
         return None
+
+    async def get_shard_pool_spot_financing(
+        self,
+        shard_key: str,
+        wallet_public_id: str,
+        since: datetime | None = None,
+        until_venue_event_id: int | None = None,
+    ) -> Literal["spot", "margin", "unknown", "conflict"] | None:
+        """Classify active checkpoint pool financing, distinguishing conflicts from absence."""
+        classifications = await self._load_shard_fill_financing_classifications(
+            shard_key,
+            wallet_public_id,
+            since=since,
+            until_venue_event_id=until_venue_event_id,
+        )
+        if classifications is None:
+            return None
+        if "conflict" in classifications or len(classifications) != 1:
+            return "conflict"
+        return next(iter(classifications))
 
     @staticmethod
     def _financing_fill_scope_matches(
@@ -32361,13 +32544,247 @@ class SQLAlchemyRepository(Repository):
             event.shard_key,
         ) == scope and (since is None or event.venue_timestamp is not None)
 
-    @staticmethod
-    async def _get_fill_financing_orders(
+    async def get_fill_financing(
+        self,
+        events: Sequence[VenueEventRow],
+    ) -> dict[int, Literal["spot", "margin", "unknown", "conflict"]]:
+        """Classify durable scoped cash/margin financing for fill venue events.
+
+        Matches each fill against current ``Order`` and ``TradeCommand`` rows
+        within the exact ``(wallet, exchange, instrument, mode, shard_key)``
+        scope. Unanimous ``None`` leverage yields ``"spot"``, unanimous positive
+        integer leverage yields ``"margin"``, absent legacy witnesses yield
+        ``"unknown"``, and contradictory, foreign, or malformed witnesses fail
+        closed to ``"conflict"``.
+        """
+        if not events:
+            return {}
+        client_ids = {
+            cid for event in events if (cid := event.get("client_order_id")) is not None and cid
+        }
+        command_ids = {
+            cmd for event in events if (cmd := event.get("command_public_id")) is not None and cmd
+        }
+        if not client_ids and not command_ids:
+            return {event["id"]: "unknown" for event in events}
+        async with self.session() as session:
+            evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
+        return {
+            event["id"]: self._venue_event_financing_from_evidence(event, evidence)
+            for event in events
+        }
+
+    async def _attach_pnl_timeline_spot_financing(
+        self,
         session: AsyncSession,
-        events: list[VenueEvent],
+        source: _PnlTimelineExecutionPrefixSource,
+        executions: list[PnlTimelineOpeningExecutionRow],
+    ) -> None:
+        """Attach scoped cash/margin financing onto Kraken Spot timeline executions."""
+        spot_rows = [row for row in executions if row["exchange"] == ExchangeEnum.KRAKEN]
+        if not spot_rows:
+            return
+        symbols_by_exec = self._pnl_timeline_symbols_by_execution(source)
+        commands_by_key = self._pnl_timeline_commands_by_fill_key(source.fill_rows)
+        client_ids = {cid for row in spot_rows if (cid := row.get("client_order_id"))}
+        command_ids = {
+            cmd
+            for row in spot_rows
+            for cmd in commands_by_key.get((row["client_order_id"], row["shard_key"]), set())
+        }
+        evidence = await self._load_fill_financing_evidence(session, client_ids, command_ids)
+        for row in spot_rows:
+            row["spot_financing"] = self._classify_pnl_timeline_spot_row(
+                row,
+                source=source,
+                native_symbol=symbols_by_exec.get(row["public_id"]),
+                witness_commands=commands_by_key.get(
+                    (row["client_order_id"], row["shard_key"]),
+                    set(),
+                ),
+                evidence=evidence,
+            )
+
+    @staticmethod
+    def _pnl_timeline_symbols_by_execution(
+        source: _PnlTimelineExecutionPrefixSource,
+    ) -> dict[str, str]:
+        """Map each certified execution to its unique native symbol when proven."""
+        symbols: dict[str, str] = {}
+        for execution, _order, instrument in source.source_rows:
+            if instrument is None:
+                continue
+            names = source.native_symbols_by_symbol_public_id.get(instrument.symbol_public_id, ())
+            if len(names) == 1:
+                symbols[execution.public_id] = next(iter(names))
+        return symbols
+
+    @staticmethod
+    def _pnl_timeline_commands_by_fill_key(
+        fill_rows: Sequence[VenueEvent],
+    ) -> dict[tuple[str | None, str], set[str]]:
+        """Group durable witness command identifiers by ``(client_order_id, shard_key)``."""
+        commands: dict[tuple[str | None, str], set[str]] = {}
+        for witness in fill_rows:
+            if witness.command_public_id:
+                commands.setdefault((witness.client_order_id, witness.shard_key), set()).add(
+                    witness.command_public_id
+                )
+        return commands
+
+    @staticmethod
+    def _classify_pnl_timeline_spot_row(
+        row: PnlTimelineOpeningExecutionRow,
+        *,
+        source: _PnlTimelineExecutionPrefixSource,
+        native_symbol: str | None,
+        witness_commands: set[str],
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
+        """Classify one Kraken Spot timeline execution using the shared financing rules."""
+        if len(witness_commands) > 1:
+            return "conflict"
+        if native_symbol is None or not source.wallet_public_id:
+            return "unknown"
+        command_id = next(iter(witness_commands)) if witness_commands else None
+        scope = (
+            source.wallet_public_id,
+            row["exchange"],
+            native_symbol,
+            source.mode,
+            row["shard_key"],
+        )
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=row["client_order_id"],
+            command_id=command_id,
+            scope=scope,
+            evidence=evidence,
+        )
+
+    @staticmethod
+    def _venue_event_financing_from_evidence(
+        event: VenueEventRow,
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
+        """Classify one fill VenueEventRow using the shared scoped financing rules."""
+        wallet_public_id = event.get("wallet_public_id") or ""
+        if not wallet_public_id:
+            return "unknown"
+        scope = (
+            wallet_public_id,
+            event["exchange"],
+            event["instrument"],
+            event["mode"],
+            event["shard_key"],
+        )
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=event.get("client_order_id"),
+            command_id=event.get("command_public_id"),
+            scope=scope,
+            evidence=evidence,
+        )
+
+    @staticmethod
+    def _resolve_financing_client_id(
+        client_id: str | None,
+        command_id: str | None,
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> tuple[Literal["ok", "unknown", "conflict"], str | None]:
+        """Resolve explicit or uniquely command-derived client order identity."""
+        if client_id:
+            return "ok", client_id
+        if not command_id:
+            return "unknown", None
+        cmd_matches = [item for item in evidence if item.command_public_id == command_id]
+        if not cmd_matches:
+            return "unknown", None
+        if len(cmd_matches) != 1 or not cmd_matches[0].client_order_id:
+            return "conflict", None
+        return "ok", cmd_matches[0].client_order_id
+
+    @staticmethod
+    def _classify_fill_financing(
+        *,
+        client_id: str | None,
+        command_id: str | None,
+        scope: tuple[str, str, str, str, str],
+        evidence: Sequence[_FillFinancingEvidence],
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
+        """Require every matching witness to agree on scope and exact leverage."""
+        status, effective_client_id = SQLAlchemyRepository._resolve_financing_client_id(
+            client_id,
+            command_id,
+            evidence,
+        )
+        if status != "ok":
+            return status
+        matches = [
+            item
+            for item in evidence
+            if item.client_order_id == effective_client_id
+            or (command_id and item.command_public_id == command_id)
+        ]
+        if not matches:
+            return "unknown"
+        if not all(
+            SQLAlchemyRepository._financing_row_scope_matches(
+                item,
+                effective_client_id,
+                command_id,
+                scope,
+            )
+            for item in matches
+        ):
+            return "conflict"
+        command_ids = {item.command_public_id for item in matches if item.command_public_id}
+        if len(command_ids) > 1 or (command_id and not command_ids):
+            return "conflict"
+        leverages = {item.leverage for item in matches}
+        if leverages == {None}:
+            return "spot"
+        if len(leverages) != 1:
+            return "conflict"
+        leverage = next(iter(leverages))
+        return "margin" if type(leverage) is int and leverage > 0 else "conflict"
+
+    @staticmethod
+    async def _load_fill_financing_evidence(
+        session: AsyncSession,
+        client_ids: set[str],
+        command_ids: set[str],
     ) -> list[_FillFinancingEvidence]:
-        """Load current order evidence, retaining unresolved or foreign identities."""
-        client_ids = {event.client_order_id for event in events if event.client_order_id}
+        """Load commands first, then sibling commands and orders for derived client ids."""
+        if not client_ids and not command_ids:
+            return []
+        commands = await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+            session,
+            client_ids,
+            command_ids,
+        )
+        derived_client_ids = {
+            item.client_order_id
+            for item in commands
+            if item.client_order_id and item.client_order_id not in client_ids
+        }
+        all_client_ids = client_ids | derived_client_ids
+        if derived_client_ids:
+            commands = await SQLAlchemyRepository._get_fill_financing_commands_by_ids(
+                session,
+                all_client_ids,
+                command_ids,
+            )
+        orders = await SQLAlchemyRepository._get_fill_financing_orders_by_ids(
+            session,
+            all_client_ids,
+        )
+        return [*orders, *commands]
+
+    @staticmethod
+    async def _get_fill_financing_orders_by_ids(
+        session: AsyncSession,
+        client_ids: set[str],
+    ) -> list[_FillFinancingEvidence]:
+        """Load current order financing evidence for a set of client order ids."""
         result = await session.execute(
             select(Order, Instrument.exchange, Symbol.native_symbol)
             .outerjoin(
@@ -32401,13 +32818,12 @@ class SQLAlchemyRepository(Repository):
         ]
 
     @staticmethod
-    async def _get_fill_financing_commands(
+    async def _get_fill_financing_commands_by_ids(
         session: AsyncSession,
-        events: list[VenueEvent],
+        client_ids: set[str],
+        command_ids: set[str],
     ) -> list[_FillFinancingEvidence]:
-        """Load current create/submit intents by either durable fill identifier."""
-        client_ids = {event.client_order_id for event in events if event.client_order_id}
-        command_ids = {event.command_public_id for event in events if event.command_public_id}
+        """Load current create/submit intents for explicit client or command ids."""
         result = await session.execute(
             select(TradeCommand).where(
                 or_(
@@ -32437,47 +32853,31 @@ class SQLAlchemyRepository(Repository):
         event: VenueEvent,
         evidence: list[_FillFinancingEvidence],
         scope: tuple[str, str, str, str, str],
-    ) -> Literal["spot", "margin"] | None:
+    ) -> Literal["spot", "margin", "unknown", "conflict"]:
         """Require every matching witness to agree on identity and exact leverage."""
-        matches = [
-            item
-            for item in evidence
-            if (event.client_order_id and item.client_order_id == event.client_order_id)
-            or (event.command_public_id and item.command_public_id == event.command_public_id)
-        ]
-        if not matches or not all(
-            SQLAlchemyRepository._financing_intent_scope_matches(item, event, scope)
-            for item in matches
-        ):
-            return None
-        command_ids = {item.command_public_id for item in matches if item.command_public_id}
-        if len(command_ids) > 1 or (event.command_public_id and not command_ids):
-            return None
-        leverages = {item.leverage for item in matches}
-        if leverages == {None}:
-            return "spot"
-        if len(leverages) != 1:
-            return None
-        leverage = next(iter(leverages))
-        if type(leverage) is int and leverage > 0:
-            return "margin"
-        return None
+        return SQLAlchemyRepository._classify_fill_financing(
+            client_id=event.client_order_id,
+            command_id=event.command_public_id,
+            scope=scope,
+            evidence=evidence,
+        )
 
     @staticmethod
-    def _financing_intent_scope_matches(
+    def _financing_row_scope_matches(
         item: _FillFinancingEvidence,
-        event: VenueEvent,
+        client_id: str | None,
+        command_id: str | None,
         scope: tuple[str, str, str, str, str],
     ) -> bool:
         """Reject foreign witnesses and conflicting explicit command identifiers."""
         return (
             (item.wallet_public_id, item.exchange, item.instrument, item.mode) == scope[:4]
             and (item.shard_key is None or item.shard_key == scope[4])
-            and (not event.client_order_id or item.client_order_id == event.client_order_id)
+            and (not client_id or item.client_order_id == client_id)
             and (
-                not event.command_public_id
+                not command_id
                 or item.command_public_id is None
-                or item.command_public_id == event.command_public_id
+                or item.command_public_id == command_id
             )
         )
 
@@ -45138,7 +45538,9 @@ class SQLAlchemyRepository(Repository):
         if len(expected) != len(request.expected):
             raise CandleVoidRefusedError("duplicate_keys")
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="void_candle_versions"
+            )
             current = await self._active_candle_version_keys(session, request.instrument_public_ids)
             if current != expected:
                 raise CandleVoidRefusedError("cohort_changed")
@@ -45177,7 +45579,9 @@ class SQLAlchemyRepository(Repository):
                 before the fence is released.
         """
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="observe_candle_void"
+            )
             readings = dict.fromkeys(keys, CandleVersionReading(known_to=None, active=False))
             for batch in _candle_key_batches(sorted(set(keys))):
                 found = await session.execute(
@@ -46542,11 +46946,23 @@ class DatabaseRepository:
             if isolation != "read committed":
                 raise ValueError("the candle restore requires PostgreSQL READ COMMITTED")
             session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            session.execute(text("LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE"))
+            statement, mode = "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", (
+                "SHARE ROW EXCLUSIVE"
+            )
         elif dialect == "sqlite":
-            session.execute(text("BEGIN IMMEDIATE"))
+            statement, mode = "BEGIN IMMEDIATE", "IMMEDIATE"
         else:
             raise NotImplementedError("the candle restore supports only SQLite and PostgreSQL")
+        requested_at = time.monotonic()
+        try:
+            session.execute(text(statement))
+        except BaseException:
+            report_fence_request_failed("candle_restore", "candles", mode, requested_at)
+            raise
+        record_fence_granted(
+            session.info,
+            FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
+        )
 
     def dispose(self) -> None:
         """Dispose the engine and release open database resources."""

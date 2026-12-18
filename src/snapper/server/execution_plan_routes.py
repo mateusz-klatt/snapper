@@ -174,10 +174,13 @@ def _validate_bracket_prices(
 def _build_bracket_plan_params(
     command: BracketCreateCommand,
     native_instrument: str,
+    source_exchange: str | None = None,
 ) -> JsonObject:
     """Build persisted bracket params."""
     body = command.payload
     params: JsonObject = {"native_instrument": native_instrument}
+    if source_exchange is not None:
+        params["source_exchange"] = source_exchange
     if body.sl_price is not None:
         params["sl_price"] = body.sl_price
     if body.tp_price is not None:
@@ -348,6 +351,7 @@ async def create_bracket(
             params=_build_bracket_plan_params(
                 command,
                 cycle_context.native_instrument,
+                cycle_context.tick_route.source_exchange,
             ),
         ),
         duplicate_detail="Duplicate bracket for this position cycle or idempotency key",
@@ -360,7 +364,7 @@ async def create_bracket(
         as_of=route_context.bus_time,
         detail="Bracket created but not found",
     )
-    service._register_plan(plan, BracketEvaluator())
+    service._register_plan(plan, BracketEvaluator(), tick_route=cycle_context.tick_route)
     await insert_execution_plan_decision_best_effort(
         repo=repo,
         route_context=route_context,
