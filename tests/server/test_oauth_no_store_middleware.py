@@ -1,5 +1,6 @@
 """Tests for shared OAuth path matching and OAuthNoStoreMiddleware / OAuthNoStoreFastAPI."""
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -52,17 +53,10 @@ class _Flags:
         """
         self.values: dict[str, bool] = {"ai_integration_enabled": ai_integration_enabled}
 
-    def get_setting(self, key: str, default: bool) -> bool:
-        """Return the configured boolean setting or ``default``.
-
-        Args:
-            key: Setting name to read.
-            default: Value returned when ``key`` is absent.
-
-        Returns:
-            Boolean value for ``key``.
-        """
-        return self.values.get(key, default)
+    async def ai_integration_enabled(self) -> bool:
+        """Return the live flag; a missing value means on."""
+        await asyncio.sleep(0)
+        return self.values.get("ai_integration_enabled", True)
 
 
 @asynccontextmanager
