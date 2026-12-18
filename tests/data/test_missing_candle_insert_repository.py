@@ -394,7 +394,7 @@ async def test_postgres_serialization_commands_precede_insert_receipt_without_co
         assert "current_setting('lock_timeout')" in commands[1]
         assert "set_config('jit', 'off', true)" in commands[1]
         assert "set_config('plan_cache_mode', 'force_custom_plan', true)" in commands[1]
-        assert "SHARE ROW EXCLUSIVE" in commands[2]
+        assert commands[2] == "LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"
         assert "pg_advisory_xact_lock(k[1], k[2])" in commands[3]
         assert "INSERT INTO candles" in commands[4] and "NOT (EXISTS" in commands[4]
         assert "UPDATE " not in commands[4]
@@ -1550,7 +1550,7 @@ async def test_repair_lock_modes_do_not_change_existing_reconciliation_modes(
 
     Given native repair, insert-only synthesis and both existing reconciliation methods,
     When their transactions begin,
-    Then only the repair paths request ROW EXCLUSIVE while the existing fences stay stronger.
+    Then only the repair paths share their instrument locks while the others exclude writers.
     """
     begin = AsyncMock(wraps=repository._begin_candle_reconciliation_write)
     monkeypatch.setattr(repository, "_begin_candle_reconciliation_write", begin)
@@ -1559,13 +1559,11 @@ async def test_repair_lock_modes_do_not_change_existing_reconciliation_modes(
     await repository.insert_missing_synthesized_candles([synthesized])
     await repository.insert_missing_candles([_row(1)])
     await repository.upsert_historical_synthesized_candles([synthesized])
-    assert [
-        call.kwargs.get("lock_mode", "SHARE ROW EXCLUSIVE") for call in begin.await_args_list
-    ] == [
-        "ROW EXCLUSIVE",
-        "ROW EXCLUSIVE",
-        "SHARE ROW EXCLUSIVE",
-        "SHARE ROW EXCLUSIVE",
+    assert [call.kwargs.get("exclusive", True) for call in begin.await_args_list] == [
+        False,
+        False,
+        True,
+        True,
     ]
 
 

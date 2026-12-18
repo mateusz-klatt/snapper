@@ -265,6 +265,8 @@ from snapper.data.archive_symbols import resolve_archive_symbols
 from snapper.data.candle_fence_timing import FenceHold
 from snapper.data.candle_fence_timing import record_fence_granted
 from snapper.data.candle_fence_timing import report_fence_request_failed
+from snapper.data.candle_instrument_locks import CANDLE_FENCE_MODES
+from snapper.data.candle_instrument_locks import candle_fence_sql
 from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
 from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.candle_void_types import CandleRestoreCounts
@@ -14974,18 +14976,14 @@ class SQLAlchemyRepository(Repository):
         a table lock. Existing natural keys are checked across every knowledge
         version, without an author-time or sentinel filter.
 
-        PostgreSQL retains ``SHARE ROW EXCLUSIVE`` with at most a one-second
-        acquisition wait rather than weakening to ``ROW EXCLUSIVE``, adding
-        advisory locks or locking only touched day partitions: the partial
-        active unique index covers only open-ended rows (not closed-only
-        history), live writers (``upsert_candles``) and catchup share today's
-        partition under recursive ``ROW EXCLUSIVE`` locking (so weakening to
-        ``ROW EXCLUSIVE`` turns concurrent races into batch-aborting or
-        live-row-dropping ``23505`` errors and stops canonical identity lookups
-        from waiting for uncommitted inserts), and per-key advisory locks
-        cannot safely serialize multi-call caller sessions or 1,608-instrument
-        snapshot reads without deadlock risk. Instead, lock hold time is kept
-        minimal by completing validation and lock-free presence filtering before
+        PostgreSQL takes the exclusive advisory lock of every instrument in the
+        batch, waiting at most one second. The partial active unique index
+        covers only open-ended rows (not closed-only history), so without that
+        lock a race with a live writer (``upsert_candles``) of the same
+        instrument would end in batch-aborting or live-row-dropping ``23505``
+        errors, and a canonical identity lookup would not wait for an
+        uncommitted insert. Writers of other instruments are not blocked.
+        Lock hold time is kept minimal by completing validation and lock-free presence filtering before
         locking and bounding the final ``NOT EXISTS`` check with disabled JIT
         and forced custom plans so PostgreSQL prunes unrelated daily leaves at
         plan time. SQLite takes its existing empty-update writer reservation
@@ -14996,7 +14994,10 @@ class SQLAlchemyRepository(Repository):
             rows: Complete native minute rows stamped at actual acquisition.
             session: Optional short caller-managed transaction. PostgreSQL
                 requires READ COMMITTED; callers retain its lock until commit
-                or rollback and must never perform network I/O while holding it.
+                or rollback, must never perform network I/O while holding it,
+                and call this once per transaction: a second call for other
+                instruments would take its locks out of order and could
+                deadlock with a live writer.
 
         Returns:
             Normalized copies inserted by this call. Without a supplied session,
@@ -15285,7 +15286,7 @@ class SQLAlchemyRepository(Repository):
                 existing = set(result.all())
                 return [row for row in normalized if self._candle_natural_key(row) not in existing]
             inserted = await self._insert_missing_candles_in_session(
-                session, normalized, path="repair_missing_candles", lock_mode="ROW EXCLUSIVE"
+                session, normalized, path="repair_missing_candles", exclusive=False
             )
             await session.commit()
             return inserted
@@ -15437,14 +15438,14 @@ class SQLAlchemyRepository(Repository):
         rows: list[CandleUpsertRow],
         *,
         path: str,
-        lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
+        exclusive: bool = True,
     ) -> list[CandleUpsertRow]:
         """Prepare the pruned set-based INSERT before fencing, then execute it under the lock.
 
-        Live catchup callers keep the default ``SHARE ROW EXCLUSIVE`` fence so
-        concurrent ``upsert_candles`` writers (which hold ``ROW EXCLUSIVE``) and
-        ``get_canonical_candle_public_id`` lookups serialize cleanly instead of
-        colliding on ``uq_candle_itf_open`` or reading uncommitted absence.
+        Live catchup callers keep the default exclusive instrument locks so
+        concurrent ``upsert_candles`` writers (which hold them shared) and
+        ``get_canonical_candle_public_id`` lookups of the same instruments
+        serialize cleanly instead of colliding on ``uq_candle_itf_open`` or reading uncommitted absence.
         Statement construction happens prior to acquiring the lock so the hold
         covers only the partition-pruned ``INSERT ... SELECT ... WHERE NOT EXISTS``.
         """
@@ -15454,7 +15455,7 @@ class SQLAlchemyRepository(Repository):
             sqlite_write_lock=False,
             path=path,
             instruments=(row["instrument_public_id"] for row in rows),
-            lock_mode=lock_mode,
+            exclusive=exclusive,
         )
         if self.dialect_name == "sqlite":
             await self._prepare_live_candle_write(session, [])
@@ -15507,14 +15508,16 @@ class SQLAlchemyRepository(Repository):
 
     @staticmethod
     async def _take_candle_fence(
-        session: AsyncSession, statement: str, mode: str, path: str
+        session: AsyncSession, statements: Iterable[str], mode: str, path: str
     ) -> None:
         """Take the candle fence and record its wait, also when the request fails.
 
         Args:
             session: Session whose transaction takes the fence.
-            statement: The locking statement.
-            mode: Lock mode it takes.
+            statements: The locking statements in order. The fence is granted
+                once the last one returns, so a wait in any of them counts as
+                a wait and a failure in any of them as a failed request.
+            mode: Lock mode they take together.
             path: Name of the repository method that asked for the fence.
 
         The connection, whose statements are timed into the hold, is looked
@@ -15524,7 +15527,8 @@ class SQLAlchemyRepository(Repository):
         connection = await session.connection()
         requested_at = time.monotonic()
         try:
-            await session.execute(text(statement))
+            for statement in statements:
+                await session.execute(text(statement))
         except BaseException:
             report_fence_request_failed(path, "candles", mode, requested_at)
             raise
@@ -15534,29 +15538,6 @@ class SQLAlchemyRepository(Repository):
             connection.info,
         )
 
-    @staticmethod
-    async def _take_candle_instrument_locks(
-        session: AsyncSession,
-        instruments: Iterable[str],
-        *,
-        exclusive: bool,
-        budgeted: bool = True,
-    ) -> None:
-        """Take the PostgreSQL advisory lock of each instrument after the table lock.
-
-        Args:
-            session: Session holding the candle table lock.
-            instruments: Instruments the transaction writes or reads to decide a write.
-            exclusive: Exclusive for a reconciler, shared for a writer.
-            budgeted: Share one wait budget between the keys, see
-                :func:`snapper.data.candle_instrument_locks.candle_instrument_lock_sql`.
-        """
-        keys = candle_instrument_lock_keys(instruments)
-        if keys:
-            await session.execute(
-                text(candle_instrument_lock_sql(keys, exclusive=exclusive, budgeted=budgeted))
-            )
-
     async def _begin_candle_reconciliation_write(
         self,
         session: AsyncSession,
@@ -15564,15 +15545,16 @@ class SQLAlchemyRepository(Repository):
         sqlite_write_lock: bool,
         path: str,
         instruments: Iterable[str],
-        lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
+        exclusive: bool = True,
     ) -> None:
-        """Fence all concurrent candle writers after configuring local lock and planner bounds.
+        """Fence concurrent writers of some instruments after setting lock and planner bounds.
 
         The fence's wait and hold are measured under ``path``, the name of
         the operation taking it, see :mod:`snapper.data.candle_fence_timing`.
-        On PostgreSQL the table lock is followed by the advisory lock of
-        every instrument in ``instruments``, shared for ``ROW EXCLUSIVE``
-        and exclusive otherwise, see :mod:`snapper.data.candle_instrument_locks`.
+        On PostgreSQL every caller takes ``ROW EXCLUSIVE`` on the table, which
+        only fences partition steps, and then the advisory lock of every
+        instrument in ``instruments``: exclusive for a reconciler, shared for
+        a writer, see :mod:`snapper.data.candle_instrument_locks`.
         ``instruments`` must name every instrument the transaction writes or
         reads to decide a write, in any timeframe.
         """
@@ -15582,14 +15564,14 @@ class SQLAlchemyRepository(Repository):
                 raise ValueError("missing candle insertion requires PostgreSQL READ COMMITTED")
             await session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
             await self._take_candle_fence(
-                session, f"LOCK TABLE public.candles IN {lock_mode} MODE", lock_mode, path
-            )
-            await self._take_candle_instrument_locks(
-                session, instruments, exclusive=lock_mode != "ROW EXCLUSIVE"
+                session,
+                candle_fence_sql(instruments, exclusive=exclusive),
+                CANDLE_FENCE_MODES[exclusive],
+                path,
             )
         elif self.dialect_name == "sqlite":
             if sqlite_write_lock:
-                await self._take_candle_fence(session, "BEGIN IMMEDIATE", "IMMEDIATE", path)
+                await self._take_candle_fence(session, ("BEGIN IMMEDIATE",), "IMMEDIATE", path)
         else:
             raise NotImplementedError(
                 "missing candle insertion supports only SQLite and PostgreSQL"
@@ -16025,7 +16007,7 @@ class SQLAlchemyRepository(Repository):
                 sqlite_write_lock=False,
                 path="live_candle_write",
                 instruments=lock_instruments,
-                lock_mode="ROW EXCLUSIVE",
+                exclusive=False,
             )
         elif self.dialect_name == "sqlite":
             await session.execute(
@@ -45841,8 +45823,9 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as s:
             if self.dialect_name == "postgresql":
                 await s.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
-                await self._take_candle_instrument_locks(
-                    s, (instrument_public_id,), exclusive=False, budgeted=False
+                keys = candle_instrument_lock_keys((instrument_public_id,))
+                await s.execute(
+                    text(candle_instrument_lock_sql(keys, exclusive=False, budgeted=False))
                 )
             superseded = await self._execute_statement_count(s, statement)
             await s.commit()
@@ -46089,9 +46072,10 @@ class SQLAlchemyRepository(Repository):
     ) -> None:
         """Read some versions' ``known_to`` while holding the candle writer fence.
 
-        The fence conflicts with itself, so a granted fence shows that no void
-        transaction is in progress. ``decide`` runs before the fence is released
-        and the transaction ends without writing.
+        The fence conflicts with itself on the same instruments, so a granted
+        fence shows that no void transaction of them is in progress. ``decide``
+        runs before the fence is released and the transaction ends without
+        writing.
 
         Args:
             keys: Versions to read.
@@ -47537,17 +47521,17 @@ class DatabaseRepository:
             if isolation != "read committed":
                 raise ValueError("the candle restore requires PostgreSQL READ COMMITTED")
             session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            statement, mode = "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", (
-                "SHARE ROW EXCLUSIVE"
-            )
+            statements = candle_fence_sql(instruments, exclusive=True)
+            mode = CANDLE_FENCE_MODES[True]
         elif dialect == "sqlite":
-            statement, mode = "BEGIN IMMEDIATE", "IMMEDIATE"
+            statements, mode = ["BEGIN IMMEDIATE"], "IMMEDIATE"
         else:
             raise NotImplementedError("the candle restore supports only SQLite and PostgreSQL")
         connection_info = session.connection().info
         requested_at = time.monotonic()
         try:
-            session.execute(text(statement))
+            for statement in statements:
+                session.execute(text(statement))
         except BaseException:
             report_fence_request_failed("candle_restore", "candles", mode, requested_at)
             raise
@@ -47556,9 +47540,6 @@ class DatabaseRepository:
             FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
             connection_info,
         )
-        keys = candle_instrument_lock_keys(instruments)
-        if dialect == "postgresql" and keys:
-            session.execute(text(candle_instrument_lock_sql(keys, exclusive=True)))
 
     def dispose(self) -> None:
         """Dispose the engine and release open database resources."""

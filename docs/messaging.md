@@ -1552,7 +1552,8 @@ counts (or the session is closed without either, `outcome=ended`), a wait
 or hold of one second or more, the writer's own lock wait,
 is logged as `slow candle fence: path=... table=... mode=... outcome=...
 held_s=... wait_s=...`, where `path` is the repository method or partition
-step that took the lock. A lock request that fails after waiting that long
+step that took the lock and `mode` tells a reconciler (`INSTRUMENTS EXCLUSIVE`)
+from a writer (`INSTRUMENTS SHARED`). A lock request that fails after waiting that long
 is logged too, as `outcome=lock_failed`, because a waiting request already
 queues the writer behind it. This names the holder behind a burst of candle
 writer lock timeouts. Each line also gives `db_s`, the time from sending each
@@ -1565,7 +1566,7 @@ that times out names the step it stalled in, `phase=resolve`, `fetch` (REST
 history through the egress pool), `read` or `commit` (writes under the fence),
 and `phase_s`, how long that step had run.
 
-**Per-instrument PostgreSQL candle locks (Stage B1 -> B2).** Every PostgreSQL
+**Per-instrument PostgreSQL candle locks.** Every PostgreSQL
 transaction that writes to `candles`, or reads `candles` under the writer fence
 to decide a write, acquires locks in one global order: first the table lock on
 `public.candles`, and then transaction-scoped advisory locks in namespace `673`
@@ -1574,20 +1575,21 @@ ascending signed 32-bit CRC-32 order. Valid UUID strings are normalised to
 canonical lowercase hyphenated form before hashing so different spellings of
 the same PostgreSQL `UUID` map to the same key.
 
-- Writers that take `ROW EXCLUSIVE` on `public.candles` take their instrument
-  advisory locks **shared** (`pg_advisory_xact_lock_shared`), so live writers
-  and additive inserts do not block each other on the same or different
+- Every path takes `ROW EXCLUSIVE` on `public.candles`. That mode doesn't
+  conflict with itself; it only keeps partition steps out.
+- Writers take their instrument advisory locks **shared**
+  (`pg_advisory_xact_lock_shared`), so live writers and additive inserts do not
+  block each other on the same or different instruments.
+- Reconcilers take their instrument advisory locks **exclusive**
+  (`pg_advisory_xact_lock`), so they stop only writers of the same
   instruments.
-- Reconcilers and fenced reads (`SHARE ROW EXCLUSIVE` in Stage B1) take their
-  instrument advisory locks **exclusive** (`pg_advisory_xact_lock`), so they
-  serialise only against writers and reconcilers touching the same instruments
-  once Stage B2 lowers their table lock mode to `ROW EXCLUSIVE`.
 - A shared set of more than 128 instruments, such as the canonical identity
   snapshot a publisher reads at start, takes one wide key (namespace `672`)
   shared in place of its instrument keys, so it uses one entry of PostgreSQL's
   shared lock table. Reconcilers take the wide key exclusive before their
-  instrument keys. They therefore run one at a time, also after Stage B2, and
-  a wide read waits for any reconciler.
+  instrument keys. They therefore run one at a time, a wide read waits for any
+  reconciler, and a write batch of more than 128 instruments, such as a bulk
+  load, makes every reconciler wait.
 - Budgeted callers share a single `1000 ms` total wait budget across all
   instrument keys in the statement (clamped to any tighter session
   `lock_timeout`, restoring the prior `lock_timeout` on return, and raising
@@ -1600,30 +1602,31 @@ the same PostgreSQL `UUID` map to the same key.
 - Partition cutover steps (`daily_partitions`) keep `ACCESS EXCLUSIVE` on
   `public.candles`, which still conflicts with every writer's `ROW EXCLUSIVE`
   table lock.
-- **Two-stage deployment:** Stage B1 deploys these advisory locks while
-  reconcilers still hold `SHARE ROW EXCLUSIVE` on `public.candles`. Once every
-  running process and scheduled command runs Stage B1, Stage B2 lowers
-  reconcilers to `ROW EXCLUSIVE` with zero mixed-binary window.
+- **Mixed versions:** releases before this change took `SHARE ROW EXCLUSIVE` on
+  the table for reconcilers, with the same instrument locks after it. Both
+  versions exclude each other on the same instrument, so they can run side by
+  side during a restart or a rollback. A release without the instrument locks
+  must not write candles next to this one.
 
-| Repository operation / scheduled path | Stage B1 table lock | Advisory lock mode | Wait budget | Planned Stage B2 table lock |
-| --- | --- | --- | --- | --- |
-| `upsert_candles` (live feed writers) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `get_canonical_candle_public_id` (fenced identity read) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `get_canonical_candle_public_ids` (fenced window snapshot) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `insert_missing_native_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `insert_missing_calculated_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `insert_missing_synthesized_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `insert_missing_candles` (catchup) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `correct_false_zero_candles` (repair) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `rebuild_synthesized_candles` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `upsert_historical_synthesized_candles` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `commit_repaired_synthesized_candle` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `void_candle_versions` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `observe_candle_void` (fenced read) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `restore_candle_archive_batch` (archiver restore) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
-| `supersede_current_candles` | `ROW EXCLUSIVE` | shared | unbudgeted | `ROW EXCLUSIVE` |
-| `delete_exported_closed_candles` (archiver prune) | `ROW EXCLUSIVE` | shared | unbudgeted | `ROW EXCLUSIVE` |
-| `daily_partitions` attach / detach / cutover | `ACCESS EXCLUSIVE` | none | step timeout | `ACCESS EXCLUSIVE` |
+| Repository operation / scheduled path | Table lock | Advisory lock mode | Wait budget |
+| --- | --- | --- | --- |
+| `upsert_candles` (live feed writers) | `ROW EXCLUSIVE` | shared | budgeted (1 s) |
+| `get_canonical_candle_public_id` (fenced identity read) | `ROW EXCLUSIVE` | shared | budgeted (1 s) |
+| `get_canonical_candle_public_ids` (fenced window snapshot) | `ROW EXCLUSIVE` | shared | budgeted (1 s) |
+| `insert_missing_native_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) |
+| `insert_missing_calculated_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) |
+| `insert_missing_synthesized_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) |
+| `insert_missing_candles` (catchup) | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `correct_false_zero_candles` (repair) | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `rebuild_synthesized_candles` | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `upsert_historical_synthesized_candles` | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `commit_repaired_synthesized_candle` | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `void_candle_versions` | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `observe_candle_void` (fenced read) | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `restore_candle_archive_batch` (archiver restore) | `ROW EXCLUSIVE` | exclusive | budgeted (1 s) |
+| `supersede_current_candles` | `ROW EXCLUSIVE` | shared | unbudgeted |
+| `delete_exported_closed_candles` (archiver prune) | `ROW EXCLUSIVE` | shared | unbudgeted |
+| `daily_partitions` attach / detach / cutover | `ACCESS EXCLUSIVE` | none | step timeout |
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.

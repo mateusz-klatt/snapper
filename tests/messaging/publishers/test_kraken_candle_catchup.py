@@ -72,6 +72,7 @@ from snapper.messaging.publishers.native_candle_finalizer import is_complete_his
 from tests.helpers.candle_repair import BTC
 from tests.helpers.candle_repair import ETH
 from tests.helpers.candle_repair import seed_instrument
+from tests.helpers.frozen_time import freeze_time_around_running_loop
 
 INSTRUMENT_ID = "00000000-0000-4000-8000-0000000c0001"
 OTHER_INSTRUMENT_ID = "00000000-0000-4000-8000-0000000c0002"
@@ -2763,7 +2764,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
         pass and each attempt.
     """
     fixture = _Fixture()
-    fixture.symbols = ["TRX-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
+    fixture.symbols = ["TRX-USD", "ADA-USD", "DOT-USD", "LTC-USD"]
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         if symbol == "DOT-USD":
@@ -2783,14 +2784,14 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     ):
         await worker.run_sweep()
     requested = [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list]
-    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "TRX-USD"]
+    assert requested == ["ADA-USD", "DOT-USD", "LTC-USD", "TRX-USD"]
     end = NOW.replace(second=0)
     assert {call.args[1:] for call in fixture.client.get_closed_1m_candles.await_args_list} == {
         (end - timedelta(minutes=120), end)
     }
     assert [call.args[0] for call in fixture.committed.await_args_list] == [
         "ADA-USD",
-        "SOL-USD",
+        "LTC-USD",
         "TRX-USD",
     ]
     assert [call.args[0] for call in sleep.await_args_list if call.args[0]] == [0.001] * 5
@@ -4374,7 +4375,7 @@ async def test_unchanged_full_window_preflights_once_per_operation() -> None:
     repository = cast(MagicMock, publisher.repository)
     repository.filter_missing_candles = AsyncMock(return_value=[])
     repository.correct_false_zero_candles = AsyncMock(return_value=[])
-    with freeze_time(_settled(), real_asyncio=True):
+    with freeze_time_around_running_loop(_settled()):
         publisher._recover_voided_candle_windows([HOUR_KEY])
         async with publisher._candle_identity_gate, asyncio.timeout(1):
             await worker.run_pass()
@@ -4474,7 +4475,7 @@ async def test_running_strategy_leg_is_repaired_and_announced_before_other_symbo
         publisher.repository = repository
         early = _CandleRepairKey("AAA-USD", "1h", HOUR)
         late = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
-        with freeze_time(HOUR_END - timedelta(seconds=5), real_asyncio=True) as clock:
+        with freeze_time_around_running_loop(HOUR_END - timedelta(seconds=5)) as clock:
             publisher._recover_voided_candle_windows([early, late])
             await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
             refresh = publisher._strategy_symbol_refresh_task
@@ -4534,7 +4535,7 @@ async def test_newly_due_strategy_symbol_runs_after_only_the_current_batch() -> 
 
     publisher._repair_candle_key = AsyncMock(side_effect=repair)
     with (
-        freeze_time(_settled(), real_asyncio=True) as clock,
+        freeze_time_around_running_loop(_settled()) as clock,
         patch(
             "snapper.messaging.publishers.kraken.list_running_strategy_inputs",
             AsyncMock(return_value={"market.kraken.ZZZ-USD.candles.1h"}),
@@ -4603,7 +4604,7 @@ async def test_ready_repair_backlog_skips_writer_debounce_but_paces_retries(
 
     publisher._repair_candle_key = AsyncMock(side_effect=repair)
     with (
-        freeze_time(_settled(), real_asyncio=True),
+        freeze_time_around_running_loop(_settled()),
         patch("snapper.messaging.publishers.base.monotonic", clock),
         patch("snapper.messaging.publishers.base.asyncio.sleep", record_wait),
     ):
@@ -4643,7 +4644,7 @@ async def test_recoveries_try_all_ready_windows_before_recycling_failed_ones(
     attempts: list[_CandleRepairKey] = []
     seen: set[_CandleRepairKey] = set()
     with (
-        freeze_time(_settled(), real_asyncio=True) as clock,
+        freeze_time_around_running_loop(_settled()) as clock,
         patch("snapper.messaging.publishers.base._RECOVERED_CANDLE_RETRY_S", 1.5),
         patch("snapper.messaging.publishers.base._CANDLE_REPAIR_DEBOUNCE_S", 0),
         patch.object(publisher, "_request_strategy_symbol_refresh"),
@@ -5763,7 +5764,7 @@ async def test_dark_resubscribe_repairs_each_withheld_window_once_in_real_storag
     announced: list[str] = []
     frames: dict[str, tuple[bool, str]] = {}
     with (
-        freeze_time(_dark_minute(39, 30), real_asyncio=True) as clock,
+        freeze_time_around_running_loop(_dark_minute(39, 30)) as clock,
         patch(
             "snapper.messaging.publishers.kraken.native_to_kraken_websocket",
             lambda symbol: symbol.replace("-", "/"),
@@ -5893,21 +5894,21 @@ async def test_eth_eur_heals_over_five_hour_gap_without_running_strategy() -> No
 
 
 @pytest.mark.asyncio
-async def test_valuation_pairs_are_served_within_five_passes_on_a_wildcard_roster() -> None:
+async def test_valuation_pairs_are_served_within_six_passes_on_a_wildcard_roster() -> None:
     """Pairs late in the alphabet do not wait for the roster sweep to heal.
 
     Given: A 1,500-symbol wildcard roster with every default priority pair and no strategy.
-    When: Five default regular passes run.
-    Then: Each priority pair, the stablecoin pairs and XRP-USD included, is requested
-        once with the 719-minute lookback.
+    When: Six default regular passes run.
+    Then: Each priority pair, the stablecoin pairs, XRP-USD and SOL-USD included, is
+        requested with the 719-minute lookback before the first one comes round again.
     """
     fixture = _Fixture()
     pairs = CatchupPolicy.priority_symbols
-    assert {"USDC-EUR", "USDC-USD", "USDT-EUR", "USDT-USD", "XRP-USD"} <= set(pairs)
+    assert {"USDC-EUR", "USDC-USD", "USDT-EUR", "USDT-USD", "XRP-USD", "SOL-USD"} <= set(pairs)
     fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(pairs)
     fixture.client.get_closed_1m_candles.return_value = []
     worker = fixture.worker()
-    for _ in range(5):
+    for _ in range(6):
         await worker.run_pass()
     horizon = NOW.replace(second=0)
     served = [
@@ -5915,7 +5916,9 @@ async def test_valuation_pairs_are_served_within_five_passes_on_a_wildcard_roste
         for call in fixture.client.get_closed_1m_candles.call_args_list
         if call.args[0] in pairs
     ]
-    assert served == [(pair, horizon - timedelta(minutes=719), horizon) for pair in pairs]
+    assert served == [
+        (pair, horizon - timedelta(minutes=719), horizon) for pair in (*pairs, pairs[0])
+    ]
 
 
 def test_eth_eur_receives_priority_reconnect_replay_dark_recovery_and_repair_protection() -> None:
