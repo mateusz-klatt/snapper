@@ -3634,6 +3634,12 @@ without rotating the refresh-token pair. `POST /api/auth/refresh` can
 also return `ws_token` during session rotation, but long-running clients
 should prefer `/api/auth/ws_token`.
 
+A `ws_token` works once. The server checks and spends it in one step, so when
+two connections present the same ticket, one is admitted and the other is closed
+with `4401`. Spent tickets are remembered in the memory of each API worker, so a
+deployment with several workers can admit a ticket once per worker. Request a
+new ticket for every connection attempt, including after a failed one.
+
 Client-originated control frames (`authenticate`, `reauth`,
 `subscribe`, `unsubscribe`, `get_subscriptions`, `ping`) inherit
 `StrictDataSchema`; clients must stamp `public_id`, `session_id`,
