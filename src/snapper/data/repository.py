@@ -47542,6 +47542,29 @@ class OneshotScope:
     instrument: str
 
 
+async def close_open_setting(session: AsyncSession, key: str, bus_time: datetime) -> str | None:
+    """Close the open version of one setting under a row lock.
+
+    On PostgreSQL a writer that replaces the same key while this call waits
+    leaves the first read empty, although its new version is open. The second
+    read finds that version, so an existing setting is never reported missing.
+
+    Args:
+        session: Caller-owned transaction reserved with ``begin_scd2_write``.
+        key: Setting key to close.
+        bus_time: Closing time. A version that starts later closes at its own start.
+
+    Returns:
+        The category of the closed version, or ``None`` without an open version.
+    """
+    query = select(Setting).where(*where_open_setting(key)).with_for_update()
+    setting = await session.scalar(query) or await session.scalar(query)
+    if setting is None:
+        return None
+    setting.known_to = max(bus_time, setting.timestamp)
+    return setting.category
+
+
 async def oneshot_setting_values(session: AsyncSession, key: str) -> list[str]:
     """Return open setting values for one key.
 

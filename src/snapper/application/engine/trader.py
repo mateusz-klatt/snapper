@@ -4479,11 +4479,8 @@ class TraderCoordinator(RegisterableProcess):
             caps_enforcer=self._caps_enforcer,
         )
 
-    def _handle_settings_update(self, payload: bytes) -> None:
-        """Handle settings change event from ZMQ.
-
-        Updates local settings cache when a setting is changed elsewhere
-        in the system.
+    async def _handle_settings_update(self, payload: bytes) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
             payload: JSON-encoded settings change data.
@@ -4492,9 +4489,8 @@ class TraderCoordinator(RegisterableProcess):
             message = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(message.value)
-                settings_service._cache[message.key] = parsed_value
-                logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")
+                await settings_service.refresh_key(message.key)
+                logger.info(f"ZMQTrader: Setting {message.key} refreshed via ZMQ event")
         except Exception as e:
             logger.error(f"ZMQTrader: Error handling settings update: {e}")
 
@@ -7289,7 +7285,7 @@ class TraderCoordinator(RegisterableProcess):
                     SymbolMapperService.get_instance().trigger_cache_invalidation(fail_fast=False)
                     continue
                 if topic_str == "system.settings":
-                    self._handle_settings_update(msg_bytes)
+                    await self._handle_settings_update(msg_bytes)
                     continue
                 if topic_str.startswith("orders.events."):
                     await self._dispatch_order_event(topic_str, msg_bytes)

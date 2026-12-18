@@ -3121,6 +3121,12 @@ X-CSRF-Token: <csrf_token>
 
 Soft-delete a setting by key (sets `known_to` to current time).
 
+The API process forgets the value at once. The trader, the executors, the feed
+publishers and the strategies read the key again when the `system.settings`
+message reaches them. A service that was disconnected at that moment keeps the
+old value until its next restart, so restart the services after withdrawing a
+credential.
+
 **Request:**
 
 ```http
