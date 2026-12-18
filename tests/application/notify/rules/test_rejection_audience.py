@@ -21,7 +21,7 @@ from snapper.messaging.schemas.data import OrderData
 
 NOW = datetime(2026, 12, 18, 18, 0, tzinfo=UTC)
 TOPIC = "orders.events.kraken.BTC-USD.rejected"
-KEY = "reduction.wallet-1.kraken.BTC-USD.sell"
+KEY = "refused_reduction.wallet-1.kraken.BTC-USD"
 
 
 @dataclass(frozen=True)
@@ -77,7 +77,7 @@ def _repo(*, owners: list[str], observers: list[str], notified: list[str]) -> Ma
         *, user_public_id: str, dedup_key: str, since: datetime
     ) -> list[dict[str, str]]:
         """Return an earlier alert for the users who already got one."""
-        assert dedup_key.endswith(KEY)
+        assert dedup_key == KEY
         assert since == NOW - timedelta(seconds=REFUSED_REDUCTION_WINDOW_SECONDS)
         return [{"public_id": "earlier"}] if user_public_id in notified else []
 
@@ -117,7 +117,7 @@ async def test_refused_strategy_close_notifies_the_wallet_owners(
     for row in rows:
         assert row["alert_type"] == rule.alert_type
         assert row.get("is_safety_critical") is True
-        assert row.get("dedup_key") == f"{rule.alert_type}.{KEY}"
+        assert row.get("dedup_key") == KEY
         assert reason in row["body"]
     repo.list_users_with_permission.assert_not_awaited()
 

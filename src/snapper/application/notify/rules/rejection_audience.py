@@ -30,6 +30,9 @@ REFUSED_REDUCTION_WINDOW_SECONDS: Final[int] = 900
 Every retry is a new order, so the client order id cannot identify repeats.
 """
 
+REFUSED_REDUCTION_KEY_PREFIX: Final[str] = "refused_reduction"
+"""Start of the key that all alerts about one refused close share."""
+
 
 @dataclass(frozen=True, slots=True)
 class RejectionAudience:
@@ -42,6 +45,21 @@ class RejectionAudience:
 
     dedup_key: str
     operators: dict[str, str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedReduction:
+    """Position whose reduction was refused.
+
+    Attributes:
+        wallet_public_id: Wallet that holds it, or an empty string.
+        exchange: Execution venue.
+        instrument: Instrument symbol.
+    """
+
+    wallet_public_id: str
+    exchange: str
+    instrument: str
 
 
 def _is_live_reduction(data: OrderData) -> bool:
@@ -61,25 +79,70 @@ def _is_live_reduction(data: OrderData) -> bool:
 
 
 async def _wallet_audience(
-    data: OrderData, repo: Repository, now: datetime
+    position: RefusedReduction, repo: Repository, now: datetime
 ) -> dict[str, str | None]:
     """Return the wallet's owners, or every system observer when it has none."""
     owners: dict[str, str | None] = {}
-    if data.wallet_public_id:
+    if position.wallet_public_id:
         owners.update(
             await resolve_portfolio_drift_recipient_operators(
-                repo=repo, wallet_public_id=data.wallet_public_id, now=now
+                repo=repo, wallet_public_id=position.wallet_public_id, now=now
             )
         )
     if owners:
         return owners
     observers = await repo.list_users_with_permission(Permission.READ_SYSTEM_STATUS.value)
     if not observers:
-        logger.error(
-            "Refused live reduction has nobody to notify (client_order_id={})",
-            data.client_order_id,
-        )
+        logger.error("Refused live reduction has nobody to notify: {}", position)
     return dict.fromkeys(observers)
+
+
+async def resolve_reduction_audience(
+    position: RefusedReduction, repo: Repository, now: datetime
+) -> RejectionAudience:
+    """Find the users to notify that a live position was not reduced.
+
+    Args:
+        position: Position that stays open.
+        repo: Repository for wallet owners, users and earlier alerts.
+        now: Entry-boundary timestamp threaded from the sidecar.
+
+    Returns:
+        The wallet's owners, or the system observers when it has none, without
+        users who got an alert about this position in the last 15 minutes.
+    """
+    key = ".".join(
+        (
+            REFUSED_REDUCTION_KEY_PREFIX,
+            position.wallet_public_id,
+            position.exchange,
+            position.instrument,
+        )
+    )
+    candidates = await _wallet_audience(position, repo, now)
+    return await _without_notified(key, candidates, repo, now, REFUSED_REDUCTION_WINDOW_SECONDS)
+
+
+async def _without_notified(
+    key: str,
+    candidates: dict[str, str | None],
+    repo: Repository,
+    now: datetime,
+    window_seconds: int,
+) -> RejectionAudience:
+    """Drop the users who already got an alert with this key in the window."""
+    operators = {
+        user: operator
+        for user, operator in candidates.items()
+        if not await check_dedup_window(
+            repo=repo,
+            user_public_id=user,
+            dedup_key=key,
+            window_seconds=window_seconds,
+            now=now,
+        )
+    }
+    return RejectionAudience(key, operators)
 
 
 async def resolve_rejection_audience(
@@ -103,31 +166,20 @@ async def resolve_rejection_audience(
         The audience without users who already got this alert in the window.
     """
     if data.user_public_id:
-        key = f"{alert_type}.{data.client_order_id}"
-        candidates: dict[str, str | None] = {data.user_public_id: data.operator_public_id}
-    elif _is_live_reduction(data):
-        key = (
-            f"{alert_type}.reduction.{data.wallet_public_id}."
-            f"{data.exchange}.{data.instrument}.{data.side}"
+        return await _without_notified(
+            f"{alert_type}.{data.client_order_id}",
+            {data.user_public_id: data.operator_public_id},
+            repo,
+            now,
+            window_seconds,
         )
-        window_seconds = REFUSED_REDUCTION_WINDOW_SECONDS
-        candidates = await _wallet_audience(data, repo, now)
-    else:
-        logger.info(
-            "{}: no alert for an order without a user (client_order_id={})",
-            alert_type,
-            data.client_order_id,
+    if _is_live_reduction(data):
+        return await resolve_reduction_audience(
+            RefusedReduction(data.wallet_public_id, data.exchange, data.instrument), repo, now
         )
-        return RejectionAudience("", {})
-    operators = {
-        user: operator
-        for user, operator in candidates.items()
-        if not await check_dedup_window(
-            repo=repo,
-            user_public_id=user,
-            dedup_key=key,
-            window_seconds=window_seconds,
-            now=now,
-        )
-    }
-    return RejectionAudience(key, operators)
+    logger.info(
+        "{}: no alert for an order without a user (client_order_id={})",
+        alert_type,
+        data.client_order_id,
+    )
+    return RejectionAudience("", {})
