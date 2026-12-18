@@ -6787,6 +6787,7 @@ class TraderCoordinator(RegisterableProcess):
             interval_seconds=max(1.0, _bootstrap_settings.paired_execution_assembly_timeout_s / 2),
             outbox=self.outbox,
         )
+        self.guard_scanner.publisher = getattr(self, "msg_publisher", None)
         return asyncio.create_task(self.guard_scanner.run())
 
     def _create_live_halt_sweeper_task(self) -> asyncio.Task[None] | None:

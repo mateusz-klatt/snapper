@@ -37,6 +37,9 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
         exchange: Execution venue.
         instrument: Instrument symbol.
         reason: Short refusal code without database details.
+        paired_leg: Set when the close compensates one leg of a broken pair:
+            ``waiting`` while it is retried, ``manual`` once only an operator
+            can close it.
     """
 
     type: Literal["strategy_close_refused"] = "strategy_close_refused"
@@ -45,6 +48,33 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
     exchange: str
     instrument: str
     reason: str
+    paired_leg: Literal["waiting", "manual"] | None = None
+
+
+def _is_temporary(page: StrategyCloseRefusedPage) -> bool:
+    """Return whether a later attempt may still close the position."""
+    if page.paired_leg is not None:
+        return page.paired_leg == "waiting"
+    return page.reason in _TEMPORARY_REASONS
+
+
+def _body(page: StrategyCloseRefusedPage) -> str:
+    """Describe the open position and who still tries to close it."""
+    place = f"{page.instrument} on {page.exchange}"
+    if page.paired_leg == "waiting":
+        return (
+            f"{page.strategy_name} cannot close one leg of a broken pair yet, {place}: "
+            f"{page.reason}. The leg is open and unhedged. Snapper is still trying."
+        )
+    if page.paired_leg == "manual":
+        return (
+            f"{page.strategy_name} stopped trying to close one leg of a broken pair, {place}: "
+            f"{page.reason}. The leg is open and unhedged. An operator must close it."
+        )
+    return (
+        f"{page.strategy_name} could not close {place}: "
+        f"{page.reason}. The position may still be open."
+    )
 
 
 class StrategyCloseRefusedRule(AlertRule):
@@ -90,7 +120,8 @@ class StrategyCloseRefusedRule(AlertRule):
                 page.wallet_public_id,
                 page.exchange,
                 page.instrument,
-                temporary=page.reason in _TEMPORARY_REASONS,
+                temporary=_is_temporary(page),
+                paired=page.paired_leg is not None,
             ),
             repo,
             now,
@@ -104,10 +135,7 @@ class StrategyCloseRefusedRule(AlertRule):
                 priority=self.priority,
                 is_safety_critical=self.is_safety_critical,
                 title="Strategy close refused",
-                body=(
-                    f"{page.strategy_name} could not close {page.instrument} on {page.exchange}: "
-                    f"{page.reason}. The position may still be open."
-                ),
+                body=_body(page),
                 payload={"reason": page.reason, "body_suppressed": False},
                 dedup_key=audience.dedup_key,
                 thread_key=f"{self.thread_key_prefix}.{page.wallet_public_id}",

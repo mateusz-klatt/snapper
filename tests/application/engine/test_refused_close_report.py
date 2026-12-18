@@ -280,3 +280,48 @@ async def test_failed_report_never_reaches_the_signal_path(desk: _Desk) -> None:
     desk.coordinator.msg_publisher = None
     await desk.coordinator._report_refused_close(_signal(), "refused")
     desk.send.assert_awaited_once()
+
+
+async def test_open_paired_leg_alerts_apart_from_rejected_orders(desk: _Desk) -> None:
+    """Tell the owners about an open leg although its order was just rejected.
+
+    Given: Final and temporary alerts for the same position within the window.
+    When: The notices for a waiting leg and for a leg handed to an operator arrive.
+    Then: Each alerts once under its own key and says that the leg is unhedged.
+    """
+    prefix = "refused_reduction"
+    scope = f"{WALLET}.kraken.BTC-USD"
+    stored = [f"{prefix}.final.{scope}", f"{prefix}.temporary.{scope}"]
+    await desk.coordinator._report_refused_close(_signal(), LIVE_HALT_LATCHED)
+    page = desk.send.await_args_list[0].args[1]
+
+    async def earlier(
+        *, user_public_id: str, dedup_key: str, since: datetime
+    ) -> list[dict[str, str]]:
+        """Return an alert when this key already fired."""
+        assert (user_public_id, since < NOW) == ("owner-1", True)
+        return [{"public_id": "earlier"}] if dedup_key in stored else []
+
+    repo = MagicMock(
+        list_active_scope_grants_for_wallet=AsyncMock(
+            return_value=[{"operator_public_id": "desk-1"}]
+        ),
+        list_users_with_operator_membership=AsyncMock(return_value=["owner-1"]),
+        list_alert_events_with_dedup_key=AsyncMock(side_effect=earlier),
+    )
+    rule = load_default_registry().get_longest_match(STRATEGY_CLOSE_REFUSED_TOPIC)[0]
+    bodies: list[str] = []
+    for state in ("waiting", "waiting", "manual", "manual"):
+        payload = page.model_copy(update={"paired_leg": state}).to_json().encode("utf-8")
+        rows = await rule.evaluate(STRATEGY_CLOSE_REFUSED_TOPIC, payload, repo, NOW)
+        stored.extend(str(row.get("dedup_key")) for row in rows)
+        bodies.extend(row["body"] for row in rows)
+    place = f"BTC-USD on kraken: {LIVE_HALT_LATCHED}. The leg is open and unhedged."
+    assert bodies == [
+        f"sma50 cannot close one leg of a broken pair yet, {place} Snapper is still trying.",
+        (
+            f"sma50 stopped trying to close one leg of a broken pair, {place} "
+            "An operator must close it."
+        ),
+    ]
+    assert stored[2:] == [f"{prefix}.paired_temporary.{scope}", f"{prefix}.paired_final.{scope}"]
