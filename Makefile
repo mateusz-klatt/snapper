@@ -292,14 +292,14 @@ sync-gitlinks:
 	$(VENV_PY) scripts/sync_submodule_gitlinks.py
 
 sync-docker-tool-pins:
-	$(VENV_PY) scripts/update_tool_pins.py
+	$(VENV_PY) -m scripts.update_tool_pins
 
 update: refresh sync-docker-tool-pins
 	$(info All dependencies and Docker build-tool pins refreshed!)
 
 pre-refresh:
 	$(info Synchronizing pre-commit hook versions from pyproject.toml...)
-	$(VENV_PY) scripts/sync_precommit.py
+	$(VENV_PY) -m scripts.sync_precommit
 	$(info Pre-commit hooks refreshed!)
 
 fmt:
