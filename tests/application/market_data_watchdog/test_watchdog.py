@@ -39,6 +39,7 @@ from snapper.application.market_data_watchdog.watchdog import _resolve_interval
 from snapper.application.market_data_watchdog.watchdog import _resolve_threshold
 from snapper.core.types import HealthStatusEnum
 from snapper.data.repository import Repository
+from snapper.data.repository_types import LiveCandleEvidence
 from snapper.data.repository_types import MarketDataFreshnessRow
 from snapper.messaging.schemas.data import HeartbeatData
 
@@ -619,3 +620,105 @@ class TestBurst:
         assert publisher.send.await_count == 6
         _topic, frame = publisher.send.await_args.args
         assert frame.sequence == 6
+
+
+def _evidence(
+    latest: datetime | None = None,
+    received: datetime | None = None,
+    executed: datetime | None = None,
+) -> LiveCandleEvidence:
+    """Build one live-candle evidence record."""
+    return LiveCandleEvidence(
+        latest_open_at=latest, trade_received_at=received, trade_executed_at=executed
+    )
+
+
+class TestLiveCandles:
+    """Refilled candles must not hide that the live stream has stopped."""
+
+    @staticmethod
+    def _watchdog(
+        monkeypatch: pytest.MonkeyPatch, *, threshold: int = 600
+    ) -> tuple[MarketDataWatchdog, MagicMock, MagicMock]:
+        """Build a watchdog for Kraken whose candles of any kind always look fresh."""
+        monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+        repo = _make_repo([])
+
+        async def fresh(
+            *, exchanges: tuple[str, ...], now: datetime
+        ) -> list[MarketDataFreshnessRow]:
+            """Return a refilled Kraken candle two minutes old at every tick."""
+            return [_row("kraken", now - timedelta(minutes=2))]
+
+        repo.get_latest_candle_open_at_by_exchange = fresh
+        repo.get_live_candle_evidence = AsyncMock(return_value=_evidence())
+        publisher = _make_publisher()
+        watchdog = _make_watchdog(
+            repo, publisher, exchange_thresholds={"kraken": threshold} if threshold != 600 else {}
+        )
+        watchdog.require_live_candles(lambda: frozenset({"kraken"}))
+        return watchdog, repo, publisher
+
+    @pytest.mark.asyncio
+    async def test_stop_is_reported_with_the_delay_of_trades(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The alert counts from the last live candle and shows how late trades are.
+
+        Given: A tick that sees a live candle, then only refilled ones.
+        When: The silence is just below the threshold, and then reaches it.
+        Then: Only the second tick sends the burst, with the age and delay of the
+            newest trade.
+        """
+        watchdog, repo, publisher = self._watchdog(monkeypatch)
+        live = _NOW - timedelta(minutes=2)
+        repo.get_live_candle_evidence.return_value = _evidence(live)
+        await watchdog._tick(now=_NOW)
+        reached = live + timedelta(seconds=660)
+        repo.get_live_candle_evidence.return_value = _evidence(
+            None, reached - timedelta(seconds=4), reached - timedelta(seconds=173)
+        )
+        await watchdog._tick(now=reached - timedelta(seconds=1))
+        publisher.send.assert_not_awaited()
+        await watchdog._tick(now=reached)
+        assert publisher.send.await_count == 3
+        frame = publisher.send.await_args.args[1]
+        assert frame.status is HealthStatusEnum.WARNING
+        assert frame.meta["reason"] == "live_candles_stopped"
+        assert frame.meta["silent_seconds"] == 600
+        assert frame.meta["last_trade_age_seconds"] == 4
+        assert frame.meta["last_trade_late_seconds"] == 169
+        repo.get_live_candle_evidence.assert_awaited_with(
+            exchange="kraken", since=reached - timedelta(seconds=660), now=reached
+        )
+
+    @pytest.mark.asyncio
+    async def test_clock_starts_at_the_first_check(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stop that began before the API started is still reported.
+
+        Given: No live candle and no trade since the watchdog started.
+        When: The first tick runs, and another one after the threshold.
+        Then: The first is silent, and the second reports the stop without a trade.
+        """
+        watchdog, _repo, publisher = self._watchdog(monkeypatch)
+        await watchdog._tick(now=_NOW)
+        publisher.send.assert_not_awaited()
+        await watchdog._tick(now=_NOW + timedelta(seconds=600))
+        frame = publisher.send.await_args.args[1]
+        assert frame.meta["last_trade_age_seconds"] is None
+        assert frame.meta["last_trade_late_seconds"] is None
+
+    @pytest.mark.asyncio
+    async def test_unmonitored_exchange_is_not_queried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A threshold of zero also turns off the check of live candles.
+
+        Given: Kraken with a threshold of zero.
+        When: A tick runs.
+        Then: The live candles are not read and nothing is sent.
+        """
+        watchdog, repo, publisher = self._watchdog(monkeypatch, threshold=0)
+        await watchdog._tick(now=_NOW)
+        repo.get_live_candle_evidence.assert_not_awaited()
+        publisher.send.assert_not_awaited()

@@ -492,6 +492,7 @@ from snapper.data.repository_types import InstrumentSymbolRow
 from snapper.data.repository_types import InstrumentTickRouteRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
 from snapper.data.repository_types import InstrumentValuationMetadataRow
+from snapper.data.repository_types import LiveCandleEvidence
 from snapper.data.repository_types import MarketDataCoverageRow
 from snapper.data.repository_types import MarketDataFreshnessRow
 from snapper.data.repository_types import MarketSnapshotFreshnessRow
@@ -12020,6 +12021,24 @@ class Repository(ABC):
         Returns:
             One :class:`MarketDataFreshnessRow` per exchange with at
             least one active instrument, ordered by exchange.
+        """
+        ...
+
+    @abstractmethod
+    async def get_live_candle_evidence(
+        self, *, exchange: str, since: datetime, now: datetime
+    ) -> LiveCandleEvidence:
+        """Return the newest candle an exchange built from live trades.
+
+        See :meth:`SQLAlchemyRepository.get_live_candle_evidence`.
+
+        Args:
+            exchange: Exchange identifier.
+            since: Inclusive lower bound of the search.
+            now: Reference instant for the active-instrument predicate.
+
+        Returns:
+            The newest such candle, or without one the newest received trade.
         """
         ...
 
@@ -45884,6 +45903,57 @@ class SQLAlchemyRepository(Repository):
                 )
                 for row in result.all()
             ]
+
+    async def get_live_candle_evidence(
+        self, *, exchange: str, since: datetime, now: datetime
+    ) -> LiveCandleEvidence:
+        """Return the newest candle an exchange built from live trades.
+
+        Only ``source = 'calculated'`` 1m candles count. Refilled venue candles
+        are ``native``, and a repaired higher timeframe or a flat minute is
+        ``synthesized``; neither proves that the live stream still works. The
+        trade is read by its receipt time and looked up in at most one extra
+        day of venue time, which keeps both reads within recent partitions.
+
+        Args:
+            exchange: Exchange identifier.
+            since: Inclusive lower bound of the search.
+            now: Reference instant for the active-instrument predicate.
+
+        Returns:
+            The newest such candle, or without one the newest received trade.
+        """
+        active = (Instrument.exchange == exchange, *where_active(Instrument, now))
+        latest_per_instrument = (
+            select(func.max(Candle.open_at))
+            .where(
+                Candle.instrument_public_id == Instrument.public_id,
+                Candle.open_at >= since,
+                Candle.timeframe == "1m",
+                Candle.source == "calculated",
+            )
+            .correlate(Instrument)
+            .scalar_subquery()
+        )
+        newest_trade = (
+            select(Trade.timestamp, Trade.executed_at)
+            .join(Instrument, Trade.instrument_public_id == Instrument.public_id)
+            .where(
+                *active,
+                Trade.timestamp >= since,
+                Trade.executed_at >= since - timedelta(days=1),
+            )
+            .order_by(Trade.timestamp.desc())
+            .limit(1)
+        )
+        async with self.session() as s:
+            latest_open_at = await s.scalar(select(func.max(latest_per_instrument)).where(*active))
+            trade = None if latest_open_at is not None else (await s.execute(newest_trade)).first()
+        return LiveCandleEvidence(
+            latest_open_at=latest_open_at,
+            trade_received_at=None if trade is None else trade.timestamp,
+            trade_executed_at=None if trade is None else trade.executed_at,
+        )
 
     async def upsert_instrument_feed_health(
         self, rows: list[InstrumentFeedHealthUpsertRow]

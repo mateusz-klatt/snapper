@@ -82,6 +82,19 @@ with `read:system_status` — about one page per hour per silent
 exchange, with `meta` carrying `silent_seconds`, `threshold_seconds`,
 and `latest_candle_open_at` for forensics.
 
+With `spot_candle_source = trade_built`, a second check covers `kraken`.
+The history catch-up keeps inserting venue candles while the live stream
+stands still, so the newest candle alone looks fresh. The watchdog also
+looks for the newest 1m candle built from live trades
+(`source = calculated`). When there is none within the same threshold, it
+sends the same burst with `reason = live_candles_stopped`. `meta` then also
+holds `last_trade_age_seconds`, how long ago the newest stored trade was
+received, and `last_trade_late_seconds`, how late that trade arrived after it
+happened. A small age and a small delay mean that trades arrive but no candle
+is built from them. A large delay means that the feed is behind. Both are
+`null` when no trade was received within the threshold. After a start the
+clock begins at the first check.
+
 Scheduled venue closures are suppressed via the shared CME calendar
 (`core/market_hours.py`), whose schedule is defined in Chicago wall
 time (CT) and converted per call: `kraken_equities` never alerts

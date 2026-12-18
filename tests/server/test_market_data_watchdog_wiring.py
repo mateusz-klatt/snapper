@@ -7,6 +7,7 @@ rest of the lifespan, and the stop helper tolerates the absent
 attribute left behind by a failed start.
 """
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -15,6 +16,7 @@ import pytest
 
 from snapper.server.app import _start_market_data_watchdog
 from snapper.server.app import _stop_market_data_watchdog
+from snapper.server.app import _trade_built_candle_exchanges
 
 
 class TestStartMarketDataWatchdogHelper:
@@ -91,6 +93,31 @@ class TestStartMarketDataWatchdogHelper:
         assert constructed == [{"repo": repo_sentinel, "msg_publisher": publisher}]
         get_repository.assert_called_once_with("sqlite+aiosqlite:///:memory:")
         assert isinstance(app.state.market_data_watchdog, SucceedingWatchdog)
+
+
+@pytest.mark.asyncio
+async def test_start_passes_on_the_exchanges_that_need_live_candles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only trade-built Kraken spot needs candles from live trades.
+
+    Given: A watchdog stand-in and a live settings object.
+    When: The startup helper runs, and the candle source then changes.
+    Then: The stand-in receives a callable that follows the setting.
+    """
+    watchdog = MagicMock(start=AsyncMock())
+    monkeypatch.setattr("snapper.server.app.MarketDataWatchdog", MagicMock(return_value=watchdog))
+    monkeypatch.setattr("snapper.server.app.get_repository", MagicMock())
+    settings = MagicMock(spot_candle_source="trade_built")
+    await _start_market_data_watchdog(
+        SimpleNamespace(state=SimpleNamespace()),
+        db_url="sqlite+aiosqlite:///:memory:",
+        live_candle_exchanges=partial(_trade_built_candle_exchanges, settings),
+    )
+    exchanges = watchdog.require_live_candles.call_args.args[0]
+    assert exchanges() == frozenset({"kraken"})
+    settings.spot_candle_source = "native"
+    assert exchanges() == frozenset()
 
 
 class TestStopMarketDataWatchdogHelper:

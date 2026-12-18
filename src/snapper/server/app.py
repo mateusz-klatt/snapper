@@ -41,6 +41,7 @@ import datetime as dt
 import os
 import uuid
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
@@ -48,6 +49,7 @@ from dataclasses import asdict
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 from typing import Annotated
 from typing import Any
 from typing import cast
@@ -554,11 +556,26 @@ async def _stop_system_metrics_snapshotter(app: FastAPI) -> None:
     await snapshotter.stop()
 
 
+def _trade_built_candle_exchanges(settings: AppSettings) -> frozenset[str]:
+    """Return the exchanges whose live candles are built here but refilled by the venue.
+
+    Args:
+        settings: Application settings, read on every call.
+
+    Returns:
+        Kraken spot in ``trade_built`` mode, otherwise nothing.
+    """
+    if settings.spot_candle_source != "trade_built":
+        return frozenset()
+    return frozenset({str(ExchangeEnum.KRAKEN)})
+
+
 async def _start_market_data_watchdog(
     app: FastAPI,
     *,
     db_url: str,
     msg_publisher: MessagePublisher | None = None,
+    live_candle_exchanges: Callable[[], frozenset[str]] | None = None,
 ) -> None:
     """Build + start the :class:`MarketDataWatchdog`.
 
@@ -575,12 +592,16 @@ async def _start_market_data_watchdog(
         db_url: SQLAlchemy URL for the freshness-query repository.
         msg_publisher: Shared ZMQ publisher for the synthetic silence
             heartbeats. ``None`` degrades to detection + logging only.
+        live_candle_exchanges: Exchanges whose candles must also come from
+            live trades, read on every tick.
     """
     try:
         watchdog = MarketDataWatchdog(
             repo=get_repository(db_url),
             msg_publisher=msg_publisher,
         )
+        if live_candle_exchanges is not None:
+            watchdog.require_live_candles(live_candle_exchanges)
         await watchdog.start()
     except Exception:
         logger.exception("MarketDataWatchdog startup failed — exchange-silence alerting is offline")
@@ -1376,7 +1397,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await _start_system_metrics_snapshotter(
             app, db_url=settings.db_url, msg_publisher=user_publisher
         )
-        await _start_market_data_watchdog(app, db_url=settings.db_url, msg_publisher=user_publisher)
+        await _start_market_data_watchdog(
+            app,
+            db_url=settings.db_url,
+            msg_publisher=user_publisher,
+            live_candle_exchanges=partial(_trade_built_candle_exchanges, settings),
+        )
         _start_trade_integrity_watchdog(
             app,
             db_url=settings.db_url,
