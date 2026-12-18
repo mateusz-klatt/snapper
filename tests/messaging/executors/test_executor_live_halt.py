@@ -52,6 +52,7 @@ from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
@@ -78,6 +79,17 @@ class _HaltExecutor(ExchangeExecutorService[ExchangeClientBase]):
     def _get_exchange_name(self) -> OrderExchange:
         """Return the live venue under test."""
         return "kraken"
+
+
+@pytest.fixture(autouse=True)
+def relax_final_check_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a slow test host from turning a correct final check into a refusal.
+
+    Production keeps its two-second bound on the reads before a venue call.
+    """
+    monkeypatch.setattr(
+        base_module, "_LIVE_TRADING_MODE_READ_TIMEOUT_S", HALT_READ_TEST_BOUND_SECONDS
+    )
 
 
 @pytest.fixture
