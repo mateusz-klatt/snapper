@@ -64,7 +64,7 @@ def _body(page: StrategyCloseRefusedPage) -> str:
     if page.paired_leg == "waiting":
         return (
             f"{page.strategy_name} cannot close one leg of a broken pair yet, {place}: "
-            f"{page.reason}. The leg is open and unhedged. Attempts continue."
+            f"{page.reason}. The leg is open and unhedged. Snapper is still trying."
         )
     if page.paired_leg == "manual":
         return (

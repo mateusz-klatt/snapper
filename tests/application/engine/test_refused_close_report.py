@@ -318,7 +318,7 @@ async def test_open_paired_leg_alerts_apart_from_rejected_orders(desk: _Desk) ->
         bodies.extend(row["body"] for row in rows)
     place = f"BTC-USD on kraken: {LIVE_HALT_LATCHED}. The leg is open and unhedged."
     assert bodies == [
-        f"sma50 cannot close one leg of a broken pair yet, {place} Attempts continue.",
+        f"sma50 cannot close one leg of a broken pair yet, {place} Snapper is still trying.",
         (
             f"sma50 stopped trying to close one leg of a broken pair, {place} "
             "An operator must close it."

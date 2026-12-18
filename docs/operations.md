@@ -2208,11 +2208,16 @@ even when the refusal came before the latch was set.
 
 A compensation that lacks proof of the position, or fresh wallet evidence,
 tries again at every scan for up to 20 minutes after the pair was broken and
-the leg had ended. A restart does not extend the wait. The wallet's owners get
-an alert after 60 seconds of waiting, and another one whenever a live leg with
-an open quantity moves to `manual_intervention`. From then on nothing closes
-that leg until an operator does. An order whose outcome is unknown sends the
-leg to an operator at once.
+the leg had ended. A closing order that fails at the executor or the venue
+reopens the leg, and the next attempt counts against the same 20 minutes. A
+restart does not extend them. An order whose outcome is unknown sends the leg
+to an operator at once.
+
+The wallet's owners get an alert when a live leg is still open after 60
+seconds. They get another one when the group moves to `manual_intervention`,
+for each live leg with an open quantity. From then on nothing closes these
+legs until an operator does. If an alert still says that Snapper is trying, a
+closing order may be in flight: check it at the venue before closing by hand.
 
 ### Orders while the latch is set
 
