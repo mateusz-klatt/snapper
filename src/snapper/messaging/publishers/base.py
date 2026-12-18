@@ -162,6 +162,15 @@ _TRADE_ID_LRU_MAX_PER_SYMBOL: int = 1000
 _TRADE_DEDUP_DROP_LOG_INTERVAL_S: Final = 60.0
 _TRADE_MISSING_EXECUTED_AT_DROP_LOG_INTERVAL_S: Final = 60.0
 
+_CRASH_DRAIN_TIMEOUT_S: Final = 10.0
+"""Time that a crashed publisher gets to write its queued rows."""
+
+_CRASH_CANCEL_STEP_S: Final = 1.0
+_CRASH_CANCEL_ATTEMPTS: Final = 8
+"""Cancellations of a stuck stop, more than the waits in its drain steps that swallow one."""
+
+_FAILED_START_DISCONNECT_TIMEOUT_S: Final = 5.0
+
 _CONSUMER_RESTART_BACKOFF_S = 2.0
 
 _CANDLE_ITEM_FAILURE_LIMIT = 5
@@ -1554,9 +1563,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """Start the publisher service and connect to exchange.
 
         A start that fails or is cancelled before ``running`` is set releases
-        its ZMQ context here. The process launcher does not call :meth:`stop`
-        after a failed start, so a restart loop would otherwise leak one context
-        per attempt.
+        its ZMQ context and exchange client here, and a publisher that crashes
+        later stops itself. The process launcher does not call :meth:`stop` in
+        either case, so a restart loop would otherwise leak them every time.
         """
         exchange_name = self._get_exchange_name()
         process_name = self._get_process_name()
@@ -1594,9 +1603,28 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             await self._connect_broker_and_exchange(process_name)
         except BaseException:
             self._release_zmq_resources()
+            await self._disconnect_failed_client(process_name)
             raise
         self.running = True
         tasks: list[asyncio.Task[None]] = []
+        try:
+            await self._run_feed_tasks(process_name, max_symbols, tasks)
+        except Exception:
+            if self.running:
+                await self._release_after_crash(process_name, tasks)
+            raise
+
+    async def _run_feed_tasks(
+        self, process_name: str, max_symbols: int, tasks: list[asyncio.Task[None]]
+    ) -> None:
+        """Start every feed loop and wait until one of them fails or all end.
+
+        Args:
+            process_name: Process name used in log messages.
+            max_symbols: Venue limit on symbols per connection; 0 = unlimited.
+            tasks: Filled with each started task, so that a failed start or run
+                can end the ones that are still running.
+        """
         tasks.append(asyncio.create_task(self._heartbeat_loop()))
         tasks.append(asyncio.create_task(self._symbol_aliases_loop()))
         self._feed_health_loop_task = asyncio.create_task(self._feed_health_flush_loop())
@@ -1635,6 +1663,67 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         except asyncio.CancelledError:
             logger.info(f"{process_name}: Tasks cancelled")
             raise
+
+    async def _release_after_crash(
+        self, process_name: str, tasks: list[asyncio.Task[None]]
+    ) -> None:
+        """Stop a crashed publisher before its error reaches the launcher.
+
+        The launcher builds a new instance after a crash and never stops the old
+        one, whose other loops and sockets would stay next to the new ones. The
+        normal stop drains the queued rows first. It can wait without end for a
+        writer that is stuck or has died, and some of its drain steps swallow a
+        cancellation, so it gets a deadline and is then cancelled step by step.
+        Other steps pass the cancellation on and end the stop before it
+        disconnects the exchange client, so that is done here if it is left.
+
+        Args:
+            process_name: Process name used in log messages.
+            tasks: Every feed task that was started.
+        """
+        stopping = asyncio.create_task(self.stop())
+        try:
+            await asyncio.wait({stopping}, timeout=_CRASH_DRAIN_TIMEOUT_S)
+            if not stopping.done():
+                logger.warning(
+                    f"{process_name}: Drain after a crash exceeded {_CRASH_DRAIN_TIMEOUT_S:.0f}s; "
+                    f"abandoned rows: ticks={self._tick_write_queue.qsize()} "
+                    f"candles={self._candle_write_queue.qsize()} "
+                    f"trades={self.pending_trade_write_rows()}"
+                )
+                await self._cancel_stuck_stop(stopping, tasks)
+        finally:
+            for task in (stopping, *tasks):
+                task.cancel()
+            self._release_zmq_resources()
+        await asyncio.wait({stopping, *tasks}, timeout=_CRASH_CANCEL_STEP_S)
+        await self._disconnect_failed_client(process_name)
+        if stopping.done() and not stopping.cancelled() and (error := stopping.exception()):
+            logger.warning(f"{process_name}: Stop after a crash failed: {error!r}")
+
+    async def _cancel_stuck_stop(
+        self, stopping: asyncio.Task[None], tasks: list[asyncio.Task[None]]
+    ) -> None:
+        """Cancel the feed tasks and then each step on which the stop still waits."""
+        for task in tasks:
+            task.cancel()
+        for _ in range(_CRASH_CANCEL_ATTEMPTS):
+            stopping.cancel()
+            await asyncio.wait({stopping}, timeout=_CRASH_CANCEL_STEP_S)
+            if stopping.done():
+                return
+
+    async def _disconnect_failed_client(self, process_name: str) -> None:
+        """Disconnect the exchange client that a failed start or stop left, within a deadline."""
+        client = self._exchange_client
+        self._exchange_client = None
+        if client is None:
+            return
+        try:
+            async with asyncio.timeout(_FAILED_START_DISCONNECT_TIMEOUT_S):
+                await client.disconnect()
+        except Exception as exc:
+            logger.warning(f"{process_name}: Disconnect after a failure failed: {exc!r}")
 
     async def stop(self) -> None:
         """Stop the publisher service and disconnect from exchange.
