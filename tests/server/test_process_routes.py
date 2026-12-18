@@ -2,12 +2,14 @@
 
 import importlib
 import json as _json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -47,6 +49,7 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.settings import AppSettings
+from snapper.core.types import ProcessAutostartProfileEnum
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.models import Setting
@@ -1273,6 +1276,87 @@ class TestGetProcessSummary:
         assert by_name["kraken_feed_publisher"].cpu_percent == pytest.approx(12.5)
         assert by_name["executor_kraken_w000000000001"].rss_bytes is None
         assert by_name["executor_kraken_w000000000001"].cpu_percent is None
+
+    @pytest.mark.asyncio
+    async def test_summary_exposes_api_coordinator_metrics_without_skewing_counts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`/processes/summary` includes the API host row without changing counts.
+
+        Given: A real ProcessLauncherService under the API autostart profile
+            with one local thread-mode core config and one remote strategy config.
+        When: get_process_summary is invoked.
+        Then: The response carries the self-sampled 'api' host row with RSS and
+            CPU%, leaves thread-mode rows at None, and keeps category counts
+            exact.
+        """
+        settings = MagicMock()
+        settings.process_autostart_profile = ProcessAutostartProfileEnum.API
+        settings.coordinator_instance_id = 0
+        settings.coordinator_label = "API"
+        settings.strategies_embedded = False
+        settings.zmq_broker_embedded = False
+        factory = ProcessLauncherService(settings)
+        configs = [
+            ProcessConfigModel(
+                name="trader_coordinator",
+                enabled=True,
+                mode="thread",
+                class_path="x.Trader",
+                method="start",
+                parameters={},
+                note=None,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_schema=None,
+            ),
+            ProcessConfigModel(
+                name="heartbeat_consult_paper",
+                enabled=True,
+                mode="thread",
+                class_path="x.Strategy",
+                method="start",
+                parameters={},
+                note=None,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=(),
+                parameters_schema=None,
+            ),
+        ]
+        factory.get_process_configs = AsyncMock(return_value=configs)
+        factory.started_processes["trader_coordinator"] = MagicMock()
+        handle = MagicMock()
+        handle.pid = os.getpid()
+        handle.cpu_percent.return_value = 3.2
+        handle.memory_info.return_value = SimpleNamespace(rss=215_000_000)
+        monkeypatch.setattr(
+            "snapper.application.process_manager.launcher.psutil.Process",
+            MagicMock(return_value=handle),
+        )
+
+        result = await get_process_summary(
+            request=_make_rest_request(), factory=factory, cache=None, _user=MagicMock()
+        )
+
+        assert result.payload.coordinator == "coord-0"
+        assert result.payload.coordinator_label == "API"
+        assert result.payload.feeds == ProcessCategoryCount(running=0, total=0)
+        assert result.payload.strategies == ProcessCategoryCount(running=0, total=1)
+        assert result.payload.executors == ProcessCategoryCount(running=0, total=0)
+        assert result.payload.brokers == ProcessCategoryCount(running=0, total=0)
+        by_name = {item.name: item for item in result.payload.processes}
+        assert by_name["api"].running is True
+        assert by_name["api"].enabled is True
+        assert by_name["api"].owned is True
+        assert by_name["api"].role == "core"
+        assert by_name["api"].rss_bytes == 215_000_000
+        assert by_name["api"].cpu_percent == pytest.approx(3.2)
+        assert by_name["trader_coordinator"].rss_bytes is None
+        assert by_name["trader_coordinator"].cpu_percent is None
+        assert by_name["heartbeat_consult_paper"].rss_bytes is None
+        assert by_name["heartbeat_consult_paper"].cpu_percent is None
 
     def test_summary_data_defaults_coordinator_when_omitted(self) -> None:
         """ProcessSummaryData accepts a payload without ``coordinator``.

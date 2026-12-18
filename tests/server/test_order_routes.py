@@ -1732,11 +1732,43 @@ class TestExecutionVenueMatrix:
         cmd_insert = repo.insert_trade_command.call_args[0][0]
         assert plan_insert["exchange"] == "paper"
         assert plan_insert["params"]["source_exchange"] == "kraken"
+        assert plan_insert["params"]["inert_flags"] == []
         assert plan_insert["shard_key"] == "paper.BTC-USD.paper.wwallet1"
         assert cmd_insert["exchange"] == "paper"
         repo.get_active_instrument_valuation_metadata.assert_awaited_once_with("inst-1")
         repo.resolve_source_instrument_public_id.assert_not_awaited()
         client.close()
+
+    @pytest.mark.parametrize("side", ["buy", "sell"])
+    def test_paper_response_discloses_requested_terms(self, side: str) -> None:
+        """Return the requested and ignored terms on a manual paper order.
+
+        Given: A paper wallet sourcing Kraken quotes and requesting three modifiers.
+        When: A client submits a limit order and reads the resulting plan.
+        Then: The response marks each requested modifier as ignored in paper trading.
+        """
+        repo = _create_order_repo()
+        _arm_execution_venue(repo, is_paper=True, credential_exchanges=("paper",))
+        repo.get_execution_plan.side_effect = lambda *_args, **_kwargs: {
+            **_make_plan_row(),
+            **repo.insert_execution_plan.call_args.args[0],
+        }
+        body = _create_order_body()
+        body["payload"].update(
+            mode="paper", side=side, leverage=2, post_only=True, reduce_only=True
+        )
+        client = _create_client(repo)
+        response = client.post("/api/orders", json=body)
+        client.close()
+        assert response.status_code == 200
+        payload = response.json()["payload"]
+        assert payload["exchange"] == "paper"
+        params = payload["params"]
+        assert params["inert_flags"] == ["leverage", "post_only", "reduce_only"]
+        command = repo.insert_trade_command.call_args.args[0]
+        assert command["side"] == side
+        for key in params["inert_flags"]:
+            assert params[key] == command[key] == body["payload"][key]
 
     def test_live_mode_passes_through_without_source_exchange(self) -> None:
         """Pass a valid live order straight through with no venue remap.
@@ -1759,6 +1791,7 @@ class TestExecutionVenueMatrix:
         assert plan_insert["exchange"] == "kraken"
         assert plan_insert["shard_key"] == "kraken.BTC-USD.live.wwallet1"
         assert "source_exchange" not in plan_insert["params"]
+        assert "inert_flags" not in plan_insert["params"]
         assert cmd_insert["exchange"] == "kraken"
         client.close()
 

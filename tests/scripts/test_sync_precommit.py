@@ -1,16 +1,55 @@
 """Tests for pre-commit config synchronizer."""
 
+import io
+import json
+import urllib.error
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from scripts.sync_precommit import HookReleaseFetcher
 from scripts.sync_precommit import extract_version
+from scripts.sync_precommit import fetch_github_release
 from scripts.sync_precommit import load_versions
 from scripts.sync_precommit import main
+from scripts.sync_precommit import parse_github_repo
 from scripts.sync_precommit import update_config
+from scripts.sync_precommit import verify_hook_release
+from snapper.core.json_types import JsonValue
 
 _CONFIG_PATH = Path(".pre-commit-config.yaml")
+_CUTOFF = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+_MATURE_STAMP = "2026-12-10T00:00:00Z"
+_YOUNG_STAMP = "2026-12-15T00:00:00Z"
+
+
+def _release_payload(
+    tag: str,
+    *,
+    published_at: str | None = _MATURE_STAMP,
+    draft: bool = False,
+    prerelease: bool = False,
+) -> dict[str, JsonValue]:
+    """Build a GitHub release-by-tag JSON payload for tests."""
+    payload: dict[str, JsonValue] = {
+        "tag_name": tag,
+        "draft": draft,
+        "prerelease": prerelease,
+    }
+    if published_at is not None:
+        payload["published_at"] = published_at
+    return payload
+
+
+def _mature_fetcher(owner: str, repo: str, tag: str) -> JsonValue:
+    """Return a mature final release payload for any requested hook repo and tag."""
+    del owner, repo
+    return _release_payload(tag, published_at=_MATURE_STAMP)
 
 
 def _write_local_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str) -> Path:
@@ -172,15 +211,150 @@ isort = "^5.13.0"
         }
 
 
+class TestGitHubReleaseVerification:
+    """Cover GitHub URL parsing, release fetching, and cooldown verification."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://github.com/astral-sh/ruff-pre-commit", ("astral-sh", "ruff-pre-commit")),
+            ("https://github.com/psf/black.git", ("psf", "black")),
+            ("https://github.com/pycqa/isort/", ("pycqa", "isort")),
+            ("https://example.invalid/astral-sh/ruff-pre-commit", None),
+        ],
+    )
+    def test_parse_github_repo(self, url: str, expected: tuple[str, str] | None) -> None:
+        """Parse GitHub HTTPS repo slugs and reject non-GitHub URLs.
+
+        Given: A repository URL string from a pre-commit config entry,
+        When: parse_github_repo extracts the owner and repository name,
+        Then: Returns (owner, repo) for valid GitHub HTTPS URLs and None otherwise.
+        """
+        assert parse_github_repo(url) == expected
+
+    @pytest.mark.parametrize("token", [None, "ghp_test_token"])
+    def test_fetch_github_release_requests_exact_tag_url(
+        self, monkeypatch: pytest.MonkeyPatch, token: str | None
+    ) -> None:
+        """Query GitHub's release-by-tag endpoint with optional bearer auth.
+
+        Given: An optional GH_TOKEN environment variable and a mocked HTTP response,
+        When: fetch_github_release requests release metadata for a hook tag,
+        Then: Calls the exact GitHub release-by-tag URL and attaches Authorization only if set.
+        """
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        if token is not None:
+            monkeypatch.setenv("GH_TOKEN", token)
+        seen_requests: list[Any] = []
+        raw_body = json.dumps(_release_payload("v0.17.7")).encode("utf-8")
+
+        def _fake_urlopen(request: Any, timeout: int) -> io.BytesIO:
+            assert timeout == 30
+            seen_requests.append(request)
+            return io.BytesIO(raw_body)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            payload = fetch_github_release("astral-sh", "ruff-pre-commit", "v0.17.7")
+
+        assert isinstance(payload, dict)
+        assert payload["tag_name"] == "v0.17.7"
+        assert (
+            seen_requests[0].full_url
+            == "https://api.github.com/repos/astral-sh/ruff-pre-commit/releases/tags/v0.17.7"
+        )
+        auth = seen_requests[0].get_header("Authorization")
+        assert auth == (f"Bearer {token}" if token is not None else None)
+
+    def test_verify_hook_release_accepts_exact_cutoff_and_rejects_one_second_younger(self) -> None:
+        """Enforce the exact cutoff boundary for hook release age.
+
+        Given: Releases published exactly at cutoff and one second after cutoff,
+        When: verify_hook_release evaluates each tag against the cutoff,
+        Then: The release at cutoff is accepted and the one second younger is rejected.
+        """
+        at_cutoff = _CUTOFF.strftime("%Y-%m-%dT%H:%M:%SZ")
+        after_cutoff = (_CUTOFF + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        assert (
+            verify_hook_release(
+                ("astral-sh", "ruff-pre-commit"),
+                "v0.17.7",
+                _CUTOFF,
+                lambda _o, _r, tag: _release_payload(tag, published_at=at_cutoff),
+            )
+            is None
+        )
+        reason = verify_hook_release(
+            ("astral-sh", "ruff-pre-commit"),
+            "v0.17.7",
+            _CUTOFF,
+            lambda _o, _r, tag: _release_payload(tag, published_at=after_cutoff),
+        )
+        assert reason is not None
+        assert "younger" in reason
+
+    @pytest.mark.parametrize(
+        ("fetcher", "expected_fragment"),
+        [
+            (
+                lambda _o, _r, _t: (_ for _ in ()).throw(
+                    urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {}, None)
+                ),
+                "missing or unreadable",
+            ),
+            (
+                lambda _o, _r, _t: (_ for _ in ()).throw(ValueError("bad json")),
+                "missing or unreadable",
+            ),
+            (lambda _o, _r, _t: ["not-a-dict"], "unverifiable"),
+            (
+                lambda _o, _r, tag: _release_payload(tag, draft=True),
+                "draft or prerelease",
+            ),
+            (
+                lambda _o, _r, tag: _release_payload(tag, prerelease=True),
+                "draft or prerelease",
+            ),
+            (
+                lambda _o, _r, _t: _release_payload("v0.17.6"),
+                "tag mismatch",
+            ),
+            (
+                lambda _o, _r, tag: _release_payload(tag, published_at=None),
+                "publication date cannot be verified",
+            ),
+            (
+                lambda _o, _r, tag: _release_payload(tag, published_at="not-a-date"),
+                "publication date cannot be verified",
+            ),
+        ],
+    )
+    def test_verify_hook_release_fails_closed_on_invalid_or_missing_metadata(
+        self,
+        fetcher: HookReleaseFetcher,
+        expected_fragment: str,
+    ) -> None:
+        """Fail closed whenever a hook tag release cannot be positively verified.
+
+        Given: A missing tag, invalid JSON, draft, prerelease, tag mismatch, or missing date,
+        When: verify_hook_release inspects the hook repository response,
+        Then: Returns a refusal reason matching the exact failure condition.
+        """
+        reason = verify_hook_release(("psf", "black"), "26.12.0", _CUTOFF, fetcher)
+        assert reason is not None
+        assert expected_fragment in reason
+
+
 class TestUpdateConfig:
     """Test suite for UpdateConfig functionality."""
 
     def test_updates_ruff_revision(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify updates ruff revision.
+        """Verify updates ruff revision after verifying the ruff-pre-commit repo release.
 
-        Given: A pre-commit config with ruff-pre-commit repo at v0.0.1,
+        Given: A pre-commit config with ruff-pre-commit repo at v0.0.1 and mature tag v0.5.0,
         When: update_config is called with ruff version v0.5.0,
-        Then: The config file is updated to rev: v0.5.0.
+        Then: The hook repo itself is queried and the config updates to rev: v0.5.0.
         """
         config = _write_local_config(
             tmp_path,
@@ -192,16 +366,27 @@ class TestUpdateConfig:
       - id: ruff
 """,
         )
+        queried: list[tuple[str, str, str]] = []
 
-        update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+        def _recording_fetcher(owner: str, repo: str, tag: str) -> JsonValue:
+            queried.append((owner, repo, tag))
+            return _release_payload(tag, published_at=_MATURE_STAMP)
 
-        content = config.read_text()
-        assert "rev: v0.5.0" in content
+        updated = update_config(
+            {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_recording_fetcher,
+        )
+
+        assert queried == [("astral-sh", "ruff-pre-commit", "v0.5.0")]
+        assert updated == {"ruff": "v0.5.0"}
+        assert "rev: v0.5.0" in config.read_text()
 
     def test_updates_black_revision(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify updates black revision.
 
-        Given: A pre-commit config with psf/black repo at rev 23.0.0,
+        Given: A pre-commit config with psf/black repo at rev 23.0.0 and mature tag 24.0.0,
         When: update_config is called with black version 24.0.0,
         Then: The config file is updated to rev: 24.0.0.
         """
@@ -216,15 +401,19 @@ class TestUpdateConfig:
 """,
         )
 
-        update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+        update_config(
+            {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_mature_fetcher,
+        )
 
-        content = config.read_text()
-        assert "rev: 24.0.0" in content
+        assert "rev: 24.0.0" in config.read_text()
 
     def test_updates_isort_revision(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify updates isort revision.
 
-        Given: A pre-commit config with pycqa/isort repo at rev 5.12.0,
+        Given: A pre-commit config with pycqa/isort repo at rev 5.12.0 and mature tag 5.13.0,
         When: update_config is called with isort version 5.13.0,
         Then: The config file is updated to rev: 5.13.0.
         """
@@ -239,15 +428,125 @@ class TestUpdateConfig:
 """,
         )
 
-        update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+        update_config(
+            {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_mature_fetcher,
+        )
 
-        content = config.read_text()
-        assert "rev: 5.13.0" in content
+        assert "rev: 5.13.0" in config.read_text()
+
+    def test_keeps_existing_revs_for_young_missing_and_unverifiable_hook_tags(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Keep existing hook revs when candidate tags are young, missing, or undated.
+
+        Given: A pre-commit config with ruff, black, and isort where ruff's candidate tag
+            is too young, black's tag is missing (404), and isort's tag has no published_at,
+        When: update_config runs against the shared cooldown cutoff,
+        Then: All three hooks keep their existing revisions and the file stays unchanged.
+        """
+        original = """repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff
+  - repo: https://github.com/psf/black
+    rev: 26.11.0
+    hooks:
+      - id: black
+  - repo: https://github.com/pycqa/isort
+    rev: 9.0.1
+    hooks:
+      - id: isort
+"""
+        config = _write_local_config(tmp_path, monkeypatch, original)
+
+        def _mixed_fetcher(owner: str, repo: str, tag: str) -> JsonValue:
+            if (owner, repo) == ("astral-sh", "ruff-pre-commit"):
+                return _release_payload(tag, published_at=_YOUNG_STAMP)
+            if (owner, repo) == ("psf", "black"):
+                raise urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {}, None)
+            return _release_payload(tag, published_at=None)
+
+        updated = update_config(
+            {"ruff": "v0.17.7", "black": "26.12.0", "isort": "9.0.2"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_mixed_fetcher,
+        )
+
+        assert updated == {}
+        assert config.read_text(encoding="utf-8") == original
+        output = capsys.readouterr().out
+        assert "younger than 2 days" in output
+        assert "missing or unreadable" in output
+        assert "publication date cannot be verified" in output
+
+    def test_keeps_older_non_github_and_already_current_pins_stable_on_repeat(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Preserve older candidates, non-GitHub URLs, and already-current pins across runs.
+
+        Given: Ruff pinned ahead of pyproject, black on a non-GitHub URL, and isort pinned
+            at an older SHA ready to move to a mature tag,
+        When: update_config runs twice in a row with the same inputs,
+        Then: Ruff and black stay unchanged, isort updates once on run 1, and run 2 makes
+            zero network lookups and leaves the file byte-identical.
+        """
+        config = _write_local_config(
+            tmp_path,
+            monkeypatch,
+            """repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff
+  - repo: https://mirror.example.invalid/psf/black
+    rev: 26.11.0
+    hooks:
+      - id: black
+  - repo: https://github.com/pycqa/isort
+    rev: deadbeef
+    hooks:
+      - id: isort
+""",
+        )
+        calls: list[tuple[str, str, str]] = []
+
+        def _counting_fetcher(owner: str, repo: str, tag: str) -> JsonValue:
+            calls.append((owner, repo, tag))
+            return _release_payload(tag, published_at=_MATURE_STAMP)
+
+        revs = {"ruff": "v0.17.7", "black": "26.12.0", "isort": "9.0.2"}
+        first = update_config(revs, _CONFIG_PATH, cutoff=_CUTOFF, release_fetcher=_counting_fetcher)
+        after_first = config.read_text(encoding="utf-8")
+        second = update_config(
+            revs, _CONFIG_PATH, cutoff=_CUTOFF, release_fetcher=_counting_fetcher
+        )
+
+        assert first == {"isort": "9.0.2"}
+        assert second == {}
+        assert calls == [("pycqa", "isort", "9.0.2")]
+        assert "rev: v0.17.8" in after_first
+        assert "rev: 26.11.0" in after_first
+        assert "rev: 9.0.2" in after_first
+        assert config.read_text(encoding="utf-8") == after_first
+        output = capsys.readouterr().out
+        assert "not newer" in output
+        assert "non-GitHub" in output
 
     def test_preserves_indentation(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify preserves indentation.
 
-        Given: A pre-commit config with 4-space indented rev line,
+        Given: A pre-commit config with 4-space indented rev line and mature tag,
         When: update_config updates the ruff revision,
         Then: The indentation "    rev: v0.5.0" is preserved.
         """
@@ -262,10 +561,14 @@ class TestUpdateConfig:
 """,
         )
 
-        update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+        update_config(
+            {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_mature_fetcher,
+        )
 
-        content = config.read_text()
-        assert "    rev: v0.5.0" in content
+        assert "    rev: v0.5.0" in config.read_text()
 
     def test_ignores_unknown_repos(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify ignores unknown repos.
@@ -285,10 +588,14 @@ class TestUpdateConfig:
 """,
         )
 
-        update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+        update_config(
+            {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_mature_fetcher,
+        )
 
-        content = config.read_text()
-        assert "rev: v4.0.0" in content
+        assert "rev: v4.0.0" in config.read_text()
 
     def test_raises_for_missing_config(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -302,12 +609,22 @@ class TestUpdateConfig:
         monkeypatch.chdir(tmp_path)
 
         with pytest.raises(FileNotFoundError, match=".pre-commit-config.yaml not found"):
-            update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+            update_config(
+                {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+                _CONFIG_PATH,
+                cutoff=_CUTOFF,
+                release_fetcher=_mature_fetcher,
+            )
 
     def test_raises_for_symlinked_config(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The fixed root config target cannot be redirected through a symlink."""
+        """The fixed root config target cannot be redirected through a symlink.
+
+        Given: A root .pre-commit-config.yaml reported as a symlink,
+        When: update_config attempts to read it,
+        Then: Raises ValueError rejecting symlinks.
+        """
         config = _write_local_config(tmp_path, monkeypatch, "repos: []\n")
 
         def fake_is_symlink(path: Path) -> bool:
@@ -318,7 +635,12 @@ class TestUpdateConfig:
             patch.object(Path, "is_symlink", fake_is_symlink),
             pytest.raises(ValueError, match="must not contain symlinks"),
         ):
-            update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+            update_config(
+                {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+                _CONFIG_PATH,
+                cutoff=_CUTOFF,
+                release_fetcher=_mature_fetcher,
+            )
 
     def test_raises_for_path_traversal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -333,7 +655,12 @@ class TestUpdateConfig:
         config = Path("..") / ".pre-commit-config.yaml"
 
         with pytest.raises(ValueError, match="must not contain"):
-            update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, config)
+            update_config(
+                {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+                config,
+                cutoff=_CUTOFF,
+                release_fetcher=_mature_fetcher,
+            )
 
     def test_raises_for_nested_config_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -348,7 +675,12 @@ class TestUpdateConfig:
         config = Path("nested") / ".pre-commit-config.yaml"
 
         with pytest.raises(ValueError, match="must stay in current working directory"):
-            update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, config)
+            update_config(
+                {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+                config,
+                cutoff=_CUTOFF,
+                release_fetcher=_mature_fetcher,
+            )
 
     def test_raises_for_absolute_config_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -363,7 +695,12 @@ class TestUpdateConfig:
         config = tmp_path / ".pre-commit-config.yaml"
 
         with pytest.raises(ValueError, match="must stay in current working directory"):
-            update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, config)
+            update_config(
+                {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+                config,
+                cutoff=_CUTOFF,
+                release_fetcher=_mature_fetcher,
+            )
 
     def test_raises_for_wrong_filename(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -378,16 +715,21 @@ class TestUpdateConfig:
         config = Path("other.yaml")
 
         with pytest.raises(ValueError, match="must target .pre-commit-config.yaml"):
-            update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, config)
+            update_config(
+                {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+                config,
+                cutoff=_CUTOFF,
+                release_fetcher=_mature_fetcher,
+            )
 
     def test_handles_repo_without_dash(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Verify handles repo without dash.
 
-        Given: A pre-commit config with malformed YAML (repo without list dash),
+        Given: A pre-commit config with repo line without list dash and mature tag,
         When: update_config is called with version mappings,
-        Then: Still updates the rev to v0.5.0 via regex pattern matching.
+        Then: Updates the rev to v0.5.0 cleanly.
         """
         config = _write_local_config(
             tmp_path,
@@ -398,21 +740,31 @@ class TestUpdateConfig:
 """,
         )
 
-        update_config({"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"}, _CONFIG_PATH)
+        update_config(
+            {"ruff": "v0.5.0", "black": "24.0.0", "isort": "5.13.0"},
+            _CONFIG_PATH,
+            cutoff=_CUTOFF,
+            release_fetcher=_mature_fetcher,
+        )
 
-        content = config.read_text()
-        assert "rev: v0.5.0" in content
+        assert "rev: v0.5.0" in config.read_text()
 
 
 class TestMain:
     """Test suite for Main functionality."""
 
-    def test_successful_sync(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify successful sync.
+    def test_successful_sync_and_stable_repeat(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify successful sync on first run and no-op stability on repeated run.
 
-        Given: Valid pyproject.toml and pre-commit config with outdated ruff,
-        When: main is called with both file paths,
-        Then: Returns 0 and updates config to match pyproject versions.
+        Given: Valid pyproject.toml and pre-commit config with outdated ruff and mature tag,
+        When: main runs twice against the same workspace,
+        Then: First run updates ruff to v0.5.0 and prints Updated hooks; second run keeps
+            v0.5.0 unchanged and prints already up to date.
         """
         pyproject = tmp_path / "pyproject.toml"
         pyproject.write_text("""
@@ -432,11 +784,17 @@ isort = "^5.13.0"
         monkeypatch.setattr("scripts.sync_precommit.DEFAULT_PYPROJECT_PATH", Path("pyproject.toml"))
         monkeypatch.setattr("scripts.sync_precommit.DEFAULT_CONFIG_PATH", _CONFIG_PATH)
 
-        result = main()
+        with patch("scripts.sync_precommit.fetch_github_release", side_effect=_mature_fetcher):
+            first = main()
+            first_out = capsys.readouterr().out
+            second = main()
+            second_out = capsys.readouterr().out
 
-        assert result == 0
-        content = config.read_text()
-        assert "rev: v0.5.0" in content
+        assert first == 0
+        assert second == 0
+        assert "Updated hooks: ruff=v0.5.0" in first_out
+        assert "already up to date" in second_out
+        assert "rev: v0.5.0" in config.read_text()
 
     def test_raises_on_error(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch

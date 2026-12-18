@@ -5,6 +5,7 @@ from decimal import DecimalException
 
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_loss_risk import LIVE_LOSS_REFUSAL_CODES
+from snapper.core.live_wallet_risk import LIVE_SPOT_FINANCING_CONFLICT
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -36,6 +37,7 @@ LIVE_SUBMIT_REFUSAL_CODES = (
             LIVE_WALLET_EXPOSURE_CAP_EXCEEDED,
             LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
             LIVE_WALLET_EXIT_NOT_COVERED,
+            LIVE_SPOT_FINANCING_CONFLICT,
         }
     )
 )

@@ -22,11 +22,11 @@ from typing import Final
 import pytest
 import sqlalchemy as sa
 from alembic import command
-from alembic.config import Config
 
 from snapper.data.models import ExecutionAnnulmentVisibility
+from tests.helpers.sqlite_migration_template import SqliteRevisionTemplateCache
+from tests.helpers.sqlite_migration_template import make_alembic_config
 
-_ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 _TABLE = "execution_annulment_visibility"
 _ACTIVE = "9999-12-31 23:59:59.000000"
 _TS = "2026-07-25 08:00:00.000000"
@@ -48,13 +48,6 @@ _INSERT_SQL = (
     ":annulment_public_id, :annulment_id, :observed_at, :wallet_public_id, :exchange, "
     ":mode, :public_id, :session_id, :sequence_id, :timestamp, :known_to)"
 )
-
-
-def _config(db_url: str) -> Config:
-    """Build an Alembic config bound to one throwaway SQLite database."""
-    config = Config(str(_ALEMBIC_INI))
-    config.set_main_option("sqlalchemy.url", db_url)
-    return config
 
 
 def _row(**overrides: object) -> dict[str, object]:
@@ -122,7 +115,10 @@ def _schema_fingerprint(engine: sa.Engine) -> dict[str, object]:
     }
 
 
-def test_0039_upgrade_creates_ledger_downgrade_drops_and_is_rerunnable(tmp_path: Path) -> None:
+def test_0039_upgrade_creates_ledger_downgrade_drops_and_is_rerunnable(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """The observation table, indexes, and triggers round-trip cleanly, repeatably.
 
     Given: A SQLite database migrated to 0038 without the observation table.
@@ -132,9 +128,9 @@ def test_0039_upgrade_creates_ledger_downgrade_drops_and_is_rerunnable(tmp_path:
         the downgrade drops the triggers before the table rather than leaving
         orphaned DDL behind.
     """
-    db_url = f"sqlite:///{tmp_path / 'roundtrip.db'}"
-    config = _config(db_url)
-    command.upgrade(config, "0038")
+    db_path = sqlite_revision_templates.clone("0038", tmp_path / "roundtrip.db")
+    db_url = f"sqlite:///{db_path}"
+    config = make_alembic_config(db_url)
     engine = sa.create_engine(db_url)
     assert not _has_table(engine)
 
@@ -157,7 +153,10 @@ def test_0039_upgrade_creates_ledger_downgrade_drops_and_is_rerunnable(tmp_path:
     engine.dispose()
 
 
-def test_0039_schema_matches_the_orm_model_exactly(tmp_path: Path) -> None:
+def test_0039_schema_matches_the_orm_model_exactly(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """The Alembic-built and ``create_all``-built ledgers are the same schema.
 
     Given: One SQLite database built by migrating to 0039 and one built by
@@ -167,9 +166,10 @@ def test_0039_schema_matches_the_orm_model_exactly(tmp_path: Path) -> None:
     Then: The fingerprints are identical, so the production table Alembic
         builds and the table every test fixture builds cannot drift apart.
     """
-    migrated_url = f"sqlite:///{tmp_path / 'migrated.db'}"
-    command.upgrade(_config(migrated_url), "0039")
-    migrated_engine = sa.create_engine(migrated_url)
+    migrated_path = sqlite_revision_templates.clone(
+        "0039", tmp_path / "migrated.db", base_revision="0038"
+    )
+    migrated_engine = sa.create_engine(f"sqlite:///{migrated_path}")
 
     model_url = f"sqlite:///{tmp_path / 'model.db'}"
     model_engine = sa.create_engine(model_url)
@@ -192,6 +192,7 @@ def test_0039_schema_matches_the_orm_model_exactly(tmp_path: Path) -> None:
 )
 def test_0039_check_constraints_reject_violations(
     tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
     overrides: dict[str, object],
     constraint: str,
 ) -> None:
@@ -203,16 +204,18 @@ def test_0039_check_constraints_reject_violations(
         load-bearing here: an observation that could be closed would let a
         correction's durability proof be retired without deleting anything.
     """
-    db_url = f"sqlite:///{tmp_path / 'checks.db'}"
-    command.upgrade(_config(db_url), "0039")
-    engine = sa.create_engine(db_url)
+    db_path = sqlite_revision_templates.clone("0039", tmp_path / "checks.db", base_revision="0038")
+    engine = sa.create_engine(f"sqlite:///{db_path}")
 
     with pytest.raises(sa.exc.IntegrityError, match=constraint):
         _insert(engine, **overrides)
     engine.dispose()
 
 
-def test_0039_observation_uniqueness_is_total(tmp_path: Path) -> None:
+def test_0039_observation_uniqueness_is_total(
+    tmp_path: Path,
+    sqlite_revision_templates: SqliteRevisionTemplateCache,
+) -> None:
     """One correction admits exactly one observation, under either spelling.
 
     Given: A database migrated to 0039 holding one observation.
@@ -223,9 +226,8 @@ def test_0039_observation_uniqueness_is_total(tmp_path: Path) -> None:
         observation and thereby move a correction's proven knowledge instant
         forward, which is the one way this ledger could be made to lie.
     """
-    db_url = f"sqlite:///{tmp_path / 'unique.db'}"
-    command.upgrade(_config(db_url), "0039")
-    engine = sa.create_engine(db_url)
+    db_path = sqlite_revision_templates.clone("0039", tmp_path / "unique.db", base_revision="0038")
+    engine = sa.create_engine(f"sqlite:///{db_path}")
     _insert(engine)
 
     with pytest.raises(

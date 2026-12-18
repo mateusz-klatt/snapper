@@ -3652,10 +3652,10 @@ async def test_get_orders_filters_by_exchange(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_insert_order_persists_leverage_and_reduce_only(tmp_path: Path) -> None:
-    """Verify insert_order persists leverage and reduce_only.
+    """Verify insert_order persists all requested execution modifiers.
 
     Given: Repository,
-    When: insert_order is called with leverage=3 and reduce_only=True,
+    When: insert_order is called with leverage and both order flags,
     Then: get_orders returns those values on the row.
     """
     r, _, inst_pid = await _seed_full_repo(tmp_path)
@@ -3676,11 +3676,13 @@ async def test_insert_order_persists_leverage_and_reduce_only(tmp_path: Path) ->
         timestamp=now,
         leverage=3,
         reduce_only=True,
+        post_only=True,
     )
     result = await r.get_orders(limit=10, offset=0, as_of=now)
     assert len(result) == 1
     assert result[0]["leverage"] == 3
     assert result[0]["reduce_only"] is True
+    assert result[0]["post_only"] is True
 
 
 @pytest.mark.asyncio
@@ -3712,6 +3714,7 @@ async def test_insert_order_defaults_leverage_and_reduce_only(tmp_path: Path) ->
     assert len(result) == 1
     assert result[0]["leverage"] is None
     assert result[0]["reduce_only"] is False
+    assert result[0]["post_only"] is False
 
 
 @pytest.mark.asyncio
@@ -3807,11 +3810,11 @@ async def test_insert_execution_rejects_row_and_kwargs_combination(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_update_order_carries_forward_leverage_and_reduce_only(tmp_path: Path) -> None:
-    """Verify update_order SCD2 cycle preserves leverage and reduce_only.
+    """Verify the order history preserves requested execution modifiers.
 
-    Given: Repository with an order persisted with leverage=5/reduce_only=True,
+    Given: A stored order with leverage=5 and both flags requested,
     When: update_order is called twice (first to partially_filled, then to filled),
-    Then: After both updates, get_orders still returns leverage=5 and reduce_only=True
+    Then: After both updates, get_orders still returns leverage=5 and both flags
         because update_order carries forward the immutable margin/intent fields when
         constructing the new SCD2 row.
     """
@@ -3833,6 +3836,7 @@ async def test_update_order_carries_forward_leverage_and_reduce_only(tmp_path: P
         timestamp=base_ts,
         leverage=5,
         reduce_only=True,
+        post_only=True,
     )
     v2 = await r.update_order(
         order_id=order_id,
@@ -3859,6 +3863,7 @@ async def test_update_order_carries_forward_leverage_and_reduce_only(tmp_path: P
     assert result[0]["status"] == "filled"
     assert result[0]["leverage"] == 5
     assert result[0]["reduce_only"] is True
+    assert result[0]["post_only"] is True
 
 
 @pytest.mark.asyncio

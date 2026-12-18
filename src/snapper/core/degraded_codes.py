@@ -34,6 +34,9 @@ DEGRADED_UNOWNED_POSITION: Final[str] = "unowned_position"
 DEGRADED_MISSING_CLOSED_CANDLE: Final[str] = "missing_closed_candle"
 """An expected closed candle did not reach a subscribed strategy in time."""
 
+DEGRADED_TICK_PERSISTENCE_LOSS: Final[str] = "tick_persistence_loss"
+"""The tick persistence writer dropped quote rows due to queue overflow or flush failure."""
+
 UNPROTECTED_POSITION_CODES: Final[frozenset[str]] = frozenset(
     {
         DEGRADED_EXIT_UNSETTLED,
