@@ -6666,6 +6666,21 @@ class TestAdoptedRearmTerminalGuards:
         coord._retire_rearmable_cid("")
         assert "" not in coord._rearm_retired_cids
 
+    async def test_retired_weak_routes_are_bounded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Routes kept for late fills share the retired-cid bound.
+
+        Given: a bound of one and two cancelled orders with a known shard,
+        When: both routes are retired,
+        Then: only the newer one is still kept for a late fill.
+        """
+        _configure_settings(monkeypatch)
+        coord = TraderCoordinator()
+        monkeypatch.setattr(trader_module, "_REARM_RETIRED_CIDS_MAX", 1)
+        for cid in ("cid-1", "cid-2"):
+            coord._order_shard_keys[cid] = "kraken.BTC-USD.live"
+            coord._retire_weak_order_route(cid, 0.25)
+        assert list(coord._rearm_retired_cids) == ["cid-2"]
+
 
 def _finish_fill_review(engine: TradingEngineService, client_id: str = "order-123") -> None:
     """Expire just this order's review while preserving concurrent working orders."""
