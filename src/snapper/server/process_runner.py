@@ -317,7 +317,12 @@ def main() -> int:
         or 1 for any other failure. Only market-data publishers are
         expected to signal an unavailable upstream.
     """
-    setup_logging(level="INFO", json_logs=False, logfile=resolve_subprocess_logfile())
+    setup_logging(
+        level="INFO",
+        json_logs=False,
+        logfile=resolve_subprocess_logfile(),
+        diagnose=False,
+    )
     log_kraken_sdk_patches_status()
     parser = argparse.ArgumentParser(description="Snapper process runner")
     parser.add_argument(
