@@ -366,10 +366,10 @@ content remain unchanged.
 | Topic | Description |
 | ----- | ----------- |
 | `alerts.<user_public_id>.order_fill_full` | Order filled in full |
-| `alerts.<user_public_id>.order_rejected` | Venue rejected the order |
+| `alerts.<user_public_id>.order_rejected` | The venue or a Snapper safety check rejected the order (safety-critical). A live order without a user that could only reduce a position notifies the wallet's owners, or the users with `read:system_status` when it has none, at most once every 15 minutes per wallet, instrument and side |
 | `alerts.<user_public_id>.order_unknown` | Order submit (`OrderData`) or cancel (`OrderEventData`) outcome ambiguous — non-terminal UNKNOWN pending venue verification (safety-critical; user-scoped, with `read:system_status` recipient fan-out for strategy orders) |
 | `alerts.<user_public_id>.position_stop_loss_fired` | Stop-loss fired on an open position |
-| `alerts.<user_public_id>.margin_warning` | Margin warning |
+| `alerts.<user_public_id>.margin_warning` | Margin-related rejection, with the recipients of `order_rejected` |
 | `alerts.<user_public_id>.critical_system_error` | Critical system error |
 | `alerts.<user_public_id>.drift` | Portfolio drift episode opened or resolved; open pages are safety-critical and deduplicated by episode public ID |
 | `alerts.<user_public_id>.live_halt_latched` | Wallet-wide live halt (safety-critical initial page and at most one protection follow-up per recipient and episode) |

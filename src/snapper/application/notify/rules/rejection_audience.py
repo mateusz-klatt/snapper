@@ -1,0 +1,133 @@
+"""Choose who hears about a rejected order.
+
+A rejection normally goes to the order's user. Orders from strategies have
+none. Nobody watches those orders, so a refused one that could only reduce a
+live position goes to the owners of its wallet: the position may still be open.
+Refused entries and paper orders without a user stay silent.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from loguru import logger
+
+from snapper.application.notify.portfolio_drift_paging import (
+    resolve_portfolio_drift_recipient_operators,
+)
+from snapper.application.notify.rules.dedup import check_dedup_window
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_halt_admission import may_only_reduce
+from snapper.auth.domain.permissions import Permission
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
+from snapper.data.repository import Repository
+from snapper.messaging.schemas.data import OrderData
+
+REFUSED_REDUCTION_WINDOW_SECONDS: Final[int] = 900
+"""Spacing between pages while retries of one close keep being refused.
+
+Every retry is a new order, so the client order id cannot identify repeats.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class RejectionAudience:
+    """Recipients of one rejection.
+
+    Attributes:
+        dedup_key: Key that later rejections of the same kind share.
+        operators: Operator, or None, for each user to notify.
+    """
+
+    dedup_key: str
+    operators: dict[str, str | None]
+
+
+def _is_live_reduction(data: OrderData) -> bool:
+    """Return whether the order's terms allow it to be a live reduction."""
+    if data.exchange == ExchangeEnum.PAPER or data.mode != ExecutionModeEnum.LIVE:
+        return False
+    return may_only_reduce(
+        LiveHaltOrder(
+            exchange=data.exchange,
+            wallet_public_id=data.wallet_public_id,
+            side=data.side,
+            quantity=data.size,
+            leverage=data.leverage,
+            reduce_only=data.reduce_only,
+        )
+    )
+
+
+async def _wallet_audience(
+    data: OrderData, repo: Repository, now: datetime
+) -> dict[str, str | None]:
+    """Return the wallet's owners, or every system observer when it has none."""
+    owners: dict[str, str | None] = {}
+    if data.wallet_public_id:
+        owners.update(
+            await resolve_portfolio_drift_recipient_operators(
+                repo=repo, wallet_public_id=data.wallet_public_id, now=now
+            )
+        )
+    if owners:
+        return owners
+    observers = await repo.list_users_with_permission(Permission.READ_SYSTEM_STATUS.value)
+    if not observers:
+        logger.error(
+            "Refused live reduction has nobody to notify (client_order_id={})",
+            data.client_order_id,
+        )
+    return dict.fromkeys(observers)
+
+
+async def resolve_rejection_audience(
+    data: OrderData,
+    repo: Repository,
+    now: datetime,
+    *,
+    alert_type: str,
+    window_seconds: int,
+) -> RejectionAudience:
+    """Find the users to notify about a rejected order.
+
+    Args:
+        data: Rejected order.
+        repo: Repository for wallet owners, users and earlier alerts.
+        now: Entry-boundary timestamp threaded from the sidecar.
+        alert_type: Alert type of the calling rule, the prefix of the key.
+        window_seconds: The rule's suppression window for an order with a user.
+
+    Returns:
+        The audience without users who already got this alert in the window.
+    """
+    if data.user_public_id:
+        key = f"{alert_type}.{data.client_order_id}"
+        candidates: dict[str, str | None] = {data.user_public_id: data.operator_public_id}
+    elif _is_live_reduction(data):
+        key = (
+            f"{alert_type}.reduction.{data.wallet_public_id}."
+            f"{data.exchange}.{data.instrument}.{data.side}"
+        )
+        window_seconds = REFUSED_REDUCTION_WINDOW_SECONDS
+        candidates = await _wallet_audience(data, repo, now)
+    else:
+        logger.info(
+            "{}: no alert for an order without a user (client_order_id={})",
+            alert_type,
+            data.client_order_id,
+        )
+        return RejectionAudience("", {})
+    operators = {
+        user: operator
+        for user, operator in candidates.items()
+        if not await check_dedup_window(
+            repo=repo,
+            user_public_id=user,
+            dedup_key=key,
+            window_seconds=window_seconds,
+            now=now,
+        )
+    }
+    return RejectionAudience(key, operators)
