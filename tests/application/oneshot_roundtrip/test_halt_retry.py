@@ -364,6 +364,7 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
         origin="live",
     )
     assert first_result is None
+    assert engine.last_sizing_refusal_reason == LIVE_HALT_REDUCTION_UNPROVEN
     after_unproven = await journal(repo)
     assert after_unproven is not None
     assert after_unproven.phase == "buy_filled"
