@@ -77,6 +77,7 @@ from snapper.infrastructure.exchanges._subscription_health import label_to_inter
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._subscription_request import canonicalise_parameters
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
+from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
 from snapper.infrastructure.exchanges.adapters.kraken import kraken_venue_time
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_candle_list
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_execution
@@ -3604,12 +3605,11 @@ class KrakenExchangeClient(ExchangeClientBase):
             if self._trade_candle_stream_owner is owner:
                 self._trade_candle_stream_owner = None
                 self._trade_built_candles_enabled = False
-                task = self._trade_built_candle_aggregator_task
-                self._trade_built_candle_aggregator_task = None
-                if task and not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                task, self._trade_built_candle_aggregator_task = (
+                    self._trade_built_candle_aggregator_task,
+                    None,
+                )
+                await stop_candle_producer(task)
 
     async def _trade_built_candle_aggregator(self) -> None:
         """Emit completed trade-built 1m candles roughly once per second.

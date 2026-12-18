@@ -52,6 +52,7 @@ from snapper.infrastructure.exchanges._subscription_health import SubscriptionHe
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_drop_oldest_candle
+from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _ORDER_TYPE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _SIDE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _STATUS_MAP
@@ -3306,12 +3307,8 @@ class KrakenFuturesExchangeClient(ExchangeClientBase):
         finally:
             if self._candle_stream_owner is owner:
                 self._candle_stream_owner = None
-                task = self._candle_aggregator_task
-                self._candle_aggregator_task = None
-                if task and not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                task, self._candle_aggregator_task = self._candle_aggregator_task, None
+                await stop_candle_producer(task)
 
     async def _candle_aggregator(self) -> None:
         """Emit completed 1-minute candles roughly once per second.

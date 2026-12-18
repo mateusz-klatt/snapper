@@ -18,6 +18,7 @@ implementation in :mod:`snapper.infrastructure.exchanges.implementations.walutom
 """
 
 import asyncio
+import contextlib
 from collections import Counter
 from collections import OrderedDict
 from collections.abc import Callable
@@ -53,6 +54,18 @@ class _CandleAccumulator:
     close_ts: datetime
     emitted: bool = False
     trade_ids: set[str] = field(default_factory=set)
+
+
+async def stop_candle_producer(task: asyncio.Task[None] | None) -> None:
+    """Cancel a candle producer task and wait until it has ended.
+
+    Args:
+        task: Producer of the stream that closes, or ``None`` when it has none.
+    """
+    if task and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def enqueue_or_drop_oldest_candle(
