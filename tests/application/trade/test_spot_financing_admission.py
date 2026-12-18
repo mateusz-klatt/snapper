@@ -399,49 +399,98 @@ def test_spot_financing_refusal_code_is_registered() -> None:
     assert LIVE_SPOT_FINANCING_CONFLICT in LIVE_SUBMIT_REFUSAL_CODES
 
 
-async def test_cash_dust_refuses_leveraged_order_before_venue_call(harness: _Harness) -> None:
-    """Cash dust on the shard blocks leveraged orders at admission and send claim.
+@pytest.mark.parametrize(
+    ("sold", "held", "refused"),
+    [
+        pytest.param(0.00099999, "0.00000001", False, id="one-step"),
+        pytest.param(0.00099998, "0.00000002", True, id="two-steps"),
+    ],
+)
+async def test_cash_remainder_blocks_leverage_only_above_one_step(
+    harness: _Harness, sold: float, held: str, refused: bool
+) -> None:
+    """One venue step of cash dust doesn't block a leveraged order; two steps do.
 
-    Given: A Kraken Spot shard holding residual cash BTC dust (1e-8 BTC) after
-        cash fills.
-    When: A leveraged order is submitted for the same shard, and a cash sell is
-        submitted for the same shard.
-    Then: The leveraged order is refused with ``live_spot_financing_conflict``
-        without persisting a command or calling the venue, while the cash order
-        is admitted.
+    Given: A Kraken Spot shard left with one or two steps of cash BTC.
+    When: A leveraged order is admitted and sent.
+    Then: One step lets it reach the venue. Two steps refuse it with
+        ``live_spot_financing_conflict`` without a reservation or a venue call.
     """
     await add_rows(
         harness.repository,
         _trade_command(harness.wallet_id, "cash-buy-1", leverage=None, quantity=0.001),
-        _trade_command(
-            harness.wallet_id, "cash-sell-1", leverage=None, side="sell", quantity=0.00099999
-        ),
+        _trade_command(harness.wallet_id, "cash-sell-1", leverage=None, side="sell", quantity=sold),
         _fill_event(
             harness.wallet_id, "cash-buy-1", side="buy", fill_size=0.001, exec_id="exec-buy-1"
         ),
         _fill_event(
-            harness.wallet_id,
-            "cash-sell-1",
-            side="sell",
-            fill_size=0.00099999,
-            exec_id="exec-sell-1",
+            harness.wallet_id, "cash-sell-1", side="sell", fill_size=sold, exec_id="exec-sell-1"
+        ),
+    )
+    await harness.observe(held=held)
+    leveraged = harness.request(0.1, leverage=2)
+
+    if refused:
+        with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+            await harness.admit(leveraged)
+        harness.venue.create_order.assert_not_awaited()
+        async with harness.repository.session() as session:
+            assert (await session.scalars(select(LiveWalletReservation))).all() == []
+        return
+    await harness.admit(leveraged)
+    await harness.gate().submit(leveraged)
+    assert harness.venue.sent().client_order_id == leveraged.client_order_id
+
+
+async def test_cash_order_adds_to_its_own_dust(harness: _Harness) -> None:
+    """Cash dust accepts another cash order.
+
+    Given: A Kraken Spot shard left with one step of cash BTC.
+    When: A cash buy is admitted and sent.
+    Then: It reaches the venue.
+    """
+    await add_rows(
+        harness.repository,
+        _trade_command(harness.wallet_id, "cash-dust", leverage=None, quantity=1e-8),
+        _fill_event(
+            harness.wallet_id, "cash-dust", side="buy", fill_size=1e-8, exec_id="exec-dust"
         ),
     )
     await harness.observe(held="0.00000001")
-
-    leveraged = harness.request(0.1, leverage=2)
-    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
-        await harness.admit(leveraged)
-    harness.venue.create_order.assert_not_awaited()
-
-    async with harness.repository.session() as session:
-        reservations = (await session.scalars(select(LiveWalletReservation))).all()
-    assert reservations == []
-
     cash_buy = harness.request(0.1, leverage=None)
     await harness.admit(cash_buy)
     await harness.gate().submit(cash_buy)
     assert harness.venue.sent().client_order_id == cash_buy.client_order_id
+
+
+async def test_margin_position_opened_over_cash_dust_is_not_a_conflict(
+    harness: _Harness,
+) -> None:
+    """The replay books a margin fill after cash dust like the trader does.
+
+    Given: One step of cash BTC followed by a margin short fill.
+    When: A cash buy and then a leveraged reduce-only cover are proposed.
+    Then: The shard is a proven margin short: the cash buy is refused and the
+        cover reaches the venue.
+    """
+    await add_rows(
+        harness.repository,
+        _trade_command(harness.wallet_id, "cash-dust", leverage=None, quantity=1e-8),
+        _trade_command(harness.wallet_id, "margin-short", leverage=2, side="sell", quantity=0.2),
+        _fill_event(
+            harness.wallet_id, "cash-dust", side="buy", fill_size=1e-8, exec_id="exec-dust"
+        ),
+        _fill_event(
+            harness.wallet_id, "margin-short", side="sell", fill_size=0.2, exec_id="exec-short"
+        ),
+    )
+    await harness.observe(short="0.2")
+    with pytest.raises(CapsViolationError, match=LIVE_SPOT_FINANCING_CONFLICT):
+        await harness.admit(harness.request(0.1, side=OrderSideEnum.BUY, leverage=None))
+    cover = harness.request(0.2, side=OrderSideEnum.BUY, leverage=2, reduce_only=True)
+    await harness.admit(cover)
+    await harness.gate().submit(cover)
+    assert harness.venue.sent().client_order_id == cover.client_order_id
 
 
 async def test_send_claim_refuses_when_cash_dust_lands_after_admission(harness: _Harness) -> None:

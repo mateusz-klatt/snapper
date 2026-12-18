@@ -1825,9 +1825,11 @@ order admission enforces financing isolation under the wallet fence both when
 the command is reserved and again at the send claim right before Kraken is
 called, refusing conflicts with reason code `live_spot_financing_conflict`:
 
-- A leveraged order is refused while the shard holds an open cash pool
-    (including cash dust at or above `1e-12` base units).
+- A leveraged order is refused while the shard holds an open cash pool.
 - A cash order is refused while the shard holds an open margin pool.
+- A remainder of one Kraken step (`1e-8` base units) with proven financing does
+    not block the other financing. The next fill ends the old cycle and starts a
+    new one from flat. Two steps or more still block it.
 - Opening or flipping orders are refused on a flat or open shard when an
     opposite-financing order is already open on the same pair (including
     unreserved venue orders). A clean flat shard with no open orders accepts

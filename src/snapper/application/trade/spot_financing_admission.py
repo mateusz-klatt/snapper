@@ -32,6 +32,7 @@ from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
@@ -148,7 +149,10 @@ async def require_spot_financing_admission(
 
     native_symbol = terms.instrument
     instrument_id = await _resolve_kraken_instrument_id(store.session, native_symbol)
-    pool = await _shard_pool_state(store.session, store.wallet_id, instrument_id, native_symbol)
+    pool = _pool_before_order(
+        await _shard_pool_state(store.session, store.wallet_id, instrument_id, native_symbol),
+        requested,
+    )
     if pool.state in ("unknown", "conflict") or (pool.state != "flat" and pool.state != requested):
         _refuse(requested, client_id, native_symbol, [pool.state])
     if pool.state == requested and await _is_proven_pool_reduction(
@@ -168,6 +172,29 @@ async def require_spot_financing_admission(
     )
     if constraints and constraints != {requested}:
         _refuse(requested, client_id, native_symbol, sorted(constraints))
+
+
+def _pool_before_order(pool: _PoolSnapshot, requested: Literal["spot", "margin"]) -> _PoolSnapshot:
+    """Treat dust that the order's own fill would supersede as a flat pool.
+
+    Admission must agree with fill booking: a remainder of one venue step does
+    not block the other proven financing, because the resulting fill starts a
+    new cycle from flat.
+
+    Args:
+        pool: Resolved pool of the shard.
+        requested: Financing of the order being admitted.
+
+    Returns:
+        A flat pool when the order's fill would supersede the remainder,
+        otherwise ``pool`` unchanged.
+    """
+    if pool.state != "spot" and pool.state != "margin":
+        return pool
+    _, financing = spot_pool_before_fill(
+        ExchangeEnum.KRAKEN, float(pool.quantity), pool.state, requested
+    )
+    return pool if financing is not None else _PoolSnapshot("flat", Decimal(0))
 
 
 def _refuse(
@@ -679,6 +706,7 @@ def _replay_fills(
             side, size, fee, fill.fee_asset, base_asset, quantity_unit
         )
         try:
+            qty, pool = spot_pool_before_fill(ExchangeEnum.KRAKEN, qty, pool, fill_financing)
             validate_spot_pool_financing(ExchangeEnum.KRAKEN, qty, pool, fill_financing)
             effective = resolve_effective_signed_quantity(
                 ExchangeEnum.KRAKEN,
