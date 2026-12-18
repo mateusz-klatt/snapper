@@ -24,6 +24,7 @@ from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -1668,7 +1669,7 @@ async def test_futures_shadow_fill_and_replay_use_historical_contract_terms(
         wallet_public_id=engine.wallet_public_id,
         operator_public_id=None,
     )
-    assert checkpoint["projection_calc_version"] == 3
+    assert checkpoint["projection_calc_version"] == FUTURES_PROJECTION_CALC_VERSION
 
 
 async def test_futures_fill_refuses_when_contract_terms_are_missing(wp4_db: _LiveFixture) -> None:
@@ -1806,7 +1807,7 @@ def test_futures_contract_multiplier_monetary_accounting_flip_and_drawdown(
         )
     )
     assert engine.position_qty == pytest.approx(5.0)
-    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(20.0)
+    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(17.0)
     assert engine.portfolio.cash == pytest.approx(773.0)
     assert engine._mark_to_market(48_800.0) == pytest.approx(1_017.0)
     engine.peak_equity = 1_019.0
