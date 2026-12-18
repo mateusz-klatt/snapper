@@ -57,12 +57,15 @@ class RefusedReduction:
         instrument: Instrument symbol.
         temporary: Whether the close may still be retried. Such a refusal has a
             window of its own, so it never hides a final one.
+        paired: Whether the position is one leg of a broken pair. Its alerts
+            have windows of their own, so a rejected order never hides them.
     """
 
     wallet_public_id: str
     exchange: str
     instrument: str
     temporary: bool = False
+    paired: bool = False
 
 
 def _is_live_reduction(data: OrderData) -> bool:
@@ -115,10 +118,11 @@ async def resolve_reduction_audience(
         users who got an alert of the same kind, temporary or final, about
         this position in the last 15 minutes.
     """
+    kind = "temporary" if position.temporary else "final"
     key = ".".join(
         (
             REFUSED_REDUCTION_KEY_PREFIX,
-            "temporary" if position.temporary else "final",
+            f"paired_{kind}" if position.paired else kind,
             position.wallet_public_id,
             position.exchange,
             position.instrument,

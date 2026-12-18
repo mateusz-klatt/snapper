@@ -2206,6 +2206,14 @@ not flattened automatically, also not after a reset. The group moves to
 `manual_intervention`. A leg refused by the loss limit counts the same way,
 even when the refusal came before the latch was set.
 
+A compensation that lacks proof of the position, or fresh wallet evidence,
+tries again at every scan for up to 20 minutes after the pair was broken and
+the leg had ended. A restart does not extend the wait. The wallet's owners get
+an alert after 60 seconds of waiting, and another one whenever a live leg with
+an open quantity moves to `manual_intervention`. From then on nothing closes
+that leg until an operator does. An order whose outcome is unknown sends the
+leg to an operator at once.
+
 ### Orders while the latch is set
 
 Only Kraken spot checks the stop in the transaction that claims a send.
