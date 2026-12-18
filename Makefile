@@ -289,7 +289,7 @@ refresh: py-refresh ui-refresh mcp-refresh actions-refresh pre-refresh
 	$(info All dependencies refreshed!)
 
 sync-gitlinks:
-	$(VENV_PY) scripts/sync_submodule_gitlinks.py
+	$(VENV_PY) scripts/sync_submodule_gitlinks.py $(SYNC_GITLINKS_ARGS)
 
 sync-docker-tool-pins:
 	$(VENV_PY) -m scripts.update_tool_pins
