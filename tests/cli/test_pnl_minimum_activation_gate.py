@@ -541,6 +541,24 @@ async def test_live_scope_refuses_an_executor_excluded_wallet(
 
 
 @pytest.mark.asyncio
+async def test_live_scope_raises_when_mint_evidence_cannot_be_read(
+    repository: MagicMock,
+) -> None:
+    """The gate reports no venues for a topology it could not establish.
+
+    Given: A declared mint wallet whose order history cannot be read.
+    When: The gate resolves that wallet's scope.
+    Then: The read failure is raised instead of counting the wallet as tradable.
+    """
+    credentials = [_credential("kraken"), _credential("kraken", wallet="other")]
+    repository.list_active_wallet_credentials = AsyncMock(return_value=credentials)
+    repository.get_orders_total_count = AsyncMock(side_effect=ConnectionError("database is down"))
+    scoped_repository = cast(Repository, repository)
+    with pytest.raises(ConnectionError, match="database is down"):
+        await resolve_live_wallet_scope(scoped_repository, "wallet", _AS_OF, "wallet")
+
+
+@pytest.mark.asyncio
 async def test_live_scope_refuses_wallet_absent_from_active_catalogue(
     repository: MagicMock,
 ) -> None:
