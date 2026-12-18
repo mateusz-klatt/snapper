@@ -749,8 +749,9 @@ connections. Run them before a release that changes live order admission:
 make test-pg-witness SNAPPER_PG_WITNESS_URL=postgresql+asyncpg://USER:PASS@localhost/snapper_witness
 ```
 
-The target fails when the variable is missing. The database must be a scratch
-one, migrated to the current head.
+The database must be a scratch one, migrated to the current head, and its name
+must end in `_witness` or `_scratch`. The target refuses any other URL, because
+the cases would be skipped without an error.
 
 ### Migration Strategy (Development)
 
