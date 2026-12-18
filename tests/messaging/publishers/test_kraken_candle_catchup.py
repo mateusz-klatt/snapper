@@ -72,6 +72,7 @@ from snapper.messaging.publishers.native_candle_finalizer import is_complete_his
 from tests.helpers.candle_repair import BTC
 from tests.helpers.candle_repair import ETH
 from tests.helpers.candle_repair import seed_instrument
+from tests.helpers.frozen_time import freeze_time_around_running_loop
 
 INSTRUMENT_ID = "00000000-0000-4000-8000-0000000c0001"
 OTHER_INSTRUMENT_ID = "00000000-0000-4000-8000-0000000c0002"
@@ -4374,7 +4375,7 @@ async def test_unchanged_full_window_preflights_once_per_operation() -> None:
     repository = cast(MagicMock, publisher.repository)
     repository.filter_missing_candles = AsyncMock(return_value=[])
     repository.correct_false_zero_candles = AsyncMock(return_value=[])
-    with freeze_time(_settled(), real_asyncio=True):
+    with freeze_time_around_running_loop(_settled()):
         publisher._recover_voided_candle_windows([HOUR_KEY])
         async with publisher._candle_identity_gate, asyncio.timeout(1):
             await worker.run_pass()
@@ -4474,7 +4475,7 @@ async def test_running_strategy_leg_is_repaired_and_announced_before_other_symbo
         publisher.repository = repository
         early = _CandleRepairKey("AAA-USD", "1h", HOUR)
         late = _CandleRepairKey("ZZZ-USD", "1h", HOUR)
-        with freeze_time(HOUR_END - timedelta(seconds=5), real_asyncio=True) as clock:
+        with freeze_time_around_running_loop(HOUR_END - timedelta(seconds=5)) as clock:
             publisher._recover_voided_candle_windows([early, late])
             await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
             refresh = publisher._strategy_symbol_refresh_task
@@ -4534,7 +4535,7 @@ async def test_newly_due_strategy_symbol_runs_after_only_the_current_batch() -> 
 
     publisher._repair_candle_key = AsyncMock(side_effect=repair)
     with (
-        freeze_time(_settled(), real_asyncio=True) as clock,
+        freeze_time_around_running_loop(_settled()) as clock,
         patch(
             "snapper.messaging.publishers.kraken.list_running_strategy_inputs",
             AsyncMock(return_value={"market.kraken.ZZZ-USD.candles.1h"}),
@@ -4603,7 +4604,7 @@ async def test_ready_repair_backlog_skips_writer_debounce_but_paces_retries(
 
     publisher._repair_candle_key = AsyncMock(side_effect=repair)
     with (
-        freeze_time(_settled(), real_asyncio=True),
+        freeze_time_around_running_loop(_settled()),
         patch("snapper.messaging.publishers.base.monotonic", clock),
         patch("snapper.messaging.publishers.base.asyncio.sleep", record_wait),
     ):
@@ -4643,7 +4644,7 @@ async def test_recoveries_try_all_ready_windows_before_recycling_failed_ones(
     attempts: list[_CandleRepairKey] = []
     seen: set[_CandleRepairKey] = set()
     with (
-        freeze_time(_settled(), real_asyncio=True) as clock,
+        freeze_time_around_running_loop(_settled()) as clock,
         patch("snapper.messaging.publishers.base._RECOVERED_CANDLE_RETRY_S", 1.5),
         patch("snapper.messaging.publishers.base._CANDLE_REPAIR_DEBOUNCE_S", 0),
         patch.object(publisher, "_request_strategy_symbol_refresh"),
@@ -5763,7 +5764,7 @@ async def test_dark_resubscribe_repairs_each_withheld_window_once_in_real_storag
     announced: list[str] = []
     frames: dict[str, tuple[bool, str]] = {}
     with (
-        freeze_time(_dark_minute(39, 30), real_asyncio=True) as clock,
+        freeze_time_around_running_loop(_dark_minute(39, 30)) as clock,
         patch(
             "snapper.messaging.publishers.kraken.native_to_kraken_websocket",
             lambda symbol: symbol.replace("-", "/"),
