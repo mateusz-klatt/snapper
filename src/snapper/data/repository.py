@@ -48341,18 +48341,33 @@ async def oneshot_anchor_statuses(
     )
 
 
-async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exchange: str) -> int:
-    """Count open leverage, borrow, or rollover evidence for one wallet.
+async def oneshot_margin_count(
+    session: AsyncSession,
+    wallet_public_id: str,
+    exchange: str,
+    command_terminal: frozenset[str],
+    order_terminal: frozenset[str],
+) -> int:
+    """Count open leverage, or any borrow or rollover evidence, for one wallet.
+
+    The owner decided for the #606 round trip that finished leverage history
+    on the account does not block it. A leveraged command or order that is not
+    terminal still counts, and every current borrow or rollover accrual still
+    counts, however old: this release has no venue-proven clock that could
+    show an accrual was settled. An open margin position is proven absent by
+    a fresh venue read, not here.
 
     Args:
         session: Caller-owned transaction.
         wallet_public_id: Full wallet id.
         exchange: Exchange name.
+        command_terminal: Command statuses that end a command.
+        order_terminal: Order statuses that end an order.
 
     Returns:
         The number of open margin signals. Zero means none were found.
     """
-    leveraged_commands = await session.scalar(
+    open_commands = await session.scalar(
         select(func.count())
         .select_from(TradeCommand)
         .where(
@@ -48361,12 +48376,12 @@ async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exc
             TradeCommand.mode == "live",
             TradeCommand.known_to == KNOWN_TO_MAX,
             TradeCommand.leverage.is_not(None),
+            TradeCommand.status.not_in(command_terminal),
         )
     )
-    command_count = int(leveraged_commands or 0)
-    if command_count:
-        return command_count
-    leveraged_orders = await session.scalar(
+    if open_commands:
+        return int(open_commands)
+    open_orders = await session.scalar(
         select(func.count())
         .select_from(Order)
         .join(Instrument, Instrument.public_id == Order.instrument_public_id)
@@ -48375,13 +48390,13 @@ async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exc
             Order.mode == "live",
             Order.known_to == KNOWN_TO_MAX,
             Order.leverage.is_not(None),
+            Order.status.not_in(order_terminal),
             Instrument.exchange == exchange,
             Instrument.known_to == KNOWN_TO_MAX,
         )
     )
-    order_count = int(leveraged_orders or 0)
-    if order_count:
-        return order_count
+    if open_orders:
+        return int(open_orders)
     accruals = await session.scalar(
         select(func.count())
         .select_from(AccrualLedger)
@@ -48394,6 +48409,44 @@ async def oneshot_margin_count(session: AsyncSession, wallet_public_id: str, exc
         )
     )
     return int(accruals or 0)
+
+
+async def oneshot_leg_leverage_count(session: AsyncSession, command_public_ids: list[str]) -> int:
+    """Count leverage on the round trip's own commands and their order projections.
+
+    Finished leverage elsewhere on the account no longer blocks, so each leg
+    must prove its own cash terms: neither the command nor any current order
+    row with its client id may carry leverage.
+
+    Args:
+        session: Caller-owned transaction.
+        command_public_ids: Public ids of the journal's own commands.
+
+    Returns:
+        The number of leveraged rows among the legs. Zero means cash terms.
+    """
+    commands = select(TradeCommand.client_order_id).where(
+        TradeCommand.public_id.in_(command_public_ids), TradeCommand.known_to == KNOWN_TO_MAX
+    )
+    leveraged_commands = await session.scalar(
+        select(func.count())
+        .select_from(TradeCommand)
+        .where(
+            TradeCommand.public_id.in_(command_public_ids),
+            TradeCommand.known_to == KNOWN_TO_MAX,
+            TradeCommand.leverage.is_not(None),
+        )
+    )
+    leveraged_orders = await session.scalar(
+        select(func.count())
+        .select_from(Order)
+        .where(
+            Order.client_order_id.in_(commands),
+            Order.known_to == KNOWN_TO_MAX,
+            Order.leverage.is_not(None),
+        )
+    )
+    return int(leveraged_commands or 0) + int(leveraged_orders or 0)
 
 
 async def oneshot_halt_count(session: AsyncSession, wallet_public_id: str, strategy_id: str) -> int:
