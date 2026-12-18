@@ -36,8 +36,10 @@ from snapper.data.models import LiveLossOutage
 from snapper.data.models import LiveLossSample
 from snapper.data.models import Order
 from snapper.data.models import PortfolioSpotReconciliationAnchor
+from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import Tick
+from snapper.data.models import TradeCommand
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import ExecutionPhysicalMutationError
 from tests.helpers.live_halt import HALT_WALLET
@@ -2052,5 +2054,111 @@ def test_loss_purge_protection_at_delete(
             table="live_loss_samples", day_start=day, day_end=day, purge=True
         )
         assert result.rows_purged == int(scenario == "orphan_breach")
+    finally:
+        repo.engine.dispose()
+
+
+def test_signal_purge_keeps_live_strategy_referenced_signals(tmp_path: Path) -> None:
+    """Signal archive purge preserves signals proving live strategy ownership.
+
+    Given: Exported signals referenced by a live strategy command, a paper
+        strategy command, a live REST command, and an unreferenced signal,
+    When: EventArchiver exports the signals table with purge=True,
+    Then: Only the signal cited by the live strategy command survives deletion.
+    """
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'signals.db'}")
+    Base.metadata.create_all(repo.engine)
+    ts = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+    day = ts.date()
+    sym_id = "00000000-0000-7000-8000-000000000001"
+    inst_id = "00000000-0000-7000-8000-000000000002"
+    sig_live_strategy = "00000000-0000-7000-8000-000000000011"
+    sig_paper_strategy = "00000000-0000-7000-8000-000000000012"
+    sig_live_rest = "00000000-0000-7000-8000-000000000013"
+    sig_unreferenced = "00000000-0000-7000-8000-000000000014"
+    try:
+        with repo.get_session() as session:
+            session.add_all(
+                [
+                    Symbol(
+                        public_id=sym_id,
+                        native_symbol="BTC-EUR",
+                        base="BTC",
+                        quote="EUR",
+                        created_at=ts,
+                        timestamp=ts,
+                        session_id="seed",
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id=inst_id,
+                        symbol_public_id=sym_id,
+                        exchange="kraken",
+                        timestamp=ts,
+                        session_id="seed",
+                        sequence_id=2,
+                    ),
+                ]
+            )
+            for idx, sig_id in enumerate(
+                (sig_live_strategy, sig_paper_strategy, sig_live_rest, sig_unreferenced), start=1
+            ):
+                session.add(
+                    Signal(
+                        public_id=sig_id,
+                        instrument_public_id=inst_id,
+                        wallet_public_id=HALT_WALLET,
+                        fired_at=ts,
+                        side="buy",
+                        strength=0.0004,
+                        reason="SMA50 test",
+                        strategy_name="daily_average_trend_btc_eur",
+                        price=50_000.0,
+                        timestamp=ts,
+                        session_id="strat",
+                        sequence_id=idx,
+                    )
+                )
+            for idx, (sig_id, mode, surface) in enumerate(
+                [
+                    (sig_live_strategy, "live", "strategy"),
+                    (sig_paper_strategy, "paper", "strategy"),
+                    (sig_live_rest, "live", "rest"),
+                ],
+                start=1,
+            ):
+                session.add(
+                    TradeCommand(
+                        public_id=f"00000000-0000-7000-8000-00000000010{idx}",
+                        command_type="create",
+                        shard_key=f"kraken.BTC-EUR.{mode}",
+                        wallet_public_id=HALT_WALLET,
+                        exchange="kraken",
+                        instrument="BTC-EUR",
+                        mode=mode,
+                        strategy_id="signal",
+                        client_order_id=f"cid-{idx}",
+                        venue_client_id=f"cid-{idx}",
+                        side="buy",
+                        order_type="market",
+                        quantity=0.0004,
+                        status="filled",
+                        created_at=ts,
+                        source_surface=surface,
+                        signal_public_id=sig_id,
+                        timestamp=ts,
+                        session_id="trader",
+                        sequence_id=idx,
+                    )
+                )
+            session.commit()
+
+        result = EventArchiver(repo, tmp_path).export(
+            table="signals", day_start=day, day_end=day, purge=True
+        )
+        assert result.rows_exported == 4
+        assert result.rows_purged == 3
+        with repo.get_session() as session:
+            assert set(session.scalars(select(Signal.public_id))) == {sig_live_strategy}
     finally:
         repo.engine.dispose()
