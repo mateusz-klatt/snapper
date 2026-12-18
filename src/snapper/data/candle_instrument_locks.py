@@ -33,12 +33,12 @@ sessions share. A writer or fenced read of more than
 :data:`CANDLE_WIDE_LOCK_THRESHOLD` instruments therefore takes one wide
 key shared in place of its instrument keys. A reconciler takes the wide
 key exclusive before its instrument keys, so it excludes wide readers and
-writers too. A reconciler keeps every instrument key
-whatever their number, because a writer of few instruments does not take
-the wide key. Only one reconciler at a time gets past the wide key, as
-under the table lock, so at most one large exclusive set exists at once;
-the largest is an archive restore batch that spans every instrument, while a writer of few instruments waits only for a
-reconciler of its own instruments.
+writers too. It keeps every instrument key whatever their number, because
+a writer of few instruments does not take the wide key. Only one
+reconciler at a time gets past the wide key, as under the table lock, so
+at most one large exclusive set exists at once; the largest is an archive
+restore batch that spans every instrument. A writer of few instruments
+waits only for a reconciler of its own instruments.
 """
 
 import zlib
