@@ -2,10 +2,8 @@
 
 from datetime import datetime
 
-from loguru import logger
-
 from snapper.application.notify.rules.base import AlertRule
-from snapper.application.notify.rules.dedup import check_dedup_window
+from snapper.application.notify.rules.rejection_audience import resolve_rejection_audience
 from snapper.core.json_types import JsonValue
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -88,7 +86,9 @@ class MarginWarningRule(AlertRule):
     *skip* the same subset so the user gets one alert, not two.
 
     Dedup mirrors ``order_rejected``: keyed on
-    ``client_order_id`` so a re-publish does not double-fire.
+    ``client_order_id`` so a re-publish does not double-fire. An order
+    without a user pages its wallet's owners when it could only reduce a
+    live position, see :mod:`.rejection_audience`.
     """
 
     alert_type = "margin_warning"
@@ -105,7 +105,7 @@ class MarginWarningRule(AlertRule):
         repo: Repository,
         now: datetime,
     ) -> list[AlertEventInsertRow]:
-        """Return one row when a rejection's reason / error mentions margin.
+        """Return one row per recipient when a rejection mentions margin.
 
         Args:
             topic: ZMQ topic string the event arrived on.
@@ -114,10 +114,10 @@ class MarginWarningRule(AlertRule):
             now: Entry-boundary timestamp threaded from the sidecar.
 
         Returns:
-            Exactly one ``AlertEventInsertRow`` when the rejection is
-            margin-related and carries a user scope. Empty list for
-            non-rejection topics, non-margin rejections, malformed
-            payloads, missing user, or dedup hits.
+            One ``AlertEventInsertRow`` per recipient when the rejection
+            is margin-related. Empty list for non-rejection topics,
+            non-margin rejections, malformed payloads, orders nobody needs
+            to hear about, or dedup hits.
         """
         if not topic.endswith(".rejected"):
             return []
@@ -129,23 +129,13 @@ class MarginWarningRule(AlertRule):
             return []
         if not is_margin_related_rejection(data.reason, data.error):
             return []
-        user_public_id = data.user_public_id
-        if not user_public_id:
-            logger.info(
-                "margin_warning: dropping alert — OrderData has no user_public_id"
-                " (client_order_id={coid})",
-                coid=data.client_order_id,
-            )
-            return []
-        dedup_key = f"margin_warning.{data.client_order_id}"
-        if await check_dedup_window(
-            repo=repo,
-            user_public_id=user_public_id,
-            dedup_key=dedup_key,
+        audience = await resolve_rejection_audience(
+            data,
+            repo,
+            now,
+            alert_type=self.alert_type,
             window_seconds=self.suppression_window_seconds,
-            now=now,
-        ):
-            return []
+        )
         reason_text = data.reason or data.error or "unknown reason"
         body_args: list[JsonValue] = [
             data.side.upper(),
@@ -154,27 +144,29 @@ class MarginWarningRule(AlertRule):
             reason_text,
         ]
         body = f"{body_args[0]} {body_args[1]} {body_args[2]} blocked by margin: {body_args[3]}"
-        row = AlertEventInsertRow(
-            user_public_id=user_public_id,
-            operator_public_id=data.operator_public_id,
-            wallet_public_id=data.wallet_public_id or None,
-            alert_type=self.alert_type,
-            priority=self.priority,
-            is_safety_critical=self.is_safety_critical,
-            title="Margin warning",
-            body=body,
-            payload={
-                "deep_link_path": f"/orders/{data.client_order_id}",
-                "client_order_id": data.client_order_id,
-                "reason": data.reason,
-                "error": data.error,
-                "body_suppressed": False,
-                "title_loc_key": "alerts.title.margin_warning",
-                "body_loc_key": "alerts.body.margin_warning",
-                "body_loc_args": body_args,
-            },
-            dedup_key=dedup_key,
-            thread_key=(f"{self.thread_key_prefix}.{data.wallet_public_id or 'no-wallet'}"),
-            source_topic=topic,
-        )
-        return [row]
+        return [
+            AlertEventInsertRow(
+                user_public_id=user,
+                operator_public_id=operator,
+                wallet_public_id=data.wallet_public_id or None,
+                alert_type=self.alert_type,
+                priority=self.priority,
+                is_safety_critical=self.is_safety_critical,
+                title="Margin warning",
+                body=body,
+                payload={
+                    "deep_link_path": f"/orders/{data.client_order_id}",
+                    "client_order_id": data.client_order_id,
+                    "reason": data.reason,
+                    "error": data.error,
+                    "body_suppressed": False,
+                    "title_loc_key": "alerts.title.margin_warning",
+                    "body_loc_key": "alerts.body.margin_warning",
+                    "body_loc_args": body_args,
+                },
+                dedup_key=audience.dedup_key,
+                thread_key=(f"{self.thread_key_prefix}.{data.wallet_public_id or 'no-wallet'}"),
+                source_topic=topic,
+            )
+            for user, operator in audience.operators.items()
+        ]

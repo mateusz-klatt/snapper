@@ -40,10 +40,14 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Final
+from typing import Literal
 from uuid import uuid7
 
+import zmq
 from loguru import logger
 
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
@@ -54,22 +58,26 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
-from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_halt_risk import LIVE_REDUCTION_UNPROVEN_CODES
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import PairedExecutionGroupStatusEnum
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import PairedExecutionPolicyEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.live_halt_store import stopped_by_live_halt
+from snapper.data.paired_leg_history import paired_leg_open_since
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PairedExecutionGroupRow
 from snapper.data.repository_types import PairedExecutionHaltInsertRow
 from snapper.data.repository_types import PairedExecutionLegRow
 from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _GROUP_BROKEN_REASON = "paired-execution group broken"
@@ -130,6 +138,24 @@ exposure math. ``created`` (held rows) belongs to the broken sweep.
 _UNPROVEN_FLATTEN_PATIENCE: Final[timedelta] = timedelta(minutes=20)
 """Wait for a flatten's reduction evidence, longer than the halt's settlement window."""
 
+_LIMITED_WAIT_CODES: Final[frozenset[str]] = LIVE_REDUCTION_UNPROVEN_CODES | {
+    LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+}
+"""Refusals for missing evidence that may arrive with the next account read."""
+
+_WAITING_REPORT_DELAY: Final[timedelta] = timedelta(seconds=60)
+"""Wait after which the owners hear that one leg of a pair is still open."""
+
+_HANDOVER_REPORT_WINDOW: Final[timedelta] = timedelta(minutes=10)
+"""Time during which each scan reports a leg handed to an operator.
+
+The alert rule keeps one alert for 15 minutes, so the repeats only replace a
+report that was lost, for example in a restart.
+"""
+
+_HANDED_OVER_REASON: Final[str] = "paired-compensation-handed-over"
+_IN_FLIGHT_REASON: Final[str] = "paired-compensation-in-flight"
+
 
 class PairedExecutionGuardScanner:
     """Periodic DB scanner that breaks stalled groups and retries arming.
@@ -140,6 +166,8 @@ class PairedExecutionGuardScanner:
         trade_service: The in-memory trade service whose shard halts mirror
             durable paired-execution halts for the cheap ``_on_signal`` gate.
         interval_seconds: Seconds between scan cycles.
+        publisher: Bus publisher for notices to the wallet's owners, or None
+            when nobody can be told.
     """
 
     def __init__(
@@ -170,6 +198,7 @@ class PairedExecutionGuardScanner:
         self._outbox = outbox
         self._tracker = SequenceTracker()
         self._running = False
+        self.publisher: MessagePublisher | None = None
 
     async def run(self) -> None:
         """Run the guard scan loop until cancelled."""
@@ -475,6 +504,7 @@ class PairedExecutionGuardScanner:
                     await self._flatten_leg(group, leg, now)
                 elif status == PairedExecutionLegStatusEnum.COMPENSATING.value:
                     await self._settle_compensating_leg(leg, now)
+                    await self._report_unfinished_round(group, leg, now)
             await self._try_complete_group(group, now)
 
     async def _try_complete_group(self, group: PairedExecutionGroupRow, now: datetime) -> None:
@@ -698,7 +728,11 @@ class PairedExecutionGuardScanner:
             leg["instrument"], leg["exchange"], now
         )
         flatten_qty = await self._resolve_flatten_qty(leg, instrument_public_id, open_qty)
-        if flatten_qty is None or await self._stopped_by_live_halt(group):
+        if (
+            flatten_qty is None
+            or await self._stopped_by_live_halt(group)
+            or await self._rounds_exhausted(group, leg, now)
+        ):
             await self._escalate_to_manual(group, leg, now)
             return
         side = TradeSideEnum.SELL.value if open_qty > 0 else TradeSideEnum.BUY.value
@@ -761,24 +795,115 @@ class PairedExecutionGuardScanner:
     ) -> None:
         """Hand a refused flatten to an operator, unless the refusal can clear by itself.
 
-        An unreadable halt latch, or a reduction that is not provable yet,
-        leaves the leg untouched so the next scan tries again. A reduction
-        that stays unprovable for ``_UNPROVEN_FLATTEN_PATIENCE`` after the
-        group last changed goes to an operator, because its missing evidence
-        will not arrive by itself.
+        An unreadable halt latch, a reduction that is not provable yet, or
+        stale wallet evidence leaves the leg untouched so the next scan tries
+        again. Missing evidence that stays away for
+        ``_UNPROVEN_FLATTEN_PATIENCE`` sends the leg to an operator.
+
+        The owners hear of a wait longer than ``_WAITING_REPORT_DELAY``.
         """
-        waiting = now - group["timestamp"]
-        if reason in LIVE_HALT_RETRYABLE_CODES and not (
-            reason == LIVE_HALT_REDUCTION_UNPROVEN and waiting > _UNPROVEN_FLATTEN_PATIENCE
-        ):
+        waiting = await self._waiting(group, leg, now)
+        expired = reason in _LIMITED_WAIT_CODES and waiting > _UNPROVEN_FLATTEN_PATIENCE
+        if reason in LIVE_HALT_RETRYABLE_CODES | _LIMITED_WAIT_CODES and not expired:
             logger.warning(
                 "Paired compensation for leg {} waits for the next scan: {}",
                 leg["public_id"],
                 reason,
             )
+            if waiting > _WAITING_REPORT_DELAY:
+                await self._report_open_leg(group, leg, reason, "waiting")
             return
         logger.error("Paired compensation refused for leg {}: {}", leg["public_id"], reason)
         await self._escalate_to_manual(group, leg, now)
+
+    async def _waiting(
+        self, group: PairedExecutionGroupRow, leg: PairedExecutionLegRow, now: datetime
+    ) -> timedelta:
+        """Return how long this leg has been due for compensation.
+
+        The wait starts when the pair was broken and this leg had ended with an
+        open quantity. Both times are stored, so no scan, restart or failed
+        round starts it again. A leg that is flat by now does not wait.
+        """
+        async with self._repo.session() as session:
+            since = await paired_leg_open_since(session, leg["public_id"])
+        if since is None:
+            return timedelta(0)
+        return now - max(since, group["halted_at"] or group["timestamp"])
+
+    async def _rounds_exhausted(
+        self, group: PairedExecutionGroupRow, leg: PairedExecutionLegRow, now: datetime
+    ) -> bool:
+        """Return whether earlier closing orders failed for the whole patience.
+
+        The executor can refuse an order after the scanner stored it. The leg
+        then reopens, and without this limit a new order would follow forever.
+        """
+        return (
+            leg["compensation_seq"] > 0
+            and await self._waiting(group, leg, now) > _UNPROVEN_FLATTEN_PATIENCE
+        )
+
+    async def _report_unfinished_round(
+        self, group: PairedExecutionGroupRow, leg: PairedExecutionLegRow, now: datetime
+    ) -> None:
+        """Report a leg whose closing order has not closed it in time."""
+        if await self._waiting(group, leg, now) > _WAITING_REPORT_DELAY:
+            await self._report_open_leg(group, leg, _IN_FLIGHT_REASON, "waiting")
+
+    async def _report_abandoned_legs(
+        self, group: PairedExecutionGroupRow, legs: list[PairedExecutionLegRow], now: datetime
+    ) -> None:
+        """Report every owned open leg of a group that an operator must finish.
+
+        One leg's handover stops the compensation of the whole group, so its
+        siblings count too. A leg with a closing order in flight is settled
+        first and stays a waiting one, because closing it by hand as well could
+        open a new position. The stored state is read and not the handover
+        itself, so a crash right after it does not lose the alert.
+        """
+        if group["status"] != PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION.value:
+            return
+        for leg in legs:
+            open_qty = leg["filled_signed_qty"] - leg["compensated_signed_qty"]
+            if not self._ownership.owns(leg["shard_key"]) or abs(open_qty) < _QTY_EPSILON:
+                continue
+            if leg["status"] == PairedExecutionLegStatusEnum.COMPENSATING.value:
+                await self._settle_compensating_leg(leg, now)
+                await self._report_unfinished_round(group, leg, now)
+            elif now - max(leg["timestamp"], group["timestamp"]) <= _HANDOVER_REPORT_WINDOW:
+                await self._report_open_leg(group, leg, _HANDED_OVER_REASON, "manual")
+
+    async def _report_open_leg(
+        self,
+        group: PairedExecutionGroupRow,
+        leg: PairedExecutionLegRow,
+        reason: str,
+        state: Literal["waiting", "manual"],
+    ) -> None:
+        """Ask the notify service to tell the owners that one live leg is open.
+
+        The send never waits, and a failed report never stops the scan.
+        """
+        if self.publisher is None or leg["mode"] != ExecutionModeEnum.LIVE.value:
+            return
+        tracker = self.publisher.tracker
+        try:
+            page = StrategyCloseRefusedPage(
+                sequence_id=tracker.next_sequence(STRATEGY_CLOSE_REFUSED_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=tracker.session_id,
+                strategy_name=group["strategy_id"],
+                wallet_public_id=leg["wallet_public_id"],
+                exchange=leg["exchange"],
+                instrument=leg["instrument"],
+                reason=reason,
+                paired_leg=state,
+            )
+            await self.publisher.send(STRATEGY_CLOSE_REFUSED_TOPIC, page, flags=zmq.NOBLOCK)
+        except Exception as exc:
+            logger.warning("Could not report an open paired leg: {}", type(exc).__name__)
 
     async def _resolve_flatten_qty(
         self,
@@ -950,6 +1075,7 @@ class PairedExecutionGuardScanner:
             for leg in legs:
                 if self._ownership.owns(leg["shard_key"]):
                     self._trade_service.halt_shard(leg["shard_key"], mirror_reason)
+            await self._report_abandoned_legs(group, legs, now)
 
     async def _sweep_halt_clears(self, now: datetime) -> None:
         """Clear durable halts whose scope is quiet and release stale mirrors.

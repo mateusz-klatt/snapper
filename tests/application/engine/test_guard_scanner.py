@@ -12,28 +12,33 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+import zmq
 from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
 from snapper.application.engine import guard_scanner
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt_sweep import stop_live_trading
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
@@ -43,10 +48,12 @@ from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
+from snapper.data.paired_leg_history import paired_leg_open_since
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_ETL_VERSION
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_SOURCE
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _T0 = datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
 _T1 = _T0 + timedelta(seconds=1)
@@ -2424,6 +2431,414 @@ async def test_live_halt_stopping_one_leg_never_flattens_the_other(
     assert group is not None and group["status"] == "manual_intervention"
 
 
+async def test_unproven_cap_exemption_is_no_evidence_of_a_stop(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flatten a broken pair whose second leg ended on an unreadable cap proof.
+
+    Given: No halt, one filled leg and a second order that ended with the cap's
+        retryable code after its last retry.
+    When: The scanner runs.
+    Then: It flattens the filled leg, because nothing stopped live trading.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _insert_leg(
+        _repo,
+        public_id="leg-1",
+        group_public_id="grp-1",
+        leg_index=1,
+        shard_key=_ETH_SHARD,
+        instrument="ETH-USD",
+        status="cancelled",
+        command_public_id="cmd-1",
+    )
+    await _insert_command(
+        _repo, public_id="cmd-1", correlation_id="c", shard_key=_ETH_SHARD, status="accepted"
+    )
+    assert await _repo.update_trade_command_status(
+        "cmd-1",
+        "rejected",
+        datetime.now(UTC),
+        _SESSION,
+        9,
+        last_error=LIVE_CAP_REDUCTION_UNPROVEN,
+    )
+    await _scanner(_repo)._scan_cycle(_T0)
+    assert len(await _flatten_commands(_repo, "grp-1")) == 1
+
+
+async def test_unproven_cap_exemption_delays_the_compensation_for_a_while(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wait for a cap proof as long as for a halt proof, then ask an operator.
+
+    Given: A filled leg of a broken pair whose cap proof stays unreadable.
+    When: The scanner runs at once and again after its patience has passed.
+    Then: It first keeps waiting, then escalates, and never writes a flatten order.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    monkeypatch.setattr(
+        guard_scanner,
+        "require_live_notional_or_reduction",
+        AsyncMock(side_effect=LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN)),
+    )
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    await _scanner(_repo)._scan_cycle(_T0)
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "broken"
+    await _scanner(_repo)._scan_cycle(_T0 + timedelta(minutes=21))
+    group = await _repo.get_paired_execution_group("grp-1", _T0 + timedelta(minutes=30))
+    assert group is not None and group["status"] == "manual_intervention"
+    assert not await _flatten_commands(_repo, "grp-1")
+
+
+async def _refused_leg(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Seed a filled leg of a pair broken at ``_T0`` whose flatten claim is refused."""
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, repo)
+    await _seed_flatten_leg(repo, filled_signed_qty=1.0)
+    async with repo.session() as session:
+        await session.execute(update(PairedExecutionGroup).values(halted_at=_T0))
+        await session.commit()
+    monkeypatch.setattr(
+        repo,
+        "claim_leg_and_insert_flatten_command",
+        AsyncMock(side_effect=LiveSubmitRefusalError(reason)),
+    )
+
+
+async def _scan_after_restart(
+    repo: SQLAlchemyRepository, after: timedelta, send: AsyncMock
+) -> list[tuple[str, str]]:
+    """Scan once with a new scanner and return the state and reason of each notice."""
+    send.reset_mock()
+    scanner = _scanner(repo)
+    scanner.publisher = cast(Any, SimpleNamespace(tracker=SequenceTracker(), send=send))
+    await scanner._scan_cycle(_T0 + after)
+    for call in send.await_args_list:
+        assert call.args[0] == STRATEGY_CLOSE_REFUSED_TOPIC
+        assert call.kwargs == {"flags": zmq.NOBLOCK}
+        assert (call.args[1].strategy_name, call.args[1].wallet_public_id) == (
+            "pairs-alpha",
+            _WALLET,
+        )
+    return [(call.args[1].paired_leg, call.args[1].reason) for call in send.await_args_list]
+
+
+async def test_stale_wallet_evidence_waits_then_reaches_an_operator(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Count one wait across restarts and tell the owners about both of its stages.
+
+    Given: A filled leg of a broken pair whose wallet evidence stays stale.
+    When: A new scanner runs at each step, also after the group changed its status.
+    Then: The owners hear of the wait after a minute and of the handover after 20
+        minutes from the break. Ten minutes later the notices stop.
+    """
+    await _refused_leg(_repo, monkeypatch, LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+    send = AsyncMock()
+    waiting = [("waiting", LIVE_WALLET_EXPOSURE_UNVERIFIABLE)]
+    manual = [("manual", "paired-compensation-handed-over")]
+    for after, expected in (
+        (timedelta(seconds=50), []),
+        (timedelta(seconds=70), waiting),
+        (timedelta(minutes=19), waiting),
+        (timedelta(seconds=20 * 60 + 10), manual),
+        (timedelta(minutes=25), manual),
+        (timedelta(minutes=31), []),
+    ):
+        assert await _scan_after_restart(_repo, after, send) == expected, after
+    group = await _repo.get_paired_execution_group("grp-1", _T0 + timedelta(hours=1))
+    assert group is not None and group["status"] == "manual_intervention"
+
+
+async def test_late_leg_gets_its_own_wait(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Start the wait when the leg ended, if the pair had been broken long before.
+
+    Given: A pair broken an hour before its leg ended.
+    When: The first attempt finds stale wallet evidence.
+    Then: The leg waits instead of going to an operator at once.
+    """
+    await _refused_leg(_repo, monkeypatch, LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+    async with _repo.session() as session:
+        await session.execute(
+            update(PairedExecutionGroup).values(halted_at=_T0 - timedelta(hours=1))
+        )
+        await session.commit()
+    assert await _scan_after_restart(_repo, timedelta(seconds=5), AsyncMock()) == []
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "compensating"
+
+
+async def test_unresolved_order_reaches_an_operator_at_once(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never wait beside an order whose fate is unknown.
+
+    Given: A filled leg whose scope still holds an unresolved order.
+    When: The first scan runs.
+    Then: The leg goes to an operator and the owners are told in the same scan.
+    """
+    await _refused_leg(_repo, monkeypatch, "order-resolution-pending")
+    assert await _scan_after_restart(_repo, timedelta(seconds=1), AsyncMock()) == [
+        ("manual", "paired-compensation-handed-over")
+    ]
+
+
+@pytest.mark.parametrize("mode", ["live", "paper"])
+async def test_handover_survives_a_lost_notice(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Report a handover again after the bus lost it, and only for live legs.
+
+    Given: A leg handed to an operator while the socket takes no message.
+    When: A new scanner runs with a working socket.
+    Then: The first scan completes, and the second one reports a live leg.
+    """
+    await _refused_leg(_repo, monkeypatch, "order-resolution-pending")
+    async with _repo.session() as session:
+        await session.execute(update(PairedExecutionLeg).values(mode=mode))
+        await session.commit()
+    await _scan_after_restart(_repo, timedelta(seconds=1), AsyncMock(side_effect=zmq.Again()))
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None and group["status"] == "manual_intervention"
+    reports = await _scan_after_restart(_repo, timedelta(seconds=9), AsyncMock())
+    assert len(reports) == (1 if mode == "live" else 0)
+
+
+async def _refuse_at_the_send(repo: SQLAlchemyRepository, order: TradeCommand) -> None:
+    """Record that the executor refused a stored flatten before any venue send."""
+    await repo.insert_venue_event(
+        cast(
+            Any,
+            {
+                "event_type": "order_interlock_blocked",
+                "shard_key": _BTC_SHARD,
+                "wallet_public_id": _WALLET,
+                "exchange": order.exchange,
+                "instrument": order.instrument,
+                "mode": "live",
+                "client_order_id": order.client_order_id,
+                "side": order.side,
+                "status": "failed",
+                "received_at": _T0,
+                "session_id": _SESSION,
+                "sequence_id": 1,
+                "timestamp": _T0,
+            },
+        )
+    )
+
+
+async def test_rounds_refused_at_the_send_share_one_wait(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop storing new closing orders when the executor refuses every one.
+
+    Given: A broken pair whose flatten orders are stored and then refused at the send.
+    When: New scanners run over 20 minutes.
+    Then: The leg reopens and gets one more order, the owners hear of it after a
+        minute, and after 20 minutes it goes to an operator without a third order.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    send = AsyncMock()
+    in_flight = [("waiting", "paired-compensation-in-flight")]
+    assert await _scan_after_restart(_repo, timedelta(seconds=1), send) == []
+    first = await _flatten_commands(_repo, "grp-1")
+    assert len(first) == 1
+    await _refuse_at_the_send(_repo, first[0])
+    assert await _scan_after_restart(_repo, timedelta(seconds=70), send) == in_flight
+    assert await _scan_after_restart(_repo, timedelta(seconds=75), send) == []
+    orders = await _flatten_commands(_repo, "grp-1")
+    assert len(orders) == 2
+    second = next(order for order in orders if order.public_id != first[0].public_id)
+    await _refuse_at_the_send(_repo, second)
+    assert await _scan_after_restart(_repo, timedelta(minutes=19), send) == in_flight
+    assert await _scan_after_restart(_repo, timedelta(minutes=20, seconds=10), send) == [
+        ("manual", "paired-compensation-handed-over")
+    ]
+    async with _repo.session() as session:
+        stored = await session.scalars(
+            select(TradeCommand.client_order_id)
+            .where(TradeCommand.supersedes_command_id == "cmd-0")
+            .distinct()
+        )
+        assert len(stored.all()) == 2
+
+
+async def test_leg_closed_by_the_same_scan_is_not_reported_open(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Judge a leg after its settlement and not by the version read before.
+
+    Given: A flatten that filled completely while no scanner projected the fill.
+    When: A scan after more than a minute settles the leg.
+    Then: The leg is flat and the owners get no notice.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    send = AsyncMock()
+    await _scan_after_restart(_repo, timedelta(seconds=1), send)
+    order = (await _flatten_commands(_repo, "grp-1"))[0]
+    await _repo.insert_venue_event(
+        cast(
+            Any,
+            {
+                "event_type": "fill_observed",
+                "shard_key": _BTC_SHARD,
+                "wallet_public_id": _WALLET,
+                "exchange": order.exchange,
+                "instrument": order.instrument,
+                "mode": "live",
+                "client_order_id": order.client_order_id,
+                "side": order.side,
+                "status": "filled",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "received_at": _T0,
+                "session_id": _SESSION,
+                "sequence_id": 1,
+                "timestamp": _T0,
+            },
+        )
+    )
+    assert await _scan_after_restart(_repo, timedelta(seconds=90), send) == []
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert [leg["status"] for leg in legs] == ["flattened"]
+
+
+async def test_handover_of_one_leg_reports_its_open_sibling(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Name every open leg when one of them ends the compensation of the group.
+
+    Given: Two open legs, one beside an unresolved order and one without wallet evidence.
+    When: The scanner hands the first leg to an operator.
+    Then: The owners hear of both legs, because nothing closes the second one either.
+    """
+    await _refused_leg(_repo, monkeypatch, "order-resolution-pending")
+    await _insert_leg(
+        _repo,
+        public_id="leg-1",
+        group_public_id="grp-1",
+        leg_index=1,
+        instrument="ETH-USD",
+        shard_key=_ETH_SHARD,
+        command_public_id="cmd-1",
+        status="filled",
+        filled_signed_qty=0.5,
+    )
+    async with _repo.session() as session:
+        await session.execute(update(PairedExecutionLeg).values(exchange="kraken_futures"))
+        await session.commit()
+
+    async def refuse(*, leg_public_id: str, **_terms: object) -> None:
+        """Refuse each leg with its own reason."""
+        raise LiveSubmitRefusalError(
+            "order-resolution-pending"
+            if leg_public_id == "leg-0"
+            else LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+        )
+
+    monkeypatch.setattr(_repo, "claim_leg_and_insert_flatten_command", refuse)
+    send = AsyncMock()
+    manual = ("manual", "paired-compensation-handed-over")
+    assert await _scan_after_restart(_repo, timedelta(seconds=5), send) == [manual, manual]
+    assert {call.args[1].instrument for call in send.await_args_list} == {"BTC-USD", "ETH-USD"}
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert {leg["status"] for leg in legs} == {"manual_intervention", "filled"}
+
+
+async def test_order_in_flight_is_not_handed_over_for_closing_by_hand(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a leg with a closing order in flight apart from the abandoned ones.
+
+    Given: A group that went to an operator while one leg's flatten is in flight.
+    When: Scans run before and after the executor refuses that flatten.
+    Then: The leg is first reported as waiting, then as one to close by hand,
+        and no further order is stored.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    send = AsyncMock()
+    assert await _scan_after_restart(_repo, timedelta(seconds=1), send) == []
+    async with _repo.session() as session:
+        await session.execute(
+            update(PairedExecutionGroup).values(status="manual_intervention", halted_at=_T0)
+        )
+        await session.commit()
+    assert await _scan_after_restart(_repo, timedelta(seconds=30), send) == []
+    assert await _scan_after_restart(_repo, timedelta(seconds=70), send) == [
+        ("waiting", "paired-compensation-in-flight")
+    ]
+    orders = await _flatten_commands(_repo, "grp-1")
+    await _refuse_at_the_send(_repo, orders[0])
+    await _scan_after_restart(_repo, timedelta(seconds=80), send)
+    assert await _scan_after_restart(_repo, timedelta(seconds=85), send) == [
+        ("manual", "paired-compensation-handed-over")
+    ]
+    assert len(await _flatten_commands(_repo, "grp-1")) == 1
+
+
+async def test_open_span_of_a_leg_survives_rounds_and_ends_when_flat(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Read the start of the open span from the stored versions of a leg.
+
+    Given: A working leg with a partial fill.
+    When: It is cancelled, compensated, reopened, flattened and opened again by a late fill.
+    Then: The span starts at the cancel, survives the round, ends when the leg
+        is flat and starts again with the late fill.
+    """
+    await _insert_leg(
+        _repo,
+        public_id="leg-0",
+        group_public_id="grp-1",
+        leg_index=0,
+        instrument="BTC-USD",
+        shard_key=_BTC_SHARD,
+        command_public_id="cmd-0",
+        status="working",
+        filled_signed_qty=1.0,
+    )
+    starts: list[float | None] = []
+    for second, (before, after, filled, compensated) in enumerate(
+        (
+            ("working", "cancelled", 1.0, 0.0),
+            ("cancelled", "compensating", 1.0, 0.0),
+            ("compensating", "filled", 1.0, 0.4),
+            ("filled", "flattened", 1.0, 1.0),
+            ("flattened", "filled", 1.5, 1.0),
+        ),
+        start=1,
+    ):
+        assert await _repo.cas_paired_execution_leg_status(
+            "leg-0",
+            before,
+            after,
+            _T0 + timedelta(seconds=second),
+            _SESSION,
+            second,
+            updates={"filled_signed_qty": filled, "compensated_signed_qty": compensated},
+        )
+        async with _repo.session() as session:
+            since = await paired_leg_open_since(session, "leg-0")
+        starts.append(None if since is None else (since - _T0).total_seconds())
+    assert starts == [1.0, 1.0, 1.0, None, 5.0]
+
+
 async def test_transient_halt_refusal_retries_the_compensation(
     _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2531,14 +2946,15 @@ async def test_live_compensation_above_notional_cap_escalates(
     assert await _flatten_commands(_repo, "grp-1") == []
 
 
-async def test_kraken_compensation_without_wallet_evidence_escalates(
+async def test_kraken_compensation_without_wallet_evidence_waits_then_escalates(
     _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Keep the paired leg halted when the wallet transaction cannot prove exposure.
 
     Given: A broken Kraken leg eligible for a hypothetical reduce-only flatten.
     When: Its wallet admission finds no authenticated account evidence.
-    Then: The claim rolls back and the scanner escalates the group without an order.
+    Then: The claim rolls back without an order. The leg waits for the evidence
+        and goes to an operator after 20 minutes.
     """
     _stub_instrument_lookups(monkeypatch, _repo)
     monkeypatch.setattr(
@@ -2548,6 +2964,10 @@ async def test_kraken_compensation_without_wallet_evidence_escalates(
     await _seed_flatten_leg(_repo, exchange="kraken")
     await _scanner(_repo)._scan_cycle(_T0)
     group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None
+    assert group["status"] == PairedExecutionGroupStatusEnum.COMPENSATING
+    await _scanner(_repo)._scan_cycle(_T0 + timedelta(minutes=21))
+    group = await _repo.get_paired_execution_group("grp-1", _T0 + timedelta(minutes=30))
     assert group is not None
     assert group["status"] == PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION
     assert await _flatten_commands(_repo, "grp-1") == []
