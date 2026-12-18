@@ -54,8 +54,8 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
-from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_halt_risk import LIVE_REDUCTION_UNPROVEN_CODES
 from snapper.core.paired_execution import PAIRED_HALT_REASON_PREFIX
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
@@ -769,7 +769,7 @@ class PairedExecutionGuardScanner:
         """
         waiting = now - group["timestamp"]
         if reason in LIVE_HALT_RETRYABLE_CODES and not (
-            reason == LIVE_HALT_REDUCTION_UNPROVEN and waiting > _UNPROVEN_FLATTEN_PATIENCE
+            reason in LIVE_REDUCTION_UNPROVEN_CODES and waiting > _UNPROVEN_FLATTEN_PATIENCE
         ):
             logger.warning(
                 "Paired compensation for leg {} waits for the next scan: {}",
