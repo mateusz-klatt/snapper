@@ -1735,6 +1735,13 @@ for 60 seconds. If the quantity is already booked, review begins immediately.
 The event carries no source count, so the trader also waits this interval
 when both sources have already reported. A zero or missing quantity alone
 does not start a sizing guard.
+A strategy signal that arrives while a sizing guard is active is dropped, not
+deferred. Plans and commands do not use this guard.
+
+After 420 seconds the engine logs an error and releases the sizing guard, even
+though its position may lack the missing fill. The durable order resolution
+guard is separate and has no timer. While it holds the order, new exposure on
+that wallet, exchange and instrument is still refused, and exits stay allowed.
 
 The first positive report starts a single 420-second budget per order in
 each process. Booking, review and any subsequent increase share that budget.
@@ -1756,8 +1763,12 @@ once, but keeps a live order tracked for 60 seconds, because the last trade
 can arrive after the reply. The review ends early when the private stream
 proves the final quantity. A reported fill that is not booked yet also ends
 the wait, and reconciliation acts on it. Once the interval has passed,
-reconciliation reads the venue order before it closes the row. If that read
-fails, it closes the order on the confirmed cancel. If the database update
+reconciliation reads the venue order before it closes the row. The order stays
+tracked while the venue does not call it final or reports a fill that is not
+booked yet. If the read fails, reconciliation retries it until seven minutes
+after the cancel, and then closes the order on the confirmed cancel. Kraken
+Futures is not retried, because it reports a closed order's status only for a
+few seconds. If the database update
 fails, the review stays due and reconciliation retries it. One-shot orders are
 not reviewed, because their journal reads the venue itself.
 
