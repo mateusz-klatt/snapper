@@ -461,7 +461,7 @@ class MarketDataWatchdog:
         for row in rows:
             silence = self._exchange_silence(row, reference_now)
             if silence is None and row["exchange"] in live_exchanges:
-                silence = await self._live_candle_silence(row, reference_now)
+                silence = await self._guarded_live_candle_silence(row, reference_now)
             if silence is None:
                 continue
             logger.warning(
@@ -500,6 +500,26 @@ class MarketDataWatchdog:
         if silent_seconds < threshold_seconds:
             return None
         return _Silence(exchange, int(silent_seconds), threshold_seconds, latest_open_at)
+
+    async def _guarded_live_candle_silence(
+        self, row: MarketDataFreshnessRow, now: datetime
+    ) -> _Silence | None:
+        """Check the live candles so that a failed read can't skip other exchanges.
+
+        Args:
+            row: Newest candle of any kind of an exchange that is not silent.
+            now: Reference instant of the tick.
+
+        Returns:
+            The silence, or ``None`` when there is none or the read failed.
+        """
+        try:
+            return await self._live_candle_silence(row, now)
+        except Exception:
+            logger.exception(
+                "MarketDataWatchdog: live candle check for %s failed; continuing", row["exchange"]
+            )
+            return None
 
     async def _live_candle_silence(
         self, row: MarketDataFreshnessRow, now: datetime

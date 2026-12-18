@@ -723,3 +723,29 @@ class TestLiveCandles:
         await watchdog._tick(now=_NOW)
         repo.get_live_candle_evidence.assert_not_awaited()
         publisher.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_read_does_not_skip_the_next_exchange(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One failed read of live candles leaves the other exchanges checked.
+
+        Given: A fresh Kraken whose live candles can't be read, and a silent Walutomat.
+        When: A tick runs.
+        Then: Walutomat is still reported.
+        """
+        monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+        repo = _make_repo(
+            [
+                _row("kraken", _NOW - timedelta(minutes=2)),
+                _row("walutomat", _NOW - timedelta(minutes=30)),
+            ]
+        )
+        repo.get_live_candle_evidence = AsyncMock(side_effect=RuntimeError("statement timeout"))
+        publisher = _make_publisher()
+        watchdog = _make_watchdog(repo, publisher)
+        watchdog.require_live_candles(lambda: frozenset({"kraken"}))
+        await watchdog._tick(now=_NOW)
+        assert {call.args[1].meta["exchange"] for call in publisher.send.await_args_list} == {
+            "walutomat"
+        }
