@@ -68,6 +68,7 @@ from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._subscription_request import canonicalise_parameters
+from snapper.infrastructure.exchanges._trade_candle_builder import QueuedCandleStream
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_drop_oldest_candle
 from snapper.infrastructure.exchanges.adapters.kraken_equities import (
@@ -447,7 +448,7 @@ def _public_rest_client() -> httpx.AsyncClient:
     )
 
 
-class KrakenEquitiesExchangeClient(ExchangeClientBase):
+class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
     """Kraken Equities exchange client for FCM commodity/index futures.
 
     Reuses SpotWSClient with ``ws_url`` pointed at ``ws-equities.kraken.com``.
@@ -458,6 +459,7 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
         supports_websocket_executions: Always False (market data only).
     """
 
+    _candle_venue = "Kraken Equities"
     supports_websocket_executions: bool = False
 
     def __init__(
@@ -1853,51 +1855,6 @@ class KrakenEquitiesExchangeClient(ExchangeClientBase):
             ValueError: When ``timeframe`` is not ``"1m"``.
         """
         return self._subscribe_candles_impl(symbols, timeframe)
-
-    async def _subscribe_candles_impl(
-        self,
-        symbols: list[str],
-        timeframe: str,
-    ) -> AsyncIterator[CandleUpdate]:
-        """Implement candle streaming by yielding from :attr:`_candle_queue`.
-
-        Starts the background :meth:`_candle_aggregator` task on first
-        call. Cancels it cleanly on iterator close so a publisher
-        shutdown does not leak the task.
-
-        Args:
-            symbols: Native dash-separated symbols (advisory; the
-                builder emits whatever trades it has actually seen).
-            timeframe: Candle interval. Must be ``"1m"``.
-
-        Yields:
-            ``CandleUpdate`` for each completed 1-minute bucket.
-
-        Raises:
-            ValueError: When ``timeframe`` is not ``"1m"``.
-        """
-        if timeframe != "1m":
-            raise ValueError(
-                f"Kraken Equities only supports 1m candles (synthesized from trades). "
-                f"Got {timeframe!r}; use get_ohlcv() for other intervals."
-            )
-        if self._candle_aggregator_task is None or self._candle_aggregator_task.done():
-            self._candle_aggregator_task = asyncio.create_task(self._candle_aggregator())
-        try:
-            while True:
-                try:
-                    candle = await asyncio.wait_for(
-                        self._candle_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT
-                    )
-                    yield candle
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
-        finally:
-            task = self._candle_aggregator_task
-            if task and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
 
     async def _candle_aggregator(self) -> None:
         """Emit completed 1-minute candles using the feed's EVENT clock.
