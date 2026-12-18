@@ -1456,6 +1456,32 @@ def test_stale_paper_prepared_order_is_discarded() -> None:
     assert not engine._prepared_order_is_current(prepared, None)
 
 
+@pytest.mark.parametrize("reference", ["label:cash", _WALLET])
+async def test_stored_signal_matches_a_wallet_configured_by_label_or_id(
+    live_db: _Config, monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
+    """A stored opening signal is found when the config names its wallet by label.
+
+    Given: A live strategy whose config names its wallet by label or by
+        public ID, and a signal stored with the public ID.
+    When: The policy of that signal is resolved.
+    Then: The signal is admitted.
+    """
+    config: JsonObject = {
+        "class": "snapper.strategies.process_wrapper.StrategyProcess",
+        "role": "strategy",
+        "enabled": True,
+        "parameters": {**_params(), "wallet_public_id": reference},
+    }
+    monkeypatch.setattr(
+        "snapper.application.process_manager.strategy_admission.read_current_process_configs",
+        AsyncMock(return_value={"process_btc": config}),
+    )
+    signal = await _store_signal(live_db.repo, _signal())
+    policy = await resolve_live_signal_policy(live_db.repo, signal)
+    assert policy.strategy_name == signal.strategy_name
+
+
 async def test_live_route_refuses_conflicting_recovered_engine_wallet(
     live_db: _Config,
 ) -> None:
