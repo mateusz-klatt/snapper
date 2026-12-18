@@ -861,7 +861,9 @@ administrator can release them one by one with
 The other refusals are `live_wallet_exposure_cap_exceeded` and
 `live_wallet_exposure_unverifiable`, which means that account evidence is
 missing, failed, or older than 90 seconds. The executor refreshes it at
-startup, during reconciliation, and before each submit.
+startup, during reconciliation, and before each submit. A stop, trailing stop
+or one-shot sell refused with `live_wallet_exposure_unverifiable` tries again;
+an entry does not.
 
 Two cases need an operator: Kraken reports a finished order with an executed
 quantity that is missing or larger than reserved, or it acknowledged an order

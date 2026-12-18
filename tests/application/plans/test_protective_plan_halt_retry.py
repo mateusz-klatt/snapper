@@ -20,6 +20,7 @@ from uuid import uuid7
 import pytest
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
 
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.plans import service as plan_service
@@ -888,6 +889,69 @@ async def test_first_protective_close_waits_for_the_open_entry_guard(
     assert (exit_order.side, exit_order.quantity, exit_order.reduce_only) == ("buy", 1.0, True)
     closing = await repo.get_execution_plan(plan_id, as_of=None)
     assert closing is not None and closing["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert plan_id not in service._halt_retry_state
+
+
+async def _record_stale_short(repo: SQLAlchemyRepository) -> None:
+    """Make the last account read older than the admission allows."""
+    requested_at = datetime.now(UTC) - timedelta(seconds=120)
+    evidence = WalletEvidence({}, {HALT_MARKET: WalletMarginSize(short=Decimal(1))})
+    async with repo.session() as session:
+        store = await LiveWalletStore.open(session, HALT_WALLET)
+        store.record_snapshot(requested_at, WalletSnapshot(requested_at, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+@pytest.mark.parametrize(
+    "fault",
+    [None, TimeoutError(), OperationalError("SELECT 1", {}, OSError("connection lost"))],
+    ids=["stale", "timeout", "failed_read"],
+)
+async def test_first_protective_close_waits_for_wallet_evidence(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    plan_type: str,
+    fault: Exception | None,
+) -> None:
+    """Keep the stop armed while the wallet cannot be proven and then close once.
+
+    Given: A held short whose account evidence is stale, times out or cannot be read.
+    When: The stop fires, and fires again after a fresh account read.
+    Then: The first close is refused with the plan still armed, and one exit follows.
+    """
+    repo = plan_halt_repo
+    await set_live_mode(repo, "enabled")
+    await seed_cap_reduction_exemption(repo, "true")
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+
+    with monkeypatch.context() as broken:
+        if fault is None:
+            await _record_stale_short(repo)
+        else:
+            broken.setattr(
+                live_wallet_admission, "reserve_wallet_order", AsyncMock(side_effect=fault)
+            )
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    refused = await repo.get_execution_plan(plan_id, as_of=None)
+    assert refused is not None
+    assert (refused["status"], refused["last_error"]) == (ExecutionPlanStatusEnum.ARMED, None)
+    assert await _plan_commands(repo, plan_id) == []
+    state = service._halt_retry_state[plan_id]
+    assert (state.attempts, state.last_code) == (1, LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+
+    await _record_short(repo, "1")
+    state.next_attempt_at = datetime.now(UTC)
+    for _ in range(2):
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    [exit_order] = await _plan_commands(repo, plan_id)
+    assert (exit_order.side, exit_order.quantity, exit_order.reduce_only) == ("buy", 1.0, True)
     assert plan_id not in service._halt_retry_state
 
 

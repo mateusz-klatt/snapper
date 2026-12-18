@@ -951,8 +951,9 @@ closed order with conflicting fill evidence still count. A sibling with
 multiple claims counts once. Margin exits also require reduce-only. The
 command needs its own matching reservation. A projection checkpoint, a cached guard or
 the reduce-only flag alone cannot establish inventory. A failed proof
-raises `order-resolution-pending`. An exit does not give up on that code. A
-stop or trailing plan stays armed, retries with a backoff of 2 to 30 seconds and
+raises `order-resolution-pending`. Wallet evidence that is missing, older than 90
+seconds or unreadable raises `live_wallet_exposure_unverifiable`. An exit does not
+give up on either code. A stop or trailing plan stays armed, retries with a backoff of 2 to 30 seconds and
 alerts after 60 seconds. After fresh evidence arrives, the close can therefore
 still wait up to 30 seconds. A one-shot sell returns to the next poll until its exit deadline. A
 refused paired compensation goes to an operator at once, and a refused one-shot

@@ -1341,10 +1341,10 @@ async def _insert_admitted_command(
             session,
         )
     except LiveSubmitRefusalError as exc:
-        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and isinstance(
-            exc.__cause__, (OSError, SQLAlchemyError)
-        ):
-            return await _recover_interrupted_halt_refusal(repository, session, request)
+        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and _read_was_interrupted(exc):
+            return await _recover_interrupted_refusal(
+                repository, session, request, exc.refusal_reason
+            )
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
@@ -1388,6 +1388,10 @@ async def _insert_admitted_command(
             await admission(session)
             await admit_live_create(session, command)
     except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
+        if _read_was_interrupted(exc):
+            return await _recover_interrupted_refusal(
+                repository, session, request, exc.refusal_reason
+            )
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     except IntegrityError as exc:
         await session.rollback()
@@ -1403,8 +1407,20 @@ async def _insert_admitted_command(
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
 
 
-async def _recover_interrupted_halt_refusal(
-    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest
+def _read_was_interrupted(exc: Exception) -> bool:
+    """Return whether a timeout or database failure caused the refusal.
+
+    Args:
+        exc: Refusal raised while the admission transaction was open.
+
+    Returns:
+        True when the session may no longer be able to commit.
+    """
+    return isinstance(exc.__cause__, (OSError, SQLAlchemyError))
+
+
+async def _recover_interrupted_refusal(
+    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest, reason: str
 ) -> AdmissionResult:
     """Release the interrupted transaction before refusing the exact signal.
 
@@ -1416,6 +1432,7 @@ async def _recover_interrupted_halt_refusal(
         repository: Repository that owns the journal.
         session: Admission transaction that was interrupted.
         request: Original routed signal and shard scope.
+        reason: Stable refusal code to record.
 
     Returns:
         The handled result without a command.
@@ -1430,7 +1447,7 @@ async def _recover_interrupted_halt_refusal(
             exchange=request.exchange,
             instrument=request.instrument,
             shard_key=request.shard_key,
-            reason=LIVE_HALT_STATE_UNAVAILABLE,
+            reason=reason,
             ownership=request.ownership,
         ),
     )
@@ -1447,10 +1464,11 @@ async def _refuse_admitted_leg(
     """End the round trip on a refusal, or release the exit claim for another poll.
 
     The sell only closes the proven long. An unreadable halt latch, a
-    reduction that is not provable yet, or an unresolved order on the scope
-    returns the journal to ``buy_filled``, so the next poll claims the exit
-    again with fresh evidence until the exit deadline. Every other refusal,
-    and any refusal of the buy, is an incident.
+    reduction that is not provable yet, an unresolved order on the scope, or
+    wallet evidence that is stale or unreadable returns the journal to
+    ``buy_filled``, so the next poll claims the exit again with fresh evidence
+    until the exit deadline. Every other refusal, and any refusal of the buy,
+    is an incident.
 
     Args:
         session: Reserved write transaction.

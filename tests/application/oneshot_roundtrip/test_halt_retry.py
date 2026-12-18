@@ -22,6 +22,7 @@ from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import live_halt_admission
+from snapper.application.trade import live_wallet_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_halt import LiveHaltActor
@@ -31,9 +32,13 @@ from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
 from snapper.data.models import LiveHaltLatch
@@ -56,9 +61,11 @@ from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
+from tests.application.oneshot_roundtrip.support import observe_wallet_inventory
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.support import shard_key
+from tests.helpers.kraken_account import ACCOUNT_A
 
 
 def _policy(cap: Decimal = QUANTITY) -> LiveStrategyOrderPolicy:
@@ -264,6 +271,76 @@ async def test_oneshot_latch_read_recovers_the_exact_claim_after_connection_loss
         retried = await advance_oneshot(repo, request(Poll(now=now)))
         assert retried.envelope is not None and retried.phase == "sell_sent"
         assert retried.envelope.public_id != claim.envelope.public_id
+
+
+async def _record_stale_inventory(repo: SQLAlchemyRepository) -> None:
+    """Make the last account read older than the admission allows."""
+    async with repo.live_wallet_writer(WALLET) as session:
+        store = await LiveWalletStore.open(session, WALLET)
+        requested_at = datetime.now(UTC) - timedelta(seconds=120)
+        evidence = WalletEvidence({"BTC": QUANTITY}, {})
+        store.record_snapshot(requested_at, WalletSnapshot(requested_at, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+async def _interrupt_reservation(_repo: SQLAlchemyRepository, store: LiveWalletStore) -> None:
+    """Break the admission transaction as a timed out database read does."""
+    connection = await store.session.connection()
+    await connection.invalidate()
+    raise TimeoutError("interrupted wallet read")
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["stale", "interrupted"])
+async def test_oneshot_sell_waits_for_wallet_evidence(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, side: str, interrupted: bool
+) -> None:
+    """Sell at a later poll when the wallet could not be proven at first.
+
+    Given: A claimed buy or sell, and account evidence that is stale or whose read breaks
+        the transaction.
+    When: The claimed leg is admitted, and the sell is polled again after a fresh read.
+    Then: The buy ends as an incident, and the sell returns to the poll and commits once.
+    """
+    now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    selling = side == "sell"
+    if selling:
+        await _prove_buy(repo)
+    claim = await advance_oneshot(repo, request(Poll(now=now)))
+    assert claim.envelope is not None
+    terms = Admit(
+        now=now,
+        command_side=side,
+        strength=claim.envelope.strength,
+        position=float(QUANTITY) if selling else 0.0,
+    )
+    with monkeypatch.context() as broken:
+        if interrupted:
+            broken.setattr(
+                live_wallet_admission,
+                "reserve_wallet_order",
+                lambda repository, store, *_: _interrupt_reservation(repository, store),
+            )
+        else:
+            await _record_stale_inventory(repo)
+        refused = await admit_oneshot(repo, admission(claim.envelope.public_id, terms))
+
+    assert refused.handled and refused.command_public_id is None
+    row = await journal(repo)
+    assert row is not None
+    if not selling:
+        assert (row.outcome, row.incident_reason) == ("incident", LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        return
+    assert (row.phase, row.outcome, row.sell_signal_public_id) == ("buy_filled", None, None)
+
+    await observe_wallet_inventory(repo, QUANTITY)
+    retried = await advance_oneshot(repo, request(Poll(now=now)))
+    assert retried.envelope is not None
+    sold = await admit_oneshot(repo, admission(retried.envelope.public_id, terms))
+    assert sold.command_public_id is not None
+    final = await journal(repo)
+    assert final is not None and final.sell_command_public_id == sold.command_public_id
 
 
 @pytest.mark.asyncio
@@ -488,13 +565,14 @@ async def test_oneshot_final_sell_refusal_and_buy_refusals_still_commit_incident
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", [LIVE_HALT_REDUCTION_UNPROVEN, LIVE_WALLET_EXPOSURE_UNVERIFIABLE])
 async def test_oneshot_sell_retryable_refusal_past_deadline_still_commits_incident(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     """Commit a deadline incident when a retryable refusal arrives after the sell deadline.
 
     Given: A proven one-shot long with a claimed sell past its exit deadline.
-    When: refuse_oneshot_signal is called with LIVE_HALT_REDUCTION_UNPROVEN.
+    When: refuse_oneshot_signal is called with a retryable refusal code.
     Then: The deadline takes precedence and records an incident.
     """
     sell_time = NOW + timedelta(seconds=6)
@@ -516,7 +594,7 @@ async def test_oneshot_sell_retryable_refusal_past_deadline_still_commits_incide
                 exchange="kraken",
                 instrument=INSTRUMENT,
                 shard_key=shard_key(),
-                reason=LIVE_HALT_REDUCTION_UNPROVEN,
+                reason=code,
             ),
         )
         is True
