@@ -20,6 +20,17 @@ _CANONICAL_REMOTE: Final = "origin"
 _BRANCH: Final = "master"
 _LOCAL_REF: Final = f"refs/heads/{_BRANCH}"
 _REMOTE_REF: Final = f"refs/remotes/{_CANONICAL_REMOTE}/{_BRANCH}"
+_OPTIONAL_WORKTREE_SUBMODULES: Final = frozenset({"data/polygon"})
+_ACTIVE_OPERATION_MARKERS: Final[tuple[tuple[str, str], ...]] = (
+    ("BISECT_START", "bisect"),
+    ("BISECT_LOG", "bisect"),
+    ("rebase-apply", "rebase/am"),
+    ("rebase-merge", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "sequencer"),
+)
 
 
 class SyncError(RuntimeError):
@@ -156,6 +167,82 @@ def _is_ancestor(root: Path, left: str, right: str) -> bool:
     return status == 0
 
 
+def _resolve_git_path(root: Path, raw: str) -> Path:
+    """Resolve a path reported by ``git rev-parse`` against ``root``."""
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else root / candidate
+
+
+def _require_no_active_operation(root: Path) -> None:
+    """Refuse to touch a repository with an in-progress Git state machine."""
+    args: list[str] = ["rev-parse"]
+    for marker, _label in _ACTIVE_OPERATION_MARKERS:
+        args.extend(("--git-path", marker))
+    lines = _checked(root, *args).splitlines()
+    if len(lines) != len(_ACTIVE_OPERATION_MARKERS):
+        raise SyncError("cannot inspect active git operation state")
+    for (_marker, label), raw in zip(_ACTIVE_OPERATION_MARKERS, lines, strict=True):
+        if _resolve_git_path(root, raw).exists():
+            raise SyncError(f"submodule has an active git {label} operation")
+
+
+def _is_cleanly_uninitialised(sub_root: Path) -> bool:
+    """Return True only when ``sub_root`` lacks ``.git`` and holds no partial files."""
+    if (sub_root / ".git").exists():
+        return False
+    if not sub_root.exists():
+        return True
+    return sub_root.is_dir() and not any(sub_root.iterdir())
+
+
+def _require_initialised_checkout(sub_root: Path) -> None:
+    """Require a complete Git work tree rooted at ``sub_root``."""
+    if not (sub_root / ".git").exists():
+        if _is_cleanly_uninitialised(sub_root):
+            raise SyncError("submodule is not initialised")
+        raise SyncError("submodule checkout is partially initialised")
+    status, toplevel = _git(sub_root, "rev-parse", "--show-toplevel")
+    if status or not toplevel or Path(toplevel).resolve() != sub_root.resolve():
+        raise SyncError("submodule checkout is partially initialised")
+
+
+def _is_linked_worktree(root: Path) -> bool:
+    """Return True when ``root`` is a linked worktree rather than the primary checkout."""
+    lines = _checked(root, "rev-parse", "--git-dir", "--git-common-dir").splitlines()
+    if len(lines) != 2:
+        raise SyncError("cannot inspect parent worktree layout")
+    return (
+        _resolve_git_path(root, lines[0]).resolve() != _resolve_git_path(root, lines[1]).resolve()
+    )
+
+
+def _parse_exclusions(declared: Sequence[str], excluded: Sequence[str]) -> frozenset[str]:
+    """Validate explicit ``--exclude`` entries against declared ``.gitmodules`` paths."""
+    declared_set = set(declared)
+    unknown = sorted(path for path in excluded if path not in declared_set)
+    if unknown:
+        raise SyncError(f"unknown excluded submodule(s): {', '.join(unknown)}")
+    return frozenset(excluded)
+
+
+def _skip_reason(
+    root: Path,
+    path: str,
+    excluded: frozenset[str],
+    linked_worktree: bool,
+) -> str | None:
+    """Return an explicit skip reason when a module is excluded or optional in a worktree."""
+    if path in excluded:
+        return "excluded"
+    if (
+        linked_worktree
+        and path in _OPTIONAL_WORKTREE_SUBMODULES
+        and _is_cleanly_uninitialised(root / path)
+    ):
+        return "optional in linked worktree, not initialised"
+    return None
+
+
 def _require_clean(root: Path) -> None:
     """Check tracked changes, letting Git preserve unrelated untracked files."""
     if _checked(root, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"):
@@ -190,6 +277,7 @@ def _upstream(root: Path) -> str:
 
 def _verify_checkout(root: Path, target: str) -> None:
     """Verify the actual branch, tip, tracking configuration and fetched ref."""
+    _require_no_active_operation(root)
     _require_clean(root)
     if not _on_master(root) or _commit(root, "HEAD") != target:
         raise SyncError("checkout did not reach master at the fetched commit")
@@ -199,6 +287,7 @@ def _verify_checkout(root: Path, target: str) -> None:
 
 def _checkout_target(root: Path, target: str) -> None:
     """Keep local work intact and finish on a tracking master even at the same SHA."""
+    _require_no_active_operation(root)
     _require_clean(root)
     attached = _on_master(root)
     current = _commit(root, "HEAD")
@@ -253,8 +342,8 @@ def sync_submodule(root: Path, path: str) -> bool:
         SyncError: A local change, ambiguous state or failed Git operation blocked sync.
     """
     sub_root = root / path
-    if not (sub_root / ".git").exists():
-        raise SyncError("submodule is not initialised")
+    _require_initialised_checkout(sub_root)
+    _require_no_active_operation(sub_root)
     pins = _parent_pins(root, path)
     _checked(
         sub_root,
@@ -282,6 +371,35 @@ def sync_submodule(root: Path, path: str) -> bool:
     return True
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the command line argument parser for gitlink synchronization."""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--align-mirrors",
+        action="store_true",
+        help="Owner only. Fetch and push configured mirrors, which may use SSH.",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Explicitly skip a declared submodule path (repeatable).",
+    )
+    return parser
+
+
+def _sync_one_entry(root: Path, path: str, *, align_mirrors: bool) -> bool:
+    """Sync one module and optionally align its configured mirrors."""
+    changed = sync_submodule(root, path)
+    if align_mirrors:
+        sub_root = root / path
+        target = _parent_pins(root, path)[1]
+        _verify_checkout(sub_root, target)
+        _align_mirrors(sub_root, path, target)
+    return changed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Sync every declared module and report an incomplete sweep to the caller.
 
@@ -291,35 +409,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         Zero if all requested operations succeeded, otherwise one.
     """
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
-        "--align-mirrors",
-        action="store_true",
-        help="Owner only. Fetch and push configured mirrors, which may use SSH.",
-    )
-    options = parser.parse_args(argv)
+    options = _build_parser().parse_args(argv)
     root = _default_root()
     gitmodules = root / _GITMODULES
     if not gitmodules.is_file():
         print("sync-gitlinks: no .gitmodules")
         return 1
+    declared = submodule_paths(gitmodules.read_text(encoding="utf-8"))
+    try:
+        excluded = _parse_exclusions(declared, options.exclude)
+        linked_worktree = _is_linked_worktree(root)
+    except SyncError as exc:
+        print(f"sync-gitlinks: {exc}")
+        return 1
     print("sync-gitlinks: pointing submodule gitlinks at origin/master")
     changed = 0
+    skipped = 0
     unresolved = 0
-    for path in submodule_paths(gitmodules.read_text(encoding="utf-8")):
+    for path in declared:
+        reason = _skip_reason(root, path, excluded, linked_worktree)
+        if reason is not None:
+            skipped += 1
+            print(f"  {path}: skipped ({reason})")
+            continue
         try:
-            if sync_submodule(root, path):
+            if _sync_one_entry(root, path, align_mirrors=options.align_mirrors):
                 changed += 1
-            if options.align_mirrors:
-                sub_root = root / path
-                target = _parent_pins(root, path)[1]
-                _verify_checkout(sub_root, target)
-                _align_mirrors(sub_root, path, target)
         except (SyncError, OSError) as exc:
             unresolved += 1
             print(f"  {path}: unresolved ({exc})")
     if changed:
         print(f"sync-gitlinks: {changed} gitlink(s) restaged for review")
+    if skipped:
+        print(f"sync-gitlinks: {skipped} module(s) skipped")
     if unresolved:
         print(f"sync-gitlinks: {unresolved} unresolved module(s), review git status")
         return 1

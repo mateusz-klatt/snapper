@@ -5,6 +5,7 @@ import csv
 import io
 import json
 from collections.abc import AsyncIterator
+from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -2066,10 +2067,14 @@ async def _guard_observation_at_each_read(
     begin = repository._begin_candle_reconciliation_write
     in_fence, poison_preflight = False, True
 
-    async def mark_fence(session: AsyncSession, *, sqlite_write_lock: bool, path: str) -> None:
+    async def mark_fence(
+        session: AsyncSession, *, sqlite_write_lock: bool, path: str, instruments: Iterable[str]
+    ) -> None:
         """Take the actual fence before selecting the changed read payload."""
         nonlocal in_fence
-        await begin(session, sqlite_write_lock=sqlite_write_lock, path=path)
+        await begin(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
         in_fence = True
 
     def compare_observed(

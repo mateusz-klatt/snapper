@@ -578,6 +578,7 @@ class OrderInsertRow(TypedDict):
     mode: NotRequired[str]
     leverage: NotRequired[int | None]
     reduce_only: NotRequired[bool]
+    post_only: NotRequired[bool]
     plan_public_id: NotRequired[str | None]
 
 
@@ -639,6 +640,7 @@ class OrderRow(TypedDict):
     error: str | None
     leverage: int | None
     reduce_only: bool
+    post_only: NotRequired[bool]
     wallet_public_id: str | None
     operator_public_id: str | None
     plan_public_id: str | None

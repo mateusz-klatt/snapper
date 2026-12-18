@@ -25,6 +25,7 @@ from starlette.websockets import WebSocketDisconnected
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.app import AppSettings
+from snapper.core.types import ExecutionModeEnum
 from snapper.interface.websocket.bridge import MAX_PENDING_MESSAGES_MARKET
 from snapper.interface.websocket.bridge import MAX_PENDING_MESSAGES_TRADE
 from snapper.interface.websocket.bridge import ZmqWebSocketBridgeService
@@ -3138,26 +3139,37 @@ class TestZmqWsBridgeE2ESmoke:
         mock_ws.send_text.assert_called_once_with(raw_json)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["live", "paper"])
     async def test_raw_json_passthrough_for_orders(
         self,
         bridge_with_context: ZmqWebSocketBridgeService,
         admin_auth_patch: MagicMock,
+        mode: str,
     ) -> None:
-        """Verify order data JSON is passed through unchanged.
+        """Check order fan-out during a rolling web upgrade.
 
-        Given: A subscription for orders topic,
-        When: Forwarding an OrderData as JSON,
-        Then: Raw JSON is sent to WebSocket without modification.
+        Given: A legacy tab and a new tab sharing the same order subscription.
+        When: The bridge forwards a live default or a simulated order status.
+        Then: Only the first tab gets the legacy field set and the second gets
+            the original frame byte for byte, regardless of earlier projections.
         """
+        legacy = AsyncMock()
+        legacy.query_params = {}
         mock_ws = AsyncMock()
+        mock_ws.query_params = {"order_terms": "1"}
         mock_ws.send_text = AsyncMock()
         topic = "orders.events."
         bridge_with_context.topic_subscriptions[topic] = {
+            legacy: TopicSubscriptionModel(
+                websocket=legacy,
+                throttle_ms=0,
+                client_id="legacy",
+            ),
             mock_ws: TopicSubscriptionModel(
                 websocket=mock_ws,
                 throttle_ms=0,
                 client_id="test-client",
-            )
+            ),
         }
         bridge_with_context.topic_metrics[topic] = MagicMock()
         bridge_with_context.topic_metrics[topic].forwarded_count = 0
@@ -3170,6 +3182,8 @@ class TestZmqWsBridgeE2ESmoke:
             client_order_id="order-789",
             instrument="BTC-USD",
             exchange="kraken",
+            mode=ExecutionModeEnum.PAPER if mode == "paper" else ExecutionModeEnum.LIVE,
+            post_only=mode == "paper",
             side="sell",
             size=1.0,
             price=51000.0,
@@ -3182,6 +3196,10 @@ class TestZmqWsBridgeE2ESmoke:
         raw_json = order.model_dump_json()
         await bridge_with_context._forward_to_clients(
             topic, "orders.events.kraken.BTC-USD.accepted", raw_json
+        )
+        legacy.send_text.assert_awaited_once()
+        assert json.loads(legacy.send_text.call_args.args[0]) == order.model_dump(
+            mode="json", exclude={"post_only", "inert_flags"}
         )
         mock_ws.send_text.assert_called_once_with(raw_json)
 
