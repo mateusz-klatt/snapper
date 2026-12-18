@@ -823,11 +823,13 @@ class PairedExecutionGuardScanner:
 
         The wait starts when the pair was broken and this leg had ended with an
         open quantity. Both times are stored, so no scan, restart or failed
-        round starts it again.
+        round starts it again. A leg that is flat by now does not wait.
         """
         async with self._repo.session() as session:
             since = await paired_leg_open_since(session, leg["public_id"])
-        return now - max(since or leg["timestamp"], group["halted_at"] or group["timestamp"])
+        if since is None:
+            return timedelta(0)
+        return now - max(since, group["halted_at"] or group["timestamp"])
 
     async def _rounds_exhausted(
         self, group: PairedExecutionGroupRow, leg: PairedExecutionLegRow, now: datetime

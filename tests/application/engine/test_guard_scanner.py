@@ -2675,6 +2675,48 @@ async def test_rounds_refused_at_the_send_share_one_wait(
         assert len(stored.all()) == 2
 
 
+async def test_leg_closed_by_the_same_scan_is_not_reported_open(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Judge a leg after its settlement and not by the version read before.
+
+    Given: A flatten that filled completely while no scanner projected the fill.
+    When: A scan after more than a minute settles the leg.
+    Then: The leg is flat and the owners get no notice.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
+    send = AsyncMock()
+    await _scan_after_restart(_repo, timedelta(seconds=1), send)
+    order = (await _flatten_commands(_repo, "grp-1"))[0]
+    await _repo.insert_venue_event(
+        cast(
+            Any,
+            {
+                "event_type": "fill_observed",
+                "shard_key": _BTC_SHARD,
+                "wallet_public_id": _WALLET,
+                "exchange": order.exchange,
+                "instrument": order.instrument,
+                "mode": "live",
+                "client_order_id": order.client_order_id,
+                "side": order.side,
+                "status": "filled",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "received_at": _T0,
+                "session_id": _SESSION,
+                "sequence_id": 1,
+                "timestamp": _T0,
+            },
+        )
+    )
+    assert await _scan_after_restart(_repo, timedelta(seconds=90), send) == []
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert [leg["status"] for leg in legs] == ["flattened"]
+
+
 async def test_handover_of_one_leg_reports_its_open_sibling(
     _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
