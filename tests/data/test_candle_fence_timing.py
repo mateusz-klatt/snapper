@@ -25,6 +25,7 @@ from snapper.data.candle_fence_timing import install_candle_fence_timing
 from snapper.data.candle_fence_timing import record_fence_granted
 from snapper.data.candle_fence_timing import report_fence_released
 from snapper.data.candle_fence_timing import report_fence_request_failed
+from snapper.data.candle_instrument_locks import candle_fence_sql
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleUpsertRow
@@ -275,7 +276,7 @@ async def test_a_cancelled_fence_request_is_reported(warnings: list[str]) -> Non
     session.execute.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await SQLAlchemyRepository._take_candle_fence(
-            session, "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", "SHARE", "catchup"
+            session, candle_fence_sql(("inst",), exclusive=True), "EXCLUSIVE", "catchup"
         )
     assert any("path=catchup" in m and "outcome=lock_failed" in m for m in warnings)
 
@@ -333,16 +334,20 @@ async def test_a_fenced_session_that_rolls_back_reports_the_rollback(
 async def test_a_failed_fence_request_is_reported_and_raised(warnings: list[str]) -> None:
     """The repository reports a fence request the database refused.
 
-    Given: A session whose locking statement fails.
+    Given: A session that gets the table lock and fails on the instrument locks.
     When: The fence is taken.
     Then: The error propagates and the request is reported as lock_failed.
     """
     session = AsyncMock(spec=AsyncSession)
-    session.execute.side_effect = OperationalError("LOCK", {}, Exception("lock timeout"))
+    session.execute.side_effect = [
+        MagicMock(),
+        OperationalError("LOCK", {}, Exception("lock timeout")),
+    ]
     with pytest.raises(OperationalError):
         await SQLAlchemyRepository._take_candle_fence(
-            session, "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", "SHARE", "catchup"
+            session, candle_fence_sql(("inst",), exclusive=True), "EXCLUSIVE", "catchup"
         )
+    assert session.execute.await_count == 2
     assert any("path=catchup" in m and "outcome=lock_failed" in m for m in warnings)
 
 
