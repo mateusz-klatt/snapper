@@ -563,7 +563,7 @@ through the Settings API/UI:
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `ai_integration_enabled` | `true` | Feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers/*`; `false` returns `503 {"error_code":"feature_disabled"}` from `/api/mcp` and hides AI integration in the frontend |
+| `ai_integration_enabled` | `true` | Feature gate for `/api/mcp`, `/api/ai-delegates/*`, and `/api/ai-researchers/*`; any stored value other than `true`, or a setting that cannot be read, returns `503 {"error_code":"feature_disabled"}` from them and hides AI integration in the frontend |
 | `max_ai_delegates_per_owner` | `10` | Maximum active AI delegates per creator, including OAuth-created delegates. Integer from 1 to 50. |
 | `max_ai_researchers_per_owner` | `5` | Maximum active AI researchers per creator. Integer from 1 to 50. |
 | `feed_egress_enabled` | `false` | Load each feed publisher’s process-local VPN routes at startup. Public feeds wait when an eligible route is unavailable. |

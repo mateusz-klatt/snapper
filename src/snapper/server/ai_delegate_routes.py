@@ -40,6 +40,8 @@ from snapper.application.ai_delegates.service import DelegateOperatorBindingErro
 from snapper.application.ai_delegates.service import DelegateProliferationError
 from snapper.application.ai_delegates.service import DelegateService
 from snapper.application.ai_delegates.service import InvalidOwnerPrincipalError
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
@@ -67,7 +69,6 @@ _INVALID_PRINCIPAL = (
     "AI delegate management requires an authenticated principal with a "
     "populated user_public_id. Re-login to obtain a current token."
 )
-_AI_INTEGRATION_FLAG_KEY = "ai_integration_enabled"
 
 
 class AiIntegrationDisabledError(Exception):
@@ -84,7 +85,7 @@ class AiIntegrationDisabledError(Exception):
     """
 
 
-def require_ai_integration_enabled(request: Request) -> None:
+async def require_ai_integration_enabled(request: Request) -> None:
     """Reject the request when the AI integration feature flag is off.
 
      Requires
@@ -99,25 +100,20 @@ def require_ai_integration_enabled(request: Request) -> None:
             effect without a restart.
 
     Raises:
-        AiIntegrationDisabledError: when the flag is explicitly set
-            to ``false`` in the settings table. The flag defaults to
-            ``true`` — both when the key is absent from the DB and
-            when the settings service has not finished initialising.
+        AiIntegrationDisabledError: when the settings table holds
+            anything but ``true`` for the flag, when it cannot be read,
+            and before the settings service has finished initialising.
+            A missing row keeps the default, which is on.
             Translated to a 503 JSONResponse with the MCP-compatible
             ``{"error_code": "feature_disabled"}`` envelope by the
             app-level exception handler.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=True)
-        if settings_service is not None
-        else True
-    )
-    if enabled:
+    if await ai_integration_enabled(settings_service):
         return
     raise AiIntegrationDisabledError(
         "AI integration is disabled. Enable the "
-        f"'{_AI_INTEGRATION_FLAG_KEY}' setting to activate the delegate surface."
+        f"'{AI_INTEGRATION_FLAG_KEY}' setting to activate the delegate surface."
     )
 
 

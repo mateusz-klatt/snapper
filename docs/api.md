@@ -2940,6 +2940,8 @@ Public feature-flag projection used by the frontend before auth-gated
 navigation renders. No authentication required. Currently exposes
 `ai_integration_enabled`; disabled AI integration also makes `/api/mcp`
 and `/api/ai-delegates/*` return the shared `feature_disabled` envelope.
+The value is `false` when the setting cannot be read, because those routes
+refuse requests then too.
 
 ### GET /api/settings/categories
 

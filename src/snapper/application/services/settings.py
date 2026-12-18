@@ -24,6 +24,8 @@ import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import AiIntegrationFlag
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import audit_live_halt
@@ -194,6 +196,7 @@ class SettingsService:
         self._zmq_context: zmq.asyncio.Context | None = None
         self._tracker: SequenceTracker = SequenceTracker()
         self._msg_publisher: MessagePublisher | None = None
+        self._ai_integration_flag = AiIntegrationFlag(self._read_active_row)
         self._initialized = True
 
     async def initialize(self) -> None:
@@ -350,6 +353,14 @@ class SettingsService:
         value, is_encrypted = row
         return self._parse_value(decrypt_if_encrypted(value, is_encrypted))
 
+    async def _read_active_row(self, key: str) -> tuple[str, bool] | None:
+        """Read the stored text and encryption flag of one active setting row."""
+        return await get_repository(self.db_url).get_active_setting_value(key)
+
+    async def ai_integration_enabled(self) -> bool:
+        """Return whether AI surfaces may serve; see :class:`AiIntegrationFlag`."""
+        return await self._ai_integration_flag.enabled()
+
     async def _close_and_insert_setting(
         self,
         key: str,
@@ -459,6 +470,8 @@ class SettingsService:
             now=now,
         )
         self._cache[key] = value
+        if key == AI_INTEGRATION_FLAG_KEY:
+            self._ai_integration_flag.invalidate()
         await self._broadcast_change(key, encrypted_value, category, updated_by, now=now)
         logger.info(
             f"Setting {key} updated to: {encrypted_value}"
