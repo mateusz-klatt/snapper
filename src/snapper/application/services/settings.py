@@ -17,6 +17,7 @@ from datetime import UTC
 from datetime import datetime
 from fnmatch import fnmatch
 from typing import Any
+from typing import Final
 from uuid import uuid7
 
 import zmq
@@ -68,6 +69,9 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
 from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.topics.builders import system_topic
+
+REFRESH_TIMEOUT_SECONDS: Final[float] = 2.0
+"""Longest wait for one setting in a loop that also takes orders and signals."""
 
 CREDENTIAL_KEY_PATTERNS: tuple[str, ...] = (
     "*_api_key",
@@ -368,8 +372,11 @@ class SettingsService:
 
         Args:
             key: Setting key named by the message.
+
+        Raises:
+            TimeoutError: The read took longer than :data:`REFRESH_TIMEOUT_SECONDS`.
         """
-        async with self._refresh_lock:
+        async with asyncio.timeout(REFRESH_TIMEOUT_SECONDS), self._refresh_lock:
             row = await self._read_active_row(key)
             if row is None:
                 self._cache.pop(key, None)
@@ -509,7 +516,9 @@ class SettingsService:
         """Close the open version of a setting and make every process forget it.
 
         The cache and the other processes change only after the commit, so a
-        failed delete leaves the stored and the cached value in agreement.
+        failed delete leaves the stored and the cached value in agreement. The
+        key is read again after the commit, because another request may have
+        stored a new value by then. If that read fails, the deleted value goes.
 
         Args:
             key: Setting key to delete.
@@ -525,7 +534,11 @@ class SettingsService:
             await session.commit()
         if category is None:
             return False
-        self._cache.pop(key, None)
+        try:
+            await self.refresh_key(key)
+        except Exception as exc:
+            logger.error(f"Reading deleted setting {key} again failed: {type(exc).__name__}")
+            self._cache.pop(key, None)
         if key == AI_INTEGRATION_FLAG_KEY:
             self._ai_integration_flag.invalidate()
         await self._broadcast_change(key, None, category, updated_by, now=now)

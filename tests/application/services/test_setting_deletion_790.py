@@ -1,5 +1,6 @@
 """A deleted setting stops being used in every running process."""
 
+import asyncio
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -151,6 +152,78 @@ async def test_failed_refresh_keeps_the_last_known_value(
     with pytest.raises(OperationalError):
         await service.refresh_key("executor_egress_via_vpn_pool")
     assert service._cache["executor_egress_via_vpn_pool"] is True
+
+
+async def test_slow_refresh_gives_the_loop_back(
+    db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database that doesn't answer can't hold the loop that also takes orders.
+
+    Given: A cached setting and a read that never returns.
+    When: A message names the setting.
+    Then: The refresh ends at its time limit, the value stays and the lock is free again.
+    """
+    service = _process(db_url)
+    service._cache["ui_theme"] = "dark"
+
+    async def never_answers(_key: str) -> None:
+        """Wait like a database that has stopped answering."""
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as slow:
+        slow.setattr(settings_module, "REFRESH_TIMEOUT_SECONDS", 0.01)
+        slow.setattr(service, "_read_active_row", never_answers)
+        with pytest.raises(TimeoutError):
+            await service.refresh_key("ui_theme")
+    assert service._cache["ui_theme"] == "dark"
+    await service.refresh_key("ui_theme")
+    assert "ui_theme" not in service._cache
+
+
+async def test_delete_keeps_a_value_stored_right_after_it(
+    db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new value that another request stores after the delete stays in use.
+
+    Given: A delete that has closed the old version.
+    When: Another request stores the key again before the cache is updated.
+    Then: The new value is served.
+    """
+    service = _process(db_url)
+    await service.initialize()
+    await service.update_setting("ui_theme", "dark")
+    refresh = service.refresh_key
+
+    async def store_then_refresh(key: str) -> None:
+        """Let the other request win the gap after the commit."""
+        await service.update_setting(key, "light")
+        await refresh(key)
+
+    monkeypatch.setattr(service, "refresh_key", store_then_refresh)
+    assert await service.delete_setting("ui_theme")
+    assert service.get_setting("ui_theme") == "light"
+    await service.shutdown()
+
+
+async def test_delete_drops_the_value_when_it_cannot_be_read_again(
+    db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A committed delete never leaves the old value in use.
+
+    Given: A stored setting and a database that fails right after the commit.
+    When: The setting is deleted.
+    Then: The delete succeeds, the value is gone and the message is sent.
+    """
+    service = _process(db_url)
+    await service.initialize()
+    await service.update_setting("ui_theme", "dark")
+    bus = _Bus(service)
+    failure = OperationalError("read", {}, Exception("down"))
+    monkeypatch.setattr(service, "_read_active_row", AsyncMock(side_effect=failure))
+    assert await service.delete_setting("ui_theme")
+    assert service.get_setting("ui_theme", "gone") == "gone"
+    assert [message.key for message in bus.messages] == ["ui_theme"]
+    await service.shutdown()
 
 
 async def test_refresh_decrypts_what_an_update_message_sends_encrypted(db_url: str) -> None:
