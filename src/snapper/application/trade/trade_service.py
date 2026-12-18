@@ -474,7 +474,10 @@ class TradeService:
         """End a dust cycle before a live fill with the other financing is applied.
 
         Lets the trader close the old position cycle first. Applying the fill
-        afterwards performs the same step, so replays need no extra call.
+        afterwards performs the same step, so replays need no extra call. An
+        event that :meth:`apply_venue_event` would skip changes nothing here.
+        If that call later refuses the fill for another reason, the shard fails
+        and recovery rebuilds it from the durable events.
 
         Args:
             event: Fill about to be applied, with its financing resolved.
@@ -483,7 +486,7 @@ class TradeService:
             True when the shard held a superseded remainder that is now flat.
         """
         shard = self._get_or_create_shard(event["shard_key"])
-        if self._is_duplicate_fill(shard, event):
+        if event["id"] <= shard.last_venue_event_id or self._is_duplicate_fill(shard, event):
             return False
         return self._close_superseded_spot_dust(shard, event)
 
