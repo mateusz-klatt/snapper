@@ -10848,6 +10848,7 @@ async def test_kraken_unpublished_fee_survives_recovery(route: str, fee: float, 
         client = MagicMock(spec=KrakenExchangeClient)
         client.get_order.side_effect = RuntimeError("offline")
         executor.exchange_client = client
+        executor.pending_orders.clear()
         published.return_value = False
         db_order = _make_db_order(instrument=order.instrument, side=order.side)
         assert await executor._recover_single_order(db_order, {}, "kraken")
@@ -10997,6 +10998,7 @@ async def test_kraken_unpublished_restart_tail_stops_at_failed_row(route: str) -
     client = MagicMock(spec=KrakenExchangeClient)
     client.get_order.side_effect = RuntimeError("offline")
     executor.exchange_client = client
+    executor.pending_orders.clear()
     published.side_effect = [False, True, True]
     db_order = _make_db_order(instrument=order.instrument, side=order.side)
     assert await executor._recover_single_order(db_order, {}, "kraken")
@@ -19322,7 +19324,9 @@ async def test_unrecoverable_terminal_gap_expires_once(exchange: str) -> None:
     ex, _repo = _cancel_executor(tracked=True, exchange=exchange, live=True)
     holder = ex.pending_orders[_CANCEL_CID]
     ex.exchange_client.get_order = AsyncMock(
-        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=0.0)
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.0, amount=0.0, remaining=0.0
+        )
     )
     ex.exchange_client.cancel_order.return_value.filled = 0.5
     with patch.object(base_module, "time", wraps=time_module) as clock:
@@ -19468,6 +19472,8 @@ def _retained_restart_executor(exchange: OrderExchange, scenario: str) -> Merged
             return_value=SimpleNamespace(
                 status=ExchangeOrderStatusEnum.CANCELED,
                 filled=0.75 if scenario == "raised" else 0.0,
+                amount=0.0,
+                remaining=0.0,
             )
         )
     terminal = {
@@ -19510,7 +19516,7 @@ async def test_retained_restart_rechecks_identity_after_await(phase: str) -> Non
         "_read_recovery_watermarks" if phase == "watermarks" else "_republish_recovery_fill_rows"
     )
     with patch.object(ex, method, new_callable=AsyncMock) as suspended:
-        suspended.side_effect = lambda *_: ex.pending_orders.update({"c1": successor})
+        suspended.side_effect = lambda *_, **__: ex.pending_orders.update({"c1": successor})
         await ex._recover_pending_orders("kraken_futures")
     assert ex.pending_orders["c1"] is successor
     assert successor.stream_terminal_pending is None
@@ -19997,7 +20003,9 @@ async def test_native_tick_racing_stream_fill_never_replays_startup() -> None:
         update={"client_order_id": "c1", "exchange_order_id": "ex-1"}
     )
     cast(MagicMock, ex.exchange_client).cancel_order = AsyncMock(
-        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=0.5)
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.5, amount=0.0, remaining=0.0
+        )
     )
     await ex._process_cancel(cancel)
     confirmation = _stream_execution_update("expired")
@@ -20088,7 +20096,9 @@ async def test_shared_terminal_restart_inside_review_window(
         assert engine.order_in_flight
         ex = await _restart_terminal_executor(repo, trader)
         cast(MagicMock, ex.exchange_client).cancel_order = AsyncMock(
-            return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=reported)
+            return_value=SimpleNamespace(
+                status=ExchangeOrderStatusEnum.CANCELED, filled=reported, amount=0.0, remaining=0.0
+            )
         )
         await ex._process_cancel(_cancel_request())
         assert engine.order_in_flight is bool(reported)
@@ -20709,7 +20719,9 @@ async def test_recovered_terminal_is_not_stream_confirmation() -> None:
     client = cast(MagicMock, ex.exchange_client)
     client._log_execution_to_db = AsyncMock()
     client.cancel_order = AsyncMock(
-        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=0.5)
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.5, amount=0.0, remaining=0.0
+        )
     )
     cancel = _cancel_request(exchange="kraken_futures").model_copy(
         update={"client_order_id": "c1", "exchange_order_id": "ex-1"}
@@ -20899,13 +20911,15 @@ async def test_cancel_result_cannot_revive_failed_restore(exchange: OrderExchang
     repo = cast(AsyncMock, ex.repository)
     client = cast(MagicMock, ex.exchange_client)
     client.cancel_order = AsyncMock(
-        return_value=SimpleNamespace(status=ExchangeOrderStatusEnum.CANCELED, filled=0.75)
+        return_value=SimpleNamespace(
+            status=ExchangeOrderStatusEnum.CANCELED, filled=0.75, amount=0.0, remaining=0.0
+        )
     )
     entered = asyncio.Event()
     release = asyncio.Event()
     replay = ex._republish_recovery_fill_rows
 
-    async def delayed(*_args: object) -> None:
+    async def delayed(*_args: object, lock_held: bool = False) -> None:
         """Fail the replay once the cancel result is waiting."""
         entered.set()
         await release.wait()

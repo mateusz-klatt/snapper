@@ -120,7 +120,8 @@ async def test_terminal_quantity_increases_without_repeating_terminal(
 
     Given: REST recorded a terminal without fill information,
     When: The stream reports successively higher quantities and retries,
-    Then: Recovery sees each increase once and the original terminal remains unique.
+    Then: Recovery sees each distinct quantity once, also a lower one that must hold the
+        order guard, and the original terminal remains unique.
     """
     assert await repository.insert_order_terminal_once(_event())
     for sequence, amount in enumerate((0.25, 0.5, 0.5, 0.3, None), start=2):
@@ -132,6 +133,7 @@ async def test_terminal_quantity_increases_without_repeating_terminal(
         ("order_terminal", None),
         ("order_terminal_quantity", 0.25),
         ("order_terminal_quantity", 0.5),
+        ("order_terminal_quantity", 0.3),
     ]
 
 
@@ -169,14 +171,14 @@ async def test_terminal_quantity_preserves_known_exchange_order_id(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key", "wallet_public_id"])
-async def test_terminal_quantity_warns_only_for_higher_conflicting_reports(
+async def test_terminal_quantity_warns_for_conflicting_reports(
     repository: SQLAlchemyRepository, conflict: str
 ) -> None:
     """Refuse conflicting venue or ownership evidence.
 
     Given: A terminal with a known venue ID and cumulative fill,
     When: A conflicting source reports a lower and then a higher fill,
-    Then: Neither is stored and only the refused increase emits a warning.
+    Then: Neither is stored and each refusal emits a warning.
     """
     first = _event()
     first["cum_fill_size"] = 0.25
@@ -190,10 +192,10 @@ async def test_terminal_quantity_warns_only_for_higher_conflicting_reports(
     with patch("snapper.data.repository.logger.warning") as warning:
         foreign["cum_fill_size"] = 0.1
         assert not await repository.insert_order_terminal_once(foreign)
-        warning.assert_not_called()
+        warning.assert_called_once()
         foreign["cum_fill_size"] = 0.5
         assert not await repository.insert_order_terminal_once(foreign)
-    warning.assert_called_once()
+    assert warning.call_count == 2
     assert "cid-1" in warning.call_args.args
     assert conflict in warning.call_args.args
     events = await repository.get_order_lifecycle_events(["cid-1"])
