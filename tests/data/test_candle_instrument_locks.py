@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -38,14 +37,13 @@ _RAW_CANDLE_WRITE_RE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class _CandleLockSpec:
-    """Lock contract for one candle writer or fenced read across Stage B1 and Stage B2."""
+    """Lock contract for one candle writer or fenced read."""
 
     owner: str
     method: str
-    stage_b1_table_mode: str
     advisory_mode: str
     budgeted: bool
-    stage_b2_table_mode: str
+    table_mode: str
     fence_callee: str
 
 
@@ -53,7 +51,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "upsert_candles",
-        "ROW EXCLUSIVE",
         "shared",
         True,
         "ROW EXCLUSIVE",
@@ -62,7 +59,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "insert_missing_native_candles",
-        "ROW EXCLUSIVE",
         "shared",
         True,
         "ROW EXCLUSIVE",
@@ -71,7 +67,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "insert_missing_calculated_candles",
-        "ROW EXCLUSIVE",
         "shared",
         True,
         "ROW EXCLUSIVE",
@@ -80,7 +75,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "insert_missing_synthesized_candles",
-        "ROW EXCLUSIVE",
         "shared",
         True,
         "ROW EXCLUSIVE",
@@ -89,7 +83,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "insert_missing_candles",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -98,7 +91,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "correct_false_zero_candles",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -107,7 +99,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "rebuild_synthesized_candles",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -116,7 +107,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "upsert_historical_synthesized_candles",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -125,7 +115,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "commit_repaired_synthesized_candle",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -134,7 +123,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "void_candle_versions",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -143,7 +131,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "get_canonical_candle_public_id",
-        "ROW EXCLUSIVE",
         "shared",
         True,
         "ROW EXCLUSIVE",
@@ -152,7 +139,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "get_canonical_candle_public_ids",
-        "ROW EXCLUSIVE",
         "shared",
         True,
         "ROW EXCLUSIVE",
@@ -161,7 +147,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "observe_candle_void",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -170,16 +155,14 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "SQLAlchemyRepository",
         "supersede_current_candles",
-        "ROW EXCLUSIVE",
         "shared",
         False,
         "ROW EXCLUSIVE",
-        "_take_candle_instrument_locks",
+        "candle_instrument_lock_sql",
     ),
     _CandleLockSpec(
         "DatabaseRepository",
         "delete_exported_closed_candles",
-        "ROW EXCLUSIVE",
         "shared",
         False,
         "ROW EXCLUSIVE",
@@ -188,7 +171,6 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
     _CandleLockSpec(
         "DatabaseRepository",
         "restore_candle_archive_batch",
-        "SHARE ROW EXCLUSIVE",
         "exclusive",
         True,
         "ROW EXCLUSIVE",
@@ -542,19 +524,19 @@ async def test_begin_candle_reconciliation_write_orders_table_before_advisory_lo
     """PostgreSQL reconciliation fences take the table lock first and advisory locks second.
 
     Given: A PostgreSQL repository double and a READ COMMITTED async session mock.
-    When: ``_begin_candle_reconciliation_write`` runs with ``ROW EXCLUSIVE``, with
-        ``SHARE ROW EXCLUSIVE``, and with an empty instrument iterable.
-    Then: Shared advisory locks follow ``ROW EXCLUSIVE``, exclusive advisory locks follow
-        ``SHARE ROW EXCLUSIVE``, and empty instruments skip the advisory block.
+    When: ``_begin_candle_reconciliation_write`` runs for a writer, for a
+        reconciler, and with an empty instrument iterable.
+    Then: Both take ``ROW EXCLUSIVE`` on the table, the writer then takes shared and the
+        reconciler exclusive advisory locks, and empty instruments skip the advisory block.
     """
     repo = _pg_async_repo()
     inst = "0195b6c4-8f2e-7a1d-9c3b-4e5f6a7b8c9d"
-    cases: tuple[tuple[Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"], str], ...] = (
-        ("ROW EXCLUSIVE", "pg_advisory_xact_lock_shared(k[1], k[2])"),
-        ("SHARE ROW EXCLUSIVE", "pg_advisory_xact_lock(k[1], k[2])"),
+    cases = (
+        (False, "pg_advisory_xact_lock_shared(k[1], k[2])"),
+        (True, "pg_advisory_xact_lock(k[1], k[2])"),
     )
 
-    for lock_mode, expected_fn in cases:
+    for exclusive, expected_fn in cases:
         session = AsyncMock(spec=AsyncSession)
         session.info = {}
         session.execute.return_value = MagicMock(
@@ -565,13 +547,13 @@ async def test_begin_candle_reconciliation_write_orders_table_before_advisory_lo
             sqlite_write_lock=False,
             path="probe",
             instruments=(inst,),
-            lock_mode=lock_mode,
+            exclusive=exclusive,
         )
         statements = [str(call.args[0]) for call in session.execute.call_args_list]
         assert len(statements) == 4
         assert statements[0] == "SHOW transaction_isolation"
         assert "lock_timeout" in statements[1]
-        assert statements[2] == f"LOCK TABLE public.candles IN {lock_mode} MODE"
+        assert statements[2] == "LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"
         assert expected_fn in statements[3]
 
     empty_session = AsyncMock(spec=AsyncSession)
@@ -690,7 +672,7 @@ def test_every_candle_writer_in_src_is_inventoried_and_fenced() -> None:
     When: Every physical ``Candle`` write site is discovered and every documented candle
         writer and fenced read in ``_CANDLE_OPERATION_LOCK_SPECS`` is inspected.
     Then: No undocumented ``Candle`` writer exists anywhere in ``src/snapper``, every
-        manifested operation exists with its declared Stage B1/B2 lock contract, and
+        manifested operation exists with its declared lock contract, and
         every entry point invokes its declared fencing path.
     """
     discovered = _discover_candle_write_sites()
@@ -703,9 +685,8 @@ def test_every_candle_writer_in_src_is_inventoried_and_fenced() -> None:
     }
     for spec in _CANDLE_OPERATION_LOCK_SPECS:
         assert hasattr(owners[spec.owner], spec.method)
-        assert spec.stage_b1_table_mode in {"ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"}
         assert spec.advisory_mode in {"shared", "exclusive"}
-        assert spec.stage_b2_table_mode == "ROW EXCLUSIVE"
+        assert spec.table_mode == "ROW EXCLUSIVE"
         method_ast = repo_methods[(spec.owner, spec.method)]
         assert spec.fence_callee in _called_names(method_ast)
 
@@ -724,9 +705,9 @@ def test_every_candle_writer_in_src_is_inventoried_and_fenced() -> None:
     assert "_begin_candle_reconciliation_write" in _called_names(
         repo_methods[("SQLAlchemyRepository", "_insert_missing_candles_in_session")]
     )
-    assert "_take_candle_instrument_locks" in _called_names(
+    assert "candle_fence_sql" in _called_names(
         repo_methods[("SQLAlchemyRepository", "_begin_candle_reconciliation_write")]
     )
-    assert "candle_instrument_lock_sql" in _called_names(
+    assert "candle_fence_sql" in _called_names(
         repo_methods[("DatabaseRepository", "_begin_sync_candle_fence")]
     )
