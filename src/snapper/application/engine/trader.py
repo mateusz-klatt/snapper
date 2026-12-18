@@ -62,6 +62,7 @@ from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_V
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
@@ -2346,7 +2347,8 @@ class TraderCoordinator(RegisterableProcess):
         """Validate durable fill payloads before any replay consumes them.
 
         Three guarantees: every fill carries finite, positive economics
-        (a zero/negative/non-finite size or price is a corrupted row —
+        (a zero/negative/non-finite size or price, or a non-finite fee, is
+        a corrupted row —
         folding it would fabricate position state); every fill carries a
         canonical ``buy``/``sell`` side (``venue_events.side`` is nullable
         and — unlike every other side-bearing table — carries no CHECK
@@ -2367,12 +2369,9 @@ class TraderCoordinator(RegisterableProcess):
             fill_price = event.get("fill_price")
             side = str(event.get("side") or "").lower()
             if (
-                not isinstance(fill_size, int | float)
-                or not isinstance(fill_price, int | float)
-                or not math.isfinite(fill_size)
-                or not math.isfinite(fill_price)
-                or fill_size <= 0
-                or fill_price <= 0
+                fill_size is None
+                or fill_price is None
+                or not fill_amounts_are_usable(fill_size, fill_price, event.get("fee"))
                 or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
             ):
                 return False
@@ -5549,6 +5548,9 @@ class TraderCoordinator(RegisterableProcess):
         if fill.last_size == 0 and fill.fee == 0 and 0 <= fill.size < math.inf:
             await self._handle_execution_status(engine, fill)
             return
+        if not fill_amounts_are_usable(fill.last_size, fill.last_price, fill.fee):
+            await self._hold_unusable_fill(engine, fill)
+            return
         venue_event = self._live_fill_event(fill, engine)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine, venue_event)
         admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
@@ -5562,21 +5564,38 @@ class TraderCoordinator(RegisterableProcess):
         if applied is None:
             return
         if applied:
-            if booked_fill is not None:
-                self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
-            logger.info(
-                f"ZMQTrader: Fill applied - {fill.client_order_id} "
-                f"{fill.side} {fill.last_size}@{fill.last_price} "
-                f"{fill.instrument} on {parsed.exchange} "
-                f"(pos={engine.position_qty:.6f}, status={fill.status})"
-            )
-            await self._sync_fill_to_trade_service(fill, engine, venue_event)
-            await self._resolve_order_guard(fill.client_order_id)
+            await self._record_applied_fill(fill, engine, venue_event, booked_fill)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
                 f"trade_id={fill.trade_id} {fill.instrument} on {parsed.exchange}"
             )
+
+    async def _record_applied_fill(
+        self,
+        fill: ExecutionData,
+        engine: TradingEngineService,
+        venue_event: VenueEventRow,
+        booked_fill: BookedFillInsertRow | None,
+    ) -> None:
+        """Persist a fill that the engine has just applied and settle its order guard.
+
+        Args:
+            fill: Published fill.
+            engine: Engine that applied it.
+            venue_event: Scoped fill with its resolved aliases and terms.
+            booked_fill: Durable booking row of a live fill.
+        """
+        if booked_fill is not None:
+            self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
+        logger.info(
+            f"ZMQTrader: Fill applied - {fill.client_order_id} "
+            f"{fill.side} {fill.last_size}@{fill.last_price} "
+            f"{fill.instrument} on {fill.exchange} "
+            f"(pos={engine.position_qty:.6f}, status={fill.status})"
+        )
+        await self._sync_fill_to_trade_service(fill, engine, venue_event)
+        await self._resolve_order_guard(fill.client_order_id)
 
     def _parse_valid_order_status_topic(
         self, topic: str, order_status: OrderData
@@ -5986,6 +6005,43 @@ class TraderCoordinator(RegisterableProcess):
                 raise ValueError(f"Missing linear contract terms for {instrument} at {as_of}")
             event["linear_contract_size"] = multiplier
 
+    async def _hold_fill_shard(self, engine: TradingEngineService, fill: ExecutionData) -> None:
+        """Withhold a shard's projection because one of its fills was not booked."""
+        self._trusted_recovery_shards.discard(engine._shard_key)
+        await self._record_recovery_shard_failure(
+            engine._shard_key,
+            durable_wallet_public_id=engine.wallet_public_id or None,
+            anchor=fill.executed_at or fill.timestamp,
+        )
+
+    async def _hold_unusable_fill(self, engine: TradingEngineService, fill: ExecutionData) -> None:
+        """Refuse a fill whose amounts would corrupt the position, hold its shard and alert.
+
+        The order's resolution guard stays open, because the fill is not booked.
+        A live fill without an execution id also gets its durable review hold,
+        because recovery does not replay such a row.
+
+        Args:
+            engine: Engine that owns the fill.
+            fill: Published fill with an unusable size, price or fee.
+        """
+        await self._hold_fill_shard(engine, fill)
+        logger.error(
+            "ZMQTrader: holding {} for reconciliation: fill {} of order {} has unusable "
+            "amounts (size {}, price {}, fee {}) and was not booked",
+            engine._shard_key,
+            fill.trade_id,
+            fill.client_order_id,
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+        )
+        row = self._booked_fill_row(engine, fill)
+        guard = self.order_resolution
+        if row is not None and guard is not None and not row["exec_key"]:
+            key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+            await self._refuse_fill_without_exec_id(guard, key, fill)
+
     async def _apply_live_fill(
         self,
         fill: ExecutionData,
@@ -6001,12 +6057,7 @@ class TraderCoordinator(RegisterableProcess):
                 spot_financing=venue_event.get("spot_financing"),
             )
         except AmbiguousSpotFinancingError:
-            self._trusted_recovery_shards.discard(engine._shard_key)
-            await self._record_recovery_shard_failure(
-                engine._shard_key,
-                durable_wallet_public_id=engine.wallet_public_id or None,
-                anchor=fill.executed_at or fill.timestamp,
-            )
+            await self._hold_fill_shard(engine, fill)
             logger.error(
                 f"ZMQTrader: holding {engine._shard_key} for reconciliation — "
                 f"spot fill {fill.client_order_id} lacks proven cash/margin financing"

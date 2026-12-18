@@ -38,6 +38,8 @@ from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -714,7 +716,13 @@ class TradingEngineService:
 
         Returns:
             True if fill was applied, False if duplicate.
+
+        Raises:
+            UnusableFillAmountError: The size, price or fee cannot be booked.
+                Nothing has changed.
         """
+        if not fill_amounts_are_usable(fill.last_size, fill.last_price, fill.fee):
+            raise UnusableFillAmountError(f"unusable fill amounts for {fill.client_order_id}")
         guard_key = (
             fill.trade_id or f"fallback-{fill.client_order_id}-{fill.last_size}-{fill.last_price}"
         )
