@@ -74,6 +74,9 @@ async def event_loop_watchdog(timeout_s: float | None = None) -> AsyncGenerator[
     Args:
         timeout_s: Longest allowed standstill, ``0`` to disable. Read from the
             environment when omitted.
+
+    Yields:
+        Control to the watched service.
     """
     if timeout_s is None:
         timeout_s = resolve_watchdog_seconds(os.getenv(WATCHDOG_ENV_VAR))
