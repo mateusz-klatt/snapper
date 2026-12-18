@@ -34,6 +34,7 @@ from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import PairedExecutionPolicyEnum
+from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
 from snapper.infrastructure.historical.polygon.loader import GroupedDailyRow
 from snapper.messaging.executors.base import ExchangeExecutorService
@@ -73,12 +74,16 @@ from snapper.strategies.rsi import RSIReversion
 
 @pytest.fixture(autouse=True)
 def mock_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace signal_service.store_signal with a no-op for all strategy tests.
+    """Replace signal_service.store_signal with a successful no-op for all strategy tests.
 
     All emit_signal tests use mock publishers; calling real store_signal would
     attempt a live database write that is out of scope for unit tests.
     """
-    monkeypatch.setattr(signal_service, "store_signal", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        signal_service,
+        "store_signal",
+        AsyncMock(side_effect=lambda *_args, public_id, **_kwargs: public_id),
+    )
 
 
 def make_candle_envelope(
@@ -683,7 +688,7 @@ async def test_listen_loop_handles_system_messages_and_emits_signal(
         sequence_id=0,
         public_id="test-public-id",
         timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-        component="feed.kraken",
+        component="feed.paper.kraken",
         sequence=1,
         status="healthy",
         lag_ms=12,
@@ -693,7 +698,7 @@ async def test_listen_loop_handles_system_messages_and_emits_signal(
     messages = [
         ("system.symbol_aliases", b"{}"),
         (
-            "system.heartbeats.feed.kraken",
+            "system.heartbeats.feed.paper.kraken",
             heartbeat.to_json().encode(),
         ),
         (
@@ -738,7 +743,7 @@ async def test_listen_loop_handles_system_messages_and_emits_signal(
     await strategy._listen_loop()
     assert invalidate_calls == ["False"]
     assert strategy.reset_called is True
-    assert strategy._feed_heartbeats["kraken"]["status"] == "healthy"
+    assert strategy._feed_heartbeats["paper.kraken"]["status"] == "healthy"
     assert strategy._last_data_ts == pytest.approx(123.0)
     assert strategy.received[0][0] == "BTC-USD"
     mock_msg_publisher.send.assert_called_once()
@@ -979,6 +984,108 @@ async def test_emit_signal_persists_with_stamped_provenance(
     assert captured[0]["public_id"] is not None
     assert captured[0]["timestamp"] is not None
     assert captured[0]["tracker"] is strategy._tracker
+
+
+def _record_signal_steps(
+    monkeypatch: pytest.MonkeyPatch, exchange: str, *, is_stored: bool
+) -> tuple[FakeStrategy, list[str]]:
+    """Build a strategy that records when it stores and when it publishes.
+
+    Args:
+        monkeypatch: Fixture that replaces the signal store.
+        exchange: Venue of the strategy.
+        is_stored: Whether the store confirms the write.
+
+    Returns:
+        The strategy and the steps it has taken so far.
+    """
+    steps: list[str] = []
+
+    async def store(*_args: object, public_id: str, **_kwargs: object) -> str:
+        steps.append("store")
+        return public_id if is_stored else ""
+
+    async def send(_topic: str, _envelope: SignalData) -> None:
+        steps.append("send")
+
+    monkeypatch.setattr(signal_service, "store_signal", store)
+    strategy = FakeStrategy(_strategy_config(exchange=exchange))
+    strategy.msg_publisher = MagicMock(send=send, tracker=SequenceTracker())
+    return strategy, steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exchange", "strength", "is_stored", "expected"),
+    [
+        ("kraken", 0.5, True, ["store", "send"]),
+        ("kraken", 0.0, True, ["send", "store"]),
+        ("kraken", 0.0, False, ["send", "store"]),
+        ("paper", 0.5, True, ["send", "store"]),
+        ("paper", 0.5, False, ["send", "store"]),
+    ],
+)
+async def test_live_signal_is_stored_before_it_is_published(
+    monkeypatch: pytest.MonkeyPatch,
+    exchange: str,
+    strength: float,
+    is_stored: bool,
+    expected: list[str],
+) -> None:
+    """Verify the order of storing and publishing.
+
+    Given: A live or paper target, and a store that confirms the write or not,
+    When: The signal is emitted,
+    Then: A live one is stored first, while a flat one and paper go out first and
+        whether or not they are stored.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, exchange, is_stored=is_stored)
+    await strategy.emit_signal(
+        StrategySignal(
+            instrument="BTC-USD", side="buy", strength=strength, reason="test", price=1.0
+        )
+    )
+    assert steps == expected
+
+
+@pytest.mark.asyncio
+async def test_hung_store_does_not_hold_back_a_live_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an exit doesn't wait for the database.
+
+    Given: A live flat target and a store that never returns,
+    When: The signal is emitted and its caller gives up,
+    Then: The target has already been published.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, "kraken", is_stored=True)
+
+    async def hang(*_args: object, **_kwargs: object) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    monkeypatch.setattr(signal_service, "store_signal", hang)
+    flat = StrategySignal(instrument="BTC-USD", side="buy", strength=0.0, reason="t", price=1.0)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(strategy.emit_signal(flat), timeout=0.05)
+    assert steps == ["send"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", [TradeSideEnum.BUY, TradeSideEnum.SELL])
+async def test_unstored_live_target_is_not_published(
+    monkeypatch: pytest.MonkeyPatch, side: TradeSide
+) -> None:
+    """Verify a live position can't be opened without its proof of ownership.
+
+    Given: A live target other than flat and a store that fails,
+    When: The signal is emitted,
+    Then: It raises and nothing is published.
+    """
+    strategy, steps = _record_signal_steps(monkeypatch, "kraken", is_stored=False)
+    with pytest.raises(RuntimeError, match="was not stored, so it is not published"):
+        await strategy.emit_signal(
+            StrategySignal(instrument="BTC-USD", side=side, strength=0.5, reason="t", price=1.0)
+        )
+    assert steps == ["store"]
 
 
 @pytest.mark.asyncio
@@ -1308,6 +1415,189 @@ async def test_start_stop_lifecycle_invokes_hooks(monkeypatch: pytest.MonkeyPatc
     assert strategy.is_running is False
     assert strategy.zmq_context is None
     assert strategy.publisher is None
+
+
+def _feed_heartbeat(component: str, *, lag_ms: int = 0) -> HeartbeatData:
+    return HeartbeatData(
+        public_id="test-feed-heartbeat",
+        timestamp=datetime.now(UTC),
+        session_id="",
+        sequence_id=0,
+        component=component,
+        sequence=1,
+        status="healthy",
+        lag_ms=lag_ms,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publisher", "component", "accepted"),
+    [
+        ("kraken_equities", "feed.kraken_equities", False),
+        ("kraken_futures", "feed.kraken_futures", False),
+        ("kraken", "feed.kraken_equities", False),
+        ("kraken", "feed.kraken", True),
+    ],
+)
+async def test_listen_loop_credits_only_accepted_feed_heartbeats(
+    publisher: str, component: str, accepted: bool
+) -> None:
+    """Keep strategy bus age and sequence tracking scoped to accepted feeds.
+
+    Given: A strategy with an old bus activity timestamp and one Kraken input,
+    When: The subscriber delivers a feed heartbeat,
+    Then: Only the exact configured feed advances the clock and gap tracker.
+    """
+    strategy = FakeStrategy(_strategy_config())
+    strategy._running = True
+    strategy.last_data_timestamp = 980.0
+    topic = f"system.heartbeats.feed.{publisher}"
+    frame = _feed_heartbeat(component)
+
+    async def receive() -> tuple[str, bytes]:
+        """Deliver the only frame and let the listener finish."""
+        strategy._running = False
+        return topic, frame.publish_to(topic)
+
+    strategy.subscriber = MagicMock(
+        spec=ValidatedSubscriber, recv_multipart=AsyncMock(side_effect=receive)
+    )
+
+    with (
+        patch("snapper.strategies.base.time.time", return_value=1000.0),
+        patch.object(strategy._gap_detector, "check") as check,
+    ):
+        await strategy._listen_loop()
+
+    if accepted:
+        assert strategy.last_data_timestamp == 1000.0
+        check.assert_called_once_with(
+            topic, frame.session_id, frame.sequence_id, wallet_public_id=""
+        )
+    else:
+        assert strategy.last_data_timestamp == 980.0
+        check.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_strategy_health_tracks_expected_publishers_by_exact_topic() -> None:
+    """Keep prefix collisions out and identify a configured publisher with no receipt.
+
+    Given: A strategy configured for spot and futures publishers,
+    When: Matching, unrelated, and component-mismatched feed heartbeats arrive,
+    Then: Only the exact spot publisher has a receipt and futures remains expected.
+    """
+    first = "market.kraken.BTC-USD.candles.1h"
+    second = "market.kraken.ETH-USD.candles.5m"
+    other_venue = "market.kraken_futures.BTC-USD.ticks"
+    strategy = FakeStrategy(_strategy_config(inputs=[first, second, other_venue]))
+    for publisher in ("kraken_equities", "kraken_futures.extra"):
+        await strategy._handle_bus_frame(
+            f"system.heartbeats.feed.{publisher}", _feed_heartbeat(f"feed.{publisher}").to_json()
+        )
+    await strategy._handle_bus_frame(
+        "system.heartbeats.feed.kraken_futures", _feed_heartbeat("feed.kraken").to_json()
+    )
+    await strategy._handle_bus_frame(
+        "system.heartbeats.feed.kraken", _feed_heartbeat("feed.kraken", lag_ms=11_000_000).to_json()
+    )
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(
+        25, "system.heartbeats.strategy.test"
+    )
+    assert heartbeat.lag_ms == 25
+    assert heartbeat.meta["expected_feeds"] == ["kraken", "kraken_futures"]
+    feed_health = heartbeat.meta["feed_health"]
+    assert isinstance(feed_health, dict)
+    assert set(feed_health) == {"kraken"}
+    received = feed_health["kraken"]
+    assert isinstance(received, dict)
+    assert received["lag_ms"] == 11_000_000
+    assert heartbeat.meta["closed_candle_age_ms"] == {first: None, second: None}
+
+
+@pytest.mark.asyncio
+async def test_strategy_health_observes_only_exact_closed_live_candles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Measure by candle close time and keep the latest eligible receipt per input.
+
+    Given: Two configured candle inputs and a warmed candle buffer,
+    When: Exact closed live candles and ineligible frames arrive for one input,
+    Then: Its age uses the latest eligible close while the quiet input stays unknown.
+    """
+    topic = "market.kraken.BTC-USD.candles.1h"
+    quiet = "market.kraken.ETH-USD.candles.1h"
+    strategy = FakeStrategy(_strategy_config(inputs=[topic, quiet]))
+    monkeypatch.setattr(strategy, "_emit_signal_group", AsyncMock())
+    now = datetime.now(UTC)
+    opened = now - timedelta(hours=2)
+    candle = make_candle_envelope(ts=opened.timestamp())
+    strategy.candle_buffer[candle.instrument] = [candle]
+    heartbeat_topic = "system.heartbeats.strategy.test"
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    assert heartbeat.meta["closed_candle_age_ms"] == {topic: None, quiet: None}
+
+    await strategy._handle_bus_frame(topic, candle.to_json())
+    newer = now - timedelta(minutes=75)
+    for fields in (
+        {"complete": False, "open_at": newer},
+        {"origin": "replay", "open_at": newer},
+        {"instrument": "ETH-USD", "open_at": newer},
+        {"exchange": "kraken_futures", "open_at": newer},
+        {"timeframe": "5m", "open_at": newer},
+        {"open_at": now - timedelta(minutes=10)},
+        {"open_at": newer.replace(tzinfo=None)},
+        {"open_at": opened - timedelta(hours=1)},
+    ):
+        await strategy._handle_bus_frame(topic, candle.model_copy(update=fields).to_json())
+    await strategy._handle_bus_frame(
+        f"{topic}.unexpected", candle.model_copy(update={"open_at": newer}).to_json()
+    )
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    age = int((heartbeat.timestamp - opened - timedelta(hours=1)).total_seconds() * 1000)
+    assert heartbeat.meta["closed_candle_age_ms"] == {topic: age, quiet: None}
+    await strategy._handle_bus_frame(topic, candle.model_copy(update={"open_at": newer}).to_json())
+    heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    updated_age = int((heartbeat.timestamp - newer - timedelta(hours=1)).total_seconds() * 1000)
+    assert heartbeat.meta["closed_candle_age_ms"] == {topic: updated_age, quiet: None}
+
+
+@pytest.mark.asyncio
+async def test_strategy_health_starts_without_previous_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-process lifecycle restart clears the previous run's observations.
+
+    Given: A strategy instance with prior feed and closed-candle receipts,
+    When: The instance starts a new run,
+    Then: The configured input still appears with no publisher or candle receipt.
+    """
+    topic = "market.kraken.BTC-USD.candles.1h"
+    heartbeat_topic = "system.heartbeats.strategy.test"
+    strategy = FakeStrategy(_strategy_config())
+    monkeypatch.setattr(strategy, "_emit_signal_group", AsyncMock())
+    monkeypatch.setattr(strategy, "_warmup_candle_buffer", AsyncMock())
+    monkeypatch.setattr(strategy, "_subscribe_inputs", AsyncMock())
+    monkeypatch.setattr(strategy, "_setup_publisher", AsyncMock())
+    await strategy._handle_bus_frame(
+        "system.heartbeats.feed.kraken", _feed_heartbeat("feed.kraken").to_json()
+    )
+    candle = make_candle_envelope(ts=(datetime.now(UTC) - timedelta(hours=2)).timestamp())
+    await strategy._handle_bus_frame(topic, candle.to_json())
+    before = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+    assert before.meta["feed_health"] is not None
+    candle_ages = before.meta["closed_candle_age_ms"]
+    assert isinstance(candle_ages, dict)
+    assert candle_ages[topic] is not None
+    await strategy.start()
+    try:
+        heartbeat = strategy._health_monitor.build_heartbeat_envelope(0, heartbeat_topic)
+        assert heartbeat.meta["feed_health"] is None
+        assert heartbeat.meta["expected_feeds"] == ["kraken"]
+        assert heartbeat.meta["closed_candle_age_ms"] == {topic: None}
+    finally:
+        await strategy.stop()
 
 
 @pytest.mark.asyncio
@@ -2299,7 +2589,8 @@ class TestListenLoop:
         When: _listen_loop processes message,
         Then: _feed_heartbeats updated with status and lag.
         """
-        strategy = SimpleTestStrategy(strategy_config)
+        config = replace(strategy_config, inputs=["market.kraken.BTC-USD.candles.1h"])
+        strategy = SimpleTestStrategy(config)
         strategy._running = True
         heartbeat = HeartbeatData(
             session_id="",
@@ -3708,7 +3999,7 @@ class TestListenLoopSystemMessages:
         config = StrategyConfig(
             name="test",
             strategy_class="SimpleTestStrategy",
-            inputs=["market.kraken.BTC-USD.candles"],
+            inputs=["market.kraken.BTC-USD.candles.1h"],
             outputs=["BTC-USD"],
         )
         strategy = SimpleTestStrategy(config)
@@ -3719,7 +4010,7 @@ class TestListenLoopSystemMessages:
             sequence_id=0,
             public_id="test-public-id",
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-            component="feed_kraken",
+            component="feed.kraken",
             sequence=1,
             status="healthy",
             lag_ms=25,

@@ -153,6 +153,21 @@ Heartbeat `component` values use dot notation matching the topic path after
 `system.heartbeats.`: `executor.kraken`, `executor.kraken.019d6ca45f2e`,
 `strategy.rsi_btc_1h`, `feed.kraken`, `feed.paper.kraken`, `marketdata.kraken`,
 `ai_delegate.global`, `host.disk`.
+
+A strategy heartbeat's `lag_ms` measures time since its last subscriber activity.
+Feed heartbeats count toward this age and sequence tracking only when
+their full topic and component match a configured feed.
+`meta.expected_feeds` lists the publisher keys derived from the strategy's inputs,
+such as `kraken` and `paper.kraken`. Each matches one exact feed heartbeat
+topic. A key absent from `meta.feed_health` has not been observed during the
+current run. Its reported `lag_ms`, once observed, describes the publisher's
+worst tracked-symbol silence. `heartbeat_age_ms` measures the time since the
+strategy received that publisher's heartbeat.
+
+`meta.closed_candle_age_ms` reports milliseconds since the latest live candle
+close observed on each exact live candle input topic. `null` means the input
+has no qualifying observation yet. Provisional candles, replay frames and
+database warm-up bars do not update this value.
 The per-wallet executor heartbeat envelope additionally carries
 `meta.wallet_public_id` so
 subscribers that prefix-match the 4-segment parent topic can still
@@ -1190,6 +1205,14 @@ Key properties:
     not survive a hard restart, and exhausted or abandoned work still requires
     an explicit bounded recovery. Each SCD2 version keeps its own knowledge
     timestamp; corrections do not rewrite what an older horizon knew.
+- **Historical repairs recheck their sources** — a historical-only repair
+    reads its 1m minutes without the candle writer fence, so it keeps the
+    identity and payload of every minute it derived from. Its commit takes the
+    fence, reads the window's current 1m versions again and writes only if
+    they are the same. If a minute was added, removed or revised in between,
+    the commit writes nothing and nothing is announced. The repair stays
+    pending, and its next attempt derives from the new grid, so a stale
+    derivation can never replace a bar rebuilt from newer minutes.
 - **Forward-fill (opt-in, default off)** — with `candle_forward_fill` enabled, a
     time-driven flush (every 30s) seals a wall-clock-ended window that no later
     1m arrived to close, and forward-fills empty windows with a flat bar
@@ -1257,16 +1280,23 @@ Key properties:
       per-minute witness spans);
     - no detected reconnect, WS restart or liveness recovery may overlap the
       minute;
-    - the symbol's `trade` subscription must be confirmed and not quarantined
-      right now, read from the exchange client's subscription-health tracker
-      (never from the symbol mapper, which would name pairs the connection never
-      subscribed, and never from the `ticker` channel, which a reconnect re-seeds
-      as confirmed wholesale); and
-    - the symbol must have printed at least one real bar in THIS process. The
-      carried close is never seeded from the database: reconstructing a flat bar
-      after the fact cannot distinguish "nobody traded" from "we were not
-      listening", so a restarted publisher produces no flat bars for an instrument
-      until it trades again.
+    - the symbol's `trade` stream must be live, read from the exchange client's
+      subscription-health tracker (never from the symbol mapper, which would name
+      pairs the connection never subscribed, and never from the `ticker` channel,
+      which a reconnect re-seeds as confirmed wholesale). Live means confirmed,
+      not quarantined and not awaiting its replay: when a Spot connection drops,
+      the trade streams it carried stop counting as live until the new
+      connection's ACK or first frame for each of them, and a dark-recovery
+      claim ends a stream's live stretch too;
+    - the minute must start at or after the first whole minute of the stream's
+      current live stretch, because the minute in which it came back may have
+      missed earlier trades; and
+    - the symbol must have printed a real bar in its current live stretch (the
+      minute it came back counts). The carried close is never seeded from the
+      database or carried across a break: reconstructing a flat bar after the
+      fact cannot distinguish "nobody traded" from "we were not listening", so
+      after a restart or a break an instrument gets no flat bars until it trades
+      again.
     A minute that fails any gate is simply absent, and it is never retro-filled —
     the sweep considers only the single minute that has just settled. Refusals are
     counted per reason and surfaced on the feed heartbeat under
@@ -1280,6 +1310,50 @@ Key properties:
     flush grace past the sweep settle, so higher-TF bars publish about 20 s later
     and now include their final minute, which the default 5 s seal could drop as
     late.
+- **Full minute grid for Kraken spot higher timeframes** — in `trade_built`
+    mode, while minute completion is on, the 1m plane states every tradeless
+    minute of a live stream, so a synthesized 5m..1d window closes
+    `complete = true` only when every one of its minutes was counted: a real bar
+    or a flat bar from a minute in which the symbol's trade stream was live for
+    the whole minute. A window that misses a minute is not published; a live one
+    is queued for the same full-grid repair from native history as a window lost
+    to a feed break, and one rebuilt from the database after a restart goes
+    through the seeded-incomplete repair. Either repair, like a late correction,
+    rebuilds the bar only from a stored grid that holds every minute of the
+    window. Only windows of a product whose minutes the REST history can supply
+    are queued. An empty window is never forward-filled in this mode; the empty
+    window that has just ended is queued for the same repair while the symbol
+    traded within the forward-fill horizon, and older or later empties are not.
+    The trade-built 1m plane holds the same line on its own side: when a stream
+    awaits its replay or is claimed for dark recovery, the trade builder forgets
+    the symbol's history, so the first minute that streams again, which may lack
+    earlier trades, is withheld exactly as after a cold start and left for the
+    native catchup to insert; the minute that was open when the stream broke is
+    dropped as well, because it lacks the trades that followed. A trade row
+    that fails to parse is handled the same way: its stream stops counting as
+    live until their next frame and their open minutes are dropped, so no flat
+    and no real bar is published for a minute that may lack the lost trades.
+    The rule is per row: each trade row is decoded on its own and only a
+    decoded row counts as evidence that its stream is live; one row that fails
+    ends its symbol's stretch even beside valid rows of the same symbol, and a
+    failed row whose symbol is blank, missing or not a tracked trade stream, or
+    a row that is not an object, ends every trade stream's stretch. The
+    wall-clock flush task also runs whenever grid mode is active, so a window
+    that cannot complete is reported in time even when completion follows the
+    wall clock and forward-fill is off.
+    Each completion mark seals every window ending at or before its boundary
+    in grid mode as well, though nothing is filled, so a window that cannot be
+    complete is reported for repair as soon as its minutes are final, not only
+    when the symbol trades again; otherwise a symbol that returned late in the
+    following window would have its repaired bar stored but never announced.
+    Grid mode also needs the flat-bar emitter to be running, so switching minute
+    completion on after startup does not turn it on. Without minute completion, and on Kraken futures, the older
+    rule stays: a window that opened after the live epoch is trusted and a
+    missing minute is read as a minute without trades. The cost is that after a
+    restart or a break a symbol's first longer bars stay incomplete until it
+    trades again or the repair has the full grid, so more bars are withheld than
+    before; the timing of a complete bar does not change, because the flush grace
+    already covers the settle of the last minute's flat bar.
 - **Completion that follows the consumer (Kraken spot, `trade_built`)** — the
     trade-built producer puts completion marks into the same FIFO queue as its
     bars. Before each minute group that advances its boundary, a mark certifies
@@ -1393,6 +1467,30 @@ batch timer.
 Candle flushes that hit an `IntegrityError` (e.g. out-of-order timestamps)
 fall back to row-by-row retry, isolating the bad row without losing the
 rest of the batch.  The repository `upsert_candles()` contract is unchanged.
+
+A candle flush that the database rolls back only because it lost a race,
+a lock timeout (`55P03`), a serialization failure (`40001`) or a deadlock
+(`40P01`), keeps its exact batch: the writer reopens its session and
+writes the same rows again. A statement cancelled by `statement_timeout`
+(`57014`) is kept the same way for up to five consecutive attempts, so a
+statement that is always too slow cannot hold the writer forever. Rows the
+writer gives up on, after those attempts, on any other error, or as an
+integrity skip, and rows a full write queue evicts before the writer reaches
+them, are counted in the heartbeat's `meta.candle_rows_lost` and
+logged with their SQLSTATE.
+
+Every transaction that takes a lock on `candles` (or on another table the
+daily partition cutover locks) that blocks the live candle writer records
+when it asked for the lock and when it got it. Once the database has
+acknowledged that transaction's commit or rollback, so the commit itself
+counts (or the session is closed without either, `outcome=ended`), a wait
+or hold of one second or more, the writer's own lock wait,
+is logged as `slow candle fence: path=... table=... mode=... outcome=...
+held_s=... wait_s=...`, where `path` is the repository method or partition
+step that took the lock. A lock request that fails after waiting that long
+is logged too, as `outcome=lock_failed`, because a waiting request already
+queues the writer behind it. This names the holder behind a burst of candle
+writer lock timeouts.
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.

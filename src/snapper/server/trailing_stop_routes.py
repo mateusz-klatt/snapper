@@ -167,16 +167,20 @@ def _build_trailing_stop_plan_params(
     cycle: PositionCycleRow,
     native_instrument: str,
     entry_price: float,
+    source_exchange: str | None = None,
 ) -> JsonObject:
     """Build persisted trailing-stop params."""
     cycle_values = cast(dict[str, object], cycle)
-    return {
+    params: JsonObject = {
         "native_instrument": native_instrument,
         "trailing_pct": command.payload.trailing_pct,
         "min_lock_pct": command.payload.min_lock_pct,
         "entry_price": entry_price,
         "leverage": cast(int | None, cycle_values.get("leverage")),
     }
+    if source_exchange is not None:
+        params["source_exchange"] = source_exchange
+    return params
 
 
 def _build_trailing_stop_plan_row(
@@ -357,6 +361,7 @@ async def create_trailing_stop(
                 cycle_context.cycle,
                 cycle_context.native_instrument,
                 entry_price,
+                cycle_context.tick_route.source_exchange,
             ),
         ),
         duplicate_detail="Duplicate trailing stop for this position cycle or idempotency key",
@@ -369,7 +374,7 @@ async def create_trailing_stop(
         as_of=route_context.bus_time,
         detail="Trailing stop created but not found",
     )
-    service._register_plan(plan, TrailingStopEvaluator())
+    service._register_plan(plan, TrailingStopEvaluator(), tick_route=cycle_context.tick_route)
     await insert_execution_plan_decision_best_effort(
         repo=repo,
         route_context=route_context,

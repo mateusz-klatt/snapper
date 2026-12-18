@@ -44,6 +44,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.data.repository_types import TickUpsertRow
 from snapper.data.repository_types import TradeUpsertRow
@@ -68,6 +69,7 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers.base import _CANDLE_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
+from snapper.messaging.publishers.base import _CANDLE_WRITER_TIMEOUT_MAX_RETRIES
 from snapper.messaging.publishers.base import _DARK_FEED_EXIT_CEILING_S
 from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
@@ -719,7 +721,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
 
     Given: A publisher that does not override the venue health hook.
     When: One heartbeat tick is built,
-    Then: The meta object carries only the three standard keys, so every
+    Then: The meta object carries only the standard keys, so every
         existing publisher's heartbeat is byte-identical to before the hook.
 
     Returns:
@@ -737,6 +739,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
         "symbols": ["BTC-USD"],
         "symbol_count": 1,
         "running": False,
+        "candle_rows_lost": 0,
     }
 
 
@@ -6523,11 +6526,13 @@ async def test_candle_lock_timeout_preserves_actual_pending_repair_output() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sqlstate", ["55P03", "57014", "40001", "40P01", None])
 async def test_candle_lock_timeout_scope_uses_structured_code_only(sqlstate: str | None) -> None:
-    """Only structured lock failures gain candle retention.
+    """Only structured transient failures gain candle retention.
 
     Given: a structured PostgreSQL error or an unstructured lock hint,
     When: the candle writer classifies the failed batch,
-    Then: only SQLSTATE 55P03 retains the batch and queue debt for recovery.
+    Then: a lock timeout, serialization failure, deadlock or statement
+        timeout retains the batch and queue debt for recovery; the
+        unstructured hint drops the batch and counts it as lost.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     error = (
@@ -6539,15 +6544,79 @@ async def test_candle_lock_timeout_scope_uses_structured_code_only(sqlstate: str
     row = _publisher_candle_row("c1")
     pub._candle_write_queue.put_nowait(row)
     batch = [pub._candle_write_queue.get_nowait()]
-    if sqlstate == "55P03":
+    if sqlstate is not None:
         with pytest.raises(_WriterSessionLostError):
             await pub._flush_candle_writer_batch(batch)
         assert batch == [row]
         assert pub._candle_write_queue._unfinished_tasks == 1
+        assert pub._candle_rows_lost == 0
     else:
         await pub._flush_candle_writer_batch(batch)
         assert batch == []
         await asyncio.wait_for(pub._candle_write_queue.join(), 1)
+        assert pub._candle_rows_lost == 1
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_keeps_timing_out_is_dropped_after_bounded_retries() -> None:
+    """A statement that is always too slow cannot hold the candle writer forever.
+
+    Given: a candle batch whose every write is cancelled by statement_timeout,
+    When: the writer retries it up to the bound and then once more,
+    Then: it is retained for each bounded retry, then dropped and counted as
+        lost, and the retry count starts again for the next batch.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("57014"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    row = _publisher_candle_row("c1")
+    pub._candle_write_queue.put_nowait(row)
+    batch = [pub._candle_write_queue.get_nowait()]
+    for _ in range(_CANDLE_WRITER_TIMEOUT_MAX_RETRIES):
+        with pytest.raises(_WriterSessionLostError):
+            await pub._flush_candle_writer_batch(batch)
+        assert batch == [row]
+    await pub._flush_candle_writer_batch(batch)
+    assert batch == []
+    await asyncio.wait_for(pub._candle_write_queue.join(), 1)
+    assert (pub._candle_rows_lost, pub._candle_timeout_retries) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_committed_batch_resets_the_statement_timeout_retries() -> None:
+    """A success between timeouts gives the next slow batch its full retry budget.
+
+    Given: a batch retained once after a statement timeout,
+    When: its retry commits,
+    Then: the timeout retry count is zero again and nothing is lost.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("57014"))
+    pub.repository = cast(
+        Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=[error, None]))
+    )
+    pub._mark_candle_writes_committed = MagicMock()
+    row = _publisher_candle_row("c1")
+    with pytest.raises(_WriterSessionLostError):
+        await pub._flush_candle_batch([row])
+    assert pub._candle_timeout_retries == 1
+    await pub._flush_candle_batch([row])
+    assert (pub._candle_timeout_retries, pub._candle_rows_lost) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_row_skipped_for_integrity_counts_as_lost() -> None:
+    """A row the database rejects for integrity is dropped and counted.
+
+    Given: a batch whose first write and single-row retry both raise IntegrityError,
+    When: the candle writer flushes it,
+    Then: the row is skipped and the lost-row count grows by one.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = IntegrityError("INSERT", {}, Exception("duplicate"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    await pub._flush_candle_batch([_publisher_candle_row("c1")])
+    assert pub._candle_rows_lost == 1
 
 
 @pytest.mark.asyncio
@@ -9611,6 +9680,35 @@ async def test_forward_fill_off_does_not_start_flush_loop(
 
 
 @pytest.mark.asyncio
+async def test_full_grid_starts_the_flush_loop_without_forward_fill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flush loop also runs when the full grid is active, to seal on the wall clock.
+
+    Given: higher timeframes, candle_forward_fill=False and a venue that turns the
+        full grid on when it configures its aggregator,
+    When: the publisher starts and stops,
+    Then: a flush loop task is created on start and cleared on stop.
+    """
+    pub: Any = SpotLikePublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub.settings.timeframes = ["1m", "1h"]
+    pub.settings.candle_forward_fill = False
+    pub._seed_aggregator_from_db = AsyncMock()
+
+    def configure(aggregator: CandleAggregator) -> None:
+        """Turn the full grid on for every minute."""
+        aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+
+    pub._configure_candle_grid = configure
+    await pub.start()
+    assert pub._candle_flush_loop_task is not None
+    assert pub._candle_aggregator.forward_fill is False
+    await pub.stop()
+    assert pub._candle_flush_loop_task is None
+
+
+@pytest.mark.asyncio
 async def test_candle_flush_loop_publishes_filled_bars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -10099,7 +10197,8 @@ def test_enqueue_finalized_candles_forgets_evicted_write_sequence() -> None:
 
     Given: a full candle writer queue containing one tracked row,
     When: another finalized row is enqueued,
-    Then: sequence tracking for the evicted row is removed.
+    Then: sequence tracking for the evicted row is removed and the row
+        counts as lost in the heartbeat.
     """
     pub = DummyPublisher(symbols=["BTC-USD", "ETH-USD"])
     pub._candle_write_queue = asyncio.Queue(maxsize=1)
@@ -10116,8 +10215,10 @@ def test_enqueue_finalized_candles_forgets_evicted_write_sequence() -> None:
     first_tracking = pub._candle_write_sequence_by_row_id[id(first)]
     assert first_tracking.row is first
     assert first_tracking.sequence == 1
+    assert pub._candle_rows_lost == 0
     pub._enqueue_finalized_candles([("ETH-USD", second)], ExchangeEnum.KRAKEN, "kraken")
     assert id(first) not in pub._candle_write_sequence_by_row_id
+    assert pub._candle_rows_lost == 1
     second_tracking = pub._candle_write_sequence_by_row_id[id(second)]
     assert second_tracking.row is second
     assert second_tracking.sequence == 2
@@ -11210,7 +11311,8 @@ async def test_publish_synthesized_candle_forgets_evicted_write_sequence() -> No
 
     Given: a full candle writer queue containing a tracked native correction,
     When: a synthesized candle publish enqueues another row,
-    Then: the evicted correction row's sequence tracking is removed.
+    Then: the evicted correction row's sequence tracking is removed and the
+        row counts as lost.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     pub.running = True
@@ -11224,6 +11326,40 @@ async def test_publish_synthesized_candle_forgets_evicted_write_sequence() -> No
     await pub._publish_synthesized_candle(synth, ExchangeEnum.KRAKEN, "5m")
     assert id(tracked) not in pub._candle_write_sequence_by_row_id
     assert pub._candle_write_queue.qsize() == 1
+    assert pub._candle_rows_lost == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_evicted_while_the_writer_holds_a_locked_batch_count_as_lost() -> None:
+    """A writer stuck on lock timeouts loses rows through the full queue, and they are counted.
+
+    Given: a writer holding its batch after a lock timeout and a full write queue,
+    When: two more finalized rows arrive,
+    Then: the held batch is intact, two queued rows were evicted, and the
+        heartbeat meta reports two lost rows.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_write_queue = asyncio.Queue(maxsize=1)
+    pub._should_persist_row = lambda _kind, _exchange, _symbol: True
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("55P03"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    held = _finalized_row(open_at=_candle_minute(10, 0), complete=True)
+    pub._enqueue_finalized_candles([("BTC-USD", held)], ExchangeEnum.KRAKEN, "kraken")
+    batch = [pub._candle_write_queue.get_nowait()]
+    with pytest.raises(_WriterSessionLostError):
+        await pub._flush_candle_writer_batch(batch)
+    for minute in (1, 2, 3):
+        row = _finalized_row(open_at=_candle_minute(10, minute), complete=True)
+        pub._enqueue_finalized_candles([("BTC-USD", row)], ExchangeEnum.KRAKEN, "kraken")
+    published: list[HeartbeatData] = []
+
+    async def capture(_topic: str, message: HeartbeatData) -> None:
+        published.append(message)
+
+    pub._publish_heartbeat = capture
+    await pub._heartbeat_tick("feed.kraken")
+    assert batch == [held]
+    assert published[0].meta["candle_rows_lost"] == 2
 
 
 @pytest.mark.asyncio
@@ -11785,6 +11921,31 @@ async def test_derive_repaired_synthesized_candle_rebuilds_from_complete_1m() ->
 
 
 @pytest.mark.asyncio
+async def test_derive_repaired_synthesized_candle_needs_the_full_grid_in_grid_mode() -> None:
+    """In full-grid mode a repair needs every minute, as the live close does.
+
+    Given: An aggregator in active full-grid mode and stored minutes for a 5m window.
+    When: The repair derivation runs on two of five minutes, then on all five.
+    Then: The sparse read yields nothing and the full read rebuilds the bar.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    aggregator = CandleAggregator(["5m"])
+    aggregator.require_full_grid(lambda _symbol, _minute: True, lambda: True)
+    pub._candle_aggregator = aggregator
+    rows = [
+        _persisted_candle_row(open_at=_candle_minute(10, minute), close=10.0 + minute)
+        for minute in range(5)
+    ]
+    key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=[rows[0], rows[3]]))
+    assert await pub._derive_repaired_synthesized_candle(key) is None
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=rows))
+    candle = await pub._derive_repaired_synthesized_candle(key)
+    assert candle is not None
+    assert candle.close == 14.0
+
+
+@pytest.mark.asyncio
 async def test_derive_repaired_synthesized_candle_skips_unsafe_sources() -> None:
     """Repair derivation skips missing, incomplete, or unusable source planes.
 
@@ -12197,6 +12358,18 @@ def test_uncommitted_and_late_drop_cleanup_accepts_already_removed_repair_keys()
     assert pub._candle_write_sequence_references == {}
 
 
+def _sourced(derive: AsyncMock) -> AsyncMock:
+    """Wrap a candle-only derivation mock so it also reports no source versions."""
+
+    async def _with_sources(
+        *args: object,
+    ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
+        """Forward to the candle mock and pair its result with empty sources."""
+        return await derive(*args), frozenset()
+
+    return AsyncMock(side_effect=_with_sources)
+
+
 @pytest.mark.asyncio
 async def test_repair_candle_key_publishes_and_handles_failures() -> None:
     """A repair key publishes derived output and keeps failed keys retryable.
@@ -12208,14 +12381,14 @@ async def test_repair_candle_key_publishes_and_handles_failures() -> None:
     pub = DummyPublisher(symbols=["BTC-USD"])
     key = _CandleRepairKey("BTC-USD", "5m", _candle_minute(10, 0))
     pub._publish_synthesized_candle = AsyncMock()
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        return_value=_candle_update(begin=_candle_minute(10, 0), close=22.0)
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(return_value=_candle_update(begin=_candle_minute(10, 0), close=22.0))
     )
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is True
     pub._publish_synthesized_candle.assert_awaited_once()
-    pub._derive_repaired_synthesized_candle = AsyncMock(return_value=None)
+    pub._derive_repair_with_sources = _sourced(AsyncMock(return_value=None))
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is False
-    pub._derive_repaired_synthesized_candle = AsyncMock(side_effect=RuntimeError("db"))
+    pub._derive_repair_with_sources = _sourced(AsyncMock(side_effect=RuntimeError("db")))
     assert await pub._repair_candle_key(key, ExchangeEnum.KRAKEN) is False
 
 
@@ -12285,7 +12458,7 @@ async def test_candle_repair_lock_deferrals_back_off_without_spending_attempts(
     monkeypatch.setattr(base_module.logger, "warning", warning)
     monkeypatch.setattr(base_module.logger, "error", error)
     derive = AsyncMock(side_effect=DBAPIError("SELECT", {}, _FakeTradePgError(sqlstate)))
-    pub._derive_repaired_synthesized_candle = derive
+    pub._derive_repair_with_sources = _sourced(derive)
 
     for count, delay in enumerate((2, 4, 8, 16, 30, 30), start=1):
         now = clock.return_value
@@ -12338,7 +12511,7 @@ async def test_candle_repair_loop_wakes_at_earliest_lock_deadline(
         return _candle_update(begin=repair_key.window_begin)
 
     derive = AsyncMock(side_effect=_derive)
-    pub._derive_repaired_synthesized_candle = derive
+    pub._derive_repair_with_sources = _sourced(derive)
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
     pub.running = True
     clock.return_value = 102.0
@@ -12366,8 +12539,8 @@ async def test_candle_repair_lock_deferral_ceiling_uses_existing_retry_budget(
     pending.lock_deferrals = 39
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        side_effect=DBAPIError("SELECT", {}, _FakeTradePgError("55P03"))
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(side_effect=DBAPIError("SELECT", {}, _FakeTradePgError("55P03")))
     )
 
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
@@ -12398,7 +12571,7 @@ async def test_candle_repair_nontransient_database_error_keeps_existing_retry_an
     pub, key = _publisher_with_due_candle_repair()
     pending = pub._pending_candle_repairs[key]
     exc = DBAPIError("SELECT", {}, _FakeTradePgError("57014"))
-    pub._derive_repaired_synthesized_candle = AsyncMock(side_effect=exc)
+    pub._derive_repair_with_sources = _sourced(AsyncMock(side_effect=exc))
     error = Mock()
     warning = Mock()
     monkeypatch.setattr(base_module.logger, "error", error)
@@ -12436,8 +12609,8 @@ async def test_committed_candle_repair_resets_lock_backoff(monkeypatch: pytest.M
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
     locked = DBAPIError("SELECT", {}, _FakeTradePgError("55P03"))
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        side_effect=[locked, locked, _candle_update(begin=key.window_begin), locked]
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(side_effect=[locked, locked, _candle_update(begin=key.window_begin), locked])
     )
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
 
@@ -12477,11 +12650,11 @@ async def test_historical_candle_repair_defers_a_rolled_back_commit(
     )
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(base_module, "monotonic", clock)
-    pub._derive_repaired_synthesized_candle = AsyncMock(
-        return_value=_candle_update(begin=key.window_begin)
+    pub._derive_repair_with_sources = _sourced(
+        AsyncMock(return_value=_candle_update(begin=key.window_begin))
     )
     pub._ensure_instrument = AsyncMock(return_value="instrument-id")
-    persist = AsyncMock(side_effect=[DBAPIError("INSERT", {}, _FakeTradePgError("40P01")), None])
+    persist = AsyncMock(side_effect=[DBAPIError("INSERT", {}, _FakeTradePgError("40P01")), True])
     pub._persist_historical_candle_rows = persist
     publish = AsyncMock()
     pub._publish_synthesized_candle = publish
@@ -13546,7 +13719,7 @@ class TestAcquisitionAuthorship:
         """
         pub = _consumer_driven()
         window = replace(_candle_update(begin=_MARK_THROUGH), interval=300)
-        pub._derive_repaired_synthesized_candle = AsyncMock(return_value=window)
+        pub._derive_repair_with_sources = _sourced(AsyncMock(return_value=window))
         published: list[CandleUpdate] = []
 
         async def _record(candle: CandleUpdate, *_args: object) -> int:
@@ -13587,20 +13760,29 @@ class TestAcquisitionAuthorship:
         pub = _consumer_driven()
         persisted: list[list[CandleUpsertRow]] = []
 
-        async def _persist(rows: list[CandleUpsertRow]) -> None:
+        async def _persist(
+            rows: list[CandleUpsertRow], *, sources: frozenset[RepairSourceVersion] | None = None
+        ) -> bool:
             """Record the committed rows.
 
             Args:
                 rows: Rows committed by the historical path.
+                sources: Source versions the commit rechecks.
+
+            Returns:
+                That the sources were unchanged.
             """
             persisted.append(rows)
+            return True
 
         pub._persist_historical_candle_rows = _persist
         window = replace(
             _candle_update(begin=_MARK_THROUGH), interval=300, acquired_at=_MARK_PRODUCED
         )
 
-        assert await pub._commit_historical_candle_repair(window, ExchangeEnum.KRAKEN, "5m")
+        assert await pub._commit_historical_candle_repair(
+            window, ExchangeEnum.KRAKEN, "5m", frozenset()
+        )
 
         assert persisted[0][0]["timestamp"] == _MARK_PRODUCED
 

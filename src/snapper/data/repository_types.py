@@ -297,6 +297,24 @@ class CandlePredecessor(TypedDict):
     timestamp: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class RepairSourceVersion:
+    """One current 1m version a synthesized repair derived from, as its reader saw it.
+
+    A guarded repair commit compares the set of these with the current 1m
+    versions it reads under the writer fence. Any added, removed or revised
+    minute, including a revision that kept the public ID and the author time,
+    makes the sets differ.
+    """
+
+    open_at: datetime
+    public_id: str
+    timestamp: datetime
+    source: str
+    complete: bool
+    payload: tuple[float | int | None, ...]
+
+
 class SynthesizedRebuildExpectation(TypedDict):
     """The voted output predecessor and fingerprint of its current minute inputs."""
 
@@ -2418,6 +2436,28 @@ class InstrumentSourceResolution(TypedDict):
     valuation_public_id: str
     is_paper: bool
     mapped: bool
+
+
+class InstrumentTickRouteRow(TypedDict):
+    """Authoritative active instrument and feed-source binding at a snapshot time.
+
+    Attributes:
+        instrument_public_id: Active instrument UUID queried.
+        exchange: Execution venue stored on the active ``Instrument`` row.
+        source_exchange: Authoritative market-data feed venue for a paper
+            instrument, or ``None`` for non-paper or unmapped paper rows.
+        native_symbol: Active canonical symbol joined from ``Symbol``.
+        source_instrument_public_id: Active source twin instrument UUID for a
+            mapped paper instrument (or ``instrument_public_id`` itself for a
+            non-paper venue); ``None`` when a paper instrument lacks an active
+            source twin at the requested snapshot time.
+    """
+
+    instrument_public_id: str
+    exchange: str
+    source_exchange: str | None
+    native_symbol: str
+    source_instrument_public_id: str | None
 
 
 class UserRecentSubmitRow(TypedDict):

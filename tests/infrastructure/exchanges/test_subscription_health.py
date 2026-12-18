@@ -1194,6 +1194,22 @@ class TestDarkRecovery:
         assert "BTC/EUR" not in _due_symbols(tracker, 3789.0)
         assert "BTC/EUR" in _due_symbols(tracker, 3790.0)
 
+    def test_a_stream_awaiting_its_replay_is_left_to_the_replay_until_the_long_threshold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Early recovery does not claim a stream whose reconnect replay is still on its way.
+
+        Given: A dense listed stream last seen at t=3540 whose connection broke,
+            so it awaits its replay,
+        When: Recovery is queried at one stale threshold of silence and at the long one,
+        Then: It is not claimed early, and the long threshold still recovers it
+            if the replay never arrives.
+        """
+        tracker = self._fast_tracker(monkeypatch)
+        assert tracker.await_replay("trade", ["BTC/EUR"]) == 1
+        assert "BTC/EUR" not in _due_symbols(tracker, 3640.0)
+        assert "BTC/EUR" in _due_symbols(tracker, 3840.0)
+
     def test_clearing_fast_symbols_restores_the_long_threshold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1992,3 +2008,131 @@ class TestNeverDataQuarantine:
         """
         tracker = SubscriptionHealthTracker(never_data_quarantine_after=10)
         assert tracker.never_data_quarantine_after == 10
+
+
+class TestAwaitReplay:
+    """A broken connection's trade streams stop counting as live until replayed."""
+
+    @staticmethod
+    def _tracker() -> SubscriptionHealthTracker:
+        """Build a tracker with BTC/EUR, ETH/EUR and SOL/EUR confirmed and NEW/EUR pending."""
+        tracker = SubscriptionHealthTracker()
+        for symbol in ("BTC/EUR", "ETH/EUR", "SOL/EUR"):
+            tracker.mark_confirmed("trade", symbol)
+        tracker.mark_pending("trade", "NEW/EUR")
+        return tracker
+
+    def test_only_the_named_confirmed_entries_await_their_replay(self) -> None:
+        """The broken connection's confirmed streams are flagged; other connections' are not.
+
+        Given: BTC/EUR on a healthy connection, ETH/EUR and SOL/EUR on a broken
+            one, and NEW/EUR still pending there,
+        When: The broken connection's symbols await their replay,
+        Then: Exactly ETH/EUR and SOL/EUR are flagged and keep their status.
+        """
+        tracker = self._tracker()
+        count = tracker.await_replay("trade", ["ETH/EUR", "SOL/EUR", "NEW/EUR", "GONE/EUR"])
+        snapshot = tracker.snapshot()
+        assert count == 2
+        flagged = {key[1] for key, entry in snapshot.items() if entry.awaiting_replay}
+        assert flagged == {"ETH/EUR", "SOL/EUR"}
+        assert snapshot[("trade", "ETH/EUR")].status == "confirmed"
+
+    def test_awaiting_entries_start_no_ack_timer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Awaiting a replay never sends an entry through the fast retry path.
+
+        Given: Confirmed entries that await their replay,
+        When: Overdue pending entries are listed well past the ACK timeout,
+        Then: Only the entry that really was pending is overdue.
+        """
+        _set_clock(monkeypatch, 0.0)
+        tracker = self._tracker()
+        tracker.await_replay("trade", ["ETH/EUR", "SOL/EUR"])
+        overdue = tracker.list_overdue_pending(now=1000.0)
+        assert [entry.symbol for entry in overdue] == ["NEW/EUR"]
+
+    def test_an_ack_or_a_data_frame_ends_the_wait(self) -> None:
+        """The new connection's ACK or first frame makes the stream live again.
+
+        Given: ETH/EUR and SOL/EUR awaiting their replay,
+        When: ETH/EUR is ACKed and SOL/EUR delivers a trade,
+        Then: Neither awaits its replay any more.
+        """
+        tracker = self._tracker()
+        tracker.await_replay("trade", ["ETH/EUR", "SOL/EUR"])
+        tracker.mark_confirmed("trade", "ETH/EUR")
+        tracker.mark_data_seen("trade", "SOL/EUR")
+        snapshot = tracker.snapshot()
+        assert not snapshot[("trade", "ETH/EUR")].awaiting_replay
+        assert not snapshot[("trade", "SOL/EUR")].awaiting_replay
+
+
+class TestLiveSince:
+    """Each stream records where its current unbroken stretch of evidence begins."""
+
+    @staticmethod
+    def _wall(monkeypatch: pytest.MonkeyPatch, moment: float) -> None:
+        """Pin the tracker's wall clock.
+
+        Args:
+            monkeypatch: Pytest monkeypatch fixture.
+            moment: Wall-clock UNIX time to return.
+        """
+        monkeypatch.setattr(
+            "snapper.infrastructure.exchanges._subscription_health.time.time", lambda: moment
+        )
+
+    def test_a_repeated_ack_keeps_the_start_and_a_break_clears_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stream's live start moves only when its stretch is broken and resumes.
+
+        Given: An ETH/EUR trade stream ACKed at t=1000 and ACKed again at t=1100,
+        When: Its connection breaks, and later its replay delivers a frame at t=1300,
+        Then: Its start reads 1000, then nothing, then 1300.
+        """
+        tracker = SubscriptionHealthTracker()
+        self._wall(monkeypatch, 1000.0)
+        tracker.mark_confirmed("trade", "ETH/EUR")
+        self._wall(monkeypatch, 1100.0)
+        tracker.mark_confirmed("trade", "ETH/EUR")
+        starts = [tracker.live_since("trade", "ETH/EUR")]
+        tracker.await_replay("trade", ["ETH/EUR"])
+        starts.append(tracker.live_since("trade", "ETH/EUR"))
+        self._wall(monkeypatch, 1300.0)
+        tracker.mark_data_seen("trade", "ETH/EUR")
+        starts.append(tracker.live_since("trade", "ETH/EUR"))
+        assert starts == [1000.0, None, 1300.0]
+
+    def test_a_dark_claim_ends_the_stretch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stream claimed for dark recovery is no longer live.
+
+        Given: A trade stream that streamed and then went dark past the long threshold,
+        When: Dark recovery claims it,
+        Then: It has no live start until it is confirmed again.
+        """
+        tracker = SubscriptionHealthTracker(
+            data_stale_threshold_s=10.0,
+            dark_recovery_threshold_multiplier=2.0,
+            dark_recovery_channels=frozenset({"trade"}),
+        )
+        _set_clock(monkeypatch, 0.0)
+        tracker.mark_confirmed("trade", "ETH/EUR")
+        tracker.mark_data_seen("trade", "ETH/EUR")
+        _set_clock(monkeypatch, 100.0)
+        entry = next(e for e in tracker.list_due_dark_recovery(now=100.0))
+        assert tracker.mark_dark_recovery("trade", "ETH/EUR", expected=entry)
+        assert tracker.live_since("trade", "ETH/EUR") is None
+
+    def test_unknown_and_first_data_streams(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An unknown stream has no start; one first seen through data starts then.
+
+        Given: No entry for BTC/EUR and a first frame for SOL/EUR at t=500,
+        When: Their starts are read,
+        Then: BTC/EUR has none and SOL/EUR starts at 500.
+        """
+        tracker = SubscriptionHealthTracker()
+        self._wall(monkeypatch, 500.0)
+        tracker.mark_data_seen("trade", "SOL/EUR")
+        assert tracker.live_since("trade", "BTC/EUR") is None
+        assert tracker.live_since("trade", "SOL/EUR") == 500.0

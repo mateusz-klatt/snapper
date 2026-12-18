@@ -104,6 +104,9 @@ _DEFAULT_POLYGON_CACHE_ROOT = "data/polygon/cache"
 _MARKET_TOPIC_PREFIX = "market."
 """Prefix for market data topics consumed by strategies."""
 
+_FEED_HEARTBEAT_PREFIX = "system.heartbeats.feed."
+"""Prefix for feed heartbeats that require exact subscription validation."""
+
 
 def _native_to_polygon_crypto_ticker(native_symbol: str) -> str | None:
     """Derive the Polygon REST crypto ticker for a native ``BASE-QUOTE`` symbol.
@@ -593,6 +596,7 @@ class BaseStrategy(ABC):
 
     async def start(self) -> None:
         """Start the strategy and begin processing market data."""
+        self._health_monitor.reset_observations()
         self._running = True
         if not self.zmq_context:
             self.zmq_context = zmq.asyncio.Context()
@@ -689,24 +693,11 @@ class BaseStrategy(ABC):
     def _subscribe_feed_heartbeats(self) -> None:
         """Subscribe to heartbeat topics for exchanges in input market topics."""
         assert self.subscriber is not None
-        subscribed_heartbeats: set[str] = set()
-        for topic in self.inputs:
-            if not topic.startswith(_MARKET_TOPIC_PREFIX):
-                continue
-            parsed = parse_market_topic(topic)
-            if parsed is None:
-                continue
-            if parsed.exchange == ExchangeEnum.PAPER and parsed.source_exchange:
-                heartbeat_topic = f"system.heartbeats.feed.paper.{parsed.source_exchange}"
-            else:
-                heartbeat_topic = f"system.heartbeats.feed.{parsed.exchange}"
-            if heartbeat_topic in subscribed_heartbeats:
-                continue
+        for heartbeat_topic in self._health_monitor.feed_heartbeat_topics:
             logger.info(
                 f"Strategy {self.name}: Subscribing to {heartbeat_topic} for feed health monitoring"
             )
             self.subscriber.subscribe(heartbeat_topic)
-            subscribed_heartbeats.add(heartbeat_topic)
 
     def _open_subscriber_socket(self) -> None:
         """Create, tune, connect, and subscribe the ZMQ SUB socket."""
@@ -769,13 +760,19 @@ class BaseStrategy(ABC):
         await asyncio.sleep(0)
 
     def _handle_system_heartbeat(self, topic_str: str, payload_str: str) -> None:
-        """Handle feed heartbeat system message.
+        """Credit subscriber activity and continuity after accepting a feed heartbeat.
 
         Args:
             topic_str: The ZMQ topic string.
             payload_str: The JSON payload string.
         """
-        self._system_router.handle_system_heartbeat(topic_str, payload_str)
+        heartbeat = self._system_router.handle_system_heartbeat(topic_str, payload_str)
+        if heartbeat is None:
+            return
+        self.last_data_timestamp = time.time()
+        self._gap_detector.check(
+            topic_str, heartbeat.session_id, heartbeat.sequence_id, wallet_public_id=""
+        )
 
     def _handle_symbol_aliases_update(self) -> None:
         """Handle symbol_aliases system message by refreshing cache."""
@@ -809,7 +806,7 @@ class BaseStrategy(ABC):
         elif topic_str == "system.settings":
             envelope = SettingChangedData.from_json(payload_str)
             self._handle_settings_update(envelope)
-        elif topic_str.startswith("system.heartbeats.feed."):
+        elif topic_str.startswith(_FEED_HEARTBEAT_PREFIX):
             self._handle_system_heartbeat(topic_str, payload_str)
         elif topic_str == "system.replay.start":
             await self._handle_replay_start(payload_str)
@@ -817,7 +814,7 @@ class BaseStrategy(ABC):
             self._handle_replay_end(payload_str)
 
     def _check_gap_parsed(self, topic: str, payload_str: str) -> None:
-        """Run gap detection using typed message parsing.
+        """Check continuity and observe candle receipts using typed message parsing.
 
         Parses the payload via parse_message to get session_id and sequence_id.
         Silently skips messages that fail parsing (e.g. unknown types).
@@ -831,6 +828,8 @@ class BaseStrategy(ABC):
             self._gap_detector.check(
                 topic, msg.session_id, msg.sequence_id, wallet_public_id=wallet_public_id
             )
+            if isinstance(msg, CandleData):
+                self._health_monitor.record_closed_candle(topic, msg)
         except MessageParseError:
             pass
 
@@ -873,7 +872,8 @@ class BaseStrategy(ABC):
                     continue
                 topic_str, payload = frame
                 payload_str = payload.decode()
-                self.last_data_timestamp = time.time()
+                if not topic_str.startswith(_FEED_HEARTBEAT_PREFIX):
+                    self.last_data_timestamp = time.time()
                 await self._handle_bus_frame(topic_str, payload_str)
         except asyncio.CancelledError:
             logger.info(f"Strategy {self.name}: Listen loop cancelled")
@@ -902,6 +902,9 @@ class BaseStrategy(ABC):
         restores the pre-frame value so a replay frame never sticks to
         the long-lived listener task (detached tasks keep their copy).
 
+        Feed heartbeats go through exact topic and component validation before
+        they count as subscriber activity or reach the gap detector.
+
         Args:
             topic_str: The decoded frame topic.
             payload_str: The decoded frame payload JSON.
@@ -910,7 +913,8 @@ class BaseStrategy(ABC):
         provenance_token = snapshot_frame_provenance()
         try:
             try:
-                self._check_gap_parsed(topic_str, payload_str)
+                if not topic_str.startswith(_FEED_HEARTBEAT_PREFIX):
+                    self._check_gap_parsed(topic_str, payload_str)
                 if topic_str.startswith("system."):
                     await self._handle_system_message(topic_str, payload_str)
                     return
@@ -1638,6 +1642,10 @@ class BaseStrategy(ABC):
     ) -> None:
         """Emit a trading signal to the output topic.
 
+        A live target other than flat is stored before it is published, because
+        the stored row is the proof that a fill belongs to this strategy. A flat
+        target goes out first, so that a failed or hung write never blocks an exit.
+
         Args:
             signal: The signal to emit.
             outcome: Optional :class:`AiReviewDecisionOutcome` from a
@@ -1665,6 +1673,7 @@ class BaseStrategy(ABC):
 
         Raises:
             ValueError: If signal instrument is not in configured outputs.
+            RuntimeError: If a live target other than flat could not be stored.
         """
         if signal.timestamp is None:
             ts = self._last_data_ts or time.time()
@@ -1709,25 +1718,45 @@ class BaseStrategy(ABC):
             replay_window_end=frame_window_end,
         )
 
+        needs_proof = self.exchange != ExchangeEnum.PAPER and signal.strength > 0
+        signal_id = signal_envelope.public_id
+        if needs_proof and await self._store_signal(signal, signal_envelope) != signal_id:
+            raise RuntimeError(
+                f"Strategy {self.name}: live signal {signal_id} was not stored, "
+                f"so it is not published"
+            )
         if self.msg_publisher is not None:
             await self.msg_publisher.send(topic, signal_envelope)
-        await signal_service.store_signal(
+        if not needs_proof:
+            await self._store_signal(signal, signal_envelope)
+        logger.debug(
+            f"Strategy {self.name}: Signal {signal.side.upper()} {signal.instrument} "
+            f"(strength={signal.strength:.2f}, price={signal.price:.2f}) -> {topic}"
+        )
+
+    async def _store_signal(self, signal: StrategySignal, envelope: SignalData) -> str:
+        """Persist a signal under the identity of its envelope.
+
+        Args:
+            signal: The signal to store.
+            envelope: The envelope that carries its identity and provenance.
+
+        Returns:
+            The stored public ID, or an empty string when the write failed.
+        """
+        return await signal_service.store_signal(
             signal,
             exchange=self.exchange,
             strategy_name=self.name,
             price=signal.price,
-            session_id=signal_envelope.session_id,
-            sequence_id=signal_envelope.sequence_id,
-            public_id=signal_envelope.public_id,
-            timestamp=signal_envelope.timestamp,
+            session_id=envelope.session_id,
+            sequence_id=envelope.sequence_id,
+            public_id=envelope.public_id,
+            timestamp=envelope.timestamp,
             tracker=self._tracker,
             wallet_public_id=self.config.wallet_public_id or None,
             operator_public_id=self.config.operator_public_id or None,
-            paired_group_id=paired_group_id,
-        )
-        logger.debug(
-            f"Strategy {self.name}: Signal {signal.side.upper()} {signal.instrument} "
-            f"(strength={signal.strength:.2f}, price={signal.price:.2f}) -> {topic}"
+            paired_group_id=envelope.paired_group_id,
         )
 
     async def _heartbeat_loop(self) -> None:

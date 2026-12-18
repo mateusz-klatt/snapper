@@ -317,6 +317,19 @@ class TestFetchDbOnly:
         assert [row.open for row in result.rows] == [1.0, 2.0]
 
     @pytest.mark.asyncio
+    async def test_omitted_as_of_passes_none_for_current_head_read(self) -> None:
+        """Given omitted ``as_of``, when ``fetch_db_only`` runs, then ``as_of=None`` reaches the repo."""
+        repo = _stub_repo([])
+        await fetch_db_only(
+            repo=cast(Repository, repo),
+            exchange="kraken",
+            native_symbol="BTC-USD",
+            timeframe="1h",
+            limit=10,
+        )
+        assert repo.get_candles.await_args.kwargs["as_of"] is None
+
+    @pytest.mark.asyncio
     async def test_explicit_as_of_overrides_now(self) -> None:
         """An ``as_of`` argument is passed to the repo verbatim."""
         repo = _stub_repo([])
@@ -377,8 +390,8 @@ class TestFetchDbRange:
         assert kwargs["limit"] == 750
 
     @pytest.mark.asyncio
-    async def test_defaults_as_of_to_now_when_absent(self) -> None:
-        """Without ``as_of`` the repo still receives a concrete timestamp."""
+    async def test_omitted_as_of_passes_none_for_current_head_read(self) -> None:
+        """Given omitted ``as_of``, when ``fetch_db_range`` runs, then ``as_of=None`` reaches the repo."""
         repo = _stub_repo([])
         await fetch_db_range(
             repo=cast(Repository, repo),
@@ -389,7 +402,7 @@ class TestFetchDbRange:
             end=datetime(2023, 6, 1, tzinfo=UTC),
             limit=500,
         )
-        assert repo.get_candles.await_args.kwargs["as_of"] is not None
+        assert repo.get_candles.await_args.kwargs["as_of"] is None
 
     @pytest.mark.asyncio
     async def test_explicit_as_of_passed_through(self) -> None:
@@ -654,6 +667,7 @@ class TestFetchCandlesBackfill:
         assert result.sample_count == 5
         assert [row.open for row in result.rows] == [0.0, 10.0, 20.0, 30.0, 40.0]
         assert result.source == "cache"
+        assert repo.get_candles.await_args.kwargs["as_of"] is None
 
     @pytest.mark.asyncio
     async def test_backfill_dedups_overlapping_db_rows(self) -> None:

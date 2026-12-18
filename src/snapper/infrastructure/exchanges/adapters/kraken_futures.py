@@ -254,7 +254,10 @@ _STATUS_MAP: dict[str, ExchangeOrderStatusEnum] = {
     "canceled": ExchangeOrderStatusEnum.CANCELED,
     "untouched": ExchangeOrderStatusEnum.OPEN,
     "ENTERED_BOOK": ExchangeOrderStatusEnum.OPEN,
+    "PARTIALLY_FILLED": ExchangeOrderStatusEnum.OPEN,
     "FULLY_EXECUTED": ExchangeOrderStatusEnum.CLOSED,
+    "CANCELLED": ExchangeOrderStatusEnum.CANCELED,
+    "CANCELED": ExchangeOrderStatusEnum.CANCELED,
 }
 _ORDER_TYPE_MAP: dict[str, ExchangeOrderTypeEnum] = {
     "lmt": ExchangeOrderTypeEnum.LIMIT,

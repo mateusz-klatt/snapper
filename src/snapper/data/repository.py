@@ -69,6 +69,7 @@ import json
 import math
 import os
 import sqlite3
+import time
 import weakref
 from abc import ABC
 from abc import abstractmethod
@@ -76,6 +77,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Collection
+from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -260,6 +262,9 @@ from snapper.data.android_devices import RegistrationWrite
 from snapper.data.android_devices import android_device_info
 from snapper.data.android_devices import registration_revision
 from snapper.data.archive_symbols import resolve_archive_symbols
+from snapper.data.candle_fence_timing import FenceHold
+from snapper.data.candle_fence_timing import record_fence_granted
+from snapper.data.candle_fence_timing import report_fence_request_failed
 from snapper.data.candle_void_types import CandleRestoreCounts
 from snapper.data.candle_void_types import CandleVersionKey
 from snapper.data.candle_void_types import CandleVersionReading
@@ -482,6 +487,7 @@ from snapper.data.repository_types import InstrumentSpecObservationSpanRow
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import InstrumentSymbolRefRow
 from snapper.data.repository_types import InstrumentSymbolRow
+from snapper.data.repository_types import InstrumentTickRouteRow
 from snapper.data.repository_types import InstrumentUnderlyingRow
 from snapper.data.repository_types import InstrumentValuationMetadataRow
 from snapper.data.repository_types import MarketDataCoverageRow
@@ -544,6 +550,7 @@ from snapper.data.repository_types import PositionCycleScopeRow
 from snapper.data.repository_types import PositionDisplayFactRow
 from snapper.data.repository_types import PositionProjectionUpsertRow
 from snapper.data.repository_types import PositionRow
+from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ScopeGrantRow
 from snapper.data.repository_types import SettingRow
 from snapper.data.repository_types import ShadowCandleUpsertRow
@@ -1770,6 +1777,35 @@ def synthesis_inputs_sha256(versions: Sequence[CandleVersionRow]) -> str:
             document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def repair_source_versions(
+    rows: Iterable[Mapping[str, object]],
+) -> frozenset[RepairSourceVersion]:
+    """Return the identity and payload of each 1m version a repair reads or rechecks.
+
+    Accepts both reader rows and stored versions, which share these fields.
+
+    Args:
+        rows: Current 1m versions of one window.
+
+    Returns:
+        One comparable entry per version.
+    """
+    return frozenset(
+        RepairSourceVersion(
+            open_at=cast(datetime, row["open_at"]),
+            public_id=str(row["public_id"]),
+            timestamp=cast(datetime, row["timestamp"]),
+            source=str(row["source"]),
+            complete=bool(row["complete"]),
+            payload=tuple(
+                cast(float | int | None, row[name])
+                for name in ("open", "high", "low", "close", "volume", "vwap", "trades")
+            ),
+        )
+        for row in rows
+    )
 
 
 def synthesized_observation_loss(current: CandleVersionRow, row: CandleUpsertRow) -> str | None:
@@ -4724,6 +4760,20 @@ type _UsdFxCandleProjection = tuple[
 ]
 
 
+def _active_known_to_literal() -> ColumnElement[datetime]:
+    """Build an inlined ``KNOWN_TO_MAX`` SQL literal for partial-index probes.
+
+    Using ``literal_execute=True`` emits the active sentinel directly into SQL
+    text rather than as a bound parameter so PostgreSQL generic prepared plans
+    and SQLite query plans can prove predicate equivalence with partial
+    active-row unique indexes (such as ``uq_candle_itf_open``).
+
+    Returns:
+        SQLAlchemy literal column element representing ``KNOWN_TO_MAX``.
+    """
+    return literal(KNOWN_TO_MAX, type_=TZDateTime(), literal_execute=True)
+
+
 def _latest_active_1m_candle_query(
     instrument_public_id: str | ColumnElement[str],
 ) -> Select[str, str, float, datetime, datetime]:
@@ -5229,6 +5279,29 @@ class Repository(ABC):
         """
         ...
 
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Default implementation returns ``None`` so test doubles that do not
+        override this method fail closed. Concrete SQL repositories resolve the
+        active ``Instrument`` + ``Symbol`` rows (and active source twin for
+        paper instruments) atomically at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        del instrument_public_id, as_of
+        return None
+
     @abstractmethod
     async def get_fill_venue_events_for_order_identity(
         self,
@@ -5692,6 +5765,17 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Commit one repaired bar only if its 1m sources are unchanged under the writer fence.
+
+        Returns False, writing nothing, when a source minute was added, removed
+        or revised after the repair read it.
+        """
+        ...
+
+    @abstractmethod
     async def upsert_candles(
         self, rows: list[CandleUpsertRow], session: AsyncSession | None = None
     ) -> int:
@@ -5873,7 +5957,7 @@ class Repository(ABC):
         start: datetime | None,
         end: datetime | None,
         exchange: AllExchange,
-        as_of: datetime,
+        as_of: datetime | None,
         limit: int | None = None,
         order: str = "asc",
         complete: bool | None = None,
@@ -5884,10 +5968,32 @@ class Repository(ABC):
         - Range: start and end both provided.
         - Latest-as-of: start and end are None, limit provided.
 
+        When ``as_of`` is ``None``, reads active current-head rows via the
+        ``known_to == KNOWN_TO_MAX`` partial index (``uq_candle_itf_open``)
+        without a client-clock ``timestamp <= as_of`` ceiling, so concurrent
+        revisions cannot silently drop bars. When ``as_of`` is provided,
+        executes a pinned SCD2 point-in-time read
+        (``timestamp <= as_of`` and ``known_to > as_of``).
+
         ``complete=True`` restricts rows to final bars (excludes
         provisional intermediate persists), so latest-N reads return
         an exact count of complete bars; ``None`` applies no
         completeness predicate (legacy behavior).
+
+        Args:
+            instrument: Native symbol string (e.g. ``"BTC-USD"``).
+            timeframe: Candle timeframe (e.g. ``"1m"``, ``"1h"``).
+            start: Inclusive market-time start bound, or ``None`` for latest-N.
+            end: Inclusive market-time end bound, or ``None`` for latest-N.
+            exchange: Exchange identifier.
+            as_of: Optional SCD2 point-in-time horizon. Pass ``None`` for
+                unpinned live current-head reads.
+            limit: Maximum number of rows to return, or ``None`` for unbounded.
+            order: Sort direction on ``open_at`` (``"asc"`` or ``"desc"``).
+            complete: Optional completeness filter (``True``/``False``/``None``).
+
+        Returns:
+            List of matching candle rows ordered by ``open_at``.
         """
         ...
 
@@ -13266,6 +13372,76 @@ class SQLAlchemyRepository(Repository):
                 "mapped": True,
             }
 
+    async def get_instrument_tick_route(
+        self,
+        instrument_public_id: str,
+        as_of: datetime,
+    ) -> InstrumentTickRouteRow | None:
+        """Resolve an instrument's active feed-source identity at ``as_of``.
+
+        Joins the active ``Instrument`` and ``Symbol`` rows at ``as_of`` in one
+        session. For paper instruments carrying ``source_exchange``, also
+        verifies that an active source twin ``Instrument`` row exists for the
+        same ``symbol_public_id`` on ``source_exchange`` at ``as_of``.
+
+        Args:
+            instrument_public_id: Target instrument UUID.
+            as_of: Temporal snapshot time for active-row resolution.
+
+        Returns:
+            An :class:`InstrumentTickRouteRow` when active at ``as_of``,
+            otherwise ``None``.
+        """
+        async with self.session() as s:
+            i_ts, i_kt = where_active(Instrument, as_of)
+            s_ts, s_kt = where_active(Symbol, as_of)
+            row = (
+                await s.execute(
+                    select(
+                        Instrument.symbol_public_id,
+                        Instrument.exchange,
+                        Instrument.source_exchange,
+                        Symbol.native_symbol,
+                    )
+                    .select_from(Instrument)
+                    .join(Symbol, Instrument.symbol_public_id == Symbol.public_id)
+                    .where(
+                        Instrument.public_id == instrument_public_id,
+                        i_ts,
+                        i_kt,
+                        s_ts,
+                        s_kt,
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            symbol_public_id, exchange, source_exchange, native_symbol = row
+            source_instrument_public_id: str | None
+            if exchange == ExchangeEnum.PAPER.value:
+                if source_exchange:
+                    source_instrument_public_id = (
+                        await s.execute(
+                            select(Instrument.public_id).where(
+                                Instrument.symbol_public_id == symbol_public_id,
+                                Instrument.exchange == source_exchange,
+                                i_ts,
+                                i_kt,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                else:
+                    source_instrument_public_id = None
+            else:
+                source_instrument_public_id = instrument_public_id
+            return {
+                "instrument_public_id": instrument_public_id,
+                "exchange": exchange,
+                "source_exchange": source_exchange,
+                "native_symbol": native_symbol,
+                "source_instrument_public_id": source_instrument_public_id,
+            }
+
     async def get_fill_venue_events_for_order_identity(
         self,
         client_order_id: str,
@@ -14596,13 +14772,17 @@ class SQLAlchemyRepository(Repository):
             return []
         normalized = self._validate_missing_candle_batch(rows)
         if session is not None:
-            return await self._insert_missing_candles_in_session(session, normalized)
+            return await self._insert_missing_candles_in_session(
+                session, normalized, path="insert_missing_candles"
+            )
         async with self.session() as preflight:
             normalized = await self._filter_missing_candle_rows(preflight, normalized)
         if not normalized:
             return []
         async with self.session() as owned:
-            inserted = await self._insert_missing_candles_in_session(owned, normalized)
+            inserted = await self._insert_missing_candles_in_session(
+                owned, normalized, path="insert_missing_candles"
+            )
             await owned.commit()
             return inserted
 
@@ -14644,7 +14824,9 @@ class SQLAlchemyRepository(Repository):
         if dry_run or not targets:
             return [row for row, _ in targets]
         async with self.session() as owned:
-            await self._begin_candle_reconciliation_write(owned, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                owned, sqlite_write_lock=True, path="correct_false_zero_candles"
+            )
             targets = self._retain_expected_predecessors(
                 await self._false_zero_targets(owned, [row for row, _ in targets]),
                 expected_predecessors,
@@ -14865,7 +15047,7 @@ class SQLAlchemyRepository(Repository):
                 existing = set(result.all())
                 return [row for row in normalized if self._candle_natural_key(row) not in existing]
             inserted = await self._insert_missing_candles_in_session(
-                session, normalized, lock_mode="ROW EXCLUSIVE"
+                session, normalized, path="repair_missing_candles", lock_mode="ROW EXCLUSIVE"
             )
             await session.commit()
             return inserted
@@ -15016,6 +15198,7 @@ class SQLAlchemyRepository(Repository):
         session: AsyncSession,
         rows: list[CandleUpsertRow],
         *,
+        path: str,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> list[CandleUpsertRow]:
         """Prepare the pruned set-based INSERT before fencing, then execute it under the lock.
@@ -15029,7 +15212,7 @@ class SQLAlchemyRepository(Repository):
         """
         statement = self._missing_candle_batch_insert_statement(rows)
         await self._begin_candle_reconciliation_write(
-            session, sqlite_write_lock=False, lock_mode=lock_mode
+            session, sqlite_write_lock=False, path=path, lock_mode=lock_mode
         )
         if self.dialect_name == "sqlite":
             await self._prepare_live_candle_write(session, [])
@@ -15080,23 +15263,53 @@ class SQLAlchemyRepository(Repository):
             .returning(Candle.instrument_public_id, Candle.timeframe, Candle.open_at)
         )
 
+    @staticmethod
+    async def _take_candle_fence(
+        session: AsyncSession, statement: str, mode: str, path: str
+    ) -> None:
+        """Take the candle fence and record its wait, also when the request fails.
+
+        Args:
+            session: Session whose transaction takes the fence.
+            statement: The locking statement.
+            mode: Lock mode it takes.
+            path: Name of the repository method that asked for the fence.
+        """
+        requested_at = time.monotonic()
+        try:
+            await session.execute(text(statement))
+        except BaseException:
+            report_fence_request_failed(path, "candles", mode, requested_at)
+            raise
+        record_fence_granted(
+            session.info,
+            FenceHold(path, "candles", mode, requested_at, time.monotonic()),
+        )
+
     async def _begin_candle_reconciliation_write(
         self,
         session: AsyncSession,
         *,
         sqlite_write_lock: bool,
+        path: str,
         lock_mode: Literal["ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE"] = "SHARE ROW EXCLUSIVE",
     ) -> None:
-        """Fence all concurrent candle writers after configuring local lock and planner bounds."""
+        """Fence all concurrent candle writers after configuring local lock and planner bounds.
+
+        The fence's wait and hold are measured under ``path``, the name of
+        the operation taking it, see :mod:`snapper.data.candle_fence_timing`.
+        """
         if self.dialect_name == "postgresql":
             isolation = (await session.execute(text("SHOW transaction_isolation"))).scalar_one()
             if isolation != "read committed":
                 raise ValueError("missing candle insertion requires PostgreSQL READ COMMITTED")
             await session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            await session.execute(text(f"LOCK TABLE public.candles IN {lock_mode} MODE"))
+            await self._take_candle_fence(
+                session, f"LOCK TABLE public.candles IN {lock_mode} MODE", lock_mode, path
+            )
         elif self.dialect_name == "sqlite":
             if sqlite_write_lock:
-                await session.execute(text("BEGIN IMMEDIATE"))
+                await self._take_candle_fence(session, "BEGIN IMMEDIATE", "IMMEDIATE", path)
         else:
             raise NotImplementedError(
                 "missing candle insertion supports only SQLite and PostgreSQL"
@@ -15148,7 +15361,9 @@ class SQLAlchemyRepository(Repository):
         if dry_run or not eligible:
             return SynthesizedRebuildResult(outcomes)
         async with self.session() as owned:
-            await self._begin_candle_reconciliation_write(owned, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                owned, sqlite_write_lock=True, path="rebuild_synthesized_candles"
+            )
             locked, current = await self._synthesized_rebuild_targets(owned, eligible, expected)
             committed = await self._write_synthesized_rebuild_targets(
                 owned, eligible, locked, current
@@ -15333,12 +15548,48 @@ class SQLAlchemyRepository(Repository):
             rows, "synthesized", allow_unknown_statistics=True
         )
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="upsert_historical_synthesized_candles"
+            )
             changed = 0
             for row in normalized:
                 changed += await self._upsert_historical_synthesized_row(session, row)
             await session.commit()
             return changed
+
+    async def commit_repaired_synthesized_candle(
+        self, row: CandleUpsertRow, sources: frozenset[RepairSourceVersion]
+    ) -> bool:
+        """Commit one repaired bar only if its source minutes are still the ones it was built from.
+
+        The current 1m versions of the window are read again under the same
+        writer fence as the write. If a minute was added, removed or revised
+        after the repair read them, nothing is written, so an older derivation
+        can never replace a bar rebuilt from the newer grid.
+
+        Args:
+            row: One complete synthesized higher-timeframe candidate.
+            sources: The 1m versions the candidate was derived from.
+
+        Returns:
+            False when the sources changed and nothing was written; True after
+            an acknowledged commit, including a guarded no-op.
+        """
+        (normalized,) = self._normalize_reconciled_candle_rows(
+            [row], "synthesized", allow_unknown_statistics=True
+        )
+        key = self._candle_natural_key(normalized)
+        async with self.session() as session:
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="commit_repaired_synthesized_candle"
+            )
+            inputs = await self._synthesized_rebuild_inputs(session, [key])
+            if repair_source_versions(inputs[key]) != sources:
+                await session.rollback()
+                return False
+            await self._upsert_historical_synthesized_row(session, normalized)
+            await session.commit()
+            return True
 
     @staticmethod
     async def _upsert_historical_synthesized_row(
@@ -15470,7 +15721,10 @@ class SQLAlchemyRepository(Repository):
         """
         if self.dialect_name == "postgresql":
             await self._begin_candle_reconciliation_write(
-                session, sqlite_write_lock=False, lock_mode="ROW EXCLUSIVE"
+                session,
+                sqlite_write_lock=False,
+                path="live_candle_write",
+                lock_mode="ROW EXCLUSIVE",
             )
         elif self.dialect_name == "sqlite":
             await session.execute(
@@ -16304,7 +16558,7 @@ class SQLAlchemyRepository(Repository):
         session: AsyncSession,
         native_symbol: str,
         exchange: str,
-        as_of: datetime,
+        as_of: datetime | None,
     ) -> Instrument | None:
         """Resolve active Instrument from native symbol and exchange.
 
@@ -16320,23 +16574,31 @@ class SQLAlchemyRepository(Repository):
             session: Active database session.
             native_symbol: Canonical symbol string (e.g. 'BTC-USD').
             exchange: Exchange name.
-            as_of: Point-in-time for temporal query.
+            as_of: Point-in-time for temporal query, or ``None`` for
+                clock-free current-head resolution via the active partial
+                unique indexes.
 
         Returns:
             Active Instrument or None if symbol/instrument not found.
         """
-        s_ts, s_kt = where_active(Symbol, as_of)
-        i_ts, i_kt = where_active(Instrument, as_of)
+        symbol_predicates: tuple[ColumnElement[bool], ...] = (
+            (Symbol.known_to == _active_known_to_literal(),)
+            if as_of is None
+            else where_active(Symbol, as_of)
+        )
+        instrument_predicates: tuple[ColumnElement[bool], ...] = (
+            (Instrument.known_to == _active_known_to_literal(),)
+            if as_of is None
+            else where_active(Instrument, as_of)
+        )
         q_inst = await session.execute(
             select(Instrument)
             .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
             .where(
                 Symbol.native_symbol == native_symbol,
-                s_ts,
-                s_kt,
+                *symbol_predicates,
                 Instrument.exchange == exchange,
-                i_ts,
-                i_kt,
+                *instrument_predicates,
             )
         )
         return q_inst.scalars().first()
@@ -16348,7 +16610,7 @@ class SQLAlchemyRepository(Repository):
         start: datetime | None,
         end: datetime | None,
         exchange: AllExchange,
-        as_of: datetime,
+        as_of: datetime | None,
         limit: int | None = None,
         order: str = "asc",
         complete: bool | None = None,
@@ -16359,15 +16621,43 @@ class SQLAlchemyRepository(Repository):
         - Range mode: start and end both provided.
         - Latest-as-of mode: start/end are None, limit provided.
 
+        When ``as_of`` is ``None``, filters solely on
+        ``known_to == KNOWN_TO_MAX`` (inlined via ``literal_execute=True``) so
+        PostgreSQL generic plans and SQLite query plans use the partial unique
+        index ``uq_candle_itf_open (instrument_public_id, timeframe, open_at)``
+        without a client-clock ``timestamp <= as_of`` ceiling that could drop
+        bars during concurrent revisions. When ``as_of`` is provided, preserves
+        the pinned SCD2 predicate ``timestamp <= as_of AND known_to > as_of``.
+
         ``complete=True`` adds the final-bar predicate so latest-N
         reads return an exact count of complete bars even when
         intermediate persists left provisional rows; ``None`` keeps
         the legacy unfiltered read.
+
+        Args:
+            instrument: Native symbol string (e.g. ``"BTC-USD"``).
+            timeframe: Candle timeframe (e.g. ``"1m"``, ``"1h"``).
+            start: Inclusive market-time start bound, or ``None`` for latest-N.
+            end: Inclusive market-time end bound, or ``None`` for latest-N.
+            exchange: Exchange identifier.
+            as_of: Optional SCD2 point-in-time horizon. Pass ``None`` for
+                unpinned live current-head reads.
+            limit: Maximum number of rows to return, or ``None`` for unbounded.
+            order: Sort direction on ``open_at`` (``"asc"`` or ``"desc"``).
+            complete: Optional completeness filter (``True``/``False``/``None``).
+
+        Returns:
+            List of matching candle rows ordered by ``open_at``.
         """
         async with self.session() as s:
             inst = await self._resolve_active_instrument(s, instrument, exchange, as_of)
             if inst is None:
                 return []
+            temporal_predicates: tuple[ColumnElement[bool], ...] = (
+                (Candle.known_to == _active_known_to_literal(),)
+                if as_of is None
+                else (Candle.timestamp <= as_of, Candle.known_to > as_of)
+            )
             q = select(
                 Candle.open_at,
                 Candle.timeframe,
@@ -16387,8 +16677,7 @@ class SQLAlchemyRepository(Repository):
             ).where(
                 Candle.instrument_public_id == inst.public_id,
                 Candle.timeframe == timeframe,
-                Candle.timestamp <= as_of,
-                Candle.known_to > as_of,
+                *temporal_predicates,
             )
             if start is not None and end is not None:
                 q = q.where(Candle.open_at >= start, Candle.open_at <= end)
@@ -44937,7 +45226,9 @@ class SQLAlchemyRepository(Repository):
         if len(expected) != len(request.expected):
             raise CandleVoidRefusedError("duplicate_keys")
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="void_candle_versions"
+            )
             current = await self._active_candle_version_keys(session, request.instrument_public_ids)
             if current != expected:
                 raise CandleVoidRefusedError("cohort_changed")
@@ -44976,7 +45267,9 @@ class SQLAlchemyRepository(Repository):
                 before the fence is released.
         """
         async with self.session() as session:
-            await self._begin_candle_reconciliation_write(session, sqlite_write_lock=True)
+            await self._begin_candle_reconciliation_write(
+                session, sqlite_write_lock=True, path="observe_candle_void"
+            )
             readings = dict.fromkeys(keys, CandleVersionReading(known_to=None, active=False))
             for batch in _candle_key_batches(sorted(set(keys))):
                 found = await session.execute(
@@ -46341,11 +46634,23 @@ class DatabaseRepository:
             if isolation != "read committed":
                 raise ValueError("the candle restore requires PostgreSQL READ COMMITTED")
             session.execute(text(_CANDLE_FENCE_LOCK_TIMEOUT_SQL))
-            session.execute(text("LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE"))
+            statement, mode = "LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", (
+                "SHARE ROW EXCLUSIVE"
+            )
         elif dialect == "sqlite":
-            session.execute(text("BEGIN IMMEDIATE"))
+            statement, mode = "BEGIN IMMEDIATE", "IMMEDIATE"
         else:
             raise NotImplementedError("the candle restore supports only SQLite and PostgreSQL")
+        requested_at = time.monotonic()
+        try:
+            session.execute(text(statement))
+        except BaseException:
+            report_fence_request_failed("candle_restore", "candles", mode, requested_at)
+            raise
+        record_fence_granted(
+            session.info,
+            FenceHold("candle_restore", "candles", mode, requested_at, time.monotonic()),
+        )
 
     def dispose(self) -> None:
         """Dispose the engine and release open database resources."""

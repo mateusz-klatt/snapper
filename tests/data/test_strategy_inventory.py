@@ -1,5 +1,6 @@
 """Tests for the durable proof of what a strategy still holds."""
 
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -15,6 +16,7 @@ from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import Instrument
 from snapper.data.models import Order
+from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
@@ -350,3 +352,128 @@ async def test_other_pairs_and_fees_of_the_same_asset_count(tmp_path: Path) -> N
         assert await ledger.owned() == 0
     finally:
         await repo.engine.dispose()
+
+
+class _SignalLedger(_Ledger):
+    """Seed live fills whose commands executed stored strategy signals."""
+
+    def __init__(self, repo: SQLAlchemyRepository) -> None:
+        """Scope ownership to a strategy name instead of a reviewed strategy."""
+        super().__init__(repo)
+        self.scope = replace(self.scope, strategy_public_id=None, strategy_name="trend")
+
+    async def signal_fill(
+        self,
+        instrument_id: str,
+        *,
+        name: str | None = "trend",
+        signal_wallet: str | None = None,
+        signal_instrument: str | None = None,
+        **command: str,
+    ) -> None:
+        """Insert one buy whose command names a signal.
+
+        Args:
+            instrument_id: Instrument of the fill.
+            name: Strategy name on the signal, or None to store no signal.
+            signal_wallet: Wallet on the signal, the scope's own by default.
+            signal_instrument: Instrument on the signal, that of the fill by default.
+            command: Columns of the command that differ from a live BTC-EUR one.
+        """
+        await self.fill(instrument_id)
+        wallet = self.scope.wallet_public_id
+        signal_id, client_order_id = str(uuid7()), f"cid-{self.sequence}"
+        async with self.repo.session() as session:
+            if name is not None:
+                session.add(
+                    Signal(
+                        public_id=signal_id,
+                        instrument_public_id=signal_instrument or instrument_id,
+                        wallet_public_id=signal_wallet or wallet,
+                        fired_at=_AT,
+                        side="buy",
+                        strength=0.0004,
+                        reason="target long",
+                        strategy_name=name,
+                        **self.stamp(),
+                    )
+                )
+            columns = {
+                "exchange": "kraken",
+                "instrument": "BTC-EUR",
+                "mode": "live",
+                "source_surface": "strategy",
+            } | command
+            session.add(
+                TradeCommand(
+                    public_id=str(uuid7()),
+                    command_type="create",
+                    shard_key=f"kraken.BTC-EUR.live.{wallet[-12:]}",
+                    wallet_public_id=wallet,
+                    strategy_id="signal",
+                    client_order_id=client_order_id,
+                    venue_client_id=client_order_id,
+                    side="buy",
+                    order_type="market",
+                    quantity=0.0004,
+                    status="filled",
+                    created_at=_AT,
+                    signal_public_id=signal_id,
+                    **columns,
+                    **self.stamp(),
+                )
+            )
+            await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_fills_of_stored_signals_count_without_a_review(tmp_path: Path) -> None:
+    """Verify ownership through signals against a real schema.
+
+    Given: Buys that a person made, that another strategy, wallet, surface or
+        mode caused, whose signal or command names another instrument or venue,
+        whose signal was never stored or that a review approved,
+    When: The strategy's own signal then buys and the owner sells a part,
+    Then: Only the strategy's own buy counts and the sale reduces it.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'signals.db'}")
+    await repo.create_all()
+    try:
+        ledger = _SignalLedger(repo)
+        btc = await ledger.instrument("BTC-EUR")
+        eth = await ledger.instrument("ETH-EUR")
+        await ledger.fill(btc)
+        await ledger.fill(btc, strategy=str(uuid7()))
+        await ledger.signal_fill(btc, name="other")
+        await ledger.signal_fill(btc, signal_wallet=str(uuid7()))
+        await ledger.signal_fill(btc, signal_instrument=eth)
+        await ledger.signal_fill(btc, instrument="ETH-EUR")
+        await ledger.signal_fill(btc, exchange="walutomat")
+        await ledger.signal_fill(btc, source_surface="rest")
+        await ledger.signal_fill(btc, mode="paper")
+        await ledger.signal_fill(btc, name=None)
+        await ledger.signal_fill(eth)
+        assert await ledger.owned() == 0
+        await ledger.signal_fill(btc)
+        assert await ledger.owned() == _LOT
+        await ledger.fill(btc, "sell", size_decimal="0.0001")
+        assert await ledger.owned() == Decimal("0.0003")
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("strategy_public_id", "strategy_name"),
+    [(None, None), ("", ""), ("reviewed-strategy", "trend")],
+)
+def test_scope_needs_exactly_one_proof_of_ownership(
+    strategy_public_id: str | None, strategy_name: str | None
+) -> None:
+    """Verify an ambiguous scope is refused.
+
+    Given: Neither a reviewed strategy nor a name, or both of them,
+    When: The scope is built,
+    Then: It raises instead of choosing a proof.
+    """
+    with pytest.raises(ValueError, match="either a reviewed strategy ID or a strategy name"):
+        StrategyInventoryScope(strategy_public_id, str(uuid7()), "kraken", "BTC-EUR", strategy_name)

@@ -460,20 +460,20 @@ async def fetch_db_only(
         timeframe: One of the seven supported timeframes. Validation
             happens at route boundaries.
         limit: Maximum bars to return.
-        as_of: Optional point-in-time. When omitted, reads as of
-            :func:`datetime.now`.
+        as_of: Optional point-in-time. When omitted, reads active
+            current-head rows via ``as_of=None`` without pinning to a
+            client clock instant.
 
     Returns:
         :class:`CandleQueryResult` with ``source="db"``.
     """
-    processing_date = as_of or datetime.now(UTC)
     rows = await repo.get_candles(
         instrument=native_symbol,
         timeframe=timeframe,
         start=None,
         end=None,
         exchange=exchange,
-        as_of=processing_date,
+        as_of=as_of,
         limit=limit,
         order="desc",
     )
@@ -516,20 +516,20 @@ async def fetch_db_range(
         start: Inclusive window start (``open_at >= start``), UTC.
         end: Inclusive window end (``open_at <= end``), UTC.
         limit: Maximum bars to return (backstop for an over-wide range).
-        as_of: Optional SCD2 point-in-time for the row version; defaults to
-            :func:`datetime.now` (current versions).
+        as_of: Optional SCD2 point-in-time for the row version. When
+            omitted, reads active current-head rows via ``as_of=None``
+            without pinning to a client clock instant.
 
     Returns:
         :class:`CandleQueryResult` with ``source="db"`` in chronological order.
     """
-    processing_date = as_of or datetime.now(UTC)
     rows = await repo.get_candles(
         instrument=native_symbol,
         timeframe=timeframe,
         start=start,
         end=end,
         exchange=exchange,
-        as_of=processing_date,
+        as_of=as_of,
         limit=limit,
         order="asc",
     )
@@ -821,14 +821,13 @@ async def fetch_candles(
             sample_count=len(chrono),
             is_warm=True,
         )
-    now = datetime.now(UTC)
     db_rows = await repo.get_candles(
         instrument=native_symbol,
         timeframe=timeframe,
         start=None,
         end=None,
         exchange=exchange,
-        as_of=now,
+        as_of=None,
         limit=limit,
         order="desc",
     )

@@ -28,6 +28,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionStatus
 from snapper.infrastructure.exchanges._subscription_health import _SymbolEntry
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
@@ -80,13 +81,13 @@ class _Roster:
         """
         self.symbols = symbols
 
-    def __call__(self) -> set[str]:
-        """Return the currently confirmed symbols.
+    def __call__(self) -> dict[str, int]:
+        """Return the currently confirmed symbols, each live since the epoch.
 
         Returns:
-            The confirmed native symbols.
+            The confirmed native symbols mapped to a first live minute of 0.
         """
-        return self.symbols
+        return dict.fromkeys(self.symbols, 0)
 
 
 class _Switch:
@@ -167,7 +168,7 @@ async def _resolve_instrument(native_symbol: str) -> str:
 
 def _make_emitter(
     *,
-    roster: _Roster | None = None,
+    roster: Callable[[], dict[str, int]] | None = None,
     switch: _Switch | None = None,
     settle: float = _SETTLE_S,
 ) -> MinuteCompletionEmitter:
@@ -550,6 +551,46 @@ class TestPerSymbolGates:
         emitter.observe_real_bar(_real_bar(_BASE - _MINUTE))
         assert _prime_and_sweep(emitter, _BASE) == []
         assert emitter.counters()[SKIP_UNCONFIRMED] == 1
+
+    def test_minute_before_the_first_live_minute_gets_nothing(self) -> None:
+        """A stream that became live during a minute certifies only the minutes after it.
+
+        Given a symbol with a close from the minute before, whose stream is live
+            from the minute after the swept one,
+        When the minute is swept,
+        Then nothing is emitted and the refusal is counted.
+        """
+        emitter = _make_emitter(roster=lambda: {_SYMBOL: _BASE + _MINUTE})
+        _witness_live_around(emitter, _BASE)
+        emitter.observe_real_bar(_real_bar(_BASE - _MINUTE))
+        assert _prime_and_sweep(emitter, _BASE) == []
+        assert emitter.counters()[SKIP_UNCONFIRMED] == 1
+
+    def test_a_close_from_before_the_live_stretch_is_not_carried(self) -> None:
+        """A price seen before a break is never carried across it.
+
+        Given a symbol whose last real bar is two minutes before its stream
+            became live again at the swept minute,
+        When the minute is swept,
+        Then nothing is emitted, though one real bar in the live stretch would arm it.
+        """
+        emitter = _make_emitter(roster=lambda: {_SYMBOL: _BASE})
+        _witness_live_around(emitter, _BASE)
+        emitter.observe_real_bar(_real_bar(_BASE - 2 * _MINUTE))
+        assert _prime_and_sweep(emitter, _BASE) == []
+        assert emitter.counters()[SKIP_UNCONFIRMED] == 1
+
+    def test_a_close_from_the_minute_the_stream_became_live_is_carried(self) -> None:
+        """The partial minute in which the stream returned still shows a valid price.
+
+        Given a symbol live from the swept minute, with a real bar in the minute before,
+        When the minute is swept,
+        Then one flat bar is emitted at that bar's close.
+        """
+        emitter = _make_emitter(roster=lambda: {_SYMBOL: _BASE})
+        _witness_live_around(emitter, _BASE)
+        emitter.observe_real_bar(_real_bar(_BASE - _MINUTE, close=107.0))
+        assert [bar.close for bar in _prime_and_sweep(emitter, _BASE)] == [107.0]
 
     def test_symbol_rejoining_the_roster_resumes_without_retro_filling(self) -> None:
         """Re-confirmation re-arms the symbol but never back-fills the hole.
@@ -947,7 +988,7 @@ class TestPublisherRosterHooks:
             fall back to the symbol mapper.
         """
         publisher = WalutomatMarketDataPublisher(symbols=[])
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
 
     def test_base_settle_is_the_bare_scheduling_margin(self) -> None:
         """Futures inherits this value, and it is the first venue to be enabled.
@@ -984,7 +1025,7 @@ class TestPublisherRosterHooks:
         """
         publisher = KrakenMarketDataPublisher(symbols=["*"])
         publisher._exchange_client = None
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
 
     def test_spot_roster_reads_the_live_tracker(self) -> None:
         """The binding under test: publisher hook to tracker to native symbols.
@@ -1012,7 +1053,7 @@ class TestPublisherRosterHooks:
                 }
             ),
         )
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
 
     def test_futures_roster_is_empty_before_the_client_exists(self) -> None:
         """Startup ordering must not raise on the first venue to be enabled.
@@ -1023,7 +1064,7 @@ class TestPublisherRosterHooks:
         """
         publisher = KrakenFuturesMarketDataPublisher(symbols=[])
         publisher._exchange_client = None
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
 
     def test_futures_roster_reads_the_live_tracker(self) -> None:
         """Futures binds to its own tracker with its own symbol mapping.
@@ -1049,7 +1090,7 @@ class TestPublisherRosterHooks:
                 }
             ),
         )
-        assert publisher._confirmed_trade_roster() == set()
+        assert publisher._confirmed_trade_roster() == {}
 
 
 class _TrackerStub:
@@ -1100,6 +1141,7 @@ def _health_entry(
         confirmed_at=2.0,
         quarantined=quarantined,
         ever_confirmed=ever_confirmed,
+        live_since=1.0,
     )
 
 
@@ -1131,7 +1173,7 @@ class TestConfirmedTradeRoster:
         Then the native symbol is armed.
         """
         snapshot = {("trade", "XBT/USD"): _health_entry()}
-        assert confirmed_trade_symbols(snapshot, _to_native) == {"BTC-USD"}
+        assert set(confirmed_trade_symbols(snapshot, _to_native)) == {"BTC-USD"}
 
     def test_ticker_entries_are_ignored(self) -> None:
         """Ticker confirmation must never arm a symbol.
@@ -1144,7 +1186,27 @@ class TestConfirmedTradeRoster:
             trade subscriptions have not returned.
         """
         snapshot = {("ticker", "XBT/USD"): _health_entry(channel="ticker")}
-        assert confirmed_trade_symbols(snapshot, _to_native) == set()
+        assert confirmed_trade_symbols(snapshot, _to_native) == {}
+
+    def test_entries_awaiting_their_replay_are_ignored(self) -> None:
+        """A stream of a broken connection arms nothing until it is replayed.
+
+        Given: BTC/USD confirmed on a healthy connection and ETH/USD still
+            confirmed from a connection that broke,
+        When: The broken connection's streams await their replay and the roster
+            is projected,
+        Then: Only BTC-USD is armed, and ETH-USD returns once its ACK arrives.
+        """
+        tracker = SubscriptionHealthTracker()
+        tracker.mark_confirmed("trade", "XBT/USD")
+        tracker.mark_confirmed("trade", "ETH/USD")
+        tracker.await_replay("trade", ["ETH/USD"])
+        assert set(confirmed_trade_symbols(tracker.snapshot(), _to_native)) == {"BTC-USD"}
+        tracker.mark_confirmed("trade", "ETH/USD")
+        assert set(confirmed_trade_symbols(tracker.snapshot(), _to_native)) == {
+            "BTC-USD",
+            "ETH-USD",
+        }
 
     def test_pending_entries_are_ignored(self) -> None:
         """A subscription awaiting its ACK arms nothing.
@@ -1154,7 +1216,7 @@ class TestConfirmedTradeRoster:
         Then nothing is armed.
         """
         snapshot = {("trade", "XBT/USD"): _health_entry(status="pending")}
-        assert confirmed_trade_symbols(snapshot, _to_native) == set()
+        assert confirmed_trade_symbols(snapshot, _to_native) == {}
 
     def test_failed_entries_are_ignored(self) -> None:
         """A failed subscription arms nothing.
@@ -1164,7 +1226,7 @@ class TestConfirmedTradeRoster:
         Then nothing is armed.
         """
         snapshot = {("trade", "XBT/USD"): _health_entry(status="failed")}
-        assert confirmed_trade_symbols(snapshot, _to_native) == set()
+        assert confirmed_trade_symbols(snapshot, _to_native) == {}
 
     def test_quarantined_entries_are_ignored(self) -> None:
         """A quarantined never-streamer arms nothing.
@@ -1175,7 +1237,7 @@ class TestConfirmedTradeRoster:
             own rather than needing a stale-carry timeout.
         """
         snapshot = {("trade", "XBT/USD"): _health_entry(quarantined=True)}
-        assert confirmed_trade_symbols(snapshot, _to_native) == set()
+        assert confirmed_trade_symbols(snapshot, _to_native) == {}
 
     def test_never_confirmed_entries_are_ignored(self) -> None:
         """An entry that has never confirmed in its life arms nothing.
@@ -1185,7 +1247,7 @@ class TestConfirmedTradeRoster:
         Then nothing is armed.
         """
         snapshot = {("trade", "XBT/USD"): _health_entry(ever_confirmed=False)}
-        assert confirmed_trade_symbols(snapshot, _to_native) == set()
+        assert confirmed_trade_symbols(snapshot, _to_native) == {}
 
     def test_unmappable_wire_symbols_are_skipped(self) -> None:
         """An unknown wire symbol is dropped rather than raising.
@@ -1198,7 +1260,7 @@ class TestConfirmedTradeRoster:
             ("trade", "UNKNOWN/PAIR"): _health_entry(symbol="UNKNOWN/PAIR"),
             ("trade", "XBT/USD"): _health_entry(),
         }
-        assert confirmed_trade_symbols(snapshot, _to_native) == {"BTC-USD"}
+        assert set(confirmed_trade_symbols(snapshot, _to_native)) == {"BTC-USD"}
 
 
 class TestHigherTimeframeRollup:
@@ -1994,7 +2056,7 @@ class _StreamRig:
         publisher.repository = repository
         publisher._candle_aggregator = aggregator
         self.emitter = MinuteCompletionEmitter(
-            roster=lambda: {"S1-EUR", "S2-EUR"},
+            roster=lambda: {"S1-EUR": 0, "S2-EUR": 0},
             enabled=lambda: True,
             settle_seconds=_SPOT_SETTLE_S,
             resubscribe_settle_seconds=90.0,

@@ -33,6 +33,7 @@ from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
@@ -469,6 +470,41 @@ class TradeService:
             f"holding command state until venue verification resolves"
         )
 
+    def close_superseded_spot_dust(self, event: VenueEventRow) -> bool:
+        """End a dust cycle before a live fill with the other financing is applied.
+
+        Lets the trader close the old position cycle first. Applying the fill
+        afterwards performs the same step, so replays need no extra call.
+
+        Args:
+            event: Fill about to be applied, with its financing resolved.
+
+        Returns:
+            True when the shard held a superseded remainder that is now flat.
+        """
+        shard = self._get_or_create_shard(event["shard_key"])
+        if self._is_duplicate_fill(shard, event):
+            return False
+        return self._close_superseded_spot_dust(shard, event)
+
+    @staticmethod
+    def _close_superseded_spot_dust(shard: ShardState, event: VenueEventRow) -> bool:
+        """Flatten a one-step remainder held under the other Kraken Spot financing."""
+        position = shard.position
+        quantity, _ = spot_pool_before_fill(
+            event["exchange"],
+            position.position_qty,
+            shard.pool_spot_financing,
+            event.get("spot_financing"),
+        )
+        if quantity == position.position_qty:
+            return False
+        position.position_qty = 0.0
+        position.entry_price = None
+        position.position_opened_at = None
+        shard.pool_spot_financing = None
+        return True
+
     def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
         """Apply a fill to position and cash projection."""
         multiplier = self._fill_multiplier(event)
@@ -501,6 +537,7 @@ class TradeService:
                 base_asset,
                 quantity_unit,
             )
+            self._close_superseded_spot_dust(shard, event)
             validate_spot_pool_financing(
                 event["exchange"],
                 shard.position.position_qty,
