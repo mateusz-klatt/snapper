@@ -49,7 +49,7 @@ _TEST_TOKEN_PLACEHOLDER = "dummy.value.used.by.tests.only"
 def _make_settings_service(*, enabled: bool) -> Mock:
     """Build a :class:`SettingsService`-spec mock with the flag preset."""
     svc = Mock(spec=SettingsService)
-    svc.get_setting.return_value = enabled
+    svc.ai_integration_enabled.return_value = enabled
     return svc
 
 
@@ -89,42 +89,20 @@ class TestFeatureFlagMiddleware:
         body = response.json()
         assert body["error_code"] == "feature_disabled"
 
-    def test_settings_service_missing_passes_through_to_auth(self) -> None:
-        """Lifespan-not-ready → default-on, next middleware handles it.
+    def test_settings_service_missing_returns_503(self) -> None:
+        """Lifespan-not-ready → the gate is closed.
 
         Given: MCP sub-app whose getter returns ``None`` (FastAPI
             lifespan hasn't finished initializing settings_service),
         When: a request arrives,
-        Then: the feature-flag middleware treats the absence as
-            default-on and passes through; the downstream bearer
-            middleware rejects the missing Authorization header with
-            401 ``missing_bearer_token``. No unhandled 500.
+        Then: the response is 503 ``feature_disabled``, because nobody
+            can tell yet whether the feature is on.
         """
         app = build_mcp_app(settings_service_getter=lambda: None, repository_getter=lambda: Mock())
         client = TestClient(app)
         response = client.post("/mcp", json={})
-        assert response.status_code == 401
-        assert response.json()["error_code"] == "missing_bearer_token"
-
-    def test_flag_absent_defaults_to_on(self) -> None:
-        """Key missing from settings → default-on, request passes through.
-
-        Given: MCP sub-app with a settings service whose
-            ``get_setting`` returns the provided ``default`` (True)
-            because the key is absent from the DB,
-        When: a request arrives,
-        Then: the feature-flag middleware admits it and the
-            downstream bearer middleware handles the missing
-            Authorization header with 401.
-        """
-        svc = Mock(spec=SettingsService)
-        svc.get_setting.side_effect = lambda key, default=None: default
-        app = build_mcp_app(settings_service_getter=lambda: svc, repository_getter=lambda: Mock())
-        client = TestClient(app)
-        response = client.post("/mcp", json={})
-        assert response.status_code == 401
-        assert response.json()["error_code"] == "missing_bearer_token"
-        svc.get_setting.assert_called_with("ai_integration_enabled", default=True)
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
 
 
 class TestBearerAuthMiddleware:

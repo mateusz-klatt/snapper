@@ -1,11 +1,17 @@
 """Validate ownership of live strategy shards from persisted process configs."""
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
+from typing import Final
 from typing import cast
 from uuid import UUID
 
+from sqlalchemy import select
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.config_resolver import load_current_process_configs
@@ -23,8 +29,18 @@ from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.strategy_order_cap import validate_strategy_order_cap
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import Instrument
+from snapper.data.models import Signal
+from snapper.data.models import Symbol
 from snapper.data.repository import Repository
+from snapper.data.repository import where_open_version
+from snapper.data.strategy_inventory import StrategyInventoryScope
+from snapper.data.strategy_inventory import load_open_owned_quantity
 from snapper.messaging.schemas.data import SignalData
+
+_OWNED_INVENTORY_DUST: Final[Decimal] = Decimal("0.00000001")
+_ONESHOT_ROUNDTRIP_REGISTRY: Final[str] = "oneshot_roundtrip"
+_LABEL_PREFIX: Final[str] = "label:"
 
 
 @dataclass(frozen=True)
@@ -142,11 +158,156 @@ async def _ensure_exclusive_outputs(
             raise StrategyScopeError(f"Live strategy outputs overlap enabled process '{name}'")
 
 
+async def _resolve_inventory_wallet_id(
+    repository: Repository,
+    raw_wallet: object,
+    now: datetime,
+) -> str | None:
+    """Resolve a live wallet reference (UUID or ``label:``) to canonical UUID text."""
+    if not isinstance(raw_wallet, str):
+        return None
+    cleaned = raw_wallet.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith(_LABEL_PREFIX):
+        label = cleaned.removeprefix(_LABEL_PREFIX).strip()
+        wallets = await repository.list_active_wallets(now)
+        matches = [
+            wallet["public_id"]
+            for wallet in wallets
+            if wallet["label"] == label and not wallet["is_paper"]
+        ]
+        return str(UUID(matches[0])) if len(matches) == 1 else None
+    try:
+        return str(UUID(cleaned))
+    except ValueError:
+        return None
+
+
+def _strategy_inventory_identity(params: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """Return ``(ai_review_strategy_public_id, strategy_name)`` for inventory ownership."""
+    nested = params.get("params")
+    raw_ai_id = nested.get("ai_review_strategy_public_id") if isinstance(nested, Mapping) else None
+    if isinstance(raw_ai_id, str) and raw_ai_id.strip():
+        return raw_ai_id.strip(), None
+    raw_name = params.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        return None, raw_name.strip()
+    return None, None
+
+
+async def _live_inventory_scopes(
+    repository: Repository,
+    name: str,
+    config: JsonObject,
+    now: datetime,
+) -> set[StrategyInventoryScope]:
+    """Build live strategy inventory ownership scopes for one process configuration."""
+    classification = classify_process_config(name, config)
+    params = classification.parameters
+    if params is None or params.get("exchange", ExchangeEnum.PAPER) == ExchangeEnum.PAPER:
+        return set()
+    exchange = params.get("exchange")
+    outputs = params.get("outputs")
+    if not isinstance(exchange, str) or not isinstance(outputs, list):
+        return set()
+    ai_strategy_id, strategy_name = _strategy_inventory_identity(params)
+    wallet_id = await _resolve_inventory_wallet_id(repository, params.get("wallet_public_id"), now)
+    if wallet_id is None or (ai_strategy_id is None and strategy_name is None):
+        return set()
+    return {
+        StrategyInventoryScope(
+            strategy_public_id=ai_strategy_id,
+            wallet_public_id=wallet_id,
+            exchange=exchange,
+            instrument=instrument,
+            strategy_name=strategy_name,
+        )
+        for instrument in outputs
+        if isinstance(instrument, str) and instrument
+    }
+
+
+async def _refuse_orphaning_owned_inventory(
+    repository: Repository,
+    session: AsyncSession,
+    name: str,
+    previous: JsonObject | None,
+    candidate: JsonObject,
+) -> None:
+    """Refuse renaming or retargeting a live strategy while it owns open inventory."""
+    if previous is None:
+        return
+    now = datetime.now(UTC)
+    previous_scopes = await _live_inventory_scopes(repository, name, previous, now)
+    if not previous_scopes:
+        return
+    candidate_scopes = await _live_inventory_scopes(repository, name, candidate, now)
+    orphaned = sorted(
+        previous_scopes - candidate_scopes,
+        key=lambda scope: (scope.exchange, scope.instrument, scope.wallet_public_id),
+    )
+    for scope in orphaned:
+        try:
+            owned = await load_open_owned_quantity(session, scope, now)
+        except NoResultFound:
+            continue
+        if owned > _OWNED_INVENTORY_DUST:
+            identity = scope.strategy_name or scope.strategy_public_id
+            raise StrategyScopeError(
+                f"Cannot rename or retarget live strategy '{identity}' "
+                f"while it still owns {owned} {scope.instrument}"
+            )
+
+
+async def _require_stored_live_opening_signal(
+    repository: Repository,
+    signal: SignalData,
+    parameters: StrategyProcessParameters,
+    registry_name: str,
+) -> None:
+    """Require a matching persisted Signal row before admitting a live non-AI opening."""
+    if (
+        signal.strength <= 0
+        or signal.ai_review_public_id is not None
+        or registry_name == _ONESHOT_ROUNDTRIP_REGISTRY
+    ):
+        return
+    async with repository.session() as session:
+        row = (
+            await session.execute(
+                select(Signal.side, Signal.strength)
+                .join(Instrument, Instrument.public_id == Signal.instrument_public_id)
+                .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+                .where(
+                    where_open_version(Signal),
+                    where_open_version(Instrument),
+                    where_open_version(Symbol),
+                    Signal.public_id == signal.public_id,
+                    Signal.wallet_public_id == parameters.wallet_public_id,
+                    Signal.strategy_name == parameters.name,
+                    Signal.operator_public_id == parameters.operator_public_id,
+                    Instrument.exchange == signal.exchange,
+                    Symbol.native_symbol == signal.instrument,
+                )
+                .limit(1)
+            )
+        ).one_or_none()
+    if (
+        row is None
+        or row[0] != signal.side
+        or not math.isclose(row[1], signal.strength, rel_tol=0.0, abs_tol=0.0)
+    ):
+        raise StrategyScopeError("Live opening signal is missing a matching stored signal record")
+
+
 async def validate_process_config_write(
     repository: Repository,
     session: AsyncSession,
     name: str,
     config: JsonObject,
+    *,
+    previous: JsonObject | None = None,
 ) -> None:
     """Require a valid cap and check enabled shard ownership under the write fence.
 
@@ -155,9 +316,12 @@ async def validate_process_config_write(
         session: Transaction reserved for the process configuration write.
         name: Process name of the candidate version.
         config: Candidate configuration to validate before writing it.
+        previous: Prior persisted version of this process config, if any.
     """
     classification = classify_process_config(name, config)
-    if live_strategy_parameters(classification) is None or not config.get("enabled"):
+    candidate_live = live_strategy_parameters(classification)
+    await _refuse_orphaning_owned_inventory(repository, session, name, previous, config)
+    if candidate_live is None or not config.get("enabled"):
         return
     current = await load_current_process_configs(session)
     owner = await _resolve_live_scope(repository, name, classification)
@@ -224,6 +388,7 @@ async def resolve_live_signal_policy(
     cap = parameters.max_order_base_qty
     if cap is None:
         raise StrategyScopeError("max_order_base_qty must be configured for a live strategy")
+    await _require_stored_live_opening_signal(repository, signal, parameters, registry_name)
     order_qty = resolve_configured_order_base_qty(parameters.order_base_qty, parameters.params, cap)
     return LiveStrategyOrderPolicy(
         parameters.name,

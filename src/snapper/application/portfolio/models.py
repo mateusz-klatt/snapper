@@ -5,8 +5,11 @@ It maintains cash balances, position states, and calculates realized PnL.
 """
 
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Final
 
+from snapper.application.portfolio.fill_booking import FillBooking
+from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.core.types import TradeSideEnum
 
 EPSILON_MICRO: Final[float] = 1e-6
@@ -29,11 +32,18 @@ class PositionStateModel:
         quantity: Current position size (positive = long, negative = short).
         average_price: Volume-weighted average entry price.
         realized_pnl: Total realized profit/loss from closed trades.
+        fee_accounting_incomplete: True when at least one fill carried an
+            unpriced non-quote/non-base fee that could not be deducted in quote
+            currency.
+        unpriced_fees: Cumulative unpriced fee amounts keyed by reported asset
+            (or ``"UNKNOWN"`` when the fee asset was empty).
     """
 
     quantity: float = 0.0
     average_price: float = 0.0
     realized_pnl: float = 0.0
+    fee_accounting_incomplete: bool = False
+    unpriced_fees: dict[str, float] = field(default_factory=dict)
 
 
 class PortfolioTracker:
@@ -152,8 +162,7 @@ class PortfolioTracker:
         price: float,
         fee: float,
         *,
-        position_delta: float | None = None,
-        cash_fee: float | None = None,
+        booking: FillBooking | None = None,
     ) -> None:
         """Update portfolio state from a fill.
 
@@ -162,6 +171,7 @@ class PortfolioTracker:
 
         - Same-direction fills (adding to position): VWAP avg_price with abs(qty)
         - Opposite-direction fills (reducing/flipping): realize PnL, reset on flip
+        - Fees: deduct quote- and base-denominated realized fee from realized_pnl
         - Cash: BUY deducts notional+cash_fee, SELL adds notional-cash_fee
 
         Args:
@@ -170,21 +180,25 @@ class PortfolioTracker:
             size: Fill quantity.
             price: Fill price.
             fee: Trading fee paid.
-            position_delta: Optional caller-resolved signed base-inventory
-                delta. The gross ``size`` remains authoritative for cash and
-                turnover when a base-denominated fee changes booked quantity.
-            cash_fee: Optional fee charged against the cash leg. Defaults to
-                ``fee``; callers pass ``0.0`` for a base-asset fee that already
-                reduced ``position_delta`` so the fee is never counted in both
-                position quantity and cash.
+            booking: Optional caller-resolved fill booking carrying signed
+                inventory delta, quote cash fee, and quote realized fee. When
+                omitted, gross quantity and full ``fee`` are applied to both
+                cash and realized P&L.
         """
         pos = self.positions.setdefault(instrument, PositionStateModel())
         multiplier = self._contract_multiplier(instrument)
         unit_price = price * multiplier
         self.turnover += size * unit_price
-        signed_delta = size if side == TradeSideEnum.BUY else -size
-        if position_delta is not None:
-            signed_delta = position_delta
+        if booking is not None:
+            signed_delta = booking.signed_quantity
+            charged_fee = booking.cash_fee
+            realized_fee = booking.realized_fee
+            if record_unpriced_fee(instrument, booking, pos.unpriced_fees):
+                pos.fee_accounting_incomplete = True
+        else:
+            signed_delta = size if side == TradeSideEnum.BUY else -size
+            charged_fee = fee
+            realized_fee = fee
         position_size = abs(signed_delta)
         is_increasing = (pos.quantity >= 0 and signed_delta > 0) or (
             pos.quantity <= 0 and signed_delta < 0
@@ -193,11 +207,11 @@ class PortfolioTracker:
             self._increase_position(pos, position_size, price)
         else:
             self._decrease_position(pos, position_size, price, multiplier)
+        pos.realized_pnl -= realized_fee
         pos.quantity += signed_delta
         if abs(pos.quantity) < EPSILON_PICO:
             pos.quantity = 0.0
             pos.average_price = 0.0
-        charged_fee = fee if cash_fee is None else cash_fee
         if side == TradeSideEnum.BUY:
             self.cash -= size * unit_price + charged_fee
         else:

@@ -160,11 +160,16 @@ IDENTITY_SNAPSHOT_TTL_S: Final[float] = 2.0
 One fenced read per timeframe and opening replaces one fenced lookup per
 candle key, which cost the consumer 8 to 15 seconds of every minute on
 production on 2026-11-11 (5.5 to 9 ms per key across five statements). The
-answer is never used after this bound. The concession is up to two seconds of
-additional observation staleness, including bypassing a reconciliation wait
-that another process starts in between. A burst of keys at one opening
-usually fits one lifetime, and a longer burst reads again once per occupied
-lifetime."""
+bound counts from the end of the read, so a read that is slow because the
+database is busy still answers the keys waiting for it. Counted from its
+start, a read of more than two seconds answered nothing and every key repeated
+it, which cut the consumer from hundreds of candles a second to less than one
+(snapper #771). The concession is the read's own duration plus up to two
+seconds of observation staleness, including bypassing a reconciliation wait
+that another process starts in between. It costs no identity: a key the read
+found absent gets its deterministic id, which is the id every other writer
+gives it. A burst of keys at one opening usually fits one lifetime, and a
+longer burst reads again once per occupied lifetime."""
 
 _IDENTITY_SAMPLE_SIZE: Final[int] = 5
 """Snapshot reservations kept on the heartbeat for the published-equals-stored check."""
@@ -195,7 +200,7 @@ class _IdentitySnapshot:
     """One fenced read of every known instrument's identity at a timeframe and opening.
 
     Attributes:
-        taken_at: ``monotonic()`` reading taken before the read began.
+        read_at: ``monotonic()`` reading taken when the read returned.
         covered: Instruments the read included.
         excluded: Instruments whose key was pending in this process when the
             read began; their own writer's commit could land during the read.
@@ -203,7 +208,7 @@ class _IdentitySnapshot:
             process reserved from the snapshot afterwards.
     """
 
-    taken_at: float
+    read_at: float
     covered: frozenset[str]
     excluded: frozenset[str]
     identities: dict[str, str]
@@ -858,9 +863,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """Return a valid snapshot that may answer for this key, or why there is none.
 
         A snapshot answers for at most :data:`IDENTITY_SNAPSHOT_TTL_S` monotonic
-        seconds after its read began, and only for instruments it covered and
-        did not exclude. An expired or dropped snapshot is read again; a read
-        that failed is not retried within the same bound. A resolution that
+        seconds after its read returned, however long the read took, and only
+        for instruments it covered and did not exclude. An expired or dropped
+        snapshot is read again; a read that failed is not retried within the
+        same bound after its failure. A resolution that
         reaches this step with the setting off discards every installed
         snapshot. Resolutions answered by a pending reservation or the newest
         cached key return before this step, so a short off-to-on cycle served
@@ -872,7 +878,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         Returns:
             The snapshot and an empty reason, or ``None`` and one of
-            ``disabled``, ``not_covered``, ``read_failed``, ``read_expired`` or
+            ``disabled``, ``not_covered``, ``read_failed`` or
             ``excluded_unacknowledged``.
         """
         if not self.settings.candle_identity_window_snapshot:
@@ -882,15 +888,15 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         window = (timeframe, open_at)
         now = monotonic()
         snapshot = self._identity_snapshots.get(window)
-        if snapshot is None or now - snapshot.taken_at > IDENTITY_SNAPSHOT_TTL_S:
+        if snapshot is None or now - snapshot.read_at > IDENTITY_SNAPSHOT_TTL_S:
             failed_at = self._identity_read_failures.get(window)
             if failed_at is not None and now - failed_at <= IDENTITY_SNAPSHOT_TTL_S:
                 return None, "read_failed"
             if not self._instrument_cache:
                 return None, "not_covered"
-            snapshot, reason = await self._read_window_identity_snapshot(window, now)
+            snapshot = await self._read_window_identity_snapshot(window)
             if snapshot is None:
-                return None, reason
+                return None, "read_failed"
         if instrument_public_id not in snapshot.covered:
             return None, "not_covered"
         if instrument_public_id in snapshot.excluded:
@@ -898,8 +904,8 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         return snapshot, ""
 
     async def _read_window_identity_snapshot(
-        self, window: tuple[str, datetime], now: float
-    ) -> tuple[_IdentitySnapshot | None, str]:
+        self, window: tuple[str, datetime]
+    ) -> _IdentitySnapshot | None:
         """Read every known instrument's identity at one timeframe and opening.
 
         Instruments with a pending reservation or an unacknowledged resolution
@@ -913,14 +919,14 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
 
         Args:
             window: Timeframe and opening shared by every key of the read.
-            now: ``monotonic()`` reading taken before the read began.
 
         Returns:
-            The installed snapshot and an empty reason, or ``None`` and
-            ``read_failed`` (remembered for the snapshot lifetime) or
-            ``read_expired`` when the read itself outlasted the lifetime.
+            The installed snapshot, or ``None`` when the read failed, which is
+            remembered for the snapshot lifetime. A read that outlasts the
+            lifetime is installed too and counted as ``snapshot_reads_slow``.
         """
         timeframe, open_at = window
+        began = monotonic()
         covered = frozenset(self._instrument_cache.values())
         excluded = self._window_identity_exclusions(window)
         self._identity_snapshot_builds[window] = excluded
@@ -929,7 +935,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 sorted(covered), timeframe, open_at
             )
         except Exception as error:
-            self._identity_read_failures[window] = now
+            self._identity_read_failures[window] = monotonic()
             self._bump_identity_counter("snapshot_read_failures")
             logger.warning(
                 "Kraken candle identity snapshot read failed: timeframe={} open_at={} error={}",
@@ -937,23 +943,22 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 open_at.isoformat(),
                 type(error).__name__,
             )
-            return None, "read_failed"
+            return None
         finally:
             self._identity_snapshot_builds.pop(window, None)
         finished = monotonic()
-        self._identity_last_read_ms = round((finished - now) * 1000.0, 3)
+        self._identity_last_read_ms = round((finished - began) * 1000.0, 3)
         self._bump_identity_counter("snapshot_reads")
-        if finished - now > IDENTITY_SNAPSHOT_TTL_S:
-            self._bump_identity_counter("snapshot_reads_expired")
-            return None, "read_expired"
+        if finished - began > IDENTITY_SNAPSHOT_TTL_S:
+            self._bump_identity_counter("snapshot_reads_slow")
         snapshot = _IdentitySnapshot(
-            taken_at=now,
+            read_at=finished,
             covered=covered,
             excluded=frozenset(excluded),
             identities=dict(identities),
         )
         self._identity_snapshots[window] = snapshot
-        return snapshot, ""
+        return snapshot
 
     def _window_identity_exclusions(self, window: tuple[str, datetime]) -> set[str]:
         """Return the instruments whose own write at this window may still commit.
@@ -1016,7 +1021,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             now: Current ``monotonic()`` reading.
         """
         for window, snapshot in tuple(self._identity_snapshots.items()):
-            if now - snapshot.taken_at > IDENTITY_SNAPSHOT_TTL_S:
+            if now - snapshot.read_at > IDENTITY_SNAPSHOT_TTL_S:
                 del self._identity_snapshots[window]
         for window, failed_at in tuple(self._identity_read_failures.items()):
             if now - failed_at > IDENTITY_SNAPSHOT_TTL_S:

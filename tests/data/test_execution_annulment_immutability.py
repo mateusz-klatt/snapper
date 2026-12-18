@@ -31,8 +31,6 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from sqlalchemy import column
 from sqlalchemy import delete
 from sqlalchemy import func
@@ -60,7 +58,6 @@ _ORDER = "00000000-0000-7000-8000-000000000601"
 _SESSION = "00000000-0000-7000-8000-000000000301"
 _DIGEST = "b" * 64
 _EVIDENCE = '{"diagnosis":"no fill_observed witness"}'
-_ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 _SQLITE_TRIGGER_QUERY = (
     "SELECT name FROM sqlite_master WHERE type='trigger' "
     "AND tbl_name='execution_annulments' ORDER BY name"
@@ -84,18 +81,14 @@ async def create_all_repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepos
 
 
 @pytest.fixture
-async def migration_repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
-    """Build a repository whose schema comes from Alembic migrations to head.
+async def migration_repository(migrated_db_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Build a repository from a private copy of the head-migrated SQLite template.
 
     This mirrors the production table: created and extended by migrations, with
     the manifest triggers installed by migration 0037 rather than by
     ``create_all``.
     """
-    db_path = tmp_path / "migrated.db"
-    config = Config(str(_ALEMBIC_INI))
-    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
-    command.upgrade(config, "head")
-    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{migrated_db_path}")
     try:
         yield repository
     finally:

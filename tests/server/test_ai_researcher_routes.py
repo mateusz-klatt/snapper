@@ -804,6 +804,7 @@ def test_researcher_http_checks_permissions_csrf_and_feature_flag() -> None:
         return principal
 
     app.dependency_overrides[require_authentication] = current_principal
+    app.state.settings_service = MagicMock(ai_integration_enabled=AsyncMock(return_value=True))
     client = TestClient(app)
     path = "/api/ai-researchers/unknown/deactivate"
     bearer = {"Authorization": "Bearer synthetic-test-token"}
@@ -817,8 +818,7 @@ def test_researcher_http_checks_permissions_csrf_and_feature_flag() -> None:
     assert client.get("/api/ai-researchers", headers=bearer).status_code == 403
     assert client.get("/api/ai-researchers/unknown", headers=bearer).status_code == 403
     principal = _owner("researcher-http-owner")
-    app.state.settings_service = MagicMock()
-    app.state.settings_service.get_setting.return_value = False
+    app.state.settings_service.ai_integration_enabled.return_value = False
     assert client.get("/api/ai-researchers", headers=bearer).status_code == 503
     assert client.get("/api/ai-researchers/unknown", headers=bearer).status_code == 503
     assert client.post(path, headers=bearer).status_code == 503

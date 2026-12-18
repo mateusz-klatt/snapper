@@ -181,7 +181,36 @@ the loaded revision. A stale or different credential revision still refuses.
 The gate logs which kind it used. The buy requires a current private
 account observation taken after the attestation, with free quote funds, zero
 base inventory and no margin positions. The sell requires the same attested
-revision and absence of leverage or borrow evidence.
+revision and absence of open leverage or unexplained borrow evidence.
+
+Finished leverage history on the account does not block the round trip. The
+owner chose this for #606 on 2026-12-16, so the run can use the main Kraken
+account. Snapper's own records still refuse in three cases:
+
+- A leveraged live command or order that is not terminal.
+- Any current borrow or rollover accrual on the wallet, however old. This
+  release has no venue-proven clock that could show a borrow was settled.
+- Leverage on the round trip's own commands or on their order rows.
+
+Before each buy claim, the executor reads the whole account once through
+Snapper's own Kraken connector: every open order and every `OpenPositions`
+entry. An open order on the trial pair, any working leveraged order on any
+pair, or any unclosed long or short margin size refuses the buy. Equal long
+and short sizes refuse too. A failed or malformed read leaves the probe
+unanswered, and the strategy stays idle. Only a result of this account-wide
+read permits a buy, so a pair-only result written by an earlier release is
+ignored. The exit and completion evidence repeats the account-wide read
+after the paid buy. Margin confirmed by two reads records a `margin`
+incident instead of cash proof or success.
+
+Snapper has no margin portfolio evaluator yet, so it cannot value or
+reconcile margin positions itself. It also does not read Kraken credit lines,
+which are VIP-only, or Borrow and Flexline loans. Before the #606 trial, the
+owner confirms that the account has no active loan, answering only yes or
+no. Zero accrual rows in Snapper only mean that Snapper recorded none. After
+the run, two agents from different families reconcile the books by hand
+against Kraken's records: balances before and after, both trades, both fees,
+and the ledger.
 Both orders request quote-currency fees with Kraken's `fciq` flag. The
 executor verifies the actual fee debits from Kraken's trade and ledger
 records. A base-asset or other non-quote fee stops the run. The key needs
