@@ -1131,12 +1131,12 @@ async def test_catchup_prioritizes_cached_exact_inputs_and_bounds_broad_subscrip
         ]
         assert publisher._catchup_strategy_priority(ordinary[:2], static) == ordinary[:1]
         fixture.client.get_closed_1m_candles.reset_mock()
-        for _ in range(6):
+        for _ in range(9):
             await worker.run_pass()
     regular = fixture.client.get_closed_1m_candles.await_args_list
     visited = [call.args[0] for call in regular]
     assert set(static).issubset(visited)
-    assert visited[::3] == ordinary[5:11]
+    assert visited[::3] == [*ordinary[5:], *ordinary[5:7]]
     assert (regular[0].args[2] - regular[0].args[1]).total_seconds() == 120 * 60
 
 
@@ -2763,7 +2763,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
         pass and each attempt.
     """
     fixture = _Fixture()
-    fixture.symbols = ["XRP-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
+    fixture.symbols = ["TRX-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         if symbol == "DOT-USD":
@@ -2783,7 +2783,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     ):
         await worker.run_sweep()
     requested = [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list]
-    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "XRP-USD"]
+    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "TRX-USD"]
     end = NOW.replace(second=0)
     assert {call.args[1:] for call in fixture.client.get_closed_1m_candles.await_args_list} == {
         (end - timedelta(minutes=120), end)
@@ -2791,7 +2791,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     assert [call.args[0] for call in fixture.committed.await_args_list] == [
         "ADA-USD",
         "SOL-USD",
-        "XRP-USD",
+        "TRX-USD",
     ]
     assert [call.args[0] for call in sleep.await_args_list if call.args[0]] == [0.001] * 5
 
@@ -5890,6 +5890,32 @@ async def test_eth_eur_heals_over_five_hour_gap_without_running_strategy() -> No
     fixture.committed.assert_awaited_once_with(
         "ETH-EUR", horizon - timedelta(minutes=719), horizon, frozenset({stale_open})
     )
+
+
+@pytest.mark.asyncio
+async def test_valuation_pairs_are_served_within_five_passes_on_a_wildcard_roster() -> None:
+    """Pairs late in the alphabet do not wait for the roster sweep to heal.
+
+    Given: A 1,500-symbol wildcard roster with every default priority pair and no strategy.
+    When: Five default regular passes run.
+    Then: Each priority pair, the stablecoin pairs and XRP-USD included, is requested
+        once with the 719-minute lookback.
+    """
+    fixture = _Fixture()
+    pairs = CatchupPolicy.priority_symbols
+    assert {"USDC-EUR", "USDC-USD", "USDT-EUR", "USDT-USD", "XRP-USD"} <= set(pairs)
+    fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(pairs)
+    fixture.client.get_closed_1m_candles.return_value = []
+    worker = fixture.worker()
+    for _ in range(5):
+        await worker.run_pass()
+    horizon = NOW.replace(second=0)
+    served = [
+        call.args
+        for call in fixture.client.get_closed_1m_candles.call_args_list
+        if call.args[0] in pairs
+    ]
+    assert served == [(pair, horizon - timedelta(minutes=719), horizon) for pair in pairs]
 
 
 def test_eth_eur_receives_priority_reconnect_replay_dark_recovery_and_repair_protection() -> None:
