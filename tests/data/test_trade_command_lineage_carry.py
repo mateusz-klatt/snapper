@@ -25,6 +25,7 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
+from tests.helpers.order_resolution import seed_trade_command
 
 
 def _lineage_row(
@@ -283,7 +284,7 @@ async def test_recent_submits_projects_submitted_notional(tmp_path: Path) -> Non
         sequence_id=2,
     )
     del legacy["submitted_notional_usd"]
-    await repo.insert_trade_command(legacy)
+    await seed_trade_command(repo, legacy)
     rows = await repo.get_user_recent_submits("user-1", since=now - timedelta(hours=1))
     notionals = sorted(
         (r["submitted_notional_usd"] for r in rows),

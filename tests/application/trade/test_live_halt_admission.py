@@ -23,7 +23,6 @@ from snapper.application.trade.live_halt_admission import require_fenced_live_ha
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_halt_admission import require_live_halt_released
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
-from snapper.application.trade.live_wallet_admission import wallet_limit_price
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
@@ -36,6 +35,7 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.data.live_halt_store import LiveHaltEvidenceError
 from snapper.data.live_halt_store import live_position_quantity
+from snapper.data.live_wallet_inventory import wallet_limit_price
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Position

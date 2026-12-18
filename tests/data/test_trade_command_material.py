@@ -22,6 +22,8 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from tests.helpers.command_material import MATERIAL_WALLET
+from tests.helpers.command_material import OTHER_MATERIAL_WALLET
+from tests.helpers.command_material import MaterialIntent
 from tests.helpers.command_material import active_command
 from tests.helpers.command_material import seed_command_history
 
@@ -110,7 +112,7 @@ async def test_closed_marker_survives_restart_and_excludes_only_its_exact_logica
     blocked = await seed_command_history(material_repository, "same-cid", (True, False))
     healthy = await seed_command_history(material_repository, "healthy-cid", (False,))
     cancel = await seed_command_history(
-        material_repository, "same-cid", (False,), command_type="cancel"
+        material_repository, "same-cid", (False,), intent=MaterialIntent(command_type="cancel")
     )
     with pytest.raises(TradeCommandMaterialChangedError):
         await material_repository.require_consistent_trade_command_material(blocked)
@@ -172,26 +174,44 @@ async def test_foreign_scope_marker_cannot_block_an_unrelated_account_intent(
     ] == command_id
 
 
+@pytest.mark.parametrize("blocked_wallet", [MATERIAL_WALLET, OTHER_MATERIAL_WALLET])
 async def test_outbox_skips_material_conflict_and_dispatches_healthy_batch_peer_without_churn(
     material_repository: SQLAlchemyRepository,
+    blocked_wallet: str,
 ) -> None:
-    """A corrupt historical command cannot starve later healthy outbox work.
+    """Keep the unresolved wallet blocked while an independent wallet can dispatch.
 
-    Given: A corrupted intent precedes a distinct healthy false intent in the same batch,
+    Given: Two buys share a shard and only the first has conflicting historical material,
     When: The real outbox dispatches twice,
-    Then: Only the healthy intent is published and the blocked command gains no retry versions.
+    Then: Only an independent buy is published and the corrupt command gains no retry versions.
     """
-    blocked = await seed_command_history(material_repository, "blocked-first", (True, False))
+    blocked = await seed_command_history(
+        material_repository,
+        "blocked-first",
+        (True, False),
+        intent=MaterialIntent(wallet_public_id=blocked_wallet),
+    )
     healthy = await seed_command_history(material_repository, "healthy-next", (False,))
     publish = AsyncMock()
     outbox = OutboxDispatcher(material_repository, publish_fn=publish)
     await outbox._dispatch_batch()
     await outbox._dispatch_batch()
-    publish.assert_awaited_once()
-    assert publish.await_args is not None
-    published = cast(TradeCommandRow, publish.await_args.args[0])
-    assert published["public_id"] == healthy and published["post_only"] is False
+    current = await active_command(material_repository, "healthy-next")
+    if blocked_wallet == MATERIAL_WALLET:
+        publish.assert_not_awaited()
+        assert current["status"] == "created"
+    else:
+        publish.assert_awaited_once()
+        assert publish.await_args is not None
+        published = cast(TradeCommandRow, publish.await_args.args[0])
+        assert published["public_id"] == healthy and published["post_only"] is False
+        assert published["wallet_public_id"] == MATERIAL_WALLET
     async with material_repository.session() as session:
+        barrier = (await session.scalars(select(VenueEvent))).one()
+        assert barrier.event_type == COMMAND_MATERIAL_CONFLICT_EVENT
+        assert barrier.command_public_id == blocked
+        assert barrier.wallet_public_id == blocked_wallet
+        assert barrier.shard_key == current["shard_key"]
         versions = (
             await session.scalars(
                 select(TradeCommand)

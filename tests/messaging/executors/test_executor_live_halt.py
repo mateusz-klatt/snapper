@@ -30,6 +30,7 @@ from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import LiveWalletReservation
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
@@ -51,6 +52,7 @@ from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
@@ -77,6 +79,17 @@ class _HaltExecutor(ExchangeExecutorService[ExchangeClientBase]):
     def _get_exchange_name(self) -> OrderExchange:
         """Return the live venue under test."""
         return "kraken"
+
+
+@pytest.fixture(autouse=True)
+def relax_final_check_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a slow test host from turning a correct final check into a refusal.
+
+    Production keeps its two-second bound on the reads before a venue call.
+    """
+    monkeypatch.setattr(
+        base_module, "_LIVE_TRADING_MODE_READ_TIMEOUT_S", HALT_READ_TEST_BOUND_SECONDS
+    )
 
 
 @pytest.fixture
@@ -151,8 +164,21 @@ async def _command(repository: SQLAlchemyRepository, public_id: str | None) -> T
 
 
 async def _queued(repository: SQLAlchemyRepository, order: TradeCommand) -> OrderRequestData:
-    """Store an order command and build the frame the trader would send for it."""
-    await add_rows(repository, order)
+    """Store an admitted command with its guard and build the trader's frame."""
+    async with repository.session() as session:
+        session.add(order)
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=order.wallet_public_id,
+                exchange=order.exchange,
+                client_order_id=order.client_order_id,
+                instrument=order.instrument,
+                side=order.side,
+                quantity=order.quantity,
+                opened_at=order.created_at,
+            )
+        )
+        await session.commit()
     row = await repository.get_active_create_command_by_client_order_id(
         order.client_order_id, "kraken"
     )
@@ -754,6 +780,8 @@ async def test_stale_protective_retirement_requires_fenced_repository(
     row = await halt_repo.get_active_create_command_by_client_order_id(client_id, "kraken")
     assert row is not None
     repository = MagicMock(spec=Repository)
+    repository.session = halt_repo.session
+    repository.dialect_name = halt_repo.dialect_name
     repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=row)
     repository.require_consistent_trade_command_material = AsyncMock(return_value=row)
     executor.repository = repository
@@ -1042,6 +1070,44 @@ async def test_deferred_reduction_requires_current_pending_and_command(
     venue.create_order.assert_not_awaited()
     publish.assert_not_awaited()
     assert executor.pending_orders.get("order") is (None if change == "unreadable" else replacement)
+
+
+@pytest.mark.parametrize("recovers", [True, False], ids=["restored", "exhausted"])
+async def test_deferred_reduction_rechecks_unreadable_live_mode(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    recovers: bool,
+) -> None:
+    """Keep the original reduction through a failed mode read and bound its retries.
+
+    Given: The executor has deferred a dispatched closing sell.
+    When: The next mode read fails and a second read either recovers or fails.
+    Then: The executor sends once after recovery or leaves the order for reconciliation.
+    """
+    await seed_position(halt_repo, 1)
+    command = halt_order("order", status="dispatched", age=timedelta(0))
+    order = await _queued(halt_repo, command)
+    pending = PendingOrderState(request=order)
+    executor.pending_orders["order"] = pending
+    monkeypatch.setattr(base_module, "_LIVE_HALT_MAX_DEFERRALS", 2)
+    read = AsyncMock(side_effect=[OSError(), "enabled" if recovers else OSError()])
+    monkeypatch.setattr(executor, "_settings_service", MagicMock(get_setting_fresh=read))
+    assert executor._defer_possible_reduction(order, LIVE_HALT_REDUCTION_UNPROVEN)
+    await executor._process_order(order)
+    await _drain(executor)
+    assert read.await_count == 2
+    assert not await halt_repo.has_venue_event("order", "order_interlock_blocked")
+    if recovers:
+        venue.create_order.assert_awaited_once()
+        assert executor.pending_orders["order"] is pending
+        assert pending.exchange_order_id == "venue-order"
+    else:
+        venue.create_order.assert_not_awaited()
+        assert "order" not in executor.pending_orders
+        assert (await _command(halt_repo, command.public_id)).status == "dispatched"
+        assert not await halt_repo.has_venue_event("order", "order_rejected")
 
 
 @pytest.mark.parametrize("mode", ["enabled", "halted", "reduce_only", "unavailable"])

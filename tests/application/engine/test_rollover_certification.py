@@ -96,7 +96,7 @@ def test_reproduces_exact_production_cash_and_realized(history: _History) -> Non
     assert expected is not None
     assert history.projection["cash"] == 9995.86589131
     assert expected["cash"] == 9995.864865985426
-    assert expected["realized_pnl"] == -0.001025324575
+    assert expected["realized_pnl"] == -0.03281039 - 0.001025324575
     assert history.projection["cash"] - expected["cash"] != history.accruals[0]["amount"]
     assert history.projection == original
     assert (
@@ -119,7 +119,11 @@ def test_sequential_charges_preserve_every_other_replay_field(history: _History)
     assert expected["cash"] == (
         history.projection["cash"] - history.accruals[0]["amount"] - history.accruals[1]["amount"]
     )
-    assert expected["realized_pnl"] == -0.00205064915
+    assert expected["realized_pnl"] == (
+        history.projection["realized_pnl"]
+        - history.accruals[0]["amount"]
+        - history.accruals[1]["amount"]
+    )
     assert expected["seen_exec_ids"] == history.projection["seen_exec_ids"]
 
 
@@ -408,7 +412,9 @@ def test_identical_charges_across_original_sessions_are_supported(history: _Hist
 
     assert expected is not None
     assert expected["cash"] == history.projection["cash"] - second["amount"] - second["amount"]
-    assert expected["realized_pnl"] == -0.00205064915
+    assert expected["realized_pnl"] == (
+        history.projection["realized_pnl"] - second["amount"] - second["amount"]
+    )
 
 
 def test_single_session_preserves_differing_exact_charge_amounts(history: _History) -> None:
@@ -429,7 +435,9 @@ def test_single_session_preserves_differing_exact_charge_amounts(history: _Histo
     assert second["amount"] == math.nextafter(first["amount"], math.inf)
     assert expected is not None
     assert expected["cash"] == history.projection["cash"] - first["amount"] - second["amount"]
-    assert expected["realized_pnl"] == -first["amount"] - second["amount"]
+    assert expected["realized_pnl"] == (
+        history.projection["realized_pnl"] - first["amount"] - second["amount"]
+    )
 
 
 def test_multiple_sessions_refuse_one_bit_amount_difference(history: _History) -> None:

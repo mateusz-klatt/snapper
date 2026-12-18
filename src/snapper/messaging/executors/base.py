@@ -143,6 +143,14 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.order_locks import canonical_wallet
+from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
+from snapper.data.order_resolution_dispatch import DispatchRejectedError
+from snapper.data.order_resolution_dispatch import require_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.protective_plan_recovery import retire_expired_protective_child
@@ -597,6 +605,7 @@ closed to blocked.
 _INTERLOCK_REASON_HALTED = "live_trading_halted"
 _INTERLOCK_REASON_REDUCE_ONLY = "live_trading_reduce_only_unavailable"
 _INTERLOCK_REASON_MODE_UNAVAILABLE = "live_trading_mode_unavailable"
+_REDUCTION_RETRYABLE_CODES = LIVE_HALT_RETRYABLE_CODES | {_INTERLOCK_REASON_MODE_UNAVAILABLE}
 _INTERLOCK_REASON_BY_MODE = {
     _LIVE_TRADING_HALTED: _INTERLOCK_REASON_HALTED,
     _LIVE_TRADING_REDUCE_ONLY: _INTERLOCK_REASON_REDUCE_ONLY,
@@ -604,6 +613,7 @@ _INTERLOCK_REASON_BY_MODE = {
 }
 _INTERLOCK_BLOCKED_EVENT_TYPE = "order_interlock_blocked"
 _INTERLOCK_REFUSAL_ERROR_CODES = LIVE_SUBMIT_REFUSAL_CODES | {PROTECTIVE_DISPATCH_EXPIRED}
+_SUBMIT_PROOF_RETRY_DELAY_S = 0.05
 
 _RECON_CYCLE_TIMEOUT_S = 300.0
 """Bound on one full reconciliation cycle INCLUDING lock acquisition.
@@ -1491,11 +1501,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for db_order in db_active:
             try:
                 result = await self._recover_single_order(db_order, exchange_by_id, exchange_name)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     f"[{exchange_name}] Recovery failed for order "
                     f"{db_order.get('client_order_id')} - continuing sweep"
                 )
+                await self._park_for_recovery_review(db_order, f"recovery failed: {exc}")
                 continue
             if result:
                 recovered += 1
@@ -1555,6 +1566,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._native_inventory_parked = {
             row["public_id"]: observe_futures_recovery_order(row, inventory, reason) for row in rows
         }
+        for row in rows:
+            await self._park_for_recovery_review(row, "native submission context unavailable")
         if rows:
             logger.warning(
                 f"[{exchange_name}] Native recovery parked {len(rows)} durable orders: "
@@ -2654,6 +2667,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if self._validate_command_invariants(replace_msg, exchange_name, topic_instrument):
             await self._process_replace(replace_msg)
 
+    def _delivery_identity(self, client_order_id: str) -> GuardKey | str:
+        """Scope live delivery checks to the executor's own venue and wallet."""
+        venue = self._get_exchange_name()
+        if venue == ExchangeEnum.PAPER:
+            return client_order_id
+        return GuardKey(self.wallet_public_id, venue, client_order_id)
+
     async def _is_duplicate_submit(self, order: OrderRequestData) -> bool:
         """Detect a replayed submit command before it can touch the venue.
 
@@ -2674,9 +2694,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
            entry a terminal fill already popped;
         3. durable venue-event evidence (``has_order_submit_evidence``)
            — fresh-process crash-replay where memory is empty but an
-           accepted/fill/terminal/unknown row exists. ``order_rejected``
-           is excluded there so the outbox's legitimate
-           retry-after-definitive-reject path still flows. A replay
+           accepted/fill/terminal/unknown row exists. The live dispatch
+           guard separately blocks every previously rejected client ID,
+           including a replay before the guard has been released. A replay
            whose evidence includes ``order_breaker_open`` does NOT drop
            silently: the breaker disposition is rerun idempotently —
            an executor crash between the evidence write and the
@@ -2715,8 +2735,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return True
         if isinstance(self.repository, SQLAlchemyRepository):
             try:
-                if await self.repository.has_order_submit_evidence(cid):
-                    if await self.repository.has_venue_event(cid, "order_breaker_open"):
+                identity = self._delivery_identity(cid)
+                if await self.repository.has_order_submit_evidence(identity):
+                    evidence = await self._replayed_submit_evidence(order, self.repository)
+                    if evidence == {"order_breaker_open"}:
                         logger.warning(
                             f"[{exchange_name}] Replayed submit {cid} carries "
                             f"breaker-open evidence — rerunning the terminal "
@@ -2726,7 +2748,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         )
                         await self._handle_breaker_open_submit(order)
                         return True
-                    if await self.repository.has_venue_event(cid, _INTERLOCK_BLOCKED_EVENT_TYPE):
+                    if evidence == {_INTERLOCK_BLOCKED_EVENT_TYPE}:
                         logger.warning(
                             f"[{exchange_name}] Replayed submit {cid} carries "
                             f"interlock-blocked evidence — rerunning the terminal "
@@ -2750,6 +2772,27 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 return True
         return False
+
+    async def _replayed_submit_evidence(
+        self, order: OrderRequestData, repository: SQLAlchemyRepository
+    ) -> frozenset[str]:
+        """Only matching live intent and scoped evidence may resume a terminal disposition.
+
+        The first probe uses the wallet and venue. Recheck the command,
+        request terms and disposition under lock before replaying a refusal.
+        """
+        if self._get_exchange_name() == ExchangeEnum.PAPER:
+            for kind in ("order_breaker_open", _INTERLOCK_BLOCKED_EVENT_TYPE):
+                if await repository.has_venue_event(order.client_order_id, kind):
+                    return frozenset({kind})
+        else:
+            try:
+                await self._require_dispatch_guard(order)
+            except DispatchAlreadyDeliveredError as delivered:
+                if delivered.kinds in ({"order_breaker_open"}, {_INTERLOCK_BLOCKED_EVENT_TYPE}):
+                    await self._require_consistent_command_material(order)
+                return delivered.kinds
+        return frozenset()
 
     async def _reject_if_stale(
         self, order: OrderRequestData, *, pending: PendingOrderState | None = None
@@ -2784,11 +2827,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         REJECTED (not the expired suffix) is deliberate: the trader's
         OrderData handler clears engine intent only on ``rejected``;
         the ``expired`` suffix rides the cancel/replace OrderEventData
-        channel. The durable ``order_rejected`` row never blocks a
-        later legitimate retry because the duplicate guard's evidence
-        set excludes rejections. An expired protective child instead records
-        a pre-submit refusal under the wallet send fence so its plan can
-        reconsider the close with a new command, including after a restart.
+        channel. A later live attempt needs a new client order ID.
+        An expired protective child records a pre-submit refusal under the
+        wallet send fence so its plan can reconsider the close with a new
+        command, including after a restart.
 
         Args:
             order: The incoming order request.
@@ -2960,7 +3002,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"instrument {order.instrument} not tradeable"
             )
             self._forget_pending_order(order.client_order_id)
-            await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            if await self._publish_order_status(order, OrderEventEnum.REJECTED):
+                await self._record_venue_event(
+                    {
+                        "event_type": "order_rejected",
+                        "exchange_name": exchange_name,
+                        "instrument": order.instrument,
+                        "client_order_id": order.client_order_id,
+                        "side": order.side,
+                        "error": f"instrument {order.instrument} not tradeable",
+                        "strategy_tag": order.strategy_tag,
+                    }
+                )
             return True
         return await self._is_live_trading_interlocked(order, exchange_name)
 
@@ -3047,7 +3100,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         pending = self.pending_orders.get(order.client_order_id)
         if (
-            reason not in LIVE_HALT_RETRYABLE_CODES
+            reason not in _REDUCTION_RETRYABLE_CODES
             or pending is None
             or pending.live_halt_deferrals >= _LIVE_HALT_MAX_DEFERRALS
             or not may_only_reduce(self._live_halt_order(order, self._get_exchange_name()))
@@ -3217,7 +3270,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 order.client_order_id, self._get_exchange_name()
             )
             if command is None:
-                raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
+                raise TradeCommandMaterialUnavailableError(None, "durable_create_command_missing")
             plan_id = command.get("plan_public_id")
             if plan_id:
                 plan = await repository.get_execution_plan(plan_id, as_of=now)
@@ -3240,6 +3293,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 event["event_type"] == _INTERLOCK_BLOCKED_EVENT_TYPE
                 and reason is not None
                 and reason in _INTERLOCK_REFUSAL_ERROR_CODES
+                and event["mode"] == order.mode
+                and event["exchange"] == self._get_exchange_name()
+                and canonical_wallet(event.get("wallet_public_id") or "")
+                == canonical_wallet(self.wallet_public_id)
             ):
                 await self._handle_interlock_blocked_submit(order, reason)
                 return
@@ -3288,14 +3345,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_order_id = await self._execute_live_order(order)
         except (LiveSubmitRefusalError, OrderNotionalWireBoundError) as exc:
             if not self._defer_possible_reduction(order, exc.refusal_reason):
-                await self._handle_interlock_blocked_submit(order, exc.refusal_reason)
+                await self._handle_submit_refusal(order, exc)
             return
-        except TradeCommandMaterialUnavailableError as exc:
+        except (
+            TradeCommandMaterialUnavailableError,
+            DispatchGuardUnavailableError,
+            DispatchRejectedError,
+        ) as exc:
             self._forget_pending_order(order.client_order_id)
             logger.critical(
-                "[{}] CREATE refused because durable request material is unproven: {}. "
-                "No venue rejection or retry CREATE is inferred.",
+                "[{}] CREATE {} held at dispatch: {}. No terminal inferred.",
                 exchange_name,
+                order.client_order_id,
                 exc,
             )
             return
@@ -3307,6 +3368,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 exchange_name,
                 exc,
             )
+            await self._record_refusal_before_send(order, f"credential rotation: {exc}")
             return
         except AmbiguousOrderSubmitError as e:
             await self._handle_ambiguous_submit(order, e)
@@ -3337,12 +3399,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _handle_breaker_open_submit(self, order: OrderRequestData) -> None:
         """Give a breaker-open submit its distinct, redispatch-safe disposition.
 
-        Breaker-open is authoritative not-submitted, but NOT a venue
-        rejection: an ``order_rejected`` row is deliberately excluded
-        from duplicate-submit evidence so the outbox may retry — a
-        breaker-open command must NOT blind-retry (the breaker may have
-        closed; a late redispatched frame would place an order the
-        engine no longer tracks). The sequence is therefore (#145 §2d):
+        An open breaker establishes that the order was never sent. A
+        delayed redispatch after the breaker closes could place an order
+        the engine no longer tracks. The sequence is therefore (#145 §2d):
         durable ``order_breaker_open`` event (IS submit evidence — the
         dup guard drops any in-flight redispatch), CAS the command row
         to FAILED (a terminal row can never be re-fetched by the
@@ -3392,7 +3451,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             already_recorded = isinstance(
                 self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(cid, "order_breaker_open")
+            ) and await self.repository.has_venue_event(
+                self._delivery_identity(cid), "order_breaker_open"
+            )
             if not already_recorded:
                 await self._record_venue_event(
                     {
@@ -3562,7 +3623,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         A block runs the distinct interlock-blocked disposition (a
         durable ``order_interlock_blocked`` terminal, then REJECTED) so a
         replayed frame can never execute after the mode later flips to
-        ``enabled``.
+        ``enabled``. An unreadable mode defers the command without asserting
+        that an operator chose to block it.
 
         Args:
             order: The incoming submit.
@@ -3570,15 +3632,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending: Original frame for a deferred retry. Adoption supersedes the retry.
 
         Returns:
-            True when the submit was blocked or the retry lost ownership.
+            True when the submit is blocked or deferred, or the retry lost ownership.
         """
         if exchange_name == ExchangeEnum.PAPER:
             return False
         mode = await self._read_live_trading_mode()
-        if pending is not None and self.pending_orders.get(order.client_order_id) is not pending:
+        if pending is not None and not self._owns_deferred_reduction(pending):
             return True
         if mode == _LIVE_TRADING_ENABLED:
             return False
+        if mode == _LIVE_TRADING_UNAVAILABLE:
+            logger.error("Holding CREATE {} until live mode can be verified", order.client_order_id)
+            if pending is not None and not self._defer_possible_reduction(
+                order, _INTERLOCK_REASON_MODE_UNAVAILABLE
+            ):
+                self._forget_pending_order(order.client_order_id)
+            return True
         reason = _INTERLOCK_REASON_BY_MODE.get(mode, _INTERLOCK_REASON_MODE_UNAVAILABLE)
         logger.warning(
             f"[{exchange_name}] Order {order.client_order_id} blocked by live-trading "
@@ -3586,6 +3655,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         await self._handle_interlock_blocked_submit(order, reason)
         return True
+
+    async def _handle_submit_refusal(
+        self, order: OrderRequestData, error: LiveSubmitRefusalError | OrderNotionalWireBoundError
+    ) -> None:
+        """Only explicit policy decisions and definite wire refusals can end dispatch.
+
+        The notional check wraps a failed read with its cause. A direct
+        cap violation has no cause, and a wire price refusal is an explicit
+        decision made by the adapter before attempting a send.
+        """
+        if isinstance(error, LiveSubmitRefusalError) and (
+            error.refusal_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+            or (
+                error.refusal_reason == LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+                and error.__cause__ is not None
+                and not isinstance(error.__cause__, OrderLimitPriceUnconfirmedError)
+            )
+        ):
+            self._forget_pending_order(order.client_order_id)
+            logger.error("Holding CREATE {} without pricing or wallet proof", order.client_order_id)
+            return
+        await self._handle_interlock_blocked_submit(order, error.refusal_reason)
 
     async def _handle_interlock_blocked_submit(self, order: OrderRequestData, reason: str) -> None:
         """Give an interlock-blocked submit its redispatch-safe disposition.
@@ -3644,7 +3735,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             already_recorded = isinstance(
                 self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(cid, _INTERLOCK_BLOCKED_EVENT_TYPE)
+            ) and await self.repository.has_venue_event(
+                self._delivery_identity(cid), _INTERLOCK_BLOCKED_EVENT_TYPE
+            )
             if not already_recorded:
                 await self._record_venue_event(
                     {
@@ -4931,7 +5024,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 continue
             try:
                 if isinstance(self.repository, SQLAlchemyRepository) and (
-                    await self.repository.has_venue_event(client_order_id, "order_terminal")
+                    await self.repository.has_venue_event(
+                        self._delivery_identity(client_order_id), "order_terminal"
+                    )
                 ):
                     self._clear_recorded_order_terminal(client_order_id)
                     continue
@@ -5175,7 +5270,48 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Honor existing venue evidence before requiring proof for a new CREATE."""
         if await self._is_duplicate_submit(order):
             return True
-        return await self._refuse_inconsistent_command_material(order)
+        if await self._refuse_inconsistent_command_material(order):
+            return True
+        try:
+            await self._require_dispatch_guard(order)
+        except (DispatchGuardUnavailableError, DispatchRejectedError) as exc:
+            logger.critical("CREATE {} held before dispatch: {}", order.client_order_id, exc)
+            return True
+        return False
+
+    @staticmethod
+    async def _read_submit_proof(read: Callable[[], Awaitable[None]]) -> None:
+        """Repeat a failed storage read once, before any wallet claim or network send.
+
+        A missing, conflicting or already resolved order is a completed read.
+        Only a storage failure with its underlying exception gets a fresh read.
+        """
+        try:
+            await read()
+            return
+        except TradeCommandMaterialUnavailableError as exc:
+            if exc.__cause__ is None or exc.reason not in {
+                "durable_request_proof_unavailable",
+                "history_or_dispatch_barrier_unavailable",
+            }:
+                raise
+        except DispatchGuardUnavailableError as exc:
+            if exc.__cause__ is None or isinstance(exc, DispatchAlreadyDeliveredError):
+                raise
+        await asyncio.sleep(_SUBMIT_PROOF_RETRY_DELAY_S)
+        await read()
+
+    async def _require_dispatch_guard(self, order: OrderRequestData) -> None:
+        """Block a live replay or an unguarded legacy CREATE before any venue action."""
+        exchange = self._get_exchange_name()
+        if exchange != ExchangeEnum.PAPER:
+            repository = self._require_repository()
+            key = GuardKey(self.wallet_public_id, exchange, order.client_order_id)
+            await self._read_submit_proof(
+                lambda: require_dispatch_guard(
+                    repository, key, order.instrument, order.side, order.quantity
+                )
+            )
 
     async def _require_consistent_command_material(self, order: OrderRequestData) -> None:
         """Require durable intent proof for every execution venue and storage backend."""
@@ -5185,8 +5321,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             raise TradeCommandMaterialUnavailableError(
                 None, "durable_execution_repository_unavailable"
             ) from exc
-        await require_consistent_execution_command(
-            repository, order, self.wallet_public_id, self._get_exchange_name()
+        await self._read_submit_proof(
+            lambda: require_consistent_execution_command(
+                repository, order, self.wallet_public_id, self._get_exchange_name()
+            )
         )
 
     async def _refuse_inconsistent_command_material(self, order: OrderRequestData) -> bool:
@@ -5201,6 +5339,53 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return True
         return False
+
+    def _order_resolution_store(self) -> OrderResolutionStore | None:
+        """Return the durable order-resolution store, or None without a SQL repository."""
+        repository = self.repository
+        if not isinstance(repository, SQLAlchemyRepository):
+            return None
+        return OrderResolutionStore(repository)
+
+    async def _record_refusal_before_send(self, order: OrderRequestData, reason: str) -> None:
+        """Record durably that a live order was refused before any venue send.
+
+        The coordinator's proof treats the refusal as terminal only while no
+        venue event and no dispatch marker exists for the order. A failed
+        write leaves the order guarded, which fails closed.
+        """
+        store = self._order_resolution_store()
+        wallet_public_id = order.wallet_public_id or self.wallet_public_id
+        if store is None or order.mode != ExecutionModeEnum.LIVE or not wallet_public_id:
+            return
+        key = GuardKey(wallet_public_id, self._get_exchange_name(), order.client_order_id)
+        try:
+            await store.refuse_before_send(key, reason, datetime.now(UTC))
+        except Exception:
+            logger.exception(
+                "Refusal before send for {} could not be recorded; its guard stays open",
+                order.client_order_id,
+            )
+
+    async def _park_for_recovery_review(self, order: OrderRow, reason: str) -> None:
+        """Hold the order-resolution guard of an order that recovery could not restore.
+
+        Until an owner reset, the coordinator refuses new exposure on the
+        order's wallet and instrument. A failed write is logged at CRITICAL;
+        the order's ordinary guard, if any, still blocks new exposure.
+        """
+        store = self._order_resolution_store()
+        if store is None:
+            return
+        try:
+            row = guard_row_for_order(order)
+            if row is not None:
+                await store.park_for_review(row, reason, datetime.now(UTC))
+        except Exception:
+            logger.opt(exception=True).critical(
+                "Order {} needs recovery review but its guard could not be held",
+                order.get("client_order_id"),
+            )
 
     async def _execute_live_order(self, order: OrderRequestData) -> str:
         """Execute an order on the exchange and return the exchange order ID.
@@ -5231,6 +5416,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if refusal is not None:
             raise ValueError(f"{refusal.error_code}: {refusal.message}")
         await self._require_consistent_command_material(order)
+        await self._require_dispatch_guard(order)
         order_request = _exchange_order_request_from_core(order, self.wallet_public_id)
         order_request.enforce_notional_bound = exchange_name == ExchangeEnum.KRAKEN
         order_request.prefer_quote_fee = _closes_in_quote_fees(order, exchange_name)
@@ -5239,13 +5425,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if isinstance(repository, SQLAlchemyRepository):
             version = self.loaded_credential_revision()
             loaded = None if version is None else (version.public_id, version.timestamp)
-            is_oneshot = await require_unrotated_submit(
-                repository,
-                order.client_order_id,
-                loaded,
-                wallet_public_id=self.wallet_public_id,
-                exchange=exchange_name,
-            )
+            try:
+                is_oneshot = await require_unrotated_submit(
+                    repository,
+                    order.client_order_id,
+                    loaded,
+                    wallet_public_id=self.wallet_public_id,
+                    exchange=exchange_name,
+                )
+            except OneshotCredentialRotationError, TradeCommandMaterialUnavailableError:
+                raise
+            except Exception as exc:
+                raise TradeCommandMaterialUnavailableError(
+                    None, "oneshot_journal_unavailable"
+                ) from exc
             order_request.prefer_quote_fee = is_oneshot or order_request.prefer_quote_fee
             order_request.preserve_limit_price = (
                 is_oneshot and order_request.side is OrderSideEnum.BUY
@@ -8417,7 +8610,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         try:
             already_durable = isinstance(
                 self.repository, SQLAlchemyRepository
-            ) and await self.repository.has_venue_event(client_order_id, "order_accepted")
+            ) and await self.repository.has_venue_event(
+                self._delivery_identity(client_order_id), "order_accepted"
+            )
             if not already_durable:
                 await self._record_venue_event(accept_event)
         except Exception:
