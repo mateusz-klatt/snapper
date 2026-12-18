@@ -2731,7 +2731,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
         pass and each attempt.
     """
     fixture = _Fixture()
-    fixture.symbols = ["XRP-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
+    fixture.symbols = ["TRX-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         if symbol == "DOT-USD":
@@ -2751,7 +2751,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     ):
         await worker.run_sweep()
     requested = [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list]
-    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "XRP-USD"]
+    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "TRX-USD"]
     end = NOW.replace(second=0)
     assert {call.args[1:] for call in fixture.client.get_closed_1m_candles.await_args_list} == {
         (end - timedelta(minutes=120), end)
@@ -2759,7 +2759,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     assert [call.args[0] for call in fixture.committed.await_args_list] == [
         "ADA-USD",
         "SOL-USD",
-        "XRP-USD",
+        "TRX-USD",
     ]
     assert [call.args[0] for call in sleep.await_args_list if call.args[0]] == [0.001] * 5
 
