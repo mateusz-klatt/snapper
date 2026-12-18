@@ -815,6 +815,70 @@ async def test_protective_replacement_rejection_refreshes_pending_cancel(
     assert fired_exit.service.plans[fired_exit.plan_id] == stored
 
 
+async def _record_short(repo: SQLAlchemyRepository, quantity: str) -> None:
+    """Record a fresh private wallet snapshot holding one short margin position."""
+    now = datetime.now(UTC)
+    evidence = WalletEvidence({}, {HALT_MARKET: WalletMarginSize(short=Decimal(quantity))})
+    async with repo.session() as session:
+        store = await LiveWalletStore.open(session, HALT_WALLET)
+        store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+async def test_first_protective_close_waits_for_the_open_entry_guard(
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str
+) -> None:
+    """Keep the stop armed while the entry order is unresolved and then close once.
+
+    Given: An unresolved entry order and a wallet snapshot that covers only part of it.
+    When: The stop fires, and fires again after a fresh snapshot covers the position.
+    Then: The first close is refused with the plan still armed, and one exit follows.
+    """
+    repo = plan_halt_repo
+    await set_live_mode(repo, "enabled")
+    await seed_cap_reduction_exemption(repo, "true")
+    async with repo.session() as session:
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=HALT_WALLET,
+                exchange="kraken",
+                client_order_id=str(uuid7()),
+                instrument=HALT_MARKET,
+                side="sell",
+                quantity=1.0,
+                opened_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+    await _record_short(repo, "0.4")
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+
+    await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    refused = await repo.get_execution_plan(plan_id, as_of=None)
+    assert refused is not None
+    assert (refused["status"], refused["last_error"]) == (ExecutionPlanStatusEnum.ARMED, None)
+    assert await _plan_commands(repo, plan_id) == []
+    state = service._halt_retry_state[plan_id]
+    assert (state.attempts, state.last_code) == (1, REFUSAL_CODE)
+
+    await _record_short(repo, "1")
+    state.next_attempt_at = datetime.now(UTC)
+    for _ in range(2):
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    [exit_order] = await _plan_commands(repo, plan_id)
+    assert (exit_order.side, exit_order.quantity, exit_order.reduce_only) == ("buy", 1.0, True)
+    closing = await repo.get_execution_plan(plan_id, as_of=None)
+    assert closing is not None and closing["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert plan_id not in service._halt_retry_state
+
+
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
 @pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
 async def test_protective_resolution_refusal_rolls_back_replacement(

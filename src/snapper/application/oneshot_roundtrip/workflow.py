@@ -78,7 +78,6 @@ from snapper.application.trade.live_wallet_admission import wallet_command_admis
 from snapper.core.engine_orders import ENGINE_BUY_ID
 from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
-from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
@@ -93,6 +92,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
+from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.repository import SQLAlchemyRepository
@@ -191,7 +191,7 @@ async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: Signa
 
     Ensures no claimed BUY or SELL vanishes silently in routing, drawdown, or
     target-already-reached sizing guards without updating the journal. A sell
-    refused with a code in :data:`LIVE_HALT_RETRYABLE_CODES` before its
+    refused with a code in :data:`EXIT_RETRYABLE_CODES` before its
     deadline returns to ``buy_filled`` so the next poll retries the exit.
 
     Args:
@@ -1445,10 +1445,11 @@ async def _refuse_admitted_leg(
 ) -> AdmissionResult:
     """End the round trip on a refusal, or release the exit claim for another poll.
 
-    The sell only closes the proven long. An unreadable halt latch, or a
-    reduction that is not provable yet, returns the journal to ``buy_filled``,
-    so the next poll claims the exit again with fresh evidence until the exit
-    deadline. Every other refusal, and any refusal of the buy, is an incident.
+    The sell only closes the proven long. An unreadable halt latch, a
+    reduction that is not provable yet, or an unresolved order on the scope
+    returns the journal to ``buy_filled``, so the next poll claims the exit
+    again with fresh evidence until the exit deadline. Every other refusal,
+    and any refusal of the buy, is an incident.
 
     Args:
         session: Reserved write transaction.
@@ -1460,7 +1461,7 @@ async def _refuse_admitted_leg(
     Returns:
         The handled result after commit.
     """
-    if side == "buy" or reason not in LIVE_HALT_RETRYABLE_CODES:
+    if side == "buy" or reason not in EXIT_RETRYABLE_CODES:
         await _commit_incident(session, row, now, reason)
         return _HANDLED
     logger.warning("One-shot exit for {} waits for the next poll: {}", row.strategy_name, reason)
