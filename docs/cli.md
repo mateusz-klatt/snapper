@@ -1393,8 +1393,9 @@ Errors are printed to stderr.
 
 Releases order-resolution guards of one live wallet and instrument when proof
 cannot release them. While a guard is open, the engine refuses every order on
-that wallet and instrument that could increase exposure. Only orders that are
-proven to reduce the booked position pass. See
+that wallet and instrument that could increase exposure. An order passes only
+when the fresh Kraken wallet snapshot proves that it can only reduce exposure,
+after other reservations and working orders are deducted. See
 [Order-resolution guard](operations.md#order-resolution-guard) for when a
 guard opens and when proof releases it. Check the venue first: after the reset,
 the engine trusts its booked position for that instrument again.

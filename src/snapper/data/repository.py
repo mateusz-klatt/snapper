@@ -1734,6 +1734,7 @@ warning forever about rows stuck at ``dispatched``. Superset of
 guard deliberately treats differently.
 """
 _ORDER_LIFECYCLE_LOOKUP_CHUNK_SIZE = 300
+_LIVE_FILL_ALIAS_WITNESS_LIMIT = 64
 _ORDER_RESOLVING_EVENT_TYPES: tuple[str, ...] = (
     "order_accepted",
     "order_rejected",
@@ -32623,6 +32624,40 @@ class SQLAlchemyRepository(Repository):
             "paired_group_id": ve.paired_group_id,
         }
 
+    async def get_live_fill_venue_events_touching_aliases(
+        self, shard_key: str, aliases: set[str]
+    ) -> list[VenueEventRow]:
+        """Read all alias witnesses in the live fill's shard, oldest first.
+
+        Include other orders and observations newer than a checkpoint so neither
+        an older matching witness nor a checkpoint can hide a conflicting row.
+        The caller verifies the exact wallet, mode, exchange and instrument.
+        Use the fixed event type so prepared plans can use the partial indexes.
+
+        Args:
+            shard_key: Shard of the live fill under review.
+            aliases: Native identifiers to match against both venue ID columns.
+
+        Returns:
+            The complete bounded witness set, or no evidence if the bound is exceeded.
+        """
+        query = (
+            select(VenueEvent)
+            .where(
+                VenueEvent.shard_key == shard_key,
+                VenueEvent.event_type == literal("fill_observed", literal_execute=True),
+                or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
+            )
+            .order_by(VenueEvent.id)
+            .limit(_LIVE_FILL_ALIAS_WITNESS_LIMIT + 1)
+        )
+        async with self.session() as session:
+            result = await session.execute(query)
+            rows = result.scalars().all()
+            if len(rows) > _LIVE_FILL_ALIAS_WITNESS_LIMIT:
+                return []
+            return [self._venue_event_to_row(row) for row in rows]
+
     async def get_venue_events_after(self, shard_key: str, after_id: int) -> list[VenueEventRow]:
         """Return venue events for a shard after the given watermark (id)."""
         async with self.session() as s:
@@ -37522,14 +37557,19 @@ class SQLAlchemyRepository(Repository):
             return [(str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in result.all()]
 
     async def get_checkpoint(
-        self, shard_key: str, as_of: datetime
+        self, shard_key: str, as_of: datetime | None
     ) -> TradeProjectionCheckpointRow | None:
-        """Return the active checkpoint for a shard, or None."""
+        """Return the shard checkpoint at a time, or its current version when time is None."""
+        active = (
+            (TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,)
+            if as_of is None
+            else where_active(TradeProjectionCheckpoint, as_of)
+        )
         async with self.session() as s:
             result = await s.execute(
                 select(TradeProjectionCheckpoint).where(
                     TradeProjectionCheckpoint.shard_key == shard_key,
-                    *where_active(TradeProjectionCheckpoint, as_of),
+                    *active,
                 )
             )
             cp = result.scalars().first()
@@ -37552,6 +37592,7 @@ class SQLAlchemyRepository(Repository):
                 "seen_exec_ids": cp.seen_exec_ids,
                 "checkpoint_at": cp.checkpoint_at,
                 "session_id": cp.session_id,
+                "wallet_public_id": cp.wallet_public_id,
                 "operator_public_id": cp.operator_public_id,
             }
             return row
