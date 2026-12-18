@@ -56,7 +56,7 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
-from snapper.data.repository import where_current_revision
+from snapper.data.models import where_current_revision
 
 type _FinancingState = Literal["spot", "margin", "unknown", "conflict"]
 type _PoolState = Literal["flat", "spot", "margin", "unknown", "conflict"]
