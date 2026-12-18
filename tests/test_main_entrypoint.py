@@ -115,7 +115,7 @@ def test_main_invokes_setup_and_app(monkeypatch: pytest.MonkeyPatch) -> None:
         "json_logs": False,
         "logfile": "data/log/snapper/snapper.log",
         "console_to_stderr": False,
-        "diagnose": True,
+        "diagnose": False,
     }
     assert app_calls == [((), {})]
 
@@ -289,7 +289,7 @@ def test_main_non_egress_subcommand_uses_default_logfile(
     main()
     _, kwargs = setup_calls[0]
     assert kwargs["logfile"] == "data/log/snapper/snapper.log"
-    assert kwargs["diagnose"] is True
+    assert kwargs["diagnose"] is False
 
 
 def test_main_feed_engine_subcommand_uses_feed_logfile(
@@ -542,7 +542,7 @@ class TestMain:
             json_logs=False,
             logfile="data/log/snapper/snapper.log",
             console_to_stderr=False,
-            diagnose=True,
+            diagnose=False,
         )
         mock_log_patches_status.assert_called_once_with()
         mock_app.assert_called_once()

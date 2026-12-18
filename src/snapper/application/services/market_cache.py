@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from itertools import pairwise
 from typing import Final
 from typing import Literal
 
@@ -81,6 +82,37 @@ _PRUNE_LOOP_INTERVAL_S = 60.0
 _STALE_AFTER_S = 6 * 60 * 60
 """Drop instruments not seen in this many seconds. 6 hours covers
 overnight kraken-spot lulls without losing prewarmed memory."""
+
+_HEAL_SCHEDULE_S: Final[tuple[float, ...]] = (120.0, 300.0, 600.0, 900.0)
+"""Seconds after prewarm at which the restart hole is read back from the database.
+
+The feed's post-restart catch-up writes the downtime minutes to the database
+only, never to the broker, and takes minutes to finish. Four batched passes
+spread over the first quarter hour pick those minutes up without ever
+polling the database once the restart window has passed.
+"""
+
+_HEAL_SLICE_TIMEOUT_S: Final[float] = 10.0
+"""Wall-clock timeout in seconds for a single restart-heal batch read.
+
+Bounds both pool checkout and SQL execution so a stalled database cannot
+pin the heal task indefinitely or block later scheduled passes.
+"""
+
+_HEAL_PASS_DEADLINE_S: Final[float] = 30.0
+"""Wall-clock ceiling in seconds for one restart-heal pass across all slices.
+
+When a degraded database exhausts this budget, remaining instruments keep a
+lower attempt count and rotate to the front of the next scheduled pass.
+"""
+
+_HEAL_MAX_SLICES_PER_PASS: Final[int] = 48
+"""Maximum batch reads issued by one restart-heal pass.
+
+At :data:`_PREWARM_INSTRUMENT_SLICE` instruments per set-based query this
+covers over 3,000 eligible instruments in one pass while placing a hard cap
+on SQL statements per pass regardless of catalog size.
+"""
 
 _TARGET_TIMEFRAME = "1m"
 """Cache only ingests the 1m timeframe; other frames are filtered out."""
@@ -282,6 +314,63 @@ def _snap_from_candle_data(candle: CandleData) -> CandleSnap:
     )
 
 
+def _interior_gaps(
+    snaps: Sequence[CandleSnap], current: CandleSnap | None
+) -> list[tuple[int, int]]:
+    """Return the ``(before_ms, after_ms)`` bounds of each run of missing minutes.
+
+    The in-flight bar counts as the right edge of the series when it is newer
+    than the deque's tail, because the hole a restart leaves sits exactly
+    between the prewarm tail and the first live minute.
+
+    Args:
+        snaps: Closed bars in chronological order.
+        current: The in-flight bar, if any.
+
+    Returns:
+        One pair per gap, the open times of the bars on either side of it.
+    """
+    bounds = [snap.open_at_ms for snap in snaps]
+    if current is not None and (not bounds or current.open_at_ms > bounds[-1]):
+        bounds.append(current.open_at_ms)
+    return [(before, after) for before, after in pairwise(bounds) if after - before > _MINUTE_MS]
+
+
+def _merge_gap_fill(
+    cached: Sequence[CandleSnap], fill: Sequence[CandleSnap], below_ms: int | None
+) -> tuple[deque[CandleSnap], int]:
+    """Fold database bars into a deque without displacing what it already holds.
+
+    A bar is taken only when its minute is missing, newer than the deque's
+    oldest bar and older than the in-flight bar. Bars already in the deque win,
+    since they are the live observation of the same window.
+
+    Args:
+        cached: The deque's current bars, chronological.
+        fill: Bars read back from the database.
+        below_ms: Open time of the in-flight bar, or ``None``.
+
+    Returns:
+        The merged deque, capped at the cache size, and how many bars were added.
+    """
+    held = {snap.open_at_ms for snap in cached}
+    floor = cached[0].open_at_ms if cached else None
+    added = [
+        snap
+        for snap in fill
+        if snap.open_at_ms not in held
+        and (floor is None or snap.open_at_ms > floor)
+        and (below_ms is None or snap.open_at_ms < below_ms)
+    ]
+    merged = sorted([*cached, *added], key=lambda snap: snap.open_at_ms)
+    return deque(merged, maxlen=_CACHE_CANDLE_LIMIT), len({snap.open_at_ms for snap in added})
+
+
+def _ms_to_datetime(open_at_ms: int) -> datetime:
+    """Convert an integer millisecond epoch to an aware UTC datetime."""
+    return datetime.fromtimestamp(open_at_ms / 1000, tz=UTC)
+
+
 def _snap_from_candle_row(row: CandleRow) -> CandleSnap:
     """Project a :class:`CandleRow` DB row to a :class:`CandleSnap`."""
     return CandleSnap(
@@ -333,15 +422,20 @@ class MarketCacheService:
         self._current: dict[tuple[AllExchange, str], CandleSnap] = {}
         self._last_seen_at: dict[tuple[AllExchange, str], float] = {}
         self._stats: dict[tuple[str, str], PairStats] = {}
+        self._prewarm_targets: dict[tuple[AllExchange, str], _PrewarmTarget] = {}
+        self._prewarm_tail_ms: dict[tuple[AllExchange, str], int] = {}
+        self._heal_due: list[float] = []
+        self._heal_attempts: dict[tuple[AllExchange, str], int] = {}
         self._zmq_context: zmq.asyncio.Context | None = None
         self._subscriber: ValidatedSubscriber | None = None
         self._ingest_task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[None] | None = None
+        self._heal_task: asyncio.Task[None] | None = None
         self._running = False
         self._listener_lock = asyncio.Lock()
 
     async def start(self, zmq_broker_xpub: str) -> None:
-        """Open the SUB socket, prewarm from DB, and spawn the ingest + prune tasks.
+        """Open the SUB socket, prewarm from DB, and spawn background tasks.
 
         Idempotent + restart-safe via :attr:`_listener_lock`. Empty
         ``zmq_broker_xpub`` skips socket setup entirely (test mode);
@@ -371,6 +465,7 @@ class MarketCacheService:
             self._running = True
             self._ingest_task = asyncio.create_task(self._ingest_loop())
             self._prune_task = asyncio.create_task(self._prune_loop())
+            self._heal_task = asyncio.create_task(self._heal_loop())
             logger.info(
                 "MarketCacheService: subscribed to {}* on {} (prewarmed {} instruments)",
                 _MARKET_TOPIC_PREFIX,
@@ -379,7 +474,7 @@ class MarketCacheService:
             )
 
     async def stop(self) -> None:
-        """Cancel ingest + prune tasks and dispose ZMQ resources. Idempotent."""
+        """Cancel ingest, prune, and heal tasks and dispose ZMQ resources. Idempotent."""
         async with self._listener_lock:
             await self._reap_unlocked()
 
@@ -388,13 +483,15 @@ class MarketCacheService:
         self._running = False
         ingest_task = self._ingest_task
         prune_task = self._prune_task
+        heal_task = self._heal_task
         subscriber = self._subscriber
         context = self._zmq_context
         self._ingest_task = None
         self._prune_task = None
+        self._heal_task = None
         self._subscriber = None
         self._zmq_context = None
-        for task in (ingest_task, prune_task):
+        for task in (ingest_task, prune_task, heal_task):
             if task is None:
                 continue
             task.cancel()
@@ -586,6 +683,9 @@ class MarketCacheService:
         started = asyncio.get_event_loop().time()
         as_of = datetime.now(UTC)
         targets, unresolved, skipped_exchanges = await self._collect_prewarm_targets(as_of)
+        self._prewarm_targets = {
+            (target.exchange, target.native_symbol): target for target in targets
+        }
         run = _PrewarmRun(
             targets=targets,
             as_of=as_of,
@@ -597,6 +697,9 @@ class MarketCacheService:
         for open_at_floor in (as_of - _PREWARM_LOOKBACK, None):
             if not await self._run_prewarm_pass(run, open_at_floor):
                 break
+        finished = asyncio.get_event_loop().time()
+        self._heal_due = [finished + offset for offset in _HEAL_SCHEDULE_S]
+        self._heal_attempts = {}
         warmed = sum(1 for count in run.counts.values() if count)
         empty = sum(1 for key, count in run.counts.items() if not count and key not in run.raised)
         failed = sum(1 for key, count in run.counts.items() if not count and key in run.raised)
@@ -613,8 +716,7 @@ class MarketCacheService:
         )
         if failed or skipped_exchanges:
             logger.warning(
-                "MarketCacheService prewarm degraded: {} instruments failed, "
-                "{} exchanges skipped",
+                "MarketCacheService prewarm degraded: {} instruments failed, {} exchanges skipped",
                 failed,
                 skipped_exchanges,
             )
@@ -745,6 +847,7 @@ class MarketCacheService:
         key = (exchange, native_symbol)
         async with self._lock:
             self._candles[key] = deque(snaps, maxlen=_CACHE_CANDLE_LIMIT)
+            self._prewarm_tail_ms[key] = snaps[-1].open_at_ms
             self._last_seen_at[key] = asyncio.get_event_loop().time()
         return len(snaps)
 
@@ -939,7 +1042,9 @@ class MarketCacheService:
           it and the series would carry the same ``open_at`` twice. The live
           value wins, being the later observation of the same window.
         - Incoming ``open_at`` less than current: drop as stale; rare,
-          debug-log only.
+          debug-log only. Minutes that never reach the broker, such as the
+          feed's post-restart catch-up, are read back from the database by
+          :meth:`_heal_restart_hole` instead.
         """
         key = (candle.exchange, candle.instrument)
         snap = _snap_from_candle_data(candle)
@@ -987,8 +1092,182 @@ class MarketCacheService:
                 self._candles.pop(key, None)
                 self._current.pop(key, None)
                 self._last_seen_at.pop(key, None)
+                self._prewarm_tail_ms.pop(key, None)
+                self._heal_attempts.pop(key, None)
         if stale:
             logger.info("MarketCacheService prune: dropped {} stale instruments", len(stale))
+
+    async def _heal_loop(self) -> None:
+        """Run the scheduled restart-hole passes independently of pruning.
+
+        Runs in its own background task so a slow or stalled database pool
+        cannot delay stale-key eviction in :meth:`_prune_loop`. Exits once
+        the finite restart schedule completes.
+        """
+        try:
+            while self._running and self._heal_due:
+                due_at = self._heal_due.pop(0)
+                delay = max(0.0, due_at - asyncio.get_event_loop().time())
+                await asyncio.sleep(delay)
+                if not self._running:
+                    break
+                await self._heal_restart_hole()
+        except asyncio.CancelledError:
+            logger.info("MarketCacheService: restart heal loop cancelled")
+            raise
+
+    async def _heal_restart_hole(self) -> None:
+        """Read the minutes after each prewarm tail back from the database.
+
+        Issue #709: after a restart, prewarm seeds the deque up to the last
+        minute already in the database, and the first live frame opens the
+        in-flight slot minutes later. The feed's catch-up writes the minutes in
+        between to the database only, so nothing delivered them to this cache
+        and the hole stayed until it aged out of the deque. The derived 5m, 15m
+        and 30m bars inherited it.
+
+        Only instruments with a gap that ends after their prewarm tail are read,
+        because prewarm already read the database up to that tail. Targets are
+        ordered by ascending heal attempt count so timed-out or budget-deferred
+        slices cannot starve later instruments on subsequent passes. Each slice
+        is read in one set-based query bounded to the cache size, floored at
+        ``max(earliest_tail, as_of - _PREWARM_LOOKBACK)`` for partition pruning,
+        and capped by :data:`_HEAL_SLICE_TIMEOUT_S`, :data:`_HEAL_PASS_DEADLINE_S`,
+        and :data:`_HEAL_MAX_SLICES_PER_PASS`. Only rows the database marks
+        complete are taken, so a provisional minute never becomes permanent
+        here. Gaps that open later, for example across a feed reconnect, are
+        outside this restart-only heal.
+        """
+        async with self._lock:
+            targets = self._restart_hole_targets()
+        if not targets:
+            return
+        as_of = datetime.now(UTC)
+        deadline = asyncio.get_event_loop().time() + _HEAL_PASS_DEADLINE_S
+        added = 0
+        for slices_run, index in enumerate(range(0, len(targets), _PREWARM_INSTRUMENT_SLICE)):
+            remaining = deadline - asyncio.get_event_loop().time()
+            if slices_run >= _HEAL_MAX_SLICES_PER_PASS or remaining <= 0:
+                logger.warning(
+                    "MarketCacheService restart heal pass bounded after {} slices "
+                    "({} targets deferred)",
+                    slices_run,
+                    len(targets) - index,
+                )
+                break
+            chunk = targets[index : index + _PREWARM_INSTRUMENT_SLICE]
+            self._record_heal_attempt(chunk)
+            added += await self._heal_slice(chunk, as_of, min(_HEAL_SLICE_TIMEOUT_S, remaining))
+        if added:
+            logger.info("MarketCacheService restart heal: added {} bars from the database", added)
+
+    def _record_heal_attempt(self, chunk: Sequence[tuple[_PrewarmTarget, int]]) -> None:
+        """Increment attempt counts so visited slices rotate behind unvisited ones."""
+        for target, _ in chunk:
+            key = (target.exchange, target.native_symbol)
+            self._heal_attempts[key] = self._heal_attempts.get(key, 0) + 1
+
+    def _restart_hole_targets(self) -> list[tuple[_PrewarmTarget, int]]:
+        """List prewarmed instruments with a gap after their prewarm tail.
+
+        Caller holds :attr:`_lock`. Ordered by ascending attempt count so
+        unvisited instruments run ahead of slices already attempted on a
+        previous pass.
+
+        Returns:
+            Each target with its prewarm tail in milliseconds.
+        """
+        targets: list[tuple[_PrewarmTarget, int]] = []
+        for key, target in self._prewarm_targets.items():
+            tail = self._prewarm_tail_ms.get(key)
+            cached = self._candles.get(key)
+            if tail is None or cached is None:
+                continue
+            gaps = _interior_gaps(cached, self._current.get(key))
+            if any(after > tail for _, after in gaps):
+                targets.append((target, tail))
+        targets.sort(
+            key=lambda item: self._heal_attempts.get((item[0].exchange, item[0].native_symbol), 0)
+        )
+        return targets
+
+    async def _heal_slice(
+        self,
+        chunk: Sequence[tuple[_PrewarmTarget, int]],
+        as_of: datetime,
+        timeout_s: float,
+    ) -> int:
+        """Read one batch of instruments within a deadline and fold complete rows in.
+
+        Args:
+            chunk: Targets with their prewarm tails.
+            as_of: Snapshot time threading the temporal query.
+            timeout_s: Hard ceiling in seconds for the repository batch read.
+
+        Returns:
+            Number of bars added across the batch.
+        """
+        floor = max(
+            _ms_to_datetime(min(tail for _, tail in chunk)),
+            as_of - _PREWARM_LOOKBACK,
+        )
+        try:
+            by_public_id = await asyncio.wait_for(
+                self.repository.get_latest_candles_for_instruments(
+                    [target.instrument_public_id for target, _ in chunk],
+                    _TARGET_TIMEFRAME,
+                    as_of,
+                    _CACHE_CANDLE_LIMIT,
+                    floor,
+                ),
+                timeout=timeout_s,
+            )
+        except TimeoutError:
+            logger.warning(
+                "MarketCacheService restart heal read timed out after {:.1f}s for {} instruments",
+                timeout_s,
+                len(chunk),
+            )
+            return 0
+        except Exception as exc:
+            logger.warning("MarketCacheService restart heal read failed: {}", exc)
+            return 0
+        added = 0
+        for target, _ in chunk:
+            rows = by_public_id.get(target.instrument_public_id, [])
+            added += await self._apply_heal_rows(
+                (target.exchange, target.native_symbol),
+                [row for row in rows if row["complete"] is True],
+            )
+        return added
+
+    async def _apply_heal_rows(
+        self, key: tuple[AllExchange, str], rows: Sequence[CandleRow]
+    ) -> int:
+        """Merge one instrument's complete rows into its live deque.
+
+        Args:
+            key: Exchange and native symbol.
+            rows: Complete rows read back from the database.
+
+        Returns:
+            Number of bars added.
+        """
+        if not rows:
+            return 0
+        async with self._lock:
+            cached = self._candles.get(key)
+            if cached is None:
+                return 0
+            current = self._current.get(key)
+            merged, added = _merge_gap_fill(
+                cached,
+                [_snap_from_candle_row(row) for row in rows],
+                None if current is None else current.open_at_ms,
+            )
+            if added:
+                self._candles[key] = merged
+            return added
 
     async def record_candle_for_test(self, candle: CandleData) -> None:
         """Test-only hook to push a candle through the dispatch path.

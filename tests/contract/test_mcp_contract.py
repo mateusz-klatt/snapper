@@ -118,14 +118,14 @@ def _build_contract_app(settings_service: Mock) -> Starlette:
 def _flag_on_service() -> Mock:
     """Return a :class:`SettingsService` mock with the AI flag enabled."""
     svc = Mock(spec=SettingsService)
-    svc.get_setting.return_value = True
+    svc.ai_integration_enabled.return_value = True
     return svc
 
 
 def _flag_off_service() -> Mock:
     """Return a :class:`SettingsService` mock with the AI flag disabled."""
     svc = Mock(spec=SettingsService)
-    svc.get_setting.return_value = False
+    svc.ai_integration_enabled.return_value = False
     return svc
 
 
@@ -160,11 +160,8 @@ class TestMcpFeatureFlagContract:
         Given: the settings service resolver returns ``None`` (lifespan
             has not initialized the singleton yet),
         When: an MCP request arrives,
-        Then: the feature-flag middleware treats the unresolved state
-            as the default-on flag and passes the request through to
-            the downstream handler. The wire contract surfaces
-            ``feature_disabled`` only when the flag is EXPLICITLY
-            set to ``false``.
+        Then: the request gets 503 ``feature_disabled`` and never
+            reaches the downstream handler.
         """
 
         def _echo(_request: Request) -> JSONResponse:
@@ -180,8 +177,8 @@ class TestMcpFeatureFlagContract:
             json=_JSONRPC_INITIALIZE,
         )
 
-        assert response.status_code == 200
-        assert response.json() == {"ok": True}
+        assert response.status_code == 503
+        assert response.json()["error_code"] == "feature_disabled"
 
 
 class TestMcpBearerAuthContract:

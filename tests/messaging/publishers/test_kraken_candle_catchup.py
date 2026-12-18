@@ -21,6 +21,7 @@ from uuid import uuid7
 import pytest
 from freezegun import freeze_time
 from freezegun.api import FrozenDateTimeFactory
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
@@ -351,6 +352,37 @@ async def test_attempt_timeout_does_not_retry_the_same_symbol_inline() -> None:
     await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
     assert fixture.client.get_closed_1m_candles.await_count == 1
     fixture.committed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["fetch", "read"])
+async def test_a_timed_out_attempt_names_the_phase_it_stalled_in(phase: str) -> None:
+    """A timeout says whether it stalled fetching history or reading under the database.
+
+    Given: An attempt that stalls either in the REST fetch or in the missing-candle read.
+    When: Its attempt deadline expires.
+    Then: The unresolved warning names that phase and how long it had run.
+    """
+    fixture = _Fixture()
+
+    async def stall(*_args: object) -> list[CandleUpdate]:
+        await asyncio.Event().wait()
+        return []
+
+    if phase == "fetch":
+        fixture.client.get_closed_1m_candles.side_effect = stall
+    else:
+        fixture.client.get_closed_1m_candles.return_value = []
+        fixture.repository.filter_missing_candles = AsyncMock(side_effect=stall)
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        await fixture.worker(CatchupPolicy(attempt_seconds=0.001)).run_pass()
+    finally:
+        logger.remove(sink)
+    unresolved = [m for m in messages if "catchup symbol unresolved" in m]
+    assert len(unresolved) == 1
+    assert f"error=TimeoutError phase={phase} phase_s=" in unresolved[0]
 
 
 @pytest.mark.asyncio
@@ -1099,12 +1131,12 @@ async def test_catchup_prioritizes_cached_exact_inputs_and_bounds_broad_subscrip
         ]
         assert publisher._catchup_strategy_priority(ordinary[:2], static) == ordinary[:1]
         fixture.client.get_closed_1m_candles.reset_mock()
-        for _ in range(6):
+        for _ in range(9):
             await worker.run_pass()
     regular = fixture.client.get_closed_1m_candles.await_args_list
     visited = [call.args[0] for call in regular]
     assert set(static).issubset(visited)
-    assert visited[::3] == ordinary[5:11]
+    assert visited[::3] == [*ordinary[5:], *ordinary[5:7]]
     assert (regular[0].args[2] - regular[0].args[1]).total_seconds() == 120 * 60
 
 
@@ -1874,7 +1906,7 @@ async def test_a_snapshot_reservation_is_returned_again_within_the_bound(
 
 @pytest.mark.asyncio
 async def test_an_expired_snapshot_is_read_again(monotonic_clock: _MonotonicClock) -> None:
-    """No answer is used more than two monotonic seconds after its read began.
+    """No answer is used more than two monotonic seconds after its read returned.
 
     Given: A window snapshot and a key whose write was since acknowledged.
     When: The key is resolved again two and a half seconds later.
@@ -1890,28 +1922,60 @@ async def test_an_expired_snapshot_is_read_again(monotonic_clock: _MonotonicCloc
 
 
 @pytest.mark.asyncio
-async def test_a_read_that_outlasts_the_bound_installs_nothing(
+async def test_a_slow_read_answers_every_key_that_waited_for_it(
     monotonic_clock: _MonotonicClock,
 ) -> None:
-    """A window read that itself takes longer than the lifetime is never trusted.
+    """A read slower than the lifetime is used, so the next key does not repeat it.
 
     Given: A window read that takes three monotonic seconds.
-    When: A key of that window is resolved.
-    Then: No snapshot is installed and the key takes the per-key lookup.
+    When: Two keys of that window are resolved one after the other.
+    Then: The one read answers both, no per-key lookup runs, and an absent key
+        gets the deterministic ID that every other writer would give it.
+    """
+    publisher, repository = _snapshot_publisher({OTHER_INSTRUMENT_ID: "stored-id"})
+
+    async def _slow_read(*_args: object) -> dict[str, str]:
+        """Return the stored window after advancing the clock past the bound."""
+        monotonic_clock.now += 3.0
+        return {OTHER_INSTRUMENT_ID: "stored-id"}
+
+    repository.get_canonical_candle_public_ids.side_effect = _slow_read
+    reserved = await _resolve_test_identity(publisher)
+    assert await _resolve_other_identity(publisher) == "stored-id"
+    assert reserved == deterministic_candle_public_id(INSTRUMENT_ID, "1m", START)
+    repository.get_canonical_candle_public_ids.assert_awaited_once()
+    repository.get_canonical_candle_public_id.assert_not_awaited()
+    assert publisher._identity_last_read_ms == 3000.0
+    assert publisher._identity_counters == {
+        "snapshot_answers": 2,
+        "snapshot_reads": 1,
+        "snapshot_reads_slow": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_slow_failed_read_is_not_repeated_by_the_next_key(
+    monotonic_clock: _MonotonicClock,
+) -> None:
+    """The pause after a failed read counts from the failure, not from the read's start.
+
+    Given: A window read that fails after three monotonic seconds.
+    When: Two keys of that window are resolved one after the other.
+    Then: The read runs once and both keys take the per-key lookup.
     """
     publisher, repository = _snapshot_publisher()
 
-    async def _slow_read(*_args: object) -> dict[str, str]:
-        """Return an empty window after advancing the clock past the bound."""
+    async def _failing_read(*_args: object) -> dict[str, str]:
+        """Fail after advancing the clock past the bound."""
         monotonic_clock.now += 3.0
-        return {}
+        raise TimeoutError
 
-    repository.get_canonical_candle_public_ids.side_effect = _slow_read
+    repository.get_canonical_candle_public_ids.side_effect = _failing_read
     await _resolve_test_identity(publisher)
-    assert publisher._identity_snapshots == {}
-    repository.get_canonical_candle_public_id.assert_awaited_once_with(INSTRUMENT_ID, "1m", START)
-    assert publisher._identity_counters["per_key_lookups.read_expired"] == 1
-    assert publisher._identity_counters["snapshot_reads_expired"] == 1
+    await _resolve_other_identity(publisher)
+    repository.get_canonical_candle_public_ids.assert_awaited_once()
+    assert repository.get_canonical_candle_public_id.await_count == 2
+    assert publisher._identity_counters["per_key_lookups.read_failed"] == 2
 
 
 @pytest.mark.asyncio
@@ -2699,7 +2763,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
         pass and each attempt.
     """
     fixture = _Fixture()
-    fixture.symbols = ["XRP-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
+    fixture.symbols = ["TRX-USD", "ADA-USD", "DOT-USD", "SOL-USD"]
 
     async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
         if symbol == "DOT-USD":
@@ -2719,7 +2783,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     ):
         await worker.run_sweep()
     requested = [call.args[0] for call in fixture.client.get_closed_1m_candles.await_args_list]
-    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "XRP-USD"]
+    assert requested == ["ADA-USD", "DOT-USD", "SOL-USD", "TRX-USD"]
     end = NOW.replace(second=0)
     assert {call.args[1:] for call in fixture.client.get_closed_1m_candles.await_args_list} == {
         (end - timedelta(minutes=120), end)
@@ -2727,7 +2791,7 @@ async def test_sweep_visits_every_symbol_once_and_survives_one_failure() -> None
     assert [call.args[0] for call in fixture.committed.await_args_list] == [
         "ADA-USD",
         "SOL-USD",
-        "XRP-USD",
+        "TRX-USD",
     ]
     assert [call.args[0] for call in sleep.await_args_list if call.args[0]] == [0.001] * 5
 
@@ -5785,3 +5849,91 @@ def test_kraken_early_recovery_waits_for_a_client() -> None:
     publisher, _send = _live_hour_publisher()
     publisher._exchange_client = None
     publisher._apply_fast_dark_recovery()
+
+
+@pytest.mark.asyncio
+async def test_eth_eur_heals_over_five_hour_gap_without_running_strategy() -> None:
+    """Include ETH-EUR in default priority catchup so >5h gaps heal without a running strategy.
+
+    Given: A 1,500-symbol wildcard roster containing ETH-EUR with no running strategy
+        and a missing ETH-EUR minute 5 hours 5 minutes before the closed horizon.
+    When: Three default regular passes run.
+    Then: ETH-EUR is visited within three passes using the 719-minute priority lookback,
+        commits the >5h-old candle, and notifies repair.
+    """
+    fixture = _Fixture()
+    fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(CatchupPolicy.priority_symbols)
+    horizon = NOW.replace(second=0)
+    stale_open = horizon - timedelta(minutes=305)
+    stale_candle = replace(_candle(symbol="ETH-EUR"), interval_begin=stale_open)
+
+    async def fetch(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        """Return a >5h-old ETH-EUR candle only when requested inside the window."""
+        if symbol == "ETH-EUR" and start <= stale_open < end:
+            return [stale_candle]
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = fetch
+    fixture.repository.insert_missing_candles.side_effect = lambda rows: list(rows)
+    worker = fixture.worker()
+    for _ in range(3):
+        await worker.run_pass()
+    eth_calls = [
+        call
+        for call in fixture.client.get_closed_1m_candles.call_args_list
+        if call.args[0] == "ETH-EUR"
+    ]
+    assert len(eth_calls) == 1
+    assert eth_calls[0].args == ("ETH-EUR", horizon - timedelta(minutes=719), horizon)
+    fixture.repository.insert_missing_candles.assert_awaited_once()
+    assert fixture.repository.insert_missing_candles.call_args.args[0][0]["open_at"] == stale_open
+    fixture.committed.assert_awaited_once_with(
+        "ETH-EUR", horizon - timedelta(minutes=719), horizon, frozenset({stale_open})
+    )
+
+
+@pytest.mark.asyncio
+async def test_valuation_pairs_are_served_within_five_passes_on_a_wildcard_roster() -> None:
+    """Pairs late in the alphabet do not wait for the roster sweep to heal.
+
+    Given: A 1,500-symbol wildcard roster with every default priority pair and no strategy.
+    When: Five default regular passes run.
+    Then: Each priority pair, the stablecoin pairs and XRP-USD included, is requested
+        once with the 719-minute lookback.
+    """
+    fixture = _Fixture()
+    pairs = CatchupPolicy.priority_symbols
+    assert {"USDC-EUR", "USDC-USD", "USDT-EUR", "USDT-USD", "XRP-USD"} <= set(pairs)
+    fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(pairs)
+    fixture.client.get_closed_1m_candles.return_value = []
+    worker = fixture.worker()
+    for _ in range(5):
+        await worker.run_pass()
+    horizon = NOW.replace(second=0)
+    served = [
+        call.args
+        for call in fixture.client.get_closed_1m_candles.call_args_list
+        if call.args[0] in pairs
+    ]
+    assert served == [(pair, horizon - timedelta(minutes=719), horizon) for pair in pairs]
+
+
+def test_eth_eur_receives_priority_reconnect_replay_dark_recovery_and_repair_protection() -> None:
+    """Protect ETH-EUR across reconnect replay, fast dark recovery, and repair eviction.
+
+    Given: A Kraken publisher with no running strategies cached.
+    When: Reconnect replay ordering, fast dark recovery, and repair protection are checked.
+    Then: ETH-EUR is included through the default catchup priority pool.
+    """
+    publisher, _send = _live_hour_publisher()
+    client = MagicMock()
+    publisher._exchange_client = client
+    publisher._apply_fast_dark_recovery()
+    assert "ETH-EUR" in CatchupPolicy.priority_symbols
+    assert "ETH-EUR" in client.set_fast_trade_dark_recovery.call_args.args[0]
+    assert publisher._candle_repair_key_protected(_CandleRepairKey("ETH-EUR", "1h", START))
+    with patch(
+        "snapper.messaging.publishers.kraken.kraken_websocket_to_native",
+        lambda wire: wire.replace("/", "-"),
+    ):
+        assert publisher._replay_subscription_first({"channel": "trade", "symbol": ["ETH/EUR"]})

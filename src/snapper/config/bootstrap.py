@@ -212,7 +212,11 @@ class BootstrapSettingsLoader(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        hide_input_in_errors=True,
     )
     db_url: str = Field(default="sqlite+aiosqlite:///./data/snapper.db", alias="DB_URL")
     snapper_env: str = Field(default="development", alias="SNAPPER_ENV")
@@ -371,14 +375,17 @@ class BootstrapSettingsLoader(BaseSettings):
         normalized = value.strip().lower()
         if normalized not in SUPPORTED_ENVIRONMENTS:
             supported = ", ".join(sorted(SUPPORTED_ENVIRONMENTS))
-            raise ValueError(f"SNAPPER_ENV must be one of {supported}, got {value!r}")
+            raise ValueError(f"SNAPPER_ENV must be one of {supported}")
         return normalized
 
     @field_validator("mcp_public_resource_url", "mcp_oauth_issuer")
     @classmethod
     def _validate_mcp_oauth_url(cls, value: str) -> str:
         """Require one exact canonical HTTP(S) URL without a trailing slash."""
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            raise ValueError("MCP OAuth URLs must be absolute HTTP(S) URLs") from None
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("MCP OAuth URLs must be absolute HTTP(S) URLs")
         if parsed.query or parsed.fragment:

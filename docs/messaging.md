@@ -1046,7 +1046,8 @@ newest cached key, the publisher holds its identity gate and does this:
 - It takes a **window identity snapshot**: one fenced read of every known
     instrument's identity at that timeframe and opening, under the same writer
     protocol as the per-key lookup. A snapshot answers for two monotonic
-    seconds; a key it finds absent reserves its deterministic id, which is
+    seconds after its read returned, however long the read took, so a busy
+    database does not make every key repeat the read; a key it finds absent reserves its deterministic id, which is
     written into the snapshot at once.
 - Every key with a live write of this process that is not known to be
     committed is excluded from the read, because that write may commit while
@@ -1074,12 +1075,16 @@ Measured on production on 2026-11-11, the per-key lookup alone cost 5.5 to
 minute, so that came to 8 to 15 seconds of every minute; one window read costs
 about 20 ms.
 
-The stated gap is up to two seconds of additional observation staleness. That
+The stated gap is the read's own duration plus up to two seconds of additional
+observation staleness. A key the read found absent gets the same deterministic
+id from every writer, so a commit missed in that gap differs only if its writer
+runs code from before deterministic ids. The heartbeat counts reads of more
+than two seconds as `snapshot_reads_slow`. That
 includes bypassing a reconciliation wait that starts in between: another
 process's catchup or repair that takes the writer fence after the read is not
 waited for. Such a commit may not be adopted at publication. The stored row
 still keeps one id, but how long a published id can differ from the stored
-one is not bounded by the two seconds. `candle_identity_window_snapshot`
+one is not bounded by that gap. `candle_identity_window_snapshot`
 switches the snapshot off; see [configuration](configuration.md).
 
 From the instant `candle_identity_deterministic_from` names, a key whose opening
@@ -1433,13 +1438,65 @@ Thresholds are configurable via `write_buffer_flush_ms`,
 and `write_buffer_trade_max_rows` settings (cached at publisher start,
 require process restart to change).
 
-The write queues are bounded (20 000 rows for ticks and candles, 5 000 for
+The write queues are bounded (20 000 rows for ticks and candles, 400 000 for
 trades) with drop-oldest overflow: when a queue is full, the enqueue helper
 evicts the oldest queued row to make room for the new one and emits a
-rate-limited `WARNING` with the drop count. This is a persistence backlog,
-separate from wire delivery: those rows were already published over ZMQ,
-although publication does not prove subscriber receipt. Queue eviction skips
-their DB persistence.
+rate-limited `WARNING`. This is a persistence backlog, separate from wire
+delivery: those rows were already published over ZMQ, although publication
+does not prove subscriber receipt. Queue eviction skips their DB persistence.
+
+#### Tick Persistence Telemetry, Loss Containment, and Gap Signalling (#675)
+
+The tick writer separates **delayed writes** from **permanent quote loss** and
+reports both with bounded logs and structured heartbeat/status telemetry
+(`src/snapper/messaging/publishers/tick_writer_telemetry.py`):
+
+- **Delayed writes (`state="delayed"`):** crossing 80% queue depth (16 000 /
+    20 000) or retrying an in-flight batch after a transient database
+    disconnect (`_WriterSessionLostError`) records backlog depth, queue age,
+    and `delayed_batches_total` without marking quotes lost
+    (`quote_history_complete` stays `true`; heartbeat status stays `healthy`).
+    Delayed-backlog warnings are capped at one line per 30 s.
+- **Permanent quote persistence loss (`state="loss"`):** queue-full drop-oldest
+    evictions (`evicted_rows_total`), non-retryable `_flush_tick_batch`
+    failures (`flush_dropped_rows_total`), and rows abandoned when a dead
+    writer exits before shutdown drain (`shutdown_dropped_rows_total`)
+    increment `lost_rows_total`, flip `quote_history_complete` to `false` for
+    the remainder of the publisher session, and record
+    `oldest_affected_event_at`, `latest_affected_event_at`,
+    `affected_instrument_count`, and bounded `top_affected_instruments`
+    (top 10 in heartbeats/status, top 5 in logs). Queue-full warnings are
+    rate-limited to at most one line per 30 s.
+- **Recovery & latency:** each committed flush records
+    `last_flush_latency_ms`, `max_flush_latency_ms`, and `TickProbe` writer
+    stages (`writer_upsert_call`, `writer_flush_total`). When a clean flush
+    drains depth to at or below 25% capacity (`<= 5 000`) with zero tick flush
+    errors, one recovery summary is logged (`INFO` after delayed-only backlog;
+    `WARNING` after permanent loss), `recovery_count` and `last_recovery_at`
+    update, and `state` returns to `"healthy"`.
+- **Consumer gap signalling:** every publisher heartbeat carries
+    `meta.tick_writer` (also mirrored in `get_status()["tick_writer"]` and
+    cached on `strategy._feed_heartbeats[exchange]["tick_writer"]`). While a
+    loss episode is active, the heartbeat emits `status="warning"` with
+    `meta.degraded_code="tick_persistence_loss"` and `meta.degraded_reason`
+    (driving `CriticalSystemErrorRule` automatically and clearing once
+    recovered), while `quote_history_complete=false` and the affected
+    event-time window remain visible to consumers requiring complete persisted
+    quote history.
+- **Shutdown safety:** `_stop_tick_pipeline()` races `queue.join()` against
+    `_tick_writer_task` so an early writer exit cannot deadlock shutdown,
+    draining and accounting any remaining rows under
+    `shutdown_dropped_rows_total`.
+- **Independent planes & non-recoverability:** Kraken and Walutomat expose no
+    historical multi-instrument top-of-book quote backfill endpoint (only
+    point-in-time `get_ticker`), so evicted or flush-dropped `ticks` rows are
+    permanently lost from PostgreSQL unless captured live from ZMQ
+    `market.{exchange}.{instrument}.ticks`. Trade persistence
+    (`_trade_write_queue`, reconcilable via Kraken Spot trade history) and
+    candle persistence (`_candle_write_queue`, recoverable via Kraken OHLC
+    catch-up and synthesized rebuild) are separate pipelines; candle
+    completeness must never be inferred from quote persistence alone, nor vice
+    versa.
 
 If a writer task's database session is lost mid-flush, the task holds its
 unflushed rows, reopens the session with capped exponential backoff (1 s
@@ -1479,6 +1536,13 @@ integrity skip, and rows a full write queue evicts before the writer reaches
 them, are counted in the heartbeat's `meta.candle_rows_lost` and
 logged with their SQLSTATE.
 
+A live candle that fails before it reaches the writer, for example on a
+statement timeout of its identity read, is counted there too. The history
+catch-up, where the venue has one, is asked to refill it, and the candle loop
+goes on with the next item. Only five failures in a row, or the failure of a
+stream break, end the loop. It then restarts after two seconds with a new
+stream, and the bars still waiting in the old one are lost.
+
 Every transaction that takes a lock on `candles` (or on another table the
 daily partition cutover locks) that blocks the live candle writer records
 when it asked for the lock and when it got it. Once the database has
@@ -1490,7 +1554,75 @@ held_s=... wait_s=...`, where `path` is the repository method or partition
 step that took the lock. A lock request that fails after waiting that long
 is logged too, as `outcome=lock_failed`, because a waiting request already
 queues the writer behind it. This names the holder behind a burst of candle
-writer lock timeouts.
+writer lock timeouts. Each line also gives `db_s`, the time from sending each
+statement the holder ran after the grant until its cursor returned (driver,
+network and database waits included; failed statements and the commit left
+out), and their count, `statements`. A hold much longer than `db_s` was spent
+between statements while the lock stayed held, in the process or in the
+commit. A Kraken candle catch-up attempt
+that times out names the step it stalled in, `phase=resolve`, `fetch` (REST
+history through the egress pool), `read` or `commit` (writes under the fence),
+and `phase_s`, how long that step had run.
+
+**Per-instrument PostgreSQL candle locks (Stage B1 -> B2).** Every PostgreSQL
+transaction that writes to `candles`, or reads `candles` under the writer fence
+to decide a write, acquires locks in one global order: first the table lock on
+`public.candles`, and then transaction-scoped advisory locks in namespace `673`
+(`snapper.data.candle_instrument_locks`) for every touched instrument in
+ascending signed 32-bit CRC-32 order. Valid UUID strings are normalised to
+canonical lowercase hyphenated form before hashing so different spellings of
+the same PostgreSQL `UUID` map to the same key.
+
+- Writers that take `ROW EXCLUSIVE` on `public.candles` take their instrument
+  advisory locks **shared** (`pg_advisory_xact_lock_shared`), so live writers
+  and additive inserts do not block each other on the same or different
+  instruments.
+- Reconcilers and fenced reads (`SHARE ROW EXCLUSIVE` in Stage B1) take their
+  instrument advisory locks **exclusive** (`pg_advisory_xact_lock`), so they
+  serialise only against writers and reconcilers touching the same instruments
+  once Stage B2 lowers their table lock mode to `ROW EXCLUSIVE`.
+- A shared set of more than 128 instruments, such as the canonical identity
+  snapshot a publisher reads at start, takes one wide key (namespace `672`)
+  shared in place of its instrument keys, so it uses one entry of PostgreSQL's
+  shared lock table. Reconcilers take the wide key exclusive before their
+  instrument keys. They therefore run one at a time, also after Stage B2, and
+  a wide read waits for any reconciler.
+- Budgeted callers share a single `1000 ms` total wait budget across all
+  instrument keys in the statement (clamped to any tighter session
+  `lock_timeout`, restoring the prior `lock_timeout` on return, and raising
+  `lock_not_available` / `55P03` on expiry). Maintenance writers that wait
+  without a lock-timeout bound (`supersede_current_candles` and
+  `delete_exported_closed_candles`) explicitly take `LOCK TABLE public.candles
+  IN ROW EXCLUSIVE MODE` first and then unbudgeted shared advisory locks, so
+  they preserve both their wait semantics and the global table-before-advisory
+  order.
+- Partition cutover steps (`daily_partitions`) keep `ACCESS EXCLUSIVE` on
+  `public.candles`, which still conflicts with every writer's `ROW EXCLUSIVE`
+  table lock.
+- **Two-stage deployment:** Stage B1 deploys these advisory locks while
+  reconcilers still hold `SHARE ROW EXCLUSIVE` on `public.candles`. Once every
+  running process and scheduled command runs Stage B1, Stage B2 lowers
+  reconcilers to `ROW EXCLUSIVE` with zero mixed-binary window.
+
+| Repository operation / scheduled path | Stage B1 table lock | Advisory lock mode | Wait budget | Planned Stage B2 table lock |
+| --- | --- | --- | --- | --- |
+| `upsert_candles` (live feed writers) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `get_canonical_candle_public_id` (fenced identity read) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `get_canonical_candle_public_ids` (fenced window snapshot) | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_native_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_calculated_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_synthesized_candles` | `ROW EXCLUSIVE` | shared | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `insert_missing_candles` (catchup) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `correct_false_zero_candles` (repair) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `rebuild_synthesized_candles` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `upsert_historical_synthesized_candles` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `commit_repaired_synthesized_candle` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `void_candle_versions` | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `observe_candle_void` (fenced read) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `restore_candle_archive_batch` (archiver restore) | `SHARE ROW EXCLUSIVE` | exclusive | budgeted (1 s) | `ROW EXCLUSIVE` |
+| `supersede_current_candles` | `ROW EXCLUSIVE` | shared | unbudgeted | `ROW EXCLUSIVE` |
+| `delete_exported_closed_candles` (archiver prune) | `ROW EXCLUSIVE` | shared | unbudgeted | `ROW EXCLUSIVE` |
+| `daily_partitions` attach / detach / cutover | `ACCESS EXCLUSIVE` | none | step timeout | `ACCESS EXCLUSIVE` |
 
 Per-stream flush error counters (`_flush_errors`) drive the heartbeat
 `status` field: `"warning"` if any stream has errors, `"healthy"` otherwise.

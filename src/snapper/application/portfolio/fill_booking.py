@@ -33,6 +33,14 @@ class AmbiguousSpotFinancingError(ValueError):
 FLAT_POSITION_TOLERANCE: Final[float] = 1e-12
 """Quantity magnitude at or below which residual position dust snaps to flat."""
 
+SPOT_POOL_DUST_QUANTITY: Final[float] = 1.5e-8
+"""Largest Kraken Spot remainder that a differently financed fill may supersede.
+
+Kraken quotes base quantities to eight decimals, so an order rounded to the
+venue step can leave one step (``1e-8``) behind. The extra half step absorbs
+binary rounding without admitting a two-step remainder.
+"""
+
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
 PROJECTION_CALC_VERSION = 5
@@ -250,6 +258,46 @@ def resolve_effective_signed_quantity(
         leverage=leverage,
     )
     return clamp_signed_quantity(position_qty, signed_qty, allow_short=allow_short)
+
+
+def spot_pool_before_fill(
+    exchange: str,
+    position_qty: float,
+    pool_spot_financing: SpotPoolFinancing | None,
+    spot_financing: SpotFillFinancing | None,
+) -> tuple[float, SpotPoolFinancing | None]:
+    """Return the pool a fill books against, ending a superseded dust cycle.
+
+    Selling a position rounded to the venue step can leave one step of
+    inventory, which keeps the pool open under its original financing. Cash
+    holdings and margin positions are separate venue inventories, so a later
+    fill with the other financing never trades that remainder: it starts its
+    own cycle from flat. The remainder is dropped from the projection and stays
+    in the venue account.
+
+    Only proven and different financing on both sides ends the cycle. Larger
+    remainders and ``unknown`` or ``conflict`` evidence are returned unchanged
+    so :func:`validate_spot_pool_financing` still refuses them.
+
+    Args:
+        exchange: Immutable execution venue identity.
+        position_qty: Signed position quantity held before the fill.
+        pool_spot_financing: Active financing of the open pool, when known.
+        spot_financing: Durable financing classification of the incoming fill.
+
+    Returns:
+        ``(0.0, None)`` when the fill supersedes a dust remainder, otherwise
+        the unchanged quantity and financing.
+    """
+    unchanged = (position_qty, pool_spot_financing)
+    if exchange != ExchangeEnum.KRAKEN or spot_financing not in ("spot", "margin"):
+        return unchanged
+    if not FLAT_POSITION_TOLERANCE <= abs(position_qty) <= SPOT_POOL_DUST_QUANTITY:
+        return unchanged
+    active = "margin" if pool_spot_financing is None and position_qty < 0 else pool_spot_financing
+    if active not in ("spot", "margin") or active == spot_financing:
+        return unchanged
+    return 0.0, None
 
 
 def validate_spot_pool_financing(
