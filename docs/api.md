@@ -4457,8 +4457,10 @@ REST counterpart to the `submit_ai_review_decision` MCP tool. Body is
 `decision` is `"approve"` or `"reject"` (validated against
 `AiReviewDecisionEnum`; unknown values yield `422` with
 `error_code='invalid_decision'`). `rationale` is optional free
-text, ≤ 4096 chars per the `ai_reviews.rationale` column
-constraint. Requires `submit:ai_review_decision`, resolved through the same
+text of at most 4096 characters, the width of the `ai_reviews.rationale`
+column. A longer one yields `422` with `error_code='rationale_too_long'` and
+leaves the review open, so a shorter retry can still resolve it. The MCP tool
+returns the same `error_code`. Requires `submit:ai_review_decision`, resolved through the same
 capability projection the `submit_ai_review_decision` MCP tool uses for both
 visibility and execution, so one delegate token behaves identically on either
 transport.
