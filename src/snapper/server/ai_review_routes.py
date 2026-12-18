@@ -63,6 +63,7 @@ from snapper.application.ai_review.service import ERROR_DECISION_ALREADY_RECORDE
 from snapper.application.ai_review.service import ERROR_NOT_AUTHORIZED
 from snapper.application.ai_review.service import ERROR_NOT_SELECTED_BEFORE_FANOUT
 from snapper.application.ai_review.service import ERROR_PEER_RESOLVED
+from snapper.application.ai_review.service import ERROR_RATIONALE_TOO_LONG
 from snapper.application.ai_review.service import ERROR_REVIEW_EXPIRED
 from snapper.application.ai_review.service import ERROR_REVIEW_NOT_FOUND
 from snapper.application.ai_review.service import get_ai_review_service
@@ -107,6 +108,7 @@ _HTTP_STATUS_BY_ERROR_CODE: dict[str, int] = {
     ERROR_NOT_SELECTED_BEFORE_FANOUT: status.HTTP_409_CONFLICT,
     ERROR_PEER_RESOLVED: status.HTTP_409_CONFLICT,
     ERROR_REVIEW_EXPIRED: status.HTTP_410_GONE,
+    ERROR_RATIONALE_TOO_LONG: status.HTTP_422_UNPROCESSABLE_CONTENT,
 }
 """HTTP status mapping for known submit_decision outcomes.
 
