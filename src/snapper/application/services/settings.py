@@ -358,7 +358,11 @@ class SettingsService:
         return await get_repository(self.db_url).get_active_setting_value(key)
 
     async def ai_integration_enabled(self) -> bool:
-        """Return whether AI surfaces may serve; see :class:`AiIntegrationFlag`."""
+        """Return whether AI surfaces may serve; see :class:`AiIntegrationFlag`.
+
+        Returns:
+            ``True`` while the gate is open.
+        """
         return await self._ai_integration_flag.enabled()
 
     async def _close_and_insert_setting(

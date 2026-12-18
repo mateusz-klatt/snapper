@@ -40,7 +40,11 @@ class AiIntegrationFlagSource(Protocol):
     """Settings service surface the gate depends on."""
 
     async def ai_integration_enabled(self) -> bool:
-        """Return whether the AI surfaces may serve requests."""
+        """Return whether the AI surfaces may serve requests.
+
+        Returns:
+            ``True`` while the gate is open.
+        """
         ...
 
 
