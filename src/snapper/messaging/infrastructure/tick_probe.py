@@ -102,6 +102,8 @@ TICK_PROBE_STAGES: Final[tuple[str, ...]] = (
     "tick_total",
     "iter_wait",
     "tick_iter_total",
+    "writer_flush_total",
+    "writer_upsert_call",
 )
 """Canonical list of stage labels accepted by :meth:`TickProbe.record`.
 

@@ -50,6 +50,9 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.candle_identity import deterministic_candle_public_id
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_TICK_PERSISTENCE_LOSS
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import FrameOrigin
@@ -104,6 +107,7 @@ from snapper.messaging.publishers.native_candle_finalizer import NativeCandleFin
 from snapper.messaging.publishers.native_candle_finalizer import is_complete_historical_minute
 from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.publishers.startup import connect_publisher_exchange
+from snapper.messaging.publishers.tick_writer_telemetry import TickWriterTelemetry
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import SettingChangedData
@@ -119,7 +123,7 @@ _REPO_NOT_INIT_MSG = "Repository not initialized"
 _STREAM_END: Final = object()
 
 _TICK_WRITE_QUEUE_MAX = 20_000
-_TICK_WRITER_DROP_LOG_INTERVAL_S = 1.0
+_TICK_WRITER_DROP_LOG_INTERVAL_S = 30.0
 _TICK_WRITER_SHUTDOWN_POLL_S = 0.5
 _tick_writer_drop_counters: dict[str, list[float]] = {}
 
@@ -668,8 +672,12 @@ class VenueFeedHealth:
 
 
 def _enqueue_or_drop_oldest_tick_write(
-    queue: asyncio.Queue[TickUpsertRow], row: TickUpsertRow, label: str
-) -> None:
+    queue: asyncio.Queue[TickUpsertRow],
+    row: TickUpsertRow,
+    label: str,
+    *,
+    emit_log: bool = True,
+) -> TickUpsertRow | None:
     """Put a tick row on the writer queue, dropping the oldest if full.
 
     Distinct from the exchange-client-level drop helper because:
@@ -688,25 +696,34 @@ def _enqueue_or_drop_oldest_tick_write(
         queue: Bounded writer queue.
         row: Tick row to enqueue for persistence.
         label: Human-readable label (typically the exchange name).
+        emit_log: When ``True``, emit the standalone rate-limited warning.
+            Publishers using :class:`TickWriterTelemetry` pass ``False``
+            so enriched telemetry logs are emitted without duplication.
+
+    Returns:
+        The evicted oldest row when the queue was full, otherwise ``None``.
     """
     try:
         queue.put_nowait(row)
+        return None
     except asyncio.QueueFull:
-        counters = _tick_writer_drop_counters.setdefault(label, [0.0, 0.0])
-        counters[0] += 1
-        now = monotonic()
-        if now - counters[1] >= _TICK_WRITER_DROP_LOG_INTERVAL_S:
-            logger.warning(
-                f"{label}:tick-writer queue full, dropped {int(counters[0])} rows "
-                f"in last {now - counters[1]:.1f}s "
-                f"(persistence backlog — ticks delivered to ZMQ subscribers but not persisted)"
-            )
-            counters[0] = 0.0
-            counters[1] = now
+        if emit_log:
+            counters = _tick_writer_drop_counters.setdefault(label, [0.0, 0.0])
+            counters[0] += 1
+            now = monotonic()
+            if counters[1] <= 0.0 or now - counters[1] >= _TICK_WRITER_DROP_LOG_INTERVAL_S:
+                elapsed_s = 0.0 if counters[1] <= 0.0 else now - counters[1]
+                logger.warning(
+                    f"{label}:tick-writer queue full, dropped {int(counters[0])} rows "
+                    f"in last {elapsed_s:.1f}s "
+                    f"(persistence backlog — ticks delivered to ZMQ subscribers but not persisted)"
+                )
+                counters[0] = 0.0
+                counters[1] = now
         evicted = queue.get_nowait()
         queue.task_done()
-        del evicted
         queue.put_nowait(row)
+        return evicted
 
 
 def _enqueue_or_drop_oldest_candle_write(
@@ -932,7 +949,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         )
         self._tick_consumer_task: asyncio.Task[None] | None = None
         self._tick_writer_task: asyncio.Task[None] | None = None
-        self._tick_writer_session: AsyncSession | None = None
+        self._initialize_tick_pipeline_state()
         self._candle_write_queue: asyncio.Queue[CandleUpsertRow] = asyncio.Queue(
             maxsize=_CANDLE_WRITE_QUEUE_MAX
         )
@@ -960,6 +977,17 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._feed_health_loop_task: asyncio.Task[None] | None = None
         self._extra_background_tasks: list[asyncio.Task[None]] = []
         self._egress_snapshot_publisher: EgressSnapshotPublisher | None = None
+
+    def _initialize_tick_pipeline_state(self) -> None:
+        """Initialize tick writer session, in-flight batch reference, and telemetry."""
+        self._tick_writer_session: AsyncSession | None = None
+        self._tick_writer_pending_batch: list[TickUpsertRow] = []
+        self._tick_writer_backoff_s: float = _WRITER_RECONNECT_INITIAL_BACKOFF_S
+        self._instrument_id_to_symbol: dict[str, str] = {}
+        self._tick_writer_telemetry: TickWriterTelemetry = TickWriterTelemetry(
+            label=str(self._get_exchange_name()),
+            capacity=self._tick_write_queue.maxsize,
+        )
 
     def _initialize_candle_write_tracking(self) -> None:
         """Initialize exact candle write identities, repair acknowledgements, retry timing and loss counts."""
@@ -1796,14 +1824,54 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._feed_health_loop_task = None
 
     async def _stop_tick_pipeline(self) -> None:
-        """Stop and drain the tick consumer and writer pipeline."""
+        """Stop and drain the tick consumer and writer pipeline without deadlocking."""
         if self._tick_consumer_task is not None:
             self._tick_consumer_task.cancel()
         await self._await_shutdown_task(self._tick_consumer_task)
         self._tick_consumer_task = None
-        await self._join_shutdown_queue(self._tick_write_queue)
+        await self._join_tick_shutdown_queue()
         await self._await_shutdown_task(self._tick_writer_task)
         self._tick_writer_task = None
+
+    async def _join_tick_shutdown_queue(self) -> bool:
+        """Join the tick writer queue without waiting behind a dead writer.
+
+        Returns:
+            True when the queue joined cleanly, False when the writer finished
+            before draining remaining rows.
+        """
+        task = self._tick_writer_task
+        queue = self._tick_write_queue
+        if queue is None:
+            return True
+        if task is None or task.done():
+            self._abandon_undrained_tick_rows("dead tick writer")
+            return False
+        join_task = asyncio.create_task(queue.join())
+        done, pending = await asyncio.wait({join_task, task}, return_when=asyncio.FIRST_COMPLETED)
+        if join_task in done:
+            await join_task
+            return True
+        for pending_task in pending:
+            pending_task.cancel()
+            await self._await_shutdown_task(pending_task)
+        self._abandon_undrained_tick_rows("tick writer exited before queue join")
+        return False
+
+    def _abandon_undrained_tick_rows(self, reason: str) -> None:
+        """Drain and account for unpersisted tick rows left behind a dead writer."""
+        abandoned: list[TickUpsertRow] = list(self._tick_writer_pending_batch)
+        self._tick_writer_pending_batch.clear()
+        while not self._tick_write_queue.empty():
+            abandoned.append(self._tick_write_queue.get_nowait())
+            self._tick_write_queue.task_done()
+        if abandoned:
+            self._tick_writer_telemetry.sync_bounds(
+                str(self._get_exchange_name()), self._tick_write_queue.maxsize
+            )
+            self._tick_writer_telemetry.record_shutdown_abandonment(
+                abandoned, self._resolve_tick_instrument_label, reason
+            )
 
     async def _stop_candle_pipeline(self) -> None:
         """Stop and drain candle consumers, the flush loops, and the writer pipeline.
@@ -2969,6 +3037,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             source_exchange=self._get_instrument_source_exchange(),
         )
         self._instrument_cache[native_symbol] = instrument_public_id
+        self._instrument_id_to_symbol[instrument_public_id] = native_symbol
         return instrument_public_id
 
     def _get_instrument_source_exchange(self) -> str | None:
@@ -5391,7 +5460,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     break
                 row = await self._process_tick(message, exchange)
                 if row is not None and self._should_persist_row("ticks", exchange, message.symbol):
-                    _enqueue_or_drop_oldest_tick_write(self._tick_write_queue, row, exchange_label)
+                    self._enqueue_tick_write(row, message.symbol, exchange_label)
                 t_iter_end = perf_counter_ns()
                 probe.record("tick_iter_total", t_iter_end - t_iter_start)
                 probe.maybe_flush()
@@ -5400,6 +5469,47 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             raise
         except Exception as e:
             logger.error(f"Tick loop error for {symbols}: {e}")
+
+    def _resolve_tick_instrument_label(self, instrument_public_id: str) -> str:
+        """Resolve an instrument public ID to its native symbol when cached."""
+        return self._instrument_id_to_symbol.get(instrument_public_id, instrument_public_id)
+
+    def _enqueue_tick_write(
+        self,
+        row: TickUpsertRow,
+        native_symbol: str,
+        exchange_label: str,
+    ) -> None:
+        """Enqueue one tick row and record depth, age, or drop-oldest eviction telemetry.
+
+        Args:
+            row: Tick row ready for DB persistence.
+            native_symbol: Native symbol string for per-instrument attribution.
+            exchange_label: Human-readable exchange label for logs.
+        """
+        self._instrument_id_to_symbol[row["instrument_public_id"]] = native_symbol
+        self._tick_writer_telemetry.sync_bounds(exchange_label, self._tick_write_queue.maxsize)
+        evicted = _enqueue_or_drop_oldest_tick_write(
+            self._tick_write_queue, row, exchange_label, emit_log=False
+        )
+        if evicted is None:
+            self._tick_writer_telemetry.record_enqueue(self._tick_write_queue.qsize())
+            return
+        self._tick_writer_telemetry.record_eviction(
+            evicted,
+            self._resolve_tick_instrument_label(evicted["instrument_public_id"]),
+            self._tick_write_queue.qsize(),
+        )
+
+    def _tick_writer_snapshot(self) -> JsonObject:
+        """Return the current tick-writer telemetry snapshot for heartbeats and status."""
+        self._tick_writer_telemetry.sync_bounds(
+            str(self._get_exchange_name()), self._tick_write_queue.maxsize
+        )
+        return self._tick_writer_telemetry.snapshot(
+            queue_depth=self._tick_write_queue.qsize(),
+            in_flight_rows=len(self._tick_writer_pending_batch),
+        )
 
     async def _tick_writer_loop(self) -> None:
         """Drain :attr:`_tick_write_queue` and flush ticks to the database.
@@ -5424,28 +5534,39 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         current batch immediately and `continue`s instead.
         """
         state = _WriterBatchState[TickUpsertRow]([])
-        backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
-        while True:
-            try:
-                async with self._open_tick_writer_session() as writer_session:
-                    self._tick_writer_session = writer_session
-                    try:
-                        await self._drain_writer_session(
-                            self._tick_write_queue,
-                            state,
-                            self._tick_batch_max_rows,
-                            _TICK_WRITER_SHUTDOWN_POLL_S,
-                            self._flush_tick_writer_batch,
-                        )
-                    finally:
-                        self._tick_writer_session = None
-                return
-            except _WriterSessionLostError as exc:
-                if self._writer_recovery_finished(self._tick_write_queue, state):
+        self._tick_writer_pending_batch = state.batch
+        self._tick_writer_backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
+        try:
+            while True:
+                try:
+                    async with self._open_tick_writer_session() as writer_session:
+                        self._tick_writer_session = writer_session
+                        try:
+                            await self._drain_writer_session(
+                                self._tick_write_queue,
+                                state,
+                                self._tick_batch_max_rows,
+                                _TICK_WRITER_SHUTDOWN_POLL_S,
+                                self._flush_tick_writer_batch,
+                            )
+                        finally:
+                            self._tick_writer_session = None
                     return
-                backoff_s = await self._writer_recovery_backoff(
-                    "tick", backoff_s, len(state.batch), exc
-                )
+                except _WriterSessionLostError as exc:
+                    state.started_at = 0.0
+                    self._tick_writer_telemetry.sync_bounds(
+                        str(self._get_exchange_name()), self._tick_write_queue.maxsize
+                    )
+                    self._tick_writer_telemetry.record_retry_delay(
+                        len(state.batch), self._tick_write_queue.qsize()
+                    )
+                    if self._writer_recovery_finished(self._tick_write_queue, state):
+                        return
+                    self._tick_writer_backoff_s = await self._writer_recovery_backoff(
+                        "tick", self._tick_writer_backoff_s, len(state.batch), exc
+                    )
+        finally:
+            self._tick_writer_pending_batch = []
 
     @contextlib.asynccontextmanager
     async def _open_tick_writer_session(self) -> AsyncIterator[AsyncSession | None]:
@@ -5980,7 +6101,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "symbol_count": len(self.symbols),
             "running": self.running,
             "candle_rows_lost": self._candle_rows_lost,
+            "tick_writer": self._tick_writer_snapshot(),
         }
+        tick_degraded_reason = self._tick_writer_telemetry.degraded_reason()
+        if tick_degraded_reason is not None:
+            hb_meta[DEGRADED_CODE_META_KEY] = DEGRADED_TICK_PERSISTENCE_LOSS
+            hb_meta[DEGRADED_REASON_META_KEY] = tick_degraded_reason
         if venue_health.meta:
             hb_meta[_VENUE_META_KEY] = dict(venue_health.meta)
         hb_msg = HeartbeatData(
@@ -5992,7 +6118,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             sequence=self.heartbeat_seq,
             status=(
                 HealthStatusEnum.WARNING
-                if any(self._flush_errors.values()) or venue_health.degraded
+                if any(self._flush_errors.values())
+                or venue_health.degraded
+                or tick_degraded_reason is not None
                 else HealthStatusEnum.HEALTHY
             ),
             lag_ms=max_lag_ms,
@@ -6433,20 +6561,43 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Falls back to the repository's own-session path when called
         outside the writer loop (tests, ad-hoc flushes).
 
+        Records flush latency and recovery on success, raises
+        :class:`_WriterSessionLostError` on disconnect (delaying the batch for
+        retry without loss), and records permanent batch loss on non-retryable
+        errors.
+
         Args:
             batch: List of tick rows to persist.
         """
         if not batch:
             return
         repository = self._require_repository()
+        probe = get_probe()
+        t_flush_start = perf_counter_ns()
         try:
             writer_session = self._tick_writer_session
+            t_upsert_start = perf_counter_ns()
             if writer_session is not None:
                 await repository.upsert_ticks(batch, session=writer_session)
+                probe.record("writer_upsert_call", perf_counter_ns() - t_upsert_start)
                 await writer_session.commit()
             else:
                 await repository.upsert_ticks(batch)
+                probe.record("writer_upsert_call", perf_counter_ns() - t_upsert_start)
+            t_flush_end = perf_counter_ns()
+            probe.record("writer_flush_total", t_flush_end - t_flush_start)
+            probe.maybe_flush()
             self._flush_errors["tick"] = 0
+            self._tick_writer_backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
+            self._tick_writer_telemetry.sync_bounds(
+                str(self._get_exchange_name()), self._tick_write_queue.maxsize
+            )
+            self._tick_writer_telemetry.record_flush_success(
+                len(batch),
+                (t_flush_end - t_flush_start) / 1_000_000.0,
+                queue_depth=self._tick_write_queue.qsize(),
+                flush_error_count=self._flush_errors["tick"],
+            )
         except Exception as e:
             self._flush_errors["tick"] += 1
             logger.error(f"Tick batch flush failed ({len(batch)} rows): {e}")
@@ -6456,6 +6607,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     await writer_session.rollback()
             if _is_disconnect_error(e):
                 raise _WriterSessionLostError(str(e)) from e
+            self._tick_writer_telemetry.sync_bounds(
+                str(self._get_exchange_name()), self._tick_write_queue.maxsize
+            )
+            self._tick_writer_telemetry.record_flush_drop(
+                batch,
+                self._resolve_tick_instrument_label,
+                sqlstate=_database_sqlstate(e),
+                queue_depth=self._tick_write_queue.qsize(),
+            )
 
     async def _commit_trade_rows(self, batch: list[TradeUpsertRow]) -> None:
         """Persist and commit one trade batch or bisection partition.
@@ -6791,4 +6951,5 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "exchange": self._get_exchange_name(),
             "flush_errors": dict(self._flush_errors),
             "candle_rows_lost": self._candle_rows_lost,
+            "tick_writer": self._tick_writer_snapshot(),
         }

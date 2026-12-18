@@ -1433,13 +1433,65 @@ Thresholds are configurable via `write_buffer_flush_ms`,
 and `write_buffer_trade_max_rows` settings (cached at publisher start,
 require process restart to change).
 
-The write queues are bounded (20 000 rows for ticks and candles, 5 000 for
+The write queues are bounded (20 000 rows for ticks and candles, 400 000 for
 trades) with drop-oldest overflow: when a queue is full, the enqueue helper
 evicts the oldest queued row to make room for the new one and emits a
-rate-limited `WARNING` with the drop count. This is a persistence backlog,
-separate from wire delivery: those rows were already published over ZMQ,
-although publication does not prove subscriber receipt. Queue eviction skips
-their DB persistence.
+rate-limited `WARNING`. This is a persistence backlog, separate from wire
+delivery: those rows were already published over ZMQ, although publication
+does not prove subscriber receipt. Queue eviction skips their DB persistence.
+
+#### Tick Persistence Telemetry, Loss Containment, and Gap Signalling (#675)
+
+The tick writer separates **delayed writes** from **permanent quote loss** and
+reports both with bounded logs and structured heartbeat/status telemetry
+(`src/snapper/messaging/publishers/tick_writer_telemetry.py`):
+
+- **Delayed writes (`state="delayed"`):** crossing 80% queue depth (16 000 /
+    20 000) or retrying an in-flight batch after a transient database
+    disconnect (`_WriterSessionLostError`) records backlog depth, queue age,
+    and `delayed_batches_total` without marking quotes lost
+    (`quote_history_complete` stays `true`; heartbeat status stays `healthy`).
+    Delayed-backlog warnings are capped at one line per 30 s.
+- **Permanent quote persistence loss (`state="loss"`):** queue-full drop-oldest
+    evictions (`evicted_rows_total`), non-retryable `_flush_tick_batch`
+    failures (`flush_dropped_rows_total`), and rows abandoned when a dead
+    writer exits before shutdown drain (`shutdown_dropped_rows_total`)
+    increment `lost_rows_total`, flip `quote_history_complete` to `false` for
+    the remainder of the publisher session, and record
+    `oldest_affected_event_at`, `latest_affected_event_at`,
+    `affected_instrument_count`, and bounded `top_affected_instruments`
+    (top 10 in heartbeats/status, top 5 in logs). Queue-full warnings are
+    rate-limited to at most one line per 30 s.
+- **Recovery & latency:** each committed flush records
+    `last_flush_latency_ms`, `max_flush_latency_ms`, and `TickProbe` writer
+    stages (`writer_upsert_call`, `writer_flush_total`). When a clean flush
+    drains depth to at or below 25% capacity (`<= 5 000`) with zero tick flush
+    errors, one recovery summary is logged (`INFO` after delayed-only backlog;
+    `WARNING` after permanent loss), `recovery_count` and `last_recovery_at`
+    update, and `state` returns to `"healthy"`.
+- **Consumer gap signalling:** every publisher heartbeat carries
+    `meta.tick_writer` (also mirrored in `get_status()["tick_writer"]` and
+    cached on `strategy._feed_heartbeats[exchange]["tick_writer"]`). While a
+    loss episode is active, the heartbeat emits `status="warning"` with
+    `meta.degraded_code="tick_persistence_loss"` and `meta.degraded_reason`
+    (driving `CriticalSystemErrorRule` automatically and clearing once
+    recovered), while `quote_history_complete=false` and the affected
+    event-time window remain visible to consumers requiring complete persisted
+    quote history.
+- **Shutdown safety:** `_stop_tick_pipeline()` races `queue.join()` against
+    `_tick_writer_task` so an early writer exit cannot deadlock shutdown,
+    draining and accounting any remaining rows under
+    `shutdown_dropped_rows_total`.
+- **Independent planes & non-recoverability:** Kraken and Walutomat expose no
+    historical multi-instrument top-of-book quote backfill endpoint (only
+    point-in-time `get_ticker`), so evicted or flush-dropped `ticks` rows are
+    permanently lost from PostgreSQL unless captured live from ZMQ
+    `market.{exchange}.{instrument}.ticks`. Trade persistence
+    (`_trade_write_queue`, reconcilable via Kraken Spot trade history) and
+    candle persistence (`_candle_write_queue`, recoverable via Kraken OHLC
+    catch-up and synthesized rebuild) are separate pipelines; candle
+    completeness must never be inferred from quote persistence alone, nor vice
+    versa.
 
 If a writer task's database session is lost mid-flush, the task holds its
 unflushed rows, reopens the session with capped exponential backoff (1 s
