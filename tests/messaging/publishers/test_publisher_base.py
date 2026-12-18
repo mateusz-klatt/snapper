@@ -2996,15 +2996,243 @@ async def test_failed_start_releases_every_context(
         monkeypatch.setattr(base_module, "ValidatedSubscriber", tracked_subscriber)
         client: Any = DummyClient()
         client.connect = AsyncMock(side_effect=failure)
+        client.disconnect = AsyncMock()
         pub._create_exchange_client = lambda client=client: client
         with pytest.raises(raised):
             await pub.start()
+        client.disconnect.assert_awaited_once()
+        assert pub._exchange_client is None
         assert pub.running is False
         assert (pub.publisher, pub.msg_publisher, pub.subscriber) == (None, None, None)
         assert pub.context is None
 
     assert [context.closed for context in contexts] == [True] * 3
     assert [socket.closed for socket in sockets] == [True] * 6
+
+
+@pytest.mark.asyncio
+async def test_failed_start_keeps_its_error_when_the_disconnect_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disconnect that fails as well never hides why the start failed.
+
+    Given: A venue that refuses the connection and then fails the disconnect.
+    When: The publisher starts.
+    Then: The connection error is raised and the client is dropped.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    client: Any = DummyClient()
+    client.connect = AsyncMock(side_effect=ValueError("bad configuration"))
+    client.disconnect = AsyncMock(side_effect=RuntimeError("socket is gone"))
+    pub._create_exchange_client = lambda: client
+    with pytest.raises(ValueError, match="bad configuration"):
+        await pub.start()
+    client.disconnect.assert_awaited_once()
+    assert pub._exchange_client is None
+
+
+@pytest.mark.asyncio
+async def test_failed_start_without_a_client_releases_its_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that can't be built leaves nothing to disconnect.
+
+    Given: An exchange client whose construction fails.
+    When: The publisher starts.
+    Then: The error is raised and the context is released.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub._create_exchange_client = Mock(side_effect=ValueError("no such venue"))
+    with pytest.raises(ValueError, match="no such venue"):
+        await pub.start()
+    assert (pub.context, pub._exchange_client) == (None, None)
+
+
+class _CrashRun:
+    """A started publisher with a real ZMQ context and one loop that never ends."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Build the publisher, keeping the real gather and the real context."""
+        gather = asyncio.gather
+        context_type = zmq.asyncio.Context
+        wrappers = (base_module.ValidatedPublisher, base_module.ValidatedSubscriber)
+        self.pub: Any = DummyPublisher(symbols=["BTC-USD"])
+        _mock_start_runtime(self.pub, monkeypatch)
+        monkeypatch.setattr(asyncio, "gather", gather)
+        monkeypatch.setattr(base_module, "ValidatedPublisher", wrappers[0])
+        monkeypatch.setattr(base_module, "ValidatedSubscriber", wrappers[1])
+        monkeypatch.setattr(base_module, "_CRASH_CANCEL_STEP_S", 0.05)
+        self.context = context_type()
+        monkeypatch.setattr(base_module.zmq.asyncio, "Context", lambda: self.context)
+        self.client: Any = DummyClient()
+        self.client.disconnect = AsyncMock()
+        self.pub._create_exchange_client = lambda: self.client
+        self.pub._symbol_aliases_loop = self._endless_loop
+        self.endless_loop_ended = False
+
+    async def _endless_loop(self) -> None:
+        """Run until cancelled, like a loop that waits for a message."""
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.endless_loop_ended = True
+
+    def assert_released(self) -> None:
+        """Check that nothing of the crashed publisher is left."""
+        assert self.pub.running is False
+        assert self.endless_loop_ended
+        self.client.disconnect.assert_awaited_once()
+        assert self.context.closed
+        assert (self.pub.context, self.pub.publisher, self.pub.subscriber) == (None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_crashed_publisher_writes_its_queue_and_releases_everything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash ends the other loops only after the queued rows are written.
+
+    Given: A running publisher with a queued tick and a working writer.
+    When: One of its loops raises.
+    Then: The tick is written, all resources are released, and the error is raised.
+    """
+    run = _CrashRun(monkeypatch)
+    written: list[str] = []
+
+    async def crash() -> None:
+        run.pub._tick_write_queue.put_nowait("tick")
+        raise RuntimeError("heartbeat failed")
+
+    async def write_once_stopping() -> None:
+        while run.pub.running:
+            await asyncio.sleep(0)
+        written.append(run.pub._tick_write_queue.get_nowait())
+        run.pub._tick_write_queue.task_done()
+
+    run.pub._heartbeat_loop = crash
+    run.pub._tick_writer_loop = write_once_stopping
+    with pytest.raises(RuntimeError, match="heartbeat failed"):
+        await run.pub.start()
+    assert written == ["tick"]
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+async def test_crashed_publisher_does_not_wait_for_a_dead_writer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The drain has a deadline, because a dead writer never empties its queue.
+
+    Given: A queued tick and a tick writer that dies.
+    When: The crash cleanup waits for the queue past its deadline.
+    Then: The abandoned row is logged, all resources are released, and the error is raised.
+    """
+    run = _CrashRun(monkeypatch)
+    monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.05)
+
+    async def die() -> None:
+        run.pub._tick_write_queue.put_nowait("tick")
+        raise RuntimeError("writer died")
+
+    run.pub._tick_writer_loop = die
+    sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(RuntimeError, match="writer died"):
+            await asyncio.wait_for(run.pub.start(), 10)
+    finally:
+        logger.remove(sink_id)
+    assert "abandoned rows: ticks=1 candles=0 trades=0" in caplog.text
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+async def test_publisher_that_fails_between_its_loops_is_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start that fails after its first loops also ends those loops.
+
+    Given: A publisher whose first loops run while its candle setup fails.
+    When: The publisher starts.
+    Then: The setup error is raised and all resources are released.
+    """
+    run = _CrashRun(monkeypatch)
+
+    async def fail_setup(*_args: object) -> list[str]:
+        await asyncio.sleep(0)
+        raise ValueError("no timeframes")
+
+    run.pub._configure_candle_consumers = fail_setup
+    with pytest.raises(ValueError, match="no timeframes"):
+        await run.pub.start()
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+async def test_error_during_a_requested_stop_leaves_the_cleanup_to_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loop that fails while the publisher stops starts no second cleanup.
+
+    Given: A publisher whose stop has already been requested.
+    When: One of its loops raises.
+    Then: The error is raised and the resources stay for the running stop.
+    """
+    run = _CrashRun(monkeypatch)
+
+    async def fail_while_stopping() -> None:
+        run.pub.running = False
+        raise RuntimeError("late failure")
+
+    run.pub._heartbeat_loop = fail_while_stopping
+    with pytest.raises(RuntimeError, match="late failure"):
+        await run.pub.start()
+    run.client.disconnect.assert_not_awaited()
+    assert not run.context.closed
+    await run.pub.stop()
+    assert run.context.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stuck", [False, True])
+async def test_crash_cleanup_survives_a_stop_that_fails_or_never_ends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stuck: bool
+) -> None:
+    """The crash error and the socket release don't depend on a working stop.
+
+    Given: A stop that raises, or one that ignores every cancellation it gets.
+    When: A loop of the publisher raises.
+    Then: The first error is raised, and the context is released in both cases.
+    """
+    run = _CrashRun(monkeypatch)
+    monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(base_module, "_CRASH_CANCEL_STEP_S", 0.01)
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def broken_stop() -> None:
+        if not stuck:
+            raise RuntimeError("stop failed")
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        stopped.set()
+
+    run.pub._heartbeat_loop = AsyncMock(side_effect=RuntimeError("heartbeat failed"))
+    run.pub.stop = broken_stop
+    sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(RuntimeError, match="heartbeat failed"):
+            await asyncio.wait_for(run.pub.start(), 10)
+    finally:
+        logger.remove(sink_id)
+    assert run.context.closed
+    assert run.endless_loop_ended
+    assert ("Stop after a crash failed" in caplog.text) is not stuck
+    release.set()
+    if stuck:
+        await stopped.wait()
 
 
 @pytest.mark.asyncio
