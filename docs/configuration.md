@@ -982,9 +982,9 @@ worker covers the whole subscribed roster to match. Each pass visits at most
 three symbols, with a five-second attempt bound and a twenty-second pass bound.
 The typed `CatchupPolicy.priority_symbols` defaults to `XRP-EUR`, `EUR-USD`,
 `BTC-EUR`, `BTC-USD`, `ETH-USD`, `ETH-EUR`, `USDC-EUR`, `USDC-USD`, `USDT-EUR`,
-`USDT-USD` and `XRP-USD`, restricted to the actual persisted subscription roster.
+`USDT-USD`, `XRP-USD` and `SOL-USD`, restricted to the actual persisted subscription roster.
 These pairs value wallets and convert currencies. Without a running strategy, each
-of the eleven is visited at least once every six regular passes. The list is fixed
+of the twelve is visited at least once every six regular passes. The list is fixed
 in code and does not follow the wallet's holdings. The first pass visits the first three priority symbols immediately. Later passes
 reserve two rotating priority slots and one independent fair slot, reusing spare
 capacity when either pool is small. The fair attempt comes first so an expired
