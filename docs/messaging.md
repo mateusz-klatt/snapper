@@ -146,7 +146,7 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 | `system.heartbeats.host.disk` | API host disk-pressure heartbeat from `SystemMetricsSnapshotter` |
 | `system.egress.snapshot` | Read-only process-local egress pool snapshot for API aggregation |
 | `system.egress.transfer` | Read-only snapper-egress WireGuard transfer samples for API route load |
-| `system.settings` | Configuration change notifications |
+| `system.settings` | Names a setting that changed or was deleted; subscribers read it again from the database |
 | `system.symbol_aliases` | Symbol cache invalidation |
 
 Heartbeat `component` values use dot notation matching the topic path after

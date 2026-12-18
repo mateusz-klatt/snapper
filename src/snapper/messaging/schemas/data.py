@@ -1126,12 +1126,13 @@ class EgressTransferEventData(StrictDataSchema[Literal["egress_transfer_event"]]
 class SettingChangedData(StrictDataSchema[Literal["setting_changed"]]):
     """Configuration setting change notification.
 
-    Published when a setting is modified in the database.
-    Subscribers use this to invalidate caches or reload config.
+    Published when a setting is modified or deleted in the database.
+    Subscribers re-read the named key and never cache the value sent here:
+    a message can arrive late, and the value may be encrypted.
 
     Attributes:
         key: Setting key that changed.
-        value: New setting value.
+        value: New setting value, empty for a deletion.
         category: Setting category for grouping.
         updated_by: User who made the change (optional).
     """

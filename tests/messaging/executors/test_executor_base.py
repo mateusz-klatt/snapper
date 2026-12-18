@@ -1102,7 +1102,7 @@ async def test_order_handler_settings_message(monkeypatch: pytest.MonkeyPatch) -
             )
 
     ex.subscriber = OneShotSubscriber()
-    handle_mock = MagicMock()
+    handle_mock = AsyncMock()
     ex._handle_settings_update = handle_mock
     task = asyncio.create_task(ex._order_handler())
     await task
@@ -2712,16 +2712,16 @@ class TestSettingsUpdate:
         mock_get_settings.return_value = mock_settings
         service = KrakenOrderExecutor()
         service_any = cast(Any, service)
-        service_any._handle_settings_update("not valid json {{{")
+        await service_any._handle_settings_update("not valid json {{{")
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
     async def test_handle_settings_update_success(self, mock_get_settings: MagicMock) -> None:
-        """Verify settings update updates cache correctly.
+        """Verify a settings message makes the executor read that setting again.
 
         Given: Valid settings update payload,
         When: Update is handled,
-        Then: Settings cache is updated with new value.
+        Then: The named setting is read again and the value in the message is not used.
         """
         mock_settings = self._create_mock_settings()
         mock_get_settings.return_value = mock_settings
@@ -2738,13 +2738,9 @@ class TestSettingsUpdate:
         )
         payload = envelope.to_json()
         with patch("snapper.messaging.executors.base.SettingsService.get_instance") as mock_service:
-            mock_instance = MagicMock()
-            mock_instance._parse_value.return_value = "test_value"
-            mock_instance._cache = {}
-            mock_service.return_value = mock_instance
-            service_any._handle_settings_update(payload)
-            mock_instance._parse_value.assert_called_once_with("test_value")
-            assert mock_instance._cache["test_key"] == "test_value"
+            mock_service.return_value = AsyncMock()
+            await service_any._handle_settings_update(payload)
+            mock_service.return_value.refresh_key.assert_awaited_once_with("test_key")
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -2771,7 +2767,7 @@ class TestSettingsUpdate:
         payload = envelope.to_json()
         with patch("snapper.messaging.executors.base.SettingsService.get_instance") as mock_service:
             mock_service.return_value = None
-            service_any._handle_settings_update(payload)
+            await service_any._handle_settings_update(payload)
 
 
 class TestPublishOrderStatus:
