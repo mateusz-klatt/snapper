@@ -48,6 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.updaters.historical.candle_repair import classify_failure
 from snapper.application.updaters.historical.candle_repair import reconcile
 from snapper.data.candle_instrument_locks import CANDLE_WIDE_LOCK_THRESHOLD
+from snapper.data.candle_instrument_locks import candle_fence_sql
 from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
 from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.models import KNOWN_TO_MAX
@@ -216,7 +217,7 @@ async def test_calculated_correction_and_voted_predecessor_on_postgresql(
 
     Given: A voted zero replaced by a zero with the same time and public ID.
     When: The correction runs with the voted zero, then with the successor.
-    Then: The first is skipped under SHARE ROW EXCLUSIVE and the second corrects the
+    Then: The first is skipped under the fence and the second corrects the
         successor, keeping the calculated source and the public ID.
     """
     await repository.upsert_candles([_zero(instrument)])
@@ -335,7 +336,7 @@ async def test_unique_violations_are_classified_by_their_postgresql_index_names(
 async def test_voted_zero_replaced_between_preflight_and_lock_is_skipped_on_postgresql(
     repository: SQLAlchemyRepository, instrument: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The expected predecessor is checked again after SHARE ROW EXCLUSIVE is granted.
+    """The expected predecessor is checked again after the fence is granted.
 
     Given: A voted zero that matches the preflight and is replaced at the same time by
         another transaction just before the writer lock is requested.
@@ -792,7 +793,7 @@ async def test_postgres_partition_access_exclusive_blocks_against_candle_writer_
             sqlite_write_lock=False,
             path="live_candle_write",
             instruments=(instrument,),
-            lock_mode="ROW EXCLUSIVE",
+            exclusive=False,
         )
         async with repository.session() as partition_step:
             await partition_step.execute(text("SET LOCAL lock_timeout = '150ms'"))
@@ -804,3 +805,64 @@ async def test_postgres_partition_access_exclusive_blocks_against_candle_writer_
         await writer.rollback()
     assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
     assert classify_failure(caught.value) == "lock_timeout"
+
+
+@pytest.mark.asyncio
+async def test_postgres_a_reconciler_lets_writers_of_other_instruments_commit(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A reconciler's fence stops the live writer of its own instrument and no other.
+
+    Given: An open reconciliation of instrument A.
+    When: The live writer writes a minute of instrument B and then one of A.
+    Then: B's minute commits while A's fails with ``55P03``.
+    """
+    inst_a, inst_b = _distinct_key_instrument_pair()
+    try:
+        async with repository.session() as reconciler:
+            await repository._begin_candle_reconciliation_write(
+                reconciler,
+                sqlite_write_lock=False,
+                path="commit_repaired_synthesized_candle",
+                instruments=(inst_a,),
+            )
+            assert await repository.upsert_candles([_row(inst_b)]) == 1
+            with pytest.raises(DBAPIError) as caught:
+                await repository.upsert_candles([_row(inst_a)])
+            await reconciler.rollback()
+        assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+        assert len(await _current(repository, inst_b)) == 1
+        assert await _current(repository, inst_a) == []
+    finally:
+        async with repository.session() as cleanup:
+            await cleanup.execute(
+                delete(Candle).where(Candle.instrument_public_id.in_((inst_a, inst_b)))
+            )
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_first", [True, False])
+async def test_postgres_old_table_fence_and_instrument_fence_exclude_each_other(
+    repository: SQLAlchemyRepository, instrument: str, old_first: bool
+) -> None:
+    """Reconcilers of the previous release and of this one never run on one instrument together.
+
+    Given: One session holding the previous release's fence (``SHARE ROW EXCLUSIVE`` and the
+        exclusive instrument lock) or this release's fence.
+    When: Another session asks for the other release's fence on the same instrument.
+    Then: It fails with ``55P03`` in both orders.
+    """
+    current = candle_fence_sql((instrument,), exclusive=True)
+    previous = ["LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", current[1]]
+    held, asked = (previous, current) if old_first else (current, previous)
+    async with repository.session() as holder, repository.session() as waiter:
+        for statement in held:
+            await holder.execute(text(statement))
+        await waiter.execute(text("SET LOCAL lock_timeout = '150ms'"))
+        with pytest.raises(DBAPIError) as caught:
+            for statement in asked:
+                await waiter.execute(text(statement))
+        await waiter.rollback()
+        await holder.rollback()
+    assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
