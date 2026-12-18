@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from collections.abc import Iterable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -382,7 +383,7 @@ async def test_postgres_serialization_commands_precede_insert_receipt_without_co
     inserted = MagicMock()
     inserted.scalar_one_or_none.return_value = "00000000-0000-4000-8000-000000000401"
     inserted.all.return_value = [(_INSTRUMENT, "1m", _OPEN)]
-    session.execute.side_effect = [isolation, MagicMock(), MagicMock(), inserted]
+    session.execute.side_effect = [isolation, MagicMock(), MagicMock(), MagicMock(), inserted]
     try:
         assert (
             len(await repo.insert_missing_candles([_row()], session=cast(AsyncSession, session)))
@@ -394,8 +395,9 @@ async def test_postgres_serialization_commands_precede_insert_receipt_without_co
         assert "set_config('jit', 'off', true)" in commands[1]
         assert "set_config('plan_cache_mode', 'force_custom_plan', true)" in commands[1]
         assert "SHARE ROW EXCLUSIVE" in commands[2]
-        assert "INSERT INTO candles" in commands[3] and "NOT (EXISTS" in commands[3]
-        assert "UPDATE " not in commands[3]
+        assert "pg_advisory_xact_lock(k[1], k[2])" in commands[3]
+        assert "INSERT INTO candles" in commands[4] and "NOT (EXISTS" in commands[4]
+        assert "UPDATE " not in commands[4]
         session.commit.assert_not_awaited()
     finally:
         await repo.engine.dispose()
@@ -553,13 +555,21 @@ async def test_caller_owned_postgres_live_write_fences_before_both_candle_lookup
     active.all.return_value = []
     visible = MagicMock()
     visible.scalars.return_value.all.return_value = []
-    session.execute.side_effect = [isolation, MagicMock(), MagicMock(), active, visible]
+    session.execute.side_effect = [
+        isolation,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        active,
+        visible,
+    ]
     try:
         assert await repo.upsert_candles([_row()], session=cast(AsyncSession, session)) == 1
         commands = [str(call.args[0]) for call in session.execute.await_args_list]
         assert "ROW EXCLUSIVE" in commands[2] and "SHARE ROW" not in commands[2]
-        assert "FOR UPDATE" not in commands[3]
-        assert "FOR UPDATE" in commands[4]
+        assert "pg_advisory_xact_lock_shared(k[1], k[2])" in commands[3]
+        assert "FOR UPDATE" not in commands[4]
+        assert "FOR UPDATE" in commands[5]
         session.add.assert_called_once()
         session.commit.assert_not_awaited()
     finally:
@@ -945,7 +955,7 @@ async def test_canonical_identity_postgres_fence_precedes_bounded_all_history_lo
     isolation.scalar_one.return_value = "read committed"
     identity = MagicMock()
     identity.scalars.return_value.all.return_value = [_SESSION]
-    session.execute.side_effect = [isolation, MagicMock(), MagicMock(), identity]
+    session.execute.side_effect = [isolation, MagicMock(), MagicMock(), MagicMock(), identity]
     try:
         assert (
             await repo.get_canonical_candle_public_id(
@@ -959,9 +969,10 @@ async def test_canonical_identity_postgres_fence_precedes_bounded_all_history_lo
         ]
         assert commands[0] == "SHOW transaction_isolation"
         assert "ROW EXCLUSIVE" in commands[2] and "SHARE ROW" not in commands[2]
-        assert "SELECT DISTINCT candles.public_id" in commands[3]
-        assert "LIMIT 2" in commands[3]
-        assert "known_to" not in commands[3] and "timestamp" not in commands[3]
+        assert "pg_advisory_xact_lock_shared(k[1], k[2])" in commands[3]
+        assert "SELECT DISTINCT candles.public_id" in commands[4]
+        assert "LIMIT 2" in commands[4]
+        assert "known_to" not in commands[4] and "timestamp" not in commands[4]
         session.commit.assert_not_awaited()
     finally:
         await repo.engine.dispose()
@@ -1235,7 +1246,11 @@ async def test_batch_identities_cancelled_while_holding_the_sqlite_writer_releas
     hold = asyncio.Event()
 
     async def fence_then_hold(
-        repo: SQLAlchemyRepository, session: AsyncSession, rows: list[CandleUpsertRow]
+        repo: SQLAlchemyRepository,
+        session: AsyncSession,
+        rows: list[CandleUpsertRow],
+        *,
+        instruments: Iterable[str] | None = None,
     ) -> list[CandleUpsertRow]:
         """Take the real writer fence, then wait while holding it.
 
@@ -1243,11 +1258,12 @@ async def test_batch_identities_cancelled_while_holding_the_sqlite_writer_releas
             repo: Repository under test.
             session: The read's own transaction.
             rows: Rows the fence filters.
+            instruments: Optional instrument identities for empty-row identity reads.
 
         Returns:
             The fenced rows, once released.
         """
-        prepared = await fence(repo, session, rows)
+        prepared = await fence(repo, session, rows, instruments=instruments)
         fenced.set()
         await hold.wait()
         return prepared
@@ -1374,18 +1390,26 @@ async def test_batch_identities_postgres_fence_then_jit_off_then_one_bound_array
     isolation.scalar_one.return_value = "read committed"
     identities = MagicMock()
     identities.all.return_value = [(_INSTRUMENT, _SESSION)]
-    session.execute.side_effect = [isolation, MagicMock(), MagicMock(), MagicMock(), identities]
+    session.execute.side_effect = [
+        isolation,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        identities,
+    ]
     try:
         found = await repo.get_canonical_candle_public_ids(
             [_OTHER_INSTRUMENT, _INSTRUMENT], "1m", _OPEN, session=cast(AsyncSession, session)
         )
         assert found == {_INSTRUMENT: _SESSION}
         statements = [call.args[0] for call in session.execute.await_args_list]
-        assert len(statements) == 5
+        assert len(statements) == 6
         assert str(statements[0]) == "SHOW transaction_isolation"
         assert "ROW EXCLUSIVE" in str(statements[2])
-        assert str(statements[3]) == "SET LOCAL jit = off"
-        compiled = statements[4].compile(dialect=postgresql.dialect())
+        assert "pg_advisory_xact_lock_shared(k[1], k[2])" in str(statements[3])
+        assert str(statements[4]) == "SET LOCAL jit = off"
+        compiled = statements[5].compile(dialect=postgresql.dialect())
         assert "ANY" in str(compiled)
         assert "known_to" not in str(compiled)
         assert compiled.params["candle_instrument_ids"] == [_INSTRUMENT, _OTHER_INSTRUMENT]
