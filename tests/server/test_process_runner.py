@@ -455,6 +455,7 @@ def test_main_logs_to_container_subprocess_logfile(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr("sys.argv", ["process_runner", "--config", "not-json"])
     assert process_runner.main() == 1
     assert captured["logfile"] == expected_logfile
+    assert captured["diagnose"] is False
 
 
 def _wrapped_startup_error(wrapper: Exception, cause: Exception) -> Exception:

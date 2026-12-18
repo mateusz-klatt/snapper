@@ -21,6 +21,7 @@ from alembic.migration import MigrationContext
 from sqlalchemy import Engine
 from sqlalchemy import Row
 from sqlalchemy import create_engine
+from sqlalchemy import delete
 from sqlalchemy import insert
 from sqlalchemy import select
 from sqlalchemy import text
@@ -68,6 +69,7 @@ def _seed(engine: Engine) -> None:
     """
     temporal = {"session_id": _SEED_SESSION, "timestamp": _CREATED}
     with engine.begin() as connection:
+        connection.execute(delete(Symbol).where(Symbol.native_symbol.in_(("BTC-USD", "ETH-USD"))))
         connection.execute(
             insert(Symbol),
             [

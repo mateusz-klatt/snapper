@@ -35,9 +35,17 @@ def _uuid_col() -> sa.types.TypeEngine[str]:
 
 
 def _bind_datetime_literal(value: datetime, dialect_name: str) -> datetime | str:
-    """Return SQLite-safe bind values while preserving real datetimes elsewhere."""
+    """Return SQLite-safe bind values matching ``TZDateTime`` storage format.
+
+    SQLAlchemy's SQLite ``DateTime`` bind processor serializes naive UTC
+    datetimes as ``YYYY-MM-DD HH:MM:SS.ffffff`` without a timezone offset,
+    matching :data:`_KNOWN_TO_ACTIVE_SQLITE` and ORM ``known_to == KNOWN_TO_MAX``
+    comparisons. PostgreSQL receives the aware ``datetime`` directly.
+    """
     if dialect_name == "sqlite":
-        return value.isoformat(sep=" ")
+        return (
+            value.astimezone(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+        )
     return value
 
 

@@ -45,6 +45,7 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
 from dataclasses import asdict
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -212,6 +213,7 @@ from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.publisher import build_audit_publisher
 from snapper.messaging.infrastructure.publisher import shutdown_audit_publisher
+from snapper.messaging.schemas.data import ORDER_TERM_FIELDS
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.schemas.data import ContinuousCandleData
 from snapper.messaging.schemas.data import ContinuousSeriesPartialResponse
@@ -2773,6 +2775,47 @@ async def _with_protect_eligibility(
     ]
 
 
+@dataclass(frozen=True)
+class _OrderListRequest:
+    """Bind the negotiated order format to the request that owns the response."""
+
+    request: Request
+    order_terms: Annotated[
+        str | None, Query(description="Set to 1 to include post_only and inert_flags")
+    ] = None
+
+    def response(self, items: list[OrderData]) -> OrderListResponse:
+        """Serialize already scoped orders for this client.
+
+        Args:
+            items: Validated orders visible to the caller.
+
+        Returns:
+            The full response or its legacy projection for strict clients.
+            The route excludes unset fields, so mark all existing defaults
+            as present before removing only the two negotiated fields.
+        """
+        tracker: SequenceTracker = self.request.app.state.rest_tracker
+        sid = tracker.session_id
+        seq = tracker.next_sequence(_REST_DATA_STREAM)
+        ts = dt.datetime.now(dt.UTC)
+        pid = str(uuid7())
+        result = OrderListResponse(
+            session_id=sid,
+            sequence_id=seq,
+            public_id=pid,
+            timestamp=ts,
+            payload=items,
+            count=len(items),
+        )
+        result.model_fields_set.update(OrderListResponse.model_fields)
+        for item in result.payload:
+            item.model_fields_set.update(OrderData.model_fields)
+            if self.order_terms != "1":
+                item.model_fields_set.difference_update(ORDER_TERM_FIELDS)
+        return result
+
+
 def _create_orders_executions_router() -> APIRouter:
     """Create router for orders, executions, and positions endpoints.
 
@@ -2781,9 +2824,13 @@ def _create_orders_executions_router() -> APIRouter:
     """
     router = APIRouter()
 
-    @router.get("/orders", responses={500: {"description": _INTERNAL_SERVER_ERROR_DESCRIPTION}})
+    @router.get(
+        "/orders",
+        response_model_exclude_unset=True,
+        responses={500: {"description": _INTERNAL_SERVER_ERROR_DESCRIPTION}},
+    )
     async def get_orders(
-        request: Request,
+        context: Annotated[_OrderListRequest, Depends()],
         _auth: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_ORDERS))],
         _csrf: Annotated[None, Depends(validate_csrf_token)],
         repo: Annotated[Repository, Depends(get_repository_dependency)],
@@ -2798,7 +2845,7 @@ def _create_orders_executions_router() -> APIRouter:
         """Fetch orders with optional filters.
 
         Args:
-            request: FastAPI request (provides REST tracker for provenance).
+            context: Request tracker and negotiated order terms.
             _auth: Authenticated user with READ_ORDERS permission.
             _csrf: CSRF token validation.
             repo: Database repository.
@@ -2811,7 +2858,7 @@ def _create_orders_executions_router() -> APIRouter:
             wallet_public_id: Optional wallet scope (403 if inaccessible).
 
         Returns:
-            OrderListResponse wrapping the order data.
+            Validated order list, omitting new fields for older strict clients.
         """
         processing_date = as_of or datetime.now(UTC)
         with _translate_endpoint_errors("fetch orders", "Failed to fetch orders"):
@@ -2827,19 +2874,7 @@ def _create_orders_executions_router() -> APIRouter:
                 wallet_public_ids=target_wallets,
             )
             items = await _orders_with_owned_keys(repo, rows, _auth, processing_date)
-            tracker: SequenceTracker = request.app.state.rest_tracker
-            sid = tracker.session_id
-            seq = tracker.next_sequence(_REST_DATA_STREAM)
-            ts = dt.datetime.now(dt.UTC)
-            pid = str(uuid7())
-            return OrderListResponse(
-                session_id=sid,
-                sequence_id=seq,
-                public_id=pid,
-                timestamp=ts,
-                payload=items,
-                count=len(items),
-            )
+            return context.response(items)
 
     @router.get(
         "/executions",

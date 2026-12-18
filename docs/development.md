@@ -112,17 +112,79 @@ the submodule's `origin/master`. For generated API types, include the updated
 gitlinks in the matching backend PR. Verify the resulting tree before merging.
 
 Run `make sync-gitlinks` from a clean development checkout. It fetches
-`origin/master` only and never pushes. It attaches a clean detached
-checkout to `master`, repairs its upstream, and fast-forwards if needed.
-The separate index check detects a stale pin even when the submodule already
-has the target commit. Unrelated untracked files stay in place.
+`origin/master` only and never pushes. It refuses any submodule with an
+in-progress Git operation (`bisect`, `rebase`/`am`, `merge`, `cherry-pick`,
+`revert`, or `sequencer`), leaving `HEAD`, upstream, operation markers, and
+the parent index untouched. It attaches a clean detached checkout to
+`master`, repairs its upstream, and fast-forwards if needed. The separate
+index check detects a stale pin even when the submodule already has the
+target commit. Unrelated untracked files stay in place.
+
+In a linked worktree created by `make worktree`, `data/polygon` is
+intentionally absent; when its checkout directory is cleanly empty or absent,
+`make sync-gitlinks` skips `data/polygon` with an explicit notice instead of
+failing. Any missing required module, any uninitialized `data/polygon` in a
+primary checkout, or any partially initialized checkout (stray files without
+`.git` or a broken `.git` pointer) still fails with an actionable error. To
+skip declared optional modules explicitly in any checkout (for example a
+public-only checkout), pass repeatable `--exclude` flags:
+
+```bash
+python scripts/sync_submodule_gitlinks.py --exclude data/polygon --exclude proprietary
+make sync-gitlinks SYNC_GITLINKS_ARGS="--exclude data/polygon"
+```
+
+#### Equal-tree squash handling and manual review
+
+Automatic equal-tree squash replacement only applies when the committed pin
+is available locally, `origin/master` still carries that exact merged tree,
+and the checkout is already on a clean `master` whose `HEAD` is an ancestor of
+`origin/master`. The script intentionally refuses and requires manual review
+when:
+
+- **The pinned commit is unavailable locally** (for example, it lived only on
+  a mirror or was pruned), so ancestry cannot be verified.
+- **`origin/master` has advanced past the squash commit**, so the pinned
+  commit's tree no longer matches the current `origin/master`.
+- **The submodule checkout is detached at the old pin or carries local
+  history** absent from `origin/master`.
+
+To recover safely without losing work or regressing a newer pin:
+
+1. Inspect any commits absent from `origin/master`
+   (`git log --oneline origin/master..HEAD`) and save unique local commits on
+   a named branch before moving `HEAD`.
+2. Verify the merged tree matches (`git diff --stat <pinned-sha> <squash-sha>`
+   or `origin/master` when no newer commits landed) before reattaching
+   `master` to `origin/master`.
+3. Never regress a parent gitlink that is already newer than `origin/master`;
+   keep or review the newer commit instead of rewinding the pin.
+
+#### Optional mirror mode and stale tracking refs
 
 Only the owner should run `python scripts/sync_submodule_gitlinks.py --align-mirrors`.
-This optional mode also fetches and pushes configured mirrors, which can
-open SSH connections. A lagging mirror advances by fast-forward. An
-equivalent squash with divergent history requires an identical tree and
-a lease pinned to the fetched mirror SHA. A newer mirror or different
-unmerged content blocks the push.
+The default `make sync-gitlinks` command never contacts or overwrites mirrors.
+This optional mode fetches and pushes configured mirrors, which can open SSH
+connections. A lagging mirror advances by fast-forward. An equivalent squash
+with divergent history requires an identical tree and a lease pinned to the
+fetched mirror SHA. A newer mirror or different unmerged content blocks the
+push.
+
+`--align-mirrors` fetches each mirror's `refs/heads/master` into
+`refs/remotes/<mirror>/master` without a forced `+` refspec so it never
+silently overwrites a rewritten tracking ref. If another host already
+lease-pushed a rewritten squash to the mirror, this host's stale tracking ref
+cannot fast-forward and `--align-mirrors` fails closed (`git fetch failed`).
+To recover safely without automatic mirror overwrites:
+
+1. Inspect the mirror tip read-only (`git ls-remote <mirror> refs/heads/master`)
+   and confirm it matches `origin/master` or a reviewed commit without unique
+   unmerged work (fetch into a temporary ref and diff if unsure).
+2. Refresh only the stale local tracking ref explicitly (for example
+   `git fetch --no-tags <mirror> +refs/heads/master:refs/remotes/<mirror>/master`
+   or remove the stale local ref with
+   `git update-ref -d refs/remotes/<mirror>/master`), then re-run
+   `python scripts/sync_submodule_gitlinks.py --align-mirrors`.
 
 Review `git diff --cached --submodule=short` before committing. A nonzero
 exit means at least one module needs attention. Successfully staged pins
