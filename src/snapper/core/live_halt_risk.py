@@ -25,6 +25,10 @@ refused.
 :data:`LIVE_CAP_REDUCTION_UNPROVEN` is retryable too. A size cap raises it for a
 possible reduction it cannot prove yet. It says nothing about the latch, so it
 is not in :data:`LIVE_HALT_REFUSAL_CODES`, which count as evidence of a stop.
+
+:data:`LIVE_WALLET_EXIT_CONTESTED` is retryable for the same reason and is no
+evidence of a stop either. The wallet holds the whole exit, but another order
+still claims part of it, and that claim ends with the other order.
 """
 
 from dataclasses import dataclass
@@ -39,6 +43,7 @@ LIVE_HALT_LATCHED: Final[str] = "live_halt_latched"
 LIVE_HALT_REDUCTION_UNPROVEN: Final[str] = "live_halt_reduction_unproven"
 LIVE_HALT_STATE_UNAVAILABLE: Final[str] = "live_halt_state_unavailable"
 LIVE_CAP_REDUCTION_UNPROVEN: Final[str] = "live_cap_reduction_unproven"
+LIVE_WALLET_EXIT_CONTESTED: Final[str] = "live_wallet_exit_contested"
 LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
     {
         LIVE_HALT_REDUCTION_UNPROVEN,
@@ -48,7 +53,7 @@ LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 LIVE_REDUCTION_UNPROVEN_CODES: Final[frozenset[str]] = frozenset(
-    {LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN}
+    {LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN, LIVE_WALLET_EXIT_CONTESTED}
 )
 LIVE_HALT_RETRYABLE_CODES: Final[frozenset[str]] = LIVE_REDUCTION_UNPROVEN_CODES | {
     LIVE_HALT_STATE_UNAVAILABLE

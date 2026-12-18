@@ -2427,6 +2427,11 @@ downgrade is refused with the latch intact and only the two indexes gone.
 
 ### Exits waiting for settlement
 
+Outside a halt the same wait is reported as `live_wallet_exit_contested`.
+Bracket and trailing stops, one-shot exits and paired compensations retry it
+like the halt code above. It does not count as evidence of a stop. Any other
+closing order is held for its dispatch TTL and then fails.
+
 1. Check the order and remaining position at Kraken. A sibling can hold back
     a larger exit even after Kraken reports it terminal. A smaller exit can
     proceed if the remaining quantity covers it.

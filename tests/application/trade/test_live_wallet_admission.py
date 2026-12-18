@@ -77,6 +77,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
@@ -1613,7 +1614,7 @@ async def test_second_exit_cannot_sell_more_than_is_held(
     oversell = _margin(wallet_case.request(0.1, OrderSideEnum.SELL), leverage)
     if first == "foreign":
         command_id = await wallet_case.command(oversell)
-        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
             await wallet_case.gate().submit(oversell)
         await wallet_case.primary.update_trade_command_status(
             public_id=command_id,
@@ -1661,7 +1662,7 @@ async def test_partly_filled_exit_claims_the_full_sent_quantity(
     await wallet_case.command(stop_exit)
     wallet_case.venue.open[txid]["vol_exec"] = "0.3"
     await wallet_case.observation("0" if leverage else "0.7", long="0.7" if leverage else "0")
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(stop_exit)
     wallet_case.venue.create_order.assert_awaited_once()
 
@@ -1753,7 +1754,7 @@ async def test_ended_exit_keeps_its_claim_until_its_reservation_closes(
     await wallet_case.refresh_after(120)
     assert "closed" not in await wallet_case.facts(sibling.client_order_id)
     wallet_case.venue.balances["XXBT"] = "0.71"
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(stop_exit)
     await wallet_case.refresh_after(120)
     facts = await wallet_case.facts(sibling.client_order_id)
@@ -1763,7 +1764,7 @@ async def test_ended_exit_keeps_its_claim_until_its_reservation_closes(
         assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
     else:
         assert "settled" not in facts
-        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
             await wallet_case.gate().submit(stop_exit)
 
 
@@ -1800,7 +1801,7 @@ async def test_id_less_fill_contradicting_a_zero_total_keeps_the_claim(
     rest = wallet_case.request(0.5, OrderSideEnum.SELL)
     await wallet_case.command(rest)
     wallet_case.venue.balances["XXBT"] = "1"
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(rest)
 
 
@@ -1874,7 +1875,7 @@ async def test_delayed_fill_blocks_wallet_send_after_automatic_close(
     assert "closed" in await wallet_case.facts(sibling.client_order_id)
     if not during_close:
         await add_rows(wallet_case.primary, late_fill)
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(exit_order)
     assert await wallet_case.facts(exit_order.client_order_id) == set()
     wallet_case.venue.create_order.assert_awaited_once()
