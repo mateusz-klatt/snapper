@@ -13,10 +13,11 @@ from snapper.application.notify.rules.order_rejected import OrderRejectedRule
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
 from snapper.application.notify.rules.portfolio_drift import PortfolioDriftRule
 from snapper.application.notify.rules.position_stop_loss_fired import PositionStopLossFiredRule
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedRule
 
 
 def load_default_registry() -> RuleRegistry:
-    """Build the default registry with all seven default alert rules.
+    """Build the default registry with all eight default alert rules.
 
     ``MarginWarningRule`` is registered before ``OrderRejectedRule``
     so the longest-prefix tiebreak (when both share the
@@ -32,7 +33,8 @@ def load_default_registry() -> RuleRegistry:
         registered in canonical order — ``order_fill_full``,
         ``margin_warning``, ``order_rejected``, ``order_unknown``,
         ``position_stop_loss_fired``, ``drift``,
-        ``critical_system_error``.
+        ``critical_system_error``, and the ``order_rejected`` alert for
+        strategy closes refused before an order existed.
     """
     registry = RuleRegistry()
     registry.register(OrderFillFullRule())
@@ -42,4 +44,5 @@ def load_default_registry() -> RuleRegistry:
     registry.register(PositionStopLossFiredRule())
     registry.register(PortfolioDriftRule())
     registry.register(CriticalSystemErrorRule())
+    registry.register(StrategyCloseRefusedRule())
     return registry

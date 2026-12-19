@@ -123,6 +123,7 @@ from snapper.core.execution_route_authority import client_selection_from_authori
 from snapper.core.futures_inventory_read import FuturesInventoryReadSource
 from snapper.core.futures_inventory_read import InventoryReadPurpose
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
@@ -2985,7 +2986,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         elif topic_str == "system.symbol_aliases":
             self._handle_symbol_alias_update(payload_str)
         elif topic_str == "system.settings":
-            self._handle_settings_update(payload_str)
+            await self._handle_settings_update(payload_str)
         else:
             logger.warning(f"Received message on unexpected topic: {topic_str}")
 
@@ -3481,7 +3482,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _require_final_live_notional(
         self, order: OrderRequestData, exchange_name: str
     ) -> None:
-        """Reprice the executable terms and recheck attribution before live placement."""
+        """Reprice the executable terms and recheck attribution before live placement.
+
+        A check that runs out of time is no final answer for an order that can
+        only reduce. It gets the retryable code, so the order is held and the
+        whole check repeats. Every other failure keeps the cap's refusal.
+        """
         if exchange_name == ExchangeEnum.PAPER:
             return
         try:
@@ -3508,6 +3514,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             raise
         except Exception as exc:
             logger.warning("Cannot prove live notional for {}: {}", order.client_order_id, exc)
+            if isinstance(exc, TimeoutError) and may_only_reduce(
+                self._live_halt_order(order, exchange_name)
+            ):
+                raise LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN) from exc
             raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc
 
     async def _require_live_halt_clear(self, order: OrderRequestData, exchange_name: str) -> None:
@@ -12476,8 +12486,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling symbol alias update: {e}")
 
-    def _handle_settings_update(self, payload: str) -> None:
-        """Handle settings update message and refresh cached settings.
+    async def _handle_settings_update(self, payload: str) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
             payload: JSON payload string from ZMQ message.
@@ -12487,9 +12497,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             envelope = SettingChangedData.from_json(payload)
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
-                logger.info(f"[{exchange_name}] Setting {envelope.key} updated via ZMQ event")
+                await settings_service.refresh_key(envelope.key)
+                logger.info(f"[{exchange_name}] Setting {envelope.key} refreshed via ZMQ event")
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling settings update: {e}")
 

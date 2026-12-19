@@ -116,15 +116,24 @@ def candle_instrument_lock_keys(instrument_public_ids: Iterable[str]) -> list[in
 def candle_fence_sql(instrument_public_ids: Iterable[str], *, exclusive: bool) -> list[str]:
     """Return the statements of a budgeted candle fence, the table lock first.
 
+    The table lock alone excludes no candle writer. A writer without
+    instruments writes nothing, so it may stop there. A reconciler without
+    instruments would run unfenced, so it is refused.
+
     Args:
         instrument_public_ids: Instruments the transaction writes or reads to decide a write.
         exclusive: Take the instrument locks exclusive, for a reconciler, or shared, for a writer.
 
     Returns:
         The table lock, followed by the instrument locks when there is any instrument.
+
+    Raises:
+        ValueError: If ``exclusive`` is set and there is no instrument.
     """
     statements = ["LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"]
     keys = candle_instrument_lock_keys(instrument_public_ids)
+    if exclusive and not keys:
+        raise ValueError("an exclusive candle fence requires at least one instrument")
     if keys:
         statements.append(candle_instrument_lock_sql(keys, exclusive=exclusive))
     return statements
