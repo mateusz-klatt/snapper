@@ -1563,7 +1563,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         )
         windows = complete_repair_windows(rows, start, end, timeframes)
         unchanged = [window for window in windows if window.minutes.isdisjoint(changed)]
-        existing = await self._existing_higher_tf_windows(symbol, unchanged, now)
+        existing = await self._existing_higher_tf_windows(symbol, unchanged)
         for window in windows:
             revised = not window.minutes.isdisjoint(changed)
             if not revised and (window.timeframe, window.begin) in existing:
@@ -1576,14 +1576,16 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             )
 
     async def _existing_higher_tf_windows(
-        self, symbol: str, windows: list[CatchupRepairWindow], as_of: datetime
+        self, symbol: str, windows: list[CatchupRepairWindow]
     ) -> set[tuple[str, datetime]]:
         """Read which unchanged higher-timeframe windows already have a complete row.
+
+        Uses ``as_of=None`` so PostgreSQL and SQLite read current active rows through
+        the partial unique index ``uq_candle_itf_open``.
 
         Args:
             symbol: Canonical symbol whose higher-timeframe rows are checked.
             windows: Complete closed windows with no changed source minute.
-            as_of: Knowledge cutoff shared with the source minute read.
 
         Returns:
             ``(timeframe, open_at)`` pairs already persisted as complete candles.
@@ -1602,7 +1604,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 min(begins),
                 max(begins),
                 ExchangeEnum.KRAKEN,
-                as_of,
+                None,
                 complete=True,
                 order="asc",
             )

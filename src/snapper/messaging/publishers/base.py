@@ -2296,6 +2296,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         }
         self._voided_candle_windows.update(voided)
         grace = self._candle_flush_grace_seconds()
+        now_mono = monotonic()
         for key in voided:
             minutes = _window_minutes(key.window_begin, window_seconds(key.timeframe))
             self._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
@@ -2303,7 +2304,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if pending is None:
                 self._voided_candle_windows.discard(key)
                 continue
-            settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
+            settles_at = now_mono + grace - self._candle_window_age_s(key, now)
             pending.retry_at = max(pending.retry_at, settles_at)
         self._invalidate_candle_repair_plan()
 
@@ -4076,6 +4077,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         pending = self._pending_candle_repairs.get(key)
         if pending is not None:
+            changed = historical_only and not pending.historical_only
             pending.historical_only = pending.historical_only or historical_only
             previous_minutes = pending.expected_source_minutes
             if previous_minutes is None:
@@ -4086,6 +4088,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 pending.attempts = 0
                 pending.historical_grid_ready = None
                 pending.historical_window_end = None
+                changed = True
             else:
                 merged_minutes = previous_minutes | counted_minutes
                 if merged_minutes != previous_minutes:
@@ -4096,6 +4099,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     pending.attempts = 0
                     pending.historical_grid_ready = None
                     pending.historical_window_end = None
+                    changed = True
             if revised:
                 self._forget_candle_repair_output(pending)
                 self._set_pending_candle_repair(
@@ -4110,6 +4114,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                         historical_window_end=None,
                     ),
                 )
+            elif changed:
+                self._track_repair_plan_update(key, pending)
             self._candle_repair_event.set()
             return
         if not self._make_room_for_candle_repair(key):
@@ -4145,6 +4151,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 self._forget_candle_repair_output(pending)
                 pending.attempts = 0
                 self._link_repair_to_late_drop(key, late_key)
+                self._track_repair_plan_update(key, pending)
             self._candle_repair_event.set()
             return
         if not self._make_room_for_candle_repair(key):
@@ -4437,13 +4444,18 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if key in self._voided_candle_windows:
             self._invalidate_candle_repair_plan()
             return
+        now_mono = monotonic()
         retry_at = max(pending.retry_at, pending.recovery_retry_at)
-        if pending.required_sequence is None and retry_at <= monotonic():
+        ready_sequence = (
+            pending.required_sequence is None
+            or pending.required_sequence in self._committed_candle_write_sequences
+        )
+        if ready_sequence and retry_at <= now_mono:
             self._repair_round_ordinary.append(
                 [(key, pending.required_sequence, pending.expected_source_minutes)]
             )
             return
-        if retry_at > monotonic():
+        if retry_at > now_mono:
             self._repair_round_next_ready_at = min(self._repair_round_next_ready_at, retry_at)
 
     def _rebuild_candle_repair_plan(
@@ -4481,14 +4493,16 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Returns:
             Up to ``_CANDLE_REPAIR_MAX_CONCURRENCY`` live groups from the highest tier.
         """
+        rebuilt = False
         if (
             self._repair_round_dirty
             or monotonic() >= self._repair_round_next_ready_at
             or not self._has_cached_repair_round()
         ):
             self._rebuild_candle_repair_plan(strategy_symbols, priority_deadline)
+            rebuilt = True
         batch = self._pop_cached_repair_batch()
-        if not batch and self._pending_candle_repairs:
+        if not batch and not rebuilt and self._pending_candle_repairs:
             self._rebuild_candle_repair_plan(strategy_symbols, priority_deadline)
             batch = self._pop_cached_repair_batch()
         for entries in batch:
