@@ -6126,17 +6126,24 @@ async def test_historical_short_limit_applies_only_to_unrevised_missing_sources(
     """
     publisher, _send = _live_hour_publisher()
     missing_key = _CandleRepairKey("ZOMBIE-USD", "1h", HOUR)
+    mixed_key = _CandleRepairKey("MIXED-USD", "1h", HOUR)
     outage_key = _CandleRepairKey("OUTAGE-USD", "1h", HOUR)
     revised_key = _CandleRepairKey("REVISED-USD", "1h", HOUR)
     minutes = _window_minutes(HOUR, 3600)
     semaphore = asyncio.Semaphore(4)
+    mixed_calls = 0
 
     async def derive(
         key: _CandleRepairKey, _expected: frozenset[datetime] | None
     ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
-        """Simulate missing 1m rows or a transient database outage per key."""
+        """Simulate missing 1m rows, mixed DB+missing reads, or a database outage per key."""
+        nonlocal mixed_calls
         if key == outage_key:
             raise ConnectionError("db unavailable")
+        if key == mixed_key:
+            mixed_calls += 1
+            if mixed_calls <= 2:
+                raise ConnectionError("transient db error")
         return None, frozenset()
 
     publisher._derive_repair_with_sources = AsyncMock(side_effect=derive)
@@ -6145,23 +6152,36 @@ async def test_historical_short_limit_applies_only_to_unrevised_missing_sources(
             missing_key, minutes, historical_only=True, revised=False
         )
         publisher._schedule_seeded_incomplete_candle_repair_key(
+            mixed_key, minutes, historical_only=True, revised=False
+        )
+        publisher._schedule_seeded_incomplete_candle_repair_key(
             outage_key, minutes, historical_only=True, revised=False
         )
         publisher._schedule_seeded_incomplete_candle_repair_key(
             revised_key, minutes, historical_only=True, revised=True
         )
-        for _ in range(5):
+        for _ in range(4):
             entries = [
                 (key, None, minutes)
-                for key in (missing_key, outage_key, revised_key)
+                for key in (missing_key, mixed_key, outage_key, revised_key)
                 if key in publisher._pending_candle_repairs
             ]
             generations = {key: publisher._pending_candle_repairs.get(key) for key, _, _ in entries}
             results = await publisher._repair_candle_group(entries, ExchangeEnum.KRAKEN, semaphore)
             publisher._apply_candle_repair_results([results], generations)
-    assert missing_key not in publisher._pending_candle_repairs
-    assert publisher._pending_candle_repairs[outage_key].attempts == 5
-    assert publisher._pending_candle_repairs[revised_key].attempts == 5
+        assert missing_key not in publisher._pending_candle_repairs
+        assert publisher._pending_candle_repairs[mixed_key].attempts == 4
+        assert publisher._pending_candle_repairs[mixed_key].missing_source_attempts == 2
+        assert publisher._pending_candle_repairs[outage_key].attempts == 4
+        assert publisher._pending_candle_repairs[revised_key].attempts == 4
+
+        final_entries = [(mixed_key, None, minutes)]
+        final_gen = {mixed_key: publisher._pending_candle_repairs.get(mixed_key)}
+        final_results = await publisher._repair_candle_group(
+            final_entries, ExchangeEnum.KRAKEN, semaphore
+        )
+        publisher._apply_candle_repair_results([final_results], final_gen)
+    assert mixed_key not in publisher._pending_candle_repairs
 
     publisher.repository = None
     assert await publisher._repair_candle_key(outage_key, ExchangeEnum.KRAKEN, minutes) is False
@@ -6223,7 +6243,8 @@ async def test_cached_repair_plan_tracks_arrivals_and_commits() -> None:
             voided_key,
             _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
         )
-        assert publisher._repair_round_dirty
+        assert not publisher._repair_round_dirty
+        assert any(group[0][0] == voided_key for group in publisher._repair_round_recent)
 
 
 @pytest.mark.asyncio
@@ -6350,7 +6371,8 @@ def test_in_place_repair_updates_notify_cached_plan_and_committed_sequence() -> 
         publisher._schedule_seeded_incomplete_candle_repair_key(
             voided_key, minutes, historical_only=True, revised=False
         )
-        assert publisher._repair_round_dirty
+        assert not publisher._repair_round_dirty
+        assert any(group[0][0] == voided_key for group in publisher._repair_round_recent)
 
 
 @pytest.mark.asyncio
@@ -6489,3 +6511,94 @@ async def test_sequence_unblock_avoids_full_rescan_and_shares_late_drop_refcount
     publisher.running = True
     publisher._candle_repair_priority_symbols()
     assert counted.iter_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_in_round_sequence_unblock_and_voided_commit_preserve_wakeup_without_rescan() -> None:
+    """In-round sequence advancement, tried-key unblock, and voided ack keep O(1) wakeup.
+
+    Given: A clean round plan with already-tried keys unblocked by a newer sequence or
+        an in-round commit alongside a final untried key, plus a voided key waiting on a
+        committed sequence.
+    When: Sequences advance and commit while batches drain.
+    Then: Sequence advancement resets last_repair_round, in-round tried-key unblocks keep
+        _candle_repair_backlog True, and voided sequence unblocks route into the priority
+        deque with zero full-queue rescans.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    with freeze_time(_settled()):
+        adv_key = _CandleRepairKey("ADV-USD", "1h", HOUR)
+        tried_key = _CandleRepairKey("TRIED-USD", "1h", HOUR)
+        last_key = _CandleRepairKey("LAST-USD", "1h", HOUR)
+        row1 = _native_identity_row(publisher)
+        seq1 = publisher._assign_candle_write_sequence(row1)
+        row2 = _native_identity_row(publisher)
+        seq2 = publisher._assign_candle_write_sequence(row2)
+        row3 = _native_identity_row(publisher)
+        seq3 = publisher._assign_candle_write_sequence(row3)
+        publisher._set_pending_candle_repair(
+            adv_key,
+            _PendingCandleRepair(required_sequence=seq1, last_repair_round=0),
+        )
+        publisher._set_pending_candle_repair(
+            tried_key,
+            _PendingCandleRepair(
+                required_sequence=seq2,
+                expected_source_minutes=minutes,
+                historical_only=True,
+                last_repair_round=0,
+            ),
+        )
+        publisher._set_pending_candle_repair(
+            last_key,
+            _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
+        )
+        voided_later = _CandleRepairKey("VOIDLATER-USD", "1h", HOUR)
+        voided_earlier = _CandleRepairKey("VOIDSOON-USD", "5m", HOUR_END - timedelta(minutes=5))
+        row4 = _native_identity_row(publisher)
+        seq4 = publisher._assign_candle_write_sequence(row4)
+        publisher._voided_candle_windows.update({voided_later, voided_earlier})
+        publisher._set_pending_candle_repair(
+            voided_later,
+            _PendingCandleRepair(required_sequence=seq3),
+        )
+        publisher._set_pending_candle_repair(
+            voided_earlier,
+            _PendingCandleRepair(required_sequence=seq4),
+        )
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert not publisher._repair_round_dirty
+
+        publisher._mark_candle_writes_committed([row1, row2, row3, row4])
+        assert not publisher._repair_round_dirty
+        assert [group[0][0] for group in publisher._repair_round_recent] == [
+            voided_earlier,
+            voided_later,
+        ]
+        assert publisher._repair_round_has_deferred_retries is True
+
+        publisher._schedule_candle_repair_key(
+            adv_key, seq2, _LateCandleDropKey(adv_key.symbol, HOUR)
+        )
+        assert publisher._pending_candle_repairs[adv_key].last_repair_round == -1
+        assert any(group[0][0] == adv_key for group in publisher._repair_round_ordinary)
+
+        publisher._repair_round_recent.clear()
+        publisher._drop_pending_candle_repair(voided_later)
+        publisher._drop_pending_candle_repair(voided_earlier)
+        publisher._drop_pending_candle_repair(adv_key)
+        final_batch = publisher._next_prioritized_candle_repair_batch(
+            publisher._strategy_symbols, float("inf")
+        )
+        assert [group[0][0] for group in final_batch] == [last_key]
+        assert publisher._candle_repair_backlog is True
+        publisher._drop_pending_candle_repair(last_key)
+        with patch.object(
+            publisher, "_due_candle_repair_groups", wraps=publisher._due_candle_repair_groups
+        ) as scan:
+            retry_batch = publisher._next_prioritized_candle_repair_batch(
+                publisher._strategy_symbols, float("inf")
+            )
+            assert [group[0][0] for group in retry_batch] == [tried_key]
+            assert scan.call_count == 1

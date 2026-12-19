@@ -1665,16 +1665,28 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         )
         for minute in sorted(window.minutes):
             repair_aggregator.fold(self._candle_update_from_row(source_by_minute[minute], symbol))
+        persisted_values: tuple[object, ...] = (
+            persisted["open"],
+            persisted["high"],
+            persisted["low"],
+            persisted["close"],
+            persisted["volume"],
+            persisted["vwap"],
+            persisted["trades"],
+        )
         return any(
             timeframe == window.timeframe
             and candidate.interval_begin == window.begin
-            and persisted["open"] == candidate.open
-            and persisted["high"] == candidate.high
-            and persisted["low"] == candidate.low
-            and persisted["close"] == candidate.close
-            and persisted["volume"] == candidate.volume
-            and persisted["vwap"] == candidate.vwap
-            and persisted["trades"] == candidate.trades
+            and persisted_values
+            == (
+                candidate.open,
+                candidate.high,
+                candidate.low,
+                candidate.close,
+                candidate.volume,
+                candidate.vwap,
+                candidate.trades,
+            )
             for timeframe, candidate in repair_aggregator.flush(window_end)
         )
 

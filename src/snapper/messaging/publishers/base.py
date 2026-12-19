@@ -578,6 +578,7 @@ class _PendingCandleRepair:
 
     required_sequence: int | None = None
     attempts: int = 0
+    missing_source_attempts: int = 0
     expected_minute_count: int | None = None
     expected_source_minutes: frozenset[datetime] | None = None
     last_observed_minute_count: int | None = None
@@ -1045,6 +1046,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._repair_round_ordinary: collections.deque[_CandleRepairGroup] = collections.deque()
         self._repair_round_next_ready_at: float = math.inf
         self._repair_round_has_deferred_retries: bool = False
+        self._repair_round_strategy_symbols: Container[str] = ()
         self._repair_round_dirty: bool = True
         self._candle_rows_lost: int = 0
         self._candle_item_failures: int = 0
@@ -4100,6 +4102,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 pending.expected_minute_count = len(counted_minutes)
                 pending.last_observed_minute_count = None
                 pending.attempts = 0
+                pending.missing_source_attempts = 0
                 pending.historical_grid_ready = None
                 pending.historical_window_end = None
                 changed = True
@@ -4111,6 +4114,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     pending.expected_minute_count = len(merged_minutes)
                     pending.last_observed_minute_count = None
                     pending.attempts = 0
+                    pending.missing_source_attempts = 0
                     pending.historical_grid_ready = None
                     pending.historical_window_end = None
                     changed = True
@@ -4121,6 +4125,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     replace(
                         pending,
                         attempts=0,
+                        missing_source_attempts=0,
                         last_observed_minute_count=None,
                         revised=True,
                         recovery_retry_at=-math.inf,
@@ -4166,6 +4171,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 pending.required_sequence = required_sequence
                 self._forget_candle_repair_output(pending)
                 pending.attempts = 0
+                pending.missing_source_attempts = 0
+                pending.last_repair_round = -1
                 self._link_repair_to_late_drop(key, late_key)
                 self._track_repair_plan_update(key, pending)
             self._candle_repair_event.set()
@@ -4450,6 +4457,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._repair_round_ordinary.clear()
         self._repair_round_next_ready_at = math.inf
         self._repair_round_has_deferred_retries = False
+        self._repair_round_strategy_symbols = ()
         self._repair_round_dirty = True
 
     def _has_cached_repair_round(self) -> bool:
@@ -4465,16 +4473,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _track_repair_plan_update(
         self, key: _CandleRepairKey, pending: _PendingCandleRepair
     ) -> None:
-        """Keep the cached round plan consistent without rescanning ordinary arrivals.
+        """Keep the cached round plan consistent without rescanning pending repairs.
 
         Args:
-            key: Repair key just stored or replaced.
+            key: Repair key just stored, updated, or unblocked by a commit.
             pending: Pending repair state stored for ``key``.
         """
         if self._repair_round_dirty:
-            return
-        if key in self._voided_candle_windows:
-            self._invalidate_candle_repair_plan()
             return
         now_mono = monotonic()
         retry_at = max(pending.retry_at, pending.recovery_retry_at)
@@ -4483,12 +4488,42 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             or pending.required_sequence in self._committed_candle_write_sequences
         )
         if ready_sequence and retry_at <= now_mono:
-            self._repair_round_ordinary.append(
-                [(key, pending.required_sequence, pending.expected_source_minutes)]
-            )
+            if pending.last_repair_round == self._candle_repair_round:
+                self._repair_round_has_deferred_retries = True
+                return
+            self._enqueue_cached_repair_group(key, pending)
             return
         if retry_at > now_mono:
             self._repair_round_next_ready_at = min(self._repair_round_next_ready_at, retry_at)
+
+    def _enqueue_cached_repair_group(
+        self, key: _CandleRepairKey, pending: _PendingCandleRepair
+    ) -> None:
+        """Append one ready repair to its matching priority deque in O(1)."""
+        group: _CandleRepairGroup = [
+            (key, pending.required_sequence, pending.expected_source_minutes)
+        ]
+        now_utc = datetime.now(UTC)
+        if (
+            key in self._voided_candle_windows
+            and self._voided_candle_announcement_expiry(key, now_utc) is not None
+        ):
+            target = (
+                self._repair_round_strategy
+                if key.symbol in self._repair_round_strategy_symbols
+                else self._repair_round_recent
+            )
+            target.append(group)
+            if len(target) > 1:
+                ordered = sorted(
+                    target,
+                    key=lambda item: self._voided_candle_announcement_expiry(item[0][0], now_utc)
+                    or datetime.max.replace(tzinfo=UTC),
+                )
+                target.clear()
+                target.extend(ordered)
+            return
+        self._repair_round_ordinary.append(group)
 
     def _rebuild_candle_repair_plan(
         self, strategy_symbols: Container[str], priority_deadline: float
@@ -4508,6 +4543,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._repair_round_has_deferred_retries = sum(len(group) for group in remaining) < sum(
             len(group) for group in groups
         )
+        self._repair_round_strategy_symbols = strategy_symbols
         strategy, recent, ordinary = self._prioritize_candle_repair_groups(
             remaining, strategy_symbols
         )
@@ -4531,6 +4567,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         rebuilt = False
         if (
             self._repair_round_dirty
+            or strategy_symbols != self._repair_round_strategy_symbols
             or monotonic() >= self._repair_round_next_ready_at
             or not self._has_cached_repair_round()
         ):
@@ -4866,16 +4903,20 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             )
             return False
         pending.attempts += 1
-        max_attempts = (
-            _HISTORICAL_REPAIR_MAX_ATTEMPTS
-            if missing_sources and pending.historical_only and not pending.revised
-            else (
-                _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
-                if pending.expected_source_minutes is not None
-                else _CANDLE_REPAIR_MAX_ATTEMPTS
-            )
+        if missing_sources:
+            pending.missing_source_attempts += 1
+        total_max_attempts = (
+            _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
+            if pending.expected_source_minutes is not None
+            else _CANDLE_REPAIR_MAX_ATTEMPTS
         )
-        if pending.attempts < max_attempts:
+        short_exhausted = (
+            missing_sources
+            and pending.historical_only
+            and not pending.revised
+            and pending.missing_source_attempts >= _HISTORICAL_REPAIR_MAX_ATTEMPTS
+        )
+        if not short_exhausted and pending.attempts < total_max_attempts:
             if self._candle_repair_backlog:
                 pending.retry_at = monotonic() + _CANDLE_REPAIR_DEBOUNCE_S
                 self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
