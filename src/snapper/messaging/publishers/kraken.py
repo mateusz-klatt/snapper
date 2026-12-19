@@ -91,6 +91,7 @@ from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupRepairWindow
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
@@ -1549,23 +1550,66 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         timeframes = [tf for tf in self.settings.timeframes if tf in SUPPORTED_SYNTHESIS_TIMEFRAMES]
         if not timeframes:
             return
+        now = datetime.now(UTC)
         rows = await self._require_repository().get_candles(
             symbol,
             "1m",
             repair_read_start(start, timeframes),
             end - timedelta(microseconds=1),
             ExchangeEnum.KRAKEN,
-            datetime.now(UTC),
+            now,
             limit=_CATCHUP_REPAIR_SOURCE_ROW_LIMIT,
             order="asc",
         )
-        for window in complete_repair_windows(rows, start, end, timeframes):
+        windows = complete_repair_windows(rows, start, end, timeframes)
+        unchanged = [window for window in windows if window.minutes.isdisjoint(changed)]
+        existing = await self._existing_higher_tf_windows(symbol, unchanged, now)
+        for window in windows:
+            revised = not window.minutes.isdisjoint(changed)
+            if not revised and (window.timeframe, window.begin) in existing:
+                continue
             self._schedule_seeded_incomplete_candle_repair_key(
                 _CandleRepairKey(symbol, window.timeframe, window.begin),
                 window.minutes,
                 historical_only=True,
-                revised=not window.minutes.isdisjoint(changed),
+                revised=revised,
             )
+
+    async def _existing_higher_tf_windows(
+        self, symbol: str, windows: list[CatchupRepairWindow], as_of: datetime
+    ) -> set[tuple[str, datetime]]:
+        """Read which unchanged higher-timeframe windows already have a complete row.
+
+        Args:
+            symbol: Canonical symbol whose higher-timeframe rows are checked.
+            windows: Complete closed windows with no changed source minute.
+            as_of: Knowledge cutoff shared with the source minute read.
+
+        Returns:
+            ``(timeframe, open_at)`` pairs already persisted as complete candles.
+        """
+        if not windows:
+            return set()
+        by_timeframe: dict[str, list[datetime]] = {}
+        for window in windows:
+            by_timeframe.setdefault(window.timeframe, []).append(window.begin)
+        repository = self._require_repository()
+        existing: set[tuple[str, datetime]] = set()
+        for timeframe, begins in by_timeframe.items():
+            persisted = await repository.get_candles(
+                symbol,
+                timeframe,
+                min(begins),
+                max(begins),
+                ExchangeEnum.KRAKEN,
+                as_of,
+                complete=True,
+                order="asc",
+            )
+            for row in persisted:
+                if row["timeframe"] == timeframe and row["complete"]:
+                    existing.add((timeframe, row["open_at"]))
+        return existing
 
     async def _start_extra_background_tasks(
         self, symbols_to_subscribe: list[str]

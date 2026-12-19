@@ -342,6 +342,9 @@ _CANDLE_REPAIR_LOCK_MAX_BACKOFF_S: Final = 30.0
 _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS: Final = 60
 """Maximum source-gated seeded repair attempts before manual backfill warning."""
 
+_HISTORICAL_REPAIR_MAX_ATTEMPTS: Final = _CANDLE_REPAIR_MAX_ATTEMPTS
+"""Maximum attempts for expired historical-only repairs before abandoning."""
+
 _PERSIST_SKIPPED_LOG_INTERVAL_S = 60.0
 """Cadence for the rate-limited ``persist_skipped_total`` log line.
 
@@ -542,7 +545,7 @@ class _WriterBatchState[WriterRow]:
     started_at: float | None = None
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=4096)
 def _window_minutes(begin: datetime, width: int) -> frozenset[datetime]:
     """Return the full minute grid of one window, shared by every symbol's repair.
 
@@ -584,6 +587,19 @@ class _PendingCandleRepair:
     retry_at: float = -math.inf
     recovery_retry_at: float = -math.inf
     last_repair_round: int = -1
+    historical_grid_ready: bool | None = None
+    historical_window_end: datetime | None = None
+    historical_checked_minutes: frozenset[datetime] | None = None
+
+
+@dataclass(frozen=True)
+class _RepairPopContext:
+    """Clock and aggregator snapshot shared while popping one cached repair batch."""
+
+    now_mono: float
+    now_utc: datetime
+    settled_cutoff: datetime
+    aggregator: CandleAggregator
 
 
 @dataclass(frozen=True)
@@ -1014,6 +1030,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._next_candle_repair_at: float = math.inf
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
+        self._repair_round_strategy: collections.deque[_CandleRepairGroup] = collections.deque()
+        self._repair_round_recent: collections.deque[_CandleRepairGroup] = collections.deque()
+        self._repair_round_ordinary: collections.deque[_CandleRepairGroup] = collections.deque()
+        self._repair_round_next_ready_at: float = math.inf
+        self._repair_round_dirty: bool = True
         self._candle_rows_lost: int = 0
         self._candle_item_failures: int = 0
         self._candle_timeout_retries: int = 0
@@ -2284,6 +2305,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 continue
             settles_at = monotonic() + grace - self._candle_window_age_s(key, now)
             pending.retry_at = max(pending.retry_at, settles_at)
+        self._invalidate_candle_repair_plan()
 
     @staticmethod
     def _candle_window_age_s(key: _CandleRepairKey, now: datetime) -> float:
@@ -3716,14 +3738,19 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         self._candle_writer_backoff_s = _WRITER_RECONNECT_INITIAL_BACKOFF_S
         committed = False
+        unblocked_repair = False
         for row in rows:
             sequence = self._pop_candle_write_sequence(row)
             if sequence is None:
                 continue
+            if self._candle_write_sequence_references.get(sequence, 0) > 0:
+                unblocked_repair = True
             self._committed_candle_write_sequences.add(sequence)
             self._resolve_candle_repair_output(sequence, committed=True)
             self._cleanup_committed_candle_write_sequence(sequence)
             committed = True
+        if unblocked_repair:
+            self._invalidate_candle_repair_plan()
         if committed:
             self._candle_repair_event.set()
 
@@ -4057,6 +4084,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 pending.expected_minute_count = len(counted_minutes)
                 pending.last_observed_minute_count = None
                 pending.attempts = 0
+                pending.historical_grid_ready = None
+                pending.historical_window_end = None
             else:
                 merged_minutes = previous_minutes | counted_minutes
                 if merged_minutes != previous_minutes:
@@ -4065,6 +4094,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     pending.expected_minute_count = len(merged_minutes)
                     pending.last_observed_minute_count = None
                     pending.attempts = 0
+                    pending.historical_grid_ready = None
+                    pending.historical_window_end = None
             if revised:
                 self._forget_candle_repair_output(pending)
                 self._set_pending_candle_repair(
@@ -4075,6 +4106,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                         last_observed_minute_count=None,
                         recovery_retry_at=-math.inf,
                         last_repair_round=-1,
+                        historical_grid_ready=None,
+                        historical_window_end=None,
                     ),
                 )
             self._candle_repair_event.set()
@@ -4145,6 +4178,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._unprotected_candle_repairs = collections.OrderedDict(
             (key, None) for key in self._pending_candle_repairs if not protected(key)
         )
+        self._invalidate_candle_repair_plan()
 
     def _make_room_for_candle_repair(self, key: _CandleRepairKey) -> bool:
         """Free one slot for a new repair key when the queue is full.
@@ -4224,6 +4258,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if pending is not None:
             self._forget_candle_repair_output(pending)
         self._unlink_repair_from_late_drop(key)
+        self._voided_candle_windows.discard(key)
 
     def _forget_candle_repair_output(self, pending: _PendingCandleRepair) -> None:
         """Unlink an obsolete output while its writer row keeps its own lifecycle."""
@@ -4274,6 +4309,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._pending_candle_repairs[key] = pending
         if previous is None and not self._candle_repair_key_protected(key):
             self._unprotected_candle_repairs[key] = None
+        self._track_repair_plan_update(key, pending)
 
     def _pop_pending_candle_repair(self, key: _CandleRepairKey) -> _PendingCandleRepair | None:
         """Remove a repair and release its exact input dependency."""
@@ -4357,33 +4393,70 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Args:
             exchange: Exchange name for synthesized repair publication.
         """
-        groups = list(self._due_candle_repair_groups().values())
+        previous_deadline = self._next_candle_repair_at
+        self._next_candle_repair_at = math.inf
         strategy_symbols = self._candle_repair_priority_symbols()
-        if strategy_symbols is not None:
-            groups = self._next_candle_repair_batch(groups, strategy_symbols)
+        priority_deadline = self._next_candle_repair_at
+        self._next_candle_repair_at = min(previous_deadline, priority_deadline)
+        if strategy_symbols is None:
+            groups = list(self._due_candle_repair_groups().values())
+        else:
+            groups = self._next_prioritized_candle_repair_batch(strategy_symbols, priority_deadline)
         if groups:
             await self._run_candle_repair_groups((groups,), exchange, len(groups))
 
-    def _candle_repair_priority_symbols(self) -> Container[str] | None:
-        """Return the strategy symbols for recovery batching when the venue enables it."""
-        return None
+    def _invalidate_candle_repair_plan(self) -> None:
+        """Drop cached round deques so the next repair batch rescans once."""
+        self._repair_round_strategy.clear()
+        self._repair_round_recent.clear()
+        self._repair_round_ordinary.clear()
+        self._repair_round_next_ready_at = math.inf
+        self._repair_round_dirty = True
 
-    def _next_candle_repair_batch(
-        self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
-    ) -> list[_CandleRepairGroup]:
-        """Take one bounded batch from the oldest unfinished round of ready work.
-
-        A failed key can rejoin once the other ready keys have had their turn.
-        The round spans all priorities, so reeligible recoveries cannot keep
-        lower tiers from getting a turn.
-
-        Args:
-            groups: Ready repairs in their original order.
-            strategy_symbols: Native symbols read by running strategies.
+    def _has_cached_repair_round(self) -> bool:
+        """Return whether any tier deque still holds work for the current round.
 
         Returns:
-            The next batch from the highest available priority.
+            True when at least one cached tier deque is non-empty.
         """
+        return bool(
+            self._repair_round_strategy or self._repair_round_recent or self._repair_round_ordinary
+        )
+
+    def _track_repair_plan_update(
+        self, key: _CandleRepairKey, pending: _PendingCandleRepair
+    ) -> None:
+        """Keep the cached round plan consistent without rescanning ordinary arrivals.
+
+        Args:
+            key: Repair key just stored or replaced.
+            pending: Pending repair state stored for ``key``.
+        """
+        if self._repair_round_dirty:
+            return
+        if key in self._voided_candle_windows:
+            self._invalidate_candle_repair_plan()
+            return
+        retry_at = max(pending.retry_at, pending.recovery_retry_at)
+        if pending.required_sequence is None and retry_at <= monotonic():
+            self._repair_round_ordinary.append(
+                [(key, pending.required_sequence, pending.expected_source_minutes)]
+            )
+            return
+        if retry_at > monotonic():
+            self._repair_round_next_ready_at = min(self._repair_round_next_ready_at, retry_at)
+
+    def _rebuild_candle_repair_plan(
+        self, strategy_symbols: Container[str], priority_deadline: float
+    ) -> None:
+        """Build prioritized round deques in a single scan over pending repairs.
+
+        Args:
+            strategy_symbols: Native symbols read by running strategies.
+            priority_deadline: Next strategy-roster retry deadline to preserve.
+        """
+        groups = list(self._due_candle_repair_groups().values())
+        self._next_candle_repair_at = min(self._next_candle_repair_at, priority_deadline)
         remaining = self._untried_candle_repair_groups(groups)
         if groups and not remaining:
             self._candle_repair_round += 1
@@ -4391,12 +4464,157 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         strategy, recent, ordinary = self._prioritize_candle_repair_groups(
             remaining, strategy_symbols
         )
-        batch = (strategy or recent or ordinary)[:_CANDLE_REPAIR_MAX_CONCURRENCY]
+        self._repair_round_strategy = collections.deque(strategy)
+        self._repair_round_recent = collections.deque(recent)
+        self._repair_round_ordinary = collections.deque(ordinary)
+        self._repair_round_dirty = False
+
+    def _next_prioritized_candle_repair_batch(
+        self, strategy_symbols: Container[str], priority_deadline: float
+    ) -> list[_CandleRepairGroup]:
+        """Take one bounded batch from the cached round plan, rebuilding only when needed.
+
+        Args:
+            strategy_symbols: Native symbols read by running strategies.
+            priority_deadline: Next strategy-roster retry deadline to preserve.
+
+        Returns:
+            Up to ``_CANDLE_REPAIR_MAX_CONCURRENCY`` live groups from the highest tier.
+        """
+        if (
+            self._repair_round_dirty
+            or monotonic() >= self._repair_round_next_ready_at
+            or not self._has_cached_repair_round()
+        ):
+            self._rebuild_candle_repair_plan(strategy_symbols, priority_deadline)
+        batch = self._pop_cached_repair_batch()
+        if not batch and self._pending_candle_repairs:
+            self._rebuild_candle_repair_plan(strategy_symbols, priority_deadline)
+            batch = self._pop_cached_repair_batch()
         for entries in batch:
             for key, _, _ in entries:
                 self._pending_candle_repairs[key].last_repair_round = self._candle_repair_round
-        self._candle_repair_backlog = sum(map(len, groups)) > sum(map(len, batch))
+        self._candle_repair_backlog = bool(batch) and self._has_cached_repair_round()
         return batch
+
+    def _pop_cached_repair_batch(self) -> list[_CandleRepairGroup]:
+        """Pop up to one concurrency batch of live entries from the highest non-empty tier.
+
+        Returns:
+            Validated groups ready to execute now.
+        """
+        aggregator = self._candle_aggregator
+        if aggregator is None:
+            return []
+        now_utc = datetime.now(UTC)
+        context = _RepairPopContext(
+            now_mono=monotonic(),
+            now_utc=now_utc,
+            settled_cutoff=now_utc - timedelta(seconds=self._candle_flush_grace_seconds()),
+            aggregator=aggregator,
+        )
+        for prioritized, queue in (
+            (True, self._repair_round_strategy),
+            (True, self._repair_round_recent),
+            (False, self._repair_round_ordinary),
+        ):
+            if not queue:
+                continue
+            batch = self._drain_tier_queue(queue, prioritized, context)
+            if batch:
+                return batch
+        return []
+
+    def _drain_tier_queue(
+        self,
+        queue: collections.deque[_CandleRepairGroup],
+        prioritized: bool,
+        context: _RepairPopContext,
+    ) -> list[_CandleRepairGroup]:
+        """Pop live, still-eligible groups from one tier deque up to the concurrency cap.
+
+        Args:
+            queue: Cached deque for one priority tier.
+            prioritized: Whether entries must still be within their voided announcement window.
+            context: Shared clock and aggregator snapshot for this batch pop.
+
+        Returns:
+            Up to ``_CANDLE_REPAIR_MAX_CONCURRENCY`` validated groups from ``queue``.
+        """
+        batch: list[_CandleRepairGroup] = []
+        while queue and len(batch) < _CANDLE_REPAIR_MAX_CONCURRENCY:
+            group = queue.popleft()
+            live = self._validate_cached_repair_group(group, prioritized, context)
+            if live:
+                batch.append(live)
+        return batch
+
+    def _validate_cached_repair_group(
+        self,
+        group: _CandleRepairGroup,
+        prioritized: bool,
+        context: _RepairPopContext,
+    ) -> _CandleRepairGroup:
+        """Filter one cached group to entries that remain pending, ready and untried.
+
+        Args:
+            group: Cached repair entries sharing a symbol and window start.
+            prioritized: Whether entries came from a recent voided tier.
+            context: Shared clock and aggregator snapshot for this batch pop.
+
+        Returns:
+            Entries still eligible to run in the current batch.
+        """
+        valid: _CandleRepairGroup = []
+        for entry in group:
+            if not self._cached_entry_ready(entry, context):
+                continue
+            if (
+                prioritized
+                and self._voided_candle_announcement_expiry(entry[0], context.now_utc) is None
+            ):
+                self._repair_round_ordinary.append([entry])
+                continue
+            valid.append(entry)
+        return valid
+
+    def _cached_entry_ready(
+        self,
+        entry: _CandleRepairEntry,
+        context: _RepairPopContext,
+    ) -> bool:
+        """Check whether a cached entry still matches its live pending repair and is due.
+
+        Args:
+            entry: Cached ``(key, required_sequence, expected_source_minutes)`` tuple.
+            context: Shared clock and aggregator snapshot for this batch pop.
+
+        Returns:
+            True when the entry is still valid, untried this round and ready to run.
+        """
+        key, required_sequence, expected_source_minutes = entry
+        pending = self._pending_candle_repairs.get(key)
+        if (
+            pending is None
+            or pending.output_sequence is not None
+            or pending.required_sequence != required_sequence
+            or pending.expected_source_minutes != expected_source_minutes
+            or pending.last_repair_round == self._candle_repair_round
+            or max(pending.retry_at, pending.recovery_retry_at) > context.now_mono
+        ):
+            return False
+        if (
+            pending.required_sequence is not None
+            and pending.required_sequence not in self._committed_candle_write_sequences
+        ):
+            return False
+        return self._candle_repair_window_ready(
+            key, pending, context.aggregator, settled_cutoff=context.settled_cutoff
+        )
+
+    def _candle_repair_priority_symbols(self) -> Container[str] | None:
+        """Return the strategy symbols for recovery batching when the venue enables it."""
+        return None
 
     def _untried_candle_repair_groups(
         self, groups: list[_CandleRepairGroup]
@@ -4585,13 +4803,18 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return False
         pending.attempts += 1
         max_attempts = (
-            _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
-            if pending.expected_source_minutes is not None
-            else _CANDLE_REPAIR_MAX_ATTEMPTS
+            _HISTORICAL_REPAIR_MAX_ATTEMPTS
+            if pending.historical_only
+            else (
+                _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
+                if pending.expected_source_minutes is not None
+                else _CANDLE_REPAIR_MAX_ATTEMPTS
+            )
         )
         if pending.attempts < max_attempts:
             if self._candle_repair_backlog:
                 pending.retry_at = monotonic() + _CANDLE_REPAIR_DEBOUNCE_S
+                self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
             return True
         self._drop_pending_candle_repair(key)
         self._cleanup_committed_candle_write_sequence(required_sequence)
@@ -4653,6 +4876,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_write_sequence_references.clear()
         self._candle_repair_output_keys.clear()
         self._candle_write_sequence_by_row_id.clear()
+        self._invalidate_candle_repair_plan()
 
     def _due_candle_repair_groups(
         self,
@@ -4664,15 +4888,21 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         self._candle_repair_backlog = False
         self._next_candle_repair_at = math.inf
+        self._repair_round_next_ready_at = math.inf
         aggregator = self._candle_aggregator
         if aggregator is None:
             return {}
         groups: dict[tuple[str, datetime], _CandleRepairGroup] = {}
         now = monotonic()
+        settled_cutoff = datetime.now(UTC) - timedelta(seconds=self._candle_flush_grace_seconds())
         for key, pending in self._pending_candle_repairs.items():
             retry_at = max(pending.retry_at, pending.recovery_retry_at)
             if retry_at > now:
                 self._next_candle_repair_at = min(self._next_candle_repair_at, retry_at)
+                if pending.last_repair_round != self._candle_repair_round:
+                    self._repair_round_next_ready_at = min(
+                        self._repair_round_next_ready_at, retry_at
+                    )
                 continue
             if pending.output_sequence is not None:
                 continue
@@ -4681,7 +4911,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 and pending.required_sequence not in self._committed_candle_write_sequences
             ):
                 continue
-            if not self._candle_repair_window_ready(key, pending, aggregator):
+            if not self._candle_repair_window_ready(
+                key, pending, aggregator, settled_cutoff=settled_cutoff
+            ):
                 if key in self._voided_candle_windows:
                     self._next_candle_repair_at = min(
                         self._next_candle_repair_at, now + _RECOVERED_CANDLE_RETRY_S
@@ -4694,7 +4926,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         return groups
 
     def _candle_repair_window_ready(
-        self, key: _CandleRepairKey, pending: _PendingCandleRepair, aggregator: CandleAggregator
+        self,
+        key: _CandleRepairKey,
+        pending: _PendingCandleRepair,
+        aggregator: CandleAggregator,
+        *,
+        settled_cutoff: datetime | None = None,
     ) -> bool:
         """Keep live frontiers intact while permitting fully proved settled history.
 
@@ -4702,18 +4939,34 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             key: Canonical synthesized window identity.
             pending: Repair policy and exact source-minute dependencies.
             aggregator: Live aggregator whose frontier owns ordinary repairs.
+            settled_cutoff: Precomputed UTC cutoff (now minus flush grace), or
+                ``None`` to compute it on demand.
 
         Returns:
             Whether the normal frontier or a settled full historical grid permits work.
         """
         if not pending.historical_only:
             return aggregator.has_closed_window(key.symbol, key.timeframe, key.window_begin)
-        width = aggregator.timeframe_seconds(key.timeframe)
-        if key.window_begin != CandleAggregator._floor(key.window_begin, width):
+        if (
+            pending.historical_grid_ready is None
+            or pending.historical_checked_minutes is not pending.expected_source_minutes
+        ):
+            width = aggregator.timeframe_seconds(key.timeframe)
+            if key.window_begin != CandleAggregator._floor(key.window_begin, width):
+                pending.historical_grid_ready = False
+            else:
+                minutes = _window_minutes(key.window_begin, width)
+                pending.historical_grid_ready = pending.expected_source_minutes == minutes
+                pending.historical_window_end = key.window_begin + timedelta(seconds=width)
+            pending.historical_checked_minutes = pending.expected_source_minutes
+        if not pending.historical_grid_ready or pending.historical_window_end is None:
             return False
-        minutes = _window_minutes(key.window_begin, width)
-        settled = key.window_begin + timedelta(seconds=width + self._candle_flush_grace_seconds())
-        return pending.expected_source_minutes == minutes and settled <= datetime.now(UTC)
+        cutoff = (
+            datetime.now(UTC) - timedelta(seconds=self._candle_flush_grace_seconds())
+            if settled_cutoff is None
+            else settled_cutoff
+        )
+        return pending.historical_window_end <= cutoff
 
     async def _repair_candle_group(
         self,
