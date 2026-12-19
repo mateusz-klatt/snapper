@@ -59,6 +59,7 @@ from snapper.core.types import MarketDataExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
@@ -99,6 +100,7 @@ from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
 from snapper.messaging.publishers.minute_completion import live_from_minute
+from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.topics.builders import parse_market_topic
 
 apply_kraken_retry_after_honoring()
@@ -1411,7 +1413,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             return None
         if self.running and (
             self._strategy_symbol_read_failed
-            or not self._voided_candle_windows.isdisjoint(self._pending_candle_repairs)
+            or not self._pending_candle_repairs.keys().isdisjoint(self._voided_candle_windows)
         ):
             retry_at = self._request_strategy_symbol_refresh()
             if self._strategy_symbol_read_failed:
@@ -1613,56 +1615,131 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             order="asc",
         )
         windows = complete_repair_windows(rows, start, end, timeframes)
-        unchanged = [window for window in windows if window.minutes.isdisjoint(changed)]
-        existing = await self._existing_higher_tf_windows(symbol, unchanged)
-        for window in windows:
-            revised = not window.minutes.isdisjoint(changed)
-            if not revised and (window.timeframe, window.begin) in existing:
+        revised_windows = [window for window in windows if not window.minutes.isdisjoint(changed)]
+        unchanged_windows = [window for window in windows if window.minutes.isdisjoint(changed)]
+        for window in revised_windows:
+            self._schedule_seeded_incomplete_candle_repair_key(
+                _CandleRepairKey(symbol, window.timeframe, window.begin),
+                window.minutes,
+                historical_only=True,
+                revised=True,
+            )
+        existing = await self._existing_higher_tf_windows(symbol, unchanged_windows, rows)
+        for window in unchanged_windows:
+            if (window.timeframe, window.begin) in existing:
                 continue
             self._schedule_seeded_incomplete_candle_repair_key(
                 _CandleRepairKey(symbol, window.timeframe, window.begin),
                 window.minutes,
                 historical_only=True,
-                revised=revised,
+                revised=False,
             )
 
     async def _existing_higher_tf_windows(
-        self, symbol: str, windows: list[CatchupRepairWindow]
+        self,
+        symbol: str,
+        windows: list[CatchupRepairWindow],
+        source_rows: list[CandleRow],
     ) -> set[tuple[str, datetime]]:
-        """Read which unchanged higher-timeframe windows already have a complete row.
+        """Read which unchanged higher-timeframe windows already match their 1m sources.
 
         Uses ``as_of=None`` so PostgreSQL and SQLite read current active rows through
-        the partial unique index ``uq_candle_itf_open``.
+        the partial unique index ``uq_candle_itf_open``. Only complete rows that either
+        hold non-synthesized authority or match the OHLCV/vwap/trades derived from
+        ``source_rows`` are skipped, so stale synthesized bars after restarts or
+        evictions are still repaired.
 
         Args:
             symbol: Canonical symbol whose higher-timeframe rows are checked.
             windows: Complete closed windows with no changed source minute.
+            source_rows: Committed 1m rows already loaded for ``symbol``.
 
         Returns:
-            ``(timeframe, open_at)`` pairs already persisted as complete candles.
+            ``(timeframe, open_at)`` pairs whose persisted higher-timeframe row is
+            already complete and consistent with ``source_rows``.
         """
         if not windows:
             return set()
-        by_timeframe: dict[str, list[datetime]] = {}
+        by_timeframe: dict[str, dict[datetime, CatchupRepairWindow]] = {}
         for window in windows:
-            by_timeframe.setdefault(window.timeframe, []).append(window.begin)
+            by_timeframe.setdefault(window.timeframe, {})[window.begin] = window
+        source_by_minute = {row["open_at"]: row for row in source_rows if row["complete"]}
         repository = self._require_repository()
         existing: set[tuple[str, datetime]] = set()
-        for timeframe, begins in by_timeframe.items():
+        for timeframe, window_by_begin in by_timeframe.items():
             persisted = await repository.get_candles(
                 symbol,
                 timeframe,
-                min(begins),
-                max(begins),
+                min(window_by_begin),
+                max(window_by_begin),
                 ExchangeEnum.KRAKEN,
                 None,
                 complete=True,
                 order="asc",
             )
             for row in persisted:
-                if row["timeframe"] == timeframe and row["complete"]:
+                matched = window_by_begin.get(row["open_at"])
+                if (
+                    matched is not None
+                    and row["timeframe"] == timeframe
+                    and row["complete"]
+                    and self._persisted_higher_tf_matches_sources(
+                        symbol, matched, row, source_by_minute
+                    )
+                ):
                     existing.add((timeframe, row["open_at"]))
         return existing
+
+    def _persisted_higher_tf_matches_sources(
+        self,
+        symbol: str,
+        window: CatchupRepairWindow,
+        persisted: CandleRow,
+        source_by_minute: dict[datetime, CandleRow],
+    ) -> bool:
+        """Return whether a persisted higher-timeframe row already equals its 1m sources.
+
+        Args:
+            symbol: Canonical symbol owning the window.
+            window: Complete closed higher-timeframe window being checked.
+            persisted: Active complete higher-timeframe row read from storage.
+            source_by_minute: Committed 1m rows indexed by ``open_at``.
+
+        Returns:
+            True when repairing the window would be a no-op against storage.
+        """
+        if persisted["source"] != "synthesized":
+            return True
+        window_end = window.begin + timedelta(seconds=window_seconds(window.timeframe))
+        repair_aggregator = CandleAggregator(
+            [window.timeframe], live_epoch=window.begin, forward_fill=True
+        )
+        for minute in sorted(window.minutes):
+            repair_aggregator.fold(self._candle_update_from_row(source_by_minute[minute], symbol))
+        persisted_values: tuple[object, ...] = (
+            persisted["open"],
+            persisted["high"],
+            persisted["low"],
+            persisted["close"],
+            persisted["volume"],
+            persisted["vwap"],
+            persisted["trades"],
+        )
+        return any(
+            timeframe == window.timeframe
+            and candidate.interval_begin == window.begin
+            and persisted_values
+            == (
+                candidate.open,
+                candidate.high,
+                candidate.low,
+                candidate.close,
+                candidate.volume,
+                candidate.vwap,
+                candidate.trades,
+            )
+            for timeframe, candidate in repair_aggregator.flush(window_end)
+        )
 
     async def _start_extra_background_tasks(
         self, symbols_to_subscribe: list[str]
