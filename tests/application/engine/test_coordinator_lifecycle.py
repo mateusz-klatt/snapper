@@ -221,7 +221,9 @@ async def test_healthy_listener_processes_marker_and_cancellation_joins_workers(
     Then: Intake was live and every started child has finalized before owner completion.
     """
     monkeypatch.setattr(
-        lifecycle.coordinator, "_handle_settings_update", lambda _raw: lifecycle.stream.marker.set()
+        lifecycle.coordinator,
+        "_handle_settings_update",
+        AsyncMock(side_effect=lambda _raw: lifecycle.stream.marker.set()),
     )
     lifecycle.stream.frames.put_nowait(("system.settings", b"marker"))
     lifecycle.stream.release.set()
@@ -332,7 +334,9 @@ async def test_optional_worker_normal_return_keeps_listener_running(
     lifecycle.extra_workers.append(outbox)
     monkeypatch.setattr(lifecycle.coordinator, "outbox", outbox)
     monkeypatch.setattr(
-        lifecycle.coordinator, "_handle_settings_update", lambda _raw: lifecycle.stream.marker.set()
+        lifecycle.coordinator,
+        "_handle_settings_update",
+        AsyncMock(side_effect=lambda _raw: lifecycle.stream.marker.set()),
     )
     owner = lifecycle.start()
     await lifecycle.ready()

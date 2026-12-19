@@ -54,6 +54,9 @@ from snapper.application.engine.service import StrategySignalOrderOptions
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.service import prepare_configured_strategy_order
+from snapper.application.notify.rules.strategy_close_refused import CLOSE_NOT_SENT
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
@@ -321,6 +324,9 @@ _UNFILLED_END_STATUSES: frozenset[str] = frozenset(
     }
 )
 """Command statuses that end an order the venue never accepted."""
+
+_NO_REFUSED_CLOSE: frozenset[str] = frozenset({"target-reached", "order-in-flight"})
+"""Sizing outcomes that leave no position behind without another report."""
 
 _ORDER_COMMAND_TYPES: frozenset[str] = frozenset({"create", "submit"})
 """Command types that send an order."""
@@ -4630,11 +4636,8 @@ class TraderCoordinator(RegisterableProcess):
             caps_enforcer=self._caps_enforcer,
         )
 
-    def _handle_settings_update(self, payload: bytes) -> None:
-        """Handle settings change event from ZMQ.
-
-        Updates local settings cache when a setting is changed elsewhere
-        in the system.
+    async def _handle_settings_update(self, payload: bytes) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
             payload: JSON-encoded settings change data.
@@ -4643,9 +4646,8 @@ class TraderCoordinator(RegisterableProcess):
             message = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(message.value)
-                settings_service._cache[message.key] = parsed_value
-                logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")
+                await settings_service.refresh_key(message.key)
+                logger.info(f"ZMQTrader: Setting {message.key} refreshed via ZMQ event")
         except Exception as e:
             logger.error(f"ZMQTrader: Error handling settings update: {e}")
 
@@ -7393,6 +7395,7 @@ class TraderCoordinator(RegisterableProcess):
             interval_seconds=max(1.0, _bootstrap_settings.paired_execution_assembly_timeout_s / 2),
             outbox=self.outbox,
         )
+        self.guard_scanner.publisher = getattr(self, "msg_publisher", None)
         return asyncio.create_task(self.guard_scanner.run())
 
     def _create_live_halt_sweeper_task(self) -> asyncio.Task[None] | None:
@@ -7906,7 +7909,7 @@ class TraderCoordinator(RegisterableProcess):
                     SymbolMapperService.get_instance().trigger_cache_invalidation(fail_fast=False)
                     continue
                 if topic_str == "system.settings":
-                    self._handle_settings_update(msg_bytes)
+                    await self._handle_settings_update(msg_bytes)
                     continue
                 if topic_str.startswith("orders.events."):
                     await self._dispatch_order_event(topic_str, msg_bytes)
@@ -7956,6 +7959,8 @@ class TraderCoordinator(RegisterableProcess):
             reason = str(exc) or type(exc).__name__
             self._log_signal_refusal(signal, reason)
             await self._refuse_claimed_oneshot_signal(signal, reason)
+            code = exc.cap_type if isinstance(exc, CapsViolationError) else type(exc).__name__
+            await self._report_refused_close(signal, code)
 
     @staticmethod
     def _log_signal_refusal(signal: SignalData, reason: str) -> None:
@@ -8012,6 +8017,62 @@ class TraderCoordinator(RegisterableProcess):
                 signal.public_id,
             )
 
+    async def _refuse_signal(
+        self, signal: SignalData, reason: str, shard_key: str | None = None
+    ) -> None:
+        """End a refused signal in the one-shot journal and report a refused close."""
+        await self._refuse_claimed_oneshot_signal(signal, reason, shard_key)
+        await self._report_refused_close(signal, reason)
+
+    def _may_close_live_position(self, signal: SignalData) -> bool:
+        """Return whether a live signal asks for less than the known position.
+
+        Without an engine the position is unknown. A flat or short target then
+        counts as a close, because silence would hide an open position.
+        """
+        if signal.exchange == ExchangeEnum.PAPER or not signal.wallet_public_id.strip():
+            return False
+        target = signal.strength if signal.side == TradeSideEnum.BUY else -signal.strength
+        key = self._build_engine_key(
+            signal.instrument, signal.exchange, ExecutionModeEnum.LIVE, signal.wallet_public_id
+        )
+        engine = self.engines.get(key)
+        if engine is None:
+            return target <= 0
+        position = engine.position_qty
+        return position != 0 and (target * position <= 0 or abs(target) < abs(position))
+
+    async def _report_refused_close(self, signal: SignalData, reason: str) -> None:
+        """Ask the notify service to tell the owners that a live close did not happen.
+
+        A reached target needs no order, and an order in flight reports its own
+        end. The send never waits, and a failed report never reaches the signal path.
+
+        Args:
+            signal: Refused strategy signal.
+            reason: Short refusal code without database details.
+        """
+        publisher = getattr(self, "msg_publisher", None)
+        if publisher is None or reason in _NO_REFUSED_CLOSE:
+            return
+        try:
+            if not self._may_close_live_position(signal):
+                return
+            page = StrategyCloseRefusedPage(
+                sequence_id=self._tracker.next_sequence(STRATEGY_CLOSE_REFUSED_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=self._tracker.session_id,
+                strategy_name=signal.strategy_name or "unknown",
+                wallet_public_id=signal.wallet_public_id,
+                exchange=signal.exchange,
+                instrument=signal.instrument,
+                reason=reason,
+            )
+            await publisher.send(STRATEGY_CLOSE_REFUSED_TOPIC, page, flags=zmq.NOBLOCK)
+        except Exception as exc:
+            logger.warning("Could not report a refused close: {}", type(exc).__name__)
+
     async def _routing_guard_outcome(
         self, signal: SignalData, context: SignalRoutingContext
     ) -> tuple[bool, str | None]:
@@ -8037,16 +8098,16 @@ class TraderCoordinator(RegisterableProcess):
         if self._refuse_uncertified_order_execution(
             f"strategy signal {signal.public_id} for {signal.instrument}"
         ):
-            await self._refuse_claimed_oneshot_signal(signal, "recovery-uncertified")
+            await self._refuse_signal(signal, "recovery-uncertified")
             return
         context = self._build_signal_routing_context(signal)
         if context is None:
-            await self._refuse_claimed_oneshot_signal(signal, "routing-invalid")
+            await self._refuse_signal(signal, "routing-invalid")
             return
         blocked, refusal_reason = await self._routing_guard_outcome(signal, context)
         if blocked:
             if refusal_reason is not None:
-                await self._refuse_claimed_oneshot_signal(signal, refusal_reason, context.shard_key)
+                await self._refuse_signal(signal, refusal_reason, context.shard_key)
             return
         assert (
             self.execution_publisher is not None
@@ -8241,7 +8302,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             if prepared is None:
                 reason = getattr(engine, "last_sizing_refusal_reason", None) or "sizing"
-                await self._refuse_claimed_oneshot_signal(signal, reason, context.shard_key)
+                await self._refuse_signal(signal, reason, context.shard_key)
                 return
             options["policy"] = policy
             options["prepared"] = prepared
@@ -8262,6 +8323,10 @@ class TraderCoordinator(RegisterableProcess):
         command_public_id = await engine.execute_desired_units(
             desired_units, price, signaled_at=signaled_at, **options
         )
+        if command_public_id is None:
+            await self._report_refused_close(
+                signal, getattr(engine, "last_sizing_refusal_reason", None) or CLOSE_NOT_SENT
+            )
         new_oid = engine.pending_client_order_id
         if new_oid and new_oid != prev_oid:
             self._register_order_shard_key(

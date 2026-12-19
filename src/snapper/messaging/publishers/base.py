@@ -6914,7 +6914,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                         )
                         self._invalidate_symbol_cache()
                     elif topic == "system.settings":
-                        self._handle_settings_update(payload, exchange)
+                        await self._handle_settings_update(payload, exchange)
                 except TimeoutError:
                     continue
                 except Exception as e:
@@ -7090,8 +7090,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return None
         return cls._monotonic_to_wall(value, wall_now, mono_now)
 
-    def _handle_settings_update(self, payload: bytes, exchange: str) -> None:
-        """Handle settings update message and refresh cached settings.
+    async def _handle_settings_update(self, payload: bytes, exchange: str) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
             payload: Raw bytes containing the settings change data.
@@ -7101,10 +7101,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             envelope = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
+                await settings_service.refresh_key(envelope.key)
                 logger.info(
-                    f"{exchange}_feed_publisher: Setting {envelope.key} updated via ZMQ event"
+                    f"{exchange}_feed_publisher: Setting {envelope.key} refreshed via ZMQ event"
                 )
         except Exception as e:
             logger.error(f"{exchange}_feed_publisher: Error handling settings update: {e}")

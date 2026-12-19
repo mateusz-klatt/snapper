@@ -22,34 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.data.models import KNOWN_TO_MAX
-from snapper.data.models import AccrualLedger
-from snapper.data.models import Candle
-from snapper.data.models import Control
-from snapper.data.models import Execution
-from snapper.data.models import Instrument
-from snapper.data.models import InstrumentSpec
-from snapper.data.models import InstrumentSpecObservationSpan
-from snapper.data.models import LiveHaltLatch
-from snapper.data.models import LiveLossAnchor
-from snapper.data.models import LiveLossFunding
-from snapper.data.models import LiveLossSample
-from snapper.data.models import LiveWalletObservation
-from snapper.data.models import LiveWalletReservation
-from snapper.data.models import LiveWalletReservationFact
-from snapper.data.models import OneshotRoundtripJournal
-from snapper.data.models import Order
-from snapper.data.models import PairedExecutionHalt
-from snapper.data.models import PortfolioSpotReconciliationAnchor
-from snapper.data.models import Position
+from snapper.data.models import Base
 from snapper.data.models import Setting
-from snapper.data.models import Signal
-from snapper.data.models import Symbol
-from snapper.data.models import TradeCommand
-from snapper.data.models import TradeProjectionCheckpoint
-from snapper.data.models import VenueAccountState
-from snapper.data.models import VenueEvent
-from snapper.data.models import Wallet
-from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import begin_scd2_write
@@ -65,6 +39,7 @@ from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import Admit
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import admission
+from tests.application.oneshot_roundtrip.support import interrupt_cap_exemption
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import record_venue_observation
@@ -75,36 +50,6 @@ from tests.application.oneshot_roundtrip.test_venue_events import SCOPE
 from tests.application.oneshot_roundtrip.test_venue_events import venue_event
 from tests.helpers.live_admission import live_halt_row
 
-_MODELS = (
-    AccrualLedger,
-    Candle,
-    Control,
-    Execution,
-    Instrument,
-    InstrumentSpec,
-    InstrumentSpecObservationSpan,
-    LiveHaltLatch,
-    LiveLossAnchor,
-    LiveLossFunding,
-    LiveLossSample,
-    LiveWalletObservation,
-    LiveWalletReservation,
-    LiveWalletReservationFact,
-    OneshotRoundtripJournal,
-    Order,
-    PairedExecutionHalt,
-    PortfolioSpotReconciliationAnchor,
-    Position,
-    Setting,
-    Signal,
-    Symbol,
-    TradeCommand,
-    TradeProjectionCheckpoint,
-    VenueAccountState,
-    VenueEvent,
-    Wallet,
-    WalletCredential,
-)
 _POSTGRES_URL = os.environ.get("PNL_TEST_POSTGRES_URL", "").strip()
 
 
@@ -124,7 +69,11 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 async def postgres_repo() -> AsyncIterator[tuple[SQLAlchemyRepository, str]]:
-    """Clone migrated tables and retain the index identity used by SCD2 retry."""
+    """Clone every migrated table and retain the index identity used by SCD2 retry.
+
+    A list of the tables that admission reads goes stale unnoticed, because the
+    hosted checks skip these cases.
+    """
     schema = f"oneshot_test_{uuid4().hex}"
     url = make_url(_POSTGRES_URL).set(drivername="postgresql+asyncpg")
     repository = SQLAlchemyRepository(
@@ -134,8 +83,7 @@ async def postgres_repo() -> AsyncIterator[tuple[SQLAlchemyRepository, str]]:
     try:
         async with repository.engine.begin() as connection:
             await connection.execute(text(f"CREATE SCHEMA {schema}"))
-            for model in _MODELS:
-                name = model.__tablename__
+            for name in Base.metadata.tables:
                 await connection.execute(
                     text(f"CREATE TABLE {schema}.{name} (LIKE public.{name} INCLUDING ALL)")
                 )
@@ -362,3 +310,51 @@ async def test_witness_reader_and_writers_interleave_on_postgresql(
             "c-fut",
             NOW,
         )
+
+
+@pytest.mark.parametrize("stage", ["order cap", "reservation"])
+async def test_cancelled_exemption_read_releases_the_sell_claim_on_postgresql(
+    postgres_repo: tuple[SQLAlchemyRepository, str], monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Release the exit when PostgreSQL really cancels the exemption's read.
+
+    Given: A claimed exit of a proven long that a size cap refuses.
+    When: The opt-in query runs out of time inside the admission transaction.
+    Then: No command is stored and the next poll claims the exit again.
+    """
+    repository, _ = postgres_repo
+    await seed(repository)
+    await _prove(repository)
+    now = NOW + timedelta(seconds=6)
+    claim = await advance_oneshot(repository, request(Poll(now=now)))
+    assert claim.envelope is not None and claim.phase == "sell_sent"
+    attempt = admission(
+        claim.envelope.public_id,
+        Admit(
+            now=now,
+            command_side="sell",
+            strength=claim.envelope.strength,
+            position=float(QUANTITY),
+        ),
+    )
+    reads: list[str] = []
+
+    async def slow_read(session: AsyncSession) -> bool:
+        """Let the timeout cancel a running query."""
+        reads.append(stage)
+        async with asyncio.timeout(0.2):
+            await session.execute(text("SELECT pg_sleep(30)"))
+        return True
+
+    with monkeypatch.context() as fault:
+        await interrupt_cap_exemption(repository, fault, stage, slow_read)
+        result = await admit_oneshot(repository, attempt)
+
+    assert reads == [stage]
+    assert result.handled and result.command_public_id is None
+    row = await journal(repository)
+    assert row is not None
+    assert (row.phase, row.outcome, row.sell_signal_public_id) == ("buy_filled", None, None)
+    retried = await advance_oneshot(repository, request(Poll(now=now)))
+    assert retried.envelope is not None and retried.phase == "sell_sent"
+    assert retried.envelope.public_id != claim.envelope.public_id

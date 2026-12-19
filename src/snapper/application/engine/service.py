@@ -1387,6 +1387,7 @@ class TradingEngineService:
                 reason,
             )
             if side == TradeSideEnum.SELL and reason in LIVE_HALT_RETRYABLE_CODES:
+                self.last_sizing_refusal_reason = reason
                 return None
             raise
         result = await self._admit_oneshot_order(side, quantity, price, options, notional)
