@@ -30,6 +30,8 @@ from snapper.application.portfolio.average_cost import classify_transition
 from snapper.application.portfolio.fill_booking import FillBooking
 from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -540,10 +542,18 @@ class TradeService:
         if self._is_duplicate_fill(shard, event):
             return
 
-        fill_size = event.get("fill_size") or 0.0
-        fill_price = event.get("fill_price") or 0.0
+        raw_size = event.get("fill_size")
+        raw_price = event.get("fill_price")
+        raw_fee = event.get("fee")
+        if not fill_amounts_are_usable(raw_size, raw_price, raw_fee, multiplier=multiplier):
+            raise UnusableFillAmountError(
+                f"unusable fill amounts for {event.get('client_order_id') or event['shard_key']}"
+            )
+        assert isinstance(raw_size, int | float) and isinstance(raw_price, int | float)
+        fill_size = float(raw_size)
+        fill_price = float(raw_price)
         side = event.get("side") or ""
-        fee = event.get("fee") or 0.0
+        fee = float(raw_fee) if isinstance(raw_fee, int | float) else 0.0
         notional = (
             fill_size * fill_price
             if multiplier is None

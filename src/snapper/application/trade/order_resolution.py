@@ -32,11 +32,15 @@ from sqlalchemy import String
 from sqlalchemy import func
 from sqlalchemy import select
 
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import HealthStatusEnum
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_store import FILL_WITHOUT_EXEC_ID
+from snapper.data.order_resolution_store import UNBOOKABLE_FILL_HOLD_KINDS
+from snapper.data.order_resolution_store import UNUSABLE_FILL_AMOUNTS
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import OpenGuard
@@ -103,7 +107,7 @@ def _from_open(guard: OpenGuard) -> _Tracked:
         guard.quantity,
         guard.opened_at,
         guard.booked,
-        unbookable=guard.hold_kind == FILL_WITHOUT_EXEC_ID,
+        unbookable=guard.hold_kind in UNBOOKABLE_FILL_HOLD_KINDS,
     )
 
 
@@ -311,6 +315,17 @@ class OrderResolutionGuard:
         )
         await self.refresh()
 
+    async def park_unusable_fill(self, row: OrderResolutionGuardInsertRow) -> None:
+        """Atomically guard and hold a live order whose fill carried unusable amounts.
+
+        Args:
+            row: Observed order scope and sanitized cumulative size if its guard is missing.
+        """
+        await self._store.park_for_review(
+            row, "live fill with unusable amounts", self._clock(), (UNUSABLE_FILL_AMOUNTS, "engine")
+        )
+        await self.refresh()
+
     async def restore_unbookable_fills(
         self, repository: GuardRepository, owns: Callable[[str], bool]
     ) -> None:
@@ -372,32 +387,39 @@ class OrderResolutionGuard:
 
     @staticmethod
     def blocks_replay(event: VenueEventRow) -> bool:
-        """Exclude unidentified live fills independently of the order's review state.
+        """Exclude unbookable live fills independently of the order's review state.
 
         An owner reset permits new entries after reconciliation. It supplies
-        no execution identity for an earlier observation. Replaying that row
-        under a fallback key could count it again when a native ID arrives.
+        no execution identity for an earlier observation and does not repair
+        unusable amounts. Replaying such a row could double-count or corrupt
+        position state.
 
         Args:
             event: Durable venue observation or execution replay row.
 
         Returns:
-            True for a live fill lacking both native identifiers.
+            True for a live fill lacking both native identifiers or carrying
+            unusable fill amounts.
         """
-        return (
-            event["event_type"] == "fill_observed"
-            and event["mode"] == "live"
-            and not (event.get("exec_id") or event.get("trade_id"))
+        if event["event_type"] != "fill_observed" or event["mode"] != "live":
+            return False
+        if not (event.get("exec_id") or event.get("trade_id")):
+            return True
+        return not fill_amounts_are_usable(
+            event.get("fill_size"),
+            event.get("fill_price"),
+            event.get("fee"),
+            multiplier=parse_positive_decimal(event.get("linear_contract_size")),
         )
 
     def has_unbookable_fill(self, scope: GuardScope) -> bool:
-        """Check whether an unidentified live fill prevents position publication.
+        """Check whether an unidentified or unusable live fill prevents position publication.
 
         Args:
             scope: Wallet, exchange and instrument of the projection.
 
         Returns:
-            True while an unreleased guard holds a fill without an execution id.
+            True while an unreleased guard holds an unbookable live fill.
         """
         return scope in self._unbookable_scopes
 

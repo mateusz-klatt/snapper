@@ -1060,15 +1060,18 @@ spot financing evidence also prevents the fill from entering the booking
 queue.
 
 Unusable fill amounts: a fill is refused before it changes any state when its
-size or price is not a positive finite number, or when its fee or its value
-(size times price) is not finite. The coordinator logs an ERROR with the
-amounts, marks the shard's projection as uncertified and refuses further
-orders on it until a restart recovers it. An open guard of the order stays
-open. A guard that was already released is not reopened; the hold on the
-wallet and instrument covers that case. If the
+size or price is not a positive finite number, when its cumulative size is
+negative or not finite, or when its fee, its multiplier-adjusted notional, or
+its fee-adjusted cash delta is not finite. The coordinator logs an ERROR with
+the amounts, marks the shard's projection as uncertified, refuses further
+orders and checkpoint writes on it, and durably parks the order's resolution
+guard (`unusable_fill_amounts`, or `fill_without_exec_id` when it also lacks
+a venue execution id) so new live orders stay refused across all processes
+until an owner resets it with `snapper order-resolution-reset`. If the
 wallet or instrument cannot be identified, the whole process stops dispatching
-orders. Recovery applies the same rule to recorded fills, so a restart alone
-does not clear a fill that was recorded with such amounts. Compare it with the
+orders. Recovery applies the same rule to recorded fills and aborts
+checkpoint delta replay when a fill is unsound, so a restart alone does not
+clear a fill that was recorded with such amounts. Compare it with the
 venue's fill history first.
 
 Recovery review: when the executor cannot restore a live order on start-up,

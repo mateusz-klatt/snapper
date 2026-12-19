@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 from typing import Literal
+from typing import TypeGuard
 
 from loguru import logger
 
@@ -31,23 +32,73 @@ class UnusableFillAmountError(ValueError):
     """Raised when a fill's size, price or fee cannot be booked."""
 
 
-def fill_amounts_are_usable(size: object, price: object, fee: object) -> bool:
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    """Return True for a finite int or float, excluding booleans."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def cumulative_fill_size_is_usable(size: object) -> bool:
+    """Check that a fill's cumulative quantity can safely project to guards and paired legs.
+
+    Args:
+        size: Cumulative filled quantity carried on an execution event.
+
+    Returns:
+        True for a finite, non-negative, non-boolean number.
+    """
+    return _is_finite_number(size) and size >= 0
+
+
+def _fill_notional(
+    size: int | float, price: int | float, multiplier: Decimal | float | None
+) -> float | None:
+    """Return the finite quote notional for a fill, or None on overflow."""
+    if multiplier is None:
+        notional = float(size * price)
+        return notional if math.isfinite(notional) else None
+    if isinstance(multiplier, Decimal):
+        unit_price = float(price) * float(multiplier)
+        notional = float(Decimal(str(size)) * multiplier * Decimal(str(price)))
+    else:
+        unit_price = float(price * multiplier)
+        notional = float(size * unit_price)
+    if not (math.isfinite(unit_price) and math.isfinite(notional)):
+        return None
+    return notional
+
+
+def fill_amounts_are_usable(
+    size: object,
+    price: object,
+    fee: object,
+    *,
+    multiplier: Decimal | float | None = None,
+) -> bool:
     """Check that a fill can change a position without corrupting it.
 
     Args:
         size: Filled quantity of this fill alone.
         price: Price of this fill alone.
         fee: Signed fee, or None when the venue reported none.
+        multiplier: Optional linear contract multiplier for futures fills.
 
     Returns:
-        True when size and price are positive, and they, their product and the
-        fee are finite.
+        True when size and price are positive, non-boolean finite numbers and
+        their multiplier-adjusted notional and fee-adjusted cash deltas stay
+        finite.
     """
-    if not isinstance(size, int | float) or not isinstance(price, int | float):
+    if not _is_finite_number(size) or not _is_finite_number(price):
         return False
-    if fee is not None and not (isinstance(fee, int | float) and math.isfinite(fee)):
+    if not is_positive_finite(size) or not is_positive_finite(price):
         return False
-    return is_positive_finite(size) and is_positive_finite(price) and math.isfinite(size * price)
+    if fee is not None and not _is_finite_number(fee):
+        return False
+    notional = _fill_notional(size, price, multiplier)
+    if notional is None:
+        return False
+    if fee is None:
+        return True
+    return math.isfinite(notional + fee) and math.isfinite(notional - fee)
 
 
 class AmbiguousSpotFinancingError(ValueError):

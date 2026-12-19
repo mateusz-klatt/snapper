@@ -729,7 +729,13 @@ class TradingEngineService:
         if guard_key in self.seen_exec_ids:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
-        self._sync_portfolio_multiplier(contract_size)
+        multiplier = self._resolve_fill_multiplier(contract_size)
+        if multiplier is not None and not fill_amounts_are_usable(
+            fill.last_size, fill.last_price, fill.fee, multiplier=multiplier
+        ):
+            raise UnusableFillAmountError(f"unusable fill amounts for {fill.client_order_id}")
+        if multiplier is not None:
+            self.portfolio.set_contract_multiplier(self.instrument, float(multiplier))
         booking = resolve_fill_booking(
             FillBookingInput(
                 instrument=self.instrument,
@@ -937,10 +943,10 @@ class TradingEngineService:
             else ExecutionModeEnum.LIVE
         )
 
-    def _sync_portfolio_multiplier(self, contract_size: Decimal | None = None) -> float:
-        """Synchronize and return the contract multiplier for monetary calculations."""
+    def _resolve_fill_multiplier(self, contract_size: Decimal | None = None) -> Decimal | None:
+        """Resolve the positive linear contract multiplier for futures instruments."""
         if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
-            return 1.0
+            return None
         spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
         multiplier = (
             contract_size
@@ -953,6 +959,13 @@ class TradingEngineService:
         )
         if multiplier is None:
             raise InstrumentSpecMissingError(f"Missing linear contract terms for {self.instrument}")
+        return multiplier
+
+    def _sync_portfolio_multiplier(self, contract_size: Decimal | None = None) -> float:
+        """Synchronize and return the contract multiplier for monetary calculations."""
+        multiplier = self._resolve_fill_multiplier(contract_size)
+        if multiplier is None:
+            return 1.0
         resolved = float(multiplier)
         self.portfolio.set_contract_multiplier(self.instrument, resolved)
         return resolved

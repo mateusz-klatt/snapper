@@ -1491,3 +1491,102 @@ async def test_restart_books_late_fill_and_keeps_stale_terminal_guarded(
     recovered = await repository.get_checkpoint(owner._shard_key, datetime.now(UTC))
     assert recovered is not None and recovered["position_qty"] == 0.5
     assert not coord._recovery_certification_failed
+
+
+@pytest.mark.parametrize(
+    "amounts",
+    [
+        {"last_size": 0.0, "fee": 0.25},
+        {"last_size": 0.5, "last_price": 100.0, "size": math.nan},
+    ],
+)
+async def test_id_bearing_unusable_live_fill_parks_durable_guard_and_survives_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
+    amounts: dict[str, float],
+) -> None:
+    """Park a durable review guard for every ID-bearing unusable live fill.
+
+    Given: a live engine with an order resolution guard and an ID-bearing fill
+        whose delta amounts or cumulative size are unusable,
+    When: _handle_execution_fill refuses the fill and the guard rebuilds after restart,
+    Then: an unusable_fill_amounts hold persists with finite sanitized quantity,
+        suppresses position publication, blocks new live orders and survives restart.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    coord.engines["live"] = live
+    live.rearm_pending_intent("cid-1")
+    frame = fill("E-unusable").model_copy(update=amounts)
+
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", frame)
+
+    guard = guard_of(coord)
+    assert live.order_in_flight
+    assert guard.has_unbookable_fill(live.resolution_scope)
+    store = OrderResolutionStore(repository)
+    [held] = await store.list_open()
+    assert held.hold_kind == "unusable_fill_amounts"
+    assert math.isfinite(held.quantity) and held.quantity >= 0.0
+
+    restarted = OrderResolutionGuard(store)
+    await restarted.rebuild(())
+    assert restarted.has_unbookable_fill(live.resolution_scope)
+    assert restarted.is_unresolved("cid-1")
+
+
+async def test_unusable_fill_guard_coexists_with_existing_holds_and_handles_store_failure(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Keep unbookable facts idempotent alongside other holds and fail closed on DB errors.
+
+    Given: an order already held by fill_recovery_blocked, a second order with an
+        unusable_fill_amounts hold, a paper engine, and a failing guard store,
+    When: unusable and unidentified fills are parked and an owner reset releases the hold,
+    Then: no duplicate-fact conflict occurs, paper engines skip live guard parking,
+        and a store failure marks recovery certification failed.
+    """
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    paper_socket = MagicMock()
+    paper_socket.tracker = SequenceTracker()
+    paper = TradingEngineService(
+        "BTC-USD",
+        paper_socket,
+        cfg=EngineConfigModel(initial_cash=10000.0),
+        exchange="paper",
+        wallet_public_id=WALLET,
+    )
+    coord.engines["live"] = live
+    coord.engines["paper"] = paper
+    guard = guard_of(coord)
+    store = OrderResolutionStore(repository)
+
+    await open_tracked(repository, guard, guard_row("cid-1"))
+    assert await guard.hold("cid-1", "fill_recovery_blocked", "watermark") is True
+    await guard.park_unusable_fill(guard_row("cid-1"))
+    assert guard.has_unbookable_fill(live.resolution_scope)
+    await guard.park_unbookable_fill(guard_row("cid-1"))
+    await guard.park_unusable_fill(guard_row("cid-1"))
+
+    await guard.park_unusable_fill(guard_row("cid-2"))
+    await guard.park_unbookable_fill(guard_row("cid-2"))
+    async with repository.session() as session:
+        open_guards = await store.list_open()
+        cid2_guards = [item for item in open_guards if item.key.client_order_id == "cid-2"]
+        released = await release_by_owner(session, open_guards, ("operator", "reconciled"), NOW)
+        await session.commit()
+        assert len(cid2_guards) == 1
+        assert "cid-1" in released and "cid-2" in released
+
+    await coord._hold_unusable_fill(
+        paper, fill("E-paper").model_copy(update={"last_price": math.nan})
+    )
+    assert not guard.is_unresolved("cid-paper")
+
+    monkeypatch.setattr(guard, "park_unusable_fill", AsyncMock(side_effect=OSError("db down")))
+    with pytest.raises(OSError, match="db down"):
+        await coord._hold_unusable_fill(
+            live, fill("E-fail").model_copy(update={"last_price": math.nan})
+        )
+    assert coord._recovery_certification_failed is True

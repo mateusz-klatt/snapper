@@ -65,6 +65,8 @@ from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_V
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.models import PositionStateModel
@@ -113,6 +115,7 @@ from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import ExchangeEnum
@@ -143,6 +146,7 @@ from snapper.data.repository_types import BookedFillInsertRow
 from snapper.data.repository_types import CheckpointUpsertRow
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import InstrumentSpecRow
+from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
 from snapper.data.repository_types import PairedExecutionGroupRow
@@ -1334,13 +1338,14 @@ class TraderCoordinator(RegisterableProcess):
         delta_events = await self._load_checkpoint_delta_events(checkpoint, shard_key)
         if delta_events is None:
             return None
-        await self._validate_checkpoint_delta(context, checkpoint, delta_events)
-        if not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
+        if not self._validate_checkpoint_delta(
+            context, delta_events
+        ) or not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
             self._checkpoint_recovered_shard_keys.add(shard_key)
             self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
             await self._record_recovery_shard_failure(
                 shard_key,
-                durable_wallet_public_id=context.wallet_public_id,
+                durable_wallet_public_id=context.wallet_public_id or None,
                 anchor=checkpoint.get("checkpoint_at"),
             )
             return None
@@ -1484,12 +1489,11 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id=wallet_public_id,
         )
 
-    async def _validate_checkpoint_delta(
+    def _validate_checkpoint_delta(
         self,
         context: CheckpointRecoveryContext,
-        checkpoint: TradeProjectionCheckpointRow,
         delta_events: list[VenueEventRow],
-    ) -> None:
+    ) -> bool:
         """Apply fail-closed identity and payload checks to checkpoint delta events."""
         parsed_shard = self._parse_shard_key(context.shard_key)
         wallet_short = parsed_shard[3] if parsed_shard is not None else ""
@@ -1538,11 +1542,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"(an attributable malformed row quarantines only its own identity, not "
                 f"the whole node)"
             )
-            await self._record_recovery_shard_failure(
-                context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
-            )
+            return False
+        return True
 
     async def _live_checkpoint_delta_has_unique_fills(
         self, context: CheckpointRecoveryContext, events: list[VenueEventRow]
@@ -2377,7 +2378,12 @@ class TraderCoordinator(RegisterableProcess):
             if (
                 fill_size is None
                 or fill_price is None
-                or not fill_amounts_are_usable(fill_size, fill_price, event.get("fee"))
+                or not fill_amounts_are_usable(
+                    fill_size,
+                    fill_price,
+                    event.get("fee"),
+                    multiplier=parse_positive_decimal(event.get("linear_contract_size")),
+                )
                 or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
             ):
                 return False
@@ -5369,6 +5375,20 @@ class TraderCoordinator(RegisterableProcess):
             and not aliases.isdisjoint(seen)
         )
 
+    @staticmethod
+    def _unbookable_guard_row(key: GuardKey, fill: ExecutionData) -> OrderResolutionGuardInsertRow:
+        """Build a guard row whose quantity stays finite even for corrupt fill payloads."""
+        quantity = float(fill.size) if cumulative_fill_size_is_usable(fill.size) else 0.0
+        return {
+            "wallet_public_id": key.wallet_public_id,
+            "exchange": key.exchange,
+            "client_order_id": key.client_order_id,
+            "instrument": fill.instrument,
+            "side": fill.side,
+            "quantity": quantity,
+            "opened_at": datetime.now(UTC),
+        }
+
     async def _refuse_fill_without_exec_id(
         self, guard: OrderResolutionGuard, key: GuardKey, fill: ExecutionData
     ) -> None:
@@ -5386,17 +5406,17 @@ class TraderCoordinator(RegisterableProcess):
             key.wallet_public_id,
         )
         try:
-            await guard.park_unbookable_fill(
-                {
-                    "wallet_public_id": key.wallet_public_id,
-                    "exchange": key.exchange,
-                    "client_order_id": key.client_order_id,
-                    "instrument": fill.instrument,
-                    "side": fill.side,
-                    "quantity": fill.size,
-                    "opened_at": datetime.now(UTC),
-                }
-            )
+            await guard.park_unbookable_fill(self._unbookable_guard_row(key, fill))
+        except Exception:
+            self._recovery_certification_failed = True
+            raise
+
+    async def _park_unusable_fill_guard(
+        self, guard: OrderResolutionGuard, key: GuardKey, fill: ExecutionData
+    ) -> None:
+        """Persist a review hold for a live fill carrying unusable amounts."""
+        try:
+            await guard.park_unusable_fill(self._unbookable_guard_row(key, fill))
         except Exception:
             self._recovery_certification_failed = True
             raise
@@ -5547,10 +5567,12 @@ class TraderCoordinator(RegisterableProcess):
         if engine is None:
             self._quarantine_unowned_fill(fill)
             return
-        if fill.last_size == 0 and fill.fee == 0 and 0 <= fill.size < math.inf:
+        if fill.last_size == 0 and fill.fee == 0 and cumulative_fill_size_is_usable(fill.size):
             await self._handle_execution_status(engine, fill)
             return
-        if not fill_amounts_are_usable(fill.last_size, fill.last_price, fill.fee):
+        if not fill_amounts_are_usable(
+            fill.last_size, fill.last_price, fill.fee
+        ) or not cumulative_fill_size_is_usable(fill.size):
             await self._hold_unusable_fill(engine, fill)
             return
         venue_event = self._live_fill_event(fill, engine)
@@ -6038,11 +6060,15 @@ class TraderCoordinator(RegisterableProcess):
             fill.last_price,
             fill.fee,
         )
-        row = self._booked_fill_row(engine, fill)
         guard = self.order_resolution
-        if row is not None and guard is not None and not row["exec_key"]:
-            key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+        row = self._booked_fill_row(engine, fill)
+        if guard is None or row is None:
+            return
+        key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+        if not row["exec_key"]:
             await self._refuse_fill_without_exec_id(guard, key, fill)
+        else:
+            await self._park_unusable_fill_guard(guard, key, fill)
 
     async def _apply_live_fill(
         self,
@@ -6051,13 +6077,16 @@ class TraderCoordinator(RegisterableProcess):
         engine: TradingEngineService,
         venue_event: VenueEventRow,
     ) -> bool | None:
-        """Apply a live fill or hold the shard when spot financing is unproven."""
+        """Apply a live fill or hold the shard when financing or amounts are unusable."""
         try:
             return engine.apply_fill(
                 engine_fill,
                 contract_size=venue_event.get("linear_contract_size"),
                 spot_financing=venue_event.get("spot_financing"),
             )
+        except UnusableFillAmountError:
+            await self._hold_unusable_fill(engine, fill)
+            return None
         except AmbiguousSpotFinancingError:
             await self._hold_fill_shard(engine, fill)
             logger.error(
@@ -6109,7 +6138,7 @@ class TraderCoordinator(RegisterableProcess):
                 delta_events,
                 pool_spot_financing=pool_spot_financing,
             )
-        except AmbiguousSpotFinancingError:
+        except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
             self.trade_service.reset_shard(context.shard_key)
             self._trusted_recovery_shards.discard(context.shard_key)
             await self._record_recovery_shard_failure(
@@ -6118,8 +6147,8 @@ class TraderCoordinator(RegisterableProcess):
                 anchor=checkpoint.get("checkpoint_at"),
             )
             logger.warning(
-                f"ZMQTrader: checkpoint {context.shard_key} delta carries a Kraken Spot "
-                f"sell with unproven financing — holding shard for reconciliation"
+                f"ZMQTrader: checkpoint {context.shard_key} delta refused ({exc}) — "
+                f"holding shard for reconciliation"
             )
             return False
         return True
@@ -6132,18 +6161,18 @@ class TraderCoordinator(RegisterableProcess):
         wallet_public_id: str | None,
         anchor: datetime | None,
     ) -> FillProjection | None:
-        """Project fill events or hold the shard when Kraken Spot financing is ambiguous."""
+        """Project fill events or hold the shard when financing or amounts are unusable."""
         try:
             return self.trade_service.project_fill_state_from_events(events)
-        except AmbiguousSpotFinancingError:
+        except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
             await self._record_recovery_shard_failure(
                 shard_key,
                 durable_wallet_public_id=wallet_public_id,
                 anchor=anchor,
             )
             logger.warning(
-                f"ZMQTrader: {shard_key} carries a Kraken Spot sell with unproven "
-                f"financing — refusing fold and holding shard for reconciliation"
+                f"ZMQTrader: {shard_key} fill projection refused ({exc}) — "
+                f"holding shard for reconciliation"
             )
             return None
 
@@ -6291,6 +6320,10 @@ class TraderCoordinator(RegisterableProcess):
         ``compensated_signed_qty`` instead. The compensation lookup is gated on
         the feature flag so a non-paired deployment never pays the second query.
         """
+        if not cumulative_fill_size_is_usable(fill.size):
+            raise UnusableFillAmountError(
+                f"unusable cumulative fill size for {fill.client_order_id}"
+            )
         if not isinstance(self.repository, SQLAlchemyRepository):
             return
         signed_qty = fill.size if fill.side == TradeSideEnum.BUY else -fill.size
@@ -7044,6 +7077,8 @@ class TraderCoordinator(RegisterableProcess):
         """
         repository = self.repository
         if not isinstance(repository, SQLAlchemyRepository):
+            return None
+        if self._refuse_failed_recovery_shard(shard_key):
             return None
         snap = self.trade_service.snapshot_for_checkpoint(shard_key)
         now = datetime.now(UTC)

@@ -59,6 +59,12 @@ HOLD: Final = "hold"
 _UNBOOKABLE: Final = "unbookable"
 """Additional fact for an unidentified fill when another hold is already recorded."""
 FILL_WITHOUT_EXEC_ID: Final = "fill_without_exec_id"
+UNUSABLE_FILL_AMOUNTS: Final = "unusable_fill_amounts"
+"""Hold kind for a live order whose fill carried unusable amounts."""
+UNBOOKABLE_FILL_HOLD_KINDS: Final[frozenset[str]] = frozenset(
+    {FILL_WITHOUT_EXEC_ID, UNUSABLE_FILL_AMOUNTS}
+)
+"""Hold kinds that also suppress position publication until an owner reset."""
 REFUSED: Final = "refused"
 """Fact recorded by the executor when it refused the order before any send."""
 REFUSED_BEFORE_SEND: Final = "refused_before_send"
@@ -1067,7 +1073,11 @@ async def _hold_open_generation(
     held, facts = await _open_generation(session, guard, now)
     if HOLD not in facts:
         session.add(_fact(held, HOLD, now, terms))
-    elif terms[0] == FILL_WITHOUT_EXEC_ID and FILL_WITHOUT_EXEC_ID not in facts.values():
+    elif (
+        terms[0] in UNBOOKABLE_FILL_HOLD_KINDS
+        and _UNBOOKABLE not in facts
+        and facts[HOLD] not in UNBOOKABLE_FILL_HOLD_KINDS
+    ):
         session.add(_fact(held, _UNBOOKABLE, now, terms))
     await session.flush()
     return held
@@ -1102,7 +1112,7 @@ async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject 
     An insert may commit after the reset with an older timestamp or a lower
     sequence number. Only the public IDs visible in this transaction qualify.
     """
-    if guard.hold_kind != FILL_WITHOUT_EXEC_ID:
+    if guard.hold_kind not in UNBOOKABLE_FILL_HOLD_KINDS:
         return None
     ids: JsonArray = [
         event.public_id
