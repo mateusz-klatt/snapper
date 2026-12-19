@@ -197,6 +197,9 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.contracts import is_lifecycle_only
+from snapper.infrastructure.exchanges.contracts import (
+    is_usable_venue_order_id as _is_usable_venue_order_id,
+)
 from snapper.infrastructure.exchanges.contracts import order_status_is_terminal
 from snapper.infrastructure.exchanges.contracts import to_fill_status
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
@@ -737,23 +740,6 @@ _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
     {ExchangeOrderTypeEnum.STOP_LOSS, ExchangeOrderTypeEnum.STOP_LOSS_LIMIT}
 )
 """Wire order types that REQUIRE a trigger price on submit (#156)."""
-
-
-def _is_usable_venue_order_id(value: object) -> bool:
-    """Check whether a venue order id can address the order.
-
-    A blank id is worse than a missing one. Accepting it would record
-    ``order_accepted``, which ends the search for the command, while the venue
-    can never answer for that id. The id itself is not trimmed, because fills
-    and cancels must match it exactly.
-
-    Args:
-        value: The order id as the venue returned it.
-
-    Returns:
-        True for a string that is not blank.
-    """
-    return isinstance(value, str) and bool(value.strip())
 
 
 def _exchange_order_request_from_core(
