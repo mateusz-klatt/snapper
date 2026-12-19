@@ -130,6 +130,15 @@ _PERSIST_MODE_KEYS: dict[MarketDataType, str] = {
     "candles": _PERSIST_CANDLES_KEY,
 }
 
+_PERSIST_SETTING_KEYS: tuple[str, ...] = (
+    _PERSIST_TICKS_KEY,
+    _PERSIST_TRADES_KEY,
+    _PERSIST_CANDLES_KEY,
+    _PERSIST_EXTRA_KEY,
+    _PERSIST_EXCLUDE_KEY,
+)
+"""Every settings key Branch B reads; all five are refreshed on ``system.settings``."""
+
 
 class MarketPersistPolicy:
     """Resolves whether a publisher should persist a ``(exchange, data_type, symbol)`` write.
@@ -468,11 +477,17 @@ class MarketPersistPolicy:
         Branch A run on a settings event is handled INSIDE
         :meth:`_refresh_from_settings` under the policy lock so the
         decision cannot race a concurrent settings refresh.
+
+        Before re-reading the policy keys, :meth:`_invalidate_settings_cache`
+        refreshes every ``market_persist_*`` entry from the database so a
+        setting edited or deleted by another process takes effect live
+        instead of re-reading this process's unchanged cache.
         """
         try:
             if topic in _ADMIN_SCOPE_TOPICS:
                 await self._refresh_from_scope_grants()
             elif topic == _SYSTEM_SETTINGS_TOPIC:
+                await self._invalidate_settings_cache()
                 await self._refresh_from_settings()
         except asyncio.CancelledError:
             raise
@@ -482,6 +497,17 @@ class MarketPersistPolicy:
                 topic,
                 exc,
             )
+
+    async def _invalidate_settings_cache(self) -> None:
+        """Refresh every ``market_persist_*`` setting from the database.
+
+        Treats each ``system.settings`` frame as a pure invalidation signal
+        and reloads all five policy keys from committed rows via
+        :meth:`SettingsService.refresh_key`, making updates and deletions
+        from other processes visible without relying on bus ordering.
+        """
+        for key in _PERSIST_SETTING_KEYS:
+            await self.settings_service.refresh_key(key)
 
     async def _refresh_from_settings(self) -> None:
         """Branch B: re-read settings, optionally chain Branch A under one lock.

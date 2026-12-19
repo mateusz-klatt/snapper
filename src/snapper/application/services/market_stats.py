@@ -371,6 +371,15 @@ class MarketStatsWorker:
             with contextlib.suppress(Exception):
                 context.term()
 
+    async def _invalidate_settings_cache(self) -> None:
+        """Refresh ``market_stats_pairs`` from the database.
+
+        Treats ``system.settings`` frames as a pure invalidation signal and
+        reloads the committed row via :meth:`SettingsService.refresh_key`
+        so edits or deletions made in another worker take effect live.
+        """
+        await self.settings_service.refresh_key(_STATS_PAIRS_KEY)
+
     async def _reload_config(self) -> None:
         """Re-read ``market_stats_pairs``, swap the working set under lock.
 
@@ -563,6 +572,7 @@ class MarketStatsWorker:
                 topic, _payload = frame
                 if topic == _SYSTEM_SETTINGS_TOPIC:
                     try:
+                        await self._invalidate_settings_cache()
                         await self._reload_config()
                     except Exception as exc:
                         logger.error("MarketStatsWorker config reload raised: {}", exc)

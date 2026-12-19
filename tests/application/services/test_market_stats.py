@@ -47,13 +47,31 @@ def _snap(open_at_ms: int, close: float) -> CandleSnap:
 
 
 class _StubSettings:
-    """In-memory SettingsService replacement supporting ``get_setting``."""
+    """In-memory SettingsService replacement supporting ``get_setting`` and ``refresh_key``."""
 
-    def __init__(self, values: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        values: dict[str, Any],
+        backing: dict[str, Any] | None = None,
+    ) -> None:
+        """Capture the seed values mapping and optional backing store."""
         self._values = values
+        self._backing = backing
+        self.refreshed_keys: list[str] = []
 
     def get_setting(self, key: str, default: Any = None) -> Any:
+        """Return the cached value for ``key`` or ``default``."""
         return self._values.get(key, default)
+
+    async def refresh_key(self, key: str) -> None:
+        """Record refresh of ``key`` and sync from ``_backing`` when supplied."""
+        self.refreshed_keys.append(key)
+        if self._backing is None:
+            return
+        if key in self._backing:
+            self._values[key] = self._backing[key]
+        else:
+            self._values.pop(key, None)
 
 
 def _stub_cache(
@@ -834,3 +852,98 @@ class TestConfiguredPairs:
         snapshot = worker.configured_pairs()
         assert snapshot == [spec]
         assert snapshot is not worker._pairs
+
+
+class TestSettingsInvalidationOnEvent:
+    """Verify ``system.settings`` refreshes ``market_stats_pairs`` before reload."""
+
+    @pytest.mark.asyncio
+    async def test_system_settings_refreshes_pairs_key_before_reload(self) -> None:
+        """Out-of-process edits reach the worker via ``refresh_key`` before reload.
+
+        Given: A worker whose local settings cache still holds an old pair list
+            while the backing store holds a newly configured pair.
+        When: A ``system.settings`` frame arrives in ``_listen_loop``.
+        Then: ``market_stats_pairs`` is refreshed first and ``_reload_config`` swaps in
+            the updated pair list.
+        """
+        cache = _stub_cache()
+        settings = _StubSettings(
+            {"market_stats_pairs": ["kraken:BTC-USD|kraken:ETH-USD"]},
+            backing={"market_stats_pairs": ["kraken:SOL-USD|kraken:ETH-USD"]},
+        )
+        worker = MarketStatsWorker(cache=cast(Any, cache), settings_service=cast(Any, settings))
+        await worker._reload_config()
+        assert [p.left_str for p in worker.configured_pairs()] == ["kraken:BTC-USD"]
+
+        async def _recv_then_stop() -> tuple[bytes, bytes]:
+            worker._running = False
+            return (b"system.settings", b"{}")
+
+        subscriber = MagicMock()
+        subscriber.recv_multipart = AsyncMock(side_effect=_recv_then_stop)
+        worker._subscriber = subscriber
+        worker._running = True
+
+        await worker._listen_loop()
+
+        assert settings.refreshed_keys == ["market_stats_pairs"]
+        assert [p.left_str for p in worker.configured_pairs()] == ["kraken:SOL-USD"]
+
+    @pytest.mark.asyncio
+    async def test_system_settings_delete_evicts_pairs_and_clears_worker(self) -> None:
+        """Deleting ``market_stats_pairs`` evicts the cached key and clears configured pairs.
+
+        Given: A worker with one active pair and an empty backing store.
+        When: A ``system.settings`` frame arrives in ``_listen_loop``.
+        Then: ``refresh_key`` evicts the key and ``_reload_config`` clears configured pairs.
+        """
+        cache = _stub_cache()
+        settings = _StubSettings(
+            {"market_stats_pairs": ["kraken:BTC-USD|kraken:ETH-USD"]},
+            backing={},
+        )
+        worker = MarketStatsWorker(cache=cast(Any, cache), settings_service=cast(Any, settings))
+        await worker._reload_config()
+        assert len(worker.configured_pairs()) == 1
+
+        async def _recv_then_stop() -> tuple[bytes, bytes]:
+            worker._running = False
+            return (b"system.settings", b"{}")
+
+        subscriber = MagicMock()
+        subscriber.recv_multipart = AsyncMock(side_effect=_recv_then_stop)
+        worker._subscriber = subscriber
+        worker._running = True
+
+        await worker._listen_loop()
+
+        assert settings.refreshed_keys == ["market_stats_pairs"]
+        assert worker.configured_pairs() == []
+
+    @pytest.mark.asyncio
+    async def test_refresh_key_failure_preserves_prior_pairs_and_keeps_loop_alive(self) -> None:
+        """A database timeout during ``refresh_key`` preserves prior pairs without crashing.
+
+        Given: A worker with an active pair whose ``settings_service.refresh_key`` raises.
+        When: A ``system.settings`` frame arrives in ``_listen_loop``.
+        Then: The error is caught and the previous pair list remains intact.
+        """
+        cache = _stub_cache()
+        settings = _StubSettings({"market_stats_pairs": ["kraken:BTC-USD|kraken:ETH-USD"]})
+        worker = MarketStatsWorker(cache=cast(Any, cache), settings_service=cast(Any, settings))
+        await worker._reload_config()
+        settings.refresh_key = AsyncMock(side_effect=TimeoutError("db timeout"))
+
+        async def _recv_then_stop() -> tuple[bytes, bytes]:
+            worker._running = False
+            return (b"system.settings", b"{}")
+
+        subscriber = MagicMock()
+        subscriber.recv_multipart = AsyncMock(side_effect=_recv_then_stop)
+        worker._subscriber = subscriber
+        worker._running = True
+
+        await worker._listen_loop()
+
+        assert [p.left_str for p in worker.configured_pairs()] == ["kraken:BTC-USD"]

@@ -42,17 +42,34 @@ class _StubSettingsService:
     """In-memory replacement for :class:`SettingsService` driving Branch B.
 
     Tests instantiate with a ``{key: value}`` dict; :meth:`get_setting`
-    returns the configured value or the provided default. This avoids
-    booting the real cache + ZMQ subscriber for unit tests.
+    returns the configured value or the provided default, and
+    :meth:`refresh_key` records each refresh and syncs ``_values`` from
+    optional ``_backing`` storage when configured.
     """
 
-    def __init__(self, values: dict[str, Any]) -> None:
-        """Capture the seed values mapping."""
+    def __init__(
+        self,
+        values: dict[str, Any],
+        backing: dict[str, Any] | None = None,
+    ) -> None:
+        """Capture the seed values mapping and optional database backing dict."""
         self._values = values
+        self._backing = backing
+        self.refreshed_keys: list[str] = []
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         """Return the seeded value for ``key`` or ``default``."""
         return self._values.get(key, default)
+
+    async def refresh_key(self, key: str) -> None:
+        """Record refresh of ``key`` and sync from ``_backing`` when supplied."""
+        self.refreshed_keys.append(key)
+        if self._backing is None:
+            return
+        if key in self._backing:
+            self._values[key] = self._backing[key]
+        else:
+            self._values.pop(key, None)
 
 
 def _build_policy(
@@ -839,3 +856,103 @@ class TestAtomicRebuildSwap:
             policy._refresh_from_scope_grants(),
         )
         assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is True
+
+
+class TestSettingsInvalidationOnEvent:
+    """Verify ``system.settings`` refreshes all five policy keys from DB before rebuild."""
+
+    @pytest.mark.asyncio
+    async def test_system_settings_refreshes_all_five_keys_before_rebuilding(self) -> None:
+        """Out-of-process edits reach the policy via ``refresh_key`` before parsing.
+
+        Given: A policy initialized with stale cached explicit mode for ticks,
+            while the backing store holds an updated explicit symbol list.
+        When: A ``system.settings`` topic event is dispatched.
+        Then: All five ``market_persist_*`` keys are refreshed before parsing,
+            and the policy switches to the updated backing configuration.
+        """
+        policy, _, stub_settings = _build_policy(
+            settings={
+                "market_persist_ticks": {"mode": "explicit", "exchanges": {"kraken": ["BTC-USD"]}},
+            },
+        )
+        await policy.initial_rebuild()
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is True
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "ETH-USD") is False
+
+        stub_settings._backing = {
+            "market_persist_ticks": {"mode": "explicit", "exchanges": {"kraken": ["ETH-USD"]}},
+        }
+        await policy._dispatch_topic("system.settings")
+
+        assert stub_settings.refreshed_keys == [
+            "market_persist_ticks",
+            "market_persist_trades",
+            "market_persist_candles",
+            "market_persist_extra",
+            "market_persist_exclude",
+        ]
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is False
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "ETH-USD") is True
+
+    @pytest.mark.asyncio
+    async def test_system_settings_delete_evicts_cached_key_and_falls_back_to_auto(self) -> None:
+        """Deleting a policy setting evicts the cache entry and restores default ``auto`` mode.
+
+        Given: A policy initialized in explicit mode with a scope-grant pair in the repository,
+            and an empty backing store representing deletion of ``market_persist_ticks``.
+        When: A ``system.settings`` topic event is dispatched.
+        Then: The cached key is evicted and ticks reverts to ``auto`` mode using scope grants.
+        """
+        policy, _, stub_settings = _build_policy(
+            settings={
+                "market_persist_ticks": {"mode": "explicit", "exchanges": {"kraken": ["ETH-USD"]}},
+            },
+            operators=[_operator_row("op-1")],
+            pairs={("kraken", "BTC-USD")},
+        )
+        await policy.initial_rebuild()
+        assert policy.mode_for(ExchangeEnum.KRAKEN, "ticks") == "explicit"
+
+        stub_settings._backing = {}
+        await policy._dispatch_topic("system.settings")
+
+        assert policy.mode_for(ExchangeEnum.KRAKEN, "ticks") == "auto"
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is True
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "ETH-USD") is False
+
+    @pytest.mark.asyncio
+    async def test_refresh_key_failure_preserves_prior_policy_state(self) -> None:
+        """A database timeout during ``refresh_key`` aborts rebuild and keeps prior policy.
+
+        Given: An initialized policy whose ``settings_service.refresh_key`` raises TimeoutError.
+        When: A ``system.settings`` topic event is dispatched.
+        Then: The exception is swallowed and the previous policy maps remain intact.
+        """
+        policy, _, stub_settings = _build_policy(
+            settings={
+                "market_persist_ticks": {"mode": "explicit", "exchanges": {"kraken": ["BTC-USD"]}},
+            },
+        )
+        await policy.initial_rebuild()
+        stub_settings.refresh_key = AsyncMock(side_effect=TimeoutError("db timeout"))
+
+        await policy._dispatch_topic("system.settings")
+
+        assert policy.should_persist(ExchangeEnum.KRAKEN, "ticks", "BTC-USD") is True
+        assert policy.mode_for(ExchangeEnum.KRAKEN, "ticks") == "explicit"
+
+    @pytest.mark.asyncio
+    async def test_admin_scope_event_does_not_refresh_settings_keys(self) -> None:
+        """Admin scope events run Branch A only and do not call ``refresh_key``.
+
+        Given: A policy wired with a stub settings service tracking refreshed keys.
+        When: An ``admin.scope_granted`` topic event is dispatched.
+        Then: Zero settings keys are refreshed.
+        """
+        policy, _, stub_settings = _build_policy(
+            operators=[_operator_row("op-1")],
+            pairs={("kraken", "BTC-USD")},
+        )
+        await policy._dispatch_topic("admin.scope_granted")
+        assert stub_settings.refreshed_keys == []
