@@ -5551,7 +5551,8 @@ async def test_apns_resend_carries_same_notification_id_across_retry_and_restart
     )
     await initial_sidecar._attempt_on_queued_row(first_row, _ts(1))
     initial_apns.send.assert_awaited_once()
-    first_attempt_id = initial_apns.send.await_args.kwargs["notification_id"]
+    first_options = initial_apns.send.await_args.kwargs["options"]
+    first_attempt_id = first_options.notification_id
     assert isinstance(first_attempt_id, str)
     assert first_attempt_id == _apns_notification_id(first_delivery_pid)
     parsed_first = UUID(first_attempt_id)
@@ -5561,7 +5562,9 @@ async def test_apns_resend_carries_same_notification_id_across_retry_and_restart
     restarted_sidecar, restarted_apns = _make_sidecar(repo, clock=lambda: _ts(1200))
     await restarted_sidecar._drain_outbox(_ts(1200))
     assert restarted_apns.send.await_count == 2
-    sent_ids = [call.kwargs["notification_id"] for call in restarted_apns.send.await_args_list]
+    sent_ids = [
+        call.kwargs["options"].notification_id for call in restarted_apns.send.await_args_list
+    ]
     second_expected_id = _apns_notification_id(second_delivery_pid)
     assert second_expected_id != first_attempt_id
     assert set(sent_ids) == {first_attempt_id, second_expected_id}

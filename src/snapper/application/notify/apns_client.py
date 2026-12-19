@@ -175,6 +175,31 @@ class ApnsSendResult:
     description: str
 
 
+@dataclass(frozen=True, slots=True)
+class ApnsDeliveryOptions:
+    """Optional APNs HTTP/2 header fields for one push send.
+
+    Attributes:
+        priority: APNs priority (5 = throttleable, 10 = immediate).
+            Defaults to 10 per safety-critical delivery contract.
+        push_type: APNs push type (``alert`` | ``background`` | ``voip`` |
+            ...). Defaults to ``alert``.
+        collapse_id: Optional APNs collapse-id grouping notifications so
+            iOS shows only the latest. Maps 1:1 onto
+            ``AlertEventData.thread_key`` at the sidecar mapping layer.
+        notification_id: Optional canonical UUID string forwarded as the
+            HTTP/2 ``apns-id`` header so retries of the same delivery
+            carry a stable identity across attempts and restarts. When
+            omitted, ``aioapns`` generates a fresh random UUID per
+            request.
+    """
+
+    priority: int = 10
+    push_type: str = "alert"
+    collapse_id: str | None = None
+    notification_id: str | None = None
+
+
 class ApnsClientPool:
     """Two-client pool (sandbox + production) sharing one PEM key.
 
@@ -245,10 +270,7 @@ class ApnsClientPool:
         device_token: str,
         payload: JsonObject,
         apns_topic: str,
-        priority: int = 10,
-        push_type: str = "alert",
-        collapse_id: str | None = None,
-        notification_id: str | None = None,
+        options: ApnsDeliveryOptions | None = None,
     ) -> ApnsSendResult:
         """Send one push notification through the env-matched client.
 
@@ -261,33 +283,24 @@ class ApnsClientPool:
             apns_topic: Usually identical to the app bundle id
                 (``ApnsConfig.topic``). Forwarded as the
                 ``apns-topic`` HTTP/2 header.
-            priority: APNs priority (5 = throttleable, 10 =
-                immediate). Defaults to 10 per safety-critical
-                delivery contract; non-critical senders may lower.
-            push_type: APNs push type (``alert`` | ``background`` |
-                ``voip`` | ...). Defaults to ``alert``.
-            collapse_id: Optional APNs collapse-id — groups
-                notifications with the same id so iOS shows only the
-                latest. Maps 1:1 onto ``AlertEventData.thread_key``
-                at the sidecar mapping layer.
-            notification_id: Optional canonical UUID string forwarded as
-                the HTTP/2 ``apns-id`` header so retries of the same
-                delivery carry a stable identity across attempts and
-                restarts. When omitted, ``aioapns`` generates a fresh
-                random UUID per request.
+            options: Optional APNs header controls (``priority``,
+                ``push_type``, ``collapse_id``, ``notification_id``).
+                Defaults to immediate alert delivery without collapse
+                or explicit ``apns-id``.
 
         Returns:
             ``ApnsSendResult`` mapping the aioapns response into the
             coarse-grained shape the outbox persists.
         """
+        resolved = options or ApnsDeliveryOptions()
         request = NotificationRequest(
             device_token=device_token,
             message=payload,
-            notification_id=notification_id,
+            notification_id=resolved.notification_id,
             time_to_live=None,
-            push_type=PushType(push_type),
-            priority=priority,
-            collapse_key=collapse_id,
+            push_type=PushType(resolved.push_type),
+            priority=resolved.priority,
+            collapse_key=resolved.collapse_id,
             apns_topic=apns_topic,
         )
         client = self._select_client(env)

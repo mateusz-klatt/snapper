@@ -35,6 +35,7 @@ from h2.events import RequestReceived
 from h2.settings import SettingCodes
 
 from snapper.application.notify.apns_client import ApnsClientPool
+from snapper.application.notify.apns_client import ApnsDeliveryOptions
 from snapper.application.notify.apns_client import _coarse_status
 from snapper.application.notify.apns_client import _HardenedKeyConnectionPool
 from snapper.application.notify.apns_client import _map_result
@@ -312,7 +313,7 @@ class TestApnsClientPoolRouting:
             device_token="a" * 64,
             payload={"aps": {"alert": {"title": "t", "body": "b"}}},
             apns_topic="ie.klatt.snapper",
-            notification_id=explicit_id,
+            options=ApnsDeliveryOptions(notification_id=explicit_id),
         )
 
         assert result.status == "success"

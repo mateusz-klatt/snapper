@@ -214,7 +214,6 @@ max-statements = 50
 "src/snapper/application/engine/service.py" = ["PLR0913"]
 "src/snapper/application/engine/trader.py" = ["PLR0913"]
 "src/snapper/application/market_data_watchdog/watchdog.py" = ["PLR0913"]
-"src/snapper/application/notify/apns_client.py" = ["PLR0913"]
 "src/snapper/application/notify/portfolio_drift_paging.py" = ["PLR0913"]
 "src/snapper/application/notify/rules/critical_system_error.py" = ["C901"]
 "src/snapper/application/notify/sidecar.py" = ["PLR0913"]

@@ -52,6 +52,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 
 from snapper.application.notify.apns_client import ApnsClientPool
+from snapper.application.notify.apns_client import ApnsDeliveryOptions
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
@@ -928,10 +929,12 @@ class NotifySidecar(RegisterableProcess):
                     device_token=target.device["device_token"],
                     payload=payload,
                     apns_topic=self._apns_topic,
-                    priority=_priority_to_apns(target.event["priority"]),
-                    push_type="alert",
-                    collapse_id=target.event.get("thread_key"),
-                    notification_id=_apns_notification_id(target.delivery_public_id),
+                    options=ApnsDeliveryOptions(
+                        priority=_priority_to_apns(target.event["priority"]),
+                        push_type="alert",
+                        collapse_id=target.event.get("thread_key"),
+                        notification_id=_apns_notification_id(target.delivery_public_id),
+                    ),
                 ),
                 timeout=_APNS_SEND_TIMEOUT_S,
             )
