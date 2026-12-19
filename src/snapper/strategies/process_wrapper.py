@@ -86,6 +86,32 @@ def _dead_strategy_task(
         raise error from exc
 
 
+async def _release_wrapped_strategy(
+    factory: StrategyFactory,
+    strategy_name: str,
+    *,
+    has_strategy: bool,
+) -> None:
+    """Stop and unregister a wrapped strategy after a failed or crashed run.
+
+    The process launcher does not call :meth:`stop` when a process's
+    :meth:`start` raises or is cancelled. Releasing the strategy here prevents
+    leaked tasks, sockets, ZMQ contexts, and stale factory registrations across
+    restart loops.
+
+    Args:
+        factory: Strategy factory owning the registered strategy instance.
+        strategy_name: Name of the strategy to stop and unregister.
+        has_strategy: Whether the wrapper holds an active strategy instance.
+    """
+    if not has_strategy:
+        return
+    try:
+        await factory.stop_strategy(strategy_name)
+    except Exception as cleanup_error:
+        logger.warning(f"Failed to stop strategy '{strategy_name}' during cleanup: {cleanup_error}")
+
+
 def create_strategy_process(
     process_name: str,
     strategy_class: str,
@@ -174,13 +200,22 @@ def create_strategy_process(
                     f"Strategy '{self.config.name}' started successfully "
                     f"(class: {self.config.strategy_class})"
                 )
-                try:
-                    await self._wait_stop_or_listen_death()
-                except asyncio.CancelledError:
-                    logger.info(f"Strategy process '{self.process_name}' start task cancelled")
-                    raise
+                await self._wait_stop_or_listen_death()
+            except asyncio.CancelledError:
+                logger.info(f"Strategy process '{self.process_name}' start task cancelled")
+                has_strategy = self.strategy is not None
+                self.strategy = None
+                await _release_wrapped_strategy(
+                    self.factory, self.config.name, has_strategy=has_strategy
+                )
+                raise
             except Exception as e:
                 logger.error(f"Failed to start strategy '{self.config.name}': {e}")
+                has_strategy = self.strategy is not None
+                self.strategy = None
+                await _release_wrapped_strategy(
+                    self.factory, self.config.name, has_strategy=has_strategy
+                )
                 raise
             finally:
                 self._stop_event = None
@@ -229,9 +264,9 @@ def create_strategy_process(
             logger.info(f"Stopping strategy process: {self.process_name}")
             if self._stop_event and not self._stop_event.is_set():
                 self._stop_event.set()
-            if self.strategy:
-                await self.factory.stop_strategy(self.config.name)
+            if self.strategy is not None:
                 self.strategy = None
+                await self.factory.stop_strategy(self.config.name)
                 logger.success(f"Strategy '{self.config.name}' stopped")
 
         def get_status(self) -> dict[str, Any]:

@@ -190,11 +190,11 @@ async def test_strategy_process_start_create_failure(mock_strategy: MagicMock) -
 
 @pytest.mark.asyncio
 async def test_strategy_process_start_start_failure(mock_strategy: MagicMock) -> None:
-    """Verify start propagates factory start_strategy errors.
+    """Verify start releases the strategy when factory start_strategy fails.
 
     Given: Factory where start_strategy raises RuntimeError,
     When: start() is called,
-    Then: RuntimeError propagates but strategy is assigned.
+    Then: RuntimeError propagates, factory stop_strategy runs, and strategy is cleared.
     """
     strategy_process_cls = create_strategy_process(
         process_name="test_strategy",
@@ -217,12 +217,78 @@ async def test_strategy_process_start_start_failure(mock_strategy: MagicMock) ->
         process.factory, "create_strategy", return_value=mock_strategy
     ) as mock_create, patch.object(
         process.factory, "start_strategy", side_effect=RuntimeError("Start failed")
-    ) as mock_start:
+    ) as mock_start, patch.object(
+        process.factory, "stop_strategy", new_callable=AsyncMock
+    ) as mock_stop:
         with pytest.raises(RuntimeError, match="Start failed"):
             await process.start()
         mock_create.assert_called_once_with(process.config)
         mock_start.assert_called_once_with("my_strategy")
-        assert process.strategy == mock_strategy
+        mock_stop.assert_called_once_with("my_strategy")
+        assert process.strategy is None
+
+
+@pytest.mark.asyncio
+async def test_strategy_process_releases_strategy_on_crash_cancel_and_cleanup_error(
+    mock_strategy: MagicMock,
+) -> None:
+    """Verify crashed, cancelled, and failing-cleanup runs release the strategy.
+
+    Given: A wrapped strategy whose wait loop crashes or whose start task is
+        cancelled (including a case where stop_strategy itself raises),
+    When: start() exits abnormally,
+    Then: factory stop_strategy runs, strategy is cleared, and the original
+        error or cancellation propagates.
+    """
+    strategy_process_cls = create_strategy_process(
+        process_name="test_strategy_cleanup",
+        strategy_class="MACDCrossover",
+        default_config={
+            "name": "macd_test",
+            "inputs": ["BTC-USD:1h"],
+            "outputs": ["macd_test"],
+            "exchange": "paper",
+            "params": {},
+        },
+    )
+    process = strategy_process_cls(
+        name="my_strategy",
+        inputs=["market.kraken.BTC-USD.candles.1m"],
+        outputs=["BTC-USD"],
+        params={},
+    )
+    with patch.object(process.factory, "create_strategy", return_value=mock_strategy), patch.object(
+        process.factory, "start_strategy", new_callable=AsyncMock
+    ), patch.object(
+        process,
+        "_wait_stop_or_listen_death",
+        side_effect=RuntimeError("listen loop exited unexpectedly"),
+    ), patch.object(
+        process.factory, "stop_strategy", side_effect=RuntimeError("cleanup boom")
+    ) as mock_stop:
+        with pytest.raises(RuntimeError, match="listen loop exited unexpectedly"):
+            await process.start()
+        mock_stop.assert_called_once_with("my_strategy")
+        assert process.strategy is None
+
+    waiting = asyncio.Event()
+
+    async def _hang() -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    with patch.object(process.factory, "create_strategy", return_value=mock_strategy), patch.object(
+        process.factory, "start_strategy", new_callable=AsyncMock
+    ), patch.object(process, "_wait_stop_or_listen_death", side_effect=_hang), patch.object(
+        process.factory, "stop_strategy", new_callable=AsyncMock
+    ) as mock_stop_cancel:
+        task = asyncio.create_task(process.start())
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        mock_stop_cancel.assert_called_once_with("my_strategy")
+        assert process.strategy is None
 
 
 @pytest.mark.asyncio
