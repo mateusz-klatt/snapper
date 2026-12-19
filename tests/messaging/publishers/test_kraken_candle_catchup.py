@@ -11,6 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
+from typing import Any
 from typing import Literal
 from typing import cast
 from unittest.mock import AsyncMock
@@ -6821,3 +6822,124 @@ async def test_voided_burst_commit_and_bulk_schedule_avoid_quadratic_expiry_work
             publisher._schedule_voided_candle_recoveries(bulk_keys)
             assert bulk_expiry_spy.call_count == 0
         assert publisher._repair_round_dirty
+
+
+def test_voided_key_crossing_expiry_between_rebuild_and_pop_demotes_cleanly() -> None:
+    """A voided key classified just before expiry is packed and demoted on pop, never dropped.
+
+    Given: A voided 1h repair alongside an ordinary repair at expiry minus 1 microsecond,
+        with the clock advancing past expiry immediately after classification.
+    When: _next_prioritized_candle_repair_batch rebuilds the plan and pops the batch.
+    Then: Both the ordinary key and the demoted voided key are dispatched in the batch
+        instead of silently dropping the voided key at the expiry boundary.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    voided_key = _CandleRepairKey("EDGE-USD", "1h", HOUR)
+    ordinary_key = _CandleRepairKey("ORDEDGE-USD", "1h", HOUR)
+    publisher._voided_candle_windows.add(voided_key)
+    expiry = publisher._voided_candle_announcement_expiry(voided_key, _settled())
+    assert expiry is not None
+    before_expiry = expiry - timedelta(microseconds=1)
+    after_expiry = expiry + timedelta(microseconds=1)
+    publisher._set_pending_candle_repair(
+        voided_key, _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True)
+    )
+    publisher._set_pending_candle_repair(
+        ordinary_key, _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True)
+    )
+    with freeze_time(before_expiry) as clock:
+        real_partition = publisher._partition_candle_repair_groups
+
+        def partition_then_advance(*args: Any, **kwargs: Any) -> Any:
+            """Advance the UTC clock past expiry immediately after classification."""
+            result = real_partition(*args, **kwargs)
+            clock.move_to(after_expiry)
+            return result
+
+        with patch.object(
+            publisher, "_partition_candle_repair_groups", side_effect=partition_then_advance
+        ):
+            batch = publisher._next_prioritized_candle_repair_batch(
+                publisher._strategy_symbols, float("inf")
+            )
+    assert {group[0][0] for group in batch} == {ordinary_key, voided_key}
+
+
+def test_expired_voided_key_enqueued_into_cached_plan_routes_to_ordinary() -> None:
+    """An already-expired voided key scheduled into a warm cached plan joins ordinary work.
+
+    Given: A warm cached repair plan and a voided 1h key whose announcement expiry has passed.
+    When: _schedule_candle_repair adds that expired voided key while the plan is warm.
+    Then: The cached plan stays warm and queues the key in the ordinary tier rather than a heap.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    seed_key = _CandleRepairKey("SEED-USD", "1h", HOUR)
+    expired_key = _CandleRepairKey("EXPIRED-USD", "1h", HOUR)
+    publisher._voided_candle_windows.add(expired_key)
+    expiry = publisher._voided_candle_announcement_expiry(expired_key, _settled())
+    assert expiry is not None
+    after_expiry = expiry + timedelta(seconds=1)
+    publisher._set_pending_candle_repair(
+        seed_key, _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True)
+    )
+    with freeze_time(after_expiry):
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert not publisher._repair_round_dirty
+        publisher._set_pending_candle_repair(
+            expired_key,
+            _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
+        )
+    assert not publisher._repair_round_dirty
+    assert not publisher._repair_round_strategy
+    assert not publisher._repair_round_recent
+    assert any(group[0][0] == expired_key for group in publisher._repair_round_ordinary)
+
+
+def test_misaligned_historical_repair_window_caches_not_ready() -> None:
+    """A historical repair whose window_begin is misaligned with its timeframe stays unready.
+
+    Given: A historical_only 1h repair whose window_begin is offset by 1 minute from the hour grid.
+    When: _candle_repair_window_ready evaluates the pending repair.
+    Then: It returns False and caches historical_grid_ready=False.
+    """
+    publisher, _send = _live_hour_publisher()
+    assert publisher._candle_aggregator is not None
+    misaligned = HOUR + timedelta(minutes=1)
+    key = _CandleRepairKey("MISALIGNED-USD", "1h", misaligned)
+    pending = _PendingCandleRepair(
+        expected_source_minutes=_window_minutes(misaligned, 3600),
+        historical_only=True,
+    )
+    assert not publisher._candle_repair_window_ready(
+        key, pending, publisher._candle_aggregator, settled_cutoff=_settled()
+    )
+    assert pending.historical_grid_ready is False
+
+
+def test_commit_unblocking_repair_with_inflight_output_waits_for_output_settle() -> None:
+    """Committing a new input sequence does not enqueue a repair whose output is still in flight.
+
+    Given: A warm cached repair plan and a pending repair waiting on an input sequence while
+        an earlier output_sequence is still uncommitted.
+    When: _mark_candle_writes_committed acknowledges only the input sequence row.
+    Then: The repair is not pushed into the cached plan while output_sequence remains set.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    key = _CandleRepairKey("INFLIGHT-USD", "1h", HOUR)
+    publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+    row = _native_identity_row(publisher)
+    input_seq = publisher._assign_candle_write_sequence(row)
+    pending = _PendingCandleRepair(
+        expected_source_minutes=minutes,
+        required_sequence=input_seq,
+        output_sequence=input_seq + 99,
+        historical_only=True,
+    )
+    publisher._set_pending_candle_repair(key, pending)
+    publisher._mark_candle_writes_committed([row])
+    assert not publisher._repair_round_strategy
+    assert not publisher._repair_round_recent
+    assert not publisher._repair_round_ordinary
