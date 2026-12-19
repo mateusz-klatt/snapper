@@ -662,6 +662,16 @@ exceeds the launcher's 1200 s healthy-uptime budget reset, so
 escalation-driven restarts retry slowly forever instead of exhausting
 the restart budget; only fast startup crash-loops exhaust it.
 
+An unreachable database does not spend the restart budget of a live
+strategy. The one-shot round trip waits in its poll loop and reads its
+journal again once the database answers, so a claim that did commit is
+observed and never repeated. When the launcher itself cannot read the
+live configuration, it retries with delays of 2, 5 and then 10 s (plus
+jitter) until the database is back, without parking the process. A
+refused scope still spends the budget and parks it. Waiting does not
+extend the journal's deadlines: a leg that passes its three-minute
+deadline during the outage becomes an incident for the operator.
+
 Executor heartbeats report honest status derived from these
 supervision seams instead of a hardcoded HEALTHY: active death
 streaks, a reconciliation progress clock (recon swallows its
