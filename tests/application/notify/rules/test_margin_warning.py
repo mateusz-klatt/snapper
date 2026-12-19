@@ -170,7 +170,7 @@ class TestMarginWarningRule:
 
     @pytest.mark.asyncio
     async def test_skips_when_user_public_id_missing(self) -> None:
-        """Margin event without a user scope drops silently — no fan-out path."""
+        """Margin event of an entry without a user is dropped."""
         rule = MarginWarningRule()
         repo = MagicMock()
 

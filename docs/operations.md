@@ -1992,9 +1992,12 @@ buy that adds exposure never qualifies.
 To qualify at admission and again at the send claim, the entire order
 must fit the current position after booking base-asset fees and accounting
 for other orders on the same side. An oversized order keeps the cap on its
-full quantity. Missing or stale position evidence also leaves the cap in
-force. The [reduction proof](#orders-while-the-latch-is-set) applies even
-when the latch is released.
+full quantity. Missing, stale or slow evidence never lets an order through.
+While the opt-in is on or cannot be read, a possible reduction without a
+complete proof is refused with `live_cap_reduction_unproven`, and system
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+[reduction proof](#orders-while-the-latch-is-set) applies even when the latch
+is released.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
@@ -2375,6 +2378,19 @@ When the stop cancels or refuses one leg of a paired trade, the other leg is
 not flattened automatically, also not after a reset. The group moves to
 `manual_intervention`. A leg refused by the loss limit counts the same way,
 even when the refusal came before the latch was set.
+
+A compensation that lacks proof of the position, or fresh wallet evidence,
+tries again at every scan for up to 20 minutes after the pair was broken and
+the leg had ended. A closing order that fails at the executor or the venue
+reopens the leg, and the next attempt counts against the same 20 minutes. A
+restart does not extend them. An order whose outcome is unknown sends the leg
+to an operator at once.
+
+The wallet's owners get an alert when a live leg is still open after 60
+seconds. They get another one when the group moves to `manual_intervention`,
+for each live leg with an open quantity. From then on nothing closes these
+legs until an operator does. If an alert still says that Snapper is trying, a
+closing order may be in flight: check it at the venue before closing by hand.
 
 ### Orders while the latch is set
 
