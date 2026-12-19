@@ -426,7 +426,7 @@ async def _run_fenced_explain(
     """
     async with repository.session() as session:
         await repository._begin_candle_reconciliation_write(
-            session, sqlite_write_lock=False, path="guard_probe", instruments=()
+            session, sqlite_write_lock=False, path="guard_probe", instruments=("guard-probe",)
         )
         jit_setting = str((await session.execute(text("SHOW jit"))).scalar_one())
         plan_cache_setting = str((await session.execute(text("SHOW plan_cache_mode"))).scalar_one())

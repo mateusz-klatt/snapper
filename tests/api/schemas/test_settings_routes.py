@@ -481,23 +481,16 @@ class TestSettingsRoutes:
         assert exc_info.value.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_remove_setting_found(self) -> None:
-        """Verify remove_setting temporally closes existing setting.
+    @pytest.mark.parametrize("existed", [True, False])
+    async def test_remove_setting_delegates_to_the_service(self, existed: bool) -> None:
+        """Verify the route leaves the deletion to the settings service.
 
-        Given: An existing setting in database,
+        Given: A settings service that knows or doesn't know the key,
         When: remove_setting is called with that key,
-        Then: Setting is closed via update (known_to=now) and success message is returned.
+        Then: The service deletes it for this user, and an unknown key gives 404.
         """
-        mock_user = self._make_user(UserRole.ADMIN)
-        mock_settings = MagicMock()
-        mock_settings.db_url = "sqlite:///:memory:"
-        mock_repository = MockRepository()
-        mock_session = MockSession()
-        mock_setting = MagicMock()
-        mock_setting.key = "delete_key"
-        mock_setting.id = 42
-        mock_session.execute.return_value = MockResult([mock_setting])
-        mock_repository.session.return_value = mock_session
+        service = AsyncMock()
+        service.delete_setting.return_value = existed
         body = RemoveSettingRequest(
             session_id="test-sid",
             sequence_id=0,
@@ -505,52 +498,20 @@ class TestSettingsRoutes:
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
             payload=RemoveSettingBody(),
         )
+        user = self._make_user(UserRole.ADMIN)
+        request = self._make_rest_request()
         with (
-            patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
-            patch("snapper.config.settings_routes.get_repository", return_value=mock_repository),
+            patch("snapper.config.settings_routes.get_settings", return_value=MagicMock()),
+            patch("snapper.config.settings_routes.get_settings_service", return_value=service),
         ):
-            mock_request = MagicMock()
-            mock_request.app.state.rest_tracker = SequenceTracker()
-            result = await remove_setting(
-                request=mock_request, key="delete_key", _body=body, user=mock_user, _csrf=None
-            )
-        assert mock_session.execute.await_count == 2
-        mock_session.commit.assert_called_once()
-        assert result.payload == "Setting 'delete_key' deleted successfully"
-
-    @pytest.mark.asyncio
-    async def test_remove_setting_not_found(self) -> None:
-        """Verify remove_setting raises 404 for non-existent setting.
-
-        Given: No setting with the specified key exists,
-        When: remove_setting is called with that key,
-        Then: HTTPException with 404 status is raised.
-        """
-        mock_user = self._make_user(UserRole.ADMIN)
-        mock_settings = MagicMock()
-        mock_settings.db_url = "sqlite:///:memory:"
-        mock_repository = MockRepository()
-        mock_session = MockSession()
-        mock_session.execute.return_value = MockResult([])
-        mock_repository.session.return_value = mock_session
-        body = RemoveSettingRequest(
-            session_id="test-sid",
-            sequence_id=0,
-            public_id="test-pid",
-            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-            payload=RemoveSettingBody(),
-        )
-        mock_request = MagicMock()
-        mock_request.app.state.rest_tracker = SequenceTracker()
-        with (
-            patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
-            patch("snapper.config.settings_routes.get_repository", return_value=mock_repository),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await remove_setting(
-                request=mock_request, key="nonexistent_key", _body=body, user=mock_user, _csrf=None
-            )
-        assert exc_info.value.status_code == 404
+            if existed:
+                result = await remove_setting(request, "delete_key", user, None, body)
+                assert result.payload == "Setting 'delete_key' deleted successfully"
+            else:
+                with pytest.raises(HTTPException) as error:
+                    await remove_setting(request, "delete_key", user, None, body)
+                assert error.value.status_code == 404
+        service.delete_setting.assert_awaited_once_with("delete_key", updated_by=user.username)
 
 
 class TestPublicFeatureFlags:
