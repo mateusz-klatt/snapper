@@ -15,6 +15,7 @@ import socket
 import ssl
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import httpx
 import pytest
@@ -295,6 +296,59 @@ class TestApnsClientPoolRouting:
         """Construction guards against the degenerate both-None case."""
         with pytest.raises(ValueError, match="at least one"):
             ApnsClientPool(sandbox_client=None, production_client=None)
+
+    @pytest.mark.asyncio
+    async def test_send_forwards_notification_id_to_request(self) -> None:
+        """An explicit ``notification_id`` is forwarded onto ``NotificationRequest``."""
+        sandbox = MagicMock()
+        explicit_id = "123e4567-e89b-52d3-a456-426655440000"
+        sandbox.send_notification = AsyncMock(
+            return_value=NotificationResult(explicit_id, "200", "", None)
+        )
+        pool = ApnsClientPool(sandbox_client=sandbox, production_client=None)
+
+        result = await pool.send(
+            env="sandbox",
+            device_token="a" * 64,
+            payload={"aps": {"alert": {"title": "t", "body": "b"}}},
+            apns_topic="ie.klatt.snapper",
+            notification_id=explicit_id,
+        )
+
+        assert result.status == "success"
+        assert result.apns_id == explicit_id
+        sandbox.send_notification.assert_awaited_once()
+        request = sandbox.send_notification.await_args.args[0]
+        assert isinstance(request, NotificationRequest)
+        assert request.notification_id == explicit_id
+
+    @pytest.mark.asyncio
+    async def test_send_without_notification_id_mints_distinct_ids(self) -> None:
+        """Omitting ``notification_id`` lets ``aioapns`` mint a fresh UUID per send."""
+        sandbox = MagicMock()
+        sandbox.send_notification = AsyncMock(
+            return_value=NotificationResult("apns-ok", "200", "", None)
+        )
+        pool = ApnsClientPool(sandbox_client=sandbox, production_client=None)
+
+        for _ in range(2):
+            await pool.send(
+                env="sandbox",
+                device_token="a" * 64,
+                payload={"aps": {"alert": {"title": "t", "body": "b"}}},
+                apns_topic="ie.klatt.snapper",
+            )
+
+        assert sandbox.send_notification.await_count == 2
+        first_request = sandbox.send_notification.await_args_list[0].args[0]
+        second_request = sandbox.send_notification.await_args_list[1].args[0]
+        assert isinstance(first_request, NotificationRequest)
+        assert isinstance(second_request, NotificationRequest)
+        assert first_request.notification_id
+        assert second_request.notification_id
+        assert str(UUID(first_request.notification_id)) == first_request.notification_id
+        assert str(UUID(second_request.notification_id)) == second_request.notification_id
+        assert first_request.notification_id != second_request.notification_id
 
 
 class TestBuildApnsClientPool:

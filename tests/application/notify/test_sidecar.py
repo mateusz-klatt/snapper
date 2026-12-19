@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import httpx
 import pytest
@@ -42,6 +43,7 @@ from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.sidecar import _NETWORK_BACKOFF_CAP_S
 from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.notify.sidecar import _apns_notification_id
 from snapper.application.notify.sidecar import _backoff_seconds
 from snapper.application.notify.sidecar import _build_apns_payload
 from snapper.application.notify.sidecar import _DeliveryTarget
@@ -5491,3 +5493,78 @@ async def test_crash_after_safety_alert_commit_leaves_queued_delivery(
     await restarted._drain_outbox(_ts(2))
     provider.send.assert_awaited_once()
     assert not await repo.list_queued_deliveries_all()
+
+
+@pytest.mark.asyncio
+async def test_apns_resend_carries_same_notification_id_across_retry_and_restart(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A retried delivery reuses the same deterministic ``apns-id`` across restarts.
+
+    Given: Two queued APNs deliveries for the same user where the first
+        delivery fails with a retryable network exception on its initial
+        attempt and is later drained by a fresh ``NotifySidecar`` instance.
+    When: The first sidecar attempts delivery 1, a restarted sidecar drains
+        the outbox after backoff elapses, and delivery 2 is also sent.
+    Then: Both attempts for delivery 1 pass the exact same canonical UUIDv5
+        ``notification_id`` to ``apns.send``, while delivery 2 passes a
+        different canonical UUIDv5 ``notification_id``.
+    """
+    user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+    await _seed_user(repo, user)
+    device_pid = await _seed_device(repo, user)
+    event = await _seed_alert_event(repo, user)
+
+    first_delivery_pid = await repo.insert_alert_delivery(
+        AlertDeliveryInsertRow(
+            session_id="t",
+            sequence_id=1,
+            timestamp=_ts(0),
+            alert_event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+            status="queued",
+            expires_at=_ts(3600),
+            created_at=_ts(0),
+        )
+    )
+    second_delivery_pid = await repo.insert_alert_delivery(
+        AlertDeliveryInsertRow(
+            session_id="t",
+            sequence_id=2,
+            timestamp=_ts(0),
+            alert_event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+            status="queued",
+            expires_at=_ts(3600),
+            created_at=_ts(0),
+        )
+    )
+
+    first_row = await repo.get_delivery_by_public_id(first_delivery_pid)
+    assert first_row is not None
+    initial_sidecar, initial_apns = _make_sidecar(
+        repo,
+        send_result=MaxAttemptsExceeded(),
+        clock=lambda: _ts(1),
+    )
+    await initial_sidecar._attempt_on_queued_row(first_row, _ts(1))
+    initial_apns.send.assert_awaited_once()
+    first_attempt_id = initial_apns.send.await_args.kwargs["notification_id"]
+    assert isinstance(first_attempt_id, str)
+    assert first_attempt_id == _apns_notification_id(first_delivery_pid)
+    parsed_first = UUID(first_attempt_id)
+    assert parsed_first.version == 5
+    assert str(parsed_first) == first_attempt_id
+
+    restarted_sidecar, restarted_apns = _make_sidecar(repo, clock=lambda: _ts(1200))
+    await restarted_sidecar._drain_outbox(_ts(1200))
+    assert restarted_apns.send.await_count == 2
+    sent_ids = [call.kwargs["notification_id"] for call in restarted_apns.send.await_args_list]
+    second_expected_id = _apns_notification_id(second_delivery_pid)
+    assert second_expected_id != first_attempt_id
+    assert set(sent_ids) == {first_attempt_id, second_expected_id}
+    parsed_second = UUID(second_expected_id)
+    assert parsed_second.version == 5
+    assert str(parsed_second) == second_expected_id

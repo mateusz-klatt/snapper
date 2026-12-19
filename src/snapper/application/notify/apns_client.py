@@ -248,6 +248,7 @@ class ApnsClientPool:
         priority: int = 10,
         push_type: str = "alert",
         collapse_id: str | None = None,
+        notification_id: str | None = None,
     ) -> ApnsSendResult:
         """Send one push notification through the env-matched client.
 
@@ -269,6 +270,11 @@ class ApnsClientPool:
                 notifications with the same id so iOS shows only the
                 latest. Maps 1:1 onto ``AlertEventData.thread_key``
                 at the sidecar mapping layer.
+            notification_id: Optional canonical UUID string forwarded as
+                the HTTP/2 ``apns-id`` header so retries of the same
+                delivery carry a stable identity across attempts and
+                restarts. When omitted, ``aioapns`` generates a fresh
+                random UUID per request.
 
         Returns:
             ``ApnsSendResult`` mapping the aioapns response into the
@@ -277,7 +283,7 @@ class ApnsClientPool:
         request = NotificationRequest(
             device_token=device_token,
             message=payload,
-            notification_id=None,
+            notification_id=notification_id,
             time_to_live=None,
             push_type=PushType(push_type),
             priority=priority,

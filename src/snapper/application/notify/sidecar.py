@@ -41,6 +41,10 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from itertools import count
+from typing import Final
+from uuid import NAMESPACE_URL
+from uuid import UUID
+from uuid import uuid5
 from uuid import uuid7
 
 from loguru import logger
@@ -89,6 +93,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import AlertEventData
 
+_APNS_ID_NAMESPACE: Final[UUID] = uuid5(NAMESPACE_URL, "snapper:apns-delivery:v1")
 _RETRY_LOOP_INTERVAL_S = 30.0
 _RETRY_GIVE_UP_AFTER_ATTEMPTS = 3
 _BACKOFF_BASE_S = 30.0
@@ -926,6 +931,7 @@ class NotifySidecar(RegisterableProcess):
                     priority=_priority_to_apns(target.event["priority"]),
                     push_type="alert",
                     collapse_id=target.event.get("thread_key"),
+                    notification_id=_apns_notification_id(target.delivery_public_id),
                 ),
                 timeout=_APNS_SEND_TIMEOUT_S,
             )
@@ -1765,3 +1771,19 @@ def _resolve_localized_title_body(
         user_language=user_language,
         log_context=f"alert_event={event['public_id']}",
     )
+
+
+def _apns_notification_id(delivery_public_id: str) -> str:
+    """Derive a deterministic APNs ``apns-id`` UUID for one delivery row.
+
+    Using a fixed namespace ensures every retry of the same delivery carries
+    an identical ``apns-id`` across ticks, workers, and process restarts.
+
+    Args:
+        delivery_public_id: Stable ``AlertDelivery.public_id`` business key.
+
+    Returns:
+        Canonical lowercase UUIDv5 string suitable for the HTTP/2 ``apns-id``
+        header.
+    """
+    return str(uuid5(_APNS_ID_NAMESPACE, delivery_public_id))
