@@ -54,9 +54,12 @@ from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_DEBOUNCE_S
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
+from snapper.messaging.publishers.base import _HISTORICAL_REPAIR_MAX_ATTEMPTS
 from snapper.messaging.publishers.base import MarketDataPublisherService
 from snapper.messaging.publishers.base import _CandleRepairKey
+from snapper.messaging.publishers.base import _LateCandleDropKey
 from snapper.messaging.publishers.base import _PendingCandleRepair
+from snapper.messaging.publishers.base import _window_minutes
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.messaging.publishers.kraken import _KrakenStrategySymbols
@@ -6080,3 +6083,304 @@ async def test_worker_reads_the_current_held_pairs(_valuation_symbols_read: Asyn
     ):
         await publisher._refresh_priority_symbols()
     assert worker._valuation_priority() == (*CatchupPolicy.priority_symbols, "ADA-USD")
+
+
+@pytest.mark.asyncio
+async def test_catchup_skips_unchanged_windows_already_persisted_complete() -> None:
+    """Unchanged higher-timeframe windows already stored complete do not flood the repair queue.
+
+    Given: Three complete five-minute 1m windows where the first has an incomplete 5m row,
+        the second has a complete 5m row, and the third has a complete 5m row plus a changed minute.
+    When: Catchup reconciles higher-timeframe repairs.
+    Then: The already-persisted unchanged second window is skipped while the incomplete first
+        and revised third windows are queued, sharing cached minute grids across calls.
+    """
+    publisher = _publisher()
+    publisher._candle_aggregator = CandleAggregator(["5m"])
+    first_begin = START - timedelta(minutes=5)
+    second_begin = START
+    third_begin = START + timedelta(minutes=5)
+    end = START + timedelta(minutes=10)
+    one_m_rows = [_row(i) for i in range(20, 35)]
+    persisted_5m: list[CandleRow] = [
+        {**_row(20), "timeframe": "5m", "open_at": first_begin, "complete": False},
+        {**_row(25), "timeframe": "5m", "open_at": second_begin, "complete": True},
+        {**_row(30), "timeframe": "5m", "open_at": third_begin, "complete": True},
+    ]
+
+    async def read_candles(
+        _symbol: str, timeframe: str, *_args: object, **_kwargs: object
+    ) -> list[CandleRow]:
+        """Return 1m source rows or persisted 5m rows depending on timeframe."""
+        return one_m_rows if timeframe == "1m" else persisted_5m
+
+    repository = MagicMock(spec=Repository)
+    repository.get_candles = AsyncMock(side_effect=read_candles)
+    publisher.repository = repository
+    await publisher._reconcile_catchup_repairs(
+        "BTC-USD", first_begin, end, frozenset({third_begin + timedelta(minutes=2)})
+    )
+    assert set(publisher._pending_candle_repairs) == {
+        _CandleRepairKey("BTC-USD", "5m", first_begin),
+        _CandleRepairKey("BTC-USD", "5m", third_begin),
+    }
+    htf_calls = [call for call in repository.get_candles.await_args_list if call.args[1] == "5m"]
+    assert len(htf_calls) == 1
+    assert htf_calls[0].args[5] is None
+    first_pass = complete_repair_windows(one_m_rows, first_begin, end, ["5m"])
+    second_pass = complete_repair_windows(one_m_rows, first_begin, end, ["5m"])
+    assert first_pass[0].minutes is second_pass[0].minutes
+
+
+@pytest.mark.asyncio
+async def test_prioritized_repair_drains_cached_round_without_rescanning_every_batch() -> None:
+    """Draining a multi-batch backlog scans the pending dict once per round, not per batch.
+
+    Given: Forty settled historical repairs queued on a Kraken trade-built publisher.
+    When: Ten consecutive repair batches run to completion.
+    Then: _due_candle_repair_groups is called once for the round and _window_minutes is not
+        recomputed for already-validated keys.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    keys = [_CandleRepairKey(f"BULK{i:03}-USD", "1h", HOUR) for i in range(40)]
+    publisher._repair_candle_key = AsyncMock(return_value=True)
+    with freeze_time(_settled()):
+        for key in keys:
+            publisher._schedule_seeded_incomplete_candle_repair_key(
+                key, minutes, historical_only=True
+            )
+        with patch.object(
+            publisher, "_due_candle_repair_groups", wraps=publisher._due_candle_repair_groups
+        ) as scan:
+            for _ in range(10):
+                await publisher._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert scan.call_count == 1
+    assert not publisher._pending_candle_repairs
+
+
+def test_evicting_or_dropping_voided_repair_clears_voided_window_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Evicting a full-queue repair also discards its voided-window claim.
+
+    Given: A repair queue capped at one entry containing an unprotected voided window.
+    When: A second window forces eviction of the first key.
+    Then: The evicted key is removed from both _pending_candle_repairs and _voided_candle_windows.
+    """
+    monkeypatch.setattr("snapper.messaging.publishers.base._CANDLE_REPAIR_PENDING_MAX", 1)
+    publisher, _send = _live_hour_publisher()
+    first = _CandleRepairKey("AAA-USD", "1h", HOUR)
+    second = _CandleRepairKey("BBB-USD", "1h", HOUR)
+    with freeze_time(HOUR + timedelta(minutes=31)):
+        publisher._schedule_voided_candle_recoveries([first])
+        assert first in publisher._voided_candle_windows
+        publisher._schedule_voided_candle_recoveries([second])
+    assert first not in publisher._pending_candle_repairs
+    assert first not in publisher._voided_candle_windows
+    assert second in publisher._pending_candle_repairs
+    assert second in publisher._voided_candle_windows
+
+
+def test_expired_historical_repair_abandons_after_historical_retry_limit() -> None:
+    """Unrepairable expired historical windows abandon after the bounded historical limit.
+
+    Given: A settled historical-only repair whose announcement window has already expired.
+    When: Consecutive failed attempts reach _HISTORICAL_REPAIR_MAX_ATTEMPTS.
+    Then: The repair is abandoned and removed rather than spinning for 60 seeded attempts.
+    """
+    publisher, _send = _live_hour_publisher()
+    key = _CandleRepairKey("ZOMBIE-USD", "1h", HOUR)
+    minutes = _window_minutes(HOUR, 3600)
+    with freeze_time(HOUR_END + timedelta(hours=2)):
+        publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
+        for attempt in range(1, _HISTORICAL_REPAIR_MAX_ATTEMPTS):
+            assert publisher._record_failed_candle_repair_attempt(key, None) is True
+            assert publisher._pending_candle_repairs[key].attempts == attempt
+        assert publisher._record_failed_candle_repair_attempt(key, None) is False
+    assert key not in publisher._pending_candle_repairs
+
+
+@pytest.mark.asyncio
+async def test_cached_repair_plan_tracks_arrivals_and_commits() -> None:
+    """Cached round plan tracks dynamic arrivals and invalidates on dependent commits.
+
+    Given: An active clean round plan with one ordinary historical repair.
+    When: Ready ordinary, future-retry ordinary, sequence-gated, and voided keys arrive,
+        and the dependent candle write commits.
+    Then: Ready ordinary appends in order, future-retry updates the deadline, dependent commits
+        and voided arrivals invalidate the cached plan.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    base_key = _CandleRepairKey("ORD0-USD", "1h", HOUR)
+    extra_ready = _CandleRepairKey("ORD1-USD", "1h", HOUR)
+    extra_future = _CandleRepairKey("ORD2-USD", "1h", HOUR)
+    seq_key = _CandleRepairKey("SEQ-USD", "1h", HOUR)
+    voided_key = _CandleRepairKey("VOID-USD", "1h", HOUR)
+    with freeze_time(_settled()):
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            base_key, minutes, historical_only=True
+        )
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert not publisher._repair_round_dirty
+
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            extra_ready, minutes, historical_only=True
+        )
+        assert any(group[0][0] == extra_ready for group in publisher._repair_round_ordinary)
+
+        future_deadline = monotonic() + 5.0
+        publisher._set_pending_candle_repair(
+            extra_future,
+            _PendingCandleRepair(
+                expected_source_minutes=minutes,
+                historical_only=True,
+                retry_at=future_deadline,
+            ),
+        )
+        assert publisher._repair_round_next_ready_at <= future_deadline
+
+        row = _native_identity_row(publisher)
+        seq = publisher._assign_candle_write_sequence(row)
+        publisher._set_pending_candle_repair(seq_key, _PendingCandleRepair(required_sequence=seq))
+        assert not publisher._repair_round_dirty
+        publisher._repair_round_ordinary.append([(seq_key, seq, None)])
+        assert publisher._pop_cached_repair_batch()
+        publisher._mark_candle_writes_committed([row])
+        assert publisher._repair_round_dirty
+
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        publisher._voided_candle_windows.add(voided_key)
+        publisher._set_pending_candle_repair(
+            voided_key,
+            _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
+        )
+        assert publisher._repair_round_dirty
+
+
+@pytest.mark.asyncio
+async def test_cached_repair_plan_demotes_expired_and_skips_stale_entries() -> None:
+    """Expired prioritized entries demote cleanly and stale cached entries trigger rebuild.
+
+    Given: A clean round plan holding a voided entry whose announcement window expires,
+        followed by stale cached entries and a missing aggregator.
+    When: Cached batches are popped and prioritized batch selection runs.
+    Then: Expired voided entries demote to ordinary, stale entries trigger fallback rebuild,
+        and empty/no-aggregator states return no work.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    extra_ready = _CandleRepairKey("ORD1-USD", "1h", HOUR)
+    voided_key = _CandleRepairKey("VOID-USD", "1h", HOUR)
+    stale_key = _CandleRepairKey("STALE-USD", "1h", HOUR)
+    with freeze_time(_settled()) as clock:
+        publisher._voided_candle_windows.add(voided_key)
+        publisher._set_pending_candle_repair(
+            voided_key,
+            _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
+        )
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert any(group[0][0] == voided_key for group in publisher._repair_round_recent)
+        clock.move_to(HOUR_END + timedelta(hours=2))
+        batch = publisher._pop_cached_repair_batch()
+        assert any(group[0][0] == voided_key for group in batch)
+
+        publisher._pending_candle_repairs.clear()
+        publisher._set_pending_candle_repair(
+            extra_ready,
+            _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
+        )
+        publisher._repair_round_dirty = False
+        publisher._repair_round_recent.clear()
+        publisher._repair_round_strategy.clear()
+        publisher._repair_round_ordinary.clear()
+        publisher._repair_round_ordinary.append([(stale_key, None, None)])
+        rebuilt = publisher._next_prioritized_candle_repair_batch(
+            publisher._strategy_symbols, float("inf")
+        )
+        assert [group[0][0] for group in rebuilt] == [extra_ready]
+
+        publisher._pending_candle_repairs.clear()
+        publisher._repair_round_ordinary.append([(stale_key, None, None)])
+        assert publisher._pop_cached_repair_batch() == []
+
+        publisher._candle_aggregator = None
+        assert publisher._pop_cached_repair_batch() == []
+
+
+def test_voided_recovery_shares_single_settle_deadline_and_skips_double_scan() -> None:
+    """Voided windows share one settle deadline and unready queues scan once.
+
+    Given: Three symbols voided for the same open hour while monotonic ticks on each call.
+    When: Recoveries are scheduled and batch selection runs before settle.
+    Then: Every symbol receives the identical retry_at and _due_candle_repair_groups runs once.
+    """
+    publisher, _send = _live_hour_publisher()
+    keys = [_CandleRepairKey(f"SYM{i}-USD", "1h", HOUR) for i in range(3)]
+    ticks = iter([100.0, 100.001, 100.002, 100.003, 100.004])
+    with (
+        freeze_time(HOUR + timedelta(minutes=30)),
+        patch("snapper.messaging.publishers.base.monotonic", side_effect=lambda: next(ticks)),
+    ):
+        publisher._schedule_voided_candle_recoveries(keys)
+    deadlines = {publisher._pending_candle_repairs[key].retry_at for key in keys}
+    assert len(deadlines) == 1
+    with (
+        freeze_time(HOUR + timedelta(minutes=30)),
+        patch("snapper.messaging.publishers.base.monotonic", return_value=100.5),
+        patch.object(
+            publisher, "_due_candle_repair_groups", wraps=publisher._due_candle_repair_groups
+        ) as scan,
+    ):
+        assert (
+            publisher._next_prioritized_candle_repair_batch(
+                publisher._strategy_symbols, float("inf")
+            )
+            == []
+        )
+        assert scan.call_count == 1
+
+
+def test_in_place_repair_updates_notify_cached_plan_and_committed_sequence() -> None:
+    """In-place repair mutations and committed sequence updates keep the cached plan fresh.
+
+    Given: A clean cached round plan holding existing pending repairs.
+    When: An ordinary repair flips historical_only/minutes in place, a late repair advances to
+        an already-committed sequence, and a voided repair merges new minutes in place.
+    Then: Ordinary updates append to the cached deque and voided updates invalidate the plan.
+    """
+    publisher, _send = _live_hour_publisher()
+    minutes = _window_minutes(HOUR, 3600)
+    ord_key = _CandleRepairKey("INPLACE-USD", "1h", HOUR)
+    seq_key = _CandleRepairKey("COMMITTED-USD", "1h", HOUR)
+    voided_key = _CandleRepairKey("VOIDMERGE-USD", "1h", HOUR)
+    with freeze_time(_settled()):
+        publisher._set_pending_candle_repair(
+            ord_key, _PendingCandleRepair(expected_source_minutes=None, historical_only=False)
+        )
+        publisher._set_pending_candle_repair(seq_key, _PendingCandleRepair(required_sequence=1))
+        publisher._set_pending_candle_repair(
+            voided_key,
+            _PendingCandleRepair(expected_source_minutes=frozenset({HOUR}), historical_only=True),
+        )
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert not publisher._repair_round_dirty
+
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            ord_key, minutes, historical_only=True, revised=False
+        )
+        assert any(group[0][0] == ord_key for group in publisher._repair_round_ordinary)
+
+        publisher._committed_candle_write_sequences.add(2)
+        publisher._schedule_candle_repair_key(seq_key, 2, _LateCandleDropKey("COMMITTED-USD", HOUR))
+        assert any(
+            group[0][0] == seq_key and group[0][1] == 2
+            for group in publisher._repair_round_ordinary
+        )
+
+        publisher._voided_candle_windows.add(voided_key)
+        publisher._schedule_seeded_incomplete_candle_repair_key(
+            voided_key, minutes, historical_only=True, revised=False
+        )
+        assert publisher._repair_round_dirty

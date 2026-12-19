@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import lru_cache
 from time import monotonic
 
 from loguru import logger
@@ -171,6 +172,20 @@ def repair_read_start(start: datetime, timeframes: list[str]) -> datetime:
     return min((_floor(start, window_seconds(tf)) for tf in timeframes), default=start)
 
 
+@lru_cache(maxsize=4096)
+def _catchup_window_minutes(begin: datetime, width: int) -> frozenset[datetime]:
+    """Return the full minute grid of one higher-timeframe window, shared across symbols.
+
+    Args:
+        begin: UTC start of the window.
+        width: Window width in seconds.
+
+    Returns:
+        Frozen set of every minute boundary within the window.
+    """
+    return frozenset(begin + timedelta(minutes=i) for i in range(width // 60))
+
+
 def complete_repair_windows(
     rows: list[CandleRow], start: datetime, end: datetime, timeframes: list[str]
 ) -> list[CatchupRepairWindow]:
@@ -198,7 +213,7 @@ def complete_repair_windows(
         width = window_seconds(timeframe)
         begin = _floor(start, width)
         while begin + timedelta(seconds=width) <= end:
-            minutes = frozenset(begin + timedelta(minutes=i) for i in range(width // 60))
+            minutes = _catchup_window_minutes(begin, width)
             if minutes.issubset(valid):
                 result.append(CatchupRepairWindow(timeframe, begin, minutes))
             begin += timedelta(seconds=width)
