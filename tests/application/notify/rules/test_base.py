@@ -136,11 +136,12 @@ class TestLoadDefaultRegistry:
         for rule in load_default_registry()._rules:
             assert rule.alert_type in wire_types
 
-    def test_default_prefixes_cover_all_four_topic_families(self) -> None:
+    def test_default_prefixes_cover_every_topic_family(self) -> None:
         """The aggregated subscribe-prefix set matches the sidecar's expected subscriptions."""
         reg = load_default_registry()
 
         assert set(reg.all_subscribe_prefixes()) == {
+            "bus.strategy_close_refused",
             "orders.events.",
             "plans.decisions.",
             "system.heartbeats.",

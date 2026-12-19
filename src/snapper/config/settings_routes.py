@@ -44,7 +44,6 @@ from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Request
 from sqlalchemy import select
-from sqlalchemy import update
 
 from snapper.api.schemas.base import MessageResponse
 from snapper.api.schemas.health import SettingCategoriesResponse
@@ -474,6 +473,9 @@ async def remove_setting(
 ) -> MessageResponse:
     """Remove a setting by key (soft-delete via bitemporal close).
 
+    The running processes stop using the value: this one at once, the others when
+    they receive the ``system.settings`` message.
+
     Args:
         request: FastAPI request (provides REST tracker for provenance).
         key: The setting key to remove.
@@ -497,22 +499,14 @@ async def remove_setting(
     if key == LIVE_WALLET_LOSS_LIMIT_EUR:
         raise HTTPException(status_code=409, detail="The live wallet loss limit cannot be deleted")
     settings = get_settings()
-    repository = get_repository(settings.db_url)
-    async with repository.session() as session:
-        result = await session.execute(
-            select(Setting).where(Setting.key == key, *where_active_now(Setting))
-        )
-        setting = result.scalar_one_or_none()
-        if not setting:
-            raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
-        now = datetime.now(UTC)
-        await session.execute(update(Setting).where(Setting.id == setting.id).values(known_to=now))
-        await session.commit()
+    settings_service = await get_settings_service(settings.db_url, settings.zmq_broker_xsub)
+    if not await settings_service.delete_setting(key, updated_by=user.username):
+        raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
     tracker: SequenceTracker = request.app.state.rest_tracker
     return MessageResponse(
         payload=f"Setting '{key}' deleted successfully",
         session_id=tracker.session_id,
         sequence_id=tracker.next_sequence(_REST_STREAM),
         public_id=str(uuid7()),
-        timestamp=now,
+        timestamp=datetime.now(UTC),
     )

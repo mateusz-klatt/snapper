@@ -525,9 +525,10 @@ async def test_begin_candle_reconciliation_write_orders_table_before_advisory_lo
 
     Given: A PostgreSQL repository double and a READ COMMITTED async session mock.
     When: ``_begin_candle_reconciliation_write`` runs for a writer, for a
-        reconciler, and with an empty instrument iterable.
+        reconciler, and for each of them with an empty instrument iterable.
     Then: Both take ``ROW EXCLUSIVE`` on the table, the writer then takes shared and the
-        reconciler exclusive advisory locks, and empty instruments skip the advisory block.
+        reconciler exclusive advisory locks. Without instruments the writer skips the
+        advisory block, and the reconciler is refused before it takes any lock.
     """
     repo = _pg_async_repo()
     inst = "0195b6c4-8f2e-7a1d-9c3b-4e5f6a7b8c9d"
@@ -566,8 +567,17 @@ async def test_begin_candle_reconciliation_write_orders_table_before_advisory_lo
         sqlite_write_lock=False,
         path="probe",
         instruments=(),
+        exclusive=False,
     )
     assert len(empty_session.execute.call_args_list) == 3
+
+    empty_session.execute.reset_mock()
+    with pytest.raises(ValueError, match="requires at least one instrument"):
+        await repo._begin_candle_reconciliation_write(
+            empty_session, sqlite_write_lock=False, path="probe", instruments=()
+        )
+    sent = [str(call.args[0]) for call in empty_session.execute.call_args_list]
+    assert not any("LOCK TABLE" in statement for statement in sent)
 
 
 @pytest.mark.asyncio
@@ -616,7 +626,8 @@ def test_delete_exported_closed_candles_and_empty_sync_fence_on_postgresql(
     When: ``delete_exported_closed_candles`` runs with one key and with no keys, and
         ``_begin_sync_candle_fence`` runs with no instruments.
     Then: Non-empty deletion takes ``ROW EXCLUSIVE`` then unbudgeted shared advisory locks
-        before ``DELETE``; empty deletion and empty sync fence skip advisory locks.
+        before ``DELETE``; empty deletion takes no lock, and the empty sync fence is
+        refused before it takes one.
     """
     repo = _pg_sync_repo()
     non_empty_session = MagicMock(spec=SyncSession)
@@ -661,8 +672,10 @@ def test_delete_exported_closed_candles_and_empty_sync_fence_on_postgresql(
     fence_session.execute.return_value = MagicMock(
         scalar_one=MagicMock(return_value="read committed")
     )
-    repo._begin_sync_candle_fence(fence_session, ())
-    assert len(fence_session.execute.call_args_list) == 3
+    with pytest.raises(ValueError, match="requires at least one instrument"):
+        repo._begin_sync_candle_fence(fence_session, ())
+    sent = [str(call.args[0]) for call in fence_session.execute.call_args_list]
+    assert not any("LOCK TABLE" in statement for statement in sent)
 
 
 def test_every_candle_writer_in_src_is_inventoried_and_fenced() -> None:

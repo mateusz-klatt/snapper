@@ -1,6 +1,7 @@
 """Exercise submodule branch, tracking and gitlink repairs against local Git repositories."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -71,10 +72,52 @@ def _commit(root: Path, content: str) -> None:
     _git(root, "commit", "-m", content)
 
 
+def _copy_template(template: Path, target: Path) -> Path:
+    """Copy finished repositories and point their remotes at the copied origins.
+
+    Building them takes about 20 Git processes, a copy takes none. The committed
+    ``.gitmodules`` holds relative URLs, so only the local configurations name
+    the template. One that still did would let a test change the shared origin.
+
+    Args:
+        template: Directory with the finished repositories.
+        target: Directory of one test.
+
+    Returns:
+        The copied parent repository.
+    """
+    shutil.copytree(
+        template, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("empty", "*.sample")
+    )
+    rewritten = 0
+    for config in (target / "parent" / ".git").rglob("config"):
+        text = config.read_text(encoding="utf-8")
+        moved = text.replace(template.as_posix(), target.as_posix())
+        rewritten += moved != text
+        config.write_text(moved, encoding="utf-8")
+    assert rewritten > 1
+    return target / "parent"
+
+
+@pytest.fixture(scope="module")
+def parent_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build the parent with one submodule once per test process."""
+    template = tmp_path_factory.mktemp("parent-template")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _isolate_git(template, monkeypatch)
+        _build_parent(template)
+    return template
+
+
 @pytest.fixture
-def parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Pin a genuine submodule, then advance only its local bare origin."""
+def parent(parent_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Give each test its own copy of the parent, its submodule and the origin."""
     _isolate_git(tmp_path, monkeypatch)
+    return _copy_template(parent_template, tmp_path)
+
+
+def _build_parent(tmp_path: Path) -> None:
+    """Pin a genuine submodule, then advance only its local bare origin."""
     source = tmp_path / "source"
     root = tmp_path / "parent"
     origin = (tmp_path / "origin.git").as_uri()
@@ -83,13 +126,12 @@ def parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _commit(source, "initial")
     _git(source, "push", origin, "master")
     _git(tmp_path, "init", "--initial-branch=master", "parent")
-    _git(root, "submodule", "add", origin, "module")
+    _git(root, "submodule", "add", "../origin.git", "module")
     _git(root, "commit", "-m", "Record the initial gitlink")
     (source / "incoming").write_text("upstream", encoding="utf-8")
     _git(source, "add", "incoming")
     _commit(source, "reviewed")
     _git(source, "push", origin, "master")
-    return root
 
 
 def _assert_canonical(parent: Path) -> None:
@@ -542,9 +584,25 @@ def test_active_bisect_inside_linked_worktree_submodule_is_preserved(parent: Pat
     assert bisect_log.is_file()
 
 
-def _create_parent_with_polygon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Build a local parent repo declaring ``module`` and optional ``data/polygon``."""
+@pytest.fixture(scope="module")
+def polygon_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build the parent with the optional second submodule once per test process."""
+    template = tmp_path_factory.mktemp("polygon-template")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _isolate_git(template, monkeypatch)
+        _build_parent_with_polygon(template)
+    return template
+
+
+@pytest.fixture
+def polygon_parent(polygon_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Give each test its own copy of the parent with both submodules."""
     _isolate_git(tmp_path, monkeypatch)
+    return _copy_template(polygon_template, tmp_path)
+
+
+def _build_parent_with_polygon(tmp_path: Path) -> None:
+    """Build a local parent repo declaring ``module`` and optional ``data/polygon``."""
     root = tmp_path / "parent"
     _git(tmp_path, "init", "--initial-branch=master", "parent")
     for name, rel_path in (("module", "module"), ("polygon", "data/polygon")):
@@ -554,17 +612,17 @@ def _create_parent_with_polygon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         _git(tmp_path, "init", "--initial-branch=master", f"{name}-src")
         _commit(source, f"{name}-initial")
         _git(source, "push", origin, "master")
-        _git(root, "submodule", "add", origin, rel_path)
+        _git(root, "submodule", "add", f"../{name}.git", rel_path)
     _git(root, "commit", "-m", "Record module and optional polygon pins")
     for name in ("module", "polygon"):
         source = tmp_path / f"{name}-src"
         origin = (tmp_path / f"{name}.git").as_uri()
         _commit(source, f"{name}-reviewed")
         _git(source, "push", origin, "master")
-    return root
 
 
 def test_fresh_linked_worktree_skips_absent_polygon_and_syncs_present_modules(
+    polygon_parent: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -573,12 +631,11 @@ def test_fresh_linked_worktree_skips_absent_polygon_and_syncs_present_modules(
 
     Given: A parent repo with ``module`` and ``data/polygon`` and a fresh linked
         worktree that initializes only ``module`` (mirroring ``make worktree``).
-    When: ``main`` runs in default mode and with ``--align-mirrors``, and later
-        after initializing ``data/polygon``.
+    When: ``main`` runs in default mode and with ``--align-mirrors``.
     Then: The absent optional ``data/polygon`` is visibly skipped without error,
-        its parent pin stays intact, and once initialized it syncs normally.
+        its parent pin stays intact, and ``module`` is synced.
     """
-    primary = _create_parent_with_polygon(tmp_path, monkeypatch)
+    primary = polygon_parent
     linked = tmp_path / "wt-fresh"
     _git(primary, "worktree", "add", "-b", "wt/fresh", str(linked), "master")
     _git(linked, "submodule", "update", "--init", "module")
@@ -593,7 +650,20 @@ def test_fresh_linked_worktree_skips_absent_polygon_and_syncs_present_modules(
     assert _git(linked, "ls-files", "--stage", "module") == f"160000 {module_tip} 0\tmodule"
     assert sync.main(["--align-mirrors"]) == 0
 
-    _git(linked, "submodule", "update", "--init", "data/polygon")
+
+def test_initialised_optional_polygon_syncs_in_a_linked_worktree(
+    polygon_parent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sync the optional submodule as soon as a linked worktree has it.
+
+    Given: A linked worktree with both ``module`` and ``data/polygon`` initialised.
+    When: ``main`` runs in default mode.
+    Then: The parent pin of ``data/polygon`` moves to its origin's tip.
+    """
+    linked = tmp_path / "wt-fresh"
+    _git(polygon_parent, "worktree", "add", "-b", "wt/fresh", str(linked), "master")
+    _git(linked, "submodule", "update", "--init", "module", "data/polygon")
+    monkeypatch.setattr(sync, "_default_root", lambda: linked)
     assert sync.main([]) == 0
     polygon_tip = _git(tmp_path / "polygon.git", "rev-parse", "refs/heads/master")
     assert (
@@ -602,21 +672,19 @@ def test_fresh_linked_worktree_skips_absent_polygon_and_syncs_present_modules(
     )
 
 
-def test_missing_required_and_partially_initialised_checkouts_remain_actionable(
+def test_missing_required_submodule_fails_in_a_linked_worktree(
+    polygon_parent: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Keep missing required modules, unexcluded primary modules, and partial checkouts failing.
+    """Fail for a required submodule and skip only the optional one.
 
-    Given: A linked worktree missing required ``module``, a linked worktree with
-        partially initialised ``data/polygon`` (stray file or broken ``.git``),
-        and a primary checkout missing ``data/polygon``.
-    When: ``main`` runs without and with explicit ``--exclude data/polygon``.
-    Then: Missing required modules, partial checkouts, and unexcluded primary
-        absences fail with exit one, while explicit ``--exclude`` succeeds cleanly.
+    Given: A linked worktree without any initialised submodule.
+    When: ``main`` runs in default mode.
+    Then: It fails for ``module`` and reports ``data/polygon`` as skipped.
     """
-    primary = _create_parent_with_polygon(tmp_path, monkeypatch)
+    primary = polygon_parent
     missing_req = tmp_path / "wt-missing-req"
     _git(primary, "worktree", "add", "-b", "wt/missing-req", str(missing_req), "master")
     monkeypatch.setattr(sync, "_default_root", lambda: missing_req)
@@ -625,6 +693,20 @@ def test_missing_required_and_partially_initialised_checkouts_remain_actionable(
     assert "module: unresolved (submodule is not initialised)" in out_req
     assert "data/polygon: skipped (optional in linked worktree, not initialised)" in out_req
 
+
+def test_partially_initialised_checkout_remains_actionable(
+    polygon_parent: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Never take a damaged optional checkout for an absent one.
+
+    Given: A linked worktree whose ``data/polygon`` holds a stray file or a broken ``.git``.
+    When: ``main`` runs in default mode.
+    Then: It fails each time and names the partially initialised checkout.
+    """
+    primary = polygon_parent
     partial_wt = tmp_path / "wt-partial"
     _git(primary, "worktree", "add", "-b", "wt/partial", str(partial_wt), "master")
     _git(partial_wt, "submodule", "update", "--init", "module")
@@ -644,6 +726,17 @@ def test_missing_required_and_partially_initialised_checkouts_remain_actionable(
         capsys.readouterr().out
     )
 
+
+def test_primary_checkout_skips_polygon_only_when_excluded(
+    polygon_parent: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Require every submodule in the primary checkout unless it is excluded.
+
+    Given: A primary checkout without ``data/polygon``.
+    When: ``main`` runs without and with ``--exclude data/polygon``.
+    Then: The first run fails, and the second one succeeds and reports the exclusion.
+    """
+    primary = polygon_parent
     _git(primary, "submodule", "deinit", "-f", "data/polygon")
     monkeypatch.setattr(sync, "_default_root", lambda: primary)
     assert sync.main([]) == 1
