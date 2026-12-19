@@ -4522,16 +4522,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._repair_round_ordinary.append(group)
 
     def _build_prioritized_heap(
-        self, groups: list[_CandleRepairGroup], now_utc: datetime
+        self, timed_entries: list[tuple[datetime, _CandleRepairEntry]]
     ) -> list[_PrioritizedRepairHeapItem]:
-        """Pack pre-sorted voided groups into a min-heap preserving expiry and tie order."""
+        """Pack classified voided entries into a min-heap preserving expiry and tie order."""
         heap: list[_PrioritizedRepairHeapItem] = []
-        for group in groups:
-            expires_at = self._voided_candle_announcement_expiry(group[0][0], now_utc)
-            if expires_at is not None:
-                seq = self._repair_round_heap_seq
-                self._repair_round_heap_seq += 1
-                heap.append((expires_at, seq, group))
+        for expires_at, entry in timed_entries:
+            seq = self._repair_round_heap_seq
+            self._repair_round_heap_seq += 1
+            heap.append((expires_at, seq, [entry]))
         heapq.heapify(heap)
         return heap
 
@@ -4555,12 +4553,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         )
         self._repair_round_strategy_symbols = strategy_symbols
         self._repair_round_heap_seq = 0
-        strategy, recent, ordinary = self._prioritize_candle_repair_groups(
+        strategy_timed, recent_timed, ordinary = self._partition_candle_repair_groups(
             remaining, strategy_symbols
         )
-        now_utc = datetime.now(UTC)
-        self._repair_round_strategy = self._build_prioritized_heap(strategy, now_utc)
-        self._repair_round_recent = self._build_prioritized_heap(recent, now_utc)
+        self._repair_round_strategy = self._build_prioritized_heap(strategy_timed)
+        self._repair_round_recent = self._build_prioritized_heap(recent_timed)
         self._repair_round_ordinary = collections.deque(ordinary)
         self._repair_round_dirty = False
 
@@ -4763,20 +4760,21 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 remaining.append(untried)
         return remaining
 
-    def _prioritize_candle_repair_groups(
+    def _partition_candle_repair_groups(
         self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
-    ) -> tuple[list[_CandleRepairGroup], list[_CandleRepairGroup], list[_CandleRepairGroup]]:
-        """Order recent voided strategy windows, other recent windows, and remaining work.
-
-        Recent recoveries are independent so they can be ordered by expiry.
-        Other entries retain their original grouping and order.
+    ) -> tuple[
+        list[tuple[datetime, _CandleRepairEntry]],
+        list[tuple[datetime, _CandleRepairEntry]],
+        list[_CandleRepairGroup],
+    ]:
+        """Classify ready repairs into timed voided tiers and ordinary groups on one clock.
 
         Args:
             groups: Ready repairs in their original order.
             strategy_symbols: Native symbols read by running strategies.
 
         Returns:
-            The three priority tiers, with expiration ties resolved by original queue order.
+            Timed strategy entries, timed recent entries, and ordinary groups.
         """
         if not self._voided_candle_windows:
             return [], [], groups
@@ -4796,6 +4794,24 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     priority.append((expires_at, entry))
             if remaining:
                 ordinary.append(remaining)
+        return strategy, recent, ordinary
+
+    def _prioritize_candle_repair_groups(
+        self, groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
+    ) -> tuple[list[_CandleRepairGroup], list[_CandleRepairGroup], list[_CandleRepairGroup]]:
+        """Order recent voided strategy windows, other recent windows, and remaining work.
+
+        Recent recoveries are independent so they can be ordered by expiry.
+        Other entries retain their original grouping and order.
+
+        Args:
+            groups: Ready repairs in their original order.
+            strategy_symbols: Native symbols read by running strategies.
+
+        Returns:
+            The three priority tiers, with expiration ties resolved by original queue order.
+        """
+        strategy, recent, ordinary = self._partition_candle_repair_groups(groups, strategy_symbols)
         return (
             [[entry] for _, entry in sorted(strategy, key=itemgetter(0))],
             [[entry] for _, entry in sorted(recent, key=itemgetter(0))],
