@@ -40,6 +40,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -317,14 +318,24 @@ def _build_service(repo: SQLAlchemyRepository) -> PlanExecutorService:
 
 
 class _ExitClock(datetime):
-    """Advance the dispatch and wallet clocks without moving market-data marks."""
+    """Advance the dispatch and wallet clocks without moving market-data marks.
+
+    ``held_at`` detaches the clock from real time, so a slow runner cannot let a
+    short backoff expire between two passes. Each reading still moves it by one
+    microsecond, which keeps successive row versions ordered.
+    """
 
     elapsed: ClassVar[timedelta] = timedelta()
+    held_at: ClassVar[datetime | None] = None
 
     @classmethod
     def now(cls, tz: tzinfo | None = None) -> Self:
         """Return the simulated wall time."""
-        return cls.fromisoformat((datetime.now(tz) + cls.elapsed).isoformat())
+        wall_time = datetime.now(tz)
+        if cls.held_at is not None:
+            cls.held_at += timedelta(microseconds=1)
+            wall_time = cls.held_at.astimezone(tz)
+        return cls.fromisoformat((wall_time + cls.elapsed).isoformat())
 
 
 @dataclass
@@ -574,9 +585,11 @@ async def test_fired_protective_exit_retries_after_restart_and_ttl(
                 [fired_exit.frame.client_order_id]
             )
             assert [event["event_type"] for event in events] == ["order_interlock_blocked"]
-            await fired_exit.recover_at_market_price()
-            first_backoff = fired_exit.service._halt_retry_state[fired_exit.plan_id]
-            await fired_exit.recover_at_market_price()
+            with monkeypatch.context() as held_clock:
+                held_clock.setattr(_ExitClock, "held_at", datetime.now(UTC))
+                await fired_exit.recover_at_market_price()
+                first_backoff = fired_exit.service._halt_retry_state[fired_exit.plan_id]
+                await fired_exit.recover_at_market_price()
             assert fired_exit.service._halt_retry_state[fired_exit.plan_id] is first_backoff
             assert first_backoff.attempts == 1
             assert len(await fired_exit.children()) == 1
@@ -813,6 +826,70 @@ async def test_protective_replacement_rejection_refreshes_pending_cancel(
     stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert stored is not None and stored["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED
     assert fired_exit.service.plans[fired_exit.plan_id] == stored
+
+
+async def _record_short(repo: SQLAlchemyRepository, quantity: str) -> None:
+    """Record a fresh private wallet snapshot holding one short margin position."""
+    now = datetime.now(UTC)
+    evidence = WalletEvidence({}, {HALT_MARKET: WalletMarginSize(short=Decimal(quantity))})
+    async with repo.session() as session:
+        store = await LiveWalletStore.open(session, HALT_WALLET)
+        store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+async def test_first_protective_close_waits_for_the_open_entry_guard(
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str
+) -> None:
+    """Keep the stop armed while the entry order is unresolved and then close once.
+
+    Given: An unresolved entry order and a wallet snapshot that covers only part of it.
+    When: The stop fires, and fires again after a fresh snapshot covers the position.
+    Then: The first close is refused with the plan still armed, and one exit follows.
+    """
+    repo = plan_halt_repo
+    await set_live_mode(repo, "enabled")
+    await seed_cap_reduction_exemption(repo, "true")
+    async with repo.session() as session:
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=HALT_WALLET,
+                exchange="kraken",
+                client_order_id=str(uuid7()),
+                instrument=HALT_MARKET,
+                side="sell",
+                quantity=1.0,
+                opened_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+    await _record_short(repo, "0.4")
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+
+    await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    refused = await repo.get_execution_plan(plan_id, as_of=None)
+    assert refused is not None
+    assert (refused["status"], refused["last_error"]) == (ExecutionPlanStatusEnum.ARMED, None)
+    assert await _plan_commands(repo, plan_id) == []
+    state = service._halt_retry_state[plan_id]
+    assert (state.attempts, state.last_code) == (1, REFUSAL_CODE)
+
+    await _record_short(repo, "1")
+    state.next_attempt_at = datetime.now(UTC)
+    for _ in range(2):
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    [exit_order] = await _plan_commands(repo, plan_id)
+    assert (exit_order.side, exit_order.quantity, exit_order.reduce_only) == ("buy", 1.0, True)
+    closing = await repo.get_execution_plan(plan_id, as_of=None)
+    assert closing is not None and closing["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert plan_id not in service._halt_retry_state
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
@@ -1702,3 +1779,34 @@ async def test_protective_plan_halt_retry_edge_branches(
         ],
     )
     assert await _plan_commands(plan_halt_repo, active_id) == []
+
+
+async def test_protective_plan_survives_an_unreadable_cap_exemption(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep a fired plan armed when a cap cannot read its reduction proof in time.
+
+    Given: No halt, a held margin long and an armed bracket plan.
+    When: The cap check refuses the close as not proven yet, then works again.
+    Then: The plan stays armed after the refusal and sends exactly one close later.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    gate = AsyncMock(side_effect=[LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN), None])
+    with (
+        patch("snapper.application.plans.service.datetime") as mock_dt,
+        patch("snapper.application.trade.caps_enforcer.require_live_notional_or_reduction", gate),
+    ):
+        mock_dt.now.return_value = t0
+        await service._handle_tick(topic, _tick(94.0, t0))
+        assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+        assert await _plan_commands(plan_halt_repo, plan_id) == []
+        t_retry = t0 + timedelta(seconds=3)
+        mock_dt.now.return_value = t_retry
+        await service._handle_tick(topic, _tick(93.0, t_retry))
+    assert gate.await_count == 2
+    [command] = await _plan_commands(plan_halt_repo, plan_id)
+    assert (command.side, command.reduce_only) == ("sell", True)

@@ -5,6 +5,7 @@ two registered confidential clients). Only authentication of the consent
 owner, the repository dependency and the bootstrap settings are overridden.
 """
 
+import asyncio
 import base64
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -81,9 +82,10 @@ class _Flags:
         """Start with the integration enabled, as the real default is."""
         self.values: dict[str, bool] = {}
 
-    def get_setting(self, key: str, default: bool) -> bool:
-        """Return one live flag."""
-        return self.values.get(key, default)
+    async def ai_integration_enabled(self) -> bool:
+        """Return the live flag; a missing value means on."""
+        await asyncio.sleep(0)
+        return self.values.get("ai_integration_enabled", True)
 
 
 @dataclass
@@ -997,15 +999,17 @@ def test_oauth_settings_default_to_the_cached_bootstrap(monkeypatch: pytest.Monk
     assert oauth_settings() is expected
 
 
-def test_live_integration_defaults_to_enabled_without_a_settings_service(case: HttpCase) -> None:
-    """Before the settings service starts, the integration flag defaults to on.
+def test_authorize_is_unavailable_without_a_settings_service(case: HttpCase) -> None:
+    """Before the settings service starts, the integration counts as off.
 
     Given an app whose settings service has not been initialised.
     When a valid authorize request arrives.
-    Then it proceeds to the consent page rather than reporting unavailability.
+    Then the client is sent back with ``temporarily_unavailable``.
     """
     case.app.state.settings_service = None
-    assert _pending(case)
+    response = case.client.get("/api/mcp/authorize", params=_authorize_params())
+    assert response.status_code == 302
+    assert "error=temporarily_unavailable" in response.headers["location"]
 
 
 @pytest.mark.parametrize(

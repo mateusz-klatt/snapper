@@ -22,8 +22,10 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.types import OrderEventEnum
@@ -55,6 +57,7 @@ from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
@@ -81,6 +84,17 @@ class _HaltExecutor(ExchangeExecutorService[ExchangeClientBase]):
     def _get_exchange_name(self) -> OrderExchange:
         """Return the live venue under test."""
         return "kraken"
+
+
+@pytest.fixture(autouse=True)
+def relax_final_check_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a slow test host from turning a correct final check into a refusal.
+
+    Production keeps its two-second bound on the reads before a venue call.
+    """
+    monkeypatch.setattr(
+        base_module, "_LIVE_TRADING_MODE_READ_TIMEOUT_S", HALT_READ_TEST_BOUND_SECONDS
+    )
 
 
 @pytest.fixture
@@ -1301,6 +1315,59 @@ async def test_final_cap_check_passes_only_a_proven_reduction(
             return
         with pytest.raises(LiveSubmitRefusalError, match="live_order_notional_cap_exceeded"):
             await service._require_final_live_notional(order, "kraken")
+
+
+@pytest.mark.parametrize(
+    ("side", "failure", "code"),
+    [
+        ("sell", TimeoutError(), LIVE_CAP_REDUCTION_UNPROVEN),
+        ("buy", TimeoutError(), LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+        ("sell", RuntimeError("broken"), LIVE_ORDER_NOTIONAL_CAP_EXCEEDED),
+    ],
+)
+async def test_final_cap_check_out_of_time_is_final_only_for_new_exposure(
+    halt_repo: SQLAlchemyRepository, venue: MagicMock, side: str, failure: Exception, code: str
+) -> None:
+    """Separate a slow final check from a refusal.
+
+    Given: A queued order and a final cap check that times out or breaks.
+    When: The executor runs the check right before the wallet claim.
+    Then: Only a timed out sell gets the retryable code.
+    """
+    service = _HaltExecutor(halt_repo, venue)
+    order = await _queued(halt_repo, halt_order("order", side=side))
+    with (
+        patch.object(service, "_require_current_submit_caps", AsyncMock()),
+        patch.object(
+            base_module, "require_live_notional_or_reduction", AsyncMock(side_effect=failure)
+        ),
+        pytest.raises(LiveSubmitRefusalError, match=code),
+    ):
+        await service._require_final_live_notional(order, "kraken")
+
+
+async def test_unproven_cap_exemption_only_delays_a_reduction(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hold a closing sell until the cap can read its proof.
+
+    Given: A cash long and a final cap check that is unproven once.
+    When: The executor processes a closing sell.
+    Then: The sell is held without a rejection and sent on the next check.
+    """
+    await seed_position(halt_repo, 1)
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    check = AsyncMock(side_effect=[LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN), None])
+    monkeypatch.setattr(executor, "_require_final_live_notional", check)
+    await executor._process_order(order)
+    venue.create_order.assert_not_awaited()
+    assert "order" in executor.pending_orders
+    await _drain(executor)
+    venue.create_order.assert_awaited_once()
+    assert check.await_count == 2
 
 
 @pytest.mark.parametrize("recovers", [True, False], ids=["restored", "exhausted"])

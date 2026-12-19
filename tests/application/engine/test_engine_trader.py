@@ -2030,11 +2030,11 @@ async def test_listen_signals_handles_symbol_aliases_invalidation(
 async def test_listen_signals_handles_settings_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify settings update message triggers cache update.
+    """Verify a settings message makes the trader read that setting again.
 
     Given a TraderCoordinator with a subscriber containing settings update message,
     When _listen_signals processes the message,
-    Then SettingsService cache is updated with new value.
+    Then the named setting is read again and the value in the message is not used.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -2058,25 +2058,11 @@ async def test_listen_signals_handles_settings_update(
         )
     )
     coord.signal_subscriber = cast(Any, subscriber)
-    cache_updates: list[dict[str, Any]] = []
-
-    class MockSettingsService:
-        _cache: dict[str, Any] = {}
-
-        @staticmethod
-        def get_instance() -> MockSettingsService:
-            return MockSettingsService()
-
-        def _parse_value(self, value: str) -> Any:
-            cache_updates.append({"value": value})
-            return value
-
-    monkeypatch.setattr(trader_module, "SettingsService", MockSettingsService)
-    coord_any = cast(Any, coord)
+    service = AsyncMock()
+    monkeypatch.setattr(trader_module.SettingsService, "get_instance", lambda: service)
     with pytest.raises(asyncio.CancelledError):
-        await coord_any._listen_signals()
-    assert len(cache_updates) == 1
-    assert cache_updates[0]["value"] == "bar"
+        await cast(Any, coord)._listen_signals()
+    service.refresh_key.assert_awaited_once_with("foo")
 
 
 @pytest.mark.asyncio
@@ -2127,8 +2113,10 @@ async def test_handle_settings_update_handles_invalid_payload(
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
-    coord._handle_settings_update(b"not-json")
-    coord._handle_settings_update(json.dumps({"type": "other_event", "key": "foo"}).encode("utf-8"))
+    await coord._handle_settings_update(b"not-json")
+    await coord._handle_settings_update(
+        json.dumps({"type": "other_event", "key": "foo"}).encode("utf-8")
+    )
 
 
 @pytest.mark.asyncio
@@ -2139,7 +2127,8 @@ async def test_handle_settings_update_skips_when_no_instance(
 
     Given a TraderCoordinator with SettingsService returning None,
     When _handle_settings_update is called with valid payload,
-    Then no errors are raised and update is skipped.
+    Then no errors are raised and update is skipped,
+    and once an instance exists the named setting is read again.
     """
     _configure_settings(monkeypatch)
     coord = TraderCoordinator()
@@ -2159,7 +2148,13 @@ async def test_handle_settings_update_skips_when_no_instance(
             "category": "test",
         }
     )
-    coord._handle_settings_update(payload.encode("utf-8"))
+    await coord._handle_settings_update(payload.encode("utf-8"))
+    service = AsyncMock()
+    monkeypatch.setattr(
+        "snapper.application.engine.trader.SettingsService.get_instance", lambda: service
+    )
+    await coord._handle_settings_update(payload.encode("utf-8"))
+    service.refresh_key.assert_awaited_once_with("test_key")
 
 
 @pytest.mark.asyncio
@@ -3287,7 +3282,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None, spot_financing=None)
 
     async def test_partial_fill_does_not_retire_rearm_cid(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3301,7 +3296,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123", status="partial")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None, spot_financing=None)
         assert "order-123" not in coord._rearm_retired_cids
 
     async def test_fill_matched_by_instrument_exchange_fallback(
@@ -3316,7 +3311,7 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch, client_order_id="new-order-456")
         fill = _make_fill(client_order_id="old-order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None)
+        engine.apply_fill.assert_called_once_with(fill, contract_size=None, spot_financing=None)
 
     async def test_fill_no_matching_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify fill for unknown instrument is logged and dropped.

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import math
+import time
 from collections import deque
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -40,7 +41,11 @@ def _now() -> datetime:
 
 @dataclass(frozen=True)
 class CatchupPolicy:
-    """Finite history, symbol, wall-time and scheduling budgets for one worker."""
+    """Finite history, symbol, wall-time and scheduling budgets for one worker.
+
+    The priority symbols are the pairs that value wallets and convert currencies.
+    A minute of P&L stays incomplete while one of them has no recent candle.
+    """
 
     history_minutes: int = 120
     priority_history_minutes: int = 719
@@ -49,7 +54,20 @@ class CatchupPolicy:
     pass_seconds: float = 20.0
     interval_seconds: float = 60.0
     minimum_spacing_seconds: float = 5.0
-    priority_symbols: tuple[str, ...] = ("XRP-EUR", "EUR-USD", "BTC-EUR", "BTC-USD", "ETH-USD")
+    priority_symbols: tuple[str, ...] = (
+        "XRP-EUR",
+        "EUR-USD",
+        "BTC-EUR",
+        "BTC-USD",
+        "ETH-USD",
+        "ETH-EUR",
+        "USDC-EUR",
+        "USDC-USD",
+        "USDT-EUR",
+        "USDT-USD",
+        "XRP-USD",
+        "SOL-USD",
+    )
     sweep_spacing_seconds: float = 3.0
 
     def __post_init__(self) -> None:
@@ -239,6 +257,7 @@ class KrakenCandleCatchup:
         self._sweep_requested = True
         self._strategy_replay_minute: datetime | None = None
         self._strategy_refresh: asyncio.Task[None] | None = None
+        self._phase: tuple[str, float] = ("idle", time.monotonic())
 
     @staticmethod
     def _rotate(symbols: list[str], cursor: int, count: int) -> list[str]:
@@ -478,13 +497,29 @@ class KrakenCandleCatchup:
             logger.info("Kraken candle catchup deferred: symbol={} reason={}", symbol, error)
             return True
         except Exception as error:
+            phase, phase_s = self._phase
             logger.warning(
-                "Kraken candle catchup symbol unresolved: symbol={} error={}",
+                "Kraken candle catchup symbol unresolved: symbol={} error={} phase={} phase_s={:.3f}",
                 symbol,
                 _failure_label(error),
+                phase,
+                time.monotonic() - phase_s,
             )
             return isinstance(error, TimeoutError)
         return False
+
+    def _enter_phase(self, phase: str) -> None:
+        """Note the step a symbol's reconciliation is in, so a timeout can name it.
+
+        A timeout covers fetching history through the egress pool and
+        writing under the candle fence alike; the phase tells them apart:
+        ``resolve``, ``fetch`` (REST history), ``read`` (missing and
+        false-zero lookups) or ``commit`` (writes under the fence).
+
+        Args:
+            phase: Name of the step being entered.
+        """
+        self._phase = (phase, time.monotonic())
 
     async def _reconcile_symbol(self, symbol: str, start: datetime, end: datetime) -> None:
         """Reconcile native minutes and schedule repairs only when a change commits.
@@ -508,14 +543,17 @@ class KrakenCandleCatchup:
             ValueError: When the persisted instrument has no canonical identity.
             Exception: Propagates acquisition, commit or repair-read failures.
         """
+        self._enter_phase("resolve")
         instrument = await self._callbacks.resolve(symbol)
         if instrument is None:
             raise ValueError("Kraken catchup instrument identity is unresolved")
+        self._enter_phase("fetch")
         candles = await self._client.get_closed_1m_candles(symbol, start, end)
         if symbol not in self._callbacks.symbols():
             raise ValueError("Kraken catchup symbol left the permitted persistence roster")
         author = self._callbacks.clock()
         rows = [self._row(candle, instrument, author) for candle in candles]
+        self._enter_phase("read")
         missing = await self._repository.filter_missing_candles(rows)
         zeros = await self._repository.correct_false_zero_candles(rows, dry_run=True)
         inserts = {row["open_at"] for row in missing}
@@ -535,6 +573,7 @@ class KrakenCandleCatchup:
             reverse=True,
         )
         chunks = _chunks(work, inserts, corrections, correct_first=hour is not None)
+        self._enter_phase("commit")
         await self._commit_chunks(symbol, start, end, chunks)
 
     async def _commit_chunks(

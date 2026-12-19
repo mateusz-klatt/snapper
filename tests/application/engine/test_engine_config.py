@@ -257,15 +257,15 @@ class TestEngineApplyFillShortSelling:
         assert engine.portfolio.cash == pytest.approx(10_000.0 - 100.0)
 
     def test_sell_from_flat_opens_short(self) -> None:
-        """Verify SELL from flat opens a short position.
+        """Verify leveraged SELL from flat opens a short position.
 
         Given: Engine with position_qty=0,
-        When: SELL fill applied,
+        When: leveraged SELL fill applied,
         Then: position_qty goes negative, entry_price set.
         """
         engine = self._make_engine()
         fill = self._make_fill("sell", 0.5, 100.0)
-        engine.apply_fill(fill)
+        engine.apply_fill(fill, leverage=2)
         assert engine.position_qty == pytest.approx(-0.5)
         assert engine.entry_price == pytest.approx(100.0)
 
@@ -285,17 +285,17 @@ class TestEngineApplyFillShortSelling:
         assert engine.entry_price is None
 
     def test_sell_adds_to_short_vwaps_entry(self) -> None:
-        """Verify additional SELL increases short magnitude with VWAP entry_price.
+        """Verify additional leveraged SELL increases short magnitude with VWAP entry_price.
 
         Given: Engine with position_qty=-0.5 at entry_price=100,
-        When: SELL fill of 0.3 at 110,
+        When: leveraged SELL fill of 0.3 at 110,
         Then: position_qty=-0.8, entry_price = (0.5*100 + 0.3*110)/0.8 = 103.75.
         """
         engine = self._make_engine()
         engine.position_qty = -0.5
         engine.entry_price = 100.0
         fill = self._make_fill("sell", 0.3, 110.0, trade_id="t3")
-        engine.apply_fill(fill)
+        engine.apply_fill(fill, leverage=2)
         assert engine.position_qty == pytest.approx(-0.8)
         assert engine.entry_price == pytest.approx(103.75)
 
@@ -315,17 +315,17 @@ class TestEngineApplyFillShortSelling:
         assert engine.entry_price == pytest.approx(90.0)
 
     def test_sell_flips_long_to_short(self) -> None:
-        """Verify oversized SELL flips from long to short.
+        """Verify oversized leveraged SELL flips from long to short.
 
         Given: Engine with position_qty=+0.5,
-        When: SELL fill of 0.8,
+        When: leveraged SELL fill of 0.8,
         Then: position_qty=-0.3, entry_price reset to fill price.
         """
         engine = self._make_engine()
         engine.position_qty = 0.5
         engine.entry_price = 100.0
         fill = self._make_fill("sell", 0.8, 110.0, trade_id="t5")
-        engine.apply_fill(fill)
+        engine.apply_fill(fill, leverage=2)
         assert engine.position_qty == pytest.approx(-0.3)
         assert engine.entry_price == pytest.approx(110.0)
 

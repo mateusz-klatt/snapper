@@ -126,7 +126,7 @@ async def require_live_halt_admission(repository: Repository, order: LiveHaltOrd
         async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
             async with repository.session() as session:
                 state = await read_live_halt(session)
-                verdict = await _order_verdict(session, order) if state.latched else None
+                verdict = await order_verdict(session, order) if state.latched else None
     except Exception as exc:
         logger.error("Live halt latch unreadable, refusing live order: {}", type(exc).__name__)
         raise LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE) from exc
@@ -159,7 +159,7 @@ async def require_fenced_live_halt_admission(
     require_fenced_venue(order.exchange)
     try:
         state = await read_fenced_live_halt(session)
-        verdict = await _order_verdict(session, order) if state.latched else None
+        verdict = await order_verdict(session, order) if state.latched else None
     except Exception as exc:
         raise LiveSubmitRefusalError(LIVE_HALT_STATE_UNAVAILABLE) from exc
     _require_reduction(order, verdict)
@@ -213,13 +213,20 @@ async def proves_reduction(session: AsyncSession, order: LiveHaltOrder) -> bool:
     Returns:
         True only for a proven reduction. Missing evidence is False.
     """
-    return await _order_verdict(session, order) == "reduces"
+    return await order_verdict(session, order) == "reduces"
 
 
-async def _order_verdict(session: AsyncSession, order: LiveHaltOrder) -> ReductionVerdict:
+async def order_verdict(session: AsyncSession, order: LiveHaltOrder) -> ReductionVerdict:
     """Judge an order from durable positions, fills and sibling orders.
 
     Missing, ambiguous or unreadable evidence is ``unproven``, never a pass.
+
+    Args:
+        session: Session that reads the evidence.
+        order: Executable order terms.
+
+    Returns:
+        The verdict of :func:`snapper.core.live_halt_risk.reduction_verdict`.
     """
     quantity = _positive_decimal(order.quantity)
     wallet, side = order.wallet_public_id, order.side

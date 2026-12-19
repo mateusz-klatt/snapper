@@ -17,6 +17,7 @@ from datetime import UTC
 from datetime import datetime
 from fnmatch import fnmatch
 from typing import Any
+from typing import Final
 from uuid import uuid7
 
 import zmq
@@ -24,6 +25,8 @@ import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
+from snapper.application.services.ai_integration_flag import AiIntegrationFlag
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import audit_live_halt
@@ -52,6 +55,7 @@ from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
+from snapper.data.repository import close_open_setting
 from snapper.data.repository import get_repository
 from snapper.data.repository import upsert_scd2
 from snapper.data.repository import where_active_now
@@ -65,6 +69,9 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
 from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.topics.builders import system_topic
+
+REFRESH_TIMEOUT_SECONDS: Final[float] = 2.0
+"""Longest wait for one setting in a loop that also takes orders and signals."""
 
 CREDENTIAL_KEY_PATTERNS: tuple[str, ...] = (
     "*_api_key",
@@ -190,10 +197,12 @@ class SettingsService:
         self.db_url = db_url
         self.zmq_broker_xsub = zmq_broker_xsub
         self._cache: dict[str, JsonValue] = {}
+        self._refresh_lock = asyncio.Lock()
         self._loaded = False
         self._zmq_context: zmq.asyncio.Context | None = None
         self._tracker: SequenceTracker = SequenceTracker()
         self._msg_publisher: MessagePublisher | None = None
+        self._ai_integration_flag = AiIntegrationFlag(self._read_active_row)
         self._initialized = True
 
     async def initialize(self) -> None:
@@ -350,6 +359,42 @@ class SettingsService:
         value, is_encrypted = row
         return self._parse_value(decrypt_if_encrypted(value, is_encrypted))
 
+    async def refresh_key(self, key: str) -> None:
+        """Replace one cached setting with its committed database row.
+
+        Consumers of ``system.settings`` call this instead of caching the value
+        in the message, so a late or repeated message can't restore an old
+        value, a deleted key disappears, and an encrypted one is decrypted.
+
+        The old value stays cached until the read has succeeded. Dropping it
+        first would make a database failure look like a deleted setting and
+        silently select the reader's default.
+
+        Args:
+            key: Setting key named by the message.
+
+        Raises:
+            TimeoutError: The read took longer than :data:`REFRESH_TIMEOUT_SECONDS`.
+        """
+        async with asyncio.timeout(REFRESH_TIMEOUT_SECONDS), self._refresh_lock:
+            row = await self._read_active_row(key)
+            if row is None:
+                self._cache.pop(key, None)
+            else:
+                self._cache[key] = self._parse_value(decrypt_if_encrypted(*row))
+
+    async def _read_active_row(self, key: str) -> tuple[str, bool] | None:
+        """Read the stored text and encryption flag of one active setting row."""
+        return await get_repository(self.db_url).get_active_setting_value(key)
+
+    async def ai_integration_enabled(self) -> bool:
+        """Return whether AI surfaces may serve; see :class:`AiIntegrationFlag`.
+
+        Returns:
+            ``True`` while the gate is open.
+        """
+        return await self._ai_integration_flag.enabled()
+
     async def _close_and_insert_setting(
         self,
         key: str,
@@ -459,11 +504,46 @@ class SettingsService:
             now=now,
         )
         self._cache[key] = value
+        if key == AI_INTEGRATION_FLAG_KEY:
+            self._ai_integration_flag.invalidate()
         await self._broadcast_change(key, encrypted_value, category, updated_by, now=now)
         logger.info(
             f"Setting {key} updated to: {encrypted_value}"
             + (" (encrypted)" if is_encrypted else "")
         )
+
+    async def delete_setting(self, key: str, updated_by: str | None = None) -> bool:
+        """Close the open version of a setting and make every process forget it.
+
+        The cache and the other processes change only after the commit, so a
+        failed delete leaves the stored and the cached value in agreement. The
+        key is read again after the commit, because another request may have
+        stored a new value by then. If that read fails, the deleted value goes.
+
+        Args:
+            key: Setting key to delete.
+            updated_by: User who deleted it.
+
+        Returns:
+            ``False`` when the key has no open version.
+        """
+        now = datetime.now(UTC)
+        async with get_repository(self.db_url).session() as session:
+            await begin_scd2_write(session)
+            category = await close_open_setting(session, key, now)
+            await session.commit()
+        if category is None:
+            return False
+        try:
+            await self.refresh_key(key)
+        except Exception as exc:
+            logger.error(f"Reading deleted setting {key} again failed: {type(exc).__name__}")
+            self._cache.pop(key, None)
+        if key == AI_INTEGRATION_FLAG_KEY:
+            self._ai_integration_flag.invalidate()
+        await self._broadcast_change(key, None, category, updated_by, now=now)
+        logger.info(f"Setting {key} deleted")
+        return True
 
     async def set_live_cap_reduction_exemption(self, value: str, principal: AuthPrincipal) -> None:
         """Change the live cap opt-in and audit it atomically under the admin grant.
@@ -591,7 +671,7 @@ class SettingsService:
     async def _broadcast_change(
         self,
         key: str,
-        value: str,
+        value: str | None,
         category: str,
         updated_by: str | None = None,
         *,
@@ -599,9 +679,13 @@ class SettingsService:
     ) -> None:
         """Broadcast setting change via ZMQ.
 
+        A credential-shaped key is never broadcast with a value. Its deletion
+        carries none, and the other processes must stop using the credential.
+
         Args:
             key: Changed setting key.
-            value: New value (encrypted if applicable).
+            value: New value (encrypted if applicable), or ``None`` for a
+                deletion, which goes out as empty text.
             category: Setting category.
             updated_by: Optional user identifier.
             now: Shared timestamp for the entire operation.
@@ -609,7 +693,7 @@ class SettingsService:
         if not self._msg_publisher:
             logger.warning("ZMQ publisher not available, skipping broadcast")
             return
-        if _looks_like_credential_key(key):
+        if value is not None and _looks_like_credential_key(key):
             logger.warning(
                 f"Refusing to broadcast credential-shaped setting key '{key}' on system.settings"
             )
@@ -621,7 +705,7 @@ class SettingsService:
             session_id=self._msg_publisher.tracker.session_id,
             sequence_id=self._msg_publisher.tracker.next_sequence(topic),
             key=key,
-            value=value,
+            value=value or "",
             category=category,
             updated_by=updated_by,
         )

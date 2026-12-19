@@ -1058,10 +1058,24 @@ fall through to persisted rows because the cache does not serve them.
 
 Fetch orders with optional filtering. Requires `read:orders` permission.
 
+During the rolling upgrade, use `GET /api/orders?order_terms=1` and connect
+to `/api/ws?order_terms=1` to receive `post_only` and `inert_flags`. Without
+this opt-in, history and WebSocket order status frames keep their previous
+fields so that existing strict clients continue to read orders. The option
+does not affect executions, other event types or order submission.
+
+The order fields `leverage`, `post_only` and `reduce_only` record requests.
+For paper orders, `inert_flags` lists the requested terms that the simulator
+ignored. Order status events carry the same fields. A paper order with
+`leverage: 2` and `inert_flags: ["leverage"]` used cash execution. It does
+not demonstrate margin exposure or liquidation behaviour. Older order rows
+may lack a recorded maker-only request. A default `post_only: false` on
+such a row cannot establish what the caller originally requested.
+
 **Request:**
 
 ```http
-GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0
+GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0&order_terms=1
 ```
 
 **Parameters:**
@@ -1070,6 +1084,7 @@ GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0
 | --------- | ---- | -------- | ----------- |
 | `symbol` | string | no | Filter by instrument symbol |
 | `exchange` | string | no | Filter by exchange (`paper`, `kraken`, `kraken_futures`, `walutomat`) |
+| `order_terms` | string | no | Set to `1` for the additional order terms |
 | `limit` | int | no | Number of orders, 1-1000 (default 100) |
 | `offset` | int | no | Number of orders to skip (default 0) |
 | `as_of` | datetime | no | Point-in-time query, UTC (default: current time) |
@@ -1187,6 +1202,12 @@ X-CSRF-Token: <csrf_token>
 | `ai_review_public_id` | string | no | Approved `ai_reviews` row cited for AI-mediated manual orders |
 
 **Response (200):** `ExecutionPlanResponse` envelope with plan details.
+
+When the wallet routes the order to paper trading, `payload.params.inert_flags`
+lists the ignored requests in the order `leverage`, `post_only`, `reduce_only`.
+The array is empty when none were requested. The plan preserves the requested
+values. Always check the resolved venue, even when the quotes come from a live
+exchange. Paper fills simulate neither maker-only nor reduce-only enforcement.
 
 **Errors:** 400 (unsupported execution product or terms), 403 (disabled/forbidden),
 409 (idempotency conflict), 422 (validation or catalog capability denial),
@@ -1770,9 +1791,18 @@ cumulatives include that conversion. A minute whose own close is non-positive,
 non-finite or conflicting stays `incomplete`, and no candle is ever written to
 represent a carried value. On these reads, a point whose unrealized buckets can
 only reconcile by moving one bucket by one unit in the last place publishes instead
-of being withheld. Responses report `calc_version` `5A.18`. Setting
+of being withheld. Responses report `calc_version` `5A.21`. Setting
 `PNL_CARRY_VALUATION_ENABLED=false` returns both routes to exact-minute valuation
 without a new image.
+
+**Fees and accruals in the instrument's base asset.** A fee or accrual charged in
+the base asset, such as a `BTC` fee on `BTC-EUR`, converts directly when the series
+has FX evidence for that pair. Without any such evidence it converts in two steps:
+first to the instrument's quote currency with the instrument's own finalized
+one-minute close, then to the valuation currency with the series' FX rate. Direct
+evidence always wins, even when it is missing or conflicting at that minute. If
+either step has no proven rate, the point stays `incomplete` with
+`fx_conversion_unproven`. Any other currency still needs a direct rate.
 
 **Flow publication.** After both historical total/absorber passes fail, the
 engine may recover a faithfully rounded realized, fee or accrual split by
@@ -1787,7 +1817,7 @@ only the last immutable exact-unit/key-order signature per family. A resource
 abort retains the historical incompleteness reason and is not cached as a
 mathematical impossibility.
 
-On public timeline reads (`5A.18`), when both historical passes and bounded
+On public timeline reads (since `5A.18`), when both historical passes and bounded
 faithful recovery complete without finding a common faithful total, the engine
 applies a bounded adjusted-total fallback `(a″)` rather than withholding the
 point. The coarser dimension fixes faithful bucket choices (up to `2^8 = 256`
@@ -2940,6 +2970,8 @@ Public feature-flag projection used by the frontend before auth-gated
 navigation renders. No authentication required. Currently exposes
 `ai_integration_enabled`; disabled AI integration also makes `/api/mcp`
 and `/api/ai-delegates/*` return the shared `feature_disabled` envelope.
+The value is `false` when the setting cannot be read, because those routes
+refuse requests then too.
 
 ### GET /api/settings/categories
 
@@ -3088,6 +3120,12 @@ X-CSRF-Token: <csrf_token>
 ### POST /api/settings/{key}/remove
 
 Soft-delete a setting by key (sets `known_to` to current time).
+
+The API process forgets the value at once. The trader, the executors, the feed
+publishers and the strategies read the key again when the `system.settings`
+message reaches them. A service that was disconnected at that moment keeps the
+old value until its next restart, so restart the services after withdrawing a
+credential.
 
 **Request:**
 
@@ -3631,6 +3669,12 @@ cookie auth). The route returns a short-lived, one-shot `ws_token`
 without rotating the refresh-token pair. `POST /api/auth/refresh` can
 also return `ws_token` during session rotation, but long-running clients
 should prefer `/api/auth/ws_token`.
+
+A `ws_token` works once. The server checks and spends it in one step, so when
+two connections present the same ticket, one is admitted and the other is closed
+with `4401`. Spent tickets are remembered in the memory of each API worker, so a
+deployment with several workers can admit a ticket once per worker. Request a
+new ticket for every connection attempt, including after a failed one.
 
 Client-originated control frames (`authenticate`, `reauth`,
 `subscribe`, `unsubscribe`, `get_subscriptions`, `ping`) inherit
@@ -4457,8 +4501,10 @@ REST counterpart to the `submit_ai_review_decision` MCP tool. Body is
 `decision` is `"approve"` or `"reject"` (validated against
 `AiReviewDecisionEnum`; unknown values yield `422` with
 `error_code='invalid_decision'`). `rationale` is optional free
-text, ≤ 4096 chars per the `ai_reviews.rationale` column
-constraint. Requires `submit:ai_review_decision`, resolved through the same
+text of at most 4096 characters, the width of the `ai_reviews.rationale`
+column. A longer one yields `422` with `error_code='rationale_too_long'` and
+leaves the review open, so a shorter retry can still resolve it. The MCP tool
+returns the same `error_code`. Requires `submit:ai_review_decision`, resolved through the same
 capability projection the `submit_ai_review_decision` MCP tool uses for both
 visibility and execution, so one delegate token behaves identically on either
 transport.

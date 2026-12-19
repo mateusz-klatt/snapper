@@ -2782,9 +2782,10 @@ class TestSubscribeCandles:
         """A second subscribe_candles call does not spawn a duplicate aggregator.
 
         Given: A pre-existing aggregator task that is still running,
-        When: subscribe_candles is iterated and immediately closed,
-        Then: The same task object remains the client's aggregator
-            handle (the ``is None or .done()`` guard short-circuits).
+        When: subscribe_candles is iterated and then cancelled,
+        Then: The same task object serves the open stream (the
+            ``is None or .done()`` guard short-circuits), and the stream
+            cancels it when it ends.
         """
 
         async def never_returns() -> None:
@@ -2795,9 +2796,14 @@ class TestSubscribeCandles:
         original_task = client._candle_aggregator_task
         try:
             iterator = client.subscribe_candles(["BTC-USD-PERP"], "1m")
-            with _ctx.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(iterator.__anext__(), timeout=0.05)
+            pending = asyncio.ensure_future(anext(iterator))
+            await asyncio.sleep(0)
             assert client._candle_aggregator_task is original_task
+            assert not original_task.done()
+            pending.cancel()
+            with _ctx.suppress(asyncio.CancelledError):
+                await pending
+            assert original_task.cancelled()
         finally:
             original_task.cancel()
             with _ctx.suppress(asyncio.CancelledError):
@@ -7577,6 +7583,910 @@ class TestTriggerOrderTransportContracts:
         dispatch.assert_not_awaited()
         persist.assert_not_awaited()
         record_rest.assert_not_called()
+
+
+class TestConvertSdkOrderFillProvenance:
+    """Verify Kraken Futures SDK order conversion tracks explicit fill provenance (#664)."""
+
+    @pytest.mark.parametrize(
+        "size_fields",
+        [
+            pytest.param({"size": 2}, id="size-only"),
+            pytest.param({"quantity": 2}, id="quantity-only"),
+            pytest.param({"unfilledSize": 1}, id="unfilled-only"),
+            pytest.param({"qty": 2}, id="qty-only"),
+        ],
+    )
+    def test_absent_fill_marks_snapshot_unreported(
+        self, auth_client: KrakenFuturesExchangeClient, size_fields: dict[str, object]
+    ) -> None:
+        """An SDK order without filledSize or filled must never prove zero filled.
+
+        Given: A cancelled Kraken Futures SDK order carrying only a size or remaining field,
+        When: _convert_sdk_order normalizes the payload,
+        Then: filled defaults to 0.0 and filled_reported is False.
+        """
+        data: dict[str, object] = {
+            "order_id": "ord-absent-fill",
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "orderType": "lmt",
+            "status": "cancelled",
+            **size_fields,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_sdk_order(data)
+        assert snap.filled == 0.0
+        assert snap.amount > 0.0
+        assert snap.filled_reported is False
+
+    @pytest.mark.parametrize("fill_key", ["filledSize", "filled"])
+    @pytest.mark.parametrize(
+        "bad_value",
+        [None, "", "   ", True, False, "nan", "inf", "-inf", -0.5, "bad", []],
+        ids=[
+            "none",
+            "empty",
+            "blank",
+            "true",
+            "false",
+            "nan",
+            "inf",
+            "neg-inf",
+            "negative",
+            "unparseable",
+            "list",
+        ],
+    )
+    def test_invalid_fill_values_mark_snapshot_unreported(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        fill_key: str,
+        bad_value: object,
+    ) -> None:
+        """Reject null, blank, boolean, non-finite, negative, and non-numeric fill values.
+
+        Given: A cancelled Kraken Futures SDK order with size=2 and an invalid filledSize/filled,
+        When: _convert_sdk_order normalizes the payload,
+        Then: filled falls back to 0.0 and filled_reported is False.
+        """
+        data: dict[str, object] = {
+            "order_id": "ord-bad-fill",
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "orderType": "lmt",
+            "status": "cancelled",
+            "size": 2,
+            fill_key: bad_value,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_sdk_order(data)
+        assert snap.filled == 0.0
+        assert snap.filled_reported is False
+
+    @pytest.mark.parametrize(
+        ("extra_fields", "expected_reported", "expected_filled"),
+        [
+            pytest.param({"size": 2, "filledSize": 0}, True, 0.0, id="size-explicit-zero"),
+            pytest.param({"quantity": 2, "filled": "0"}, True, 0.0, id="quantity-explicit-zero"),
+            pytest.param({"quantity": 2, "filled": 0.5}, True, 0.5, id="quantity-partial"),
+            pytest.param(
+                {"unfilledSize": 1.5, "filledSize": 0.5}, True, 0.5, id="unfilled-partial"
+            ),
+            pytest.param({"qty": 2, "filledSize": 0.5}, True, 0.5, id="qty-partial"),
+            pytest.param(
+                {"size": 2, "filledSize": 0.5, "filled": 0.5}, True, 0.5, id="dual-fill-matching"
+            ),
+            pytest.param(
+                {"size": 2, "quantity": 2, "unfilledSize": 1.5, "filledSize": 0.5},
+                True,
+                0.5,
+                id="all-quantity-fields-consistent",
+            ),
+            pytest.param(
+                {"size": 2, "filledSize": 0.5, "filled": 0.0},
+                False,
+                0.5,
+                id="dual-fill-conflicting-preserves-positive",
+            ),
+            pytest.param(
+                {"size": 2, "filledSize": 0.5, "filled": "bad"},
+                False,
+                0.5,
+                id="dual-fill-one-invalid-preserves-positive",
+            ),
+            pytest.param(
+                {"size": 2, "filledSize": "bad", "filled": 0.5},
+                False,
+                0.5,
+                id="dual-fill-first-invalid-preserves-positive",
+            ),
+            pytest.param(
+                {"size": 2, "unfilledSize": 2, "quantity": 1, "filledSize": 0},
+                False,
+                0.0,
+                id="conflicting-remaining-and-quantity",
+            ),
+            pytest.param(
+                {"size": 2, "quantity": 1, "filledSize": 0},
+                False,
+                0.0,
+                id="size-quantity-mismatch",
+            ),
+            pytest.param(
+                {"quantity": 1, "filled": 3},
+                False,
+                3.0,
+                id="filled-exceeds-quantity-overfill",
+            ),
+            pytest.param(
+                {"quantity": 0, "filled": 0.5},
+                False,
+                0.5,
+                id="zero-quantity-cancelled-overfill",
+            ),
+            pytest.param({"quantity": 0, "filled": 0}, False, 0.0, id="zero-quantity-order"),
+            pytest.param({"unfilledSize": 0, "filledSize": 0}, False, 0.0, id="zero-unfilled"),
+            pytest.param({"unfilledSize": "bad", "filledSize": 0}, False, 0.0, id="bad-unfilled"),
+            pytest.param(
+                {"size": 2, "unfilledSize": "bad", "filledSize": 0},
+                False,
+                0.0,
+                id="size-with-bad-unfilled",
+            ),
+            pytest.param(
+                {"unfilledSize": 2, "quantity": "bad", "filledSize": 0},
+                False,
+                0.0,
+                id="unfilled-with-bad-quantity",
+            ),
+            pytest.param({"quantity": "nan", "filled": 0}, False, 0.0, id="bad-quantity"),
+            pytest.param({"size": -1, "filledSize": 0}, False, 0.0, id="bad-size"),
+            pytest.param({"filledSize": 1}, False, 1.0, id="missing-all-size-fields"),
+            pytest.param({"size": 2, "filledSize": 3}, False, 3.0, id="filled-exceeds-size"),
+            pytest.param({"qty": 2, "filledSize": 3}, False, 3.0, id="filled-exceeds-qty"),
+            pytest.param(
+                {"unfilledSize": 1, "size": 5, "filledSize": 0},
+                False,
+                0.0,
+                id="unfilled-size-mismatch",
+            ),
+            pytest.param(
+                {"size": 2, "qty": 3, "filledSize": 0}, False, 0.0, id="size-qty-mismatch"
+            ),
+            pytest.param(
+                {"quantity": 10**400, "filled": 0},
+                False,
+                0.0,
+                id="overflow-quantity-returns-none",
+            ),
+            pytest.param({"size": 2, "qty": "bad", "filledSize": 0}, False, 0.0, id="size-bad-qty"),
+        ],
+    )
+    def test_size_and_dual_field_provenance_controls(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        extra_fields: dict[str, object],
+        expected_reported: bool,
+        expected_filled: float,
+    ) -> None:
+        """Verify explicit fills, dual-field consistency, and invalid-size rejection.
+
+        Given: A cancelled Kraken Futures SDK order with explicit, conflicting, overfilled,
+            or invalid size and fill combinations,
+        When: _convert_sdk_order normalizes the payload,
+        Then: filled_reported is True only when valid fill and size fields agree without
+            overfill, while conflicting positive fill observations remain preserved.
+        """
+        data: dict[str, object] = {
+            "order_id": "ord-controls",
+            "symbol": "PF_XBTUSD",
+            "side": "buy",
+            "orderType": "lmt",
+            "status": "cancelled",
+            **extra_fields,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_sdk_order(data)
+        assert snap.filled_reported is expected_reported
+        assert snap.filled == pytest.approx(expected_filled)
+
+    @pytest.mark.parametrize(
+        ("raw_status", "extra_fields", "expected_amount_arg", "expected"),
+        [
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 2.0, "filled": 0.5},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 2.5, 2.0),
+                id="uncorroborated-status-positive-both-stays-unproven",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.25, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 1.0, 0.25),
+                id="uncorroborated-status-more-than-half-filled-unproven",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.25, "filled": 0.75},
+                1.0,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="corroborated-status-remaining-more-than-half-filled",
+            ),
+            pytest.param(
+                "PARTIALLY_FILLED",
+                {"quantity": 1.0, "filled": 2.0},
+                3.0,
+                (ExchangeOrderStatusEnum.OPEN, True, 3.0, 1.0),
+                id="corroborated-status-remaining-size-3",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 2.0, "filled": 0.5},
+                2.0,
+                (ExchangeOrderStatusEnum.CANCELED, True, 2.0, 1.5),
+                id="corroborated-status-total-semantics",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 1.0, "filled": 3.0},
+                2.0,
+                (ExchangeOrderStatusEnum.CANCELED, False, 4.0, 1.0),
+                id="corroborated-status-overfill-rejected",
+            ),
+            pytest.param(
+                "CANCELED",
+                {"quantity": 2.0, "filled": 0.0},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 2.0, 2.0),
+                id="uppercase-canceled-zero",
+            ),
+            pytest.param(
+                "CANCELED",
+                {"quantity": 2.0, "filled": 0.0},
+                3.0,
+                (ExchangeOrderStatusEnum.CANCELED, False, 2.0, 2.0),
+                id="status-zero-fill-expected-amount-mismatch",
+            ),
+            pytest.param(
+                "FULLY_EXECUTED",
+                {"quantity": 0.0, "filled": 0.0001},
+                None,
+                (ExchangeOrderStatusEnum.CLOSED, True, 0.0001, 0.0),
+                id="fully-executed-zero-remaining",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.0, "filled": 0.5},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 0.5, 0.0),
+                id="cancelled-zero-quantity-uncorroborated",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"quantity": 0.0, "filled": 0.5},
+                0.5,
+                (ExchangeOrderStatusEnum.CANCELED, True, 0.5, 0.0),
+                id="cancelled-zero-quantity-corroborated",
+            ),
+            pytest.param(
+                "FULLY_EXECUTED",
+                {"quantity": 0.0, "size": 1.0, "filled": 0.0001},
+                None,
+                (ExchangeOrderStatusEnum.CLOSED, False, 1.0, 0.9999),
+                id="fully-executed-conflicting-size",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"size": 1.0, "quantity": 0.25, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="size-corroborates-status-remaining-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"size": 1.0, "quantity": 1.0, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="size-corroborates-status-total-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"unfilledSize": 0.25, "quantity": 0.25, "filled": 0.75},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, True, 1.0, 0.25),
+                id="unfilled-corroborates-status-remaining-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"size": 2.0, "unfilledSize": 2.0, "quantity": 1.0, "filledSize": 0.0},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 2.0, 2.0),
+                id="status-conflicting-size-unfilled-quantity",
+            ),
+            pytest.param(
+                "CANCELLED",
+                {"filled": 0.5},
+                None,
+                (ExchangeOrderStatusEnum.CANCELED, False, 0.5, 0.0),
+                id="status-missing-all-size-fields",
+            ),
+        ],
+    )
+    def test_documented_uppercase_status_enum_and_fully_executed_provenance(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        raw_status: str,
+        extra_fields: dict[str, object],
+        expected_amount_arg: float | None,
+        expected: tuple[ExchangeOrderStatusEnum, bool, float, float],
+    ) -> None:
+        """Map Kraken Futures status enums and enforce status-endpoint quantity corroboration.
+
+        Given: A Kraken Futures get_orders_status entry carrying uppercase status enums and
+            remaining/total/conflicting quantity combinations with or without expected_amount,
+        When: _convert_status_entry normalizes the entry,
+        Then: Status, amount, remaining, and filled_reported distinguish remaining vs total
+            via corroboration and fail closed when ambiguous or conflicting.
+        """
+        expected_status, expected_reported, expected_amount, expected_remaining = expected
+        entry: dict[str, object] = {
+            "order": {
+                "orderId": "ord-upper",
+                "symbol": "PF_XBTUSD",
+                "side": "buy",
+                "type": "lmt",
+                **extra_fields,
+            },
+            "status": raw_status,
+        }
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            snap = auth_client._convert_status_entry(entry, expected_amount=expected_amount_arg)
+        assert snap.status == expected_status
+        assert snap.filled_reported is expected_reported
+        assert snap.amount == pytest.approx(expected_amount)
+        assert snap.remaining == pytest.approx(expected_remaining)
+
+    @pytest.mark.asyncio
+    async def test_cancel_and_get_order_propagate_fill_provenance(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Propagate filled_reported through cancel_order (orderEvents, placeholder, notFound) and get_order.
+
+        Given: Mocked Kraken Futures SDK cancel_order and get_orders_status replies with and
+            without explicit filled quantities,
+        When: cancel_order and get_order execute,
+        Then: Placeholder cancels and missing-fill payloads set filled_reported=False, while
+            explicit filled replies set filled_reported=True.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"cancelStatus": {"status": "cancelled"}}
+        )
+        placeholder = await auth_client.cancel_order("ord-ph", symbol="BTC-USD-PERP")
+        assert placeholder.filled_reported is False
+
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={
+                "cancelStatus": {
+                    "status": "cancelled",
+                    "orderEvents": [
+                        {
+                            "type": "CANCEL",
+                            "order": {
+                                "orderId": "ord-ev-missing",
+                                "symbol": "PF_XBTUSD",
+                                "side": "buy",
+                                "type": "limit",
+                                "quantity": 2.0,
+                            },
+                        }
+                    ],
+                }
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            missing_ev = await auth_client.cancel_order("ord-ev-missing", symbol="BTC-USD-PERP")
+        assert missing_ev.filled_reported is False
+
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"cancelStatus": {"status": "notFound"}}
+        )
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ord-nf",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 2.0,
+                            "filled": 0.0,
+                        },
+                        "status": "cancelled",
+                    }
+                ]
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            not_found_readback = await auth_client.cancel_order("ord-nf", symbol="BTC-USD-PERP")
+        assert not_found_readback.status == ExchangeOrderStatusEnum.CANCELED
+        assert not_found_readback.filled_reported is True
+        assert not_found_readback.filled == 0.0
+
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ord-get-missing",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "unfilledSize": 1.0,
+                        },
+                        "status": "cancelled",
+                    }
+                ]
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            get_missing = await auth_client.get_order("ord-get-missing", symbol="BTC-USD-PERP")
+        assert get_missing.status == ExchangeOrderStatusEnum.CANCELED
+        assert get_missing.filled_reported is False
+
+    @pytest.mark.asyncio
+    async def test_get_order_fills_parses_dedupes_sorts_and_fails_closed(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Validate get_order_fills parsing, deduplication, sorting, fee preservation, and fail-closed errors.
+
+        Given: Kraken Futures get_fills() responses with mixed valid, duplicate, fee-less,
+            out-of-order, malformed, and empty payloads,
+        When: auth_client.get_order_fills("ord-1") is called,
+        Then: valid fills are deduplicated, chronologically sorted, preserve fee-less items as
+            None without guessing, and any malformed matching row or envelope returns None.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.get_fills = MagicMock(
+            return_value={
+                "fills": [
+                    "not-a-dict",
+                    {"order_id": "other-order", "fill_id": "other-1", "price": 50.0, "size": 1.0},
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-2",
+                        "price": "200.5",
+                        "qty": "0.5",
+                        "fillTime": "2026-12-16T17:02:00Z",
+                        "fillType": "taker",
+                        "fee_paid": "0.10",
+                        "fee_currency": "USD",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-1",
+                        "price": 100.0,
+                        "size": 0.25,
+                        "fillTime": "2026-12-16T18:01:00+01:00",
+                        "fillType": "maker",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-1",
+                        "price": "100.0",
+                        "size": "0.25",
+                        "fillTime": "2026-12-16T17:01:00.000Z",
+                        "fillType": "maker",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "fill-3",
+                        "price": 210.0,
+                        "size": 0.25,
+                        "fillTime": "2026-12-16T17:03:00Z",
+                        "fillType": "liquidation",
+                        "fee_paid": 0.001,
+                        "fee_currency": "BTC",
+                    },
+                ]
+            }
+        )
+        fills = await auth_client.get_order_fills("ord-1")
+        assert fills is not None
+        assert [f.fill_id for f in fills] == ["fill-1", "fill-2", "fill-3"]
+        assert fills[0].fee_paid is None
+        assert fills[0].fee_currency is None
+        assert fills[0].fee_decimal is None
+        assert fills[0].price_decimal == "100.0"
+        assert fills[0].size_decimal == "0.25"
+        assert fills[0].liquidity_ind == "m"
+        assert fills[0].timestamp == datetime(2026, 12, 16, 17, 1, 0, tzinfo=UTC)
+        assert fills[1].price == pytest.approx(200.5)
+        assert fills[1].size == pytest.approx(0.5)
+        assert fills[1].price_decimal == "200.5"
+        assert fills[1].size_decimal == "0.5"
+        assert fills[1].fee_paid == pytest.approx(0.10)
+        assert fills[1].fee_currency == "USD"
+        assert fills[1].fee_decimal == "0.10"
+        assert fills[1].liquidity_ind == "t"
+        assert fills[2].fee_paid == pytest.approx(0.001)
+        assert fills[2].fee_currency == "BTC"
+        assert fills[2].liquidity_ind is None
+
+        bad_payloads: tuple[dict[str, object], ...] = (
+            {"fills": "not-a-list"},
+            {"fills": []},
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "  ",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-bad",
+                        "price": "nan",
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    }
+                ]
+            },
+            {"fills": [{"order_id": "ord-1", "fill_id": "f-no-time", "price": 100.0, "size": 0.5}]},
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-int-time",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": 1797440400000,
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-date-only",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-bad-iso",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "not-a-timestamp T",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-naive-time",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:01:00",
+                    }
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 200.0,
+                        "size": 0.5,
+                        "fee_paid": 0.001,
+                        "fee_currency": "BTC",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 200.0,
+                        "size": 0.5,
+                        "fee_paid": 0.001,
+                        "fee_currency": "BTC",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-dup",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000001",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000002",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000002",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-alias",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.100000000000000001",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-time-diff",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.10",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-time-diff",
+                        "price": "100.0",
+                        "size": "0.5",
+                        "fee_paid": "0.10",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:01Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-float-conflict",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-float-conflict",
+                        "price": 101.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-present-vs-none",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-present-vs-none",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": None,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-conflict-float",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": "0.1",
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-fee-conflict-float",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.2,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+            {
+                "fills": [
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-one-sided-fee",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                    {
+                        "order_id": "ord-1",
+                        "fill_id": "f-one-sided-fee",
+                        "price": 100.0,
+                        "size": 0.5,
+                        "fee_paid": 0.1,
+                        "fee_currency": "USD",
+                        "fillTime": "2026-12-16T17:00:00Z",
+                    },
+                ]
+            },
+        )
+        for bad_payload in bad_payloads:
+            auth_client._trade_client.get_fills = MagicMock(return_value=bad_payload)
+            assert await auth_client.get_order_fills("ord-1") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reversed_order", [False, True], ids=["forward", "reversed"])
+    async def test_get_order_fills_merges_equivalent_decimals_and_timestamps_order_independently(
+        self, auth_client: KrakenFuturesExchangeClient, reversed_order: bool
+    ) -> None:
+        """Merge compatible duplicate fill_id rows identically regardless of row order.
+
+        Given: Two duplicate fill_id rows with numerically equivalent Decimal strings (trailing
+            zeros and zero forms), one exact/float compatible field pair, and timezone-equivalent
+            fillTime values,
+        When: auth_client.get_order_fills("ord-1") parses both row orders,
+        Then: Both row orders yield identical canonical exact decimal strings and UTC timestamps.
+        """
+        assert auth_client._trade_client is not None
+        row_a = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-1",
+            "price": "100.00",
+            "size": "0.50",
+            "fee_paid": "0.10",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T17:01:00Z",
+            "fillType": "maker",
+        }
+        row_b = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-1",
+            "price": "100",
+            "size": 0.5,
+            "fee_paid": "0.1",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T18:01:00+01:00",
+            "fillType": "maker",
+        }
+        zero_a = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-zero",
+            "price": 200,
+            "size": "1",
+            "fee_paid": "0.00",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T17:02:00Z",
+        }
+        zero_b = {
+            "order_id": "ord-1",
+            "fill_id": "fill-eq-zero",
+            "price": "200",
+            "size": "1",
+            "fee_paid": "0",
+            "fee_currency": "USD",
+            "fillTime": "2026-12-16T17:02:00.000z",
+        }
+        rows = [row_b, row_a, zero_b, zero_a] if reversed_order else [row_a, row_b, zero_a, zero_b]
+        auth_client._trade_client.get_fills = MagicMock(return_value={"fills": rows})
+
+        fills = await auth_client.get_order_fills("ord-1")
+        assert fills is not None
+        assert len(fills) == 2
+        assert fills[0].fill_id == "fill-eq-1"
+        assert fills[0].price_decimal == "100"
+        assert fills[0].size_decimal == "0.50"
+        assert fills[0].fee_decimal == "0.1"
+        assert fills[0].timestamp == datetime(2026, 12, 16, 17, 1, 0, tzinfo=UTC)
+        assert fills[1].fill_id == "fill-eq-zero"
+        assert fills[1].price_decimal == "200"
+        assert fills[1].size_decimal == "1"
+        assert fills[1].fee_decimal == "0"
+        assert fills[1].timestamp == datetime(2026, 12, 16, 17, 2, 0, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)

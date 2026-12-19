@@ -27,6 +27,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_SPOT_FINANCING_CONFLICT
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletMarginSize
@@ -53,6 +54,7 @@ from tests.helpers.order_resolution import SHARD
 from tests.helpers.order_resolution import WALLET
 from tests.helpers.order_resolution import checkpoint_row
 from tests.helpers.order_resolution import command_row
+from tests.helpers.order_resolution import seed_filled_order
 
 _INSTRUMENT_ID = "01975a8b-3c7d-7000-8000-cccccccccccc"
 
@@ -177,6 +179,16 @@ async def _assert_committed(
         assert {row.client_id: row.intent for row in reservations} == expected
 
 
+async def _book_position(
+    repository: SQLAlchemyRepository, position: float, leverage: int | None = None
+) -> None:
+    """Store a position as a checkpoint and the filled order that proves its financing."""
+    await repository.upsert_checkpoint(checkpoint_row(position=position))
+    async with repository.session() as session:
+        await seed_filled_order(session, (WALLET, _INSTRUMENT_ID, "BTC-USD"), position, leverage)
+        await session.commit()
+
+
 def plan_service(repository: SQLAlchemyRepository) -> PlanExecutorService:
     """Build a plan executor whose caps enforcer admits every child."""
 
@@ -233,11 +245,11 @@ async def test_manual_increasing_submit_refused_while_guard_open(
 ) -> None:
     """Block exposure even when the checkpoint overstates the available balance.
 
-    Given: a checkpoint showing four BTC and fresh wallet evidence of two spot BTC.
+    Given: a checkpoint showing four cash BTC and fresh wallet evidence of two spot BTC.
     When: manual spot buys and an oversized sale are submitted under an open guard.
     Then: all are refused, including the spot buy carrying a reduce-only flag.
     """
-    await repository.upsert_checkpoint(checkpoint_row(position=4.0))
+    await _book_position(repository, 4.0)
     for row in (
         order("cid-buy", "buy", 0.1),
         order("cid-flag", "buy", 0.5, reduce_only=True),
@@ -255,21 +267,45 @@ async def test_manual_reducing_submit_admitted_with_its_guard(
 ) -> None:
     """A manual reduction commits with its own guard while another order is unresolved.
 
-    Given: a flat checkpoint, two spot BTC and a separate half-BTC margin short.
-    When: a 1.5 BTC sale and a reduce-only margin buy reserve their holdings.
-    Then: both commit and another one-BTC sale exceeds the remaining spot balance.
+    Given: a flat checkpoint and two spot BTC.
+    When: a 1.5 BTC sale reserves its holding.
+    Then: it commits and another one-BTC sale exceeds the remaining spot balance.
     """
     await repository.upsert_checkpoint(checkpoint_row(position=0.0))
     sell = order("cid-sell", "sell", 1.5)
-    cover = order("cid-ro", "buy", 0.5, reduce_only=True)
-    cover["leverage"] = 2
     await insert_wallet_admitted_command(repository, sell)
-    await insert_wallet_admitted_command(repository, cover)
     with pytest.raises(CapsViolationError) as refused:
         await insert_wallet_admitted_command(repository, order("cid-more", "sell", 1.0))
 
     assert refused.value.cap_type == REFUSAL_CODE
-    await _assert_committed(repository, sell, cover)
+    await _assert_committed(repository, sell)
+
+
+async def test_manual_margin_cover_admitted_only_for_a_proven_short(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A reduce-only margin buy passes an unresolved cash order once fills prove the short.
+
+    Given: a half-BTC margin short at the venue and an unresolved cash buy.
+    When: the cover is submitted before and after the fill that opened the short is stored,
+        and a further cover follows.
+    Then: the first is a financing conflict, the second commits with its guard and the third,
+        which exceeds the short, conflicts with the open cash order again.
+    """
+    cover = order("cid-ro", "buy", 0.5, reduce_only=True)
+    cover["leverage"] = 2
+    with pytest.raises(CapsViolationError) as refused:
+        await insert_wallet_admitted_command(repository, cover)
+    assert refused.value.cap_type == LIVE_SPOT_FINANCING_CONFLICT
+
+    await _book_position(repository, -0.5, leverage=2)
+    await insert_wallet_admitted_command(repository, cover)
+    more = order("cid-more", "buy", 0.1, reduce_only=True)
+    more["leverage"] = 2
+    with pytest.raises(CapsViolationError) as exceeded:
+        await insert_wallet_admitted_command(repository, more)
+    assert exceeded.value.cap_type == LIVE_SPOT_FINANCING_CONFLICT
+    await _assert_committed(repository, cover)
 
 
 async def test_plan_increasing_submit_refused_while_guard_open(
@@ -281,7 +317,7 @@ async def test_plan_increasing_submit_refused_while_guard_open(
     When: the plan executor emits a buy or a sale of more than two BTC.
     Then: the guard rejects each child and its reservation rolls back.
     """
-    await repository.upsert_checkpoint(checkpoint_row(position=4.0))
+    await _book_position(repository, 4.0)
     service = plan_service(repository)
     for child in (order("cid-plan", "buy", 0.1), order("cid-plan-big", "sell", 2.5)):
         with pytest.raises(CapsViolationError) as refused:

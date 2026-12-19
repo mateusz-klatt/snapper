@@ -9,16 +9,29 @@ rows, which is what lets prewarm run a floored pass followed by an
 unfloored one without ever shrinking cache coverage.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import Select
+from sqlalchemy import event
+from sqlalchemy.dialects.postgresql import asyncpg as pg_asyncpg
 
+from snapper.application.services.market_cache import MarketCacheService
+from snapper.application.services.market_persist_policy import MarketPersistPolicy
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
+from snapper.messaging.schemas.data import CandleData
 
 _BASE_TS = datetime(2026, 7, 1, tzinfo=UTC)
 
@@ -267,3 +280,251 @@ async def test_unknown_instrument_does_not_corrupt_the_batch(tmp_path: Path) -> 
 
     assert len(result[instrument_public_id]) == 4
     assert unused_public_id not in result
+
+
+@pytest.mark.asyncio
+async def test_non_positive_limit_short_circuits_without_querying(tmp_path: Path) -> None:
+    """Verify a non-positive per-instrument cap returns empty without SQL I/O.
+
+    Given: A seeded instrument with bars,
+    When: ``get_latest_candles_for_instruments`` is called with limit ``0``,
+    Then: An empty mapping returns and zero SQL statements run.
+    """
+    repo = await _repo(tmp_path)
+    instrument_public_id = await _instrument(repo, "LINK-USD")
+    await repo.upsert_candles(_candle_rows(instrument_public_id, 3))
+    statements: list[str] = []
+
+    def _count_sql(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        statements.append(statement)
+
+    event.listen(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+    try:
+        result = await repo.get_latest_candles_for_instruments(
+            [instrument_public_id], "1m", datetime.now(UTC), 0
+        )
+    finally:
+        event.remove(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+
+    assert result == {}
+    assert statements == []
+
+
+@pytest.mark.asyncio
+async def test_multi_instrument_batch_executes_single_set_based_select(tmp_path: Path) -> None:
+    """Verify many instruments read in one SQL round-trip with deduplication.
+
+    Given: Five instruments (including one empty and duplicate requested ids),
+    When: ``get_latest_candles_for_instruments`` runs with limit 100,
+    Then: Exactly one SQL SELECT runs and each non-empty instrument returns its
+        newest bars in descending order without duplicates.
+    """
+    repo = await _repo(tmp_path)
+    counts = [("BTC-USD", 130), ("ETH-USD", 105), ("SOL-USD", 40), ("XRP-USD", 0), ("AVAX-USD", 12)]
+    ids: dict[str, str] = {}
+    for sym, count in counts:
+        pid = await _instrument(repo, sym)
+        ids[sym] = pid
+        if count:
+            await repo.upsert_candles(_candle_rows(pid, count))
+
+    statements: list[str] = []
+
+    def _count_sql(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+    try:
+        result = await repo.get_latest_candles_for_instruments(
+            [
+                ids["BTC-USD"],
+                ids["ETH-USD"],
+                ids["BTC-USD"],
+                ids["SOL-USD"],
+                ids["XRP-USD"],
+                ids["AVAX-USD"],
+            ],
+            "1m",
+            datetime.now(UTC),
+            100,
+        )
+    finally:
+        event.remove(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+
+    assert len(statements) == 1
+    assert len(result[ids["BTC-USD"]]) == 100
+    assert result[ids["BTC-USD"]][0]["open_at"] == _BASE_TS + timedelta(minutes=129)
+    assert len(result[ids["ETH-USD"]]) == 100
+    assert len(result[ids["SOL-USD"]]) == 40
+    assert len(result[ids["AVAX-USD"]]) == 12
+    assert ids["XRP-USD"] not in result
+
+
+@pytest.mark.asyncio
+async def test_chunking_bounds_parameters_per_set_based_statement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify large requests split across bounded chunks rather than per-instrument queries.
+
+    Given: Five seeded instruments and a chunk size of two,
+    When: ``get_latest_candles_for_instruments`` runs,
+    Then: Exactly three set-based SELECT statements run and all five instruments return.
+    """
+    monkeypatch.setattr(SQLAlchemyRepository, "_BATCH_LATEST_CANDLES_CHUNK_SIZE", 2)
+    repo = await _repo(tmp_path)
+    pids: list[str] = []
+    for sym in ("BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD", "DOT-USD"):
+        pid = await _instrument(repo, sym)
+        pids.append(pid)
+        await repo.upsert_candles(_candle_rows(pid, 3))
+
+    selects: list[str] = []
+
+    def _count_sql(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+    try:
+        result = await repo.get_latest_candles_for_instruments(pids, "1m", datetime.now(UTC), 10)
+    finally:
+        event.remove(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+
+    assert len(selects) == 3
+    assert set(result) == set(pids)
+    assert all(len(rows) == 3 for rows in result.values())
+
+
+@pytest.mark.asyncio
+async def test_postgresql_dialect_uses_single_unnest_lateral_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PostgreSQL dispatches one ``unnest`` + ``LATERAL`` query per chunk.
+
+    Given: A repository configured for the PostgreSQL dialect and two instrument ids,
+    When: ``get_latest_candles_for_instruments`` runs both floored and unfloored,
+    Then: Each call executes one ``unnest`` + ``JOIN LATERAL`` statement preserving
+        per-instrument ``ORDER BY open_at DESC LIMIT`` and returns mapped rows.
+    """
+    repo = await _repo(tmp_path)
+    pid_a = "00000000-0000-7000-8000-000000000001"
+    pid_b = "00000000-0000-7000-8000-000000000002"
+    as_of = _BASE_TS + timedelta(minutes=10)
+    fake_row = SimpleNamespace(
+        open_at=_BASE_TS,
+        timeframe="1m",
+        open=10.0,
+        high=11.0,
+        low=9.0,
+        close=10.5,
+        volume=5.0,
+        vwap=10.4,
+        trades=3,
+        source="exchange",
+        complete=True,
+        public_id="00000000-0000-7000-8000-0000000000aa",
+        timestamp=_BASE_TS,
+        session_id="test-session",
+        sequence_id=1,
+        batch_instrument_public_id=pid_a,
+    )
+    compiled_sql: list[str] = []
+
+    class _FakeResult:
+        def all(self) -> list[SimpleNamespace]:
+            return [fake_row]
+
+    async def _fake_execute(statement: Select[Any]) -> _FakeResult:
+        compiled = statement.compile(dialect=pg_asyncpg.dialect())
+        compiled_sql.append(str(compiled))
+        return _FakeResult()
+
+    @asynccontextmanager
+    async def _fake_session() -> AsyncIterator[Any]:
+        yield SimpleNamespace(execute=AsyncMock(side_effect=_fake_execute))
+
+    monkeypatch.setattr(type(repo), "dialect_name", property(lambda _self: "postgresql"))
+    monkeypatch.setattr(repo, "session", _fake_session)
+
+    floored = await repo.get_latest_candles_for_instruments(
+        [pid_a, pid_b], "1m", as_of, 100, open_at_floor=_BASE_TS
+    )
+    unfloored = await repo.get_latest_candles_for_instruments(
+        [pid_a, pid_b], "1m", as_of, 100, open_at_floor=None
+    )
+
+    assert len(compiled_sql) == 2
+    assert "unnest(" in compiled_sql[0]
+    assert "JOIN LATERAL" in compiled_sql[0]
+    assert "candles.open_at >=" in compiled_sql[0]
+    assert "ORDER BY candles.open_at DESC" in compiled_sql[0]
+    assert "candles.open_at >=" not in compiled_sql[1]
+    assert list(floored) == [pid_a]
+    assert list(unfloored) == [pid_a]
+
+
+@pytest.mark.asyncio
+async def test_market_cache_restart_heal_runs_single_sql_round_trip_for_slice(
+    tmp_path: Path,
+) -> None:
+    """Verify end-to-end restart heal fills multiple instruments in one SQL SELECT.
+
+    Given: Four Kraken instruments prewarmed from a real SQLite repository and
+        each opening a restart hole after catch-up writes the missing minutes,
+    When: ``MarketCacheService._heal_restart_hole`` runs one pass,
+    Then: Exactly one SQL SELECT statement runs and fills every instrument's gap.
+    """
+    repo = await _repo(tmp_path)
+    base_ts = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=20)
+    symbols = ("BTC-EUR", "ETH-EUR", "SOL-EUR", "ADA-EUR")
+    pids: dict[str, str] = {}
+    for sym in symbols:
+        pid = await _instrument(repo, sym)
+        pids[sym] = pid
+        await repo.upsert_candles(_candle_rows(pid, 2, first_open_at=base_ts))
+
+    policy = MagicMock(spec=MarketPersistPolicy)
+    policy.iter_persisted_instruments.return_value = [(ExchangeEnum.KRAKEN, sym) for sym in symbols]
+    service = MarketCacheService(repository=repo, persist_policy=policy)
+    await service._prewarm()
+    for index, sym in enumerate(symbols, start=1):
+        await service.record_candle_for_test(
+            CandleData(
+                exchange=ExchangeEnum.KRAKEN,
+                instrument=sym,
+                timeframe="1m",
+                open_at=base_ts + timedelta(minutes=5),
+                timestamp=base_ts + timedelta(minutes=5),
+                open=20.0,
+                high=21.0,
+                low=19.0,
+                close=20.5,
+                volume=1.0,
+                vwap=20.2,
+                trades=1,
+                public_id=f"00000000-0000-7000-8000-00000000010{index}",
+                session_id="test-session",
+                sequence_id=index,
+            )
+        )
+        await repo.upsert_candles(
+            _candle_rows(pids[sym], 3, first_open_at=base_ts + timedelta(minutes=2))
+        )
+
+    selects: list[str] = []
+
+    def _count_sql(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+    try:
+        await service._heal_restart_hole()
+    finally:
+        event.remove(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+
+    assert len(selects) == 1
+    for sym in symbols:
+        candles = await service.get_1m_candles(ExchangeEnum.KRAKEN, sym, limit=100)
+        assert len(candles) == 5

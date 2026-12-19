@@ -28,6 +28,14 @@ component died: venue matching engine, WebSocket, publisher process,
 or writer. In ``SERVER_API_ONLY`` split deployments the API container
 still reads the shared DB, so coverage holds.
 
+Refilled candles hide a stop: when live candles are built from trades,
+a history catch-up keeps inserting venue candles while the live stream
+stands still (snapper #771, up to an hour without an alert). For the
+exchanges named through :meth:`MarketDataWatchdog.require_live_candles`
+the watchdog therefore also checks the newest candle built from live
+trades, and reports ``live_candles_stopped`` with the newest received
+trade, so an operator can tell a stopped stream from late trades.
+
 Known limitation: candle write recency is an end-to-end signal — a
 ``MarketPersistPolicy`` that legitimately skipped ALL candle writes
 for an exchange would read as silence. In practice every live
@@ -62,6 +70,9 @@ import asyncio
 import contextlib
 import logging
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -77,6 +88,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import MarketSubscribeExchange
 from snapper.data.repository import Repository
+from snapper.data.repository_types import MarketDataFreshnessRow
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.topics.builders import heartbeat_topic
 
@@ -89,6 +101,11 @@ MIN_THRESHOLD_SECONDS: Final = 120
 """Threshold floor: candle write lag alone runs up to ~90 s on a
 healthy pipeline (a candle for minute M lands around M+1m plus flush
 lag), so thresholds under two minutes would page on normal operation."""
+
+LIVE_CANDLE_THRESHOLD_SECONDS: Final = 300
+"""Upper limit of the threshold for candles built from live trades. A
+strategy on 5m bars refuses a bar older than five minutes, so after that
+time without live candles it can neither buy nor sell."""
 
 _CANDLE_MINUTE_SECONDS: Final = 60
 """A candle's ``open_at`` marks its minute START; the exchange was
@@ -130,6 +147,33 @@ keys against the union of every subsystem's contract.
 """
 
 _TRUTHY_ENV_VALUES: Final = frozenset({"1", "true", "yes"})
+
+
+@dataclass(frozen=True, slots=True)
+class _Silence:
+    """One exchange's silence beyond its threshold.
+
+    Attributes:
+        exchange: Silent exchange identifier.
+        silent_seconds: Whole seconds since the newest counted candle minute
+            ended, since the last CME reopen, or since the first check.
+        threshold_seconds: Effective threshold that was reached.
+        latest_open_at: ``open_at`` of the exchange's newest candle.
+        reason: ``exchange_silent`` or ``live_candles_stopped``.
+        details: Extra heartbeat ``meta`` entries of this reason.
+    """
+
+    exchange: str
+    silent_seconds: int
+    threshold_seconds: int
+    latest_open_at: datetime
+    reason: str = "exchange_silent"
+    details: JsonObject = field(default_factory=dict)
+
+
+def _no_exchanges() -> frozenset[str]:
+    """Name no exchange whose live candles need their own check."""
+    return frozenset()
 
 
 class _HeartbeatSequenceTracker(Protocol):
@@ -307,6 +351,8 @@ class MarketDataWatchdog:
         self._exchange_thresholds = dict(exchange_thresholds)
         self._watched: tuple[str, ...] = tuple(str(e) for e in get_args(MarketSubscribeExchange))
         self._sequences: dict[str, int] = {}
+        self._live_candle_exchanges: Callable[[], frozenset[str]] = _no_exchanges
+        self._live_candle_seen: dict[str, datetime] = {}
         self._stopping = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
 
@@ -340,6 +386,15 @@ class MarketDataWatchdog:
             for the exchange.
         """
         return self._exchange_thresholds.get(exchange, self._default_threshold_seconds)
+
+    def require_live_candles(self, exchanges: Callable[[], frozenset[str]]) -> None:
+        """Also check that these exchanges still build candles from live trades.
+
+        Args:
+            exchanges: Read on every tick, so that a change of the candle
+                source takes effect without a restart.
+        """
+        self._live_candle_exchanges = exchanges
 
     async def start(self) -> None:
         """Take one eager (defensive) tick then spawn the poll loop.
@@ -402,49 +457,120 @@ class MarketDataWatchdog:
         rows = await self._repo.get_latest_candle_open_at_by_exchange(
             exchanges=self._watched, now=reference_now
         )
+        live_exchanges = self._live_candle_exchanges()
         for row in rows:
-            exchange = row["exchange"]
-            latest_open_at = row["latest_open_at"]
-            threshold_seconds = self.threshold_for(exchange)
-            if threshold_seconds <= 0:
-                continue
-            if latest_open_at is None:
-                continue
-            if exchange == ExchangeEnum.KRAKEN_EQUITIES:
-                if is_cme_closed(reference_now):
-                    continue
-                silence_start = max(
-                    latest_open_at + timedelta(seconds=_CANDLE_MINUTE_SECONDS),
-                    last_cme_reopen(reference_now),
-                )
-            else:
-                silence_start = latest_open_at + timedelta(seconds=_CANDLE_MINUTE_SECONDS)
-            silent_seconds = (reference_now - silence_start).total_seconds()
-            if silent_seconds < threshold_seconds:
+            silence = self._exchange_silence(row, reference_now)
+            if silence is None and row["exchange"] in live_exchanges:
+                silence = await self._guarded_live_candle_silence(row, reference_now)
+            if silence is None:
                 continue
             logger.warning(
                 "MarketDataWatchdog: exchange %s silent for %ds (threshold %ds, "
-                "latest candle open_at %s)",
-                exchange,
-                int(silent_seconds),
-                threshold_seconds,
-                latest_open_at.isoformat(),
+                "latest candle open_at %s, reason %s)",
+                silence.exchange,
+                silence.silent_seconds,
+                silence.threshold_seconds,
+                silence.latest_open_at.isoformat(),
+                silence.reason,
             )
-            await self._publish_silence_burst(
-                exchange=exchange,
-                silent_seconds=int(silent_seconds),
-                threshold_seconds=threshold_seconds,
-                latest_open_at=latest_open_at,
-            )
+            await self._publish_silence_burst(silence)
 
-    async def _publish_silence_burst(
-        self,
-        *,
-        exchange: str,
-        silent_seconds: int,
-        threshold_seconds: int,
-        latest_open_at: datetime,
-    ) -> None:
+    def _exchange_silence(self, row: MarketDataFreshnessRow, now: datetime) -> _Silence | None:
+        """Return the silence of an exchange that receives no candles of any kind.
+
+        Args:
+            row: Newest candle of the exchange.
+            now: Reference instant of the tick.
+
+        Returns:
+            The silence, or ``None`` while the exchange is fresh, closed,
+            unmonitored or without any candle yet.
+        """
+        exchange = row["exchange"]
+        latest_open_at = row["latest_open_at"]
+        threshold_seconds = self.threshold_for(exchange)
+        if threshold_seconds <= 0 or latest_open_at is None:
+            return None
+        silence_start = latest_open_at + timedelta(seconds=_CANDLE_MINUTE_SECONDS)
+        if exchange == ExchangeEnum.KRAKEN_EQUITIES:
+            if is_cme_closed(now):
+                return None
+            silence_start = max(silence_start, last_cme_reopen(now))
+        silent_seconds = (now - silence_start).total_seconds()
+        if silent_seconds < threshold_seconds:
+            return None
+        return _Silence(exchange, int(silent_seconds), threshold_seconds, latest_open_at)
+
+    async def _guarded_live_candle_silence(
+        self, row: MarketDataFreshnessRow, now: datetime
+    ) -> _Silence | None:
+        """Check the live candles so that a failed read can't skip other exchanges.
+
+        Args:
+            row: Newest candle of any kind of an exchange that is not silent.
+            now: Reference instant of the tick.
+
+        Returns:
+            The silence, or ``None`` when there is none or the read failed.
+        """
+        try:
+            return await self._live_candle_silence(row, now)
+        except Exception:
+            logger.exception(
+                "MarketDataWatchdog: live candle check for %s failed; continuing", row["exchange"]
+            )
+            return None
+
+    async def _live_candle_silence(
+        self, row: MarketDataFreshnessRow, now: datetime
+    ) -> _Silence | None:
+        """Return the silence of an exchange whose candles are only refilled.
+
+        The search is bounded to the threshold, so the newest live candle is
+        remembered between ticks. Without one, for example right after a
+        start, the clock begins at the first check.
+
+        Args:
+            row: Newest candle of any kind of an exchange that is not silent.
+            now: Reference instant of the tick.
+
+        Returns:
+            The silence, or ``None`` while candles are built from live trades,
+            before the threshold, or when the exchange is unmonitored.
+        """
+        exchange = row["exchange"]
+        latest_open_at = row["latest_open_at"]
+        threshold_seconds = min(self.threshold_for(exchange), LIVE_CANDLE_THRESHOLD_SECONDS)
+        if threshold_seconds <= 0 or latest_open_at is None:
+            return None
+        minute = timedelta(seconds=_CANDLE_MINUTE_SECONDS)
+        evidence = await self._repo.get_live_candle_evidence(
+            exchange=exchange, since=now - timedelta(seconds=threshold_seconds) - minute, now=now
+        )
+        live_open_at = evidence["latest_open_at"]
+        if live_open_at is not None:
+            self._live_candle_seen[exchange] = live_open_at
+            return None
+        seen = self._live_candle_seen.setdefault(exchange, now - minute)
+        silent_seconds = (now - seen - minute).total_seconds()
+        if silent_seconds < threshold_seconds:
+            return None
+        received_at = evidence["trade_received_at"]
+        executed_at = evidence["trade_executed_at"]
+        details: JsonObject = {"last_trade_age_seconds": None, "last_trade_late_seconds": None}
+        if received_at is not None and executed_at is not None:
+            details["last_trade_age_seconds"] = round((now - received_at).total_seconds())
+            details["last_trade_late_seconds"] = round((received_at - executed_at).total_seconds())
+        return _Silence(
+            exchange,
+            int(silent_seconds),
+            threshold_seconds,
+            latest_open_at,
+            reason="live_candles_stopped",
+            details=details,
+        )
+
+    async def _publish_silence_burst(self, silence: _Silence) -> None:
         """Publish one 3-frame synthetic WARNING heartbeat burst.
 
         Mirrors the launcher's park-heartbeat mechanics: 3 frames
@@ -455,12 +581,9 @@ class MarketDataWatchdog:
         (level-triggered).
 
         Args:
-            exchange: Silent exchange identifier.
-            silent_seconds: Whole seconds since the exchange's last
-                candle minute ended (or since the last CME reopen).
-            threshold_seconds: Effective threshold that was exceeded.
-            latest_open_at: ``open_at`` of the exchange's newest candle.
+            silence: The silence to report.
         """
+        exchange = silence.exchange
         publisher = self._msg_publisher
         if publisher is None:
             return
@@ -475,11 +598,12 @@ class MarketDataWatchdog:
                 meta: JsonObject = {
                     "synthetic": True,
                     "origin": "market_data_watchdog",
-                    "reason": "exchange_silent",
+                    "reason": silence.reason,
                     "exchange": exchange,
-                    "silent_seconds": silent_seconds,
-                    "threshold_seconds": threshold_seconds,
-                    "latest_candle_open_at": latest_open_at.isoformat(),
+                    "silent_seconds": silence.silent_seconds,
+                    "threshold_seconds": silence.threshold_seconds,
+                    "latest_candle_open_at": silence.latest_open_at.isoformat(),
+                    **silence.details,
                 }
                 frame = HeartbeatData(
                     public_id=str(uuid7()),
@@ -489,7 +613,7 @@ class MarketDataWatchdog:
                     component=f"{WATCHDOG_HEARTBEAT_COMPONENT}.{exchange}",
                     sequence=sequence,
                     status=HealthStatusEnum.WARNING,
-                    lag_ms=silent_seconds * 1000,
+                    lag_ms=silence.silent_seconds * 1000,
                     meta=meta,
                 )
                 await publisher.send(topic, frame)

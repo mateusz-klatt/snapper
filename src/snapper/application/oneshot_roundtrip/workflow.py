@@ -4,6 +4,7 @@ import math
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import cast
 
@@ -61,6 +62,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripRequest
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalIds
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
+from snapper.application.oneshot_roundtrip.venue import VENUE_INCIDENTS
 from snapper.application.oneshot_roundtrip.venue import require_buy_venue_read
 from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.process_manager.config_resolver import load_current_process_configs
@@ -78,8 +80,6 @@ from snapper.application.trade.live_wallet_admission import wallet_command_admis
 from snapper.core.engine_orders import ENGINE_BUY_ID
 from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
-from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
-from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -93,6 +93,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
+from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.repository import SQLAlchemyRepository
@@ -104,6 +105,8 @@ from snapper.data.repository_types import TradeCommandInsertRow
 _NOT_HANDLED = AdmissionResult(False, None)
 _HANDLED = AdmissionResult(True, None)
 _IDLE = AdvanceResult(None, None, None)
+_INCIDENT_REPORT_WINDOW = timedelta(hours=1)
+"""Age up to which a finished incident is reported, so later restarts stay silent."""
 _CLAIM_RACE = "uq_oneshot_roundtrip_strategy_name"
 _CLAIM_COLUMN = "oneshot_roundtrip_journal.strategy_name"
 
@@ -191,7 +194,7 @@ async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: Signa
 
     Ensures no claimed BUY or SELL vanishes silently in routing, drawdown, or
     target-already-reached sizing guards without updating the journal. A sell
-    refused with a code in :data:`LIVE_HALT_RETRYABLE_CODES` before its
+    refused with a code in :data:`EXIT_RETRYABLE_CODES` before its
     deadline returns to ``buy_filled`` so the next poll retries the exit.
 
     Args:
@@ -309,7 +312,7 @@ async def _advance_row(
         stored_decimal(row.quantity_text), stored_decimal(row.max_order_base_qty_text)
     )
     if row.phase == PHASE_DONE:
-        return AdvanceResult(None, row.phase, row.outcome)
+        return _finished(row, request.now)
     if row.phase == PHASE_BUY_SENT:
         return await _advance_buy_sent(session, row, request)
     if row.phase == PHASE_BUY_FILLED:
@@ -606,7 +609,7 @@ async def _advance_buy_filled(
     if blocked is not None:
         return await _commit_incident(session, row, request.now, blocked)
     venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
-    if venue in {"open-order", "fee-asset"}:
+    if venue in VENUE_INCIDENTS:
         return await _commit_incident(session, row, request.now, venue)
     if venue != "ready" or request.price is None or not request.allow_publish:
         return AdvanceResult(None, PHASE_BUY_FILLED, None)
@@ -686,7 +689,7 @@ async def _finish_sell(
 ) -> AdvanceResult:
     """Finish a flat exit only with its current private venue evidence."""
     venue = await venue_evidence(session, row.id, row.sell_command_public_id, utc_now())
-    if venue in {"open-order", "fee-asset"}:
+    if venue in VENUE_INCIDENTS:
         return await _commit_incident(session, row, request.now, venue)
     if venue == "ready":
         return await _commit_success(session, row, request)
@@ -1340,10 +1343,10 @@ async def _insert_admitted_command(
             session,
         )
     except LiveSubmitRefusalError as exc:
-        if exc.refusal_reason == LIVE_HALT_STATE_UNAVAILABLE and isinstance(
-            exc.__cause__, (OSError, SQLAlchemyError)
-        ):
-            return await _recover_interrupted_halt_refusal(repository, session, request)
+        if _interrupted_the_transaction(exc):
+            return await _recover_interrupted_refusal(
+                repository, session, request, exc.refusal_reason
+            )
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     identity = request.identity_factory()
     reason = _admitted_leg_incident(row, side, utc_now())
@@ -1387,6 +1390,10 @@ async def _insert_admitted_command(
             await admission(session)
             await admit_live_create(session, command)
     except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
+        if _interrupted_the_transaction(exc):
+            return await _recover_interrupted_refusal(
+                repository, session, request, exc.refusal_reason
+            )
         return await _refuse_admitted_leg(session, row, side, exc.refusal_reason, utc_now())
     except IntegrityError as exc:
         await session.rollback()
@@ -1402,8 +1409,18 @@ async def _insert_admitted_command(
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
 
 
-async def _recover_interrupted_halt_refusal(
-    repository: SQLAlchemyRepository, session: AsyncSession, request: AdmissionRequest
+def _interrupted_the_transaction(
+    refusal: LiveSubmitRefusalError | OrderResolutionRefusalError,
+) -> bool:
+    """Return whether a timeout or a database error caused the refusal."""
+    return isinstance(refusal.__cause__, (OSError, SQLAlchemyError))
+
+
+async def _recover_interrupted_refusal(
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    request: AdmissionRequest,
+    reason: str,
 ) -> AdmissionResult:
     """Release the interrupted transaction before refusing the exact signal.
 
@@ -1415,6 +1432,7 @@ async def _recover_interrupted_halt_refusal(
         repository: Repository that owns the journal.
         session: Admission transaction that was interrupted.
         request: Original routed signal and shard scope.
+        reason: Stable refusal code of the interrupted check.
 
     Returns:
         The handled result without a command.
@@ -1429,7 +1447,7 @@ async def _recover_interrupted_halt_refusal(
             exchange=request.exchange,
             instrument=request.instrument,
             shard_key=request.shard_key,
-            reason=LIVE_HALT_STATE_UNAVAILABLE,
+            reason=reason,
             ownership=request.ownership,
         ),
     )
@@ -1445,10 +1463,11 @@ async def _refuse_admitted_leg(
 ) -> AdmissionResult:
     """End the round trip on a refusal, or release the exit claim for another poll.
 
-    The sell only closes the proven long. An unreadable halt latch, or a
-    reduction that is not provable yet, returns the journal to ``buy_filled``,
-    so the next poll claims the exit again with fresh evidence until the exit
-    deadline. Every other refusal, and any refusal of the buy, is an incident.
+    The sell only closes the proven long. An unreadable halt latch, a
+    reduction that is not provable yet, or an unresolved order on the scope
+    returns the journal to ``buy_filled``, so the next poll claims the exit
+    again with fresh evidence until the exit deadline. Every other refusal,
+    and any refusal of the buy, is an incident.
 
     Args:
         session: Reserved write transaction.
@@ -1460,7 +1479,7 @@ async def _refuse_admitted_leg(
     Returns:
         The handled result after commit.
     """
-    if side == "buy" or reason not in LIVE_HALT_RETRYABLE_CODES:
+    if side == "buy" or reason not in EXIT_RETRYABLE_CODES:
         await _commit_incident(session, row, now, reason)
         return _HANDLED
     logger.warning("One-shot exit for {} waits for the next poll: {}", row.strategy_name, reason)
@@ -1733,8 +1752,28 @@ async def _commit_incident(
     row.outcome = OUTCOME_INCIDENT
     row.incident_reason = reason[:256]
     row.updated_at = now
+    result = _finished(row, now)
     await _commit_session(session)
-    return AdvanceResult(None, PHASE_DONE, OUTCOME_INCIDENT)
+    return result
+
+
+def _finished(row: OneshotRoundtripJournal, now: datetime) -> AdvanceResult:
+    """Describe a finished round trip and name an incident that may leave a position open.
+
+    Args:
+        row: Journal row in its terminal phase.
+        now: Time of the poll.
+
+    Returns:
+        The outcome, with the incident's reason when the buy was admitted and
+        the incident is recent.
+    """
+    exposed = (
+        row.outcome == OUTCOME_INCIDENT
+        and row.buy_command_public_id is not None
+        and now - row.updated_at <= _INCIDENT_REPORT_WINDOW
+    )
+    return AdvanceResult(None, row.phase, row.outcome, row.incident_reason if exposed else None)
 
 
 async def _commit_success(

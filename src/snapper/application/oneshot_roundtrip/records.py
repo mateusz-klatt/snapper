@@ -99,11 +99,20 @@ class PublishedSignal:
 
 @dataclass(frozen=True)
 class AdvanceResult:
-    """Poll outcome. ``envelope`` is set only for a committed unpublished claim."""
+    """Poll outcome.
+
+    Attributes:
+        envelope: Signal to publish, set only for a committed unpublished claim.
+        phase: Journal phase after the poll.
+        outcome: Outcome of a finished round trip.
+        open_incident: Reason of a recent incident after the buy was admitted.
+            The bought position may still be open, and nothing closes it any more.
+    """
 
     envelope: PublishedSignal | None
     phase: str | None
     outcome: str | None
+    open_incident: str | None = None
 
 
 @dataclass(frozen=True)

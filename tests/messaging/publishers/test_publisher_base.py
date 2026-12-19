@@ -10,6 +10,7 @@ from collections.abc import Callable
 from collections.abc import ItemsView
 from collections.abc import Iterator
 from collections.abc import KeysView
+from collections.abc import Sequence
 from collections.abc import ValuesView
 from dataclasses import replace
 from datetime import UTC
@@ -28,6 +29,7 @@ from unittest.mock import patch
 
 import pytest
 import zmq
+import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
@@ -36,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.process_manager.launcher import _TOTAL_RESET_UPTIME_S
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.core.process_exit import UpstreamUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -66,9 +69,11 @@ from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
+from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers.base import _CANDLE_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
+from snapper.messaging.publishers.base import _CANDLE_WRITER_TIMEOUT_MAX_RETRIES
 from snapper.messaging.publishers.base import _DARK_FEED_EXIT_CEILING_S
 from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
@@ -122,11 +127,6 @@ def _isolate_egress_state() -> Iterator[None]:
     reset_egress_pool()
     yield
     reset_egress_pool()
-
-
-def zmq_socket_stub(**kwargs: Any) -> SimpleNamespace:
-    """Create a stub ZMQ socket for testing."""
-    return SimpleNamespace(setsockopt=lambda o, v: None, **kwargs)
 
 
 class DummyClient(SimpleNamespace):
@@ -720,7 +720,7 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
 
     Given: A publisher that does not override the venue health hook.
     When: One heartbeat tick is built,
-    Then: The meta object carries only the three standard keys, so every
+    Then: The meta object carries only the standard keys, so every
         existing publisher's heartbeat is byte-identical to before the hook.
 
     Returns:
@@ -738,6 +738,8 @@ async def test_heartbeat_omits_the_venue_key_when_nothing_is_contributed(
         "symbols": ["BTC-USD"],
         "symbol_count": 1,
         "running": False,
+        "candle_rows_lost": 0,
+        "tick_writer": pub._tick_writer_snapshot(),
     }
 
 
@@ -852,7 +854,7 @@ async def test_start_warns_on_symbol_limit(monkeypatch: pytest.MonkeyPatch) -> N
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -927,7 +929,7 @@ def _mock_start_runtime(pub: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -2938,17 +2940,331 @@ async def test_stop_disconnects_and_closes() -> None:
         disconnect=disconnect,
         stop_health_loop=stop_health_loop,
     )
-    pub.publisher = zmq_socket_stub(close=Mock())
-    pub.subscriber = zmq_socket_stub(close=Mock())
-    term = Mock()
-    pub.context = SimpleNamespace(term=term)
+    context = zmq.asyncio.Context()
+    publisher = context.socket(zmq.PUB)
+    subscriber = context.socket(zmq.SUB)
+    pub.context = context
+    pub.publisher = ValidatedPublisher(publisher)
+    pub.subscriber = ValidatedSubscriber(subscriber)
     await pub.stop()
     stop_health_loop.assert_awaited_once()
     disconnect.assert_awaited_once()
     assert pub._exchange_client is None
-    assert pub.publisher.close.called
-    assert pub.subscriber.close.called
-    assert term.called
+    assert (publisher.closed, subscriber.closed, context.closed) == (True, True, True)
+    assert (pub.publisher, pub.subscriber, pub.context) == (None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [
+        (ConnectionError("venue is down"), UpstreamUnavailableError),
+        (asyncio.CancelledError(), asyncio.CancelledError),
+    ],
+)
+async def test_failed_start_releases_every_context(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException, raised: type[BaseException]
+) -> None:
+    """A restart loop leaves no open ZMQ context behind.
+
+    Given: An exchange connection that fails or is cancelled on every attempt.
+    When: The publisher is started three times and never stopped.
+    Then: Each error is raised, and every context and socket is closed.
+    """
+    contexts: list[zmq.asyncio.Context] = []
+    sockets: list[zmq.asyncio.Socket] = []
+    real_context = zmq.asyncio.Context
+    real_wrappers = (base_module.ValidatedPublisher, base_module.ValidatedSubscriber)
+
+    def tracked_context() -> zmq.asyncio.Context:
+        contexts.append(real_context())
+        return contexts[-1]
+
+    def tracked_publisher(socket: zmq.asyncio.Socket) -> ValidatedPublisher:
+        sockets.append(socket)
+        return real_wrappers[0](socket)
+
+    def tracked_subscriber(socket: zmq.asyncio.Socket) -> ValidatedSubscriber:
+        sockets.append(socket)
+        return real_wrappers[1](socket)
+
+    for _ in range(3):
+        pub: Any = DummyPublisher(symbols=["BTC-USD"])
+        _mock_start_runtime(pub, monkeypatch)
+        monkeypatch.setattr(base_module.zmq.asyncio, "Context", tracked_context)
+        monkeypatch.setattr(base_module, "ValidatedPublisher", tracked_publisher)
+        monkeypatch.setattr(base_module, "ValidatedSubscriber", tracked_subscriber)
+        client: Any = DummyClient()
+        client.connect = AsyncMock(side_effect=failure)
+        client.disconnect = AsyncMock()
+        pub._create_exchange_client = lambda client=client: client
+        with pytest.raises(raised):
+            await pub.start()
+        client.disconnect.assert_awaited_once()
+        assert pub._exchange_client is None
+        assert pub.running is False
+        assert (pub.publisher, pub.msg_publisher, pub.subscriber) == (None, None, None)
+        assert pub.context is None
+
+    assert [context.closed for context in contexts] == [True] * 3
+    assert [socket.closed for socket in sockets] == [True] * 6
+
+
+@pytest.mark.asyncio
+async def test_failed_start_keeps_its_error_when_the_disconnect_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disconnect that fails as well never hides why the start failed.
+
+    Given: A venue that refuses the connection and then fails the disconnect.
+    When: The publisher starts.
+    Then: The connection error is raised and the client is dropped.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    client: Any = DummyClient()
+    client.connect = AsyncMock(side_effect=ValueError("bad configuration"))
+    client.disconnect = AsyncMock(side_effect=RuntimeError("socket is gone"))
+    pub._create_exchange_client = lambda: client
+    with pytest.raises(ValueError, match="bad configuration"):
+        await pub.start()
+    client.disconnect.assert_awaited_once()
+    assert pub._exchange_client is None
+
+
+@pytest.mark.asyncio
+async def test_failed_start_without_a_client_releases_its_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that can't be built leaves nothing to disconnect.
+
+    Given: An exchange client whose construction fails.
+    When: The publisher starts.
+    Then: The error is raised and the context is released.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub._create_exchange_client = Mock(side_effect=ValueError("no such venue"))
+    with pytest.raises(ValueError, match="no such venue"):
+        await pub.start()
+    assert (pub.context, pub._exchange_client) == (None, None)
+
+
+class _CrashRun:
+    """A started publisher with a real ZMQ context and one loop that never ends."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Build the publisher, keeping the real gather and the real context."""
+        gather = asyncio.gather
+        context_type = zmq.asyncio.Context
+        wrappers = (base_module.ValidatedPublisher, base_module.ValidatedSubscriber)
+        self.pub: Any = DummyPublisher(symbols=["BTC-USD"])
+        _mock_start_runtime(self.pub, monkeypatch)
+        monkeypatch.setattr(asyncio, "gather", gather)
+        monkeypatch.setattr(base_module, "ValidatedPublisher", wrappers[0])
+        monkeypatch.setattr(base_module, "ValidatedSubscriber", wrappers[1])
+        monkeypatch.setattr(base_module, "_CRASH_CANCEL_STEP_S", 0.05)
+        self.context = context_type()
+        monkeypatch.setattr(base_module.zmq.asyncio, "Context", lambda: self.context)
+        self.client: Any = DummyClient()
+        self.client.disconnect = AsyncMock()
+        self.pub._create_exchange_client = lambda: self.client
+        self.pub._symbol_aliases_loop = self._endless_loop
+        self.endless_loop_ended = False
+
+    async def _endless_loop(self) -> None:
+        """Run until cancelled, like a loop that waits for a message."""
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.endless_loop_ended = True
+
+    def assert_released(self) -> None:
+        """Check that nothing of the crashed publisher is left."""
+        assert self.pub.running is False
+        assert self.endless_loop_ended
+        self.client.disconnect.assert_awaited_once()
+        assert self.context.closed
+        assert (self.pub.context, self.pub.publisher, self.pub.subscriber) == (None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_crashed_publisher_writes_its_queue_and_releases_everything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash ends the other loops only after the queued rows are written.
+
+    Given: A running publisher with a queued tick and a working writer.
+    When: One of its loops raises.
+    Then: The tick is written, all resources are released, and the error is raised.
+    """
+    run = _CrashRun(monkeypatch)
+    written: list[str] = []
+
+    async def crash() -> None:
+        run.pub._tick_write_queue.put_nowait("tick")
+        raise RuntimeError("heartbeat failed")
+
+    async def write_once_stopping() -> None:
+        while run.pub.running:
+            await asyncio.sleep(0)
+        written.append(run.pub._tick_write_queue.get_nowait())
+        run.pub._tick_write_queue.task_done()
+
+    run.pub._heartbeat_loop = crash
+    run.pub._tick_writer_loop = write_once_stopping
+    with pytest.raises(RuntimeError, match="heartbeat failed"):
+        await run.pub.start()
+    assert written == ["tick"]
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+async def test_crashed_publisher_does_not_wait_for_a_dead_writer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The drain has a deadline, because a dead writer never empties its queue.
+
+    Given: A queued trade and a trade writer that dies.
+    When: The crash cleanup waits for the queue past its deadline.
+    Then: The abandoned row is logged, all resources are released, and the error is raised.
+    """
+    run = _CrashRun(monkeypatch)
+    monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.05)
+
+    async def die() -> None:
+        run.pub._trade_write_queue.put_nowait({})
+        raise RuntimeError("writer died")
+
+    run.pub._trade_writer_loop = die
+    sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(RuntimeError, match="writer died"):
+            await asyncio.wait_for(run.pub.start(), 10)
+    finally:
+        logger.remove(sink_id)
+    assert "abandoned rows: ticks=0 candles=0 trades=1" in caplog.text
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pipeline", ["tick", "candle", "trade"])
+async def test_crashed_publisher_does_not_wait_for_a_stuck_writer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, pipeline: str
+) -> None:
+    """A writer that lives but makes no progress doesn't keep the client connected.
+
+    Given: A queued row and a writer that waits without end, as on a blocked database.
+    When: Another loop crashes and the cleanup waits for the queue past its deadline.
+    Then: The abandoned row is logged, all resources are released, and the error is raised.
+    """
+    run = _CrashRun(monkeypatch)
+    monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.05)
+    queue = getattr(run.pub, f"_{pipeline}_write_queue")
+
+    async def crash() -> None:
+        await asyncio.sleep(0)
+        queue.put_nowait({"instrument_public_id": "instrument", "timestamp": datetime.now(UTC)})
+        raise RuntimeError("heartbeat failed")
+
+    run.pub._heartbeat_loop = crash
+    setattr(run.pub, f"_{pipeline}_writer_loop", run._endless_loop)
+    sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(RuntimeError, match="heartbeat failed"):
+            await asyncio.wait_for(run.pub.start(), 10)
+    finally:
+        logger.remove(sink_id)
+    assert f"{pipeline}s=1" in caplog.text
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+async def test_publisher_that_fails_between_its_loops_is_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start that fails after its first loops also ends those loops.
+
+    Given: A publisher whose first loops run while its candle setup fails.
+    When: The publisher starts.
+    Then: The setup error is raised and all resources are released.
+    """
+    run = _CrashRun(monkeypatch)
+
+    async def fail_setup(*_args: object) -> list[str]:
+        await asyncio.sleep(0)
+        raise ValueError("no timeframes")
+
+    run.pub._configure_candle_consumers = fail_setup
+    with pytest.raises(ValueError, match="no timeframes"):
+        await run.pub.start()
+    run.assert_released()
+
+
+@pytest.mark.asyncio
+async def test_error_during_a_requested_stop_leaves_the_cleanup_to_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loop that fails while the publisher stops starts no second cleanup.
+
+    Given: A publisher whose stop has already been requested.
+    When: One of its loops raises.
+    Then: The error is raised and the resources stay for the running stop.
+    """
+    run = _CrashRun(monkeypatch)
+
+    async def fail_while_stopping() -> None:
+        run.pub.running = False
+        raise RuntimeError("late failure")
+
+    run.pub._heartbeat_loop = fail_while_stopping
+    with pytest.raises(RuntimeError, match="late failure"):
+        await run.pub.start()
+    run.client.disconnect.assert_not_awaited()
+    assert not run.context.closed
+    await run.pub.stop()
+    assert run.context.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stuck", [False, True])
+async def test_crash_cleanup_survives_a_stop_that_fails_or_never_ends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stuck: bool
+) -> None:
+    """The crash error and the socket release don't depend on a working stop.
+
+    Given: A stop that raises, or one that ignores every cancellation it gets.
+    When: A loop of the publisher raises.
+    Then: The first error is raised, and the context is released in both cases.
+    """
+    run = _CrashRun(monkeypatch)
+    monkeypatch.setattr(base_module, "_CRASH_DRAIN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(base_module, "_CRASH_CANCEL_STEP_S", 0.01)
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def broken_stop() -> None:
+        if not stuck:
+            raise RuntimeError("stop failed")
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        stopped.set()
+
+    run.pub._heartbeat_loop = AsyncMock(side_effect=RuntimeError("heartbeat failed"))
+    run.pub.stop = broken_stop
+    sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
+    try:
+        with pytest.raises(RuntimeError, match="heartbeat failed"):
+            await asyncio.wait_for(run.pub.start(), 10)
+    finally:
+        logger.remove(sink_id)
+    assert run.context.closed
+    assert run.endless_loop_ended
+    assert ("Stop after a crash failed" in caplog.text) is not stuck
+    release.set()
+    if stuck:
+        await stopped.wait()
 
 
 @pytest.mark.asyncio
@@ -2982,7 +3298,7 @@ async def test_start_handles_cancelled_tasks(monkeypatch: pytest.MonkeyPatch) ->
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -3624,7 +3940,7 @@ async def test_start_skips_trade_loop_when_unsupported(monkeypatch: pytest.Monke
         def socket(self, *_args: Any) -> DummySock:
             return DummySock()
 
-        def term(self) -> None:
+        def destroy(self, linger: int | None = None) -> None:
             return None
 
     monkeypatch.setattr("snapper.messaging.publishers.base.zmq.asyncio.Context", lambda: DummyCtx())
@@ -3815,7 +4131,7 @@ async def test_symbol_aliases_loop_handles_settings_update(
     subscriber.recv_multipart.side_effect = recv
     pub.subscriber = subscriber
     pub.running = True
-    handle_mock = MagicMock()
+    handle_mock = AsyncMock()
     monkeypatch.setattr(pub, "_handle_settings_update", handle_mock)
     await pub._symbol_aliases_loop()
     handle_mock.assert_called_once()
@@ -3827,7 +4143,7 @@ async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -
 
     Given a valid settings update payload,
     When _handle_settings_update is called,
-    Then the settings cache is updated with the new value.
+    Then the named setting is read again and the value in the message is not used.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
     envelope = SettingChangedData(
@@ -3840,13 +4156,13 @@ async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -
         timestamp=datetime(2024, 1, 1, tzinfo=UTC),
     )
     payload = envelope.to_json().encode()
-    mock_instance = SimpleNamespace(_cache={}, _parse_value=lambda v: v)
+    service = AsyncMock()
     monkeypatch.setattr(
         "snapper.messaging.publishers.base.SettingsService.get_instance",
-        lambda: mock_instance,
+        lambda: service,
     )
-    pub._handle_settings_update(payload, "kraken")
-    assert mock_instance._cache["test_key"] == "test_value"
+    await pub._handle_settings_update(payload, "kraken")
+    service.refresh_key.assert_awaited_once_with("test_key")
 
 
 @pytest.mark.asyncio
@@ -3858,7 +4174,7 @@ async def test_handle_settings_update_invalid_json() -> None:
     Then no exception is raised.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
-    pub._handle_settings_update(b"not-json", "kraken")
+    await pub._handle_settings_update(b"not-json", "kraken")
 
 
 @pytest.mark.asyncio
@@ -3884,7 +4200,7 @@ async def test_handle_settings_update_no_instance(monkeypatch: pytest.MonkeyPatc
         "snapper.messaging.publishers.base.SettingsService.get_instance",
         lambda: None,
     )
-    pub._handle_settings_update(payload, "kraken")
+    await pub._handle_settings_update(payload, "kraken")
 
 
 class TestPublisherDedup:
@@ -4405,7 +4721,7 @@ class TestFeedPublisherCoverage:
 
         Given: A running publisher with LVC,
         When: stop is called,
-        Then: Sockets closed and context terminated.
+        Then: The context is destroyed with its sockets.
         """
         mock_settings = MagicMock()
         mock_settings.zmq_broker_xsub = "tcp://127.0.0.1:7500"
@@ -4424,8 +4740,8 @@ class TestFeedPublisherCoverage:
         publisher.running = True
         await publisher.stop()
         assert publisher.running is False
-        mock_pub_socket.close.assert_called_once()
-        mock_context.term.assert_called_once()
+        mock_context.destroy.assert_called_once_with(linger=0)
+        assert publisher.publisher is None
 
     @pytest.mark.asyncio
     @patch("snapper.config.settings.get_settings")
@@ -6524,11 +6840,13 @@ async def test_candle_lock_timeout_preserves_actual_pending_repair_output() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sqlstate", ["55P03", "57014", "40001", "40P01", None])
 async def test_candle_lock_timeout_scope_uses_structured_code_only(sqlstate: str | None) -> None:
-    """Only structured lock failures gain candle retention.
+    """Only structured transient failures gain candle retention.
 
     Given: a structured PostgreSQL error or an unstructured lock hint,
     When: the candle writer classifies the failed batch,
-    Then: only SQLSTATE 55P03 retains the batch and queue debt for recovery.
+    Then: a lock timeout, serialization failure, deadlock or statement
+        timeout retains the batch and queue debt for recovery; the
+        unstructured hint drops the batch and counts it as lost.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     error = (
@@ -6540,15 +6858,79 @@ async def test_candle_lock_timeout_scope_uses_structured_code_only(sqlstate: str
     row = _publisher_candle_row("c1")
     pub._candle_write_queue.put_nowait(row)
     batch = [pub._candle_write_queue.get_nowait()]
-    if sqlstate == "55P03":
+    if sqlstate is not None:
         with pytest.raises(_WriterSessionLostError):
             await pub._flush_candle_writer_batch(batch)
         assert batch == [row]
         assert pub._candle_write_queue._unfinished_tasks == 1
+        assert pub._candle_rows_lost == 0
     else:
         await pub._flush_candle_writer_batch(batch)
         assert batch == []
         await asyncio.wait_for(pub._candle_write_queue.join(), 1)
+        assert pub._candle_rows_lost == 1
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_keeps_timing_out_is_dropped_after_bounded_retries() -> None:
+    """A statement that is always too slow cannot hold the candle writer forever.
+
+    Given: a candle batch whose every write is cancelled by statement_timeout,
+    When: the writer retries it up to the bound and then once more,
+    Then: it is retained for each bounded retry, then dropped and counted as
+        lost, and the retry count starts again for the next batch.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("57014"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    row = _publisher_candle_row("c1")
+    pub._candle_write_queue.put_nowait(row)
+    batch = [pub._candle_write_queue.get_nowait()]
+    for _ in range(_CANDLE_WRITER_TIMEOUT_MAX_RETRIES):
+        with pytest.raises(_WriterSessionLostError):
+            await pub._flush_candle_writer_batch(batch)
+        assert batch == [row]
+    await pub._flush_candle_writer_batch(batch)
+    assert batch == []
+    await asyncio.wait_for(pub._candle_write_queue.join(), 1)
+    assert (pub._candle_rows_lost, pub._candle_timeout_retries) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_committed_batch_resets_the_statement_timeout_retries() -> None:
+    """A success between timeouts gives the next slow batch its full retry budget.
+
+    Given: a batch retained once after a statement timeout,
+    When: its retry commits,
+    Then: the timeout retry count is zero again and nothing is lost.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("57014"))
+    pub.repository = cast(
+        Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=[error, None]))
+    )
+    pub._mark_candle_writes_committed = MagicMock()
+    row = _publisher_candle_row("c1")
+    with pytest.raises(_WriterSessionLostError):
+        await pub._flush_candle_batch([row])
+    assert pub._candle_timeout_retries == 1
+    await pub._flush_candle_batch([row])
+    assert (pub._candle_timeout_retries, pub._candle_rows_lost) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_row_skipped_for_integrity_counts_as_lost() -> None:
+    """A row the database rejects for integrity is dropped and counted.
+
+    Given: a batch whose first write and single-row retry both raise IntegrityError,
+    When: the candle writer flushes it,
+    Then: the row is skipped and the lost-row count grows by one.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    error = IntegrityError("INSERT", {}, Exception("duplicate"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    await pub._flush_candle_batch([_publisher_candle_row("c1")])
+    assert pub._candle_rows_lost == 1
 
 
 @pytest.mark.asyncio
@@ -7117,7 +7499,9 @@ async def test_tick_writer_queue_drop_oldest_balances_task_done() -> None:
     for i in range(3):
         await queue.put(_dummy_tick_row(i))
     _tick_writer_drop_counters.clear()
-    _enqueue_or_drop_oldest_tick_write(queue, _dummy_tick_row(99), "test-label")
+    evicted = _enqueue_or_drop_oldest_tick_write(queue, _dummy_tick_row(99), "test-label")
+    assert evicted is not None
+    assert evicted["sequence_id"] == 0
     assert queue.qsize() == 3
     while not queue.empty():
         queue.get_nowait()
@@ -10129,7 +10513,8 @@ def test_enqueue_finalized_candles_forgets_evicted_write_sequence() -> None:
 
     Given: a full candle writer queue containing one tracked row,
     When: another finalized row is enqueued,
-    Then: sequence tracking for the evicted row is removed.
+    Then: sequence tracking for the evicted row is removed and the row
+        counts as lost in the heartbeat.
     """
     pub = DummyPublisher(symbols=["BTC-USD", "ETH-USD"])
     pub._candle_write_queue = asyncio.Queue(maxsize=1)
@@ -10146,8 +10531,10 @@ def test_enqueue_finalized_candles_forgets_evicted_write_sequence() -> None:
     first_tracking = pub._candle_write_sequence_by_row_id[id(first)]
     assert first_tracking.row is first
     assert first_tracking.sequence == 1
+    assert pub._candle_rows_lost == 0
     pub._enqueue_finalized_candles([("ETH-USD", second)], ExchangeEnum.KRAKEN, "kraken")
     assert id(first) not in pub._candle_write_sequence_by_row_id
+    assert pub._candle_rows_lost == 1
     second_tracking = pub._candle_write_sequence_by_row_id[id(second)]
     assert second_tracking.row is second
     assert second_tracking.sequence == 2
@@ -11240,7 +11627,8 @@ async def test_publish_synthesized_candle_forgets_evicted_write_sequence() -> No
 
     Given: a full candle writer queue containing a tracked native correction,
     When: a synthesized candle publish enqueues another row,
-    Then: the evicted correction row's sequence tracking is removed.
+    Then: the evicted correction row's sequence tracking is removed and the
+        row counts as lost.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     pub.running = True
@@ -11254,6 +11642,40 @@ async def test_publish_synthesized_candle_forgets_evicted_write_sequence() -> No
     await pub._publish_synthesized_candle(synth, ExchangeEnum.KRAKEN, "5m")
     assert id(tracked) not in pub._candle_write_sequence_by_row_id
     assert pub._candle_write_queue.qsize() == 1
+    assert pub._candle_rows_lost == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_evicted_while_the_writer_holds_a_locked_batch_count_as_lost() -> None:
+    """A writer stuck on lock timeouts loses rows through the full queue, and they are counted.
+
+    Given: a writer holding its batch after a lock timeout and a full write queue,
+    When: two more finalized rows arrive,
+    Then: the held batch is intact, two queued rows were evicted, and the
+        heartbeat meta reports two lost rows.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_write_queue = asyncio.Queue(maxsize=1)
+    pub._should_persist_row = lambda _kind, _exchange, _symbol: True
+    error = DBAPIError("INSERT", {}, _FakeTradePgError("55P03"))
+    pub.repository = cast(Repository, SimpleNamespace(upsert_candles=AsyncMock(side_effect=error)))
+    held = _finalized_row(open_at=_candle_minute(10, 0), complete=True)
+    pub._enqueue_finalized_candles([("BTC-USD", held)], ExchangeEnum.KRAKEN, "kraken")
+    batch = [pub._candle_write_queue.get_nowait()]
+    with pytest.raises(_WriterSessionLostError):
+        await pub._flush_candle_writer_batch(batch)
+    for minute in (1, 2, 3):
+        row = _finalized_row(open_at=_candle_minute(10, minute), complete=True)
+        pub._enqueue_finalized_candles([("BTC-USD", row)], ExchangeEnum.KRAKEN, "kraken")
+    published: list[HeartbeatData] = []
+
+    async def capture(_topic: str, message: HeartbeatData) -> None:
+        published.append(message)
+
+    pub._publish_heartbeat = capture
+    await pub._heartbeat_tick("feed.kraken")
+    assert batch == [held]
+    assert published[0].meta["candle_rows_lost"] == 2
 
 
 @pytest.mark.asyncio
@@ -14303,3 +14725,99 @@ def test_full_protected_queue_refuses_an_unprotected_sequenced_repair(
     assert list(pub._pending_candle_repairs) == [first, second]
     assert sequenced not in pub._unprotected_candle_repairs
     assert sequenced not in pub._repair_drop_key_by_repair_key
+
+
+class _FailingItems:
+    """A publisher whose item handler fails on chosen stream items."""
+
+    def __init__(self, items: Sequence[object], failing: set[int]) -> None:
+        """Wire a stream of ``items`` whose handler fails at the ``failing`` positions."""
+        self.handled: list[object] = []
+        self.publisher = DummyPublisher(symbols=["BTC-USD"])
+        self.publisher.running = True
+        self.catchup = MagicMock()
+
+        async def stream() -> AsyncIterator[object]:
+            for item in items:
+                yield item
+
+        async def handle(item: object, *_args: object) -> bool:
+            if item in items:
+                self.handled.append(item)
+                if len(self.handled) - 1 in failing:
+                    raise RuntimeError("identity read failed")
+                return True
+            return False
+
+        publisher = cast(Any, self.publisher)
+        publisher._exchange_client = SimpleNamespace()
+        publisher._subscribe_candle_stream = lambda _symbols, _timeframe: stream()
+        publisher._handle_candle_stream_item = handle
+        publisher._request_candle_catchup = self.catchup
+
+    async def run(self) -> int:
+        """Run the candle loop to its end and return how many items it took."""
+        await self.publisher._candle_loop(["BTC-USD"], "1m")
+        return len(self.handled)
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_goes_on_after_one_failed_candle_or_mark() -> None:
+    """One failure costs that item and not the whole stream.
+
+    Given: Two candles and a completion mark, of which the first candle and the
+        mark fail.
+    When: The candle loop runs.
+    Then: It takes every item and asks for a refill twice, but only the candle
+        counts as a lost row.
+    """
+    minute = _candle_minute(10, 0)
+    run = _FailingItems(
+        [
+            _candle_update(begin=minute),
+            TradeCandleMark(through=minute, generation=1, produced_at=minute),
+            _candle_update(begin=_candle_minute(10, 1)),
+        ],
+        failing={0, 1},
+    )
+    assert await run.run() == 3
+    assert run.publisher._candle_rows_lost == 1
+    assert run.catchup.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_ends_after_five_failures_in_a_row() -> None:
+    """A lasting fault still ends the loop, so that it restarts after a pause.
+
+    Given: Twelve candles of which the fifth alone succeeds.
+    When: The candle loop runs.
+    Then: The success starts the count again, and the loop ends at the tenth candle.
+    """
+    candles = [_candle_update(begin=_candle_minute(10, minute)) for minute in range(12)]
+    run = _FailingItems(candles, failing=set(range(12)) - {4})
+    assert await run.run() == 10
+    assert run.publisher._candle_rows_lost == 9
+    assert run.publisher._candle_item_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_candle_loop_never_skips_a_failed_break() -> None:
+    """A break that could not be applied ends the stream at once.
+
+    Given: A stream break whose handling fails, followed by a candle.
+    When: The candle loop runs.
+    Then: The candle is not taken, and the break does not count as a lost row.
+    """
+    minute = _candle_minute(10, 0)
+    brk = TradeCandleBreak(
+        reason=TradeCandleBreakReason.RESET,
+        generation=2,
+        lost_bars=0,
+        lost_from=None,
+        lost_through=None,
+        builder_kept=False,
+        arm_after=None,
+    )
+    run = _FailingItems([brk, _candle_update(begin=minute)], failing={0})
+    assert await run.run() == 1
+    assert run.publisher._candle_rows_lost == 0

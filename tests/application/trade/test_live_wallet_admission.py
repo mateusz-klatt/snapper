@@ -49,6 +49,7 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.trade import live_cap_exemption
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -73,6 +74,7 @@ from snapper.application.trade.trade_service import TradeService
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
@@ -80,6 +82,7 @@ from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+from snapper.core.live_wallet_risk import LIVE_SPOT_FINANCING_CONFLICT
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -103,19 +106,9 @@ from snapper.data.models import Base
 from snapper.data.models import Candle
 from snapper.data.models import Control
 from snapper.data.models import Instrument
-from snapper.data.models import InstrumentSpec
-from snapper.data.models import LiveHaltLatch
-from snapper.data.models import LiveLossAnchor
-from snapper.data.models import LiveLossFunding
-from snapper.data.models import LiveLossOutage
-from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
-from snapper.data.models import Order
-from snapper.data.models import OrderBookedFill
-from snapper.data.models import OrderResolutionFact
-from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
@@ -530,7 +523,11 @@ async def test_two_principals_share_one_database_fence(wallet_case: WalletCase) 
 
 @contextlib.asynccontextmanager
 async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WalletCase]:
-    """Seed the wallet in a unique schema of the opt-in scratch database."""
+    """Seed the wallet in a unique schema of the opt-in scratch database.
+
+    The schema gets every table. A list of the tables that admission reads goes
+    stale unnoticed, because the hosted checks skip these cases.
+    """
     assert _WITNESS_URL is not None
     url = _WITNESS_URL.render_as_string(hide_password=False)
     control, primary, rival = (SQLAlchemyRepository(url) for _ in range(3))
@@ -540,35 +537,8 @@ async def _postgresql_case(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Wal
             await connection.execute(CreateSchema(schema))
         _use_witness_schema(primary, schema)
         _use_witness_schema(rival, schema)
-        tables = [
-            model.__table__
-            for model in (
-                Wallet,
-                WalletCredential,
-                Setting,
-                Instrument,
-                InstrumentSpec,
-                Symbol,
-                Candle,
-                LiveHaltLatch,
-                Control,
-                Order,
-                TradeCommand,
-                OrderBookedFill,
-                OrderResolutionFact,
-                OrderResolutionGuard,
-                VenueEvent,
-                LiveWalletReservation,
-                LiveWalletReservationFact,
-                LiveWalletObservation,
-                LiveLossAnchor,
-                LiveLossSample,
-                LiveLossFunding,
-                LiveLossOutage,
-            )
-        ]
         async with primary.engine.begin() as connection:
-            await connection.run_sync(lambda sync: Base.metadata.create_all(sync, tables=tables))
+            await connection.run_sync(Base.metadata.create_all)
         await add_rows(primary, live_halt_row(latched=False))
         yield await _seed_wallet_case(primary, rival, monkeypatch)
     finally:
@@ -1385,7 +1355,7 @@ async def test_exit_passes_a_full_wallet_with_an_unsettled_order(
     Then: It reaches Kraken while any new buy is refused.
     """
     await wallet_case.observation("0.4", long="0.4")
-    unknown = wallet_case.request(0.2)
+    unknown = replace(wallet_case.request(0.2), leverage=leverage)
     await wallet_case.command(unknown)
     wallet_case.venue.create_order.side_effect = TimeoutError
     with pytest.raises(TimeoutError):
@@ -1402,7 +1372,7 @@ async def test_exit_passes_a_full_wallet_with_an_unsettled_order(
     await wallet_case.gate().submit(exit_order)
     assert wallet_case.venue.sent().client_order_id == exit_order.client_order_id
     with pytest.raises(CapsViolationError):
-        await wallet_case.command(wallet_case.request(0.01))
+        await wallet_case.command(replace(wallet_case.request(0.01), leverage=leverage))
 
 
 @pytest.mark.parametrize(("leverage", "reduce_only"), [(None, False), (2, False), (2, True)])
@@ -1411,7 +1381,7 @@ async def test_stale_long_cannot_authorize_an_uncovered_sale(
 ) -> None:
     """A checkpoint cannot justify a sale or a margin reversal.
 
-    Given: A stale long of one, one unresolved buy and little inventory.
+    Given: A stale long of one, one unresolved buy of the same financing and little inventory.
     When: An otherwise affordable sale could increase risk or lacks backing.
     Then: The transaction rolls back without committing another reservation.
     """
@@ -1420,7 +1390,7 @@ async def test_stale_long_cannot_authorize_an_uncovered_sale(
     checkpoint["wallet_public_id"] = wallet_case.credential.wallet_public_id
     await wallet_case.primary.upsert_checkpoint(checkpoint)
     await wallet_case.observation("0.1", long="0.3" if not reduce_only else "0.1")
-    await wallet_case.command(wallet_case.request(0.1))
+    await wallet_case.command(replace(wallet_case.request(0.1), leverage=leverage))
     sell = replace(
         wallet_case.request(0.2, OrderSideEnum.SELL), leverage=leverage, reduce_only=reduce_only
     )
@@ -1783,9 +1753,11 @@ async def test_id_less_fill_contradicting_a_zero_total_keeps_the_claim(
     await wallet_case.observation("1.5")
     sibling = replace(wallet_case.request(0.5, OrderSideEnum.SELL), symbol="BTC-USD")
     txid = await wallet_case.place(sibling)
-    await _record_executions(wallet_case, sibling.client_order_id, ("0.3",), None)
+    await _record_executions(
+        wallet_case, sibling.client_order_id, ("0.3",), None, instrument="BTC-USD"
+    )
     wallet_case.venue.finish(txid, "0", "canceled")
-    await _record_executions(wallet_case, sibling.client_order_id, (), "0")
+    await _record_executions(wallet_case, sibling.client_order_id, (), "0", instrument="BTC-USD")
     await wallet_case.refresh_after(120)
     await wallet_case.refresh_after(120)
     assert "closed" not in await wallet_case.facts(sibling.client_order_id)
@@ -3749,30 +3721,39 @@ async def test_over_cap_buy_requires_full_short_proof(
 
     Given: The venue reports a larger short than the local 1.2 BTC position.
     When: An order lacks opt-in, size, booking or reduce-only evidence at either gate.
-    Then: The original cap refusal survives without an exemption audit or venue call.
+    Then: The order is refused without an exemption audit or venue call, and only
+        missing booking evidence gets the retryable code.
     """
     await wallet_case.observation("0", short="1.3")
-    await _store_booked_short(wallet_case)
     await seed_cap_reduction_exemption(
         wallet_case.primary, "false" if reason == "disabled" else "true"
     )
     request = wallet_case.request(1.21 if reason == "oversized" else 1.2)
     if reason != "spot":
+        await _store_booked_short(wallet_case)
         request = replace(request, leverage=2, reduce_only=reason != "opening")
+    elif not at_claim:
+        await _store_booked_short(wallet_case)
     if at_claim:
         await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
         await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "500")
         await wallet_case.command(request)
+        if reason == "spot":
+            await _store_booked_short(wallet_case)
         await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "25")
     if reason == "unproven":
         async with wallet_case.primary.session() as session:
             await session.execute(update(Position).values(source_venue_event_id=None))
             await session.commit()
+    expected = {
+        "spot": LIVE_SPOT_FINANCING_CONFLICT,
+        "unproven": LIVE_CAP_REDUCTION_UNPROVEN,
+    }.get(reason, LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
     if at_claim:
-        with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        with pytest.raises(LiveSubmitRefusalError, match=expected):
             await wallet_case.gate().submit(request)
     else:
-        with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
+        with pytest.raises(CapsViolationError, match=expected):
             await wallet_case.command(request)
     assert not await wallet_case.facts(request.client_order_id)
     assert await _buy_exemptions(wallet_case) == []
@@ -3789,6 +3770,9 @@ async def _book_wallet_fill(
         row.shard_key = f"kraken.{_PAIR}.live"
     await add_rows(case.primary, command, fill)
     events = await case.primary.get_venue_events_after(fill.shard_key, 0)
+    financing = await case.primary.get_fill_financing(events)
+    for venue_event in events:
+        venue_event["spot_financing"] = financing.get(venue_event["id"], "unknown")
     return TradeService().project_fill_state_from_events(events)
 
 
@@ -3834,6 +3818,7 @@ async def test_short_cover_exemption_cannot_be_reused_at_claim(
         sibling.instrument = _PAIR
         sibling.reduce_only = True
         await add_rows(wallet_case.primary, sibling)
+        refusal = LIVE_CAP_REDUCTION_UNPROVEN
     else:
         wallet_case.venue.positions = {"sell": margin_position("sell", "1.1")}
         refusal = LIVE_WALLET_EXIT_NOT_COVERED
@@ -3842,6 +3827,37 @@ async def test_short_cover_exemption_cannot_be_reused_at_claim(
     assert await _buy_exemptions(wallet_case) == [LIVE_ORDER_NOTIONAL_CAP_EXCEEDED]
     assert not await wallet_case.facts(request.client_order_id)
     wallet_case.venue.create_order.assert_not_awaited()
+
+
+async def test_slow_exemption_read_rolls_back_the_whole_reservation(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave nothing behind when the opt-in times out inside the wallet transaction.
+
+    Given: An opted-in short cover above only the wallet cap.
+    When: The opt-in read times out once while the command is stored, then the
+        same command is sent again.
+    Then: The first attempt is retryable and stores no command, reservation or
+        audit row. The second one is stored with one exemption.
+    """
+    await wallet_case.observation("0", short="0.4")
+    await _store_booked_short(wallet_case)
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await seed_cap_reduction_exemption(wallet_case.primary, "true")
+    request = _margin(wallet_case.request(1.2), 2)
+    read = AsyncMock(side_effect=TimeoutError)
+    with monkeypatch.context() as slow:
+        slow.setattr(live_cap_exemption, "_read_opt_in", read)
+        with pytest.raises(CapsViolationError, match=LIVE_CAP_REDUCTION_UNPROVEN):
+            await wallet_case.command(request)
+    read.assert_awaited_once()
+    assert await _buy_exemptions(wallet_case) == []
+    async with wallet_case.primary.session() as session:
+        for column in (TradeCommand.client_order_id, LiveWalletReservation.client_id):
+            stored = await session.scalars(select(column).where(column == request.client_order_id))
+            assert stored.all() == []
+    assert await wallet_case.command(request)
+    assert await _buy_exemptions(wallet_case) == [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED]
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -4208,8 +4224,12 @@ async def test_cross_pair_exit_defers_then_retries_on_settlement(
         wallet_case, sibling.client_order_id, ("0.6=E1",), None, instrument="BTC-USD"
     )
     events = await wallet_case.primary.get_venue_events_after("kraken.BTC-USD.live", 0)
+    assert sibling.leverage is None
+    for venue_event in events:
+        venue_event["spot_financing"] = "spot"
     projection = TradeService().project_fill_state_from_events(events)
-    assert projection["position_qty"] == pytest.approx(-0.6)
+    assert projection["position_qty"] == pytest.approx(0.0)
+    assert projection["last_venue_event_id"] == events[-1]["id"]
     await _store_projection(wallet_case, usd_instrument, projection)
     await wallet_case.refresh_after(1)
     if reported == "0.6":

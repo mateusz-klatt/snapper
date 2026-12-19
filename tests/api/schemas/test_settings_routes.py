@@ -481,23 +481,16 @@ class TestSettingsRoutes:
         assert exc_info.value.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_remove_setting_found(self) -> None:
-        """Verify remove_setting temporally closes existing setting.
+    @pytest.mark.parametrize("existed", [True, False])
+    async def test_remove_setting_delegates_to_the_service(self, existed: bool) -> None:
+        """Verify the route leaves the deletion to the settings service.
 
-        Given: An existing setting in database,
+        Given: A settings service that knows or doesn't know the key,
         When: remove_setting is called with that key,
-        Then: Setting is closed via update (known_to=now) and success message is returned.
+        Then: The service deletes it for this user, and an unknown key gives 404.
         """
-        mock_user = self._make_user(UserRole.ADMIN)
-        mock_settings = MagicMock()
-        mock_settings.db_url = "sqlite:///:memory:"
-        mock_repository = MockRepository()
-        mock_session = MockSession()
-        mock_setting = MagicMock()
-        mock_setting.key = "delete_key"
-        mock_setting.id = 42
-        mock_session.execute.return_value = MockResult([mock_setting])
-        mock_repository.session.return_value = mock_session
+        service = AsyncMock()
+        service.delete_setting.return_value = existed
         body = RemoveSettingRequest(
             session_id="test-sid",
             sequence_id=0,
@@ -505,76 +498,24 @@ class TestSettingsRoutes:
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
             payload=RemoveSettingBody(),
         )
+        user = self._make_user(UserRole.ADMIN)
+        request = self._make_rest_request()
         with (
-            patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
-            patch("snapper.config.settings_routes.get_repository", return_value=mock_repository),
+            patch("snapper.config.settings_routes.get_settings", return_value=MagicMock()),
+            patch("snapper.config.settings_routes.get_settings_service", return_value=service),
         ):
-            mock_request = MagicMock()
-            mock_request.app.state.rest_tracker = SequenceTracker()
-            result = await remove_setting(
-                request=mock_request, key="delete_key", _body=body, user=mock_user, _csrf=None
-            )
-        assert mock_session.execute.await_count == 2
-        mock_session.commit.assert_called_once()
-        assert result.payload == "Setting 'delete_key' deleted successfully"
-
-    @pytest.mark.asyncio
-    async def test_remove_setting_not_found(self) -> None:
-        """Verify remove_setting raises 404 for non-existent setting.
-
-        Given: No setting with the specified key exists,
-        When: remove_setting is called with that key,
-        Then: HTTPException with 404 status is raised.
-        """
-        mock_user = self._make_user(UserRole.ADMIN)
-        mock_settings = MagicMock()
-        mock_settings.db_url = "sqlite:///:memory:"
-        mock_repository = MockRepository()
-        mock_session = MockSession()
-        mock_session.execute.return_value = MockResult([])
-        mock_repository.session.return_value = mock_session
-        body = RemoveSettingRequest(
-            session_id="test-sid",
-            sequence_id=0,
-            public_id="test-pid",
-            timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-            payload=RemoveSettingBody(),
-        )
-        mock_request = MagicMock()
-        mock_request.app.state.rest_tracker = SequenceTracker()
-        with (
-            patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
-            patch("snapper.config.settings_routes.get_repository", return_value=mock_repository),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await remove_setting(
-                request=mock_request, key="nonexistent_key", _body=body, user=mock_user, _csrf=None
-            )
-        assert exc_info.value.status_code == 404
+            if existed:
+                result = await remove_setting(request, "delete_key", user, None, body)
+                assert result.payload == "Setting 'delete_key' deleted successfully"
+            else:
+                with pytest.raises(HTTPException) as error:
+                    await remove_setting(request, "delete_key", user, None, body)
+                assert error.value.status_code == 404
+        service.delete_setting.assert_awaited_once_with("delete_key", updated_by=user.username)
 
 
 class TestPublicFeatureFlags:
     """Tests for the public ``GET /settings/features`` endpoint."""
-
-    @pytest.mark.asyncio
-    async def test_default_on_when_flag_absent(self) -> None:
-        """Settings service default path → ``ai_integration_enabled=True``.
-
-        The ``ai_integration_enabled`` flag defaults to on so a fresh
-        install exposes the AI Integration navigation entry without
-        any manual DB flip. Flipping the setting to ``false``
-        remains the way to hide the feature.
-        """
-        mock_request = MagicMock()
-        mock_request.app.state.rest_tracker = SequenceTracker()
-        mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.side_effect = lambda key, default=None: default
-        mock_request.app.state.settings_service = mock_settings_service
-        response = await get_public_feature_flags(request=mock_request)
-        assert response.payload.ai_integration_enabled is True
-        mock_settings_service.get_setting.assert_called_once_with(
-            "ai_integration_enabled", default=True
-        )
 
     @pytest.mark.asyncio
     async def test_returns_false_when_flag_explicitly_disabled(self) -> None:
@@ -582,7 +523,7 @@ class TestPublicFeatureFlags:
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = False
+        mock_settings_service.ai_integration_enabled = AsyncMock(return_value=False)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is False
@@ -593,7 +534,7 @@ class TestPublicFeatureFlags:
         mock_request = MagicMock()
         mock_request.app.state.rest_tracker = SequenceTracker()
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = True
+        mock_settings_service.ai_integration_enabled = AsyncMock(return_value=True)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.payload.ai_integration_enabled is True
@@ -605,7 +546,7 @@ class TestPublicFeatureFlags:
         tracker = SequenceTracker()
         mock_request.app.state.rest_tracker = tracker
         mock_settings_service = MagicMock()
-        mock_settings_service.get_setting.return_value = True
+        mock_settings_service.ai_integration_enabled = AsyncMock(return_value=True)
         mock_request.app.state.settings_service = mock_settings_service
         response = await get_public_feature_flags(request=mock_request)
         assert response.session_id == tracker.session_id
@@ -615,20 +556,17 @@ class TestPublicFeatureFlags:
         assert response.type == "feature_flags_response"
 
     @pytest.mark.asyncio
-    async def test_returns_true_when_settings_service_missing(self) -> None:
-        """Lifespan-not-ready (state.settings_service absent) → True.
+    async def test_returns_false_when_settings_service_missing(self) -> None:
+        """Lifespan-not-ready (state.settings_service absent) → False.
 
-        The endpoint must not raise when the FastAPI lifespan hasn't
-        finished wiring ``app.state.settings_service``; callers that
-        hit the route during startup see the default-on state so
-        the frontend can render the AI Integration nav entry
-        optimistically.
+        The endpoint must not raise during startup, and it must agree with
+        the gated routes, which refuse every request until the service is up.
         """
         mock_request = MagicMock()
         mock_request.app.state = MagicMock(spec=["rest_tracker"])
         mock_request.app.state.rest_tracker = SequenceTracker()
         response = await get_public_feature_flags(request=mock_request)
-        assert response.payload.ai_integration_enabled is True
+        assert response.payload.ai_integration_enabled is False
 
 
 class TestPushBetaUsersRoutes:

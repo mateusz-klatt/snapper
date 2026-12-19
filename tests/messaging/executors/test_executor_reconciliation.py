@@ -105,11 +105,13 @@ def _make_pending(
     cum_qty: float = 0.0,
     instrument: str = "BTC-USD",
     side: str = "buy",
+    quantity: float = 1.0,
 ) -> PendingOrderState:
     """Build a PendingOrderState for testing."""
     request = SimpleNamespace(
         instrument=instrument,
         side=side,
+        quantity=quantity,
         price=100.0,
         client_order_id="cid-1",
         strategy_tag=None,

@@ -578,6 +578,7 @@ class OrderInsertRow(TypedDict):
     mode: NotRequired[str]
     leverage: NotRequired[int | None]
     reduce_only: NotRequired[bool]
+    post_only: NotRequired[bool]
     plan_public_id: NotRequired[str | None]
 
 
@@ -639,6 +640,7 @@ class OrderRow(TypedDict):
     error: str | None
     leverage: int | None
     reduce_only: bool
+    post_only: NotRequired[bool]
     wallet_public_id: str | None
     operator_public_id: str | None
     plan_public_id: str | None
@@ -961,6 +963,7 @@ class PnlTimelineExecutionRow(TypedDict):
     timestamp: datetime
     exec_id: str | None
     trade_id: str | None
+    spot_financing: NotRequired[Literal["spot", "margin", "unknown", "conflict"]]
 
 
 class PnlTimelineOpeningExecutionRow(PnlTimelineExecutionRow):
@@ -2437,6 +2440,28 @@ class InstrumentSourceResolution(TypedDict):
     mapped: bool
 
 
+class InstrumentTickRouteRow(TypedDict):
+    """Authoritative active instrument and feed-source binding at a snapshot time.
+
+    Attributes:
+        instrument_public_id: Active instrument UUID queried.
+        exchange: Execution venue stored on the active ``Instrument`` row.
+        source_exchange: Authoritative market-data feed venue for a paper
+            instrument, or ``None`` for non-paper or unmapped paper rows.
+        native_symbol: Active canonical symbol joined from ``Symbol``.
+        source_instrument_public_id: Active source twin instrument UUID for a
+            mapped paper instrument (or ``instrument_public_id`` itself for a
+            non-paper venue); ``None`` when a paper instrument lacks an active
+            source twin at the requested snapshot time.
+    """
+
+    instrument_public_id: str
+    exchange: str
+    source_exchange: str | None
+    native_symbol: str
+    source_instrument_public_id: str | None
+
+
 class UserRecentSubmitRow(TypedDict):
     """Row returned by ``get_user_recent_submits`` for notional-cap math.
 
@@ -2493,6 +2518,7 @@ class VenueEventRow(TypedDict):
     liquidity_role: NotRequired[str]
     paired_group_id: NotRequired[str | None]
     linear_contract_size: NotRequired[Decimal]
+    spot_financing: NotRequired[Literal["spot", "margin", "unknown", "conflict"]]
 
 
 class TradeProjectionCheckpointRow(TypedDict):
@@ -4869,6 +4895,25 @@ class MarketDataFreshnessRow(TypedDict):
 
     exchange: str
     latest_open_at: datetime | None
+
+
+class LiveCandleEvidence(TypedDict):
+    """What an exchange's live trade stream has produced lately.
+
+    Returned by :meth:`Repository.get_live_candle_evidence`. All datetimes are
+    aware UTC.
+
+    Attributes:
+        latest_open_at: ``open_at`` of the newest 1m candle built from live
+            trades in the requested window, or ``None``.
+        trade_received_at: When the newest stored trade was received. Read only
+            when there is no such candle, otherwise ``None``.
+        trade_executed_at: When that trade happened at the venue, or ``None``.
+    """
+
+    latest_open_at: datetime | None
+    trade_received_at: datetime | None
+    trade_executed_at: datetime | None
 
 
 class InstrumentFeedHealthUpsertRow(TypedDict):

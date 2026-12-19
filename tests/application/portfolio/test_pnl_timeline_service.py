@@ -4473,7 +4473,7 @@ def test_provenance_constants_are_stable() -> None:
     Then: The documented source, version, and total-work limit remain stable.
     """
     assert PNL_TIMELINE_MARK_SOURCE == "finalized_1m_candle_close"
-    assert PNL_TIMELINE_CALC_VERSION == "5A.18"
+    assert PNL_TIMELINE_CALC_VERSION == "5A.21"
     assert PNL_ANCHOR_CALC_VERSION == "5A.13"
     assert PNL_TIMELINE_MAX_WORK_UNITS == 131_040
     assert PNL_TIMELINE_MARKER_LIMIT == 2_000
@@ -5259,17 +5259,20 @@ class TestDurableActivationAnchor:
                     "USD",
                     shard_key="long-shard",
                 ),
-                _exec_row(
-                    _I1,
-                    2,
-                    0,
-                    "sell",
-                    1.0,
-                    120.0,
-                    0.0,
-                    "USD",
-                    shard_key="short-shard",
-                ),
+                {
+                    **_exec_row(
+                        _I1,
+                        2,
+                        0,
+                        "sell",
+                        1.0,
+                        120.0,
+                        0.0,
+                        "USD",
+                        shard_key="short-shard",
+                    ),
+                    "spot_financing": "margin",
+                },
             ],
             refs=[_ref(_I1, "BTC-USD", "USD")],
             candles=[_candle(_m(0), 110.0)],

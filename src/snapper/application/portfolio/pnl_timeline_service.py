@@ -85,8 +85,15 @@ from snapper.application.portfolio.basket_valuation import CandleVersionIdentity
 from snapper.application.portfolio.basket_valuation import FiatVenuesByMinute
 from snapper.application.portfolio.basket_valuation import FiatVersionMap
 from snapper.application.portfolio.execution_chain import ExecutionChainError
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotFillFinancing
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
+from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
+from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.fx_conversion_shadow import FxShadowEvaluation
 from snapper.application.portfolio.fx_conversion_shadow import PointwiseFxShadowRequirement
 from snapper.application.portfolio.fx_conversion_shadow import collect_pointwise_fx_shadow
@@ -107,6 +114,15 @@ from snapper.application.portfolio.pnl_anchor_identity import (
     normalize_portfolio_pnl_wallet_public_id,
 )
 from snapper.application.portfolio.pnl_anchor_identity import portfolio_pnl_anchor_public_id
+from snapper.application.portfolio.pnl_base_asset_conversion import BaseAssetAnchorLoadRequest
+from snapper.application.portfolio.pnl_base_asset_conversion import FlowAmountInput
+from snapper.application.portfolio.pnl_base_asset_conversion import FlowConversionContext
+from snapper.application.portfolio.pnl_base_asset_conversion import InstrumentBaseAnchor
+from snapper.application.portfolio.pnl_base_asset_conversion import UnresolvedBaseAssetRequest
+from snapper.application.portfolio.pnl_base_asset_conversion import convert_flow_amount
+from snapper.application.portfolio.pnl_base_asset_conversion import load_base_asset_anchor_books
+from snapper.application.portfolio.pnl_base_asset_conversion import resolved_leg2_fx_requirements
+from snapper.application.portfolio.pnl_base_asset_conversion import unresolved_base_asset_minutes
 from snapper.application.portfolio.pnl_carry import CARRY_ANCHOR_LIMIT
 from snapper.application.portfolio.pnl_carry import FX_CARRY_READ_STEPS
 from snapper.application.portfolio.pnl_carry import MARK_CARRY_BOUND
@@ -227,7 +243,7 @@ _timed_build_pnl_timeline = pnl_read_core(build_pnl_timeline)
 PNL_TIMELINE_MARK_SOURCE = "finalized_1m_candle_close"
 """Provenance label for the mark plane the timeline values against."""
 
-PNL_TIMELINE_CALC_VERSION = "5A.18"
+PNL_TIMELINE_CALC_VERSION = "5A.21"
 """Reconstruction algorithm version stamped on every series response.
 
 Bumped whenever the pool replay, decomposition, mark resolution, or public point
@@ -248,6 +264,21 @@ adjusted-total fallback on public reads when all historical and bounded
 faithful recovery passes complete without a projection. Every point published
 under ``5A.16`` keeps its exact bits; adjusted points disclose their total and
 absorber ULP deviations and chosen absorber identities additively.
+
+``5A.19`` clamps unleveraged spot SELL fills so sales of unrecorded pre-existing
+spot holdings cannot open a phantom short position or fabricate unrealized P&L
+while preserving leveraged spot margin shorts and derivative shorts.
+
+``5A.20`` lets a Kraken Spot fill with the other proven financing start from flat
+when the open pool holds no more than one venue step. ``5A.19`` withheld every
+later point of such a wallet, so points it published keep their exact bits. The
+bump discards checkpoints that may have latched the withheld instrument.
+
+``5A.21`` adds instrument-anchored two-step conversion (``BASE -> QUOTE`` via
+the instrument's own finalized 1m candle stream followed by the pinned
+``QUOTE -> valuation_ccy`` FX plane) when a base-asset fee or accrual has no
+direct pinned FX plane, keeping direct one-hop conversions bit-identical and
+failing closed whenever either leg is missing, contradicted, or non-finite.
 """
 
 PNL_ANCHOR_CALC_VERSION: Final[str] = "5A.13"
@@ -740,6 +771,7 @@ class _SeriesReplayInputs:
     carried_seen_instruments: tuple[str, ...] = ()
     carried_pool_keys: tuple[_PoolKey, ...] = ()
     checkpoint_minute: datetime | None = None
+    validated_opening: TimelineOpening | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -763,6 +795,7 @@ class _SeriesMarketRefs:
     quote_by_instrument: dict[str, str]
     base_by_instrument: dict[str, str]
     untrusted_price_reasons_by_instrument: dict[str, set[PnlIncompletenessReason]]
+    anchor_ref_by_instrument: dict[str, InstrumentSymbolRefRow] = field(default_factory=dict)
 
 
 class _CheckpointResumeFallbackError(Exception):
@@ -2102,6 +2135,174 @@ def _fx_carried_input(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ExecutionConversionParams:
+    """Conversion inputs shared by direct and instrument-anchored execution mapping."""
+
+    valuation_ccy: str
+    rates: FxRateMap | FxCarryBook
+    base_asset: str | None = None
+    price_currency: str | None = None
+    venues: FxVenueMap | None = None
+    base_anchor: InstrumentBaseAnchor | None = None
+    used_anchor_sources: set[PnlFxRateSource] | None = None
+    observed_direct_pairs: frozenset[FxPairKey] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class _AccrualConversionParams:
+    """Conversion inputs shared by direct and instrument-anchored accrual mapping."""
+
+    valuation_ccy: str
+    rates: FxRateMap | FxCarryBook
+    venues: FxVenueMap | None = None
+    base_anchor: InstrumentBaseAnchor | None = None
+    used_anchor_sources: set[PnlFxRateSource] | None = None
+    observed_direct_pairs: frozenset[FxPairKey] = frozenset()
+
+
+def _record_anchor_rate_source(
+    used_anchor_sources: set[PnlFxRateSource] | None,
+    plane: PnlFxRatePlane | None,
+) -> None:
+    """Record one consumed Leg-1 instrument plane as a disclosed FX rate source."""
+    if used_anchor_sources is None or plane is None:
+        return
+    used_anchor_sources.add(
+        PnlFxRateSource(
+            source_currency=plane[0],
+            valuation_currency=plane[1],
+            base_currency=plane[0],
+            quote_currency=plane[1],
+            exchange=plane[2],
+        )
+    )
+
+
+def _convert_timeline_execution(
+    row: PnlTimelineOpeningExecutionRow,
+    params: _ExecutionConversionParams,
+) -> TimelineExecution:
+    """Map one repository execution row with optional two-step base-asset fee anchoring."""
+    rate_minute = _rate_minute(row["timestamp"])
+    effective_time = pnl_fx_execution_time(
+        row["instrument_public_id"], row["shard_key"], row["timestamp"]
+    )
+    book = _as_fx_book(params.rates)
+    fee_outcome = convert_flow_amount(
+        FlowAmountInput(
+            instrument_public_id=row["instrument_public_id"],
+            amount=row["fee"],
+            from_currency=row["fee_asset"],
+            rate_minute=rate_minute,
+        ),
+        FlowConversionContext(
+            valuation_ccy=params.valuation_ccy,
+            fx_book=book,
+            venues=params.venues,
+            anchor=params.base_anchor,
+            observed_direct_pairs=params.observed_direct_pairs,
+        ),
+    )
+    _record_anchor_rate_source(params.used_anchor_sources, fee_outcome.used_anchor_plane)
+    converted_fee = fee_outcome.amount
+    fee = math.nan if converted_fee is None else converted_fee
+    fee_incompleteness_reason: PnlIncompletenessReason | None = (
+        "fx_conversion_unproven"
+        if math.isfinite(row["fee"])
+        and not is_exact_zero(row["fee"])
+        and row["fee_asset"] != params.valuation_ccy
+        and converted_fee is None
+        else None
+    )
+    if fee_incompleteness_reason is not None:
+        record_pnl_fx_failure(
+            PnlFxFailure(
+                instrument=row["instrument_public_id"],
+                role="fee",
+                event_time=row["timestamp"],
+                rate_minute=rate_minute,
+                from_currency=fee_outcome.failure_from_currency,
+                to_currency=fee_outcome.failure_to_currency,
+                causal_order=(
+                    effective_time,
+                    1,
+                    row["exchange"],
+                    row["scope_sequence"],
+                    row["instrument_public_id"],
+                    0,
+                ),
+            ),
+            fee_outcome.failure_rates,
+            fee_outcome.failure_venues,
+        )
+    raw_price = row["price"]
+    price = raw_price
+    price_incompleteness_reason: PnlIncompletenessReason | None = None
+    price_conversion: CarriedConversion | None = None
+    if params.price_currency is not None and is_positive_finite(raw_price):
+        price_conversion = book.convert(
+            raw_price, params.price_currency, params.valuation_ccy, rate_minute, params.venues
+        )
+        converted_price = None if price_conversion is None else price_conversion.amount
+        price = converted_price if is_positive_finite(converted_price) else math.nan
+        if params.price_currency != params.valuation_ccy and not is_positive_finite(
+            converted_price
+        ):
+            price_incompleteness_reason = "fx_conversion_unproven"
+            record_pnl_fx_failure(
+                PnlFxFailure(
+                    instrument=row["instrument_public_id"],
+                    role="price",
+                    event_time=row["timestamp"],
+                    rate_minute=rate_minute,
+                    from_currency=params.price_currency,
+                    to_currency=params.valuation_ccy,
+                    causal_order=(
+                        effective_time,
+                        1,
+                        row["exchange"],
+                        row["scope_sequence"],
+                        row["instrument_public_id"],
+                        1,
+                    ),
+                ),
+                book.exact,
+                params.venues,
+            )
+    price_carried = _fx_carried_input(row["instrument_public_id"], "event", price_conversion)
+    carried_inputs = [
+        *fee_outcome.carried_inputs,
+        *(() if price_carried is None else (price_carried,)),
+    ]
+    return TimelineExecution(
+        order_public_id=row["order_public_id"],
+        instrument_public_id=row["instrument_public_id"],
+        shard_key=row["shard_key"],
+        exchange=row["exchange"],
+        scope_sequence=row["scope_sequence"],
+        event_time=row["timestamp"],
+        side=row["side"],
+        size=row["size"],
+        position_delta=booked_signed_quantity(
+            row["side"],
+            row["size"],
+            row["fee"],
+            row["fee_asset"],
+            params.base_asset or "",
+            resolve_position_quantity_unit(row["exchange"]),
+        ),
+        price=price,
+        fee=fee,
+        fee_asset=row["fee_asset"],
+        price_incompleteness_reason=price_incompleteness_reason,
+        fee_incompleteness_reason=fee_incompleteness_reason,
+        carried_inputs=canonical_carried_inputs(carried_inputs),
+        conversion_uses_mark_evidence=fee_outcome.used_anchor_plane is not None,
+        spot_financing=row.get("spot_financing"),
+    )
+
+
 def _to_timeline_execution(
     row: PnlTimelineOpeningExecutionRow,
     valuation_ccy: str,
@@ -2134,106 +2335,15 @@ def _to_timeline_execution(
     Returns:
         The equivalent :class:`TimelineExecution`.
     """
-    rate_minute = _rate_minute(row["timestamp"])
-    effective_time = pnl_fx_execution_time(
-        row["instrument_public_id"], row["shard_key"], row["timestamp"]
-    )
-    book = _as_fx_book(rates)
-    fee_conversion = book.convert(row["fee"], row["fee_asset"], valuation_ccy, rate_minute, venues)
-    converted_fee = None if fee_conversion is None else fee_conversion.amount
-    fee = math.nan if converted_fee is None else converted_fee
-    fee_incompleteness_reason: PnlIncompletenessReason | None = (
-        "fx_conversion_unproven"
-        if math.isfinite(row["fee"])
-        and not is_exact_zero(row["fee"])
-        and row["fee_asset"] != valuation_ccy
-        and converted_fee is None
-        else None
-    )
-    if fee_incompleteness_reason is not None:
-        record_pnl_fx_failure(
-            PnlFxFailure(
-                instrument=row["instrument_public_id"],
-                role="fee",
-                event_time=row["timestamp"],
-                rate_minute=rate_minute,
-                from_currency=row["fee_asset"],
-                to_currency=valuation_ccy,
-                causal_order=(
-                    effective_time,
-                    1,
-                    row["exchange"],
-                    row["scope_sequence"],
-                    row["instrument_public_id"],
-                    0,
-                ),
-            ),
-            book.exact,
-            venues,
-        )
-    raw_price = row["price"]
-    price = raw_price
-    price_incompleteness_reason: PnlIncompletenessReason | None = None
-    price_conversion: CarriedConversion | None = None
-    if price_currency is not None and is_positive_finite(raw_price):
-        price_conversion = book.convert(
-            raw_price, price_currency, valuation_ccy, rate_minute, venues
-        )
-        converted_price = None if price_conversion is None else price_conversion.amount
-        price = converted_price if is_positive_finite(converted_price) else math.nan
-        if price_currency != valuation_ccy and not is_positive_finite(converted_price):
-            price_incompleteness_reason = "fx_conversion_unproven"
-            record_pnl_fx_failure(
-                PnlFxFailure(
-                    instrument=row["instrument_public_id"],
-                    role="price",
-                    event_time=row["timestamp"],
-                    rate_minute=rate_minute,
-                    from_currency=price_currency,
-                    to_currency=valuation_ccy,
-                    causal_order=(
-                        effective_time,
-                        1,
-                        row["exchange"],
-                        row["scope_sequence"],
-                        row["instrument_public_id"],
-                        1,
-                    ),
-                ),
-                book.exact,
-                venues,
-            )
-    carried_inputs = [
-        carried
-        for carried in (
-            _fx_carried_input(row["instrument_public_id"], "event", fee_conversion),
-            _fx_carried_input(row["instrument_public_id"], "event", price_conversion),
-        )
-        if carried is not None
-    ]
-    return TimelineExecution(
-        order_public_id=row["order_public_id"],
-        instrument_public_id=row["instrument_public_id"],
-        shard_key=row["shard_key"],
-        exchange=row["exchange"],
-        scope_sequence=row["scope_sequence"],
-        event_time=row["timestamp"],
-        side=row["side"],
-        size=row["size"],
-        position_delta=booked_signed_quantity(
-            row["side"],
-            row["size"],
-            row["fee"],
-            row["fee_asset"],
-            base_asset or "",
-            resolve_position_quantity_unit(row["exchange"]),
+    return _convert_timeline_execution(
+        row,
+        _ExecutionConversionParams(
+            valuation_ccy=valuation_ccy,
+            rates=rates,
+            base_asset=base_asset,
+            price_currency=price_currency,
+            venues=venues,
         ),
-        price=price,
-        fee=fee,
-        fee_asset=row["fee_asset"],
-        price_incompleteness_reason=price_incompleteness_reason,
-        fee_incompleteness_reason=fee_incompleteness_reason,
-        carried_inputs=canonical_carried_inputs(carried_inputs),
     )
 
 
@@ -2276,6 +2386,63 @@ def _build_execution_lineage(
     return lineage
 
 
+def _convert_timeline_accrual(
+    row: PnlTimelineAccrualRow,
+    params: _AccrualConversionParams,
+) -> TimelineAccrual:
+    """Map one repository accrual row with optional two-step base-asset anchoring."""
+    book = _as_fx_book(params.rates)
+    rate_minute = _rate_minute(row["accrued_at"])
+    outcome = convert_flow_amount(
+        FlowAmountInput(
+            instrument_public_id=row["instrument_public_id"],
+            amount=row["amount"],
+            from_currency=row["amount_asset"],
+            rate_minute=rate_minute,
+        ),
+        FlowConversionContext(
+            valuation_ccy=params.valuation_ccy,
+            fx_book=book,
+            venues=params.venues,
+            anchor=params.base_anchor,
+            observed_direct_pairs=params.observed_direct_pairs,
+        ),
+    )
+    _record_anchor_rate_source(params.used_anchor_sources, outcome.used_anchor_plane)
+    converted = outcome.amount
+    amount = math.nan if converted is None else converted
+    incompleteness_reason: PnlIncompletenessReason | None = (
+        "fx_conversion_unproven"
+        if math.isfinite(row["amount"])
+        and not is_exact_zero(row["amount"])
+        and row["amount_asset"] != params.valuation_ccy
+        and converted is None
+        else None
+    )
+    if incompleteness_reason is not None:
+        record_pnl_fx_failure(
+            PnlFxFailure(
+                instrument=row["instrument_public_id"],
+                role="accrual",
+                event_time=row["accrued_at"],
+                rate_minute=rate_minute,
+                from_currency=outcome.failure_from_currency,
+                to_currency=outcome.failure_to_currency,
+                causal_order=(row["accrued_at"], 0, row["instrument_public_id"], 0, "", 0),
+            ),
+            outcome.failure_rates,
+            outcome.failure_venues,
+        )
+    return TimelineAccrual(
+        instrument_public_id=row["instrument_public_id"],
+        accrued_at=row["accrued_at"],
+        amount_usd=amount,
+        incompleteness_reason=incompleteness_reason,
+        carried_inputs=outcome.carried_inputs,
+        conversion_uses_mark_evidence=outcome.used_anchor_plane is not None,
+    )
+
+
 def _to_timeline_accrual(
     row: PnlTimelineAccrualRow,
     valuation_ccy: str,
@@ -2298,45 +2465,13 @@ def _to_timeline_accrual(
     Returns:
         The equivalent :class:`TimelineAccrual`.
     """
-    book = _as_fx_book(rates)
-    conversion = book.convert(
-        row["amount"],
-        row["amount_asset"],
-        valuation_ccy,
-        _rate_minute(row["accrued_at"]),
-        venues,
-    )
-    converted = None if conversion is None else conversion.amount
-    amount = math.nan if converted is None else converted
-    incompleteness_reason: PnlIncompletenessReason | None = (
-        "fx_conversion_unproven"
-        if math.isfinite(row["amount"])
-        and not is_exact_zero(row["amount"])
-        and row["amount_asset"] != valuation_ccy
-        and converted is None
-        else None
-    )
-    if incompleteness_reason is not None:
-        record_pnl_fx_failure(
-            PnlFxFailure(
-                instrument=row["instrument_public_id"],
-                role="accrual",
-                event_time=row["accrued_at"],
-                rate_minute=_rate_minute(row["accrued_at"]),
-                from_currency=row["amount_asset"],
-                to_currency=valuation_ccy,
-                causal_order=(row["accrued_at"], 0, row["instrument_public_id"], 0, "", 0),
-            ),
-            book.exact,
-            venues,
-        )
-    carried_input = _fx_carried_input(row["instrument_public_id"], "event", conversion)
-    return TimelineAccrual(
-        instrument_public_id=row["instrument_public_id"],
-        accrued_at=row["accrued_at"],
-        amount_usd=amount,
-        incompleteness_reason=incompleteness_reason,
-        carried_inputs=() if carried_input is None else (carried_input,),
+    return _convert_timeline_accrual(
+        row,
+        _AccrualConversionParams(
+            valuation_ccy=valuation_ccy,
+            rates=rates,
+            venues=venues,
+        ),
     )
 
 
@@ -3157,6 +3292,31 @@ def _opening_pool_quantities(
     }
 
 
+def _opening_pool_spot_financing(
+    opening: TimelineOpening | TimelineCheckpointOpening | None,
+) -> dict[_PoolKey, SpotPoolFinancing | None]:
+    """Return proven Kraken Spot pool financing keyed by durable replay pools."""
+    if opening is None:
+        return {}
+    return {
+        (pool.instrument_public_id, pool.shard_key): pool.spot_financing
+        for pool in opening.pools
+        if pool.spot_financing is not None
+    }
+
+
+def _set_pool_spot_financing[TKey](
+    pool_financing: dict[TKey, SpotPoolFinancing | None],
+    key: TKey,
+    value: SpotPoolFinancing | None,
+) -> None:
+    """Store active Kraken Spot pool financing sparsely, omitting None entries."""
+    if value is None:
+        pool_financing.pop(key, None)
+    else:
+        pool_financing[key] = value
+
+
 def _next_effective_time(
     last_effective: dict[_PoolKey, datetime],
     pool_key: _PoolKey,
@@ -3204,8 +3364,15 @@ def _add_execution_fx_requirements(
     if not math.isfinite(size) or size < 0.0 or not row["shard_key"]:
         state.untrusted_at[instrument_public_id] = effective_time
         return
-    old_qty = state.position_qty.get(pool_key, 0.0)
-    signed_size = booked_signed_quantity(
+    old_qty, old_financing = spot_pool_before_fill(
+        row["exchange"],
+        state.position_qty.get(pool_key, 0.0),
+        state.pool_spot_financing.get(pool_key),
+        row.get("spot_financing"),
+    )
+    if is_exact_zero(old_qty):
+        state.basis_unknown.discard(pool_key)
+    raw_signed_size = booked_signed_quantity(
         row["side"],
         size,
         row["fee"],
@@ -3213,6 +3380,22 @@ def _add_execution_fx_requirements(
         context.base_by_instrument[instrument_public_id],
         resolve_position_quantity_unit(row["exchange"]),
     )
+    try:
+        validate_spot_pool_financing(
+            row["exchange"],
+            old_qty,
+            old_financing,
+            row.get("spot_financing"),
+        )
+        signed_size = resolve_effective_signed_quantity(
+            row["exchange"],
+            old_qty,
+            raw_signed_size,
+            spot_financing=row.get("spot_financing"),
+        )
+    except AmbiguousSpotFinancingError:
+        state.untrusted_at[instrument_public_id] = effective_time
+        return
     position_size = abs(signed_size)
     is_increasing = (old_qty >= 0.0 and signed_size > 0.0) or (old_qty <= 0.0 and signed_size < 0.0)
     closed_qty = 0.0 if is_increasing else min(position_size, abs(old_qty))
@@ -3249,6 +3432,16 @@ def _add_execution_fx_requirements(
         old_qty,
         signed_size,
         price_is_known_valid,
+    )
+    _set_pool_spot_financing(
+        state.pool_spot_financing,
+        pool_key,
+        next_spot_pool_financing(
+            row["exchange"],
+            state.position_qty[pool_key],
+            old_financing,
+            row.get("spot_financing"),
+        ),
     )
 
 
@@ -3300,6 +3493,7 @@ def _replay_event_fx_state(
             position_qty=_opening_pool_quantities(opening),
             basis_unknown=set(),
             untrusted_at={},
+            pool_spot_financing=_opening_pool_spot_financing(opening),
         )
     )
     for row in execution_rows:
@@ -3411,8 +3605,10 @@ def _conversion_fx_minutes(
     return requirements
 
 
-type _EffectiveMarkEvent = tuple[datetime, str, int, str, float, bool]
-"""Monotone event time, ordering lineage, quantity delta, and invalidity."""
+type _EffectiveMarkEvent = tuple[
+    datetime, str, int, str, float, bool, bool, SpotFillFinancing | None
+]
+"""Monotone event time, ordering lineage, delta, size/price invalidity, and spot financing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3423,16 +3619,19 @@ class _MarkFxWindow:
     to_time: datetime
     regression_shadows: Sequence[tuple[datetime, datetime]]
     ignore_invalid_event_latch: bool = False
+    opening_spot_financing: Mapping[_PoolKey, SpotPoolFinancing | None] = field(
+        default_factory=dict
+    )
 
 
 def _mark_event_delta(
     row: PnlTimelineOpeningExecutionRow,
     base_asset: str,
-) -> tuple[float, bool]:
-    """Return one replay delta and whether it permanently invalidates later marks."""
+) -> tuple[float, bool, bool]:
+    """Return replay delta, size-invalidity latch, and price-invalidity flag."""
     size = row["size"]
     if not math.isfinite(size) or size < 0.0:
-        return 0.0, True
+        return 0.0, True, False
     signed_size = booked_signed_quantity(
         row["side"],
         size,
@@ -3441,8 +3640,7 @@ def _mark_event_delta(
         base_asset,
         resolve_position_quantity_unit(row["exchange"]),
     )
-    invalid_price = abs(signed_size) > 0.0 and not is_positive_finite(row["price"])
-    return signed_size, invalid_price
+    return signed_size, False, not is_positive_finite(row["price"])
 
 
 def _effective_mark_events(
@@ -3465,7 +3663,7 @@ def _effective_mark_events(
         effective_time = _next_effective_time(last_effective, pool_key, event_time)
         if instrument_public_id not in quote_by_instrument:
             continue
-        signed_size, invalid_event = _mark_event_delta(
+        signed_size, invalid_size, invalid_price = _mark_event_delta(
             row,
             base_by_instrument[instrument_public_id],
         )
@@ -3476,7 +3674,9 @@ def _effective_mark_events(
                 row["scope_sequence"],
                 row["shard_key"],
                 signed_size,
-                invalid_event,
+                invalid_size,
+                invalid_price,
+                row.get("spot_financing"),
             )
         )
     return effective_events, regression_shadows
@@ -3501,11 +3701,44 @@ def _advance_mark_replay(
     while state.event_index < len(events) and events[state.event_index][0] <= mark_minute:
         event = events[state.event_index]
         shard_key = event[3]
-        pool_quantity = state.pool_quantities.get(shard_key, 0.0) + event[4]
+        old_quantity, old_financing = spot_pool_before_fill(
+            event[1],
+            state.pool_quantities.get(shard_key, 0.0),
+            state.pool_spot_financing.get(shard_key),
+            event[7],
+        )
+        try:
+            validate_spot_pool_financing(
+                event[1],
+                old_quantity,
+                old_financing,
+                event[7],
+            )
+            effective_delta = resolve_effective_signed_quantity(
+                event[1],
+                old_quantity,
+                event[4],
+                spot_financing=event[7],
+            )
+        except AmbiguousSpotFinancingError:
+            state.mark_eligible = False
+            state.event_index += 1
+            continue
+        pool_quantity = old_quantity + effective_delta
         if abs(pool_quantity) < FLAT_EPSILON:
             pool_quantity = 0.0
         state.pool_quantities[shard_key] = pool_quantity
-        if event[5]:
+        _set_pool_spot_financing(
+            state.pool_spot_financing,
+            shard_key,
+            next_spot_pool_financing(
+                event[1],
+                pool_quantity,
+                old_financing,
+                event[7],
+            ),
+        )
+        if event[5] or (abs(effective_delta) > 0.0 and event[6]):
             state.mark_eligible = False
         state.event_index += 1
 
@@ -3573,6 +3806,11 @@ def _eligible_mark_minutes_and_state(
             if opening_instrument == instrument_public_id
         },
         mark_eligible=True,
+        pool_spot_financing={
+            shard_key: financing
+            for (opening_instrument, shard_key), financing in window.opening_spot_financing.items()
+            if opening_instrument == instrument_public_id
+        },
     )
     minutes = _eligible_mark_minutes_from_state(
         instrument_public_id,
@@ -3659,6 +3897,7 @@ def _mark_fx_minutes(
         to_time=to_time,
         regression_shadows=regression_shadows,
         ignore_invalid_event_latch=context.request_all_conversion_minutes,
+        opening_spot_financing=_opening_pool_spot_financing(opening),
     )
     for instrument_public_id, instrument_candles in _candles_by_instrument(candles).items():
         events = sorted(effective_events.get(instrument_public_id, []))
@@ -3711,6 +3950,11 @@ def _instrument_carry_minutes(
             if opening_instrument == instrument_public_id
         },
         mark_eligible=True,
+        pool_spot_financing={
+            shard_key: financing
+            for (opening_instrument, shard_key), financing in window.opening_spot_financing.items()
+            if opening_instrument == instrument_public_id
+        },
     )
     observed = {candle["open_at"] + timedelta(minutes=1) for candle in candles}
     demand: list[datetime] = []
@@ -3753,6 +3997,7 @@ def _capture_mark_walk_state(request: _MarkCarryRequest) -> PnlMarkFxReplayState
         grid_start=request.from_time.replace(second=0, microsecond=0),
         to_time=request.to_time,
         regression_shadows=regression_shadows,
+        opening_spot_financing=_opening_pool_spot_financing(request.opening),
     )
     instrument_ids = sorted(
         set(candles_by_instrument)
@@ -3866,6 +4111,7 @@ def _resume_event_requirements(
 ) -> _FxInstrumentRequirements:
     """Walk suffix event inputs, add suffix conversions, and merge carried prefix conversions."""
     state = event_walk_state_to_replay(resume.bundle.event_walk_state)
+    state.pool_spot_financing = _opening_pool_spot_financing(resume_engine_opening(resume))
     event_requirements = _replay_event_fx_state(
         trusted_replayed_rows,
         replay.accrual_rows,
@@ -3892,11 +4138,13 @@ def _resume_mark_requirements(
     )
     states, prefix_shadows = mark_walk_state_to_replay(resume.bundle.mark_walk_state)
     opening_quantities = _opening_pool_quantities(opening)
+    opening_financing = _opening_pool_spot_financing(opening)
     window = _MarkFxWindow(
         grid_start=request.from_time.replace(second=0, microsecond=0),
         to_time=request.to_time,
         regression_shadows=(*prefix_shadows, *suffix_shadows),
         ignore_invalid_event_latch=request.fx_context.request_all_conversion_minutes,
+        opening_spot_financing=opening_financing,
     )
     needed: _FxInstrumentRequirements = {}
     for instrument_public_id, candles in _candles_by_instrument(request.candles).items():
@@ -3911,6 +4159,11 @@ def _resume_mark_requirements(
                 },
                 mark_eligible=True,
             )
+        state.pool_spot_financing = {
+            shard_key: financing
+            for (instrument, shard_key), financing in opening_financing.items()
+            if instrument == instrument_public_id
+        }
         state.event_index = 0
         minutes = _eligible_mark_minutes_from_state(
             instrument_public_id,
@@ -4138,7 +4391,11 @@ def _series_valuation_context(
         for reason in (replay.fill_gap_reason, replay.late_pre_activation_reason)
         if reason is not None
     )
-    opening = resume_engine_opening(resume) if resume is not None else anchor.opening
+    opening = (
+        resume_engine_opening(resume)
+        if resume is not None
+        else (replay.validated_opening or anchor.opening)
+    )
     return reasons, opening
 
 
@@ -4195,6 +4452,7 @@ def _carried_mark_demand(request: _MarkCarryRequest) -> dict[str, list[datetime]
         grid_start=request.from_time.replace(second=0, microsecond=0),
         to_time=request.to_time,
         regression_shadows=regression_shadows,
+        opening_spot_financing=_opening_pool_spot_financing(request.opening),
     )
     opening_quantities = _opening_pool_quantities(request.opening)
     candles_by_instrument = _candles_by_instrument(request.candles)
@@ -4768,6 +5026,11 @@ class _PlaneCoverage(NamedTuple):
     carry_cost: int
 
 
+def _observed_fx_pairs(rows: Sequence[PnlFxRateRow]) -> frozenset[FxPairKey]:
+    """Return unordered currency pairs that have any candidate direct FX evidence."""
+    return frozenset(currency_pair_key(row["base"], row["quote"]) for row in rows)
+
+
 def _plane_observations(
     rows: Sequence[PnlFxRateRow],
 ) -> dict[PnlFxRatePlane, set[datetime]]:
@@ -5278,6 +5541,7 @@ class _SeriesFxEvidence:
     used_planes: set[tuple[FxPairKey, PnlFxRatePlane]]
     planes_by_instrument_minute: _FxPlanesByInstrumentMinute | None = None
     coverage_by_plane: Mapping[PnlFxRatePlane, set[datetime]] = field(default_factory=dict)
+    observed_direct_pairs: frozenset[FxPairKey] = frozenset()
 
     def venues_at(self, instrument_public_id: str, minute: datetime) -> FxVenueMap:
         """Return the pins applying to an event at its own conversion minute."""
@@ -5882,11 +6146,13 @@ async def _load_request_fx_book(repo: Repository, request: _FxRequest) -> _Serie
         for row in [*rows, *gap_rows]
         if (row["base"], row["quote"], row["exchange"]) in selected_planes
     ]
+    candidate_rows = [*rows, *gap_rows]
     return _SeriesFxEvidence(
         book=build_fx_carry_book(build_fx_rates(selected_rows)),
         planes_by_instrument=election.planes_by_instrument,
         used_planes=election.used_planes,
-        coverage_by_plane=_plane_observations([*rows, *gap_rows]),
+        coverage_by_plane=_plane_observations(candidate_rows),
+        observed_direct_pairs=_observed_fx_pairs(candidate_rows),
     )
 
 
@@ -5987,6 +6253,7 @@ async def _load_pointwise_series_fx(repo: Repository, request: _FxRequest) -> _S
         used_planes,
         venues,
         coverage_by_plane=_plane_observations(rows),
+        observed_direct_pairs=_observed_fx_pairs(rows),
     )
 
 
@@ -6009,6 +6276,7 @@ async def _load_series_fx(
         election.planes_by_instrument,
         election.used_planes,
         coverage_by_plane=_plane_observations(election.rows),
+        observed_direct_pairs=_observed_fx_pairs(election.rows),
     )
 
 
@@ -6067,6 +6335,7 @@ def _opening_nonflat_instruments(
 ) -> set[str]:
     """Return instruments with at least one non-flat durable opening shard."""
     quantities: dict[tuple[str, str], float] = {}
+    financing: dict[tuple[str, str], SpotPoolFinancing | None] = {}
     exchange_by_pool: dict[tuple[str, str], str] = {}
     for row in execution_rows:
         instrument_public_id = row["instrument_public_id"]
@@ -6090,12 +6359,39 @@ def _opening_nonflat_instruments(
         )
         if not math.isfinite(delta):
             raise PnlAnchorEvidenceError("opening execution quantity arithmetic is invalid")
-        quantity = quantities.get(pool_key, 0.0) + delta
+        old_quantity, old_financing = spot_pool_before_fill(
+            row["exchange"],
+            quantities.get(pool_key, 0.0),
+            financing.get(pool_key),
+            row.get("spot_financing"),
+        )
+        try:
+            validate_spot_pool_financing(
+                row["exchange"],
+                old_quantity,
+                old_financing,
+                row.get("spot_financing"),
+            )
+            effective_delta = resolve_effective_signed_quantity(
+                row["exchange"],
+                old_quantity,
+                delta,
+                spot_financing=row.get("spot_financing"),
+            )
+        except AmbiguousSpotFinancingError as exc:
+            raise PnlAnchorEvidenceError("opening execution spot financing is unproven") from exc
+        quantity = old_quantity + effective_delta
         if not math.isfinite(quantity):
             raise PnlAnchorEvidenceError("opening pool quantity arithmetic overflowed")
         if abs(quantity) < FLAT_EPSILON:
             quantity = 0.0
         quantities[pool_key] = quantity
+        financing[pool_key] = next_spot_pool_financing(
+            row["exchange"],
+            quantity,
+            old_financing,
+            row.get("spot_financing"),
+        )
     return {
         instrument_public_id
         for (instrument_public_id, _), quantity in quantities.items()
@@ -6817,6 +7113,137 @@ async def _load_checkpoint_resume_inputs(
     )
 
 
+def _replay_anchor_kraken_spot_pools(
+    anchor_kraken_rows: Sequence[PnlTimelineOpeningExecutionRow],
+    base_by_instrument: Mapping[str, str],
+) -> tuple[dict[_PoolKey, float], dict[_PoolKey, SpotPoolFinancing | None], bool]:
+    """Replay Kraken Spot executions inside an anchor watermark under 5A.19 rules."""
+    quantities: dict[_PoolKey, float] = {}
+    financing: dict[_PoolKey, SpotPoolFinancing | None] = {}
+    clamped_any = False
+    for row in anchor_kraken_rows:
+        instrument_public_id = row["instrument_public_id"]
+        pool_key = (instrument_public_id, row["shard_key"])
+        old_qty, old_financing = spot_pool_before_fill(
+            row["exchange"],
+            quantities.get(pool_key, 0.0),
+            financing.get(pool_key),
+            row.get("spot_financing"),
+        )
+        raw_delta = booked_signed_quantity(
+            row["side"],
+            row["size"],
+            row["fee"],
+            row["fee_asset"],
+            base_by_instrument.get(instrument_public_id, ""),
+            resolve_position_quantity_unit(row["exchange"]),
+        )
+        try:
+            validate_spot_pool_financing(
+                row["exchange"],
+                old_qty,
+                old_financing,
+                row.get("spot_financing"),
+            )
+            effective_delta = resolve_effective_signed_quantity(
+                row["exchange"],
+                old_qty,
+                raw_delta,
+                spot_financing=row.get("spot_financing"),
+            )
+        except AmbiguousSpotFinancingError as exc:
+            raise PnlAnchorEvidenceError(
+                "anchor_spot_financing_drift: Kraken Spot executions inside anchor watermark "
+                "have unproven or mixed cash/margin financing; operator re-activation required"
+            ) from exc
+        if effective_delta != raw_delta:
+            clamped_any = True
+        new_qty = old_qty + effective_delta
+        if abs(new_qty) < FLAT_EPSILON:
+            new_qty = 0.0
+        quantities[pool_key] = new_qty
+        financing[pool_key] = next_spot_pool_financing(
+            row["exchange"],
+            new_qty,
+            old_financing,
+            row.get("spot_financing"),
+        )
+    nonflat = {key: qty for key, qty in quantities.items() if abs(qty) >= FLAT_EPSILON}
+    return nonflat, financing, clamped_any
+
+
+async def _validate_anchor_kraken_spot_opening(
+    repo: Repository,
+    anchor: _ResolvedPnlAnchor,
+    prefix_executions: Sequence[PnlTimelineOpeningExecutionRow],
+    as_of: datetime,
+) -> TimelineOpening:
+    """Verify legacy anchor Kraken Spot pools match 5A.19 replay and hydrate financing."""
+    annulled_coords = {
+        (annulment.exchange, annulment.scope_sequence) for annulment in anchor.annulments
+    }
+    anchor_kraken_rows = [
+        row
+        for row in prefix_executions
+        if row["exchange"] == "kraken"
+        and row["scope_sequence"] <= anchor.watermarks.get(row["exchange"], 0)
+        and (row["exchange"], row["scope_sequence"]) not in annulled_coords
+    ]
+    persisted_kraken = {
+        (pool.instrument_public_id, pool.shard_key): pool.position_qty
+        for pool in anchor.opening.pools
+        if pool.exchange == "kraken" and abs(pool.position_qty) >= FLAT_EPSILON
+    }
+    persisted_negative = {key: qty for key, qty in persisted_kraken.items() if qty <= -FLAT_EPSILON}
+    if not anchor_kraken_rows:
+        if persisted_negative:
+            raise PnlAnchorEvidenceError(
+                "anchor_spot_financing_drift: persisted Kraken Spot short has no proven margin "
+                "replay inside anchor watermark; operator re-activation required "
+                f"(anchor_public_id={anchor.row['public_id']})"
+            )
+        return anchor.opening
+    fee_instruments = sorted(
+        {
+            row["instrument_public_id"]
+            for row in anchor_kraken_rows
+            if not is_exact_zero(row["fee"]) and row["fee_asset"]
+        }
+    )
+    refs = await repo.get_instrument_symbol_refs(fee_instruments, as_of) if fee_instruments else []
+    base_by_instrument = {ref["instrument_public_id"]: ref["base_currency"] for ref in refs}
+    replayed_nonflat, replayed_financing, clamped_any = _replay_anchor_kraken_spot_pools(
+        anchor_kraken_rows,
+        base_by_instrument,
+    )
+    persisted_matches_replayed = persisted_kraken.keys() == replayed_nonflat.keys() and all(
+        abs(persisted_kraken[key] - replayed_nonflat[key]) < FLAT_EPSILON
+        for key in persisted_kraken
+    )
+    if (clamped_any and not persisted_matches_replayed) or any(
+        abs(replayed_nonflat.get(key, 0.0) - qty) >= FLAT_EPSILON
+        or replayed_financing.get(key) != "margin"
+        for key, qty in persisted_negative.items()
+    ):
+        raise PnlAnchorEvidenceError(
+            "anchor_spot_financing_drift: persisted opening differs from 5A.19 Kraken Spot "
+            "financing replay; operator re-activation required "
+            f"(anchor_public_id={anchor.row['public_id']})"
+        )
+    hydrated_pools = tuple(
+        (
+            replace(
+                pool,
+                spot_financing=replayed_financing.get((pool.instrument_public_id, pool.shard_key)),
+            )
+            if pool.exchange == "kraken"
+            else pool
+        )
+        for pool in anchor.opening.pools
+    )
+    return replace(anchor.opening, pools=hydrated_pools)
+
+
 async def _load_series_replay_inputs(
     repo: Repository,
     anchor_load: _AnchorLoadResult,
@@ -6856,6 +7283,12 @@ async def _load_series_replay_inputs(
                 "current execution prefix regressed below the activation watermark"
             )
     _require_anchor_manifest_unchanged(anchor, loaded_prefix["annulments"])
+    validated_opening = await _validate_anchor_kraken_spot_opening(
+        repo,
+        anchor,
+        loaded_prefix["executions"],
+        as_of,
+    )
     if options.verify_replay_probe and options.frozen_execution_watermarks is None:
         await _verify_replay_probe(repo, scope, loaded_prefix)
     loaded_execution_rows = [
@@ -6890,6 +7323,7 @@ async def _load_series_replay_inputs(
         applied_annulments=tuple(loaded_prefix["annulments"]),
         raw_watermarks=loaded_prefix["watermarks"],
         fill_witness_cut=loaded_prefix.get("fill_witness_cut"),
+        validated_opening=validated_opening,
     )
 
 
@@ -6942,6 +7376,25 @@ def _partition_series_market_refs(
         for instrument_public_id in instrument_ids
         if instrument_public_id in trusted_by_instrument
     ]
+    accrual_spans: dict[str, tuple[datetime, datetime]] = {}
+    for accrual in replay.accrual_rows:
+        accrual_instrument = accrual["instrument_public_id"]
+        if accrual_instrument in trusted_by_instrument or accrual_instrument in untrusted_reasons:
+            continue
+        accrued_at = accrual["accrued_at"]
+        existing_span = accrual_spans.get(accrual_instrument)
+        accrual_spans[accrual_instrument] = (
+            (accrued_at, accrued_at)
+            if existing_span is None
+            else (min(existing_span[0], accrued_at), max(existing_span[1], accrued_at))
+        )
+    accrual_anchor_refs, _ = (
+        _partition_series_price_refs(accrual_spans, refs) if accrual_spans else ([], {})
+    )
+    anchor_ref_by_instrument = {
+        **trusted_by_instrument,
+        **{ref["instrument_public_id"]: ref for ref in accrual_anchor_refs},
+    }
     return _SeriesMarketRefs(
         trusted_refs=trusted_refs,
         quote_by_instrument={
@@ -6954,6 +7407,7 @@ def _partition_series_market_refs(
             instrument_public_id: set(reasons)
             for instrument_public_id, reasons in untrusted_reasons.items()
         },
+        anchor_ref_by_instrument=anchor_ref_by_instrument,
     )
 
 
@@ -7994,6 +8448,219 @@ async def _validate_resume_event_fx_candles(
         raise _CheckpointResumeFallbackError("checkpoint_event_fx_candles_changed")
 
 
+@dataclass(frozen=True, slots=True)
+class _SeriesFxBaseAnchorInputs:
+    """Bounded series state needed to load direct FX plus base-asset anchor books."""
+
+    fx_request: _FxRequest
+    replay: _SeriesReplayInputs
+    market_refs: _SeriesMarketRefs
+    mark_candles: Sequence[PnlTimelineCandleRow]
+    from_time: datetime
+    to_time: datetime
+    options: PnlSeriesReplayOptions
+    policy: PnlSeriesReadPolicy
+
+
+async def _load_series_fx_with_base_anchors(
+    repo: Repository,
+    inputs: _SeriesFxBaseAnchorInputs,
+) -> tuple[_SeriesFxEvidence, _FxInstrumentRequirements, dict[str, InstrumentBaseAnchor]]:
+    """Load direct series FX, augmenting quote legs and Leg-1 candles only when needed."""
+    event_requirements: _FxInstrumentRequirements = {
+        instrument_public_id: dict(pairs)
+        for instrument_public_id, pairs in inputs.fx_request.event_requirements.items()
+    }
+    fx_evidence = await _load_and_validate_series_fx(
+        repo,
+        inputs.fx_request,
+        inputs.options,
+        inputs.policy,
+        inputs.market_refs.trusted_refs,
+    )
+    existing_requirements = _merge_instrument_fx_minutes(
+        inputs.fx_request.mark_requirements,
+        event_requirements,
+    )
+    needed_leg1 = unresolved_base_asset_minutes(
+        UnresolvedBaseAssetRequest(
+            execution_rows=inputs.replay.replayed_execution_rows,
+            accrual_rows=inputs.replay.accrual_rows,
+            anchor_ref_by_instrument=inputs.market_refs.anchor_ref_by_instrument,
+            valuation_ccy=inputs.fx_request.valuation_ccy,
+        ),
+        fx_evidence,
+    )
+    base_anchors = await load_base_asset_anchor_books(
+        repo,
+        BaseAssetAnchorLoadRequest(
+            anchor_ref_by_instrument=inputs.market_refs.anchor_ref_by_instrument,
+            mark_candles=inputs.mark_candles,
+            trusted_mark_instruments=frozenset(
+                ref["instrument_public_id"] for ref in inputs.market_refs.trusted_refs
+            ),
+            mark_from_time=inputs.from_time,
+            mark_to_time=inputs.to_time,
+            as_of=inputs.fx_request.as_of,
+            carry_valuation=inputs.policy.carry_valuation,
+        ),
+        needed_leg1,
+    )
+    extra_quote_fx = resolved_leg2_fx_requirements(
+        needed_leg1,
+        base_anchors,
+        existing_requirements,
+        inputs.fx_request.valuation_ccy,
+    )
+    if extra_quote_fx:
+        event_requirements = _merge_instrument_fx_minutes(event_requirements, extra_quote_fx)
+        fx_evidence = await _load_and_validate_series_fx(
+            repo,
+            replace(inputs.fx_request, event_requirements=event_requirements),
+            inputs.options,
+            inputs.policy,
+            inputs.market_refs.trusted_refs,
+        )
+    return fx_evidence, event_requirements, base_anchors
+
+
+def _merge_series_rate_sources(
+    used_planes: Iterable[tuple[FxPairKey, PnlFxRatePlane]],
+    used_anchor_sources: Iterable[PnlFxRateSource],
+    valuation_ccy: str,
+) -> tuple[PnlFxRateSource, ...]:
+    """Return canonically ordered unique rate sources across direct FX and base anchors."""
+    sources = {
+        PnlFxRateSource(
+            source_currency=second if first == valuation_ccy else first,
+            valuation_currency=valuation_ccy,
+            base_currency=base_currency,
+            quote_currency=quote_currency,
+            exchange=exchange,
+        )
+        for (first, second), (base_currency, quote_currency, exchange) in used_planes
+    } | set(used_anchor_sources)
+    return tuple(
+        sorted(
+            sources,
+            key=lambda source: (
+                source.source_currency,
+                source.valuation_currency,
+                source.base_currency,
+                source.quote_currency,
+                source.exchange,
+            ),
+        )
+    )
+
+
+def _stamp_base_anchor_mark_evidence(
+    converted: TimelineExecution,
+    marked: TimelineExecution,
+) -> TimelineExecution:
+    """Preserve mark-evidence refusal when a Leg-1 instrument candle valued the fee."""
+    return (
+        replace(marked, conversion_uses_mark_evidence=True)
+        if converted.conversion_uses_mark_evidence
+        else marked
+    )
+
+
+def _stamp_accrual_base_anchor_mark_evidence(
+    converted: TimelineAccrual,
+    marked: TimelineAccrual,
+) -> TimelineAccrual:
+    """Preserve mark-evidence refusal when a Leg-1 instrument candle valued the accrual."""
+    return (
+        replace(marked, conversion_uses_mark_evidence=True)
+        if converted.conversion_uses_mark_evidence
+        else marked
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SeriesEventConversionInputs:
+    """Already-loaded series inputs required to value executions and accruals."""
+
+    replay: _SeriesReplayInputs
+    market_refs: _SeriesMarketRefs
+    fx_evidence: _SeriesFxEvidence
+    base_anchors: Mapping[str, InstrumentBaseAnchor]
+    event_requirements: _FxInstrumentRequirements
+    valuation_ccy: str
+
+
+def _convert_series_events(
+    inputs: _SeriesEventConversionInputs,
+) -> tuple[list[TimelineExecution], list[TimelineAccrual], set[PnlFxRateSource]]:
+    """Convert loaded executions and accruals while collecting consumed Leg-1 sources."""
+    reset_pnl_fx_execution_order()
+    used_anchor_sources: set[PnlFxRateSource] = set()
+    replayed_exec_ids = {id(row) for row in inputs.replay.replayed_execution_rows}
+    executions = [
+        _stamp_base_anchor_mark_evidence(
+            converted_exec := _convert_timeline_execution(
+                row,
+                _ExecutionConversionParams(
+                    valuation_ccy=inputs.valuation_ccy,
+                    rates=inputs.fx_evidence.book,
+                    base_asset=inputs.market_refs.base_by_instrument.get(
+                        row["instrument_public_id"]
+                    ),
+                    price_currency=inputs.market_refs.quote_by_instrument.get(
+                        row["instrument_public_id"]
+                    ),
+                    venues=inputs.fx_evidence.venues_at(
+                        row["instrument_public_id"], _rate_minute(row["timestamp"])
+                    ),
+                    base_anchor=(
+                        inputs.base_anchors.get(row["instrument_public_id"])
+                        if id(row) in replayed_exec_ids
+                        else None
+                    ),
+                    used_anchor_sources=(
+                        used_anchor_sources if id(row) in replayed_exec_ids else None
+                    ),
+                    observed_direct_pairs=inputs.fx_evidence.observed_direct_pairs,
+                ),
+            ),
+            _execution_with_conversion_mark_evidence(
+                converted_exec,
+                row,
+                inputs.market_refs.quote_by_instrument.get(row["instrument_public_id"]),
+                inputs.event_requirements,
+                inputs.valuation_ccy,
+            ),
+        )
+        for row in inputs.replay.loaded_execution_rows
+    ]
+    accruals = [
+        _stamp_accrual_base_anchor_mark_evidence(
+            converted_acc := _convert_timeline_accrual(
+                row,
+                _AccrualConversionParams(
+                    valuation_ccy=inputs.valuation_ccy,
+                    rates=inputs.fx_evidence.book,
+                    venues=inputs.fx_evidence.venues_at(
+                        row["instrument_public_id"], _rate_minute(row["accrued_at"])
+                    ),
+                    base_anchor=inputs.base_anchors.get(row["instrument_public_id"]),
+                    used_anchor_sources=used_anchor_sources,
+                    observed_direct_pairs=inputs.fx_evidence.observed_direct_pairs,
+                ),
+            ),
+            _accrual_with_conversion_mark_evidence(
+                converted_acc,
+                row,
+                inputs.event_requirements,
+                inputs.valuation_ccy,
+            ),
+        )
+        for row in inputs.replay.accrual_rows
+    ]
+    return executions, accruals, used_anchor_sources
+
+
 async def _load_and_validate_series_fx(
     repo: Repository,
     request: _FxRequest,
@@ -8299,27 +8966,33 @@ async def build_wallet_pnl_series(
                         valuation_ccy=valuation_ccy,
                         from_time=from_time,
                         to_time=to_time,
-                        opening=anchor.opening,
+                        opening=replay.validated_opening or anchor.opening,
                         as_of=as_of,
                     ),
                     options=options,
                     policy=policy,
-                    opening=anchor.opening,
+                    opening=replay.validated_opening or anchor.opening,
                 ),
             )
-        fx_evidence = await _load_and_validate_series_fx(
+        fx_evidence, event_requirements, base_anchors = await _load_series_fx_with_base_anchors(
             repo,
-            _FxRequest(
-                mark_requirements=mark_requirements,
-                event_requirements=event_requirements,
-                identity_planes=identity_planes,
-                as_of=as_of,
-                valuation_ccy=valuation_ccy,
-                carried_mark_requirements=mark_carry.fx_requirements,
+            _SeriesFxBaseAnchorInputs(
+                fx_request=_FxRequest(
+                    mark_requirements=mark_requirements,
+                    event_requirements=event_requirements,
+                    identity_planes=identity_planes,
+                    as_of=as_of,
+                    valuation_ccy=valuation_ccy,
+                    carried_mark_requirements=mark_carry.fx_requirements,
+                ),
+                replay=replay,
+                market_refs=market_refs,
+                mark_candles=mark_candles,
+                from_time=from_time,
+                to_time=to_time,
+                options=options,
+                policy=policy,
             ),
-            options,
-            policy,
-            market_refs.trusted_refs,
         )
     except _CheckpointResumeFallbackError as error:
         fallback = await build_wallet_pnl_series(
@@ -8372,44 +9045,16 @@ async def build_wallet_pnl_series(
                 anchor.marks,
                 carry_valuation=policy.carry_valuation,
             )
-            reset_pnl_fx_execution_order()
-            executions = [
-                _execution_with_conversion_mark_evidence(
-                    _to_timeline_execution(
-                        row,
-                        valuation_ccy,
-                        fx_evidence.book,
-                        base_asset=market_refs.base_by_instrument.get(row["instrument_public_id"]),
-                        price_currency=market_refs.quote_by_instrument.get(
-                            row["instrument_public_id"]
-                        ),
-                        venues=fx_evidence.venues_at(
-                            row["instrument_public_id"], _rate_minute(row["timestamp"])
-                        ),
-                    ),
-                    row,
-                    market_refs.quote_by_instrument.get(row["instrument_public_id"]),
-                    event_requirements,
-                    valuation_ccy,
+            executions, accruals, used_anchor_sources = _convert_series_events(
+                _SeriesEventConversionInputs(
+                    replay=replay,
+                    market_refs=market_refs,
+                    fx_evidence=fx_evidence,
+                    base_anchors=base_anchors,
+                    event_requirements=event_requirements,
+                    valuation_ccy=valuation_ccy,
                 )
-                for row in replay.loaded_execution_rows
-            ]
-            accruals = [
-                _accrual_with_conversion_mark_evidence(
-                    _to_timeline_accrual(
-                        row,
-                        valuation_ccy,
-                        fx_evidence.book,
-                        fx_evidence.venues_at(
-                            row["instrument_public_id"], _rate_minute(row["accrued_at"])
-                        ),
-                    ),
-                    row,
-                    event_requirements,
-                    valuation_ccy,
-                )
-                for row in replay.accrual_rows
-            ]
+            )
             window = TimelineWindow(
                 from_time=from_time,
                 to_time=to_time,
@@ -8443,17 +9088,10 @@ async def build_wallet_pnl_series(
                 result,
                 display_identities,
             )
-            rate_sources = tuple(
-                PnlFxRateSource(
-                    source_currency=second if first == valuation_ccy else first,
-                    valuation_currency=valuation_ccy,
-                    base_currency=base_currency,
-                    quote_currency=quote_currency,
-                    exchange=exchange,
-                )
-                for (first, second), (base_currency, quote_currency, exchange) in sorted(
-                    fx_evidence.used_planes
-                )
+            rate_sources = _merge_series_rate_sources(
+                fx_evidence.used_planes,
+                used_anchor_sources,
+                valuation_ccy,
             )
             if options.checkpoint_resume is not None:
                 rate_sources = _resume_rate_sources(rate_sources, options.checkpoint_resume)

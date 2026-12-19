@@ -44,7 +44,6 @@ from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Request
 from sqlalchemy import select
-from sqlalchemy import update
 
 from snapper.api.schemas.base import MessageResponse
 from snapper.api.schemas.health import SettingCategoriesResponse
@@ -63,6 +62,7 @@ from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
 from snapper.application.notify.push_beta import serialize_push_beta_config
 from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
+from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.application.services.settings import get_settings_service
 from snapper.auth.dependencies import require_any_permission
 from snapper.auth.dependencies import require_permission
@@ -101,9 +101,6 @@ def _require_general_setting(key: str) -> None:
 
 _REST_STREAM = "rest.control"
 
-_AI_INTEGRATION_FLAG_KEY = "ai_integration_enabled"
-"""Key consulted by the MCP sub-app AND the public feature-flag endpoint."""
-
 
 @router.get("/features")
 async def get_public_feature_flags(
@@ -128,11 +125,7 @@ async def get_public_feature_flags(
         ``ai_integration_enabled`` public feature flag state.
     """
     settings_service = getattr(request.app.state, "settings_service", None)
-    ai_integration_enabled = bool(
-        settings_service.get_setting(_AI_INTEGRATION_FLAG_KEY, default=True)
-        if settings_service is not None
-        else True
-    )
+    enabled = await ai_integration_enabled(settings_service)
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)
@@ -143,7 +136,7 @@ async def get_public_feature_flags(
         sequence_id=seq,
         public_id=pid,
         timestamp=ts,
-        payload=FeatureFlagsPayload(ai_integration_enabled=ai_integration_enabled),
+        payload=FeatureFlagsPayload(ai_integration_enabled=enabled),
     )
 
 
@@ -480,6 +473,9 @@ async def remove_setting(
 ) -> MessageResponse:
     """Remove a setting by key (soft-delete via bitemporal close).
 
+    The running processes stop using the value: this one at once, the others when
+    they receive the ``system.settings`` message.
+
     Args:
         request: FastAPI request (provides REST tracker for provenance).
         key: The setting key to remove.
@@ -503,22 +499,14 @@ async def remove_setting(
     if key == LIVE_WALLET_LOSS_LIMIT_EUR:
         raise HTTPException(status_code=409, detail="The live wallet loss limit cannot be deleted")
     settings = get_settings()
-    repository = get_repository(settings.db_url)
-    async with repository.session() as session:
-        result = await session.execute(
-            select(Setting).where(Setting.key == key, *where_active_now(Setting))
-        )
-        setting = result.scalar_one_or_none()
-        if not setting:
-            raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
-        now = datetime.now(UTC)
-        await session.execute(update(Setting).where(Setting.id == setting.id).values(known_to=now))
-        await session.commit()
+    settings_service = await get_settings_service(settings.db_url, settings.zmq_broker_xsub)
+    if not await settings_service.delete_setting(key, updated_by=user.username):
+        raise HTTPException(status_code=404, detail=f"Setting '{key}' not found")
     tracker: SequenceTracker = request.app.state.rest_tracker
     return MessageResponse(
         payload=f"Setting '{key}' deleted successfully",
         session_id=tracker.session_id,
         sequence_id=tracker.next_sequence(_REST_STREAM),
         public_id=str(uuid7()),
-        timestamp=now,
+        timestamp=datetime.now(UTC),
     )

@@ -59,6 +59,7 @@ from pydantic_core import CoreSchema
 from snapper.api.schemas.base import StrictBody
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.api.schemas.portfolio import PortfolioReconciliationView
+from snapper.application.trade.execution_modifiers import inert_flags as ignored_order_flags
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -458,6 +459,10 @@ class ExecutionData(StrictDataSchema[Literal["execution"]]):
     paired_group_policy: PairedExecutionPolicy | None = None
 
 
+ORDER_TERM_FIELDS = frozenset({"post_only", "inert_flags"})
+"""Additional order fields that strict web clients must opt into during rollout."""
+
+
 class OrderData(StrictDataSchema[Literal["order"]]):
     """Current state of an order.
 
@@ -484,8 +489,11 @@ class OrderData(StrictDataSchema[Literal["order"]]):
         error: Error message if order failed.
         created_at: Order creation timestamp.
         updated_at: Last status update timestamp.
-        leverage: Margin leverage (None for spot, integer for margin).
-        reduce_only: True when the order may only reduce an existing position.
+        leverage: Requested margin leverage, absent for cash orders.
+        reduce_only: Whether the caller requested a position reduction only.
+        post_only: Whether the caller requested maker-only execution.
+        inert_flags: Requested terms ignored by paper execution. These are
+            derived from the execution venue and persisted order terms.
         idempotency_key: The idempotency key the caller sent when creating the
             parent plan. Set only on ``GET /api/orders`` rows and only for the
             plan's creator, so a mobile client can settle a create whose
@@ -521,6 +529,23 @@ class OrderData(StrictDataSchema[Literal["order"]]):
     paired_group_index: int | None = None
     paired_group_policy: PairedExecutionPolicy | None = None
     idempotency_key: str | None = None
+    post_only: bool = Field(default_factory=bool)
+    inert_flags: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _disclose_paper_terms(self) -> Self:
+        """Report paper terms consistently for stored orders and status events."""
+        self.inert_flags = []
+        if self.exchange == ExchangeEnum.PAPER or self.mode == ExecutionModeEnum.PAPER:
+            self.inert_flags = list(
+                ignored_order_flags(
+                    ExchangeEnum.PAPER,
+                    leverage=self.leverage,
+                    post_only=self.post_only,
+                    reduce_only=self.reduce_only,
+                )
+            )
+        return self
 
 
 _POSITION_DISPLAY_FIELD_NAMES = frozenset({"is_dust", "quantity_decimals", "price_decimals"})
@@ -689,8 +714,8 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
             zero-coerced).
         unrealized_pnl: Mark-based unrealized profit/loss — honest
             NULL when no usable mark or entry exists.
-        realized_pnl: Realized profit/loss (execution-fee-exclusive,
-            funding-inclusive).
+        realized_pnl: Realized profit/loss net of quote- and base-denominated
+            execution fees and funding accruals.
         mark_price: Last valid 1m candle close, including aged closes.
         marked_at: Compatibility field for the mark's evidence time.
         mark_as_of: Candle evidence time, null when the mark is unavailable.
@@ -1101,12 +1126,13 @@ class EgressTransferEventData(StrictDataSchema[Literal["egress_transfer_event"]]
 class SettingChangedData(StrictDataSchema[Literal["setting_changed"]]):
     """Configuration setting change notification.
 
-    Published when a setting is modified in the database.
-    Subscribers use this to invalidate caches or reload config.
+    Published when a setting is modified or deleted in the database.
+    Subscribers re-read the named key and never cache the value sent here:
+    a message can arrive late, and the value may be encrypted.
 
     Attributes:
         key: Setting key that changed.
-        value: New setting value.
+        value: New setting value, empty for a deletion.
         category: Setting category for grouping.
         updated_by: User who made the change (optional).
     """

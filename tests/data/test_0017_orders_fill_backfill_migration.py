@@ -28,6 +28,7 @@ def _seed_identity(engine: sa.Engine) -> None:
         engine: Engine bound to the migrated database.
     """
     with engine.begin() as conn:
+        conn.execute(sa.text("DELETE FROM symbols WHERE native_symbol = 'BTC-USD'"))
         conn.execute(
             sa.text(
                 "INSERT INTO symbols (public_id, native_symbol, base, quote, "

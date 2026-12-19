@@ -27,6 +27,7 @@ from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from time import monotonic
 from typing import Protocol
 from typing import cast
 from uuid import uuid4
@@ -40,11 +41,16 @@ from sqlalchemy import update
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.updaters.historical.candle_repair import classify_failure
 from snapper.application.updaters.historical.candle_repair import reconcile
+from snapper.data.candle_instrument_locks import CANDLE_WIDE_LOCK_THRESHOLD
+from snapper.data.candle_instrument_locks import candle_fence_sql
+from snapper.data.candle_instrument_locks import candle_instrument_lock_keys
+from snapper.data.candle_instrument_locks import candle_instrument_lock_sql
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.repository import SQLAlchemyRepository
@@ -211,7 +217,7 @@ async def test_calculated_correction_and_voted_predecessor_on_postgresql(
 
     Given: A voted zero replaced by a zero with the same time and public ID.
     When: The correction runs with the voted zero, then with the successor.
-    Then: The first is skipped under SHARE ROW EXCLUSIVE and the second corrects the
+    Then: The first is skipped under the fence and the second corrects the
         successor, keeping the calculated source and the public ID.
     """
     await repository.upsert_candles([_zero(instrument)])
@@ -330,7 +336,7 @@ async def test_unique_violations_are_classified_by_their_postgresql_index_names(
 async def test_voted_zero_replaced_between_preflight_and_lock_is_skipped_on_postgresql(
     repository: SQLAlchemyRepository, instrument: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The expected predecessor is checked again after SHARE ROW EXCLUSIVE is granted.
+    """The expected predecessor is checked again after the fence is granted.
 
     Given: A voted zero that matches the preflight and is replaced at the same time by
         another transaction just before the writer lock is requested.
@@ -343,7 +349,7 @@ async def test_voted_zero_replaced_between_preflight_and_lock_is_skipped_on_post
     replaced: list[bool] = []
 
     async def replace_then_lock(
-        self: SQLAlchemyRepository, session: AsyncSession, **options: bool | str
+        self: SQLAlchemyRepository, session: AsyncSession, **options: object
     ) -> None:
         """Replace the zero from another transaction, then take the real lock."""
         if not replaced:
@@ -419,7 +425,9 @@ async def _run_fenced_explain(
         Tuple of ``(jit_setting, plan_cache_mode_setting, top_explain_entry)``.
     """
     async with repository.session() as session:
-        await repository._begin_candle_reconciliation_write(session, sqlite_write_lock=False)
+        await repository._begin_candle_reconciliation_write(
+            session, sqlite_write_lock=False, path="guard_probe", instruments=("guard-probe",)
+        )
         jit_setting = str((await session.execute(text("SHOW jit"))).scalar_one())
         plan_cache_setting = str((await session.execute(text("SHOW plan_cache_mode"))).scalar_one())
         raw_conn = await (await session.connection()).get_raw_connection()
@@ -490,3 +498,371 @@ async def test_postgres_concurrent_missing_insert_and_live_upsert_preserve_rows(
         gap_only["open_at"],
         live_only["open_at"],
     }
+
+
+def _distinct_key_instrument_pair() -> tuple[str, str]:
+    """Return two random instrument UUIDs ordered by distinct ascending advisory keys.
+
+    Returns:
+        Tuple ``(lower_instrument, higher_instrument)`` with strictly increasing keys.
+    """
+    first = str(uuid4())
+    first_key = candle_instrument_lock_keys((first,))[0]
+    while True:
+        second = str(uuid4())
+        second_key = candle_instrument_lock_keys((second,))[0]
+        if second_key != first_key:
+            return (first, second) if first_key < second_key else (second, first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_order", ["second_first", "first_first"])
+async def test_postgres_disjoint_instrument_advisory_locks_commit_in_both_orders(
+    repository: SQLAlchemyRepository, commit_order: str
+) -> None:
+    """A writer never waits for a reconciler of another instrument and commits in either order.
+
+    Given: Two instruments with distinct advisory keys.
+    When: Session 1 holds ``ROW EXCLUSIVE`` plus a reconciler's exclusive locks on instrument A
+        while Session 2 takes ``ROW EXCLUSIVE`` plus a writer's shared lock on instrument B,
+        committing in either order.
+    Then: Neither session waits for the other and both transactions commit cleanly.
+    """
+    inst_a, inst_b = _distinct_key_instrument_pair()
+    try:
+        async with repository.session() as first:
+            await first.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+            await first.execute(
+                text(
+                    candle_instrument_lock_sql(
+                        candle_instrument_lock_keys((inst_a,)), exclusive=True
+                    )
+                )
+            )
+            started = monotonic()
+            async with repository.session() as second:
+                await second.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+                await second.execute(
+                    text(
+                        candle_instrument_lock_sql(
+                            candle_instrument_lock_keys((inst_b,)), exclusive=False
+                        )
+                    )
+                )
+                assert monotonic() - started < 0.8
+                if commit_order == "second_first":
+                    await second.commit()
+                    await first.commit()
+                else:
+                    await first.commit()
+                    await second.commit()
+        assert await repository.upsert_candles([_row(inst_b, offset=30, source="native")]) == 1
+    finally:
+        async with repository.session() as cleanup:
+            await cleanup.execute(
+                delete(Candle).where(Candle.instrument_public_id.in_((inst_a, inst_b)))
+            )
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_postgres_same_instrument_advisory_lock_blocks_and_preserves_tighter_timeout(
+    repository: SQLAlchemyRepository, instrument: str
+) -> None:
+    """Same-instrument contention returns 55P03 across UUID spellings and preserves tighter timeout.
+
+    Given: Session 1 holding an exclusive advisory lock on a canonical lowercase UUID.
+    When: Session 2 requests a budgeted shared lock using the uppercase hyphenless UUID,
+        Session 3 requests a budgeted shared lock under a tighter 150 ms ``lock_timeout``,
+        and Session 4 acquires the lock after release under a 150 ms ``lock_timeout``.
+    Then: Session 2 times out with ``55P03`` near 1 s, Session 3 times out with ``55P03``
+        well under 1 s without loosening its timeout, and Session 4 restores ``150ms``.
+    """
+    alternate_spelling = instrument.upper().replace("-", "")
+    async with repository.session() as holder:
+        await holder.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+        await holder.execute(
+            text(
+                candle_instrument_lock_sql(
+                    candle_instrument_lock_keys((instrument,)), exclusive=True
+                )
+            )
+        )
+        started_default = monotonic()
+        async with repository.session() as default_waiter:
+            await default_waiter.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+            with pytest.raises(DBAPIError) as default_err:
+                await default_waiter.execute(
+                    text(
+                        candle_instrument_lock_sql(
+                            candle_instrument_lock_keys((alternate_spelling,)), exclusive=False
+                        )
+                    )
+                )
+            elapsed_default = monotonic() - started_default
+            await default_waiter.rollback()
+        assert getattr(default_err.value.orig, "sqlstate", None) == "55P03"
+        assert classify_failure(default_err.value) == "lock_timeout"
+        assert 0.8 <= elapsed_default < 4.0
+
+        started_tight = monotonic()
+        async with repository.session() as tight_waiter:
+            await tight_waiter.execute(text("SET LOCAL lock_timeout = '150ms'"))
+            await tight_waiter.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+            with pytest.raises(DBAPIError) as tight_err:
+                await tight_waiter.execute(
+                    text(
+                        candle_instrument_lock_sql(
+                            candle_instrument_lock_keys((alternate_spelling,)), exclusive=False
+                        )
+                    )
+                )
+            elapsed_tight = monotonic() - started_tight
+            await tight_waiter.rollback()
+        assert getattr(tight_err.value.orig, "sqlstate", None) == "55P03"
+        assert elapsed_tight < 0.7
+        await holder.commit()
+
+    async with repository.session() as restored:
+        await restored.execute(text("SET LOCAL lock_timeout = '150ms'"))
+        await restored.execute(
+            text(
+                candle_instrument_lock_sql(
+                    candle_instrument_lock_keys((instrument,)), exclusive=True
+                )
+            )
+        )
+        effective = str((await restored.execute(text("SHOW lock_timeout"))).scalar_one())
+        await restored.commit()
+    assert effective == "150ms"
+
+
+@pytest.mark.asyncio
+async def test_postgres_overlapping_instrument_sets_acquire_without_deadlock(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Overlapping instrument sets passed in opposite orders serialise cleanly without deadlock.
+
+    Given: Two instruments with distinct advisory keys requested as ``[A, B]`` by Session 1
+        and ``[B, A]`` by Session 2.
+    When: Session 1 acquires its locks, releases after 200 ms, and Session 2 concurrently
+        requests the reversed list.
+    Then: Both sessions complete without ``40P01`` deadlock or ``55P03`` timeout.
+    """
+    inst_a, inst_b = _distinct_key_instrument_pair()
+    acquired = asyncio.Event()
+
+    async def hold_forward() -> None:
+        """Acquire ``[A, B]``, notify peer, and commit after 200 ms."""
+        async with repository.session() as session:
+            await session.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+            await session.execute(
+                text(
+                    candle_instrument_lock_sql(
+                        candle_instrument_lock_keys((inst_a, inst_b)), exclusive=True
+                    )
+                )
+            )
+            acquired.set()
+            await asyncio.sleep(0.2)
+            await session.commit()
+
+    async def take_reverse() -> None:
+        """Wait for Session 1 to hold its locks, then acquire ``[B, A]``."""
+        await acquired.wait()
+        async with repository.session() as session:
+            await session.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+            await session.execute(
+                text(
+                    candle_instrument_lock_sql(
+                        candle_instrument_lock_keys((inst_b, inst_a)), exclusive=True
+                    )
+                )
+            )
+            await session.commit()
+
+    await asyncio.wait_for(asyncio.gather(hold_forward(), take_reverse()), timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_postgres_budgeted_multi_key_lock_exhausts_shared_budget_and_restores_timeout(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Waiting on a later key in a multi-instrument batch honours the shared 1 s budget.
+
+    Given: Two instruments ordered by advisory key where Session 1 holds the higher key.
+    When: Session 2 requests budgeted exclusive locks for both instruments together, and a
+        later session with ``lock_timeout = '2s'`` acquires both uncontended.
+    Then: Session 2 fails with ``55P03`` within the shared 1 s budget and the later session
+        restores ``2s`` after acquiring both locks.
+    """
+    lower_inst, higher_inst = _distinct_key_instrument_pair()
+    async with repository.session() as holder:
+        await holder.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+        await holder.execute(
+            text(
+                candle_instrument_lock_sql(
+                    candle_instrument_lock_keys((higher_inst,)), exclusive=True
+                )
+            )
+        )
+        started = monotonic()
+        async with repository.session() as waiter:
+            await waiter.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+            with pytest.raises(DBAPIError) as caught:
+                await waiter.execute(
+                    text(
+                        candle_instrument_lock_sql(
+                            candle_instrument_lock_keys((lower_inst, higher_inst)),
+                            exclusive=True,
+                        )
+                    )
+                )
+            elapsed = monotonic() - started
+            await waiter.rollback()
+        assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+        assert 0.8 <= elapsed < 4.0
+        await holder.commit()
+
+    async with repository.session() as after:
+        await after.execute(text("SET LOCAL lock_timeout = '2s'"))
+        await after.execute(
+            text(
+                candle_instrument_lock_sql(
+                    candle_instrument_lock_keys((lower_inst, higher_inst)), exclusive=True
+                )
+            )
+        )
+        restored_timeout = str((await after.execute(text("SHOW lock_timeout"))).scalar_one())
+        await after.commit()
+    assert restored_timeout == "2s"
+
+
+@pytest.mark.asyncio
+async def test_postgres_wide_reads_share_one_lock_and_wait_for_any_reconciler(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Wide shared sets hold one advisory lock each, coexist, and exclude reconcilers.
+
+    Given: Two sessions taking shared sets of more instruments than the threshold.
+    When: Both hold their sets, and a reconciler of an unrelated instrument asks for its own.
+    Then: Each reader holds one advisory lock, the reconciler fails with ``55P03`` while they
+        are held, and it succeeds after both end.
+    """
+    identities = tuple(str(uuid4()) for _ in range(CANDLE_WIDE_LOCK_THRESHOLD + 50))
+    wide = text(
+        candle_instrument_lock_sql(candle_instrument_lock_keys(identities), exclusive=False)
+    )
+    reconcile = text(
+        candle_instrument_lock_sql(candle_instrument_lock_keys((str(uuid4()),)), exclusive=True)
+    )
+    held = text(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+    )
+    async with repository.session() as first, repository.session() as second:
+        await first.execute(wide)
+        await second.execute(wide)
+        assert (await first.execute(held)).scalar_one() == 1
+        assert (await second.execute(held)).scalar_one() == 1
+        async with repository.session() as reconciler:
+            with pytest.raises(DBAPIError) as caught:
+                await reconciler.execute(reconcile)
+            await reconciler.rollback()
+        assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+        await first.commit()
+        await second.commit()
+    async with repository.session() as after:
+        await after.execute(reconcile)
+        await after.commit()
+
+
+@pytest.mark.asyncio
+async def test_postgres_partition_access_exclusive_blocks_against_candle_writer_table_lock(
+    repository: SQLAlchemyRepository, instrument: str
+) -> None:
+    """Partition DDL's ACCESS EXCLUSIVE lock still serialises against live candle writers.
+
+    Given: Session 1 holding the ``live_candle_write`` fence (``ROW EXCLUSIVE`` table lock
+        plus shared instrument advisory lock).
+    When: Session 2 requests ``ACCESS EXCLUSIVE`` on ``public.candles`` with a 150 ms timeout.
+    Then: Session 2 fails with ``55P03``, proving partition steps still block behind writers.
+    """
+    async with repository.session() as writer:
+        await repository._begin_candle_reconciliation_write(
+            writer,
+            sqlite_write_lock=False,
+            path="live_candle_write",
+            instruments=(instrument,),
+            exclusive=False,
+        )
+        async with repository.session() as partition_step:
+            await partition_step.execute(text("SET LOCAL lock_timeout = '150ms'"))
+            with pytest.raises(DBAPIError) as caught:
+                await partition_step.execute(
+                    text("LOCK TABLE public.candles IN ACCESS EXCLUSIVE MODE")
+                )
+            await partition_step.rollback()
+        await writer.rollback()
+    assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+    assert classify_failure(caught.value) == "lock_timeout"
+
+
+@pytest.mark.asyncio
+async def test_postgres_a_reconciler_lets_writers_of_other_instruments_commit(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A reconciler's fence stops the live writer of its own instrument and no other.
+
+    Given: An open reconciliation of instrument A.
+    When: The live writer writes a minute of instrument B and then one of A.
+    Then: B's minute commits while A's fails with ``55P03``.
+    """
+    inst_a, inst_b = _distinct_key_instrument_pair()
+    try:
+        async with repository.session() as reconciler:
+            await repository._begin_candle_reconciliation_write(
+                reconciler,
+                sqlite_write_lock=False,
+                path="commit_repaired_synthesized_candle",
+                instruments=(inst_a,),
+            )
+            assert await repository.upsert_candles([_row(inst_b)]) == 1
+            with pytest.raises(DBAPIError) as caught:
+                await repository.upsert_candles([_row(inst_a)])
+            await reconciler.rollback()
+        assert getattr(caught.value.orig, "sqlstate", None) == "55P03"
+        assert len(await _current(repository, inst_b)) == 1
+        assert await _current(repository, inst_a) == []
+    finally:
+        async with repository.session() as cleanup:
+            await cleanup.execute(
+                delete(Candle).where(Candle.instrument_public_id.in_((inst_a, inst_b)))
+            )
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_first", [True, False])
+async def test_postgres_old_table_fence_and_instrument_fence_exclude_each_other(
+    repository: SQLAlchemyRepository, instrument: str, old_first: bool
+) -> None:
+    """Reconcilers of the previous release and of this one never run on one instrument together.
+
+    Given: One session holding the previous release's fence (``SHARE ROW EXCLUSIVE`` and the
+        exclusive instrument lock) or this release's fence.
+    When: Another session asks for the other release's fence on the same instrument.
+    Then: It fails with ``55P03`` in both orders.
+    """
+    current = candle_fence_sql((instrument,), exclusive=True)
+    previous = ["LOCK TABLE public.candles IN SHARE ROW EXCLUSIVE MODE", current[1]]
+    held, asked = (previous, current) if old_first else (current, previous)
+    async with repository.session() as holder, repository.session() as waiter:
+        for statement in held:
+            await holder.execute(text(statement))
+        await waiter.execute(text("SET LOCAL lock_timeout = '150ms'"))
+        with pytest.raises(DBAPIError) as caught:
+            for statement in asked:
+                await waiter.execute(text(statement))
+        await waiter.rollback()
+        await holder.rollback()
+    assert getattr(caught.value.orig, "sqlstate", None) == "55P03"

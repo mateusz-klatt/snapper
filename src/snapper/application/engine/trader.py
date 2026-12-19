@@ -54,10 +54,16 @@ from snapper.application.engine.service import StrategySignalOrderOptions
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.service import prepare_configured_strategy_order
+from snapper.application.notify.rules.strategy_close_refused import CLOSE_NOT_SENT
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
@@ -318,6 +324,9 @@ _UNFILLED_END_STATUSES: frozenset[str] = frozenset(
     }
 )
 """Command statuses that end an order the venue never accepted."""
+
+_NO_REFUSED_CLOSE: frozenset[str] = frozenset({"target-reached", "order-in-flight"})
+"""Sizing outcomes that leave no position behind without another report."""
 
 _ORDER_COMMAND_TYPES: frozenset[str] = frozenset({"create", "submit"})
 """Command types that send an order."""
@@ -1301,7 +1310,9 @@ class TraderCoordinator(RegisterableProcess):
         await self._validate_checkpoint_delta(context, checkpoint, delta_events)
         delta_events = self._bookable_recovery_events(delta_events)
         await self._resolve_contract_fill_units(delta_events)
-        self._restore_trade_service_from_checkpoint(checkpoint, shard_key, delta_events)
+        await self._resolve_spot_fill_financing(delta_events)
+        if not await self._restore_checkpoint_trade_service(context, checkpoint, delta_events):
+            return None
         self._checkpoint_recovered_shard_keys.add(shard_key)
         if context.wallet_public_id:
             self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
@@ -1695,6 +1706,8 @@ class TraderCoordinator(RegisterableProcess):
         checkpoint: TradeProjectionCheckpointRow,
         shard_key: str,
         delta_events: list[VenueEventRow],
+        *,
+        pool_spot_financing: SpotPoolFinancing | None = None,
     ) -> None:
         """Restore TradeService state from one checkpoint plus delta venue events."""
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
@@ -1720,6 +1733,8 @@ class TraderCoordinator(RegisterableProcess):
             seen_exec_ids=seen_ids,
             position_opened_at=checkpoint.get("position_opened_at"),
         )
+        if pool_spot_financing is not None:
+            self.trade_service._shards[shard_key].pool_spot_financing = pool_spot_financing
         for event in delta_events:
             self.trade_service.apply_venue_event(event)
         if delta_events:
@@ -1890,7 +1905,20 @@ class TraderCoordinator(RegisterableProcess):
             return False
         events = self._bookable_recovery_events(events)
         await self._resolve_contract_fill_units(events)
-        projection = self.trade_service.project_fill_state_from_events(events)
+        await self._resolve_spot_fill_financing(events)
+        anchor = (
+            context.checkpoint.get("checkpoint_at")
+            if context.checkpoint is not None
+            else context.now
+        )
+        projection = await self._project_fills_or_quarantine(
+            context.shard_key,
+            events,
+            wallet_public_id=context.wallet_public_id or None,
+            anchor=anchor,
+        )
+        if projection is None:
+            return False
         self.trade_service.overlay_fill_state(context.shard_key, projection)
         self._consumed_venue_event_watermarks[context.shard_key] = (
             events[-1]["id"] if events else projection["last_venue_event_id"]
@@ -2070,9 +2098,17 @@ class TraderCoordinator(RegisterableProcess):
         events: list[VenueEventRow],
     ) -> bool:
         """Require restored fill state to equal the durable full-history fold."""
-        projection, rollovers = await self._checkpoint_fill_projection(
-            shard_key, wallet_public_id, checkpoint, events
-        )
+        try:
+            projection, rollovers = await self._checkpoint_fill_projection(
+                shard_key, wallet_public_id, checkpoint, events
+            )
+        except AmbiguousSpotFinancingError:
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=wallet_public_id or None,
+                anchor=checkpoint.get("checkpoint_at"),
+            )
+            return False
         shard = self.trade_service._get_or_create_shard(shard_key)
         aliases_certain = aliases_cover_same_fills(
             shard.seen_exec_ids, projection["seen_exec_ids"], events
@@ -2098,6 +2134,11 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
+        self.trade_service.restore_fee_accounting(
+            shard_key,
+            fee_accounting_incomplete=bool(projection.get("fee_accounting_incomplete", False)),
+            unpriced_fees=projection.get("unpriced_fees", {}),
+        )
         if rollovers:
             self._verified_checkpoint_rollovers[shard_key] = rollovers
         return True
@@ -2124,6 +2165,7 @@ class TraderCoordinator(RegisterableProcess):
         existing accrual-certainty refusal.
         """
         await self._resolve_contract_fill_units(events)
+        await self._resolve_spot_fill_financing(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         try:
             repository = cast(SQLAlchemyRepository, self.repository)
@@ -2403,6 +2445,18 @@ class TraderCoordinator(RegisterableProcess):
         engine, created = resolved_engine
         context = replace(context, events=self._bookable_recovery_events(context.events))
         await self._resolve_contract_fill_units(context.events)
+        await self._resolve_spot_fill_financing(context.events)
+        if (
+            await self._project_fills_or_quarantine(
+                shard_key,
+                context.events,
+                wallet_public_id=context.effective_wallet or None,
+                anchor=now,
+            )
+            is None
+        ):
+            self._trusted_recovery_shards.discard(shard_key)
+            return False
         self._apply_gap_recovery(context, engine, created=created)
         return True
 
@@ -2883,9 +2937,11 @@ class TraderCoordinator(RegisterableProcess):
         Reads the current in-memory shard state (which already reflects
         checkpoint + delta replay) and copies it into the engine. This
         ensures engine, portfolio, and TradeService are all in sync. A flat
-        rebuilt shard CLEARS any prior portfolio position entry so a reused
-        engine (R9 gap rebuild that corrects a position to flat) cannot book a
-        later live fill from a stale quantity/average price.
+        rebuilt shard zeroes quantity and average price so a reused engine
+        (R9 gap rebuild that corrects a position to flat) cannot book a
+        later live fill from a stale quantity/average price, while still
+        preserving cumulative realized P&L and unpriced-fee evidence whenever
+        either is non-empty.
 
         Args:
             engine: Freshly created engine to restore.
@@ -2894,16 +2950,33 @@ class TraderCoordinator(RegisterableProcess):
         """
         shard = self.trade_service._shards[shard_key]
         engine.position_qty = shard.position.position_qty
+        engine.pool_spot_financing = shard.pool_spot_financing
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
         engine.portfolio.cash = shard.cash
         engine.portfolio.turnover = shard.turnover
-        if shard.position.position_qty != 0 and shard.position.entry_price is not None:
+        if (
+            not math.isclose(shard.position.position_qty, 0.0, abs_tol=0.0)
+            and shard.position.entry_price is not None
+        ):
             engine.portfolio.positions[instrument] = PositionStateModel(
                 quantity=shard.position.position_qty,
                 average_price=shard.position.entry_price,
                 realized_pnl=shard.position.realized_pnl,
+                fee_accounting_incomplete=shard.position.fee_accounting_incomplete,
+                unpriced_fees=dict(shard.position.unpriced_fees),
+            )
+        elif (
+            not math.isclose(shard.position.realized_pnl, 0.0, abs_tol=0.0)
+            or shard.position.fee_accounting_incomplete
+        ):
+            engine.portfolio.positions[instrument] = PositionStateModel(
+                quantity=0.0,
+                average_price=0.0,
+                realized_pnl=shard.position.realized_pnl,
+                fee_accounting_incomplete=shard.position.fee_accounting_incomplete,
+                unpriced_fees=dict(shard.position.unpriced_fees),
             )
         else:
             engine.portfolio.positions.pop(instrument, None)
@@ -3346,6 +3419,17 @@ class TraderCoordinator(RegisterableProcess):
         if self._fill_events_sound(replay_events):
             replay_events = self._bookable_recovery_events(replay_events)
             await self._resolve_contract_fill_units(replay_events)
+            await self._resolve_spot_fill_financing(replay_events)
+            if (
+                await self._project_fills_or_quarantine(
+                    shard_key,
+                    replay_events,
+                    wallet_public_id=wallet_public_id or None,
+                    anchor=fills[0].get("timestamp"),
+                )
+                is None
+            ):
+                return None
             return replay_events
         logger.warning(
             f"ZMQTrader: {shard_key} execution-replay bucket carries malformed or "
@@ -4497,11 +4581,8 @@ class TraderCoordinator(RegisterableProcess):
             caps_enforcer=self._caps_enforcer,
         )
 
-    def _handle_settings_update(self, payload: bytes) -> None:
-        """Handle settings change event from ZMQ.
-
-        Updates local settings cache when a setting is changed elsewhere
-        in the system.
+    async def _handle_settings_update(self, payload: bytes) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
             payload: JSON-encoded settings change data.
@@ -4510,9 +4591,8 @@ class TraderCoordinator(RegisterableProcess):
             message = SettingChangedData.from_json(payload.decode("utf-8"))
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(message.value)
-                settings_service._cache[message.key] = parsed_value
-                logger.info(f"ZMQTrader: Setting {message.key} updated via ZMQ event")
+                await settings_service.refresh_key(message.key)
+                logger.info(f"ZMQTrader: Setting {message.key} refreshed via ZMQ event")
         except Exception as e:
             logger.error(f"ZMQTrader: Error handling settings update: {e}")
 
@@ -5252,12 +5332,13 @@ class TraderCoordinator(RegisterableProcess):
             return
         venue_event = self._live_fill_event(fill, engine)
         await self._resolve_contract_fill_units([venue_event])
-        applied = engine.apply_fill(
-            engine_fill, contract_size=venue_event.get("linear_contract_size")
-        )
-        if applied and booked_fill is not None:
-            self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
+        await self._resolve_spot_fill_financing([venue_event])
+        applied = await self._apply_live_fill(fill, engine_fill, engine, venue_event)
+        if applied is None:
+            return
         if applied:
+            if booked_fill is not None:
+                self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
             logger.info(
                 f"ZMQTrader: Fill applied - {fill.client_order_id} "
                 f"{fill.side} {fill.last_size}@{fill.last_price} "
@@ -5591,7 +5672,9 @@ class TraderCoordinator(RegisterableProcess):
         durable recovery. ``old_qty`` is sampled BEFORE
         :meth:`TradeService.apply_venue_event` and ``new_qty`` AFTER so
         that :meth:`_sync_position_cycle_on_fill` can classify the
-        transition via :meth:`TradeService._detect_cycle_transition`.
+        transition via :meth:`TradeService._detect_cycle_transition`. A fill
+        that supersedes a dust remainder first closes that remainder's cycle,
+        so the new financing opens its own.
 
         Args:
             fill: Execution fill data from ZMQ.
@@ -5601,6 +5684,9 @@ class TraderCoordinator(RegisterableProcess):
         shard_key = engine._shard_key
         old_qty = self.trade_service.get_position(shard_key).position_qty
         await self._resolve_live_fill_aliases(venue_event)
+        if self.trade_service.close_superseded_spot_dust(venue_event):
+            await self._sync_position_cycle_on_fill(engine, old_qty, 0.0, fill)
+            old_qty = 0.0
         self.trade_service.apply_venue_event(venue_event)
         await self._project_paired_execution_leg_fill(fill, venue_event)
         pos = self.trade_service.get_position(shard_key)
@@ -5636,6 +5722,131 @@ class TraderCoordinator(RegisterableProcess):
             if multiplier is None:
                 raise ValueError(f"Missing linear contract terms for {instrument} at {as_of}")
             event["linear_contract_size"] = multiplier
+
+    async def _apply_live_fill(
+        self,
+        fill: ExecutionData,
+        engine_fill: ExecutionData,
+        engine: TradingEngineService,
+        venue_event: VenueEventRow,
+    ) -> bool | None:
+        """Apply a live fill or hold the shard when spot financing is unproven."""
+        try:
+            return engine.apply_fill(
+                engine_fill,
+                contract_size=venue_event.get("linear_contract_size"),
+                spot_financing=venue_event.get("spot_financing"),
+            )
+        except AmbiguousSpotFinancingError:
+            self._trusted_recovery_shards.discard(engine._shard_key)
+            await self._record_recovery_shard_failure(
+                engine._shard_key,
+                durable_wallet_public_id=engine.wallet_public_id or None,
+                anchor=fill.executed_at or fill.timestamp,
+            )
+            logger.error(
+                f"ZMQTrader: holding {engine._shard_key} for reconciliation — "
+                f"spot fill {fill.client_order_id} lacks proven cash/margin financing"
+            )
+            return None
+
+    async def _resolve_checkpoint_pool_spot_financing(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+    ) -> SpotPoolFinancing | None:
+        """Resolve active cash/margin financing behind a non-flat Kraken Spot checkpoint."""
+        if (
+            context.exchange != ExchangeEnum.KRAKEN
+            or abs(checkpoint["position_qty"]) < FLAT_POSITION_TOLERANCE
+            or not context.wallet_public_id
+            or not isinstance(self.repository, SQLAlchemyRepository)
+        ):
+            return None
+        financing = await self.repository.get_shard_pool_spot_financing(
+            context.shard_key,
+            context.wallet_public_id,
+            since=checkpoint.get("position_opened_at"),
+            until_venue_event_id=checkpoint.get("last_venue_event_id"),
+        )
+        if financing == "conflict":
+            raise AmbiguousSpotFinancingError(
+                "Kraken Spot checkpoint pool has conflicting cash/margin financing witnesses"
+            )
+        return financing
+
+    async def _restore_checkpoint_trade_service(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+        delta_events: list[VenueEventRow],
+    ) -> bool:
+        """Restore checkpoint state and delta events, quarantining ambiguous spot sells."""
+        try:
+            pool_spot_financing = await self._resolve_checkpoint_pool_spot_financing(
+                context,
+                checkpoint,
+            )
+            self._restore_trade_service_from_checkpoint(
+                checkpoint,
+                context.shard_key,
+                delta_events,
+                pool_spot_financing=pool_spot_financing,
+            )
+        except AmbiguousSpotFinancingError:
+            self.trade_service.reset_shard(context.shard_key)
+            self._trusted_recovery_shards.discard(context.shard_key)
+            await self._record_recovery_shard_failure(
+                context.shard_key,
+                durable_wallet_public_id=context.wallet_public_id or None,
+                anchor=checkpoint.get("checkpoint_at"),
+            )
+            logger.warning(
+                f"ZMQTrader: checkpoint {context.shard_key} delta carries a Kraken Spot "
+                f"sell with unproven financing — holding shard for reconciliation"
+            )
+            return False
+        return True
+
+    async def _project_fills_or_quarantine(
+        self,
+        shard_key: str,
+        events: list[VenueEventRow],
+        *,
+        wallet_public_id: str | None,
+        anchor: datetime | None,
+    ) -> FillProjection | None:
+        """Project fill events or hold the shard when Kraken Spot financing is ambiguous."""
+        try:
+            return self.trade_service.project_fill_state_from_events(events)
+        except AmbiguousSpotFinancingError:
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=wallet_public_id,
+                anchor=anchor,
+            )
+            logger.warning(
+                f"ZMQTrader: {shard_key} carries a Kraken Spot sell with unproven "
+                f"financing — refusing fold and holding shard for reconciliation"
+            )
+            return None
+
+    async def _resolve_spot_fill_financing(self, events: list[VenueEventRow]) -> None:
+        """Attach durable scoped cash/margin financing onto every Kraken Spot fill event."""
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return
+        pending = [
+            event
+            for event in events
+            if event["exchange"] == ExchangeEnum.KRAKEN and event["event_type"] == "fill_observed"
+        ]
+        if not pending:
+            return
+        financing = await self.repository.get_fill_financing(pending)
+        if not isinstance(financing, dict):
+            return
+        for event in pending:
+            event["spot_financing"] = financing.get(event["id"], "unknown")
 
     async def _engine_fill_with_durable_alias(
         self, fill: ExecutionData, engine: TradingEngineService
@@ -7044,6 +7255,7 @@ class TraderCoordinator(RegisterableProcess):
             interval_seconds=max(1.0, _bootstrap_settings.paired_execution_assembly_timeout_s / 2),
             outbox=self.outbox,
         )
+        self.guard_scanner.publisher = getattr(self, "msg_publisher", None)
         return asyncio.create_task(self.guard_scanner.run())
 
     def _create_live_halt_sweeper_task(self) -> asyncio.Task[None] | None:
@@ -7159,6 +7371,7 @@ class TraderCoordinator(RegisterableProcess):
             created_at=cmd["created_at"],
             leverage=request.leverage,
             reduce_only=request.reduce_only,
+            post_only=request.post_only,
             wallet_public_id=request.wallet_public_id,
             operator_public_id=request.operator_public_id,
             user_public_id=request.user_public_id,
@@ -7407,6 +7620,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         if financing != "margin":
             return False
+        await self._resolve_spot_fill_financing(events)
         projection = self.trade_service.project_fill_state_from_events(events)
         shard = self.trade_service._get_or_create_shard(engine._shard_key)
         return (
@@ -7555,7 +7769,7 @@ class TraderCoordinator(RegisterableProcess):
                     SymbolMapperService.get_instance().trigger_cache_invalidation(fail_fast=False)
                     continue
                 if topic_str == "system.settings":
-                    self._handle_settings_update(msg_bytes)
+                    await self._handle_settings_update(msg_bytes)
                     continue
                 if topic_str.startswith("orders.events."):
                     await self._dispatch_order_event(topic_str, msg_bytes)
@@ -7605,6 +7819,8 @@ class TraderCoordinator(RegisterableProcess):
             reason = str(exc) or type(exc).__name__
             self._log_signal_refusal(signal, reason)
             await self._refuse_claimed_oneshot_signal(signal, reason)
+            code = exc.cap_type if isinstance(exc, CapsViolationError) else type(exc).__name__
+            await self._report_refused_close(signal, code)
 
     @staticmethod
     def _log_signal_refusal(signal: SignalData, reason: str) -> None:
@@ -7661,6 +7877,62 @@ class TraderCoordinator(RegisterableProcess):
                 signal.public_id,
             )
 
+    async def _refuse_signal(
+        self, signal: SignalData, reason: str, shard_key: str | None = None
+    ) -> None:
+        """End a refused signal in the one-shot journal and report a refused close."""
+        await self._refuse_claimed_oneshot_signal(signal, reason, shard_key)
+        await self._report_refused_close(signal, reason)
+
+    def _may_close_live_position(self, signal: SignalData) -> bool:
+        """Return whether a live signal asks for less than the known position.
+
+        Without an engine the position is unknown. A flat or short target then
+        counts as a close, because silence would hide an open position.
+        """
+        if signal.exchange == ExchangeEnum.PAPER or not signal.wallet_public_id.strip():
+            return False
+        target = signal.strength if signal.side == TradeSideEnum.BUY else -signal.strength
+        key = self._build_engine_key(
+            signal.instrument, signal.exchange, ExecutionModeEnum.LIVE, signal.wallet_public_id
+        )
+        engine = self.engines.get(key)
+        if engine is None:
+            return target <= 0
+        position = engine.position_qty
+        return position != 0 and (target * position <= 0 or abs(target) < abs(position))
+
+    async def _report_refused_close(self, signal: SignalData, reason: str) -> None:
+        """Ask the notify service to tell the owners that a live close did not happen.
+
+        A reached target needs no order, and an order in flight reports its own
+        end. The send never waits, and a failed report never reaches the signal path.
+
+        Args:
+            signal: Refused strategy signal.
+            reason: Short refusal code without database details.
+        """
+        publisher = getattr(self, "msg_publisher", None)
+        if publisher is None or reason in _NO_REFUSED_CLOSE:
+            return
+        try:
+            if not self._may_close_live_position(signal):
+                return
+            page = StrategyCloseRefusedPage(
+                sequence_id=self._tracker.next_sequence(STRATEGY_CLOSE_REFUSED_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=self._tracker.session_id,
+                strategy_name=signal.strategy_name or "unknown",
+                wallet_public_id=signal.wallet_public_id,
+                exchange=signal.exchange,
+                instrument=signal.instrument,
+                reason=reason,
+            )
+            await publisher.send(STRATEGY_CLOSE_REFUSED_TOPIC, page, flags=zmq.NOBLOCK)
+        except Exception as exc:
+            logger.warning("Could not report a refused close: {}", type(exc).__name__)
+
     async def _routing_guard_outcome(
         self, signal: SignalData, context: SignalRoutingContext
     ) -> tuple[bool, str | None]:
@@ -7686,16 +7958,16 @@ class TraderCoordinator(RegisterableProcess):
         if self._refuse_uncertified_order_execution(
             f"strategy signal {signal.public_id} for {signal.instrument}"
         ):
-            await self._refuse_claimed_oneshot_signal(signal, "recovery-uncertified")
+            await self._refuse_signal(signal, "recovery-uncertified")
             return
         context = self._build_signal_routing_context(signal)
         if context is None:
-            await self._refuse_claimed_oneshot_signal(signal, "routing-invalid")
+            await self._refuse_signal(signal, "routing-invalid")
             return
         blocked, refusal_reason = await self._routing_guard_outcome(signal, context)
         if blocked:
             if refusal_reason is not None:
-                await self._refuse_claimed_oneshot_signal(signal, refusal_reason, context.shard_key)
+                await self._refuse_signal(signal, refusal_reason, context.shard_key)
             return
         assert (
             self.execution_publisher is not None
@@ -7890,7 +8162,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             if prepared is None:
                 reason = getattr(engine, "last_sizing_refusal_reason", None) or "sizing"
-                await self._refuse_claimed_oneshot_signal(signal, reason, context.shard_key)
+                await self._refuse_signal(signal, reason, context.shard_key)
                 return
             options["policy"] = policy
             options["prepared"] = prepared
@@ -7911,6 +8183,10 @@ class TraderCoordinator(RegisterableProcess):
         command_public_id = await engine.execute_desired_units(
             desired_units, price, signaled_at=signaled_at, **options
         )
+        if command_public_id is None:
+            await self._report_refused_close(
+                signal, getattr(engine, "last_sizing_refusal_reason", None) or CLOSE_NOT_SENT
+            )
         new_oid = engine.pending_client_order_id
         if new_oid and new_oid != prev_oid:
             self._register_order_shard_key(

@@ -36,44 +36,57 @@ class SystemMessageRouter:
         """
         self.strategy = strategy
 
-    def handle_settings_update(self, envelope: SettingChangedData) -> None:
-        """Handle dynamic settings update from ZMQ.
+    async def handle_settings_update(self, envelope: SettingChangedData) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
-            envelope: Settings change data with key and value.
+            envelope: Names the setting that changed.
         """
         try:
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
+                await settings_service.refresh_key(envelope.key)
                 logger.info(
-                    f"Strategy {self.strategy.name}: Setting {envelope.key} updated via ZMQ event"
+                    f"Strategy {self.strategy.name}: Setting {envelope.key} refreshed via ZMQ event"
                 )
-        except (ValueError, TypeError, KeyError, RuntimeError) as e:
+        except Exception as e:
             logger.exception(f"Strategy {self.strategy.name}: Error handling settings update: {e}")
 
-    def handle_system_heartbeat(self, topic_str: str, payload_str: str) -> None:
-        """Handle feed heartbeat system message.
+    def handle_system_heartbeat(self, topic_str: str, payload_str: str) -> HeartbeatData | None:
+        """Record a feed heartbeat whose full topic and component agree.
+
+        ZMQ delivers prefix matches, so check the exact configured topic first.
 
         Args:
             topic_str: The ZMQ topic string.
             payload_str: The JSON payload string.
+
+        Returns:
+            The accepted heartbeat, or None when its identity is outside the configured feed.
         """
-        exchange = topic_str.replace("system.heartbeats.feed.", "")
+        exchange = self.strategy._health_monitor.feed_heartbeat_topics.get(topic_str)
+        if exchange is None:
+            return None
         heartbeat = HeartbeatData.from_json(payload_str)
-        self.strategy._feed_heartbeats[exchange] = {
+        if heartbeat.component != f"feed.{exchange}":
+            return None
+        heartbeat_record: dict[str, Any] = {
             "timestamp": time.time(),
             "status": heartbeat.status,
             "lag_ms": heartbeat.lag_ms,
             "component": heartbeat.component,
             "symbol_count": heartbeat.meta.get("symbol_count", 0),
         }
+        tick_writer = heartbeat.meta.get("tick_writer")
+        if isinstance(tick_writer, dict):
+            heartbeat_record["tick_writer"] = dict(tick_writer)
+        self.strategy._feed_heartbeats[exchange] = heartbeat_record
         logger.debug(
             f"Strategy {self.strategy.name}: Received heartbeat from feed.{exchange}, "
             f"status={heartbeat.status}, lag={heartbeat.lag_ms}ms, "
             f"symbols={heartbeat.meta.get('symbol_count', 0)}"
         )
+        return heartbeat
 
     def handle_symbol_aliases_update(self) -> None:
         """Handle symbol_aliases system message by refreshing cache."""

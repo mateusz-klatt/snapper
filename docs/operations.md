@@ -330,6 +330,19 @@ See [Android push operations](android-push.md) for credential-file resolution,
 FCM-only startup, fixed expiry and validation limits.
 
 
+### Frozen event loop
+
+A blocking call can stop a service without an error. The container then stays up and turns
+`unhealthy`, but Docker does not restart an unhealthy container. Each service therefore watches its
+own event loop: the API after its startup, the feed, strategies and delegate engines, the egress
+sidecar, and every native subprocess. If the loop stands still for `EVENT_LOOP_WATCHDOG_SECONDS`
+(120 by default), the process writes `Timeout` and the stack of every thread to stderr and exits with
+code `1`. Docker restarts the container, and the process launcher restarts a subprocess.
+
+The exit is immediate, like a crash: nothing is drained and no order is cancelled. Find the blocking
+call at the top of the `most recent call first` stack in `docker logs`. Set the variable to `0` only
+to inspect a frozen process. The broker container is not covered.
+
 ### Flat-restart discipline (MANDATORY until venue-truth reconciliation lands)
 
 A strategies-container restart orphans every standing target: the target
@@ -938,7 +951,12 @@ closed order with conflicting fill evidence still count. A sibling with
 multiple claims counts once. Margin exits also require reduce-only. The
 command needs its own matching reservation. A projection checkpoint, a cached guard or
 the reduce-only flag alone cannot establish inventory. A failed proof
-raises `order-resolution-pending` or places the one-shot leg in an incident.
+raises `order-resolution-pending`. An exit does not give up on that code. A
+stop or trailing plan stays armed, retries with a backoff of 2 to 30 seconds and
+alerts after 60 seconds. After fresh evidence arrives, the close can therefore
+still wait up to 30 seconds. A one-shot sell returns to the next poll until its exit deadline. A
+refused paired compensation goes to an operator at once, and a refused one-shot
+buy is an incident. Other orders are refused at once.
 Paper commands and cancels do not require a live CREATE guard.
 
 The outbox and executor both check the original admission. A legacy command
@@ -1016,14 +1034,20 @@ it records the hold in the same transaction as the command update. This
 also protects a guarded order whose acceptance notification was lost.
 A held guard requires an audited reset.
 
-Fill after release: a fill can still arrive after its order's guard was
-released, for example a trailing fill after a cancel was proven terminal.
-The coordinator books it normally, logs a WARNING (`Fill for ... arrived
-after its guard was released`) and, before applying it, reopens the guard as
-a new generation without a hold. New exposure on that wallet and instrument
-is refused again until proof shows the booked quantity matches the venue's
-cumulative fill once more. If the reopen cannot be written, the fill is not
-applied and the projection is no longer certified.
+A fill can still arrive after a cancellation or an owner reset released the
+guard. The venue event writer reopens the guard in the same transaction as
+the new fill evidence. This includes a redelivered execution that was never
+booked. A consistent replay of an already booked execution leaves the guard
+released. The coordinator also checks the guard before applying a live fill
+and logs a warning if it reopens the guard itself.
+
+The new generation blocks increases in exposure until the recorded fills
+and the venue's cumulative quantity agree again. If a guard reopens after
+a reset, reconcile the venue executions with the latest checkpoint before
+considering another reset. If the coordinator cannot persist the reopen,
+it withholds the fill and marks the projection uncertified. Conflicting
+spot financing evidence also prevents the fill from entering the booking
+queue.
 
 Recovery review: when the executor cannot restore a live order on start-up,
 it opens or reopens the order's guard and holds it (`recovery_review`). New
@@ -1946,9 +1970,12 @@ buy that adds exposure never qualifies.
 To qualify at admission and again at the send claim, the entire order
 must fit the current position after booking base-asset fees and accounting
 for other orders on the same side. An oversized order keeps the cap on its
-full quantity. Missing or stale position evidence also leaves the cap in
-force. The [reduction proof](#orders-while-the-latch-is-set) applies even
-when the latch is released.
+full quantity. Missing, stale or slow evidence never lets an order through.
+While the opt-in is on or cannot be read, a possible reduction without a
+complete proof is refused with `live_cap_reduction_unproven`, and system
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+[reduction proof](#orders-while-the-latch-is-set) applies even when the latch
+is released.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
@@ -1956,6 +1983,48 @@ reduce-only orders still require full coverage from a fresh venue snapshot
 at the send claim. For a fully covered limit sell, the exemption allows the
 reservation to use an aged mark with the usual buffer. New exposure still
 requires fresh marks for all pending orders. FX must always be fresh.
+
+## Live Kraken Spot financing conflicts
+
+Kraken Spot keeps spot cash holdings and margin positions in separate venue
+inventories while Snapper nets one live `(wallet, instrument)` shard. Live
+order admission enforces financing isolation under the wallet fence both when
+the command is reserved and again at the send claim right before Kraken is
+called, refusing conflicts with reason code `live_spot_financing_conflict`:
+
+- A leveraged order is refused while the shard holds an open cash pool.
+- A cash order is refused while the shard holds an open margin pool.
+- A remainder of one Kraken step (`1e-8` base units) with proven financing does
+    not block the other financing. The next fill ends the old cycle and starts a
+    new one from flat. Two steps or more still block it.
+- Opening or flipping orders are refused on a flat or open shard when an
+    opposite-financing order is already open on the same pair (including
+    unreserved venue orders). A clean flat shard with no open orders accepts
+    both cash and leveraged orders.
+- Pure reductions of a proven, matching-financing pool — a cash sell within
+    the proven cash long, or a `reduce_only` leveraged order within the proven
+    margin position after already-claimed exits — remain admitted even when an
+    unrelated opposite-financing order is open on the pair.
+- **Unknown or conflicting pool financing:** when the shard's open pool
+    financing is `unknown` or conflicting (for example missing or contradictory
+    order/command fill witnesses, mixed cash and margin fills, or a projection
+    that disagrees with durable fills), Snapper refuses **every** order on that
+    shard with `live_spot_financing_conflict`, including exits, because Snapper
+    cannot safely book the resulting fill either.
+
+### Operator recovery when `live_spot_financing_conflict` refuses an exit
+
+1. Do not retry or force additional Snapper orders on the affected shard while
+    its pool financing is `unknown` or conflicting.
+2. Cancel any unwanted open orders on the pair first. Cancels are never
+    blocked by `live_spot_financing_conflict`.
+3. Inspect the live Kraken account directly (spot balances, open margin
+    positions, and recent executions) and close or flatten the open position
+    directly on Kraken if immediate risk reduction is required.
+4. Reconcile the shard's durable fill/order provenance and projections against
+    Kraken's trade history (see [Kraken Spot trade recovery evidence](#kraken-spot-trade-recovery-evidence))
+    so the shard converges back to a clean flat or uniquely financed state
+    before resuming Snapper orders on that pair.
 
 ## Automatic live loss halt
 
@@ -2287,6 +2356,19 @@ When the stop cancels or refuses one leg of a paired trade, the other leg is
 not flattened automatically, also not after a reset. The group moves to
 `manual_intervention`. A leg refused by the loss limit counts the same way,
 even when the refusal came before the latch was set.
+
+A compensation that lacks proof of the position, or fresh wallet evidence,
+tries again at every scan for up to 20 minutes after the pair was broken and
+the leg had ended. A closing order that fails at the executor or the venue
+reopens the leg, and the next attempt counts against the same 20 minutes. A
+restart does not extend them. An order whose outcome is unknown sends the leg
+to an operator at once.
+
+The wallet's owners get an alert when a live leg is still open after 60
+seconds. They get another one when the group moves to `manual_intervention`,
+for each live leg with an open quantity. From then on nothing closes these
+legs until an operator does. If an alert still says that Snapper is trying, a
+closing order may be in flight: check it at the venue before closing by hand.
 
 ### Orders while the latch is set
 

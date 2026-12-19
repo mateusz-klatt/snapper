@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 from collections.abc import AsyncIterator
+from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
@@ -58,6 +59,7 @@ from snapper.application.updaters.historical.guarded_candle_write import reconci
 from snapper.cli import synthesized_candle_rebuild as rebuild_cli
 from snapper.core.json_types import JsonObject
 from snapper.data import repository as repository_module
+from snapper.data.candle_instrument_locks import candle_fence_sql
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
@@ -344,7 +346,13 @@ async def test_competing_commits_between_preflight_and_lock_refuse_the_voted_win
     (before,) = await _versions(repository, key)
     fence = repository._begin_candle_reconciliation_write
 
-    async def race_then_lock(session: AsyncSession, *, sqlite_write_lock: bool) -> None:
+    async def race_then_lock(
+        session: AsyncSession,
+        *,
+        sqlite_write_lock: bool,
+        path: str,
+        instruments: Iterable[str],
+    ) -> None:
         """Commit with a separate PostgreSQL connection before acquiring the fence."""
         async with database.admin.begin() as other:
             if change == "inputs":
@@ -357,7 +365,9 @@ async def test_competing_commits_between_preflight_and_lock_refuse_the_voted_win
                 )
                 successor = dict(current) | {"public_id": before["public_id"]}
                 await other.execute(insert(Candle).values(**successor))
-        await fence(session, sqlite_write_lock=sqlite_write_lock)
+        await fence(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
 
     monkeypatch.setattr(repository, "_begin_candle_reconciliation_write", race_then_lock)
     new = _row(instrument, _DAY, "5m")
@@ -368,13 +378,14 @@ async def test_competing_commits_between_preflight_and_lock_refuse_the_voted_win
     assert result.sample is None
 
 
-async def test_row_exclusive_writer_blocks_rebuild_for_approximately_one_second(
+async def test_same_instrument_writer_blocks_rebuild_for_approximately_one_second(
     repository: SQLAlchemyRepository, database: _Database, instrument: str
 ) -> None:
     """Witness the real transaction conflict and the driver's reported lock timeout."""
     row = _row(instrument, _DAY, "5m")
     async with database.admin.begin() as writer:
-        await writer.execute(text("LOCK TABLE public.candles IN ROW EXCLUSIVE MODE"))
+        for statement in candle_fence_sql((instrument,), exclusive=False):
+            await writer.execute(text(statement))
         dry_run = await repository.rebuild_synthesized_candles(
             [row], expected={_key(row): _expected()}, dry_run=True
         )
@@ -446,9 +457,17 @@ async def _lock_and_sample_for_daily_window(
     samples: list[ClientSample] = []
     run_id = str(uuid7())
 
-    async def fence(session: AsyncSession, *, sqlite_write_lock: bool) -> None:
+    async def fence(
+        session: AsyncSession,
+        *,
+        sqlite_write_lock: bool,
+        path: str,
+        instruments: Iterable[str],
+    ) -> None:
         """Measure from acknowledgement of the lock."""
-        await real_fence(session, sqlite_write_lock=sqlite_write_lock)
+        await real_fence(
+            session, sqlite_write_lock=sqlite_write_lock, path=path, instruments=instruments
+        )
         locked_times.append(monotonic())
 
     async def observe(session: AsyncSession) -> ClientSample | None:
@@ -465,7 +484,7 @@ async def _lock_and_sample_for_daily_window(
             .scalars()
             .all()
         )
-        assert "ShareRowExclusiveLock" in modes
+        assert "RowExclusiveLock" in modes
         staged = (
             (
                 await session.execute(
