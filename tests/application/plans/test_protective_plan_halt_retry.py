@@ -41,6 +41,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -1842,3 +1843,34 @@ async def test_protective_plan_halt_retry_edge_branches(
         ],
     )
     assert await _plan_commands(plan_halt_repo, active_id) == []
+
+
+async def test_protective_plan_survives_an_unreadable_cap_exemption(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep a fired plan armed when a cap cannot read its reduction proof in time.
+
+    Given: No halt, a held margin long and an armed bracket plan.
+    When: The cap check refuses the close as not proven yet, then works again.
+    Then: The plan stays armed after the refusal and sends exactly one close later.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    gate = AsyncMock(side_effect=[LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN), None])
+    with (
+        patch("snapper.application.plans.service.datetime") as mock_dt,
+        patch("snapper.application.trade.caps_enforcer.require_live_notional_or_reduction", gate),
+    ):
+        mock_dt.now.return_value = t0
+        await service._handle_tick(topic, _tick(94.0, t0))
+        assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+        assert await _plan_commands(plan_halt_repo, plan_id) == []
+        t_retry = t0 + timedelta(seconds=3)
+        mock_dt.now.return_value = t_retry
+        await service._handle_tick(topic, _tick(93.0, t_retry))
+    assert gate.await_count == 2
+    [command] = await _plan_commands(plan_halt_repo, plan_id)
+    assert (command.side, command.reduce_only) == ("sell", True)
