@@ -62,6 +62,7 @@ from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
+from snapper.data.valuation_symbols import list_valuation_symbols
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_sdk_patches import _RECONNECT_LIMIT
@@ -125,6 +126,12 @@ _STRATEGY_SYMBOL_REFRESH_S: Final = 60.0
 _STRATEGY_SYMBOL_FAILURE_RETRY_S: Final = 10.0
 _STRATEGY_SYMBOL_READ_TIMEOUT_S: Final = 5.0
 _STRATEGY_CATCHUP_PREFIX_LIMIT: Final = 5
+_DERIVED_VALUATION_SYMBOL_LIMIT: Final = 8
+"""Most pairs added to the fixed priority list for what the wallets hold.
+
+With the twelve fixed pairs and two priority slots per one-minute pass, a full
+rotation takes ten minutes, inside the fifteen minutes that P&L repairs itself.
+"""
 _LIVENESS_RECOVERY_THRESHOLD_S: Final[int] = 60
 """Message-silence threshold (seconds) before Spot liveness recovery fires.
 
@@ -576,6 +583,9 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._startup_liveness_armed = False
         self._candle_catchup: KrakenCandleCatchup | None = None
         self._strategy_symbols = _KrakenStrategySymbols()
+        self._derived_valuation_symbols: tuple[str, ...] = ()
+        self._valuation_symbol_read_failed = False
+        self._valuation_symbols_over_limit = False
         self._strategy_symbol_refresh_at = -math.inf
         self._strategy_symbol_refresh_task: asyncio.Task[None] | None = None
         self._strategy_symbol_read_failed = False
@@ -1388,7 +1398,11 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         Returns:
             True for a symbol a running strategy reads or a catchup priority symbol.
         """
-        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
+        return key.symbol in self._strategy_symbols or key.symbol in self._valuation_symbols()
+
+    def _valuation_symbols(self) -> tuple[str, ...]:
+        """Name the fixed valuation pairs and the cached ones for what is held."""
+        return (*CatchupPolicy.priority_symbols, *self._derived_valuation_symbols)
 
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
@@ -1419,7 +1433,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         if not force and now < self._strategy_symbol_refresh_at:
             return self._strategy_symbol_refresh_at
         self._strategy_symbol_refresh_at = now + _STRATEGY_SYMBOL_REFRESH_S
-        task = asyncio.create_task(self._refresh_strategy_symbols())
+        task = asyncio.create_task(self._refresh_priority_symbols())
         self._strategy_symbol_refresh_task = task
         self._recovery_tasks.add(task)
         task.add_done_callback(self._recovery_tasks.discard)
@@ -1431,6 +1445,43 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             return None
         self._request_strategy_symbol_refresh(force=True)
         return self._strategy_symbol_refresh_task
+
+    async def _refresh_priority_symbols(self) -> None:
+        """Refresh both cached sets side by side, each within its own time limit."""
+        await asyncio.gather(self._refresh_strategy_symbols(), self._refresh_valuation_symbols())
+
+    async def _refresh_valuation_symbols(self) -> None:
+        """Replace the cached pairs that value the open positions and balances.
+
+        A failed read keeps the last set, and the fixed pairs always stay. Logs
+        never name or count the pairs, because they tell what the wallets hold.
+        """
+        try:
+            async with asyncio.timeout(_STRATEGY_SYMBOL_READ_TIMEOUT_S):
+                candidates = await list_valuation_symbols(self._require_repository())
+            roster = set(self._catchup_symbols(self.symbols)).difference(
+                CatchupPolicy.priority_symbols
+            )
+            needed = tuple(symbol for symbol in candidates if symbol in roster)
+            derived = needed[:_DERIVED_VALUATION_SYMBOL_LIMIT]
+            over_limit = needed != derived
+            if over_limit and not self._valuation_symbols_over_limit:
+                logger.warning(
+                    "Kraken candle recovery has more valuation pairs than its priority limit; "
+                    "the rest wait for the roster sweep"
+                )
+            self._valuation_symbols_over_limit = over_limit
+            if derived != self._derived_valuation_symbols:
+                self._derived_valuation_symbols = derived
+                self._reclassify_candle_repair_protection()
+                self._apply_fast_dark_recovery()
+            self._valuation_symbol_read_failed = False
+        except Exception as error:
+            if not self._valuation_symbol_read_failed:
+                logger.warning(
+                    "Kraken candle recovery valuation lookup failed ({})", type(error).__name__
+                )
+            self._valuation_symbol_read_failed = True
 
     async def _refresh_strategy_symbols(self) -> None:
         """Replace the cached native symbols and prefixes after a successful read."""
@@ -1597,6 +1648,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                     insert_missing=self._insert_catchup_candle_rows,
                     correct_zero=self._correct_catchup_candle_rows,
                     strategy_priority=self._catchup_strategy_priority,
+                    valuation_priority=lambda: self._derived_valuation_symbols,
                     refresh_strategy=self._refresh_catchup_strategy_symbols,
                     pending_identity=self._catchup_pending_identity,
                     interrupted_hour=self._interrupted_strategy_hour,
@@ -1716,20 +1768,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
     def _apply_fast_dark_recovery(self) -> None:
         """Offer the priority and strategy trade streams for early dark recovery.
 
-        The catchup's priority symbols and the symbols running strategies read
+        The valuation pairs and the symbols running strategies read
         exactly are listed; broad prefixes do not count. The tracker still
         recovers a listed stream early only while its own data arrives
         in most recent minutes, so a listed but quiet or never-streaming symbol keeps the
         long threshold. The list is set when background tasks start and again
         on each strategy roster refresh; in native candle mode the roster is
         refreshed only by the trade-built catchup, so there the list normally
-        holds the static priority symbols.
+        holds the fixed valuation pairs.
         """
         client = self._exchange_client
         if client is None:
             return
         client.set_fast_trade_dark_recovery(
-            frozenset(CatchupPolicy.priority_symbols) | self._strategy_symbols.symbols
+            frozenset(self._valuation_symbols()) | self._strategy_symbols.symbols
         )
 
     def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
@@ -1750,13 +1802,13 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         symbols = subscription.get("symbol")
         if not isinstance(symbols, list):
             return False
-        exact = self._strategy_symbols.symbols
+        first = self._strategy_symbols.symbols.union(self._valuation_symbols())
         for wire in symbols:
             try:
                 native = kraken_websocket_to_native(str(wire))
             except ValueError:
                 continue
-            if native in CatchupPolicy.priority_symbols or native in exact:
+            if native in first:
                 return True
         return False
 

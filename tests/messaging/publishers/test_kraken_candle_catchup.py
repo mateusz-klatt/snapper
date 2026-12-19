@@ -686,6 +686,16 @@ def _every_symbol_has_a_rest_name() -> Iterator[MagicMock]:
         yield identity
 
 
+@pytest.fixture(autouse=True)
+def _valuation_symbols_read() -> Iterator[AsyncMock]:
+    """Hold nothing unless a test names the pairs that value its holdings."""
+    with patch(
+        "snapper.messaging.publishers.kraken.list_valuation_symbols",
+        new=AsyncMock(return_value=()),
+    ) as read:
+        yield read
+
+
 def test_catchup_roster_leaves_out_products_without_a_rest_name() -> None:
     """History cannot be requested for a product known only by its WebSocket alias.
 
@@ -5940,3 +5950,133 @@ def test_eth_eur_receives_priority_reconnect_replay_dark_recovery_and_repair_pro
         lambda wire: wire.replace("/", "-"),
     ):
         assert publisher._replay_subscription_first({"channel": "trade", "symbol": ["ETH/EUR"]})
+
+
+@pytest.mark.asyncio
+async def test_held_pairs_join_every_priority_path(
+    _valuation_symbols_read: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pair that values a holding is treated like the fixed valuation pairs.
+
+    Given: A queued repair for a pair that is not on the fixed list.
+    When: The lookup says that this pair values a holding.
+    Then: Its repair is protected, and its stream recovers early and is replayed first.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher.symbols = ["ADA-USD", "BTC-USD"]
+    monkeypatch.setattr(
+        "snapper.messaging.publishers.kraken.kraken_websocket_to_native",
+        lambda wire: wire.replace("/", "-"),
+    )
+    client = MagicMock()
+    publisher._exchange_client = client
+    key = _CandleRepairKey("ADA-USD", "1h", START)
+    publisher._set_pending_candle_repair(key, _PendingCandleRepair())
+    assert key in publisher._unprotected_candle_repairs
+    subscription: dict[str, object] = {"channel": "trade", "symbol": ["ADA/USD"]}
+    assert not publisher._replay_subscription_first(subscription)
+    _valuation_symbols_read.return_value = ("ADA-USD", "USD-ADA", "BTC-USD")
+    await publisher._refresh_valuation_symbols()
+    await publisher._refresh_valuation_symbols()
+    assert publisher._derived_valuation_symbols == ("ADA-USD",)
+    assert key not in publisher._unprotected_candle_repairs
+    assert publisher._replay_subscription_first(subscription)
+    client.set_fast_trade_dark_recovery.assert_called_once_with(
+        frozenset(CatchupPolicy.priority_symbols) | {"ADA-USD"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_valuation_lookup_keeps_the_last_pairs(
+    _valuation_symbols_read: AsyncMock,
+) -> None:
+    """A database fault neither drops known pairs nor repeats its warning.
+
+    Given: A cached pair, followed by two failed lookups and one that finds nothing.
+    When: Each lookup finishes.
+    Then: The pair stays through the failures, one warning is logged, and success clears it.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher.symbols = ["ADA-USD"]
+    _valuation_symbols_read.side_effect = [("ADA-USD",), OSError(), OSError(), ()]
+    with patch("snapper.messaging.publishers.kraken.logger.warning") as warning:
+        for _ in range(3):
+            await publisher._refresh_valuation_symbols()
+            assert publisher._derived_valuation_symbols == ("ADA-USD",)
+        await publisher._refresh_valuation_symbols()
+    assert publisher._derived_valuation_symbols == ()
+    warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_held_pairs_are_limited_without_naming_them(
+    _valuation_symbols_read: AsyncMock,
+) -> None:
+    """Many holdings cannot stretch the rotation, and the log does not reveal them.
+
+    Given: Ten holdings that each need a pair of their own.
+    When: The lookup runs twice.
+    Then: The first eight pairs are kept, and one warning names no pair.
+    """
+    publisher, _send = _live_hour_publisher()
+    held = [f"ALT{i}-USD" for i in range(10)]
+    publisher.symbols = held
+    _valuation_symbols_read.return_value = tuple(held)
+    with patch("snapper.messaging.publishers.kraken.logger.warning") as warning:
+        await publisher._refresh_valuation_symbols()
+        await publisher._refresh_valuation_symbols()
+    assert publisher._derived_valuation_symbols == tuple(held[:8])
+    warning.assert_called_once()
+    assert "ALT" not in str(warning.call_args)
+
+
+@pytest.mark.asyncio
+async def test_held_pairs_are_served_within_ten_passes_on_a_wildcard_roster() -> None:
+    """The full set of fixed and held pairs rotates inside the P&L repair window.
+
+    Given: A 1,500-symbol roster, the fixed pairs, eight held pairs and no strategy.
+    When: Ten default regular passes run.
+    Then: Every fixed and held pair is requested with the 719-minute lookback.
+    """
+    fixture = _Fixture()
+    held = tuple(f"HELD{i}-USD" for i in range(8))
+    pairs = (*CatchupPolicy.priority_symbols, *held)
+    fixture.symbols = [f"ALT{i:04}-USD" for i in range(1500)] + list(pairs)
+    fixture.client.get_closed_1m_candles.return_value = []
+    worker = fixture.worker()
+    worker._callbacks = replace(worker._callbacks, valuation_priority=lambda: held)
+    for _ in range(10):
+        await worker.run_pass()
+    horizon = NOW.replace(second=0)
+    served = [
+        call.args
+        for call in fixture.client.get_closed_1m_candles.call_args_list
+        if call.args[0] in pairs
+    ]
+    start = horizon - timedelta(minutes=719)
+    assert served == [(pair, start, horizon) for pair in (*pairs, pairs[0])]
+
+
+@pytest.mark.asyncio
+async def test_worker_reads_the_current_held_pairs(_valuation_symbols_read: AsyncMock) -> None:
+    """The running worker sees a pair that was found after it started.
+
+    Given: A publisher whose refill worker was created before any lookup.
+    When: The shared refresh finds a held pair.
+    Then: The worker names it after the fixed pairs.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher.symbols = ["ADA-USD"]
+    publisher._exchange_client = MagicMock()
+    with patch("snapper.messaging.publishers.kraken.KrakenCandleCatchup.run", new=AsyncMock()):
+        await asyncio.gather(*await publisher._start_extra_background_tasks(["ADA-USD"]))
+    worker = publisher._candle_catchup
+    assert worker is not None
+    assert worker._valuation_priority() == CatchupPolicy.priority_symbols
+    _valuation_symbols_read.return_value = ("ADA-USD",)
+    with patch(
+        "snapper.messaging.publishers.kraken.list_running_strategy_inputs",
+        new=AsyncMock(return_value=set()),
+    ):
+        await publisher._refresh_priority_symbols()
+    assert worker._valuation_priority() == (*CatchupPolicy.priority_symbols, "ADA-USD")

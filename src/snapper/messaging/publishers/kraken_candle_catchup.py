@@ -45,6 +45,7 @@ class CatchupPolicy:
 
     The priority symbols are the pairs that value wallets and convert currencies.
     A minute of P&L stays incomplete while one of them has no recent candle.
+    They are a minimum: the publisher adds the pairs that value what is held.
     """
 
     history_minutes: int = 120
@@ -110,6 +111,7 @@ class CatchupCallbacks:
     )
     correct_zero: Callable[[list[CandleUpsertRow]], Awaitable[list[CandleUpsertRow]]] | None = None
     strategy_priority: Callable[[list[str], tuple[str, ...]], list[str]] | None = None
+    valuation_priority: Callable[[], tuple[str, ...]] = tuple
     refresh_strategy: Callable[[], asyncio.Task[None] | None] | None = None
     pending_identity: Callable[[CandleUpsertRow], bool] = lambda _row: False
     interrupted_hour: Callable[[str, datetime, set[datetime]], datetime | None] = (
@@ -268,7 +270,7 @@ class KrakenCandleCatchup:
         """Reserve fair work without increasing the fixed request budget."""
         allowed = set(symbols)
         priority = list(
-            dict.fromkeys(s for s in (*strategy, *self._policy.priority_symbols) if s in allowed)
+            dict.fromkeys(s for s in (*strategy, *self._valuation_priority()) if s in allowed)
         )
         fair = sorted(allowed.difference(priority))
         self._priority_size, self._fair_size = len(priority), len(fair)
@@ -287,10 +289,14 @@ class KrakenCandleCatchup:
             return priority_work + fair_work
         return fair_work[:1] + priority_work + fair_work[1:]
 
+    def _valuation_priority(self) -> tuple[str, ...]:
+        """Name the fixed pairs, then the ones that value what is held now."""
+        return (*self._policy.priority_symbols, *self._callbacks.valuation_priority())
+
     def _strategy_priority(self, symbols: list[str]) -> list[str]:
         """Get the publisher's cached strategy subset for the permitted roster."""
         callback = self._callbacks.strategy_priority
-        return [] if callback is None else callback(symbols, self._policy.priority_symbols)
+        return [] if callback is None else callback(symbols, self._valuation_priority())
 
     def _record_attempt(self, priority: bool) -> None:
         """Advance only the selected pool after a symbol actually starts work."""
@@ -405,9 +411,7 @@ class KrakenCandleCatchup:
             Whether the failed attempt is eligible for a retry.
         """
         end = _floor(self._callbacks.clock(), 60)
-        start = self._history_start(
-            end, priority=priority or symbol in self._policy.priority_symbols
-        )
+        start = self._history_start(end, priority=priority or symbol in self._valuation_priority())
         retryable = False
         try:
             async with asyncio.timeout(self._policy.attempt_seconds):
