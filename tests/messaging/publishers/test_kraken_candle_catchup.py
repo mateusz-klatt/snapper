@@ -6244,7 +6244,7 @@ async def test_cached_repair_plan_tracks_arrivals_and_commits() -> None:
             _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
         )
         assert not publisher._repair_round_dirty
-        assert any(group[0][0] == voided_key for group in publisher._repair_round_recent)
+        assert any(item[2][0][0] == voided_key for item in publisher._repair_round_recent)
 
 
 @pytest.mark.asyncio
@@ -6269,7 +6269,7 @@ async def test_cached_repair_plan_demotes_expired_and_skips_stale_entries() -> N
             _PendingCandleRepair(expected_source_minutes=minutes, historical_only=True),
         )
         publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
-        assert any(group[0][0] == voided_key for group in publisher._repair_round_recent)
+        assert any(item[2][0][0] == voided_key for item in publisher._repair_round_recent)
         clock.move_to(HOUR_END + timedelta(hours=2))
         batch = publisher._pop_cached_repair_batch()
         assert any(group[0][0] == voided_key for group in batch)
@@ -6372,7 +6372,7 @@ def test_in_place_repair_updates_notify_cached_plan_and_committed_sequence() -> 
             voided_key, minutes, historical_only=True, revised=False
         )
         assert not publisher._repair_round_dirty
-        assert any(group[0][0] == voided_key for group in publisher._repair_round_recent)
+        assert any(item[2][0][0] == voided_key for item in publisher._repair_round_recent)
 
 
 @pytest.mark.asyncio
@@ -6572,7 +6572,7 @@ async def test_in_round_sequence_unblock_and_voided_commit_preserve_wakeup_witho
 
         publisher._mark_candle_writes_committed([row1, row2, row3, row4])
         assert not publisher._repair_round_dirty
-        assert [group[0][0] for group in publisher._repair_round_recent] == [
+        assert [item[2][0][0] for item in sorted(publisher._repair_round_recent)] == [
             voided_earlier,
             voided_later,
         ]
@@ -6602,3 +6602,82 @@ async def test_in_round_sequence_unblock_and_voided_commit_preserve_wakeup_witho
             )
             assert [group[0][0] for group in retry_batch] == [tried_key]
             assert scan.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_voided_burst_commit_and_bulk_schedule_avoid_quadratic_expiry_work() -> None:
+    """Voided bursts stay linear in expiry checks with stable earliest-expiry ordering.
+
+    Given: A warm repair plan receiving 250 voided sequence unblocks with mixed 5m/1h
+        expiries and equal-expiry ties, plus a bulk _schedule_voided_candle_recoveries
+        burst of 128 windows on a warm plan.
+    When: The batched commit unblocks all 250 voided keys, batches drain, and the bulk
+        reconnect recovery runs.
+    Then: Expiry calculation runs once per unblocked key (<= 250, never quadratic),
+        batches drain earliest-expiry 5m keys before 1h keys in arrival tie order without
+        rescanning, and bulk scheduling does 0 expiry checks before invalidating.
+    """
+    publisher, _send = _live_hour_publisher()
+    publisher._candle_aggregator = CandleAggregator(["5m", "1h"])
+    five_m_begin = HOUR_END - timedelta(minutes=5)
+    with freeze_time(_settled()):
+        publisher._set_pending_candle_repair(
+            _CandleRepairKey("ANCHOR-USD", "1h", HOUR),
+            _PendingCandleRepair(
+                expected_source_minutes=_window_minutes(HOUR, 3600), historical_only=True
+            ),
+        )
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert not publisher._repair_round_dirty
+
+        rows: list[CandleUpsertRow] = []
+        expected_5m: list[_CandleRepairKey] = []
+        expected_1h: list[_CandleRepairKey] = []
+        for i in range(250):
+            row = _native_identity_row(publisher)
+            seq = publisher._assign_candle_write_sequence(row)
+            rows.append(row)
+            if i % 2 == 0:
+                key = _CandleRepairKey(f"V1H{i:03}-USD", "1h", HOUR)
+                expected_1h.append(key)
+            else:
+                key = _CandleRepairKey(f"V5M{i:03}-USD", "5m", five_m_begin)
+                expected_5m.append(key)
+            publisher._voided_candle_windows.add(key)
+            publisher._set_pending_candle_repair(
+                key,
+                _PendingCandleRepair(
+                    required_sequence=seq,
+                    expected_source_minutes=_window_minutes(
+                        key.window_begin, 300 if key.timeframe == "5m" else 3600
+                    ),
+                    historical_only=True,
+                ),
+            )
+
+        with patch.object(
+            publisher,
+            "_voided_candle_announcement_expiry",
+            wraps=publisher._voided_candle_announcement_expiry,
+        ) as expiry_spy:
+            publisher._mark_candle_writes_committed(rows)
+            assert expiry_spy.call_count == 250
+        assert not publisher._repair_round_dirty
+
+        drained: list[_CandleRepairKey] = []
+        while publisher._repair_round_recent:
+            batch = publisher._pop_cached_repair_batch()
+            drained.extend(group[0][0] for group in batch)
+        assert drained == expected_5m + expected_1h
+
+        publisher._rebuild_candle_repair_plan(publisher._strategy_symbols, float("inf"))
+        assert not publisher._repair_round_dirty
+        bulk_keys = [_CandleRepairKey(f"BULKV{i:03}-USD", "1h", HOUR) for i in range(128)]
+        with patch.object(
+            publisher,
+            "_voided_candle_announcement_expiry",
+            wraps=publisher._voided_candle_announcement_expiry,
+        ) as bulk_expiry_spy:
+            publisher._schedule_voided_candle_recoveries(bulk_keys)
+            assert bulk_expiry_spy.call_count == 0
+        assert publisher._repair_round_dirty

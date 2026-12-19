@@ -7,6 +7,7 @@ real-time market data from exchanges.
 import asyncio
 import collections
 import contextlib
+import heapq
 import math
 import random
 from abc import ABC
@@ -570,6 +571,7 @@ class _CandleRepairKey:
 
 type _CandleRepairEntry = tuple[_CandleRepairKey, int | None, frozenset[datetime] | None]
 type _CandleRepairGroup = list[_CandleRepairEntry]
+type _PrioritizedRepairHeapItem = tuple[datetime, int, _CandleRepairGroup]
 
 
 @dataclass
@@ -1041,9 +1043,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._next_candle_repair_at: float = math.inf
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
-        self._repair_round_strategy: collections.deque[_CandleRepairGroup] = collections.deque()
-        self._repair_round_recent: collections.deque[_CandleRepairGroup] = collections.deque()
+        self._repair_round_strategy: list[_PrioritizedRepairHeapItem] = []
+        self._repair_round_recent: list[_PrioritizedRepairHeapItem] = []
         self._repair_round_ordinary: collections.deque[_CandleRepairGroup] = collections.deque()
+        self._repair_round_heap_seq: int = 0
         self._repair_round_next_ready_at: float = math.inf
         self._repair_round_has_deferred_retries: bool = False
         self._repair_round_strategy_symbols: Container[str] = ()
@@ -2308,6 +2311,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if self._candle_window_age_s(key, now) < _RECOVERED_CANDLE_MAX_AGE_S
         }
         self._voided_candle_windows.update(voided)
+        self._invalidate_candle_repair_plan()
         grace = self._candle_flush_grace_seconds()
         now_mono = monotonic()
         for key in voided:
@@ -2319,7 +2323,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 continue
             settles_at = now_mono + grace - self._candle_window_age_s(key, now)
             pending.retry_at = max(pending.retry_at, settles_at)
-        self._invalidate_candle_repair_plan()
 
     @staticmethod
     def _candle_window_age_s(key: _CandleRepairKey, now: datetime) -> float:
@@ -4451,10 +4454,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             await self._run_candle_repair_groups((groups,), exchange, len(groups))
 
     def _invalidate_candle_repair_plan(self) -> None:
-        """Drop cached round deques so the next repair batch rescans once."""
+        """Drop cached round structures so the next repair batch rescans once."""
         self._repair_round_strategy.clear()
         self._repair_round_recent.clear()
         self._repair_round_ordinary.clear()
+        self._repair_round_heap_seq = 0
         self._repair_round_next_ready_at = math.inf
         self._repair_round_has_deferred_retries = False
         self._repair_round_strategy_symbols = ()
@@ -4499,36 +4503,42 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _enqueue_cached_repair_group(
         self, key: _CandleRepairKey, pending: _PendingCandleRepair
     ) -> None:
-        """Append one ready repair to its matching priority deque in O(1)."""
+        """Insert one ready repair into its matching priority tier in O(log K) or O(1)."""
         group: _CandleRepairGroup = [
             (key, pending.required_sequence, pending.expected_source_minutes)
         ]
-        now_utc = datetime.now(UTC)
-        if (
-            key in self._voided_candle_windows
-            and self._voided_candle_announcement_expiry(key, now_utc) is not None
-        ):
-            target = (
-                self._repair_round_strategy
-                if key.symbol in self._repair_round_strategy_symbols
-                else self._repair_round_recent
-            )
-            target.append(group)
-            if len(target) > 1:
-                ordered = sorted(
-                    target,
-                    key=lambda item: self._voided_candle_announcement_expiry(item[0][0], now_utc)
-                    or datetime.max.replace(tzinfo=UTC),
+        if key in self._voided_candle_windows:
+            expires_at = self._voided_candle_announcement_expiry(key, datetime.now(UTC))
+            if expires_at is not None:
+                target = (
+                    self._repair_round_strategy
+                    if key.symbol in self._repair_round_strategy_symbols
+                    else self._repair_round_recent
                 )
-                target.clear()
-                target.extend(ordered)
-            return
+                seq = self._repair_round_heap_seq
+                self._repair_round_heap_seq += 1
+                heapq.heappush(target, (expires_at, seq, group))
+                return
         self._repair_round_ordinary.append(group)
+
+    def _build_prioritized_heap(
+        self, groups: list[_CandleRepairGroup], now_utc: datetime
+    ) -> list[_PrioritizedRepairHeapItem]:
+        """Pack pre-sorted voided groups into a min-heap preserving expiry and tie order."""
+        heap: list[_PrioritizedRepairHeapItem] = []
+        for group in groups:
+            expires_at = self._voided_candle_announcement_expiry(group[0][0], now_utc)
+            if expires_at is not None:
+                seq = self._repair_round_heap_seq
+                self._repair_round_heap_seq += 1
+                heap.append((expires_at, seq, group))
+        heapq.heapify(heap)
+        return heap
 
     def _rebuild_candle_repair_plan(
         self, strategy_symbols: Container[str], priority_deadline: float
     ) -> None:
-        """Build prioritized round deques in a single scan over pending repairs.
+        """Build prioritized round heaps and deque in a single scan over pending repairs.
 
         Args:
             strategy_symbols: Native symbols read by running strategies.
@@ -4544,11 +4554,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             len(group) for group in groups
         )
         self._repair_round_strategy_symbols = strategy_symbols
+        self._repair_round_heap_seq = 0
         strategy, recent, ordinary = self._prioritize_candle_repair_groups(
             remaining, strategy_symbols
         )
-        self._repair_round_strategy = collections.deque(strategy)
-        self._repair_round_recent = collections.deque(recent)
+        now_utc = datetime.now(UTC)
+        self._repair_round_strategy = self._build_prioritized_heap(strategy, now_utc)
+        self._repair_round_recent = self._build_prioritized_heap(recent, now_utc)
         self._repair_round_ordinary = collections.deque(ordinary)
         self._repair_round_dirty = False
 
@@ -4601,29 +4613,48 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             settled_cutoff=now_utc - timedelta(seconds=self._candle_flush_grace_seconds()),
             aggregator=aggregator,
         )
-        for prioritized, queue in (
-            (True, self._repair_round_strategy),
-            (True, self._repair_round_recent),
-            (False, self._repair_round_ordinary),
-        ):
-            if not queue:
+        for heap in (self._repair_round_strategy, self._repair_round_recent):
+            if not heap:
                 continue
-            batch = self._drain_tier_queue(queue, prioritized, context)
+            batch = self._drain_prioritized_heap(heap, context)
             if batch:
                 return batch
+        if self._repair_round_ordinary:
+            return self._drain_tier_queue(self._repair_round_ordinary, context)
         return []
+
+    def _drain_prioritized_heap(
+        self,
+        heap: list[_PrioritizedRepairHeapItem],
+        context: _RepairPopContext,
+    ) -> list[_CandleRepairGroup]:
+        """Pop live, still-eligible groups in earliest-expiry order up to the concurrency cap.
+
+        Args:
+            heap: Min-heap of ``(expires_at, seq, group)`` entries for one voided tier.
+            context: Shared clock and aggregator snapshot for this batch pop.
+
+        Returns:
+            Up to ``_CANDLE_REPAIR_MAX_CONCURRENCY`` validated groups from ``heap``.
+        """
+        batch: list[_CandleRepairGroup] = []
+        seen_keys: set[_CandleRepairKey] = set()
+        while heap and len(batch) < _CANDLE_REPAIR_MAX_CONCURRENCY:
+            _, _, group = heapq.heappop(heap)
+            live = self._validate_cached_repair_group(group, True, context, seen_keys)
+            if live:
+                batch.append(live)
+        return batch
 
     def _drain_tier_queue(
         self,
         queue: collections.deque[_CandleRepairGroup],
-        prioritized: bool,
         context: _RepairPopContext,
     ) -> list[_CandleRepairGroup]:
-        """Pop live, still-eligible groups from one tier deque up to the concurrency cap.
+        """Pop live, still-eligible groups from the ordinary deque up to the concurrency cap.
 
         Args:
-            queue: Cached deque for one priority tier.
-            prioritized: Whether entries must still be within their voided announcement window.
+            queue: Cached deque for the ordinary repair tier.
             context: Shared clock and aggregator snapshot for this batch pop.
 
         Returns:
@@ -4633,7 +4664,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         seen_keys: set[_CandleRepairKey] = set()
         while queue and len(batch) < _CANDLE_REPAIR_MAX_CONCURRENCY:
             group = queue.popleft()
-            live = self._validate_cached_repair_group(group, prioritized, context, seen_keys)
+            live = self._validate_cached_repair_group(group, False, context, seen_keys)
             if live:
                 batch.append(live)
         return batch
