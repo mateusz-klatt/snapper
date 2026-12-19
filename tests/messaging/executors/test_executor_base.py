@@ -21365,3 +21365,33 @@ async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
     assert ex.pending_orders[_CANCEL_CID] is holder
     assert holder.awaiting_terminal_review() is (answer == "open")
     assert holder.cancel_reported_filled == {"open": 0.0, "unproven": 0.5, "filled": 1.0}[answer]
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_ignores_whitespace_exchange_order_id() -> None:
+    """Startup recovery skips active order rows carrying a whitespace venue id.
+
+    Given: An active DB order row whose exchange_order_id is whitespace-only,
+    When: _restore_confirmed_terminal and _recover_single_order inspect it,
+    Then: Both return False without reading lifecycle events or registering
+        client_by_exchange with a blank key.
+    """
+    ex, _repo = _cancel_executor(tracked=False, live=True)
+    db_order = {
+        "id": 7,
+        "public_id": "ord-pub-blank",
+        "client_order_id": "cid-blank",
+        "exchange_order_id": "   ",
+        "instrument": "BTC-USD",
+        "side": "buy",
+        "order_type": "market",
+        "size": 1.0,
+        "price": None,
+        "status": "pending",
+        "filled_size": 0.0,
+        "wallet_public_id": ex.wallet_public_id,
+    }
+    assert await ex._restore_confirmed_terminal(db_order, "kraken") is False
+    assert await ex._recover_single_order(db_order, {}, "kraken") is False
+    assert not ex.pending_orders
+    assert not ex.client_by_exchange

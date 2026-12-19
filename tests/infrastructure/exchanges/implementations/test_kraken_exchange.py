@@ -5193,13 +5193,61 @@ class TestNativeTxidNeverManufacturesAnIdentifier:
         )
         trade_client = MagicMock()
         trade_client.create_order.return_value = {"txid": None, "descr": {}}
+        log_order = AsyncMock(return_value=None)
         with (
             patch.object(client, "_get_trade_client", return_value=trade_client),
-            patch.object(client, "_log_order_to_db", AsyncMock(return_value=None)),
+            patch.object(client, "_log_order_to_db", log_order),
         ):
             order = await client._create_order_via_native(request)
         assert order.id == ""
         assert order.client_order_id == "client_tax"
+        log_order.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_id", [None, "", "   ", 12345, True])
+    async def test_ccxt_submit_snapshot_and_db_log_reject_unusable_ids(
+        self, raw_id: object
+    ) -> None:
+        """CCXT submit helpers never preserve blank/non-string ids or persist them.
+
+        Given: A CCXT create_order payload carrying a missing, blank, or non-string id,
+        When: _snapshot_submitted_ccxt_order and _attach_submitted_order_db_ids run,
+        Then: The snapshot normalizes id to empty string and _log_order_to_db is skipped.
+        """
+        client = KrakenExchangeClient(
+            api_key="test_key",
+            api_secret="test_secret",
+            sandbox=False,
+        )
+        request = ExchangeOrderRequest(
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.MARKET,
+            amount=0.1,
+            client_order_id="client_ccxt_bad",
+        )
+        order = client._snapshot_submitted_ccxt_order(request, {"id": raw_id})
+        assert order.id == ""
+        log_order = AsyncMock(return_value=(1, "pub-1"))
+        with patch.object(client, "_log_order_to_db", log_order):
+            await client._attach_submitted_order_db_ids(request, order)
+            blank_order = ExchangeOrderSnapshot(
+                id="   ",
+                client_order_id=request.client_order_id,
+                symbol=request.symbol,
+                side=request.side,
+                type=request.type,
+                amount=request.amount,
+                price=None,
+                status=ExchangeOrderStatusEnum.PENDING,
+                filled=0.0,
+                remaining=request.amount,
+                timestamp=1.0,
+            )
+            await client._attach_submitted_order_db_ids(request, blank_order)
+        log_order.assert_not_awaited()
+        assert order.db_order_id is None
+        assert blank_order.db_order_id is None
 
 
 class TestStatusBranchInSubscriptions:

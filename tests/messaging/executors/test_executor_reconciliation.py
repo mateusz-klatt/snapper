@@ -1996,6 +1996,47 @@ class TestAdoptedOrderRowRepair:
         ex._adopt_found_order.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_existing_row_with_blank_venue_id_is_repaired_on_adoption(self) -> None:
+        """Adoption repairs an existing active row carrying an unusable venue id.
+
+        Given: an existing active orders row whose exchange_order_id is whitespace,
+        When: the ghost sweep adopts the real venue snapshot,
+        Then: _log_order_update_to_db writes the real venue id and pending uses
+            the successor row id; if that update returns None, adoption defers.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-9", "   ", 0.25)
+        )
+        ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=12)
+        await ex._adopt_ghost_orders([_make_order_snapshot(order_id="OREAL-1")], set(), set())
+        ex.exchange_client._log_order_update_to_db.assert_awaited_once_with(
+            db_order_id=5,
+            status=ExchangeOrderStatusEnum.PENDING,
+            exchange_order_id="OREAL-1",
+        )
+        ex.exchange_client._log_order_to_db.assert_not_awaited()
+        pending = ex.pending_orders["cid-1"]
+        assert pending.db_order_id == 12
+        assert pending.order_public_id == "ord-pub-9"
+        assert pending.published_total_record == 0.25
+
+        ex_fail = _make_sweep_executor()
+        ex_fail.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex_fail.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-9", "   ", 0.0)
+        )
+        ex_fail.exchange_client._log_order_update_to_db = AsyncMock(return_value=None)
+        await ex_fail._adopt_ghost_orders([_make_order_snapshot(order_id="OREAL-1")], set(), set())
+        ex_fail._adopt_found_order.assert_not_awaited()
+        assert "cid-1" not in ex_fail.pending_orders
+
+    @pytest.mark.asyncio
     async def test_repair_failure_defers_adoption(self) -> None:
         """A failed row repair defers the adoption — FAIL-CLOSED.
 

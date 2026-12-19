@@ -105,6 +105,7 @@ from snapper.infrastructure.exchanges.contracts import PrivateExecutionObservati
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
@@ -224,7 +225,7 @@ def _kraken_native_txid(payload: dict[str, Any]) -> str:
     txid = payload.get("txid")
     if isinstance(txid, list):
         txid = txid[0] if txid else None
-    return txid if isinstance(txid, str) and txid.strip() else ""
+    return txid if is_usable_venue_order_id(txid) else ""
 
 
 _STOP_ORDER_TYPES = frozenset(
@@ -2017,8 +2018,10 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             This helper does not raise directly.
         """
+        raw_order_id = order_data.get("id")
+        order_id = raw_order_id if is_usable_venue_order_id(raw_order_id) else ""
         return ExchangeOrderSnapshot(
-            id=str(order_data.get("id") or ""),
+            id=order_id,
             client_order_id=request.client_order_id,
             symbol=request.symbol,
             side=request.side,
@@ -2046,7 +2049,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             Exception: Propagates database logging failures unchanged.
         """
-        if order.id:
+        if is_usable_venue_order_id(order.id):
             db_result = await self._log_order_to_db(request, order)
             if db_result is not None:
                 order.db_order_id = db_result[0]
@@ -2126,10 +2129,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 trade_client, request, kraken_params, self._native_extra_params(request)
             )
             order = self._convert_kraken_native_order(result, request)
-            db_result = await self._log_order_to_db(request, order)
-            if db_result is not None:
-                order.db_order_id = db_result[0]
-                order.db_order_public_id = db_result[1]
+            await self._attach_submitted_order_db_ids(request, order)
             return order
         except Exception as fallback_error:
             logger.error(f"Failed to create order with native Kraken API: {fallback_error}")
