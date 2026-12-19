@@ -348,6 +348,64 @@ async def test_oneshot_sell_waits_for_wallet_evidence(
     assert final is not None and final.sell_command_public_id == sold.command_public_id
 
 
+@pytest.mark.parametrize("stage", ["order cap", "reservation"])
+@pytest.mark.parametrize("side", ["buy", "sell"])
+async def test_oneshot_exemption_read_recovers_the_claim_after_connection_loss(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, side: str, stage: str
+) -> None:
+    """Keep the journal usable when the exemption's read invalidates the transaction.
+
+    Given: A claimed leg that a size cap refuses.
+    When: The opt-in read times out after invalidating the admission connection.
+    Then: The buy records the cap as its incident and the sell can claim a fresh signal.
+    """
+    now = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    selling = side == "sell"
+    if selling:
+        await _prove_buy(repo)
+    claim = await advance_oneshot(repo, request(Poll(now=now)))
+    assert claim.envelope is not None
+    attempt = admission(
+        claim.envelope.public_id,
+        Admit(
+            now=now,
+            command_side=side,
+            strength=claim.envelope.strength,
+            position=float(QUANTITY) if selling else 0.0,
+        ),
+    )
+
+    async def interrupted_read(session: AsyncSession) -> bool:
+        """Invalidate the admission transaction before surfacing the timeout."""
+        connection = await session.connection()
+        await connection.invalidate()
+        raise TimeoutError("interrupted opt-in read")
+
+    read = AsyncMock(side_effect=interrupted_read)
+    with monkeypatch.context() as fault:
+        await interrupt_cap_exemption(repo, fault, stage, read)
+        result = await admit_oneshot(repo, attempt)
+
+    read.assert_awaited_once()
+    assert result.handled and result.command_public_id is None
+    row = await journal(repo)
+    assert row is not None
+    cap = (
+        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+        if stage == "order cap"
+        else LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+    )
+    assert (row.phase, row.outcome, row.incident_reason) == (
+        ("buy_filled", None, None) if selling else ("done", "incident", cap)
+    )
+    assert row.sell_signal_public_id is None and row.sell_command_public_id is None
+    if selling:
+        retried = await advance_oneshot(repo, request(Poll(now=now)))
+        assert retried.envelope is not None and retried.phase == "sell_sent"
+        assert retried.envelope.public_id != claim.envelope.public_id
+
+
 @pytest.mark.asyncio
 async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforcer(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
@@ -384,6 +442,7 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
         origin="live",
     )
     assert first_result is None
+    assert engine.last_sizing_refusal_reason == LIVE_HALT_REDUCTION_UNPROVEN
     after_unproven = await journal(repo)
     assert after_unproven is not None
     assert after_unproven.phase == "buy_filled"
@@ -611,61 +670,3 @@ async def test_oneshot_sell_retryable_refusal_past_deadline_still_commits_incide
     expired_row = await journal(repo)
     assert expired_row is not None
     assert (expired_row.outcome, expired_row.incident_reason) == ("incident", "deadline")
-
-
-@pytest.mark.parametrize("stage", ["order cap", "reservation"])
-@pytest.mark.parametrize("side", ["buy", "sell"])
-async def test_oneshot_exemption_read_recovers_the_claim_after_connection_loss(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, side: str, stage: str
-) -> None:
-    """Keep the journal usable when the exemption's read invalidates the transaction.
-
-    Given: A claimed leg that a size cap refuses.
-    When: The opt-in read times out after invalidating the admission connection.
-    Then: The buy records the cap as its incident and the sell can claim a fresh signal.
-    """
-    now = NOW + timedelta(seconds=6)
-    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
-    selling = side == "sell"
-    if selling:
-        await _prove_buy(repo)
-    claim = await advance_oneshot(repo, request(Poll(now=now)))
-    assert claim.envelope is not None
-    attempt = admission(
-        claim.envelope.public_id,
-        Admit(
-            now=now,
-            command_side=side,
-            strength=claim.envelope.strength,
-            position=float(QUANTITY) if selling else 0.0,
-        ),
-    )
-
-    async def interrupted_read(session: AsyncSession) -> bool:
-        """Invalidate the admission transaction before surfacing the timeout."""
-        connection = await session.connection()
-        await connection.invalidate()
-        raise TimeoutError("interrupted opt-in read")
-
-    read = AsyncMock(side_effect=interrupted_read)
-    with monkeypatch.context() as fault:
-        await interrupt_cap_exemption(repo, fault, stage, read)
-        result = await admit_oneshot(repo, attempt)
-
-    read.assert_awaited_once()
-    assert result.handled and result.command_public_id is None
-    row = await journal(repo)
-    assert row is not None
-    cap = (
-        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
-        if stage == "order cap"
-        else LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
-    )
-    assert (row.phase, row.outcome, row.incident_reason) == (
-        ("buy_filled", None, None) if selling else ("done", "incident", cap)
-    )
-    assert row.sell_signal_public_id is None and row.sell_command_public_id is None
-    if selling:
-        retried = await advance_oneshot(repo, request(Poll(now=now)))
-        assert retried.envelope is not None and retried.phase == "sell_sent"
-        assert retried.envelope.public_id != claim.envelope.public_id

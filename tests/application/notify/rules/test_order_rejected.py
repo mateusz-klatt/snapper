@@ -110,8 +110,8 @@ class TestOrderRejectedRule:
         assert rows == []
 
     @pytest.mark.asyncio
-    async def test_drops_alert_when_user_public_id_missing(self) -> None:
-        """No user → silent drop."""
+    async def test_drops_entry_when_user_public_id_missing(self) -> None:
+        """An entry without a user is dropped."""
         rule = OrderRejectedRule()
         repo = MagicMock()
 

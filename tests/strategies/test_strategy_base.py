@@ -3888,18 +3888,19 @@ class TestListenLoopSystemMessages:
             ]
         )
         strategy.subscriber = mock_subscriber
-        handle_mock = MagicMock()
+        handle_mock = AsyncMock()
         strategy._handle_settings_update = handle_mock
         with pytest.raises(asyncio.CancelledError):
             await strategy._listen_loop()
         handle_mock.assert_called_once()
 
-    def test_handle_settings_update_success(self) -> None:
-        """Verify settings update updates cache.
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_success(self) -> None:
+        """Verify a settings message makes the strategy read that setting again.
 
         Given: Strategy and SettingsService,
         When: _handle_settings_update called,
-        Then: Cache updated with parsed value.
+        Then: The named setting is read again and the value in the message is not used.
         """
         config = StrategyConfig(
             name="test",
@@ -3918,15 +3919,12 @@ class TestListenLoopSystemMessages:
             timestamp=datetime(2024, 1, 1, tzinfo=UTC),
         )
         with patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service:
-            mock_instance = MagicMock()
-            mock_instance._parse_value.return_value = "test_value"
-            mock_instance._cache = {}
-            mock_service.return_value = mock_instance
-            strategy._handle_settings_update(envelope)
-            mock_instance._parse_value.assert_called_once_with("test_value")
-            assert mock_instance._cache["test_key"] == "test_value"
+            mock_service.return_value = AsyncMock()
+            await strategy._handle_settings_update(envelope)
+            mock_service.return_value.refresh_key.assert_awaited_once_with("test_key")
 
-    def test_handle_settings_update_no_instance(self) -> None:
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_no_instance(self) -> None:
         """Verify settings update handles no service instance.
 
         Given: SettingsService.get_instance returns None,
@@ -3951,12 +3949,13 @@ class TestListenLoopSystemMessages:
         )
         with patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service:
             mock_service.return_value = None
-            strategy._handle_settings_update(envelope)
+            await strategy._handle_settings_update(envelope)
 
-    def test_handle_settings_update_exception(self) -> None:
+    @pytest.mark.asyncio
+    async def test_handle_settings_update_exception(self) -> None:
         """Verify settings update logs exception on error.
 
-        Given: SettingsService._parse_value raises error,
+        Given: The database read raises an error,
         When: _handle_settings_update called,
         Then: 'Error handling settings update' logged.
         """
@@ -3980,13 +3979,12 @@ class TestListenLoopSystemMessages:
             patch("snapper.strategies.system_events.SettingsService.get_instance") as mock_service,
             patch("snapper.strategies.system_events.logger.exception") as mock_error,
         ):
-            mock_instance = MagicMock()
-            mock_instance._parse_value.side_effect = RuntimeError("parse failed")
-            mock_service.return_value = mock_instance
-            strategy._handle_settings_update(envelope)
+            mock_service.return_value = AsyncMock()
+            mock_service.return_value.refresh_key.side_effect = RuntimeError("read failed")
+            await strategy._handle_settings_update(envelope)
         mock_error.assert_called_once()
         assert "Error handling settings update" in mock_error.call_args.args[0]
-        assert "parse failed" in mock_error.call_args.args[0]
+        assert "read failed" in mock_error.call_args.args[0]
 
     @pytest.mark.asyncio
     async def test_listen_loop_feed_heartbeat_tracking(self) -> None:

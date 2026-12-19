@@ -2525,7 +2525,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         elif topic_str == "system.symbol_aliases":
             self._handle_symbol_alias_update(payload_str)
         elif topic_str == "system.settings":
-            self._handle_settings_update(payload_str)
+            await self._handle_settings_update(payload_str)
         else:
             logger.warning(f"Received message on unexpected topic: {topic_str}")
 
@@ -11684,8 +11684,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling symbol alias update: {e}")
 
-    def _handle_settings_update(self, payload: str) -> None:
-        """Handle settings update message and refresh cached settings.
+    async def _handle_settings_update(self, payload: str) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
             payload: JSON payload string from ZMQ message.
@@ -11695,9 +11695,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             envelope = SettingChangedData.from_json(payload)
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
-                logger.info(f"[{exchange_name}] Setting {envelope.key} updated via ZMQ event")
+                await settings_service.refresh_key(envelope.key)
+                logger.info(f"[{exchange_name}] Setting {envelope.key} refreshed via ZMQ event")
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling settings update: {e}")
 

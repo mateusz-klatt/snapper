@@ -2,7 +2,8 @@
 
 The poll claims each leg in the journal before publishing the committed
 signal. A lost publish is not retried. The strategy does not cancel venue
-orders and does not submit a replacement after an incident.
+orders and does not submit a replacement after an incident. It asks the notify
+service to tell the wallet's owners when an incident may leave a position open.
 """
 
 import asyncio
@@ -14,9 +15,12 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import uuid7
 
+import zmq
 from loguru import logger
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.constants import PHASE_DONE
 from snapper.application.oneshot_roundtrip.constants import acceptable_price
 from snapper.application.oneshot_roundtrip.constants import fresh_venue_time
@@ -264,8 +268,38 @@ class OneShotRoundtrip(BaseStrategy):
         if result.phase == PHASE_DONE and result.outcome is not None and not self._logged_done:
             logger.info("One-shot round trip {} finished: {}", self.name, result.outcome)
             self._logged_done = True
+            if result.open_incident is not None:
+                await self._report_open_incident(result.open_incident)
         if result.envelope is not None:
             await self._publish(result.envelope, repository, request.shard_key)
+
+    async def _report_open_incident(self, reason: str) -> None:
+        """Ask the notify service to tell the owners that nothing closes the position any more.
+
+        The send never waits, and a failed report leaves the journal as it is.
+
+        Args:
+            reason: Incident reason from the journal.
+        """
+        logger.error("One-shot round trip {} may leave a position open: {}", self.name, reason)
+        if self.msg_publisher is None:
+            return
+        tracker = self.msg_publisher.tracker
+        try:
+            page = StrategyCloseRefusedPage(
+                sequence_id=tracker.next_sequence(STRATEGY_CLOSE_REFUSED_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=self._clock(),
+                session_id=tracker.session_id,
+                strategy_name=self.name,
+                wallet_public_id=self.config.wallet_public_id,
+                exchange=str(self.exchange),
+                instrument=self.outputs[0],
+                reason=reason,
+            )
+            await self.msg_publisher.send(STRATEGY_CLOSE_REFUSED_TOPIC, page, flags=zmq.NOBLOCK)
+        except Exception as exc:
+            logger.error("Could not report a one-shot incident: {}", type(exc).__name__)
 
     async def _require_spec(self) -> None:
         """Refuse to start when the spot minimum and increment are unknown.

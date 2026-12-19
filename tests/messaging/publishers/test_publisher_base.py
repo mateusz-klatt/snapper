@@ -4131,7 +4131,7 @@ async def test_symbol_aliases_loop_handles_settings_update(
     subscriber.recv_multipart.side_effect = recv
     pub.subscriber = subscriber
     pub.running = True
-    handle_mock = MagicMock()
+    handle_mock = AsyncMock()
     monkeypatch.setattr(pub, "_handle_settings_update", handle_mock)
     await pub._symbol_aliases_loop()
     handle_mock.assert_called_once()
@@ -4143,7 +4143,7 @@ async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -
 
     Given a valid settings update payload,
     When _handle_settings_update is called,
-    Then the settings cache is updated with the new value.
+    Then the named setting is read again and the value in the message is not used.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
     envelope = SettingChangedData(
@@ -4156,13 +4156,13 @@ async def test_handle_settings_update_success(monkeypatch: pytest.MonkeyPatch) -
         timestamp=datetime(2024, 1, 1, tzinfo=UTC),
     )
     payload = envelope.to_json().encode()
-    mock_instance = SimpleNamespace(_cache={}, _parse_value=lambda v: v)
+    service = AsyncMock()
     monkeypatch.setattr(
         "snapper.messaging.publishers.base.SettingsService.get_instance",
-        lambda: mock_instance,
+        lambda: service,
     )
-    pub._handle_settings_update(payload, "kraken")
-    assert mock_instance._cache["test_key"] == "test_value"
+    await pub._handle_settings_update(payload, "kraken")
+    service.refresh_key.assert_awaited_once_with("test_key")
 
 
 @pytest.mark.asyncio
@@ -4174,7 +4174,7 @@ async def test_handle_settings_update_invalid_json() -> None:
     Then no exception is raised.
     """
     pub: Any = DummyPublisher(symbols=["BTC-USD"])
-    pub._handle_settings_update(b"not-json", "kraken")
+    await pub._handle_settings_update(b"not-json", "kraken")
 
 
 @pytest.mark.asyncio
@@ -4200,7 +4200,7 @@ async def test_handle_settings_update_no_instance(monkeypatch: pytest.MonkeyPatc
         "snapper.messaging.publishers.base.SettingsService.get_instance",
         lambda: None,
     )
-    pub._handle_settings_update(payload, "kraken")
+    await pub._handle_settings_update(payload, "kraken")
 
 
 class TestPublisherDedup:

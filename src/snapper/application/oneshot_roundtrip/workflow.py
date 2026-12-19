@@ -4,6 +4,7 @@ import math
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import cast
 
@@ -104,6 +105,8 @@ from snapper.data.repository_types import TradeCommandInsertRow
 _NOT_HANDLED = AdmissionResult(False, None)
 _HANDLED = AdmissionResult(True, None)
 _IDLE = AdvanceResult(None, None, None)
+_INCIDENT_REPORT_WINDOW = timedelta(hours=1)
+"""Age up to which a finished incident is reported, so later restarts stay silent."""
 _CLAIM_RACE = "uq_oneshot_roundtrip_strategy_name"
 _CLAIM_COLUMN = "oneshot_roundtrip_journal.strategy_name"
 
@@ -309,7 +312,7 @@ async def _advance_row(
         stored_decimal(row.quantity_text), stored_decimal(row.max_order_base_qty_text)
     )
     if row.phase == PHASE_DONE:
-        return AdvanceResult(None, row.phase, row.outcome)
+        return _finished(row, request.now)
     if row.phase == PHASE_BUY_SENT:
         return await _advance_buy_sent(session, row, request)
     if row.phase == PHASE_BUY_FILLED:
@@ -1406,7 +1409,9 @@ async def _insert_admitted_command(
     return AdmissionResult(True, identity.client_order_id, identity.command_public_id)
 
 
-def _interrupted_the_transaction(refusal: Exception) -> bool:
+def _interrupted_the_transaction(
+    refusal: LiveSubmitRefusalError | OrderResolutionRefusalError,
+) -> bool:
     """Return whether a timeout or a database error caused the refusal."""
     return isinstance(refusal.__cause__, (OSError, SQLAlchemyError))
 
@@ -1748,8 +1753,28 @@ async def _commit_incident(
     row.outcome = OUTCOME_INCIDENT
     row.incident_reason = reason[:256]
     row.updated_at = now
+    result = _finished(row, now)
     await _commit_session(session)
-    return AdvanceResult(None, PHASE_DONE, OUTCOME_INCIDENT)
+    return result
+
+
+def _finished(row: OneshotRoundtripJournal, now: datetime) -> AdvanceResult:
+    """Describe a finished round trip and name an incident that may leave a position open.
+
+    Args:
+        row: Journal row in its terminal phase.
+        now: Time of the poll.
+
+    Returns:
+        The outcome, with the incident's reason when the buy was admitted and
+        the incident is recent.
+    """
+    exposed = (
+        row.outcome == OUTCOME_INCIDENT
+        and row.buy_command_public_id is not None
+        and now - row.updated_at <= _INCIDENT_REPORT_WINDOW
+    )
+    return AdvanceResult(None, row.phase, row.outcome, row.incident_reason if exposed else None)
 
 
 async def _commit_success(
