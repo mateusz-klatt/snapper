@@ -2582,7 +2582,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 message=f"Walutomat accepted the submit but the response lacks orderId "
                 f"(order may exist): {result}",
             ) from e
-        if not isinstance(order_id, str) or not order_id:
+        if not is_usable_venue_order_id(order_id):
             raise AmbiguousOrderSubmitError(
                 client_order_id=submit_id,
                 instrument=request.symbol,

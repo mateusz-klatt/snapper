@@ -1911,7 +1911,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         venue_id = order.get("exchange_order_id")
         client_id = order["client_order_id"]
         if (
-            not venue_id
+            not _is_usable_venue_order_id(venue_id)
             or exchange == ExchangeEnum.PAPER
             or not isinstance(self.repository, SQLAlchemyRepository)
         ):
@@ -2050,7 +2050,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._require_exchange_client()
         exchange_order_id = db_order.get("exchange_order_id")
         client_order_id = db_order.get("client_order_id", "")
-        if not exchange_order_id or not client_order_id:
+        if not _is_usable_venue_order_id(exchange_order_id) or not client_order_id:
             return False
         if await self._restore_confirmed_terminal(db_order, exchange_name):
             return client_order_id in self.pending_orders
@@ -8974,7 +8974,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 order.client_order_id, as_of=datetime.now(UTC)
             )
             if existing is not None:
-                pending.db_order_id, pending.order_public_id, _venue_id, filled = existing
+                db_order_id, order_public_id, venue_id, filled = existing
+                if not _is_usable_venue_order_id(venue_id):
+                    repaired = await self.exchange_client._log_order_update_to_db(
+                        db_order_id=db_order_id,
+                        status=ExchangeOrderStatusEnum.PENDING,
+                        exchange_order_id=snapshot.id,
+                    )
+                    if repaired is None:
+                        return
+                    db_order_id = repaired
+                pending.db_order_id = db_order_id
+                pending.order_public_id = order_public_id
                 pending.published_total_record = filled
                 return
             request = _exchange_order_request_from_core(order, self.wallet_public_id)

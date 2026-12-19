@@ -6280,6 +6280,22 @@ class TestWalutomatAmbiguousSubmitClassification:
         with pytest.raises(AmbiguousOrderSubmitError):
             await client.create_order(submit_request)
 
+    @pytest.mark.asyncio
+    async def test_success_with_whitespace_order_id_is_wrapped_and_not_logged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """success=true with a whitespace-only orderId wraps as ambiguous without DB logging."""
+        client = self._client(
+            monkeypatch, [StubResponse({"success": True, "result": {"orderId": "   "}})]
+        )
+        log_order = AsyncMock()
+        monkeypatch.setattr(client, "_log_order_to_db", log_order)
+        submit_request = self._request()
+        with pytest.raises(AmbiguousOrderSubmitError) as exc_info:
+            await client.create_order(submit_request)
+        assert exc_info.value.client_order_id == "amb-w1"
+        log_order.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 async def test_create_order_rejects_stop_types_before_any_send() -> None:

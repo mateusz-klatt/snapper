@@ -1892,3 +1892,65 @@ def test_parse_execution_exec_id_defaults_to_none() -> None:
     """
     client = DummyExchangeClient(repository=None)
     assert client.parse_execution_exec_id("wal-x-c1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_id", ["", "   ", "\t\n"])
+async def test_log_order_to_db_skips_unusable_exchange_order_id(bad_id: str) -> None:
+    """Central DB order logging refuses blank exchange order identifiers.
+
+    Given: A configured live venue client and an order snapshot whose id is
+        empty or whitespace-only,
+    When: _log_order_to_db is called,
+    Then: None is returned without inserting an active orphan orders row.
+    """
+    mock_repo = MagicMock(spec=Repository)
+    mock_repo.ensure_instrument = AsyncMock()
+    mock_repo.insert_order = AsyncMock()
+    client = DummyExchangeClient(repository=mock_repo, exchange_name="kraken")
+    client.set_tracker(SequenceTracker())
+    request = ExchangeOrderRequest(
+        client_order_id="client_blank",
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=1.0,
+        price=50000.0,
+    )
+    order = ExchangeOrderSnapshot(
+        id=bad_id,
+        client_order_id="client_blank",
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=1.0,
+        price=50000.0,
+        filled=0.0,
+        remaining=1.0,
+        status=ExchangeOrderStatusEnum.PENDING,
+        timestamp=1234567890.0,
+    )
+    assert await client._log_order_to_db(request, order) is None
+    mock_repo.ensure_instrument.assert_not_awaited()
+    mock_repo.insert_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_log_order_update_to_db_normalizes_blank_exchange_order_id_to_none() -> None:
+    """Order status updates never overwrite an existing venue id with whitespace.
+
+    Given: A configured live venue client,
+    When: _log_order_update_to_db receives a whitespace-only exchange_order_id,
+    Then: repository.update_order receives exchange_order_id=None.
+    """
+    mock_repo = MagicMock(spec=Repository)
+    mock_repo.update_order = AsyncMock(return_value=101)
+    client = DummyExchangeClient(repository=mock_repo, exchange_name="kraken")
+    client.set_tracker(SequenceTracker())
+    updated = await client._log_order_update_to_db(
+        db_order_id=7,
+        status=ExchangeOrderStatusEnum.PENDING,
+        exchange_order_id="   ",
+    )
+    assert updated == 101
+    assert mock_repo.update_order.await_args.kwargs["exchange_order_id"] is None
