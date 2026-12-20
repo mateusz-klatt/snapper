@@ -310,6 +310,30 @@ class TradeService:
         shard = self._get_or_create_shard(event["shard_key"])
         self._apply_event_to_shard(shard, event)
 
+    def next_synthetic_event_id(self, shard_key: str) -> int:
+        """Return a private shadow event id strictly above the shard's watermark.
+
+        Args:
+            shard_key: Shard whose synthetic shadow sequence must advance.
+
+        Returns:
+            A positive synthetic event id guaranteed to exceed ``last_venue_event_id``.
+        """
+        shard = self._shards.get(shard_key)
+        return shard.last_venue_event_id + 1 if shard is not None else 1
+
+    def last_venue_event_id(self, shard_key: str) -> int:
+        """Return the last event id folded into a shard, or zero if unseen.
+
+        Args:
+            shard_key: Shard whose shadow watermark is requested.
+
+        Returns:
+            The shard's ``last_venue_event_id``, or 0 when the shard has no state.
+        """
+        shard = self._shards.get(shard_key)
+        return shard.last_venue_event_id if shard is not None else 0
+
     def has_seen_fill_alias(self, event: VenueEventRow) -> bool:
         """Check the shard's fill aliases without creating or changing its state.
 

@@ -7,10 +7,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from snapper.application.engine.service import TradingEngineService
+from snapper.application.trade.command_request import parse_shard_key
+from snapper.core.types import ExchangeEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventRow
+from snapper.messaging.schemas.data import ExecutionData
 from tests.application.engine import test_order_resolution_live_fill_alias as fixtures
 from tests.application.trade.test_outbox import _make_cmd_row
+from tests.helpers.candle_repair import BTC
+from tests.helpers.candle_repair import ETH
+from tests.helpers.candle_repair import seed_instrument
 
 alias_repo = fixtures.alias_repo
 
@@ -59,13 +66,15 @@ async def test_live_fill_and_checkpoint_survive_outbox_expiry(
             if expire_sibling:
                 expired = _make_cmd_row("cmd-exp")
                 expired.update(
-                    status="expired",
-                    client_order_id="cid-exp",
-                    shard_key=shard_key,
-                    instrument="BTC-USD",
-                    exchange="kraken",
-                    mode="live",
-                    wallet_public_id=fixtures.WALLET,
+                    {
+                        "status": "expired",
+                        "client_order_id": "cid-exp",
+                        "shard_key": shard_key,
+                        "instrument": "BTC-USD",
+                        "exchange": "kraken",
+                        "mode": "live",
+                        "wallet_public_id": fixtures.WALLET,
+                    }
                 )
                 await coord._on_command_expired(expired)
             resume_fill.set()
@@ -96,3 +105,212 @@ async def test_live_fill_and_checkpoint_survive_outbox_expiry(
     assert await fixtures.trader_fixtures.guard_of(restored).booked_exec_keys(fixtures._KEY) == {
         "E1"
     }
+
+
+async def test_live_fill_keeps_durable_witness_id_and_folds_dust_synchronously(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep durable witness IDs separate from private shadow sequence across dust cycles.
+
+    Given: A shard holding superseded margin dust and one durable Kraken Spot fill.
+    When: A sibling outbox expiry fires while the post-dust cycle sync awaits.
+    Then: The fill stays folded in shadow, DB projection receives the durable row id,
+        and the checkpoint watermark stores that durable id.
+    """
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    shard_key = live._shard_key
+    await fixtures._record_native_fill(alias_repo, live, 1)
+    (durable_fill,) = await alias_repo.get_venue_events_after(shard_key, 0)
+    monkeypatch.setattr(
+        alias_repo,
+        "get_fill_financing",
+        AsyncMock(return_value={durable_fill["id"]: "spot"}),
+    )
+    shard = coord.trade_service._get_or_create_shard(shard_key)
+    shard.position.position_qty = 1e-8
+    shard.position.entry_price = 100.0
+    shard.pool_spot_financing = "margin"
+    live.portfolio.position_qty = 0.0
+    seen_leg_ids: list[int] = []
+    orig_project = coord._project_paired_execution_leg_fill
+
+    async def capture_project(fill: ExecutionData, venue_event: VenueEventRow) -> None:
+        """Record the witness id passed to the DB paired-leg projection."""
+        seen_leg_ids.append(venue_event["id"])
+        await orig_project(fill, venue_event)
+
+    orig_cycle = coord._sync_position_cycle_on_fill
+    fired = False
+
+    async def expire_during_cycle(
+        engine: TradingEngineService, old_qty: float, new_qty: float, fill: ExecutionData
+    ) -> None:
+        """Fire a same-shard expiry during the first awaited cycle write."""
+        nonlocal fired
+        if not fired:
+            fired = True
+            expired = _make_cmd_row("cmd-dust-exp")
+            expired.update(
+                {
+                    "status": "expired",
+                    "client_order_id": "cid-dust-exp",
+                    "shard_key": shard_key,
+                    "instrument": "BTC-USD",
+                    "exchange": "kraken",
+                    "mode": "live",
+                    "wallet_public_id": fixtures.WALLET,
+                }
+            )
+            await coord._on_command_expired(expired)
+        await orig_cycle(engine, old_qty, new_qty, fill)
+
+    monkeypatch.setattr(coord, "_project_paired_execution_leg_fill", capture_project)
+    monkeypatch.setattr(coord, "_sync_position_cycle_on_fill", expire_during_cycle)
+    await coord._handle_execution_fill(fixtures._TOPIC, fixtures.trader_fixtures.fill("E1"))
+
+    assert seen_leg_ids == [durable_fill["id"]]
+    assert coord.trade_service.get_position(shard_key).position_qty == 1.0
+    checkpoint = await alias_repo.get_checkpoint(shard_key, datetime.now(UTC))
+    assert checkpoint is not None
+    assert checkpoint["last_venue_event_id"] == durable_fill["id"]
+    assert checkpoint["position_qty"] == 1.0
+
+
+async def test_shadow_divergence_and_post_await_failure_isolate_one_shard(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+) -> None:
+    """Quarantine a diverged or post-await failed shard without blocking a healthy sibling.
+
+    Given: A diverged live fill on BTC-USD alongside a healthy ETH-USD sibling shard.
+    When: Shadow folding skips on BTC-USD and a watermark await encounters quarantine.
+    Then: BTC-USD drops its booking, watermark, and checkpoint while ETH-USD commits cleanly.
+    """
+    await seed_instrument(alias_repo, BTC, "BTC-USD", None)
+    await seed_instrument(alias_repo, ETH, "ETH-USD", None)
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    shard_key = live._shard_key
+    assert coord.trade_service.last_venue_event_id("unseen.shard") == 0
+    assert coord.trade_service.next_synthetic_event_id("unseen.shard") == 1
+    await fixtures._record_native_fill(alias_repo, live, 1)
+    publication = fixtures.trader_fixtures.fill("E1")
+    sibling_shard = f"kraken.ETH-USD.live.w{fixtures.WALLET[-12:]}"
+    coord._unbooked_fills[shard_key] = [
+        {
+            "wallet_public_id": fixtures.WALLET,
+            "exchange": ExchangeEnum.KRAKEN,
+            "client_order_id": publication.client_order_id,
+            "exec_key": "E1",
+            "quantity": 1.0,
+            "shard_key": shard_key,
+            "booked_at": datetime.now(UTC),
+        },
+        {
+            "wallet_public_id": fixtures.WALLET,
+            "exchange": ExchangeEnum.KRAKEN,
+            "client_order_id": "cid-other",
+            "exec_key": "E-other",
+            "quantity": 0.5,
+            "shard_key": shard_key,
+            "booked_at": datetime.now(UTC),
+        },
+    ]
+    live_event: VenueEventRow = {
+        **coord._live_fill_event(publication, live),
+        "exec_id": "E1",
+        "trade_id": "T1",
+    }
+    coord.trade_service.apply_venue_event(
+        {
+            **live_event,
+            "id": coord.trade_service.next_synthetic_event_id(shard_key),
+        }
+    )
+    await coord._sync_fill_to_trade_service(publication, live, live_event)
+    assert await coord._commit_checkpoint(shard_key) is None
+    assert await coord._commit_checkpoint(sibling_shard) is not None
+    coord._unbooked_fills.pop(shard_key, None)
+    coord._failed_recovery_shard_prefixes.clear()
+    coord._failed_recovery_identities.clear()
+    await coord._sync_fill_to_trade_service(publication, live, live_event)
+    assert shard_key not in coord._unbooked_fills
+    assert await coord._commit_checkpoint(shard_key) is None
+
+
+async def test_post_await_quarantine_refuses_checkpoint_and_watermark(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+) -> None:
+    """Refuse checkpoint and watermark commits when quarantine arrives during await.
+
+    Given: A paper fill whose cycle sync awaits and a live fill whose watermark lookup awaits.
+    When: Each shard becomes quarantined before its awaited call returns.
+    Then: Neither checkpoint nor durable watermark advances and order-guard resolution skips.
+    """
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    shard_key = live._shard_key
+    await fixtures._record_native_fill(alias_repo, live, 1)
+    publication = fixtures.trader_fixtures.fill("E1")
+    non_live_eng = fixtures.trader_fixtures.engine()
+    non_live_eng.exchange = ExchangeEnum.PAPER
+    monkeypatch.setattr(coord, "_resolve_live_fill_aliases", AsyncMock(return_value="E-paper"))
+    persist_paper = AsyncMock()
+    monkeypatch.setattr(coord, "_persist_checkpoint", persist_paper)
+
+    async def fail_paper_cycle(
+        engine: TradingEngineService, old_qty: float, new_qty: float, fill: ExecutionData
+    ) -> None:
+        """Quarantine the paper shard while cycle sync awaits."""
+        parsed = parse_shard_key(engine._shard_key)
+        assert parsed is not None
+        coord._failed_recovery_shard_prefixes.add(parsed[:4])
+
+    monkeypatch.setattr(coord, "_sync_position_cycle_on_fill", fail_paper_cycle)
+    paper_event: VenueEventRow = {
+        **coord._live_fill_event(publication, non_live_eng),
+        "mode": "paper",
+        "exchange": ExchangeEnum.PAPER,
+        "exec_id": "E-paper",
+        "trade_id": "T-paper",
+    }
+    await coord._sync_fill_to_trade_service(publication, non_live_eng, paper_event)
+    persist_paper.assert_not_awaited()
+    coord._failed_recovery_shard_prefixes.clear()
+    coord._failed_recovery_identities.clear()
+
+    live_event: VenueEventRow = {
+        **coord._live_fill_event(publication, live),
+        "exec_id": "E1",
+        "trade_id": "T1",
+    }
+    resolve_guard = AsyncMock()
+    monkeypatch.setattr(coord, "_resolve_order_guard", resolve_guard)
+    orig_lookup = alias_repo.get_consumed_fill_venue_event_id
+
+    async def fail_during_watermark(
+        *,
+        shard_key: str,
+        client_order_id: str,
+        exec_id: str,
+        cum_fill_size: float | None = None,
+    ) -> int | None:
+        """Quarantine the shard while watermark resolution awaits."""
+        coord._failed_recovery_shard_prefixes.add(
+            ("kraken", "BTC-USD", "live", fixtures.WALLET[-12:])
+        )
+        return await orig_lookup(
+            shard_key=shard_key,
+            client_order_id=client_order_id,
+            exec_id=exec_id,
+            cum_fill_size=cum_fill_size,
+        )
+
+    monkeypatch.setattr(alias_repo, "get_consumed_fill_venue_event_id", fail_during_watermark)
+    assert await coord._commit_checkpoint(shard_key, consumed_fill=publication) is None
+    assert coord._consumed_venue_event_watermarks.get(shard_key, 0) == 0
+    await coord._record_applied_fill(publication, live, live_event, None, "kraken")
+    resolve_guard.assert_not_awaited()

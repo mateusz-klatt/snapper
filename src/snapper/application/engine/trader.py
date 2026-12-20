@@ -5516,6 +5516,7 @@ class TraderCoordinator(RegisterableProcess):
                 or (cleared and command.client_order_id is None)
             ):
                 terminal = self._live_fill_event(fill, engine)
+                terminal["id"] = self.trade_service.next_synthetic_event_id(shard_key)
                 terminal["event_type"] = "order_terminal"
                 self.trade_service.apply_venue_event(terminal)
                 await self._commit_checkpoint(shard_key)
@@ -5564,21 +5565,33 @@ class TraderCoordinator(RegisterableProcess):
         if applied is None:
             return
         if applied:
-            if booked_fill is not None:
-                self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
-            logger.info(
-                f"ZMQTrader: Fill applied - {fill.client_order_id} "
-                f"{fill.side} {fill.last_size}@{fill.last_price} "
-                f"{fill.instrument} on {parsed.exchange} "
-                f"(pos={engine.position_qty:.6f}, status={fill.status})"
-            )
-            await self._sync_fill_to_trade_service(fill, engine, venue_event)
-            await self._resolve_order_guard(fill.client_order_id)
+            await self._record_applied_fill(fill, engine, venue_event, booked_fill, parsed.exchange)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
                 f"trade_id={fill.trade_id} {fill.instrument} on {parsed.exchange}"
             )
+
+    async def _record_applied_fill(
+        self,
+        fill: ExecutionData,
+        engine: TradingEngineService,
+        venue_event: VenueEventRow,
+        booked_fill: BookedFillInsertRow | None,
+        exchange: str,
+    ) -> None:
+        """Record an engine-applied fill, fold it synchronously, and resolve its guard if healthy."""
+        if booked_fill is not None:
+            self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
+        logger.info(
+            f"ZMQTrader: Fill applied - {fill.client_order_id} "
+            f"{fill.side} {fill.last_size}@{fill.last_price} "
+            f"{fill.instrument} on {exchange} "
+            f"(pos={engine.position_qty:.6f}, status={fill.status})"
+        )
+        await self._sync_fill_to_trade_service(fill, engine, venue_event)
+        if not self._refuse_failed_recovery_shard(engine._shard_key):
+            await self._resolve_order_guard(fill.client_order_id)
 
     def _parse_valid_order_status_topic(
         self, topic: str, order_status: OrderData
@@ -5926,19 +5939,69 @@ class TraderCoordinator(RegisterableProcess):
             )
         return False
 
+    def _fold_live_fill_to_shadow(
+        self, shard_key: str, venue_event: VenueEventRow
+    ) -> tuple[float, float, bool] | None:
+        """Fold one engine-applied fill into TradeService synchronously and verify it applied."""
+        old_qty = self.trade_service.get_position(shard_key).position_qty
+        shadow_event = cast(
+            VenueEventRow,
+            {**venue_event, "id": self.trade_service.next_synthetic_event_id(shard_key)},
+        )
+        was_seen = self.trade_service.has_seen_fill_alias(shadow_event)
+        dust_closed = self.trade_service.close_superseded_spot_dust(shadow_event)
+        self.trade_service.apply_venue_event(shadow_event)
+        applied = (
+            not was_seen
+            and self.trade_service.has_seen_fill_alias(shadow_event)
+            and self.trade_service.last_venue_event_id(shard_key) >= shadow_event["id"]
+        )
+        if not applied:
+            return None
+        new_qty = self.trade_service.get_position(shard_key).position_qty
+        return old_qty, new_qty, dust_closed
+
+    async def _quarantine_diverged_live_fill(
+        self,
+        engine: TradingEngineService,
+        fill: ExecutionData,
+        venue_event: VenueEventRow,
+    ) -> None:
+        """Fail closed on one shard when shadow folding skips or diverges after engine mutation."""
+        shard_key = engine._shard_key
+        aliases = set(fill_aliases(venue_event))
+        remaining = [
+            row
+            for row in self._unbooked_fills.get(shard_key, ())
+            if not (row["client_order_id"] == fill.client_order_id and row["exec_key"] in aliases)
+        ]
+        if remaining:
+            self._unbooked_fills[shard_key] = remaining
+        else:
+            self._unbooked_fills.pop(shard_key, None)
+        self._trusted_recovery_shards.discard(shard_key)
+        await self._record_recovery_shard_failure(
+            shard_key,
+            durable_wallet_public_id=engine.wallet_public_id or None,
+            anchor=fill.executed_at or fill.timestamp,
+        )
+        logger.critical(
+            "ZMQTrader: shadow projection skipped or diverged after engine fill {} "
+            "on {} — withholding booking, checkpoint and watermark",
+            fill.client_order_id,
+            shard_key,
+        )
+
     async def _sync_fill_to_trade_service(
         self, fill: ExecutionData, engine: TradingEngineService, venue_event: VenueEventRow
     ) -> None:
-        """Shadow-write fill to TradeService and persist checkpoint.
+        """Shadow-write fill to TradeService synchronously and persist checkpoint.
 
-        Applies the enriched venue event to TradeService, syncs the
-        position cycle lifecycle to DB, and writes a checkpoint for
-        durable recovery. ``old_qty`` is sampled BEFORE
-        :meth:`TradeService.apply_venue_event` and ``new_qty`` AFTER so
-        that :meth:`_sync_position_cycle_on_fill` can classify the
-        transition via :meth:`TradeService._detect_cycle_transition`. A fill
-        that supersedes a dust remainder first closes that remainder's cycle,
-        so the new financing opens its own.
+        Resolves non-live aliases before assigning a private monotonic shadow
+        sequence, then folds superseded-dust closure and the fill with no
+        ``await`` in between so concurrent expiry/status events cannot outpace
+        the shadow watermark. Keeps ``venue_event["id"]`` intact as the durable
+        DB witness id for downstream financing and paired-leg projections.
 
         Args:
             fill: Execution fill data from ZMQ.
@@ -5946,18 +6009,20 @@ class TraderCoordinator(RegisterableProcess):
             venue_event: Fill economics with contract terms resolved where required.
         """
         shard_key = engine._shard_key
-        old_qty = self.trade_service.get_position(shard_key).position_qty
         if engine.mode != ExecutionModeEnum.LIVE:
             await self._resolve_live_fill_aliases(venue_event)
-        if self.trade_service.close_superseded_spot_dust(venue_event):
+        folded = self._fold_live_fill_to_shadow(shard_key, venue_event)
+        if folded is None:
+            await self._quarantine_diverged_live_fill(engine, fill, venue_event)
+            return
+        old_qty, new_qty, dust_closed = folded
+        if dust_closed:
             await self._sync_position_cycle_on_fill(engine, old_qty, 0.0, fill)
             old_qty = 0.0
-        self.trade_service.apply_venue_event(venue_event)
         await self._project_paired_execution_leg_fill(fill, venue_event)
-        pos = self.trade_service.get_position(shard_key)
-        new_qty = pos.position_qty
         await self._sync_position_cycle_on_fill(engine, old_qty, new_qty, fill)
-        await self._persist_checkpoint(shard_key, consumed_fill=fill)
+        if not self._refuse_failed_recovery_shard(shard_key):
+            await self._persist_checkpoint(shard_key, consumed_fill=fill)
 
     async def _resolve_contract_fill_units(self, events: list[VenueEventRow]) -> None:
         """Attach linear contract terms effective at each futures fill's venue time."""
@@ -6214,6 +6279,8 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             raise
         if durable is not None:
+            event["id"] = durable["id"]
+            event["public_id"] = durable.get("public_id") or ""
             event["exec_id"] = durable["exec_id"]
             event["trade_id"] = durable["trade_id"]
         return event["exec_id"] or event["trade_id"]
@@ -6669,7 +6736,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             return
         venue_event: VenueEventRow = {
-            "id": int(time.monotonic_ns()),
+            "id": self.trade_service.next_synthetic_event_id(shard_key),
             "public_id": "",
             "timestamp": datetime.now(UTC),
             "session_id": order_status.session_id,
@@ -6727,7 +6794,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         shard_key = self._order_shard_keys.get(order_event.client_order_id, flat_key)
         venue_event: VenueEventRow = {
-            "id": int(time.monotonic_ns()),
+            "id": self.trade_service.next_synthetic_event_id(shard_key),
             "public_id": "",
             "timestamp": datetime.now(UTC),
             "session_id": order_event.session_id,
@@ -6808,6 +6875,8 @@ class TraderCoordinator(RegisterableProcess):
             exec_id=consumed_fill.trade_id,
             cum_fill_size=consumed_fill.size,
         )
+        if self._refuse_failed_recovery_shard(shard_key):
+            return
         if resolved_id is None:
             logger.warning(
                 f"TraderCoordinator: could not resolve durable venue event id for "
@@ -6994,6 +7063,8 @@ class TraderCoordinator(RegisterableProcess):
         repository = self.repository
         if not isinstance(repository, SQLAlchemyRepository):
             return None
+        if self._refuse_failed_recovery_shard(shard_key):
+            return None
         snap = self.trade_service.snapshot_for_checkpoint(shard_key)
         now = datetime.now(UTC)
         try:
@@ -7003,6 +7074,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"TraderCoordinator: durable watermark resolution failed for "
                 f"{shard_key}; keeping the prior conservative watermark"
             )
+        if self._refuse_failed_recovery_shard(shard_key):
+            return None
         watermark = self._consumed_venue_event_watermarks.get(shard_key, 0)
         wallet_public_id = self._resolve_checkpoint_wallet(shard_key)
         operator_public_id = self._checkpoint_operator_public_id(shard_key)
