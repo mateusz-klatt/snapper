@@ -213,33 +213,6 @@ class WsTokenService:
             raise WsTokenError("ws_token_session_mismatch")
         return payload, now_ts
 
-    def verify(self, token: str, *, expected_sub: str, expected_sid_hash: str) -> WsTokenPayload:
-        """Verify a WebSocket token without consuming it.
-
-        Validates signature, expiration, purpose, subject, and session binding.
-        Does NOT mark the token as used (call mark_used separately).
-
-        Args:
-            token: The JWT token string.
-            expected_sub: Expected user ID.
-            expected_sid_hash: Expected session ID hash.
-
-        Returns:
-            Validated token payload.
-
-        Raises:
-            WsTokenError: If token is invalid, expired, or mismatched.
-            WsTokenAlreadyUsedError: If token has already been consumed.
-        """
-        payload, now_ts = self._validate_claims(
-            token,
-            expected_sub=expected_sub,
-            expected_sid_hash=expected_sid_hash,
-        )
-        if self._store.is_used(payload.jti, now_ts):
-            raise WsTokenAlreadyUsedError("ws_token_already_used")
-        return payload
-
     def verify_and_consume(
         self, token: str, *, expected_sub: str, expected_sid_hash: str
     ) -> WsTokenPayload:
@@ -247,7 +220,8 @@ class WsTokenService:
 
         Validates signature, expiration, purpose, subject, and session binding,
         then checks and records usage in a single atomic operation under the
-        store lock.
+        store lock. Spent tickets live in this API worker's in-memory store, so
+        each ticket is single-use per worker process.
 
         Args:
             token: The JWT token string.
@@ -269,14 +243,6 @@ class WsTokenService:
         if not self._store.consume(payload.jti, payload.exp, now_ts):
             raise WsTokenAlreadyUsedError("ws_token_already_used")
         return payload
-
-    def mark_used(self, payload: WsTokenPayload) -> None:
-        """Mark a token as consumed to prevent replay.
-
-        Args:
-            payload: The validated token payload.
-        """
-        self._store.mark_used(payload.jti, payload.exp)
 
     @classmethod
     def get_instance(cls) -> WsTokenService:
