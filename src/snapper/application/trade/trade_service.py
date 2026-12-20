@@ -12,6 +12,7 @@ executor / exchange-client path.
 import json
 import math
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -26,13 +27,13 @@ from loguru import logger
 from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.fill_booking import FillBooking
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
-from snapper.application.portfolio.fill_booking import booked_signed_quantity
-from snapper.application.portfolio.fill_booking import cash_fee
-from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
-from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.core.types import ExchangeEnum
@@ -76,6 +77,8 @@ class PositionProjection:
     entry_price: float | None = None
     realized_pnl: float = 0.0
     position_opened_at: datetime | None = None
+    fee_accounting_incomplete: bool = False
+    unpriced_fees: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -138,6 +141,8 @@ class FillProjection(TypedDict):
     turnover: float
     seen_exec_ids: OrderedDict[str, None]
     last_venue_event_id: int
+    fee_accounting_incomplete: NotRequired[bool]
+    unpriced_fees: NotRequired[dict[str, float]]
     pool_spot_financing: NotRequired[SpotPoolFinancing | None]
 
 
@@ -418,6 +423,8 @@ class TradeService:
             "turnover": temp.turnover,
             "seen_exec_ids": temp.seen_exec_ids,
             "last_venue_event_id": temp.last_venue_event_id,
+            "fee_accounting_incomplete": temp.position.fee_accounting_incomplete,
+            "unpriced_fees": dict(temp.position.unpriced_fees),
             "pool_spot_financing": temp.pool_spot_financing,
         }
 
@@ -445,6 +452,11 @@ class TradeService:
         shard.turnover = projection["turnover"]
         shard.seen_exec_ids = projection["seen_exec_ids"]
         shard.last_venue_event_id = projection["last_venue_event_id"]
+        self.restore_fee_accounting(
+            shard_key,
+            fee_accounting_incomplete=projection.get("fee_accounting_incomplete", False),
+            unpriced_fees=projection.get("unpriced_fees", {}),
+        )
         shard.pool_spot_financing = projection.get("pool_spot_financing")
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
@@ -525,20 +537,19 @@ class TradeService:
         )
         side_lower = side.lower()
         event_time = event.get("venue_timestamp") or event["received_at"]
-        effective_qty: float | None = None
-        booked_cash_fee = 0.0
+        resolved: tuple[FillBooking, float] | None = None
 
         if side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL):
-            fee_asset = event.get("fee_asset")
-            base_asset = native_base_asset(event["instrument"])
-            quantity_unit = resolve_position_quantity_unit(event["exchange"])
-            signed_qty = booked_signed_quantity(
-                side_lower,
-                fill_size,
-                fee,
-                fee_asset,
-                base_asset,
-                quantity_unit,
+            booking = resolve_fill_booking(
+                FillBookingInput(
+                    instrument=event["instrument"],
+                    exchange=event["exchange"],
+                    side=side_lower,
+                    fill_size=fill_size,
+                    fill_price=fill_price,
+                    fee=fee,
+                    fee_asset=event.get("fee_asset"),
+                )
             )
             self._close_superseded_spot_dust(shard, event)
             validate_spot_pool_financing(
@@ -550,13 +561,14 @@ class TradeService:
             effective_qty = resolve_effective_signed_quantity(
                 event["exchange"],
                 shard.position.position_qty,
-                signed_qty,
+                booking.signed_quantity,
                 spot_financing=event.get("spot_financing"),
             )
-            booked_cash_fee = cash_fee(fill_size, fee, fee_asset, base_asset, quantity_unit)
+            resolved = (booking, effective_qty)
 
         self._record_seen_fill(shard, event)
-        if effective_qty is not None:
+        if resolved is not None:
+            booking, effective_qty = resolved
             self._update_position(
                 shard.position,
                 effective_qty,
@@ -564,6 +576,9 @@ class TradeService:
                 event_time,
                 multiplier,
             )
+            shard.position.realized_pnl -= booking.realized_fee
+            if record_unpriced_fee(event["instrument"], booking, shard.position.unpriced_fees):
+                shard.position.fee_accounting_incomplete = True
             shard.pool_spot_financing = next_spot_pool_financing(
                 event["exchange"],
                 shard.position.position_qty,
@@ -574,7 +589,7 @@ class TradeService:
                 shard,
                 side_lower,
                 notional,
-                booked_cash_fee,
+                booking.cash_fee,
             )
 
         shard.turnover += notional
@@ -745,7 +760,10 @@ class TradeService:
         """Restore shard state from a checkpoint during recovery.
 
         Called at startup to fast-forward state from the last checkpoint
-        before replaying delta VenueEvents.
+        before replaying delta VenueEvents. Resets in-memory unpriced-fee
+        tracking to clean defaults so authoritative fill replay or
+        :meth:`restore_fee_accounting` can populate verified fee-accounting
+        evidence without leaking prior shard state.
 
         Args:
             shard_key: Unique identifier for the trading shard.
@@ -769,6 +787,8 @@ class TradeService:
         shard.position.entry_price = entry_price
         shard.position.realized_pnl = realized_pnl
         shard.position.position_opened_at = position_opened_at
+        shard.position.fee_accounting_incomplete = False
+        shard.position.unpriced_fees = {}
         shard.cash = cash
         shard.peak_equity = peak_equity
         shard.turnover = turnover
@@ -778,6 +798,31 @@ class TradeService:
         if open_command_ids:
             shard.command.in_flight = True
             shard.command.command_public_id = open_command_ids[-1]
+
+    def restore_fee_accounting(
+        self,
+        shard_key: str,
+        *,
+        fee_accounting_incomplete: bool,
+        unpriced_fees: Mapping[str, float],
+    ) -> None:
+        """Restore unpriced-fee accounting evidence onto a recovered shard.
+
+        Preserves both the incompleteness flag and per-asset unpriced fee
+        totals reconstructed from a checkpoint snapshot or an authoritative
+        full venue-event replay.
+
+        Args:
+            shard_key: Unique identifier for the trading shard.
+            fee_accounting_incomplete: Whether any booked fill carried an
+                unpriced fee excluded from realized P&L.
+            unpriced_fees: Mapping of fee asset symbol to accumulated finite
+                unpriced fee amount.
+        """
+        shard = self._get_or_create_shard(shard_key)
+        copied = {asset: float(amount) for asset, amount in unpriced_fees.items()}
+        shard.position.unpriced_fees = copied
+        shard.position.fee_accounting_incomplete = bool(fee_accounting_incomplete or copied)
 
     def mark_to_market(self, shard_key: str, price: float) -> float:
         """Update peak equity with current mark-to-market price.
@@ -942,8 +987,8 @@ class TradeService:
         Returns:
             Dictionary containing position, cash, realized PnL,
             peak-equity, turnover, venue-event watermark,
-            open-command metadata, and checkpoint timestamp fields ready
-            for DB persistence.
+            open-command metadata, unpriced-fee accounting metadata,
+            and checkpoint timestamp fields ready for persistence.
         """
         shard = self._get_or_create_shard(shard_key)
         active_cmd_ids: list[str] = []
@@ -961,5 +1006,7 @@ class TradeService:
             "last_venue_event_at": datetime.now(UTC),
             "open_command_ids": json.dumps(active_cmd_ids) if active_cmd_ids else None,
             "seen_exec_ids": json.dumps(sorted(shard.seen_exec_ids)),
+            "fee_accounting_incomplete": shard.position.fee_accounting_incomplete,
+            "unpriced_fees": json.dumps(dict(sorted(shard.position.unpriced_fees.items()))),
             "checkpoint_at": datetime.now(UTC),
         }

@@ -103,6 +103,7 @@ from snapper.data.repository_types import TradeUpsertRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import protective_plan_cancel_child
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
+from tests.helpers.order_resolution import skip_resolution_admission
 
 
 class _DummyAsyncSession:
@@ -5623,7 +5624,9 @@ async def test_get_plan_public_id_for_client_order_id_missing(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_get_plan_public_ids_for_client_order_ids_batched(tmp_path: Path) -> None:
+async def test_get_plan_public_ids_for_client_order_ids_batched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Batched resolver returns one row per known child id.
 
     Given: three plan-linked create commands plus one unrelated id,
@@ -5631,6 +5634,7 @@ async def test_get_plan_public_ids_for_client_order_ids_batched(tmp_path: Path) 
     Then: the returned dict has exactly the three resolved entries; the
         unknown id is absent.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "plan_cid_batch.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -5688,6 +5692,7 @@ async def test_get_plan_public_ids_for_client_order_ids_empty_shortcircuits(
 @pytest.mark.asyncio
 async def test_get_plan_public_ids_for_client_order_ids_picks_latest_on_duplicate_cid(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When a client_order_id appears on multiple plan-linked create rows, the most recent wins.
 
@@ -5699,6 +5704,7 @@ async def test_get_plan_public_ids_for_client_order_ids_picks_latest_on_duplicat
         duplicate-cid ``continue`` branch in the resolver is exercised
         by the older row.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "plan_cid_batch_dup.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -6241,6 +6247,7 @@ async def test_update_trade_command_status_carries_forward_leverage_and_reduce_o
 @pytest.mark.asyncio
 async def test_bulk_dispatch_trade_commands_transitions_all_to_dispatched(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify bulk_dispatch_trade_commands SCD2-transitions N commands in one session.
 
@@ -6251,6 +6258,7 @@ async def test_bulk_dispatch_trade_commands_transitions_all_to_dispatched(
         sequence (one bulk SELECT + per-row UPDATE/INSERT) replaces N calls to
         update_trade_command_status.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_bulk_dispatch.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -6394,6 +6402,7 @@ async def test_bulk_dispatch_trade_commands_skips_missing_public_id(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_bulk_dispatch_trade_commands_clamps_stale_clock_spec(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A lagging dispatcher clock cannot strand a published command.
 
@@ -6406,6 +6415,7 @@ async def test_bulk_dispatch_trade_commands_clamps_stale_clock_spec(
         successfully published command can never stay ``created`` and be
         redispatched just because the dispatcher's clock lagged.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_bulk_dispatch_per_row.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -10990,6 +11000,7 @@ async def test_get_undispatched_commands_stable_across_same_created_at(
 @pytest.mark.asyncio
 async def test_get_undispatched_commands_preserves_order_after_failure_version(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Retry failure SCD2 versions keep the original enqueue order on tied created_at.
 
@@ -10999,6 +11010,7 @@ async def test_get_undispatched_commands_preserves_order_after_failure_version(
     Then: ``get_undispatched_commands`` still returns A before B and reflects A's
         bumped ``attempt_count`` and ``last_error``.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "stable_retry_order.db"
     r = repo_module.SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -11088,6 +11100,7 @@ async def test_get_undispatched_commands_preserves_order_after_failure_version(
 @pytest.mark.asyncio
 async def test_get_undispatched_commands_keyset_after_strictly_advances_including_tied_created_at(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keyset ``after`` returns strictly later rows in ``(created_at, public_id, id)`` order.
 
@@ -11097,6 +11110,7 @@ async def test_get_undispatched_commands_keyset_after_strictly_advances_includin
     Then: Each page returns strictly greater keys in ``(created_at, public_id, id)``
         order without skipping or repeating rows across the ``created_at`` tie.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "keyset_after.db"
     r = repo_module.SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -12515,6 +12529,7 @@ def _phase_e_event(cid: str, event_type: str, sequence_id: int) -> VenueEventIns
     """Build a venue-event insert row for Phase E sweep tests."""
     now = datetime.now(UTC)
     return {
+        "wallet_public_id": "wallet-1",
         "event_type": event_type,
         "shard_key": "kraken.BTC-USD.live",
         "exchange": "kraken",
@@ -12529,7 +12544,9 @@ def _phase_e_event(cid: str, event_type: str, sequence_id: int) -> VenueEventIns
 
 
 @pytest.mark.asyncio
-async def test_get_active_create_command_by_cid_ignores_cancels(tmp_path: Path) -> None:
+async def test_get_active_create_command_by_cid_ignores_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The strict lookup targets create/submit rows only, fail-closed on >1.
 
     Given: a create command and a cancel command sharing the same cid,
@@ -12538,6 +12555,7 @@ async def test_get_active_create_command_by_cid_ignores_cancels(tmp_path: Path) 
         active create with the same cid raises (broken idempotency must
         never be adopted ambiguously).
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_strict_lookup.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -12555,7 +12573,9 @@ async def test_get_active_create_command_by_cid_ignores_cancels(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path) -> None:
+async def test_get_unresolved_dispatched_commands_evidence_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The sweep queue applies the any-resolving-evidence exemption.
 
     Given: dispatched commands with no evidence, unknown-only evidence,
@@ -12565,11 +12585,21 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path)
     Then: only the evidence-less and unknown-only dispatched rows of the
         requested wallet older than the cutoff return, in created order.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_unresolved.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
     old = datetime.now(UTC) - timedelta(seconds=600)
     await r.insert_trade_command(_phase_e_command("cmd-bare", "cid-bare", created_at=old))
+    foreign = _phase_e_event("cid-bare", "order_accepted", 4)
+    foreign["wallet_public_id"] = "wallet-2"
+    await r.insert_venue_event(foreign)
+    stale = _phase_e_event("cid-bare", "fill_observed", 5)
+    stale["received_at"] = old - timedelta(seconds=1)
+    await r.insert_venue_event(stale)
+    superseded = _phase_e_event("cid-bare", "order_accepted", 6)
+    superseded["command_public_id"] = "different-command"
+    await r.insert_venue_event(superseded)
     await r.insert_trade_command(
         _phase_e_command("cmd-unknown", "cid-unknown", created_at=old + timedelta(seconds=1))
     )
@@ -12639,7 +12669,9 @@ async def test_advance_trade_command_lifecycle_clears_terminal_at(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_get_rejected_commands_with_later_live_evidence(tmp_path: Path) -> None:
+async def test_get_rejected_commands_with_later_live_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Resurrection candidates require live evidence AFTER the rejection.
 
     Given: three rejected commands — one with accepted evidence after its
@@ -12649,6 +12681,7 @@ async def test_get_rejected_commands_with_later_live_evidence(tmp_path: Path) ->
     When: get_rejected_commands_with_later_live_evidence runs,
     Then: only the postdated-evidence and no-rejection-event rows return.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_resurrect.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()

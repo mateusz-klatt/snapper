@@ -8,8 +8,10 @@ signals, calculating fees, and publishing orders to ZMQ.
 import datetime as dt
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
@@ -21,6 +23,7 @@ from uuid import uuid7
 
 import zmq
 from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.oneshot_roundtrip import workflow
@@ -31,15 +34,13 @@ from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
-from snapper.application.portfolio.fill_booking import booked_signed_quantity
-from snapper.application.portfolio.fill_booking import cash_fee
 from snapper.application.portfolio.fill_booking import linear_contract_size
-from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
-from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
+from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.models import PortfolioTracker
@@ -54,6 +55,8 @@ from snapper.application.trade.live_cap_exemption import read_reduction_cap_exem
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.order_resolution import GuardScope
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import get_bootstrap_settings
@@ -77,6 +80,9 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import OrderTypeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_admission import guard_row_for_command
+from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.interface.websocket.schemas import ExecutionMode
@@ -295,6 +301,22 @@ class InstrumentSpecMissingError(RuntimeError):
     """
 
 
+class _CommandInsertOptions(TypedDict, total=False):
+    """Optional keyword arguments of ``insert_trade_command`` used by strategy emits."""
+
+    wallet_admission: Callable[[AsyncSession], Awaitable[None]]
+
+
+def _command_insert_options(
+    admission: Callable[[AsyncSession], Awaitable[None]] | None,
+) -> _CommandInsertOptions:
+    """Pass only the optional insert arguments that apply to this command."""
+    options: _CommandInsertOptions = {}
+    if admission is not None:
+        options["wallet_admission"] = admission
+    return options
+
+
 class TradingEngineService:
     """Trading engine for executing trades on a single instrument.
 
@@ -409,6 +431,7 @@ class TradingEngineService:
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
         self._in_flight_since: float | None = None
         self._pending_unknown = False
+        self._order_resolution: OrderResolutionGuard | None = None
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
         self._repository = repository
         self._outbox = outbox
@@ -633,16 +656,18 @@ class TradingEngineService:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
         self._sync_portfolio_multiplier(contract_size)
-        base_asset = native_base_asset(self.instrument)
-        quantity_unit = resolve_position_quantity_unit(self.exchange)
-        raw_delta = booked_signed_quantity(
-            fill.side,
-            fill.last_size,
-            fill.fee,
-            fill.fee_asset,
-            base_asset,
-            quantity_unit,
+        booking = resolve_fill_booking(
+            FillBookingInput(
+                instrument=self.instrument,
+                exchange=self.exchange,
+                side=fill.side,
+                fill_size=fill.last_size,
+                fill_price=fill.last_price,
+                fee=fill.fee,
+                fee_asset=fill.fee_asset,
+            )
         )
+        raw_delta = booking.signed_quantity
         self._close_superseded_spot_dust(spot_financing)
         validate_spot_pool_financing(
             self.exchange,
@@ -676,8 +701,7 @@ class TradingEngineService:
             fill.last_size,
             fill.last_price,
             fill.fee,
-            position_delta=portfolio_delta,
-            cash_fee=cash_fee(fill.last_size, fill.fee, fill.fee_asset, base_asset, quantity_unit),
+            booking=replace(booking, signed_quantity=portfolio_delta),
         )
         old_qty = self.position_qty
         self.position_qty += position_delta
@@ -892,18 +916,53 @@ class TradingEngineService:
     async def _insert_owned_wallet_command(
         self, repository: SQLAlchemyRepository, row: TradeCommandInsertRow
     ) -> str:
-        """Insert a strategy command with its coordinator ownership and wallet admission."""
+        """Insert a strategy command with its ownership and wallet admission.
+
+        The repository's central admission commits a live order's guard row in
+        the command's transaction, or refuses the order; the guard is mirrored
+        once the insert returns, so no live command exists unguarded.
+        """
         admission = wallet_command_admission(repository, row)
-        if admission is None:
-            _, public_id = await repository.insert_trade_command(row, ownership=self._ownership)
-            return public_id
         try:
             _, public_id = await repository.insert_trade_command(
-                row, ownership=self._ownership, wallet_admission=admission
+                row, ownership=self._ownership, **_command_insert_options(admission)
             )
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
+        except OrderResolutionRefusalError as exc:
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
+        guard = self.order_resolution
+        if guard is not None and is_live_create(row):
+            guard.track(guard_row_for_command(row))
         return public_id
+
+    @property
+    def resolution_scope(self) -> GuardScope:
+        """Return the wallet, exchange and instrument this engine's guards cover.
+
+        Returns:
+            The (wallet, exchange, instrument) scope of the engine's guards.
+        """
+        return (self.wallet_public_id or "", str(self.exchange), self.instrument)
+
+    @property
+    def order_resolution(self) -> OrderResolutionGuard | None:
+        """Return the coordinator's resolution guard for a live engine, else None.
+
+        Returns:
+            The guard, or None for paper engines and engines built without one.
+        """
+        guard = getattr(self, "_order_resolution", None)
+        return guard if self.mode == ExecutionModeEnum.LIVE else None
+
+    @order_resolution.setter
+    def order_resolution(self, guard: OrderResolutionGuard | None) -> None:
+        """Attach the coordinator's resolution guard.
+
+        Args:
+            guard: The coordinator's guard, or None to detach it.
+        """
+        self._order_resolution = guard
 
     def _is_futures_contract_mode(self, spec: InstrumentSpec) -> bool:
         """Return whether the engine uses linear Kraken Futures contract sizing."""
@@ -1336,9 +1395,31 @@ class TradingEngineService:
             return None
         if result.command_public_id is None:
             return None
+        self._track_oneshot_guard(result.client_order_id, side, quantity)
         if self._outbox is not None:
             self._outbox.notify()
         return _OrderDispatch(result.client_order_id, result.command_public_id)
+
+    def _track_oneshot_guard(self, client_order_id: str, side: TradeSide, quantity: float) -> None:
+        """Mirror the guard that the one-shot journal committed with its command.
+
+        The guard row is written in the journal's transaction, so a one-shot
+        command never exists, and the outbox is never notified, without it.
+        """
+        guard = self.order_resolution
+        if guard is None:
+            return
+        guard.track(
+            {
+                "wallet_public_id": self.wallet_public_id,
+                "exchange": str(self.exchange),
+                "client_order_id": client_order_id,
+                "instrument": self.instrument,
+                "side": str(side),
+                "quantity": quantity,
+                "opened_at": dt.datetime.now(dt.UTC),
+            }
+        )
 
     async def _quote_oneshot_notional(
         self,

@@ -47,10 +47,10 @@ from snapper.data.models import LiveLossOutage
 from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Setting
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import upsert_scd2
-from snapper.data.repository import where_current_revision
 from snapper.data.repository import where_open_setting
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 from snapper.messaging.infrastructure.publisher import SequenceTracker

@@ -464,6 +464,7 @@ snapper list-users          # List users
 snapper reset-password      # Reset password
 snapper caps-set --user USER --operator NAME --max-open-orders N
 snapper live-wallet-release --wallet WALLET --client-order-id ID --operator USER --reason TEXT
+snapper order-resolution-reset --wallet WALLET --exchange EXCHANGE --instrument INSTRUMENT --operator USER --reason TEXT
 ```
 
 ### Credentials

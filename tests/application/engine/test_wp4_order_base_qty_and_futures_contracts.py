@@ -17,6 +17,7 @@ from loguru import logger
 from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import InstrumentSpec
@@ -24,6 +25,7 @@ from snapper.application.engine.service import InstrumentSpecMissingError
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -42,8 +44,10 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Operator
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import Signal
@@ -51,6 +55,8 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
 from snapper.data.models import WalletOperatorScopeGrant
+from snapper.data.order_resolution_store import list_open_guards
+from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.interface.websocket.schemas import TradeSide
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -65,6 +71,8 @@ from snapper.strategies.process_wrapper import create_strategy_process
 from snapper.strategies.rsi import RSIReversion
 from tests.helpers.live_admission import admitting_caps_enforcer
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
+from tests.helpers.order_resolution import checkpoint_row
+from tests.helpers.order_resolution import seed_filled_order
 
 _SPOT_INSTRUMENT = "BTC-EUR"
 _FUTURES_INSTRUMENT = "BTC-USD-PERP"
@@ -789,6 +797,40 @@ async def test_missing_order_base_qty_refuses_open_increase_and_flip_end_to_end(
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0
 
 
+async def _settle_position(
+    repo: SQLAlchemyRepository, engine: TradingEngineService, position: float, sequence: int
+) -> None:
+    """Book a simulated fill: close the open orders, then store the fill and the new position.
+
+    The fill carries the engine's leverage, so it proves a long as cash and a
+    short as margin.
+    """
+    now = datetime.now(UTC)
+    async with repo.session() as session:
+        await release_by_owner(
+            session, await list_open_guards(session), ("test", "simulated fill"), now
+        )
+        session.add_all(
+            LiveWalletReservationFact(
+                wallet_id=_WALLET, client_id=client_id, fact="closed", recorded_at=now
+            )
+            for client_id in await LiveWalletStore(session, _WALLET).reservations()
+        )
+        await session.execute(update(TradeCommand).values(status="filled"))
+        await seed_filled_order(
+            session,
+            (_WALLET, _SPOT_INSTRUMENT_ID, _SPOT_INSTRUMENT),
+            position - engine.position_qty,
+            engine.cfg.leverage,
+        )
+        await session.commit()
+    row = checkpoint_row(sequence, position)
+    row["shard_key"] = engine._shard_key
+    row["wallet_public_id"] = engine.wallet_public_id
+    await repo.upsert_checkpoint(row)
+    engine.position_qty = position
+
+
 @pytest.mark.parametrize("order_qty", [None, 0.002])
 async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     wp4_db: _LiveFixture,
@@ -800,6 +842,11 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     When: An open long (+0.008) and an open short (-0.008) receive partial-reduce and full-close signals.
     Then: Each exit is admitted, sized strictly from the current position (never exceeding it),
         and refuses if the exit itself exceeds max_order_base_qty.
+
+    Each simulated position is also booked durably, with the previous exit
+    closed, because the central live admission reads the checkpoint and the
+    fills. The short is a margin position, so its exits carry leverage; a cash
+    buy can't close it.
     """
     await wp4_db.writer.create_process_config(
         name="wp4_exit_without_order_qty",
@@ -848,7 +895,7 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
         price=flat.price,
         side=flat.side,
     )
-    engine.position_qty = 0.008
+    await _settle_position(wp4_db.repo, engine, 0.008, 1)
     await _route_stored_signal(
         wp4_db,
         trader,
@@ -861,12 +908,14 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     )
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
-    engine.position_qty = 0.003
+    await _settle_position(wp4_db.repo, engine, 0.003, 2)
     await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
-    engine.position_qty = -0.008
+    await _settle_position(wp4_db.repo, engine, 0.0, 3)
+    engine.cfg.leverage = 2
+    await _settle_position(wp4_db.repo, engine, -0.008, 4)
     await _route_stored_signal(
         wp4_db,
         trader,
@@ -879,12 +928,14 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
     )
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
-    engine.position_qty = -0.003
+    await _settle_position(wp4_db.repo, engine, -0.003, 5)
     await trader._on_signal(flat_envelope)
     assert engine.pending_client_order_id is not None
     engine.clear_pending_intent(engine.pending_client_order_id)
 
-    engine.position_qty = 0.015
+    await _settle_position(wp4_db.repo, engine, 0.0, 6)
+    engine.cfg.leverage = None
+    await _settle_position(wp4_db.repo, engine, 0.015, 7)
     await trader._on_signal(
         _live_signal(exchange=ExchangeEnum.KRAKEN, instrument=_SPOT_INSTRUMENT, strength=0.0)
     )
@@ -892,11 +943,11 @@ async def test_admit_partial_reduce_and_full_close_for_long_and_short(
 
     async with wp4_db.repo.session() as session:
         cmds = list((await session.scalars(select(TradeCommand).order_by(TradeCommand.id))).all())
-        assert [(cmd.side, cmd.quantity) for cmd in cmds] == [
-            ("sell", pytest.approx(0.005)),
-            ("sell", pytest.approx(0.003)),
-            ("buy", pytest.approx(0.005)),
-            ("buy", pytest.approx(0.003)),
+        assert [(cmd.side, cmd.quantity, cmd.leverage, cmd.reduce_only) for cmd in cmds] == [
+            ("sell", pytest.approx(0.005), None, False),
+            ("sell", pytest.approx(0.003), None, False),
+            ("buy", pytest.approx(0.005), 2, True),
+            ("buy", pytest.approx(0.003), 2, True),
         ]
 
 
@@ -1668,7 +1719,7 @@ async def test_futures_shadow_fill_and_replay_use_historical_contract_terms(
         wallet_public_id=engine.wallet_public_id,
         operator_public_id=None,
     )
-    assert checkpoint["projection_calc_version"] == 3
+    assert checkpoint["projection_calc_version"] == FUTURES_PROJECTION_CALC_VERSION
 
 
 async def test_futures_fill_refuses_when_contract_terms_are_missing(wp4_db: _LiveFixture) -> None:
@@ -1806,7 +1857,7 @@ def test_futures_contract_multiplier_monetary_accounting_flip_and_drawdown(
         )
     )
     assert engine.position_qty == pytest.approx(5.0)
-    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(20.0)
+    assert engine.portfolio.positions[_FUTURES_INSTRUMENT].realized_pnl == pytest.approx(17.0)
     assert engine.portfolio.cash == pytest.approx(773.0)
     assert engine._mark_to_market(48_800.0) == pytest.approx(1_017.0)
     engine.peak_equity = 1_019.0

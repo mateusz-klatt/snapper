@@ -48,6 +48,8 @@ from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.paired_leg_history import paired_leg_open_since
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
@@ -2376,6 +2378,83 @@ async def test_sweep_compensating_flattens_short_leg_with_buy(
     assert flattens[0].side == "buy"
 
 
+async def test_resolution_refusal_preserves_guard_and_continues_scan(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Escalate a refused flatten while still cancelling a live sibling.
+
+    Given: a filled futures leg with an unresolved order and a live second leg.
+    When: the scanner tries to flatten the first leg.
+    Then: its guard stays open, the sibling gets a cancel and the pair stays halted.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo)
+    store = OrderResolutionStore(_repo)
+    await store.open_guard(
+        {
+            "wallet_public_id": _WALLET,
+            "exchange": "kraken_futures",
+            "client_order_id": "cmd-0",
+            "instrument": "BTC-USD",
+            "side": "buy",
+            "quantity": 1.0,
+            "opened_at": _T0,
+        }
+    )
+    await _insert_leg(
+        _repo,
+        public_id="leg-1",
+        group_public_id="grp-1",
+        leg_index=1,
+        instrument="ETH-USD",
+        shard_key=_ETH_SHARD,
+        command_public_id="cmd-1",
+    )
+    await _insert_command(
+        _repo, public_id="cmd-1", correlation_id="grp-1", shard_key=_ETH_SHARD, status="dispatched"
+    )
+    trade_service = TradeService()
+    await _scanner(_repo, trade_service=trade_service)._scan_cycle(_T0)
+
+    group = await _repo.get_paired_execution_group("grp-1", _FUTURE)
+    assert group is not None
+    assert group["status"] == PairedExecutionGroupStatusEnum.MANUAL_INTERVENTION.value
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert legs[0]["status"] == PairedExecutionLegStatusEnum.MANUAL_INTERVENTION.value
+    assert legs[0]["compensation_seq"] == 0
+    assert await _flatten_commands(_repo, "grp-1") == []
+    assert [guard.key.client_order_id for guard in await store.list_open()] == ["cmd-0"]
+    cancels = await _cancel_commands(_repo, "grp-1")
+    assert [cancel.supersedes_command_id for cancel in cancels] == ["cmd-1"]
+    assert await _repo.get_active_paired_execution_halt(_WALLET, "pairs-alpha", _GROUP_KEY)
+    assert trade_service.is_halted(_BTC_SHARD)
+    assert trade_service.is_halted(_ETH_SHARD)
+
+
+async def test_flatten_claim_failure_propagates(
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an unexpected claim failure visible to the scanner's retry loop.
+
+    Given: a broken pair with exposure eligible for a flatten.
+    When: the repository fails during the claim.
+    Then: the error propagates and the leg remains eligible for retry.
+    """
+    _simulate_fenced_futures(monkeypatch)
+    _stub_instrument_lookups(monkeypatch, _repo)
+    await _seed_flatten_leg(_repo)
+    monkeypatch.setattr(
+        _repo,
+        "claim_leg_and_insert_flatten_command",
+        AsyncMock(side_effect=RuntimeError("claim failed")),
+    )
+    with pytest.raises(RuntimeError, match="claim failed"):
+        await _scanner(_repo)._scan_cycle(_T0)
+    legs = await _repo.get_current_paired_execution_legs("grp-1")
+    assert legs[0]["status"] == PairedExecutionLegStatusEnum.FILLED.value
+
+
 async def _latch(repo: SQLAlchemyRepository) -> None:
     """Commit a stop the way an automatic trigger does."""
     async with repo.session() as session:
@@ -2615,12 +2694,13 @@ async def test_handover_survives_a_lost_notice(
 
 async def _refuse_at_the_send(repo: SQLAlchemyRepository, order: TradeCommand) -> None:
     """Record that the executor refused a stored flatten before any venue send."""
+    at = order.created_at
     await repo.insert_venue_event(
         cast(
             Any,
             {
                 "event_type": "order_interlock_blocked",
-                "shard_key": _BTC_SHARD,
+                "shard_key": order.shard_key,
                 "wallet_public_id": _WALLET,
                 "exchange": order.exchange,
                 "instrument": order.instrument,
@@ -2628,13 +2708,22 @@ async def _refuse_at_the_send(repo: SQLAlchemyRepository, order: TradeCommand) -
                 "client_order_id": order.client_order_id,
                 "side": order.side,
                 "status": "failed",
-                "received_at": _T0,
+                "received_at": at,
                 "session_id": _SESSION,
                 "sequence_id": 1,
-                "timestamp": _T0,
+                "timestamp": at,
             },
         )
     )
+    store = OrderResolutionStore(repo)
+    refused = await store.refuse_before_send(
+        GuardKey(_WALLET, order.exchange, order.client_order_id),
+        "order_interlock_blocked",
+        at,
+    )
+    assert refused is not None
+    proof = await store.prove_and_release(refused, at)
+    assert proof.outcome == "released"
 
 
 async def test_rounds_refused_at_the_send_share_one_wait(

@@ -3129,6 +3129,30 @@ class CheckpointUpsertRow(TypedDict):
     operator_public_id: NotRequired[str | None]
 
 
+class OrderResolutionGuardInsertRow(TypedDict):
+    """Guard row staged in the transaction that inserts a live order's command."""
+
+    wallet_public_id: str
+    exchange: str
+    client_order_id: str
+    instrument: str
+    side: str
+    quantity: float
+    opened_at: datetime
+
+
+class BookedFillInsertRow(TypedDict):
+    """Consumer dedupe row written in the transaction that books the fill."""
+
+    wallet_public_id: str
+    exchange: str
+    client_order_id: str
+    exec_key: str
+    quantity: float
+    shard_key: str
+    booked_at: datetime
+
+
 class ContinuousCandleRow(TypedDict):
     """Row dict for continuous contract candle series.
 

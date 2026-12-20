@@ -32,6 +32,7 @@ from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_store import list_open_guards
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_scd2_write
@@ -48,6 +49,7 @@ from tests.application.oneshot_roundtrip.support import close_order
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import later
+from tests.application.oneshot_roundtrip.support import observe_wallet_inventory
 from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
@@ -450,6 +452,46 @@ async def test_partial_fill_waits_and_terminal_partial_incidents(
     assert finished.phase == "done" and finished.outcome == "incident"
 
 
+async def test_sell_needs_wallet_inventory_while_buy_is_unresolved(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A one-shot checkpoint cannot supply the wallet proof for an exit.
+
+    Given: the journal and checkpoint both confirm the BUY.
+    When: a fresh private observation shows no BTC before SELL admission.
+    Then: the SELL goes back to the next poll and only the BUY guard and reservation remain.
+    """
+    client, instrument_id = await _admitted_buy(repo)
+    row = await journal(repo)
+    assert row is not None and row.buy_command_public_id is not None
+    event_id = await fill_command(
+        repo, row.buy_command_public_id, client, instrument_id, Fill("buy")
+    )
+    await set_position(repo, float(QUANTITY), event_id)
+    await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=5))))
+    now = NOW + timedelta(seconds=6)
+    sell = await advance_oneshot(repo, request(Poll(now=now)))
+    assert sell.envelope is not None
+    await observe_wallet_inventory(repo, Decimal(0))
+    admitted = await admit_oneshot(
+        repo,
+        admission(
+            sell.envelope.public_id,
+            Admit(now=now, strength=0.0, command_side="sell", position=float(QUANTITY)),
+        ),
+    )
+    assert admitted.handled and admitted.command_public_id is None
+    refused = await journal(repo)
+    assert refused is not None
+    assert (refused.phase, refused.outcome, refused.incident_reason) == ("buy_filled", None, None)
+    assert refused.sell_signal_public_id is None
+    assert refused.sell_command_public_id is None
+    async with repo.session() as session:
+        assert [guard.key.client_order_id for guard in await list_open_guards(session)] == [client]
+        assert list(await session.scalars(select(LiveWalletReservation.client_id))) == [client]
+        assert await session.scalar(select(TradeCommand).where(TradeCommand.side == "sell")) is None
+
+
 async def test_round_trip_succeeds_when_the_sell_goes_flat(repo: SQLAlchemyRepository) -> None:
     """One buy and one sell leave a flat success row.
 
@@ -481,6 +523,10 @@ async def test_round_trip_succeeds_when_the_sell_goes_flat(repo: SQLAlchemyRepos
         ),
     )
     assert admitted.client_order_id is not None and admitted.command_public_id is not None
+    async with repo.session() as session:
+        expected = {client, admitted.client_order_id}
+        assert {guard.key.client_order_id for guard in await list_open_guards(session)} == expected
+        assert set(await session.scalars(select(LiveWalletReservation.client_id))) == expected
     sell_fill = Fill("sell")
     sell_fill.scope_sequence = 2
     sell_event = await fill_command(

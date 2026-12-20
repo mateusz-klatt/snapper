@@ -47,15 +47,18 @@ from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import pending_quantities
 from snapper.core.live_wallet_risk import uncovered_quantity
-from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.data.live_halt_store import ORDER_COMMAND_TYPES
 from snapper.data.live_halt_store import wallet_reservation_claims
+from snapper.data.live_wallet_inventory import command_wallet_terms
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_dispatch import require_wallet_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.plan_settlement_reads import lock_active_execution_plans
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.protective_plan_recovery import _is_current_child
@@ -134,14 +137,16 @@ async def insert_wallet_admitted_command(
         Physical and public command identities for the committed order.
     """
     admission = wallet_command_admission(repository, row)
-    if admission is None:
-        return await repository.insert_trade_command(row, ownership=None)
     try:
+        if admission is None:
+            return await repository.insert_trade_command(row, ownership=None)
         return await repository.insert_trade_command(
             row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
         raise CapsViolationError(exc.refusal_reason) from exc
+    except OrderResolutionRefusalError as exc:
+        raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
 
 
 def wallet_command_admission(
@@ -162,15 +167,7 @@ def wallet_command_admission(
     async def admit(session: AsyncSession) -> None:
         """Reserve the exact durable terms under the caller's wallet fence."""
         try:
-            terms = WalletOrderTerms(
-                row["instrument"],
-                row["side"],
-                row["order_type"],
-                wallet_decimal(float(row["quantity"])),
-                wallet_limit_price(row["order_type"], row.get("price")),
-                row.get("leverage"),
-                bool(row.get("reduce_only")),
-            )
+            terms = command_wallet_terms(row)
             async with asyncio.timeout(5):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
@@ -184,21 +181,6 @@ def wallet_command_admission(
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
     return admit
-
-
-def wallet_limit_price(order_type: str, price: float | Decimal | None) -> Decimal | None:
-    """Keep the price of a limit order only, as the exact value the executor sends.
-
-    Args:
-        order_type: Wire order type.
-        price: Price of the command or request, when it has one.
-
-    Returns:
-        The limit price, or None for every other order type.
-    """
-    if order_type != "limit":
-        return None
-    return wallet_decimal(None if price is None else float(price))
 
 
 async def reserve_wallet_order(
@@ -305,6 +287,10 @@ async def claim_wallet_send(
     )
     _require_covered_exit(terms, snapshot.evidence, claims, latched=stopped)
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
+    key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)
+    await require_wallet_dispatch_guard(
+        store.session, repository.dialect_name, key, terms, covered_exit=_closes_only(terms)
+    )
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
     store.record_fact(
         client_id,

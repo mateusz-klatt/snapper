@@ -9,8 +9,8 @@ from sqlalchemy import select
 from snapper.core.types import MarketDataExchange
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolAlias
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
-from snapper.data.repository import where_current_revision
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 
