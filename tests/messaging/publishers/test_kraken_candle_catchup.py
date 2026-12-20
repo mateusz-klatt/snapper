@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Container
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC
@@ -11,7 +12,6 @@ from datetime import timedelta
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from typing import Any
 from typing import Literal
 from typing import cast
 from unittest.mock import AsyncMock
@@ -56,6 +56,8 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_DEBOUNCE_S
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
 from snapper.messaging.publishers.base import MarketDataPublisherService
+from snapper.messaging.publishers.base import _CandleRepairEntry
+from snapper.messaging.publishers.base import _CandleRepairGroup
 from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.base import _LateCandleDropKey
 from snapper.messaging.publishers.base import _PendingCandleRepair
@@ -6851,9 +6853,15 @@ def test_voided_key_crossing_expiry_between_rebuild_and_pop_demotes_cleanly() ->
     with freeze_time(before_expiry) as clock:
         real_partition = publisher._partition_candle_repair_groups
 
-        def partition_then_advance(*args: Any, **kwargs: Any) -> Any:
+        def partition_then_advance(
+            groups: list[_CandleRepairGroup], strategy_symbols: Container[str]
+        ) -> tuple[
+            list[tuple[datetime, _CandleRepairEntry]],
+            list[tuple[datetime, _CandleRepairEntry]],
+            list[_CandleRepairGroup],
+        ]:
             """Advance the UTC clock past expiry immediately after classification."""
-            result = real_partition(*args, **kwargs)
+            result = real_partition(groups, strategy_symbols)
             clock.move_to(after_expiry)
             return result
 
