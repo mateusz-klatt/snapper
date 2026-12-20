@@ -1,7 +1,7 @@
 """Refresh GitHub Actions versions across all workflow files in the workspace.
 
 Walks ``<root>/.github/workflows/*.yml`` for the parent repo plus the
-``frontend``, ``ios``, ``integrations/snapper-mcp``, and
+``android``, ``frontend``, ``ios``, ``integrations/snapper-mcp``, and
 ``integrations/snapper-delegate`` submodules, and bumps each
 ``uses: <owner>/<repo>@<ref>`` reference to the newest release that is at
 least ``MIN_RELEASE_AGE_DAYS`` old (see ``scripts.release_age``), the same
@@ -54,6 +54,7 @@ from snapper.infrastructure.security.path_validation import resolve_path_within_
 WORKFLOW_DIR: Final = ".github/workflows"
 SUBPROJECT_DIRS: Final[tuple[str, ...]] = (
     ".",
+    "android",
     "frontend",
     "ios",
     "integrations/snapper-mcp",

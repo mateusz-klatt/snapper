@@ -110,7 +110,8 @@ async def _release(repository: SQLAlchemyRepository, request: _Request) -> JsonO
                 account_lost=request.account_lost,
                 dry_run=request.dry_run,
             )
-            audit = evidence | {
+            audit: JsonObject = {
+                **evidence,
                 "operator_public_id": operator.public_id,
                 "operator": operator.username,
                 "wallet_public_id": request.wallet_id,

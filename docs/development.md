@@ -64,6 +64,8 @@ make update
 and pre-commit hooks. The Python refresh also reinstalls the current project
 so its installed dependency metadata matches the updated manifest and lock file.
 `make update` additionally refreshes Docker build-tool pins.
+`make actions-refresh` checks the parent repository and the Android, frontend,
+iOS, MCP and delegate submodules with a local workflows directory.
 
 Every refresh step adopts only releases at least two days old. Dependabot uses
 the same window (`cooldown.default-days: 2`), and so does the frontend's pnpm
