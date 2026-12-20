@@ -458,6 +458,23 @@ class _RunFinalization:
 
 
 @dataclass(slots=True)
+class _TaskChain:
+    """Track one launch through task handoffs, independent of the process name."""
+
+    task: asyncio.Task[object]
+    finished: asyncio.Event
+    cancelling: bool = False
+
+    async def cancel_and_join(self) -> None:
+        """Bound the whole chain's shutdown, including results awaiting their callback."""
+        self.cancelling = True
+        self.task.cancel()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_REAP_PREDECESSOR_TIMEOUT_S):
+                await self.finished.wait()
+
+
+@dataclass(slots=True)
 class _StartAttemptState:
     """Mutable progress flags for one ``start_process`` invocation."""
 
@@ -1232,7 +1249,8 @@ class ProcessLauncherService:
         the SUCCESSOR's config. A cancellation-timeout refusal restores
         the popped task slot, so the wedge stays stoppable.
 
-        A live predecessor task is cancelled and awaited for
+        A live predecessor receives at most one cancellation request so
+        its asynchronous cleanup can finish. It is awaited for
         ``_REAP_PREDECESSOR_TIMEOUT_S``; one that survives (a
         cancellation-absorbing wedge) makes the start FAIL with the
         handles retained, so the wedged instance stays stoppable and the
@@ -1268,7 +1286,8 @@ class ProcessLauncherService:
         if task is not None:
             del self.process_tasks[name]
         if task is not None and live_task:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
             try:
                 done, _pending = await asyncio.wait({task}, timeout=_REAP_PREDECESSOR_TIMEOUT_S)
             except BaseException:
@@ -1386,7 +1405,7 @@ class ProcessLauncherService:
         task = asyncio.create_task(method())
         self.process_tasks[config.name] = task
         launch_generation = self._launch_generation.get(config.name)
-        self._register_task_completion(
+        chain = self._register_task_completion(
             config.name,
             task,
             self._active_run_for_current_generation(config.name),
@@ -1396,12 +1415,11 @@ class ProcessLauncherService:
         try:
             await asyncio.sleep(0.1)
         except asyncio.CancelledError:
-            task.cancel()
-            await asyncio.wait({task}, timeout=_REAP_PREDECESSOR_TIMEOUT_S)
+            await chain.cancel_and_join()
             if (
-                task.done()
+                chain.finished.is_set()
                 and self._launch_generation.get(config.name) == launch_generation
-                and self.process_tasks.get(config.name) is task
+                and self.process_tasks.get(config.name) is chain.task
             ):
                 self._cleanup_failed_start(config.name)
             raise
@@ -1639,9 +1657,9 @@ class ProcessLauncherService:
         target_id = (
             public_id if public_id is not None else (active_run_id if owns_active_slot else None)
         )
+        if owns_active_slot and name in self.process_tasks:
+            return
         if owns_active_slot:
-            if name in self.process_tasks:
-                return
             self._cleanup_failed_start(name)
         if target_id is not None and self._is_finalization_in_progress(target_id):
             if owns_active_slot:
@@ -1676,6 +1694,10 @@ class ProcessLauncherService:
                 name,
                 target_id,
                 self._run_finalization_timeout_s,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not finalize interrupted start for '{}' ({}): {}", name, target_id, exc
             )
 
     async def _finalize_one_shot(self, config: ProcessConfigModel) -> None:
@@ -2772,7 +2794,7 @@ class ProcessLauncherService:
         mid-backoff restart never resurrects a process after
         :meth:`stop_all_processes` has marked it STOPPED.
         """
-        for restart_task in self._restart_tasks.values():
+        for restart_task in tuple(self._restart_tasks.values()):
             if not restart_task.done():
                 restart_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -2881,7 +2903,6 @@ class ProcessLauncherService:
         result: Any,
         completed_task: asyncio.Task[object] | None = None,
         run_public_id: str | None = None,
-        launch_generation: int | None = None,
     ) -> bool:
         """Chain a task or coroutine result into a new tracked task.
 
@@ -2906,12 +2927,9 @@ class ProcessLauncherService:
                 slot-identity check (direct callers own the slot).
             run_public_id: The originating run's public id, propagated
                 to the chained task's completion registration.
-            launch_generation: The originating lineage's launch attempt
-                counter value, propagated unchanged (chaining continues
-                the same launch).
 
         Returns:
-            True if the result was chained, False otherwise.
+            True when the caller must attach its callback to the new task.
         """
         current_run = self.active_runs.get(name)
         stale = (current_run is not None and current_run != run_public_id) or (
@@ -2924,7 +2942,6 @@ class ProcessLauncherService:
                 result_task.cancel()
                 return False
             self.process_tasks[name] = result_task
-            self._register_task_completion(name, result_task, run_public_id, launch_generation)
             return True
         if inspect.iscoroutine(result):
             if stale:
@@ -2935,7 +2952,6 @@ class ProcessLauncherService:
                 return False
             chained_task = asyncio.create_task(result)
             self.process_tasks[name] = chained_task
-            self._register_task_completion(name, chained_task, run_public_id, launch_generation)
             return True
         return False
 
@@ -2945,7 +2961,7 @@ class ProcessLauncherService:
         task: asyncio.Task[object],
         run_public_id: str | None = None,
         launch_generation: int | None = None,
-    ) -> None:
+    ) -> _TaskChain:
         """Register a done-callback that handles task completion or chains results.
 
         Args:
@@ -2961,7 +2977,11 @@ class ProcessLauncherService:
                 so a reaped lineage's late completion cannot tombstone a
                 successor config even when the successor's own start
                 failed before installing any live tracking.
+
+        Returns:
+            One handle shared by all continuations of this exact launch.
         """
+        chain = _TaskChain(task, asyncio.Event())
 
         def _callback(completed_task: asyncio.Task[Any]) -> None:
             """Schedule async completion handling from the task callback."""
@@ -2975,18 +2995,19 @@ class ProcessLauncherService:
 
             async def _handle_completion() -> None:
                 """Process completion and chain coroutine/task results."""
-                if not completed_task.cancelled():
-                    try:
-                        result = completed_task.result()
-                    except Exception:
-                        await self._handle_task_completion(
-                            name, completed_task, run_public_id, launch_generation
-                        )
-                        return
-                    if self._try_chain_result(
-                        name, result, completed_task, run_public_id, launch_generation
-                    ):
-                        return
+                if (
+                    not completed_task.cancelled()
+                    and completed_task.exception() is None
+                    and self._try_chain_result(
+                        name, completed_task.result(), completed_task, run_public_id
+                    )
+                ):
+                    chain.task = self.process_tasks[name]
+                    chain.task.add_done_callback(_callback)
+                    if chain.cancelling:
+                        chain.task.cancel()
+                    return
+                chain.finished.set()
                 await self._handle_task_completion(
                     name, completed_task, run_public_id, launch_generation
                 )
@@ -2994,6 +3015,7 @@ class ProcessLauncherService:
             loop.create_task(_handle_completion())
 
         task.add_done_callback(_callback)
+        return chain
 
     def _sample_process_metrics(self) -> None:
         """Sample RSS + CPU% for every native subprocess child.
