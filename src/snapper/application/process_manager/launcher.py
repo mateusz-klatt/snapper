@@ -1371,6 +1371,11 @@ class ProcessLauncherService:
     async def _start_as_async_task(self, config: ProcessConfigModel, method: Any) -> None:
         """Start an async method as an asyncio task.
 
+        During grace the child is already live but the instance has not
+        been published. Cancel that exact child if the caller goes away.
+        Keep its handle throughout the bounded join so a timeout or a
+        second cancellation leaves a live child reachable by the reaper.
+
         Args:
             config: Process configuration.
             method: Async method to run.
@@ -1380,14 +1385,26 @@ class ProcessLauncherService:
         """
         task = asyncio.create_task(method())
         self.process_tasks[config.name] = task
+        launch_generation = self._launch_generation.get(config.name)
         self._register_task_completion(
             config.name,
             task,
             self._active_run_for_current_generation(config.name),
-            self._launch_generation.get(config.name),
+            launch_generation,
         )
         logger.info(f"Process '{config.name}' started as async task")
-        await asyncio.sleep(0.1)
+        try:
+            await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.wait({task}, timeout=_REAP_PREDECESSOR_TIMEOUT_S)
+            if (
+                task.done()
+                and self._launch_generation.get(config.name) == launch_generation
+                and self.process_tasks.get(config.name) is task
+            ):
+                self._cleanup_failed_start(config.name)
+            raise
         if not task.done():
             return
         if task.cancelled():
@@ -1607,7 +1624,11 @@ class ProcessLauncherService:
         *,
         error: str = "start cancelled before spawn",
     ) -> None:
-        """Finalize and clean an interrupted start without blocking on a stalled writer."""
+        """Finalize and clean an interrupted start without blocking on a stalled writer.
+
+        A task still registered after a cancelled grace period owns its
+        run until its completion callback or the predecessor reaper closes it.
+        """
         same_generation = self._launch_generation.get(name) == launch_generation
         active_run_id = self._active_run_for_current_generation(name)
         owns_active_slot = (
@@ -1619,6 +1640,8 @@ class ProcessLauncherService:
             public_id if public_id is not None else (active_run_id if owns_active_slot else None)
         )
         if owns_active_slot:
+            if name in self.process_tasks:
+                return
             self._cleanup_failed_start(name)
         if target_id is not None and self._is_finalization_in_progress(target_id):
             if owns_active_slot:
