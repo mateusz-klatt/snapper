@@ -2093,7 +2093,9 @@ BacktestComparison) all with TemporalMixin.
 
 - JWT tokens via HTTP-only cookies (access: 15min, refresh: 7 days)
 - CSRF tokens for mutating requests
-- WebSocket tokens (one-time)
+- WebSocket tokens (single-use per API worker; spent tickets are kept in each
+  worker's in-memory store, so a multi-worker deployment enforces one-shot
+  consumption independently per worker)
 - Bcrypt password hashing
 
 ## Kraken FCM market data (TradFi)
