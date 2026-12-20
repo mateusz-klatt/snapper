@@ -8,6 +8,7 @@ from datetime import timedelta
 from decimal import Decimal
 from decimal import InvalidOperation
 
+from loguru import logger
 from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import select
@@ -190,8 +191,9 @@ async def operator_releases(
 
     An ordinary release is confirmed by two consecutive unspent snapshots of
     the account that sent the order, requested after the close and agreeing on
-    its position. Later observations cannot invalidate the pair. The explicit
-    account-lost override releases the claim without confirmation.
+    its position. Failed, spent or undecodable rows break the pair. Later
+    observations cannot invalidate a confirmed pair. The explicit account-lost
+    override releases the claim without confirmation.
 
     Args:
         session: Caller-owned session.
@@ -273,11 +275,19 @@ async def _confirmed_releases(
 
 def _unused_snapshot(row: LiveWalletObservation) -> WalletSnapshot | None:
     """Decode a complete snapshot that has not already closed a filled order."""
-    if row.spent or row.account_id is None or row.evidence is None:
+    if row.spent or not (row.account_id and row.account_id.strip()) or row.evidence is None:
         return None
-    return WalletSnapshot(
-        row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence)
-    )
+    try:
+        evidence = WalletEvidence.from_document(row.evidence)
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Ignoring undecodable wallet observation {} for {}: {}",
+            row.id,
+            row.wallet_id,
+            type(exc).__name__,
+        )
+        return None
+    return WalletSnapshot(row.observed_at, row.account_id, evidence)
 
 
 def _release_confirmed(
