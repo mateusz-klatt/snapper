@@ -264,26 +264,18 @@ class OrderResolutionGuard:
         return proof
 
     async def reopen_after_late_fill(self, key: GuardKey) -> bool:
-        """Reopen a released guard before a fill booked after its release is applied.
+        """Mirror the open generation before applying a fill booked after release.
 
         Args:
             key: Wallet, exchange and order of the fill.
 
         Returns:
-            True when the guard was reopened.
+            True when this call reopened the guard.
         """
-        reopened = await self._store.reopen_after_late_fill(key, self._clock())
-        if reopened is not None or self._lookup(key) is None:
+        current, reopened = await self._store.open_guard_after_late_fill(key, self._clock())
+        if (current is not None and current != key) or key not in self._orders:
             await self.refresh()
-        if reopened is None:
-            return False
-        logger.warning(
-            "Fill for {} arrived after its guard was released; the guard reopened as "
-            "generation {} and new exposure is refused until proof",
-            key.client_order_id,
-            reopened.generation,
-        )
-        return True
+        return reopened
 
     async def contradict_if_rejected(self, key: GuardKey) -> bool:
         """Keep or reopen an order's guard when an acceptance follows its rejection.
@@ -477,8 +469,23 @@ class OrderResolutionGuard:
                 incoming is not None and incoming.key.generation < key.generation
             ):
                 fresh[order.identity] = order
-        self._orders = {order.key: order for order in fresh.values()}
+        updated = {order.key: order for order in fresh.values()}
+        self._warn_reopened_guards(durable, updated.keys() - self._orders.keys())
+        self._orders = updated
         self._unbookable_scopes = {order.scope for order in fresh.values() if order.unbookable}
+
+    @staticmethod
+    def _warn_reopened_guards(durable: Iterable[OpenGuard], added: set[GuardKey]) -> None:
+        """Warn when the mirror first adopts a released guard reopened by a late fill."""
+        for guard in durable:
+            key = guard.key
+            if key in added and key.generation > 0 and guard.hold_kind is None:
+                logger.warning(
+                    "Fill for {} arrived after its guard was released. The guard reopened as "
+                    "generation {} and new exposure is refused until proof",
+                    key.client_order_id,
+                    key.generation,
+                )
 
     async def sweep(self) -> None:
         """Re-read the durable guards, offer each to proof, then alert on age."""

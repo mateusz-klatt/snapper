@@ -36,6 +36,7 @@ from snapper.application.portfolio.fill_booking import resolve_effective_signed_
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
+from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -308,6 +309,18 @@ class TradeService:
         """
         shard = self._get_or_create_shard(event["shard_key"])
         self._apply_event_to_shard(shard, event)
+
+    def has_seen_fill_alias(self, event: VenueEventRow) -> bool:
+        """Check the shard's fill aliases without creating or changing its state.
+
+        Args:
+            event: Fill observation whose aliases the projection would check.
+
+        Returns:
+            Whether the shard's dedupe history contains any alias of the fill.
+        """
+        shard = self._shards.get(event["shard_key"])
+        return shard is not None and not shard.seen_exec_ids.keys().isdisjoint(fill_aliases(event))
 
     def _apply_event_to_shard(self, shard: ShardState, event: VenueEventRow) -> None:
         """Dispatch one venue event onto a specific shard, enforcing id ordering.
@@ -607,37 +620,29 @@ class TradeService:
 
     @staticmethod
     def _is_duplicate_fill(shard: ShardState, event: VenueEventRow) -> bool:
-        """Return True if any fill identity key was already recorded on the shard."""
-        exec_id = event.get("exec_id")
-        trade_id = event.get("trade_id")
-        if exec_id and exec_id in shard.seen_exec_ids:
-            return True
-        if trade_id and trade_id in shard.seen_exec_ids:
-            return True
-        if not exec_id and not trade_id:
-            fallback = (
-                f"fallback-{event.get('client_order_id')}"
-                f"-{event.get('fill_size')}-{event.get('fill_price')}"
-            )
-            return fallback in shard.seen_exec_ids
-        return False
+        """Return True if any fill identity key was already recorded on the shard.
+
+        A fill is a duplicate if EITHER its ``exec_id`` OR its ``trade_id``
+        was already seen, not merely the preferred key. The execution plane
+        (full replay) carries only ``trade_id`` (its ``exec_id`` is ``None``)
+        while the venue-events plane (delta replay) carries both, so probing
+        only the preferred key let the SAME fill re-apply across planes once a
+        conservative recovery watermark replayed it again.
+
+        The id-less fallback key mirrors the live engine's apply_fill
+        fallback shape (client_order_id + fill size + fill price) instead
+        of the venue_events row PK: id-less fills (Walutomat cumulative
+        polls carry no venue exec id) must dedupe ACROSS planes, and a
+        recovery republish and the same row seen by checkpoint replay have
+        no common row id.
+        """
+        return not shard.seen_exec_ids.keys().isdisjoint(fill_aliases(event))
 
     @staticmethod
     def _record_seen_fill(shard: ShardState, event: VenueEventRow) -> None:
-        """Record a validated fill's identity keys on the shard bounded cache."""
-        exec_id = event.get("exec_id")
-        trade_id = event.get("trade_id")
-        if not exec_id and not trade_id:
-            fallback = (
-                f"fallback-{event.get('client_order_id')}"
-                f"-{event.get('fill_size')}-{event.get('fill_price')}"
-            )
-            shard.seen_exec_ids[fallback] = None
-        else:
-            if exec_id:
-                shard.seen_exec_ids[exec_id] = None
-            if trade_id:
-                shard.seen_exec_ids[trade_id] = None
+        """Record every alias of a validated fill on the shard's bounded cache."""
+        for alias in fill_aliases(event):
+            shard.seen_exec_ids[alias] = None
         while len(shard.seen_exec_ids) > 10_000:
             shard.seen_exec_ids.popitem(last=False)
 
