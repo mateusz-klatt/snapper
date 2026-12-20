@@ -26,7 +26,7 @@ from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
-from snapper.data.repository import where_current_revision
+from snapper.data.models import where_current_revision
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SignalData
@@ -263,8 +263,8 @@ async def _trade(bus: _PaperBus, target: _Target, *, previous: float = 0.0) -> N
     stack.assert_running()
 
 
-_SHORT = _Target(-1.0, 5000.0, 14995.0)
-_LONG = _Target(1.0, 5000.0, 4995.0)
+_SHORT = _Target(-1.0, 5000.0, 14995.0, -5.0)
+_LONG = _Target(1.0, 5000.0, 4995.0, -5.0)
 
 
 class TestShortSellingE2E:
@@ -296,7 +296,7 @@ class TestShortSellingE2E:
         Then: One buy closes the short and both projections are flat after two fees.
         """
         await _trade(paper_bus, _SHORT)
-        await _trade(paper_bus, _Target(0.0, 4900.0, 10090.1, 100.0), previous=-1.0)
+        await _trade(paper_bus, _Target(0.0, 4900.0, 10090.1, 90.1), previous=-1.0)
 
     async def test_long_close_to_flat_via_sell(self, paper_bus: _PaperBus) -> None:
         """Sell exactly the outstanding long.
@@ -306,7 +306,7 @@ class TestShortSellingE2E:
         Then: One sell closes the long and both projections are flat after two fees.
         """
         await _trade(paper_bus, _LONG)
-        await _trade(paper_bus, _Target(0.0, 5100.0, 10089.9, 100.0), previous=1.0)
+        await _trade(paper_bus, _Target(0.0, 5100.0, 10089.9, 89.9), previous=1.0)
 
     async def test_short_reversal_after_repeated_target(self, paper_bus: _PaperBus) -> None:
         """Repeating the settled target leaves the position unchanged before reversal.
@@ -323,4 +323,4 @@ class TestShortSellingE2E:
             while trader.last_signal_time == processed:
                 paper_bus.stack.assert_running()
                 await asyncio.sleep(0.02)
-        await _trade(paper_bus, _Target(1.0, 4900.0, 5185.2, 100.0), previous=-1.0)
+        await _trade(paper_bus, _Target(1.0, 4900.0, 5185.2, 85.2), previous=-1.0)

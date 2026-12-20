@@ -1,6 +1,6 @@
-"""Item G2 cancel retirement through the real fold on a SQLite repository.
+"""Lifecycle evidence and cancel retirement on a SQLite repository.
 
-Every case starts from stored commands of one order, an active create command
+The G2 table starts from stored commands of one order, an active create command
 and an active cancel sharing its client order id, stores the venue evidence,
 and runs one real reconciliation cycle. The lifecycle fold advances the create
 command before the retirement pass reads it. A mocked, already-terminal target
@@ -35,6 +35,7 @@ _EXCHANGE = "kraken"
 _SHARD = "kraken.BTC-USD.live"
 _CID = "cid-target"
 _WALLET = "00000000-0000-7000-8000-000000000001"
+_OTHER_WALLET = "00000000-0000-7000-8000-000000000002"
 _SESSION = "00000000-0000-7000-8000-0000000000a1"
 _ACCEPTED_OFFSET = -595
 """Seconds from the cancel's creation to the create's venue acceptance."""
@@ -116,6 +117,8 @@ async def _insert_command(
     command_type: str,
     status: str,
     created_at: datetime,
+    *,
+    wallet: str = _WALLET,
 ) -> str:
     """Store one command of the target order and return its public id.
 
@@ -124,6 +127,7 @@ async def _insert_command(
         command_type: ``create`` or ``cancel``.
         status: Stored command status.
         created_at: Creation and version time of the command.
+        wallet: Wallet owning the command.
 
     Returns:
         The command's public id.
@@ -147,7 +151,7 @@ async def _insert_command(
         "session_id": _SESSION,
         "sequence_id": 1 if command_type == "create" else 2,
         "timestamp": created_at,
-        "wallet_public_id": _WALLET,
+        "wallet_public_id": wallet,
     }
     _, public_id = await repository.insert_trade_command(row)
     return public_id
@@ -157,6 +161,9 @@ async def _store(
     repository: SQLAlchemyRepository,
     times: _Timeline,
     observations: Sequence[_Observation],
+    *,
+    wallet: str = _WALLET,
+    exchange: str = _EXCHANGE,
 ) -> None:
     """Store the venue observations of the target order in the given order.
 
@@ -164,14 +171,16 @@ async def _store(
         repository: Repository to write.
         times: The case's creation times.
         observations: Observations to store, oldest id first.
+        wallet: Wallet on which the observation was made.
+        exchange: Exchange reporting the observation.
     """
     for sequence_id, observation in enumerate(observations, start=1):
         received_at = times.after_cancel(observation.offset_seconds)
         await repository.insert_venue_event(
             {
                 "event_type": observation.event_type,
-                "shard_key": _SHARD,
-                "exchange": _EXCHANGE,
+                "shard_key": f"{exchange}.BTC-USD.live",
+                "exchange": exchange,
                 "instrument": "BTC-USD",
                 "mode": "live",
                 "received_at": received_at,
@@ -180,10 +189,10 @@ async def _store(
                 "timestamp": received_at,
                 "client_order_id": _CID,
                 "venue_client_id": _CID,
-                "exchange_order_id": "ex-target",
+                "exchange_order_id": "ex-target" if wallet == _WALLET else "ex-other",
                 "status": observation.status,
                 "cum_fill_size": observation.cum_fill_size,
-                "wallet_public_id": _WALLET,
+                "wallet_public_id": wallet,
                 "liquidity_role": "unknown",
             }
         )
@@ -423,14 +432,108 @@ async def test_cycle_with_only_the_cancel_active_retires_it(
 
 
 @pytest.mark.asyncio
+async def test_shared_id_only_advances_and_silences_its_own_command(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A shared client order ID cannot join lifecycle histories across accounts.
+
+    Given: two wallets with dispatched orders and the same client order ID,
+    When: only the second is accepted and a third venue reports a terminal,
+    Then: the first stays dispatched and still has no evidence for stale reporting.
+    """
+    times = _timeline()
+    first = await _insert_command(repository, "create", "dispatched", times.create_created)
+    second = await _insert_command(
+        repository, "create", "dispatched", times.create_created, wallet=_OTHER_WALLET
+    )
+    await _store(repository, times, [_ACCEPTED], wallet=_OTHER_WALLET)
+    await _store(
+        repository, times, [_Observation("order_terminal", 30, "canceled")], exchange="other"
+    )
+    loop = _loop(repository)
+    with patch.object(loop, "_report_stale", wraps=loop._report_stale) as report_stale:
+        await loop._reconcile_cycle()
+
+    untouched = await _command(repository, first)
+    assert untouched["status"] == "dispatched"
+    assert untouched["exchange_order_id"] is None
+    assert (await _command(repository, second))["status"] == "accepted"
+    evidence = {call.args[0]["public_id"]: call.args[2] for call in report_stale.call_args_list}
+    assert evidence[first] == []
+    assert [event["event_type"] for event in evidence[second]] == ["order_accepted"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wallet", "exchange"), [(_OTHER_WALLET, _EXCHANGE), (_WALLET, "other")])
+async def test_resurrection_ignores_foreign_acceptance_and_rejection(
+    repository: SQLAlchemyRepository, wallet: str, exchange: str
+) -> None:
+    """Both observations in false-rejection recovery must belong to this order.
+
+    Given: a rejected create and later foreign acceptance under the same ID,
+    When: the loop runs before and after a local acceptance and foreign rejection,
+    Then: only the local acceptance resurrects the command.
+    """
+    times = _timeline()
+    create_id = await _insert_command(repository, "create", "rejected", times.create_created)
+    await _store(repository, times, [_Observation("order_rejected", -590)])
+    await _store(
+        repository, times, [_Observation("order_accepted", -580)], wallet=wallet, exchange=exchange
+    )
+    loop = _loop(repository)
+    await loop._reconcile_cycle()
+    assert (await _command(repository, create_id))["status"] == "rejected"
+
+    await _store(repository, times, [_Observation("order_accepted", -570)])
+    await _store(
+        repository, times, [_Observation("order_rejected", -560)], wallet=wallet, exchange=exchange
+    )
+    await loop._reconcile_cycle()
+    assert (await _command(repository, create_id))["status"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_cancel_retirement_uses_only_its_wallet_and_its_end_time(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A foreign terminal cannot release or timestamp another wallet's cancel.
+
+    Given: two locally cancelled orders with only the other wallet's venue terminal,
+    When: reconciliation later sees both a local terminal and a newer foreign one,
+    Then: retirement waits for the local terminal and uses its observation time.
+    """
+    times = _timeline()
+    await _insert_command(repository, "create", "cancelled", times.create_created)
+    await _insert_command(
+        repository, "create", "cancelled", times.create_created, wallet=_OTHER_WALLET
+    )
+    cancel_id = await _insert_command(repository, "cancel", "dispatched", times.cancel_created)
+    await _store(
+        repository, times, [_Observation("order_terminal", 10, "canceled")], wallet=_OTHER_WALLET
+    )
+    loop = _loop(repository)
+    await loop._reconcile_cycle()
+    assert (await _command(repository, cancel_id))["status"] == "dispatched"
+
+    await _store(repository, times, [_Observation("order_terminal", 30, "canceled")])
+    await _store(
+        repository, times, [_Observation("order_terminal", 60, "canceled")], wallet=_OTHER_WALLET
+    )
+    await loop._reconcile_cycle()
+    cancel = await _command(repository, cancel_id)
+    assert cancel["status"] == "cancelled"
+    assert cancel["terminal_at"] == times.after_cancel(30)
+
+
+@pytest.mark.asyncio
 async def test_runtime_order_accepted_hydrates_awaiting_target_and_dispatches_via_outbox(
     repository: SQLAlchemyRepository,
 ) -> None:
     """Runtime order_accepted evidence hydrates a held cancel in place for outbox dispatch.
 
-    Given: An active create command without a venue id and a held ``awaiting_target``
-        cancel sharing its client order id,
-    When: A first reconciler + outbox pass finds no venue id, then a runtime
+    Given: Two active creates in separate wallets and a held ``awaiting_target``
+        cancel sharing their client order id,
+    When: A first reconciler + outbox pass finds only a foreign wallet's venue id, then a runtime
         ``order_accepted`` event arrives with ``exchange_order_id='ex-target'`` and the
         next reconciler + outbox pass runs without restart,
     Then: The first pass leaves the cancel held and undispatched, and the second pass
@@ -438,6 +541,9 @@ async def test_runtime_order_accepted_hydrates_awaiting_target_and_dispatches_vi
     """
     times = _timeline()
     await _insert_command(repository, "create", "dispatched", times.create_created)
+    foreign_id = await _insert_command(
+        repository, "create", "dispatched", times.create_created, wallet=_OTHER_WALLET
+    )
     cancel_id = await _insert_command(
         repository, "cancel", TradeCommandStatusEnum.AWAITING_TARGET.value, times.cancel_created
     )
@@ -452,9 +558,11 @@ async def test_runtime_order_accepted_hydrates_awaiting_target_and_dispatches_vi
         exchange_name=_EXCHANGE, repository=repository, trade_service=trade_svc
     )
 
+    await _store(repository, times, [_ACCEPTED], wallet=_OTHER_WALLET)
     await loop._reconcile_cycle()
     await dispatcher._dispatch_batch()
     assert published == []
+    assert (await _command(repository, foreign_id))["exchange_order_id"] == "ex-other"
     held_before = await _command(repository, cancel_id)
     assert held_before["status"] == TradeCommandStatusEnum.AWAITING_TARGET.value
     assert held_before["exchange_order_id"] is None

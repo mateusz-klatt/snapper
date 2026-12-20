@@ -1685,6 +1685,8 @@ async def test_sync_fill_to_trade_service() -> None:
     Then: both positions equal the venue-received quantity.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.repository = MagicMock()
     coord._tracker = MagicMock()
@@ -1776,6 +1778,8 @@ def test_setup_trade_services_without_sqlalchemy_repo_skips_outbox() -> None:
         ``TradingEngineService._send_order`` takes over.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.outbox = None
     coord.repository = MagicMock()
@@ -1799,6 +1803,8 @@ def test_setup_trade_services_creates_outbox_for_sql_repo() -> None:
         publish function — the durable-only dispatch path.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.outbox = None
     coord.repository = MagicMock(spec=SQLAlchemyRepository)
@@ -1817,6 +1823,8 @@ async def test_outbox_publish_sends_to_zmq() -> None:
     Then: msg_publisher.send is called with OrderRequestData.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._ensure_command_engine = AsyncMock()
     coord._order_shard_keys = {}
@@ -1856,6 +1864,8 @@ async def test_recovery_certification_contradiction_emits_no_order(command_type:
     Then: publication raises loudly before the ZMQ publisher is called.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._recovery_certification_failed = True
     coord._order_shard_keys = {}
@@ -1908,6 +1918,8 @@ async def test_uncertified_recovery_still_publishes_cancel() -> None:
     Then: The cancel is published with its exchange order id intact.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._recovery_certification_failed = True
     cmd: dict[str, Any] = {
@@ -1948,6 +1960,8 @@ async def test_uncertified_strategy_signal_stops_before_engine_routing() -> None
     Then: Routing context is never built and no order work begins.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord._recovery_certification_failed = True
     coord._build_signal_routing_context = MagicMock(return_value=None)
     signal = SignalData(
@@ -1980,6 +1994,8 @@ async def test_outbox_publish_submit_registers_order_shard_key() -> None:
         ownership filter.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._ensure_command_engine = AsyncMock()
     coord._order_shard_keys = {}
@@ -2016,6 +2032,8 @@ async def test_outbox_publish_replace_does_not_register_order_shard_key() -> Non
     Then: ``_order_shard_keys`` is not populated for that client order id.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._order_shard_keys = {}
     cmd: dict[str, Any] = {
@@ -2054,6 +2072,8 @@ async def test_outbox_publish_cancel_sends_order_cancel_data() -> None:
         the venue adapter.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._order_shard_keys = {}
     cmd: dict[str, Any] = {
@@ -2100,6 +2120,8 @@ async def test_outbox_publish_cancel_rehydrates_missing_exchange_order_id(id_sou
     Then: the resulting ``OrderCancelData`` carries the hydrated venue id.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     mock_repo = MagicMock()
     mock_repo.get_exchange_order_id_for_client_order_id = AsyncMock(
@@ -2110,7 +2132,18 @@ async def test_outbox_publish_cancel_rehydrates_missing_exchange_order_id(id_sou
     )
     mock_repo.get_order_lifecycle_events = AsyncMock(
         return_value=(
-            [{"event_type": "order_accepted", "exchange_order_id": "ex-late"}]
+            [
+                {
+                    "event_type": "order_accepted",
+                    "exchange_order_id": "ex-late",
+                    "client_order_id": "cid-cancel",
+                    "wallet_public_id": "wallet-1",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "command_public_id": None,
+                }
+            ]
             if id_source == "event"
             else []
         )
@@ -2140,6 +2173,7 @@ async def test_outbox_publish_cancel_rehydrates_missing_exchange_order_id(id_sou
     }
     await coord._outbox_publish(cmd)
     mock_repo.get_exchange_order_id_for_client_order_id.assert_awaited_once()
+    assert mock_repo.get_exchange_order_id_for_client_order_id.await_args.kwargs["scope"] == cmd
     sent = coord.msg_publisher.send.call_args[0][1]
     assert sent.exchange_order_id == "ex-late"
 
@@ -2153,6 +2187,8 @@ async def test_outbox_publish_cancel_repo_returns_none_holds_created() -> None:
     Then: it raises the dedicated hold exception and sends no frame.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     mock_repo = MagicMock()
     mock_repo.get_exchange_order_id_for_client_order_id = AsyncMock(return_value=None)
@@ -2198,6 +2234,8 @@ async def test_outbox_publish_propagates_leverage_and_reduce_only() -> None:
         observes the request-time margin metadata instead of defaults.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._ensure_command_engine = AsyncMock()
     coord._order_shard_keys = {}
@@ -2298,6 +2336,8 @@ async def test_create_guard_scanner_task_with_sql_repo_and_ownership() -> None:
     Then: a running scan task is returned and self.guard_scanner is set.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.guard_scanner = None
     coord.repository = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
     coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
@@ -2340,6 +2380,8 @@ async def test_create_guard_scanner_task_none_without_sql_repo() -> None:
     Then: it returns None and no scanner is set.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.guard_scanner = None
     coord.repository = MagicMock()
     coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
@@ -2356,6 +2398,8 @@ async def test_create_guard_scanner_task_none_without_ownership() -> None:
     Then: it returns None and no scanner is set.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.guard_scanner = None
     coord.repository = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
     coord._ownership = None
@@ -2400,6 +2444,8 @@ async def test_persist_checkpoint_writes_to_db() -> None:
         captured by the fill (funding fee model dependency).
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
@@ -2464,6 +2510,8 @@ async def test_persist_checkpoint_writes_none_when_position_flat() -> None:
         empty-shard state).
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
@@ -2495,6 +2543,8 @@ async def test_persist_checkpoint_carries_operator_from_matching_engine() -> Non
         the engine with the correct operator attribution.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
@@ -2524,6 +2574,8 @@ async def test_persist_checkpoint_skips_non_sqlalchemy() -> None:
     Then: no checkpoint write occurs.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.repository = MagicMock()
     await coord._persist_checkpoint("any.shard")
@@ -2538,6 +2590,8 @@ async def test_persist_checkpoint_handles_db_error() -> None:
     Then: no exception propagates.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
@@ -2588,6 +2642,8 @@ async def test_persist_checkpoint_watermark_from_consumed_fill() -> None:
     """
     shard = "kraken.BTC-USD.live"
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
@@ -2627,6 +2683,8 @@ async def test_persist_checkpoint_unresolved_consumed_fill_keeps_watermark() -> 
     """
     shard = "kraken.BTC-USD.live"
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
@@ -2661,6 +2719,8 @@ async def test_create_reconciliation_tasks_with_sql_repo() -> None:
         cleanly.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     mock_repo = AsyncMock(spec=SQLAlchemyRepository)
     coord.repository = mock_repo
@@ -2689,6 +2749,8 @@ async def test_create_reconciliation_tasks_wires_stale_threshold_from_settings(
     reconciliation_factory = MagicMock(side_effect=real_cls)
     monkeypatch.setattr(trader_module, "ReconciliationLoop", reconciliation_factory)
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.repository = AsyncMock(spec=SQLAlchemyRepository)
     coord.settings = MagicMock()
@@ -2789,6 +2851,8 @@ def _make_cycle_coord(
 ) -> TraderCoordinator:
     """Minimal TraderCoordinator for _sync_position_cycle_on_fill unit tests."""
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.repository = repository or AsyncMock()
     return coord
@@ -3189,6 +3253,8 @@ def _make_reconcile_coord(
     without going through ``_recover_engine_state``.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.repository = repository or AsyncMock()
     coord.engines = {}
@@ -3617,6 +3683,8 @@ async def test_outbox_publish_forwards_true_age_via_signaled_at() -> None:
         stamped (each publish IS a new bus frame).
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     coord._ensure_command_engine = AsyncMock()
     coord._order_shard_keys = {}
@@ -3658,6 +3726,8 @@ async def test_on_command_expired_releases_engine_intent() -> None:
         projecting the paired-execution leg EXPIRED.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
     engine = MagicMock()
     engine.clear_pending_intent = MagicMock(return_value=True)
@@ -3721,6 +3791,8 @@ def test_setup_trade_services_wires_dispatch_ttl_and_expiry() -> None:
         disables the gate (``None``).
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord.order_resolution = None
+    coord._unbooked_fills = {}
     coord.trade_service = TradeService()
     coord.outbox = None
     coord.repository = MagicMock(spec=SQLAlchemyRepository)

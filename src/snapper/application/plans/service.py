@@ -65,7 +65,6 @@ from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
-from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
@@ -78,6 +77,8 @@ from snapper.core.types import OrderEventEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.protective_plan_recovery import load_protective_retry_source
 from snapper.data.protective_plan_recovery import plan_command_key
@@ -1052,6 +1053,8 @@ class PlanExecutorService(RegisterableProcess):
             )
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
+        except OrderResolutionRefusalError as exc:
+            raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
 
     async def _stranded_cancel_target_ended(
         self, plan: ExecutionPlanRow, child_client_order_id: str
@@ -1628,8 +1631,8 @@ class PlanExecutorService(RegisterableProcess):
 
     @staticmethod
     def _is_retryable_halt_refusal(exc: Exception) -> bool:
-        """Return whether an insert exception is a retryable live halt refusal."""
-        return isinstance(exc, CapsViolationError) and exc.cap_type in LIVE_HALT_RETRYABLE_CODES
+        """Return whether later evidence can clear the refusal of a protective close."""
+        return isinstance(exc, CapsViolationError) and exc.cap_type in EXIT_RETRYABLE_CODES
 
     def _build_dispatch_row(
         self,
@@ -1847,7 +1850,7 @@ class PlanExecutorService(RegisterableProcess):
         """Persist evaluator-emitted commands as TradeCommand rows.
 
         Protective plans emit one close. Keep them armed with exponential
-        backoff on retryable live halt refusals and never replay a committed
+        backoff on retryable refusals and never replay a committed
         close when only its activation needs retrying.
 
         Args:

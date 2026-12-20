@@ -1,5 +1,6 @@
 """Unit tests for SettingsService and related configuration utilities."""
 
+import asyncio
 import json as _json
 from collections.abc import Iterator
 from datetime import UTC
@@ -7,11 +8,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from typing import cast
+from unittest.mock import DEFAULT
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+import zmq.asyncio
 from sqlalchemy import select
 
 from snapper.api.schemas.process import ProcessCreateBody
@@ -220,6 +223,15 @@ class MockSession:
         pass
 
 
+@pytest.fixture
+def mock_settings_repository() -> MagicMock:
+    """Return a ready repository with one cached setting for initialization tests."""
+    result = MockResult([MagicMock(key="test_setting", value="42", is_encrypted=False)])
+    session = MagicMock(execute=AsyncMock(return_value=result))
+    session.__aenter__.return_value = session
+    return MagicMock(wait_until_ready=AsyncMock(), session=MagicMock(return_value=session))
+
+
 class TestSettingsService:
     """Test cases for SettingsService functionality."""
 
@@ -291,8 +303,7 @@ class TestSettingsService:
         mock_repo.wait_until_ready.assert_awaited_once()
         assert service._loaded is False
 
-    @pytest.mark.asyncio
-    async def test_setup_zmq_publisher_connects_to_xsub_endpoint(self) -> None:
+    def test_setup_zmq_publisher_connects_to_xsub_endpoint(self) -> None:
         """PUB socket MUST connect to XSUB endpoint.
 
         Per the broker proxy contract documented in
@@ -318,7 +329,7 @@ class TestSettingsService:
             mock_context = MagicMock()
             mock_context.socket.return_value = mock_socket
             mock_context_cls.return_value = mock_context
-            await service._setup_zmq_publisher()
+            service._setup_zmq_publisher()
         mock_socket.connect.assert_called_once_with("tcp://test-broker-xsub:7500")
         SettingsService.clear_instance()
 
@@ -431,7 +442,7 @@ class TestSettingsService:
             )
             await session.commit()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             await service.initialize()
@@ -608,7 +619,7 @@ class TestSettingsService:
         repo = get_repository("sqlite+aiosqlite:///:memory:")
         await repo.create_all()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch.object(service, "_broadcast_change", new_callable=AsyncMock),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
             patch("snapper.application.services.settings.logger.info") as log_info,
@@ -648,7 +659,7 @@ class TestSettingsService:
         repo = get_repository("sqlite+aiosqlite:///:memory:")
         await repo.create_all()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch.object(service, "_broadcast_change", new_callable=AsyncMock),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
@@ -672,7 +683,7 @@ class TestSettingsService:
         repo = get_repository("sqlite+aiosqlite:///:memory:")
         await repo.create_all()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch.object(service, "_broadcast_change", new_callable=AsyncMock),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
@@ -724,7 +735,7 @@ class TestSettingsService:
             )
             await session.commit()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch.object(service, "_broadcast_change", new_callable=AsyncMock),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
@@ -752,7 +763,7 @@ class TestSettingsService:
         repo = get_repository("sqlite+aiosqlite:///:memory:")
         await repo.create_all()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch.object(service, "_broadcast_change", new_callable=AsyncMock),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
@@ -796,7 +807,7 @@ class TestSettingsService:
             )
             await session.commit()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             await service.initialize()
@@ -834,7 +845,7 @@ class TestSettingsService:
             )
             await session.commit()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             result = await service.get_setting_fresh("live_trading_mode")
@@ -868,7 +879,7 @@ class TestSettingsService:
             )
             await session.commit()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             result = await service.get_setting_fresh("live_trading_multiplier")
@@ -905,7 +916,7 @@ class TestSettingsService:
             )
             await session.commit()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             result = await service.get_setting_fresh("live_trading_mode")
@@ -926,7 +937,7 @@ class TestSettingsService:
         repo = get_repository("sqlite+aiosqlite:///:memory:")
         await repo.create_all()
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             result = await service.get_setting_fresh("absent_interlock_key")
@@ -964,7 +975,7 @@ class TestSettingsService:
             await session.commit()
         service._cache["live_trading_mode"] = "STALE"
         with (
-            patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+            patch.object(service, "_setup_zmq_publisher"),
             patch("snapper.application.services.settings.get_repository", return_value=repo),
         ):
             result = await service.get_setting_fresh("live_trading_mode")
@@ -995,6 +1006,107 @@ async def test_get_settings_service_reuses_instance() -> None:
         )
     assert service_a is service_b
     assert init_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_settings_getters_initialize_once(
+    mock_settings_repository: MagicMock,
+) -> None:
+    """Verify concurrent callers share one completed cache and publisher.
+
+    Given: The database readiness check is paused during first access,
+    When: A second caller enters before the database becomes ready,
+    Then: Both callers get the same service after one query and one publisher connection.
+    """
+    db_url = "sqlite+aiosqlite:///:memory:"
+    endpoint = "inproc://settings-concurrent"
+    first_waiting = asyncio.Event()
+    second_entered = asyncio.Event()
+    db_ready = asyncio.Event()
+
+    async def wait_for_db() -> None:
+        """Keep initialization pending until both callers have entered."""
+        first_waiting.set()
+        await db_ready.wait()
+
+    async def get_concurrently() -> SettingsService:
+        """Signal entry before joining the first caller's initialization."""
+        second_entered.set()
+        return await get_settings_service(db_url, endpoint)
+
+    mock_settings_repository.wait_until_ready.side_effect = wait_for_db
+    with (
+        zmq.asyncio.Context() as context,
+        zmq.asyncio.Context() as replacement_context,
+        patch(
+            "snapper.application.services.settings.get_repository",
+            return_value=mock_settings_repository,
+        ),
+        patch(
+            "snapper.application.services.settings.zmq.asyncio.Context",
+            side_effect=[context, replacement_context],
+        ) as context_factory,
+    ):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as callers:
+            first = callers.create_task(get_settings_service(db_url, endpoint))
+            await first_waiting.wait()
+            second = callers.create_task(get_concurrently())
+            await second_entered.wait()
+            assert not second.done()
+            db_ready.set()
+        service = first.result()
+        try:
+            assert second.result() is service
+            assert service.get_setting("test_setting") == 42
+            mock_settings_repository.wait_until_ready.assert_awaited_once()
+            mock_settings_repository.session.return_value.execute.assert_awaited_once()
+            context_factory.assert_called_once()
+            assert not context.closed
+        finally:
+            await service.shutdown()
+        assert context.closed
+
+
+@pytest.mark.asyncio
+async def test_settings_getter_retries_after_publisher_setup_error(
+    mock_settings_repository: MagicMock,
+) -> None:
+    """Verify failed setup cleans up its context and permits a fresh attempt.
+
+    Given: The publisher fails to construct after its ZeroMQ socket connects,
+    When: A second caller asks for settings after that error,
+    Then: The failed context is closed and the retry owns a usable publisher.
+    """
+    db_url = "sqlite+aiosqlite:///:memory:"
+    endpoint = "inproc://settings-retry"
+    with (
+        zmq.asyncio.Context() as failed_context,
+        zmq.asyncio.Context() as retry_context,
+        patch(
+            "snapper.application.services.settings.get_repository",
+            return_value=mock_settings_repository,
+        ),
+        patch(
+            "snapper.application.services.settings.zmq.asyncio.Context",
+            side_effect=[failed_context, retry_context],
+        ) as context_factory,
+        patch(
+            "snapper.application.services.settings.MessagePublisher",
+            wraps=MessagePublisher,
+            side_effect=[RuntimeError("publisher unavailable"), DEFAULT],
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="publisher unavailable"):
+            await get_settings_service(db_url, endpoint)
+        assert failed_context.closed
+        service = await get_settings_service(db_url, endpoint)
+        try:
+            assert service.get_setting("test_setting") == 42
+            assert context_factory.call_count == 2
+            assert not retry_context.closed
+        finally:
+            await service.shutdown()
+        assert retry_context.closed
 
 
 def test_singleton_new_returns_same_instance_for_same_params() -> None:
@@ -1334,7 +1446,7 @@ async def test_get_settings_service_with_already_loaded_cache() -> None:
     )
     with (
         patch.object(service, "_load_all_settings", new_callable=AsyncMock) as mock_load,
-        patch.object(service, "_setup_zmq_publisher", new_callable=AsyncMock),
+        patch.object(service, "_setup_zmq_publisher"),
     ):
         service._loaded = True
         result = await get_settings_service(
