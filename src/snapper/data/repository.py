@@ -640,6 +640,7 @@ from snapper.data.venue_ledger_store import VenueLedgerInsertRow
 from snapper.data.venue_ledger_store import fetch_ledger_cursor
 from snapper.data.venue_ledger_store import fetch_ledger_entries
 from snapper.data.venue_ledger_store import write_ledger_pass
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_QUANTITY_ETL_VERSIONS
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_SOURCE
 
@@ -647,6 +648,7 @@ __all__ = [
     "Repository",
     "SQLAlchemyRepository",
     "DatabaseRepository",
+    "OrderIdentityScope",
     "InstrumentSpecInput",
     "ScopeGrantConflictError",
     "ScopeGrantNotFoundError",
@@ -1949,6 +1951,43 @@ def _scope_identity(value: ColumnElement[str], dialect: str) -> ColumnElement[st
 def _scope_value(value: str | None) -> str | None:
     """Preserve legacy opaque IDs while normalizing wallet UUIDs for SQLite."""
     return canonical_wallet(value) if value else value
+
+
+@dataclass(frozen=True, slots=True)
+class OrderIdentityScope:
+    """Scoped identity for matching an existing active Order row or its fills."""
+
+    exchange: str
+    instrument: str
+    mode: str
+    wallet_public_id: str
+    exchange_order_id: str | None = None
+
+
+def _order_identity_scope_filters(
+    scope: OrderIdentityScope | None, dialect: str
+) -> tuple[ColumnElement[bool], ...]:
+    """Verify wallet, mode and current market before matching an order row."""
+    if scope is None:
+        return ()
+    instrument = (
+        select(Instrument.id)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .where(
+            Instrument.public_id == Order.instrument_public_id,
+            Instrument.exchange == scope.exchange,
+            Symbol.native_symbol == scope.instrument,
+            where_current_revision(Instrument.known_to),
+            where_current_revision(Symbol.known_to),
+        )
+        .exists()
+    )
+    return (
+        Order.mode == scope.mode,
+        _scope_identity(Order.wallet_public_id.expression, dialect)
+        == _scope_value(scope.wallet_public_id),
+        instrument,
+    )
 
 
 def _cancel_order_scope(
@@ -13634,25 +13673,32 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Id-ordered ``fill_observed`` rows; empty when none exist.
         """
+        wallet_filter = (
+            _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
+            == _scope_value(wallet_public_id)
+            if wallet_public_id
+            else VenueEvent.wallet_public_id == wallet_public_id
+        )
         filters = [
             VenueEvent.event_type == "fill_observed",
             VenueEvent.client_order_id == client_order_id,
-            VenueEvent.wallet_public_id == wallet_public_id,
+            wallet_filter,
             VenueEvent.mode == mode,
             VenueEvent.exchange == exchange,
         ]
-        if exchange_order_id is not None:
-            filters.append(
-                or_(
-                    VenueEvent.exchange_order_id.is_(None),
-                    VenueEvent.exchange_order_id == exchange_order_id,
-                )
-            )
         async with self.session() as s:
             result = await s.execute(
                 select(VenueEvent).where(*filters).order_by(VenueEvent.id.asc())
             )
-            return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
+            rows = [self._venue_event_to_row(ve) for ve in result.scalars().all()]
+        if is_usable_venue_order_id(exchange_order_id):
+            return [
+                row
+                for row in rows
+                if not is_usable_venue_order_id(row["exchange_order_id"])
+                or row["exchange_order_id"] == exchange_order_id
+            ]
+        return rows
 
     async def get_active_instrument_public_ids_by_symbols(
         self, native_symbols: list[str], exchange: str
@@ -29318,12 +29364,11 @@ class SQLAlchemyRepository(Repository):
                     *where_active(Order, as_of),
                 )
                 .order_by(Order.created_at.desc(), Order.id.desc())
-                .limit(1)
             )
-            row = result.first()
-            if row is None:
-                return None
-            return row[0]
+            for candidate in result.scalars().all():
+                if is_usable_venue_order_id(candidate):
+                    return candidate
+            return None
 
     async def get_pending_cancel_command_for_client_order_id(
         self,
@@ -30368,35 +30413,50 @@ class SQLAlchemyRepository(Repository):
             return [self._trade_command_to_row(cmd) for cmd in result.scalars().all()]
 
     async def get_order_identity_for_client_order_id(
-        self, client_order_id: str, as_of: datetime
-    ) -> tuple[int, str, str | None, float] | None:
-        """Return the active orders row's identity and published total for a client id.
+        self,
+        client_order_id: str,
+        as_of: datetime,
+        *,
+        scope: OrderIdentityScope | None = None,
+    ) -> tuple[int, str, str | None, float, str, str | None] | None:
+        """Return the active orders row's identity, filled size, status and error.
 
-        ``(id, public_id, exchange_order_id, filled_size)`` of the newest
-        active row — the executor adoption sweeps need the logical order
-        identity to run dual-plane (executions vs venue_events) watermark
-        seeding and to persist status updates, and the venue-id-only lookup
-        cannot provide it. Only a successful publish writes ``filled_size``,
-        so adoption checks it against the executions plane. Clock-free like
-        :meth:`get_active_orders_for_recovery`: an active row stamped by a
-        venue clock ahead of local time must still be found so adoption
-        preserves ``filled_size`` instead of colliding on insert.
+        ``(id, public_id, exchange_order_id, filled_size, status, error)`` of
+        the newest active row matching the requested scope — the executor
+        adoption sweeps need the logical order identity to run dual-plane
+        (executions vs venue_events) watermark seeding and to persist status
+        updates without modifying an order in another scope or dropping
+        lifecycle metadata such as status or error. Only a successful publish
+        writes ``filled_size``, so adoption checks it against the executions
+        plane. Clock-free like :meth:`get_active_orders_for_recovery`: an
+        active row stamped by a venue clock ahead of local time must still be
+        found so adoption preserves ``filled_size`` instead of colliding on
+        insert.
 
         Args:
             client_order_id: Client-side order id.
             as_of: Kept for interface compatibility; current version is
                 selected by ``known_to == KNOWN_TO_MAX``.
+            scope: Optional wallet, exchange, instrument and mode scope.
 
         Returns:
-            The identity and filled size, or None when no active row exists.
+            The identity, filled size, status and error, or None when no active row matches.
         """
         del as_of
         async with self.session() as s:
             result = await s.execute(
-                select(Order.id, Order.public_id, Order.exchange_order_id, Order.filled_size)
+                select(
+                    Order.id,
+                    Order.public_id,
+                    Order.exchange_order_id,
+                    Order.filled_size,
+                    Order.status,
+                    Order.error,
+                )
                 .where(
                     Order.client_order_id == client_order_id,
                     Order.known_to == KNOWN_TO_MAX,
+                    *_order_identity_scope_filters(scope, self.dialect_name),
                 )
                 .order_by(Order.created_at.desc(), Order.id.desc())
                 .limit(1)
@@ -30404,7 +30464,7 @@ class SQLAlchemyRepository(Repository):
             row = result.first()
             if row is None:
                 return None
-            return cast(tuple[int, str, str | None, float], tuple(row))
+            return cast(tuple[int, str, str | None, float, str, str | None], tuple(row))
 
     async def insert_venue_event(self, row: VenueEventInsertRow) -> int:
         """Insert a venue event and return its local_seq.

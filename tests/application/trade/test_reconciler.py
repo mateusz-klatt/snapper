@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
@@ -12,10 +13,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from loguru import logger
+from sqlalchemy.exc import MultipleResultsFound
 
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.trade import reconciler as reconciler_module
 from snapper.application.trade.cancel_target import CancelHydrationStamp
+from snapper.application.trade.cancel_target import cancel_target_exchange_order_id
 from snapper.application.trade.cancel_target import hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.order_resolution import OrderResolutionGuard
@@ -23,11 +26,19 @@ from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_T
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.reconciler import fold_lifecycle_advance
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_store import halt_target_id
+from snapper.data.live_halt_store import inventory_command
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import Symbol
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.topics.validation import validate_topic
 
@@ -1768,3 +1779,393 @@ class TestRuntimeAwaitingTargetHydration:
         store.get_exchange_order_id_for_client_order_id = AsyncMock(return_value="ex-2")
         store.advance_trade_command_lifecycle = AsyncMock(return_value=False)
         assert await resolve_and_hydrate_awaiting_target_cancel(store, cmd, stamp) == "race_lost"
+
+    @pytest.mark.asyncio
+    async def test_halt_and_regular_cancel_hydration_filter_legacy_whitespace_ids(
+        self, tmp_path: Path
+    ) -> None:
+        """Legacy whitespace venue IDs never hydrate or trigger synthetic halt conflicts.
+
+        Given: a real SQLite repository with legacy whitespace exchange_order_id
+            candidates on orders, create commands and acknowledgements,
+        When: halt_target_id, cancel_target_exchange_order_id and
+            resolve_and_hydrate_awaiting_target_cancel resolve the target across
+            blank-only, blank-plus-real-ID and conflicting-real-ID states,
+        Then: blank-only resolves unresolved, blank-plus-real returns the exact
+            real ID verbatim without conflict, and two distinct real IDs fail.
+        """
+        now = datetime.now(UTC)
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'halt_ws.db').as_posix()}")
+        await repo.create_all()
+        try:
+            async with repo.session() as session:
+                session.add(
+                    Symbol(
+                        native_symbol="BTC-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=now,
+                        timestamp=now,
+                        session_id="s1",
+                        sequence_id=1,
+                    )
+                )
+                await session.commit()
+            spid = await resolve_symbol_public_id(repo, "BTC-USD", as_of=now)
+            assert spid is not None
+            _iid, ipid = await repo.ensure_instrument(
+                symbol_public_id=spid,
+                exchange="kraken",
+                session_id="s1",
+                sequence_id=2,
+                timestamp=now,
+            )
+            wallet = "wallet-halt-ws"
+            cid = "cid-halt-ws"
+            _create_id, target_cmd_id = await repo.insert_trade_command(
+                {
+                    "timestamp": now,
+                    "session_id": "s1",
+                    "sequence_id": 3,
+                    "command_type": "create",
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet[-12:]}",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "strategy_id": "strat-1",
+                    "client_order_id": cid,
+                    "venue_client_id": cid,
+                    "idempotency_key": f"create:{cid}",
+                    "exchange_order_id": "   ",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": 1.0,
+                    "price": 100.0,
+                    "status": TradeCommandStatusEnum.ACCEPTED,
+                    "wallet_public_id": wallet,
+                    "created_at": now,
+                }
+            )
+            await repo.insert_order(
+                instrument_public_id=ipid,
+                client_order_id=cid,
+                exchange_order_id="\t  ",
+                created_at=now,
+                side="buy",
+                order_type="limit",
+                price=100.0,
+                size=1.0,
+                status="open",
+                time_in_force=None,
+                session_id="s1",
+                sequence_id=4,
+                timestamp=now,
+                mode="live",
+                wallet_public_id=wallet,
+            )
+            await repo.insert_venue_event(
+                {
+                    "timestamp": now,
+                    "session_id": "s1",
+                    "sequence_id": 5,
+                    "event_type": "order_accepted",
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet[-12:]}",
+                    "command_public_id": target_cmd_id,
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "exchange_order_id": "  ",
+                    "client_order_id": cid,
+                    "venue_client_id": None,
+                    "side": "buy",
+                    "status": "open",
+                    "fill_price": None,
+                    "fill_size": None,
+                    "cum_fill_size": None,
+                    "fee": None,
+                    "fee_asset": None,
+                    "exec_id": None,
+                    "trade_id": None,
+                    "error": None,
+                    "venue_timestamp": now,
+                    "received_at": now,
+                    "wallet_public_id": wallet,
+                }
+            )
+            _cancel_db_id, cancel_id = await repo.insert_trade_command(
+                {
+                    "timestamp": now,
+                    "session_id": "s1",
+                    "sequence_id": 6,
+                    "command_type": "cancel",
+                    "idempotency_key": f"{LIVE_HALT_CANCEL_KEY_PREFIX}:ep-1:{cid}:1",
+                    "supersedes_command_id": target_cmd_id,
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet[-12:]}",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "strategy_id": "strat-1",
+                    "client_order_id": cid,
+                    "venue_client_id": cid,
+                    "exchange_order_id": None,
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": 1.0,
+                    "price": 100.0,
+                    "status": TradeCommandStatusEnum.AWAITING_TARGET,
+                    "wallet_public_id": wallet,
+                    "created_at": now,
+                }
+            )
+            cancel = _make_cmd(
+                public_id=cancel_id,
+                command_type="cancel",
+                idempotency_key=f"{LIVE_HALT_CANCEL_KEY_PREFIX}:ep-1:{cid}:1",
+                supersedes_command_id=target_cmd_id,
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                client_order_id=cid,
+                wallet_public_id=wallet,
+                status=TradeCommandStatusEnum.AWAITING_TARGET,
+            )
+            stamp = CancelHydrationStamp(bus_time=now, session_id="s1", sequence_id=20)
+
+            async with repo.session() as session:
+                assert await halt_target_id(session, cancel) is None
+            assert (
+                await cancel_target_exchange_order_id(repo, cid, "kraken", now, scope=cancel)
+                is None
+            )
+            assert await resolve_and_hydrate_awaiting_target_cancel(repo, cancel, stamp) == (
+                "unresolved"
+            )
+
+            real_id = " OREAL-RAW-42 "
+            await repo.insert_venue_event(
+                {
+                    "timestamp": now + timedelta(seconds=1),
+                    "session_id": "s1",
+                    "sequence_id": 7,
+                    "event_type": "order_accepted",
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet[-12:]}",
+                    "command_public_id": target_cmd_id,
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "exchange_order_id": real_id,
+                    "client_order_id": cid,
+                    "venue_client_id": None,
+                    "side": "buy",
+                    "status": "open",
+                    "fill_price": None,
+                    "fill_size": None,
+                    "cum_fill_size": None,
+                    "fee": None,
+                    "fee_asset": None,
+                    "exec_id": None,
+                    "trade_id": None,
+                    "error": None,
+                    "venue_timestamp": now + timedelta(seconds=1),
+                    "received_at": now + timedelta(seconds=1),
+                    "wallet_public_id": wallet,
+                }
+            )
+            async with repo.session() as session:
+                assert await halt_target_id(session, cancel) == real_id
+            assert (
+                await cancel_target_exchange_order_id(
+                    repo, cid, "kraken", now + timedelta(seconds=2), scope=cancel
+                )
+                == real_id
+            )
+            assert (
+                await resolve_and_hydrate_awaiting_target_cancel(repo, cancel, stamp) == "hydrated"
+            )
+            hydrated = await repo.get_trade_command_by_public_id(
+                cancel_id, now + timedelta(seconds=5)
+            )
+            assert hydrated is not None
+            assert hydrated["exchange_order_id"] == real_id
+
+            await repo.insert_venue_event(
+                {
+                    "timestamp": now + timedelta(seconds=2),
+                    "session_id": "s1",
+                    "sequence_id": 8,
+                    "event_type": "order_accepted",
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet[-12:]}",
+                    "command_public_id": target_cmd_id,
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "exchange_order_id": "OREAL-CONFLICT-99",
+                    "client_order_id": cid,
+                    "venue_client_id": None,
+                    "side": "buy",
+                    "status": "open",
+                    "fill_price": None,
+                    "fill_size": None,
+                    "cum_fill_size": None,
+                    "fee": None,
+                    "fee_asset": None,
+                    "exec_id": None,
+                    "trade_id": None,
+                    "error": None,
+                    "venue_timestamp": now + timedelta(seconds=2),
+                    "received_at": now + timedelta(seconds=2),
+                    "wallet_public_id": wallet,
+                }
+            )
+            async with repo.session() as session:
+                with pytest.raises(MultipleResultsFound):
+                    await halt_target_id(session, cancel)
+        finally:
+            await repo.engine.dispose()
+
+        mock_store = _make_repo()
+        mock_store.get_exchange_order_id_for_client_order_id = AsyncMock(return_value="   ")
+        mock_store.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd(exchange_order_id="   ")
+        )
+        mock_store.get_order_lifecycle_events = AsyncMock(return_value=[])
+        assert (
+            await resolve_and_hydrate_awaiting_target_cancel(
+                mock_store,
+                _make_cmd(command_type="cancel", status=TradeCommandStatusEnum.AWAITING_TARGET),
+                CancelHydrationStamp(bus_time=now, session_id="s1", sequence_id=21),
+            )
+            == "unresolved"
+        )
+
+    @pytest.mark.asyncio
+    async def test_whitespace_command_id_falls_through_to_wallet_accepted_fact(
+        self, tmp_path: Path
+    ) -> None:
+        """Legacy whitespace command IDs never mask accepted wallet reservation facts.
+
+        Given: a live Kraken TradeCommand carrying whitespace-only space/tab/newline as
+            exchange_order_id and an accepted LiveWalletReservationFact carrying
+            ``actual-venue-id``, plus a second blank command without an accepted fact,
+        When: halt_target_id and inventory_command resolve the venue order ID,
+        Then: halt_target_id returns ``actual-venue-id`` (and raises on conflict),
+            and inventory_command matches by accepted fact or local client ID fallback.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'halt_ws_fact.db'}")
+        await repo.create_all()
+        now = datetime.now(UTC)
+        wallet = "00000000-0000-7000-8000-000000000088"
+        wallet_other = "00000000-0000-7000-8000-000000000089"
+        cid = "cid-ws-fact-1"
+        cid_no_fact = "cid-ws-nofact-2"
+        try:
+            _, cmd_id = await repo.insert_trade_command(
+                {
+                    "timestamp": now,
+                    "session_id": "s1",
+                    "sequence_id": 1,
+                    "command_type": "create",
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet[-12:]}",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "origin": "live",
+                    "strategy_id": "strat-1",
+                    "client_order_id": cid,
+                    "venue_client_id": cid,
+                    "exchange_order_id": " \t\n",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": 1.0,
+                    "price": 100.0,
+                    "status": TradeCommandStatusEnum.ACCEPTED,
+                    "wallet_public_id": wallet,
+                    "created_at": now,
+                }
+            )
+            _, no_fact_cmd_id = await repo.insert_trade_command(
+                {
+                    "timestamp": now,
+                    "session_id": "s1",
+                    "sequence_id": 2,
+                    "command_type": "create",
+                    "shard_key": f"kraken.BTC-USD.live.w{wallet_other[-12:]}",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "mode": "live",
+                    "origin": "live",
+                    "strategy_id": "strat-1",
+                    "client_order_id": cid_no_fact,
+                    "venue_client_id": cid_no_fact,
+                    "exchange_order_id": " \t\n",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": 1.0,
+                    "price": 100.0,
+                    "status": TradeCommandStatusEnum.DISPATCHED,
+                    "wallet_public_id": wallet_other,
+                    "created_at": now,
+                }
+            )
+            async with repo.session() as session:
+                session.add(
+                    LiveWalletReservation(
+                        wallet_id=wallet, client_id=cid, intent={}, upper_eur="100"
+                    )
+                )
+                await session.flush()
+                session.add(
+                    LiveWalletReservationFact(
+                        wallet_id=wallet,
+                        client_id=cid,
+                        fact="accepted",
+                        recorded_at=now,
+                        detail={"exchange_id": "actual-venue-id"},
+                    )
+                )
+                await session.commit()
+
+            cancel = _make_cmd(
+                public_id="cancel-ws-fact-1",
+                command_type="cancel",
+                idempotency_key=f"{LIVE_HALT_CANCEL_KEY_PREFIX}:ep-ws:{cid}:1",
+                supersedes_command_id=cmd_id,
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                client_order_id=cid,
+                wallet_public_id=wallet,
+                status=TradeCommandStatusEnum.AWAITING_TARGET,
+            )
+            async with repo.session() as session:
+                assert await halt_target_id(session, cancel) == "actual-venue-id"
+                matched = await inventory_command(
+                    session, wallet, ("kraken", "BTC-USD"), "actual-venue-id", cid
+                )
+                assert matched is not None and matched.public_id == cmd_id
+                assert (
+                    await inventory_command(
+                        session, wallet, ("kraken", "BTC-USD"), "other-venue-id", cid
+                    )
+                    is None
+                )
+                fallback = await inventory_command(
+                    session, wallet_other, ("kraken", "BTC-USD"), "unknown-id", cid_no_fact
+                )
+                assert fallback is not None and fallback.public_id == no_fact_cmd_id
+
+            await repo.advance_trade_command_lifecycle(
+                public_id=cmd_id,
+                expected_status=TradeCommandStatusEnum.ACCEPTED,
+                new_status=TradeCommandStatusEnum.ACCEPTED,
+                bus_time=now + timedelta(seconds=1),
+                session_id="s1",
+                sequence_id=3,
+                exchange_order_id="conflict-venue-id",
+            )
+            async with repo.session() as session:
+                with pytest.raises(MultipleResultsFound):
+                    await halt_target_id(session, cancel)
+        finally:
+            await repo.engine.dispose()

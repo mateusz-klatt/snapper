@@ -2,6 +2,7 @@
 
 from collections.abc import Collection
 
+from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository_types import VenueEventRow
 
 _FILL_FIELDS = (
@@ -9,7 +10,6 @@ _FILL_FIELDS = (
     "exchange",
     "instrument",
     "mode",
-    "wallet_public_id",
     "client_order_id",
     "exchange_order_id",
     "cum_fill_size",
@@ -25,7 +25,6 @@ _LIVE_IDENTITY_FIELDS = (
     "exchange",
     "instrument",
     "mode",
-    "wallet_public_id",
     "client_order_id",
     "exchange_order_id",
     "cum_fill_size",
@@ -51,9 +50,15 @@ def fill_aliases(event: VenueEventRow) -> tuple[str, ...]:
     )
 
 
+def _fill_wallet_identity(event: VenueEventRow) -> str | None:
+    """Canonicalize wallet UUIDs while preserving missing and opaque wallet IDs."""
+    wallet = event.get("wallet_public_id")
+    return canonical_wallet(wallet) if wallet is not None else None
+
+
 def _fill_witness(event: VenueEventRow) -> tuple[object, ...]:
     """Identify one fill by its native identifiers, scope, lineage and economics."""
-    return (event.get("exec_id"), event.get("trade_id")) + tuple(
+    return (event.get("exec_id"), event.get("trade_id"), _fill_wallet_identity(event)) + tuple(
         event.get(field) for field in _FILL_FIELDS
     )
 
@@ -110,7 +115,9 @@ def aliases_cover_same_fills(
 
 def _live_identity_matches(durable: VenueEventRow, live: VenueEventRow) -> bool:
     """Match stable order and cumulative identity without comparing absorbed deltas."""
-    return all(durable.get(field) == live.get(field) for field in _LIVE_IDENTITY_FIELDS)
+    return _fill_wallet_identity(durable) == _fill_wallet_identity(live) and all(
+        durable.get(field) == live.get(field) for field in _LIVE_IDENTITY_FIELDS
+    )
 
 
 def resolve_live_fill_event(

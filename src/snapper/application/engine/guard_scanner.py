@@ -830,7 +830,7 @@ class PairedExecutionGuardScanner:
         round starts it again. A leg that is flat by now does not wait.
         """
         async with self._repo.session() as session:
-            since = await paired_leg_open_since(session, leg["public_id"])
+            since = await paired_leg_open_since(session, leg["group_public_id"], leg["public_id"])
         if since is None:
             return timedelta(0)
         return now - max(since, group["halted_at"] or group["timestamp"])

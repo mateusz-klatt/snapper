@@ -618,11 +618,18 @@ is the guard working as intended, not a regression.
 ### Ambiguous submits — the UNKNOWN order state
 
 On every venue client, an otherwise-successful submit response whose
-snapshot or venue order id is missing or empty is placement-unproven
+snapshot is missing or whose venue order id is unusable is placement-unproven
 and enters this ambiguity path; it never directly fabricates REJECTED.
+An id is usable when it is text that is not blank. It is never trimmed or
+converted from another type, so a null Kraken `txid` counts as missing.
 The same applies to a submit that fails *after the request may have left
 the process* (request timeout, connection reset, gateway 5xx, or an
 unparseable success body) where the adapter can establish that timing.
+
+Adoption has the same check. When a lookup finds the order but returns an
+unusable id, the executor logs CRITICAL and does not adopt it. The venue did
+answer, so this never counts as proof that the order is absent. The command
+stays unresolved and later sweeps ask again. Check the order on the venue.
 On the Kraken Spot
 ccxt path the same treatment covers a submit whose placement is simply
 *unproven*: a venue error ccxt could not classify — the bare
@@ -951,10 +958,13 @@ closed order with conflicting fill evidence still count. A sibling with
 multiple claims counts once. Margin exits also require reduce-only. The
 command needs its own matching reservation. A projection checkpoint, a cached guard or
 the reduce-only flag alone cannot establish inventory. A failed proof
-raises `order-resolution-pending`. An exit does not give up on that code. A
-stop or trailing plan stays armed, retries with a backoff of 2 to 30 seconds and
+raises `order-resolution-pending`. Wallet evidence that is missing, older than 90
+seconds or unreadable raises `live_wallet_exposure_unverifiable`. An exit does not
+give up on either code. A stop or trailing plan stays armed, retries with a backoff of 2 to 30 seconds and
 alerts after 60 seconds. After fresh evidence arrives, the close can therefore
-still wait up to 30 seconds. A one-shot sell returns to the next poll until its exit deadline. A
+still wait up to 30 seconds. The alert also covers a committed close that expires
+without being sent and is replaced: it counts from the commit of the first close until the
+venue accepts or fills the close. A one-shot sell returns to the next poll until its exit deadline. A
 refused paired compensation goes to an operator at once, and a refused one-shot
 buy is an incident. Other orders are refused at once.
 Paper commands and cancels do not require a live CREATE guard.

@@ -77,6 +77,7 @@ from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
@@ -2581,7 +2582,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 message=f"Walutomat accepted the submit but the response lacks orderId "
                 f"(order may exist): {result}",
             ) from e
-        if not isinstance(order_id, str) or not order_id:
+        if not is_usable_venue_order_id(order_id):
             raise AmbiguousOrderSubmitError(
                 client_order_id=submit_id,
                 instrument=request.symbol,
@@ -2704,6 +2705,8 @@ class WalutomatExchangeClient(ExchangeClientBase):
         Raises:
             RuntimeError: If not connected, not authenticated, or the venue
                 returns a non-success envelope.
+            ValueError: If the venue returns an unusable or mismatched order id
+                or malformed fill amounts.
         """
         client = self._require_authenticated()
         endpoint = f"/api/v2.0.0/market_fx/orders?orderId={order_id}"
@@ -2718,10 +2721,12 @@ class WalutomatExchangeClient(ExchangeClientBase):
         rows = result.get("result")
         if not rows:
             return None
-        return self._parse_walutomat_order_fill_legs(rows[0])
+        return self._parse_walutomat_order_fill_legs(rows[0], order_id)
 
     @staticmethod
-    def _parse_walutomat_order_fill_legs(order_data: dict[str, Any]) -> VenueOrderFillLegs:
+    def _parse_walutomat_order_fill_legs(
+        order_data: dict[str, Any], expected_order_id: str
+    ) -> VenueOrderFillLegs:
         """Parse a Walutomat order payload into its cumulative per-leg fill totals.
 
         Uses the venue's direct ``boughtCurrency`` / ``soldCurrency`` fields (no
@@ -2732,15 +2737,28 @@ class WalutomatExchangeClient(ExchangeClientBase):
 
         Args:
             order_data: Raw order object from the market_fx/orders response.
+            expected_order_id: Order id that was requested from the venue.
 
         Returns:
             The order's cumulative bought/sold/commission legs.
 
         Raises:
-            ValueError: If a required amount field is missing or malformed.
+            ValueError: If the order id is missing, unusable, or does not match
+                ``expected_order_id``, or if a required amount field is missing
+                or malformed.
         """
+        raw_order_id = order_data.get("orderId")
+        if not is_usable_venue_order_id(raw_order_id):
+            raise ValueError(
+                f"Walutomat order fill legs returned unusable orderId: {raw_order_id!r}"
+            )
+        if raw_order_id != expected_order_id:
+            raise ValueError(
+                f"Walutomat order fill legs returned orderId {raw_order_id!r}, "
+                f"expected {expected_order_id!r}"
+            )
         return VenueOrderFillLegs(
-            order_id=str(order_data["orderId"]),
+            order_id=raw_order_id,
             bought_amount=_parse_walutomat_decimal(order_data["boughtAmount"]),
             sold_amount=_parse_walutomat_decimal(order_data["soldAmount"]),
             commission_amount=_parse_walutomat_decimal(order_data.get("commissionAmount") or "0"),
