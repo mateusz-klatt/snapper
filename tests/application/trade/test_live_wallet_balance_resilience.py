@@ -53,7 +53,12 @@ async def wallet_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
 
 
 def test_spot_valuation_asset_maps_only_documented_earn_suffixes() -> None:
-    """Map documented Kraken Earn suffixes without blind suffix stripping or EUR.HOLD aliasing."""
+    """Map documented Kraken Earn suffixes without blind suffix stripping or EUR.HOLD aliasing.
+
+    Given: Canonical Earn, held, fee, and bare-suffix balance currency codes.
+    When: Each currency code is mapped through spot_valuation_asset.
+    Then: Only documented Earn suffixes map to the base asset while held and fee codes stay exact.
+    """
     assert spot_valuation_asset("BTC.F") == "BTC"
     assert spot_valuation_asset("ETH.S") == "ETH"
     assert spot_valuation_asset("SOL.M") == "SOL"
@@ -66,7 +71,12 @@ def test_spot_valuation_asset_maps_only_documented_earn_suffixes() -> None:
 
 
 def test_wallet_decimal_rejects_invalid_strings_as_value_error() -> None:
-    """Convert InvalidOperation on non-numeric strings into ValueError."""
+    """Convert InvalidOperation on non-numeric strings into ValueError.
+
+    Given: A non-numeric string quantity from a raw balance or persisted document.
+    When: wallet_decimal validates the quantity.
+    Then: A ValueError is raised without leaking InvalidOperation.
+    """
     with pytest.raises(ValueError, match="Invalid wallet quantity"):
         wallet_decimal("not-a-number")
 
@@ -169,7 +179,12 @@ async def test_unpriced_nonzero_balances_refuse_buys_but_permit_covered_exits(
 async def test_nonzero_dust_requires_fresh_mark_for_buys_without_blocking_covered_exit(
     wallet_case: WalletCase,
 ) -> None:
-    """Price tiny nonzero dust with fresh marks and fail closed when the dust mark goes stale."""
+    """Price tiny nonzero dust with fresh marks and fail closed when the dust mark goes stale.
+
+    Given: A wallet holding 0.3 BTC and tiny 0.00001 ETH dust with a fresh ETH-EUR mark.
+    When: The ETH-EUR mark becomes stale before a new buy and a covered BTC exit.
+    Then: The buy refuses naming ETH while the covered BTC exit still admits and sends.
+    """
     eth_instrument_id = await _add_pair(wallet_case, "ETH", "EUR", 2000.0)
     wallet_case.venue.balances = {"ZEUR": "500", "XXBT": "0.3", "XETH": "0.00001"}
     await wallet_case.gate().refresh()
@@ -217,7 +232,12 @@ async def test_corrupt_or_duplicate_balance_rows_isolate_to_unresolved(
     bad_balances: dict[str, str],
     expected_key: str,
 ) -> None:
-    """Isolate corrupt, negative, duplicate, or CCXT-truncatable keys into unresolved."""
+    """Isolate corrupt, negative, duplicate, or CCXT-truncatable keys into unresolved.
+
+    Given: Clean 0.3 XXBT balance paired with a corrupt, duplicate, or ambiguous raw balance row.
+    When: KrakenExchangeClient reads wallet spot totals.
+    Then: The faulty currency key lands only in unresolved while clean BTC stays held.
+    """
     payload = {"XXBT": "0.3", **bad_balances}
     totals = await _read_totals_with_payload(wallet_case, payload)
     assert expected_key in totals.unresolved
@@ -228,7 +248,12 @@ async def test_corrupt_or_duplicate_balance_rows_isolate_to_unresolved(
 async def test_non_string_settlement_and_ccxt_none_currency_fail_closed(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Handle boolean settlement payloads and CCXT currency-code degradation fail-closed."""
+    """Handle boolean settlement payloads and CCXT currency-code degradation fail-closed.
+
+    Given: A boolean ZEUR private payload and a degraded CCXT safe_currency_code returning None.
+    When: Spot totals and LiveLoss account balances are read from the client.
+    Then: Spot totals classify EUR and unnamed asset as unresolved and LiveLoss raises ValueError.
+    """
     monkeypatch.setattr(
         wallet_case.client,
         "_read_oneshot_private_result",
@@ -266,7 +291,12 @@ async def test_malformed_alias_collision_refuses_presend_in_both_orders_and_matc
     wallet_case: WalletCase,
     ambiguous_balances: dict[str, str],
 ) -> None:
-    """Refuse presend when a malformed alias or nameless row taints BTC in either order."""
+    """Refuse presend when a malformed alias or nameless row taints BTC in either order.
+
+    Given: An admitted 0.2 BTC-EUR sell and a presend Balance read with a colliding or nameless key.
+    When: Spot totals round-trip through WalletEvidence and presend submit runs.
+    Then: Held BTC becomes unproven in both representations and submit refuses with zero venue sends.
+    """
     wallet_case.venue.balances = {"XXBT": "0.3", "ZEUR": "500"}
     await wallet_case.gate().refresh()
     sell = wallet_case.request(0.2, OrderSideEnum.SELL)
@@ -290,7 +320,12 @@ async def test_malformed_alias_collision_refuses_presend_in_both_orders_and_matc
 async def test_unrelated_malformed_alias_still_permits_covered_btc_exit(
     wallet_case: WalletCase,
 ) -> None:
-    """Keep unrelated identifiable malformed aliases isolated so covered BTC exits proceed."""
+    """Keep unrelated identifiable malformed aliases isolated so covered BTC exits proceed.
+
+    Given: An admitted 0.2 BTC-EUR sell covered by 0.3 BTC and a malformed XETH row at presend.
+    When: The gate submits the covered BTC sell.
+    Then: Unrelated ETH stays isolated in unresolved and the covered BTC exit is sent once.
+    """
     wallet_case.venue.balances = {"XXBT": "0.3", "ZEUR": "500"}
     await wallet_case.gate().refresh()
     sell = wallet_case.request(0.2, OrderSideEnum.SELL)
@@ -315,7 +350,12 @@ async def test_malformed_or_unidentifiable_balance_keeps_filled_reservation_open
     wallet_case: WalletCase,
     corrupt_balances: dict[str, str],
 ) -> None:
-    """Withhold settlement and closure when malformed or nameless rows hide the traded asset."""
+    """Withhold settlement and closure when malformed or nameless rows hide the traded asset.
+
+    Given: A filled 0.2 BTC-EUR buy followed by corrupt or nameless balance snapshots past delay.
+    When: Reconciliation runs on the corrupt snapshots and later on two clean snapshots.
+    Then: Corrupt snapshots keep the reservation unsettled until two clean reads settle and close it.
+    """
     wallet_case.venue.balances = {"ZEUR": "500", "XXBT": "0.4"}
     await wallet_case.gate().refresh()
     order = wallet_case.request(0.2)
@@ -347,7 +387,12 @@ async def _read_totals_with_payload(
 async def test_unrelated_unresolved_asset_allows_btc_exit_and_settlement_but_blocks_buy(
     wallet_case: WalletCase,
 ) -> None:
-    """Allow covered BTC exits and BTC reservation settlement while ETH is unresolved."""
+    """Allow covered BTC exits and BTC reservation settlement while ETH is unresolved.
+
+    Given: A filled 0.2 BTC-EUR buy and snapshots carrying negative XETH alongside clean BTC/EUR.
+    When: Settlement runs and the wallet attempts a new BTC buy and a covered BTC sell.
+    Then: BTC settles and closes, persisted ETH round-trips unresolved, buys refuse, and exits send.
+    """
     wallet_case.venue.balances = {"ZEUR": "500", "XXBT": "0.4"}
     await wallet_case.gate().refresh()
     order = wallet_case.request(0.2)
@@ -387,7 +432,12 @@ async def test_unrelated_unresolved_asset_allows_btc_exit_and_settlement_but_blo
 
 
 def test_wallet_evidence_agrees_checks_every_leg_and_rejects_conflicting_document() -> None:
-    """Refuse agreement when base, quote, or settlement currency is unresolved."""
+    """Refuse agreement when base, quote, or settlement currency is unresolved.
+
+    Given: Clean and leg-unresolved WalletEvidence snapshots plus conflicting unresolved documents.
+    When: Agreement is evaluated across cash and margin terms and conflicting documents decode.
+    Then: Traded or settlement leg faults refuse cash agreement and overlapping balances raise.
+    """
     clean = WalletEvidence({"BTC": Decimal("0.5"), "USD": Decimal("100")}, {})
     usd_broken = WalletEvidence({"BTC": Decimal("0.5")}, {}, (), {"USD": "duplicate"})
     eur_broken = WalletEvidence({"BTC": Decimal("0.5")}, {}, (), {"EUR": "duplicate"})
@@ -419,7 +469,12 @@ def test_wallet_evidence_agrees_checks_every_leg_and_rejects_conflicting_documen
 async def test_undecodable_prior_snapshot_breaks_pair_fail_closed_without_failing_refresh(
     wallet_case: WalletCase,
 ) -> None:
-    """Recover from a corrupt prior LiveWalletObservation without failing the new snapshot."""
+    """Recover from a corrupt prior LiveWalletObservation without failing the new snapshot.
+
+    Given: A persisted LiveWalletObservation whose JSON evidence was corrupted on disk.
+    When: A subsequent wallet observation refresh and order admission run.
+    Then: Refresh ignores the undecodable prior row fail-closed and writes a usable fresh snapshot.
+    """
     await wallet_case.observation("0.3")
     async with wallet_case.primary.session() as session:
         await session.execute(
@@ -457,7 +512,12 @@ async def test_read_account_balances_rejects_malformed_or_duplicate_codes_in_par
     wallet_case: WalletCase,
     bad_balances: dict[str, str],
 ) -> None:
-    """Enforce identical currency-code validation in LiveLoss read_account_balances."""
+    """Enforce identical currency-code validation in LiveLoss read_account_balances.
+
+    Given: Malformed, empty, trailing-dot, duplicate-alias, or non-numeric Kraken Balance payloads.
+    When: LiveLoss calls read_account_balances on the Kraken client.
+    Then: Every invalid payload raises ValueError fail-closed.
+    """
     wallet_case.venue.balances = bad_balances
     with pytest.raises(ValueError):
         await wallet_case.client.read_account_balances()
@@ -466,7 +526,12 @@ async def test_read_account_balances_rejects_malformed_or_duplicate_codes_in_par
 async def test_live_loss_and_wallet_valuation_parity_for_earn_and_eur_hold(
     wallet_case: WalletCase,
 ) -> None:
-    """Verify LiveLoss and wallet admission agree on Earn pricing and nonzero EUR.HOLD refusal."""
+    """Verify LiveLoss and wallet admission agree on Earn pricing and nonzero EUR.HOLD refusal.
+
+    Given: Kraken balances with spot, Earn, and zero EUR.HOLD first, then nonzero EUR.HOLD.
+    When: LiveLoss reads marks and computes account equity readings.
+    Then: Earn balances price at underlying marks while nonzero EUR.HOLD flags readings_disagree.
+    """
     await _add_pair(wallet_case, "ETH", "EUR", 100.0)
     wallet_case.venue.balances = {
         "ZEUR": "40",
@@ -503,7 +568,12 @@ async def test_live_loss_and_wallet_valuation_parity_for_earn_and_eur_hold(
 async def test_supervised_cash_round_trip_with_earn_zero_hold_and_marked_dust(
     wallet_case: WalletCase,
 ) -> None:
-    """Complete a cash BTC-EUR buy, settlement, and covered sell with Earn and zero EUR.HOLD."""
+    """Complete a cash BTC-EUR buy, settlement, and covered sell with Earn and zero EUR.HOLD.
+
+    Given: Spot EUR, zero EUR.HOLD, Earn balances, and marked ETH dust on a live Kraken account.
+    When: A cash BTC-EUR buy fills and closes, followed by a covered BTC-EUR sell that closes.
+    Then: Both reservations settle and close cleanly across the full supervised round trip.
+    """
     await _add_pair(wallet_case, "ETH", "EUR", 100.0)
     wallet_case.venue.balances = {
         "ZEUR": "500",
