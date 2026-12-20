@@ -73,6 +73,7 @@ from snapper.data.repository_types import ApnsAdmissionRefusal
 from snapper.data.repository_types import ApnsAdmissionRequest
 from snapper.data.repository_types import ApnsAdmissionResult
 from snapper.data.repository_types import DeviceAlertPrefUpsertRow
+from snapper.data.repository_types import NotificationDeviceRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
 from snapper.data.repository_types import UserAlertDefaultUpsertRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -5493,6 +5494,95 @@ async def test_crash_after_safety_alert_commit_leaves_queued_delivery(
     await restarted._drain_outbox(_ts(2))
     provider.send.assert_awaited_once()
     assert not await repo.list_queued_deliveries_all()
+
+
+async def _seed_overlapping_apns_attempts(
+    repo: SQLAlchemyRepository,
+) -> tuple[AlertDeliveryRow, NotificationDeviceRow, AlertEventRow]:
+    """Provide one delivery to both the live fan-out and the retry loop."""
+    user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+    await _seed_user(repo, user)
+    device_pid = await _seed_device(repo, user)
+    device = (await repo.list_active_notification_devices_for_user(user))[0]
+    event = await _seed_alert_event(repo, user)
+    await _seed_queued_delivery(
+        repo, event_public_id=event["public_id"], device_public_id=device_pid, user_public_id=user
+    )
+    (row,) = await repo.list_deliveries_ready_for_retry(_ts(1))
+    return row, device, event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued_first", [False, True], ids=["live-first", "retry-first"])
+@pytest.mark.parametrize("cancel_first", [False, True], ids=["timeout", "cancel"])
+async def test_live_and_retry_share_one_in_flight_delivery(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    queued_first: bool,
+    cancel_first: bool,
+) -> None:
+    """Overlapping live and queued attempts charge once and leave retries possible.
+
+    Given a delivery visible to both live fan-out and the retry loop,
+    when one path competes during scope validation and again during the APNs call,
+    then only the first attempt is charged. After timeout or cancellation a due
+    retry uses the original APNs ID.
+    """
+    row, device, event = await _seed_overlapping_apns_attempts(repo)
+    pid = row["public_id"]
+    sidecar, apns = _make_sidecar(repo, clock=lambda: _ts(1))
+    checking, resume_check = asyncio.Event(), asyncio.Event()
+    sending, finish_send = asyncio.Event(), asyncio.Event()
+
+    async def attempt(*, queued: bool) -> None:
+        """Enter the same delivery through either dispatch path."""
+        if queued:
+            await sidecar._attempt_on_queued_row(row, _ts(1))
+        else:
+            await sidecar._attempt_once(pid, device, event, _ts(1))
+
+    async def pause_scope(*_args: object) -> bool:
+        """Hold the owner at the first await before either path can charge."""
+        assert not checking.is_set() or resume_check.is_set()
+        checking.set()
+        await resume_check.wait()
+        return False
+
+    async def pause_send(**_kwargs: object) -> ApnsSendResult:
+        """Stay in flight until the test cancels the owner or triggers a timeout."""
+        assert not sending.is_set()
+        sending.set()
+        await finish_send.wait()
+        raise TimeoutError("APNs timeout")
+
+    scope = AsyncMock(side_effect=pause_scope)
+    monkeypatch.setattr(sidecar._scope_revalidator, "should_skip_send", scope)
+    apns.send.side_effect = pause_send
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        owner = group.create_task(attempt(queued=queued_first))
+        await checking.wait()
+        await attempt(queued=not queued_first)
+        scope.assert_awaited_once()
+        resume_check.set()
+        await sending.wait()
+        await attempt(queued=not queued_first)
+        apns.send.assert_awaited_once()
+        if cancel_first:
+            owner.cancel()
+        else:
+            finish_send.set()
+
+    assert owner.cancelled() is cancel_first
+    (due,) = await repo.list_deliveries_ready_for_retry(_ts(2))
+    assert due["attempt_count"] == 1
+    assert due["next_attempt_at"] == (None if cancel_first else _ts(1) + timedelta(seconds=30))
+    apns.send.side_effect = None
+    _pin_clock(sidecar, _ts(2))
+    await sidecar._attempt_on_queued_row(due, _ts(2))
+    final = await repo.get_delivery_by_public_id(pid)
+    assert final is not None and final["status"] == "sent" and final["attempt_count"] == 2
+    ids = [call.kwargs["options"].notification_id for call in apns.send.await_args_list]
+    assert ids == [_apns_notification_id(pid)] * 2
 
 
 @pytest.mark.asyncio

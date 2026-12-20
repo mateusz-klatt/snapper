@@ -19,6 +19,7 @@ import ssl
 from dataclasses import dataclass
 from typing import Final
 from typing import NoReturn
+from weakref import WeakValueDictionary
 
 import httpx
 from aioapns import APNs as _AioApns
@@ -426,6 +427,12 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
     slot and recording ``stream_id`` in ``request_streams``.
     """
 
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Create a separate set of in-flight notification IDs for each connection."""
+        self._delivery_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._disconnected = False
+        super().connection_made(transport)
+
     def _prune_done_requests(self) -> None:
         """Drop already-completed or cancelled request futures before aioapns touches them."""
         done_ids = [nid for nid, fut in self.requests.items() if fut.done()]
@@ -442,6 +449,22 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
         return None
 
     async def send_notification(self, request: NotificationRequest) -> NotificationResult:
+        """Serialize attempts sharing aioapns' response key without blocking unrelated IDs.
+
+        Senders and waiters retain the lock while the weak map drops idle IDs.
+        A waiter cancelled before acquiring the lock must leave the active
+        stream untouched. A successful response can precede its END_STREAM,
+        so retire the old mapping before another attempt reuses the ID.
+        """
+        lock = self._delivery_locks.setdefault(request.notification_id, asyncio.Lock())
+        async with lock:
+            if self._disconnected:
+                raise ApnsConnectionClosed("APNs connection closed while waiting to send")
+            result = await self._send_on_stream(request)
+            self._drop_stream_mapping(request.notification_id)
+            return result
+
+    async def _send_on_stream(self, request: NotificationRequest) -> NotificationResult:
         """Release the acquired stream slot once if cancelled before ``StreamEnded``."""
         try:
             return await super().send_notification(request)
@@ -469,7 +492,7 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
         """Ignore late error payloads for cancelled requests without losing ``stream_id``."""
         self._prune_done_requests()
         notification_id = self.request_streams.get(stream_id)
-        if notification_id is not None and notification_id not in self.requests:
+        if notification_id is None or notification_id not in self.requests:
             return
         super().on_data_received(raw_data, stream_id)
 
@@ -500,6 +523,7 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Clear done futures and stream maps so disconnect never skips channel destroy."""
+        self._disconnected = True
         self._prune_done_requests()
         self.request_streams.clear()
         self.request_statuses.clear()

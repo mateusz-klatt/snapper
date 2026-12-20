@@ -3,9 +3,8 @@
 Exercises the ``ApnsClientPool`` routing layer + the
 ``_map_result`` / ``_status_code_from`` / ``_coarse_status``
 helpers that translate ``aioapns`` responses into the outbox-
-friendly ``ApnsSendResult`` shape. The aioapns client itself is
-always mocked — the tests assert our routing semantics, not
-Apple's HTTP/2 stack.
+friendly ``ApnsSendResult`` shape. Routing tests mock the client.
+Protocol tests exchange HTTP/2 frames with an in-memory server.
 """
 
 import asyncio
@@ -638,6 +637,148 @@ async def _receive_h2_requests(
     events = server.receive_data(bytes(transport.written))
     transport.written.clear()
     return [e for e in events if isinstance(e, RequestReceived)]
+
+
+async def _receive_notification_stream(
+    transport: _FakeH2Transport, server: H2Connection, notification_id: str
+) -> int:
+    """Require exactly one new request with the expected APNs identifier."""
+    (request,) = await _receive_h2_requests(transport, server)
+    assert dict(request.headers)[b"apns-id"] == notification_id.encode("ascii")
+    return request.stream_id
+
+
+class TestProtocolNotificationIdentity:
+    """Concurrent attempts sharing one APNs identifier keep independent responses."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "protocol_cls",
+        [_TimeoutSafeDevelopmentClientProtocol, _TimeoutSafeProductionClientProtocol],
+        ids=["sandbox-protocol", "production-protocol"],
+    )
+    async def test_duplicate_waits_while_another_id_progresses_and_late_end_is_isolated(
+        self, protocol_cls: type[_TimeoutSafeProtocolMixin]
+    ) -> None:
+        """A late stream end must not consume the next attempt's response.
+
+        Given: Two sends share an identifier and a third uses a different one.
+        When: The first succeeds on headers and ends during the second response.
+        Then: The independent send proceeds immediately and the retry gets its own body.
+        """
+        protocol, transport, server = _connected_h2_pair(
+            protocol_cls, asyncio.get_running_loop(), max_concurrent_streams=2
+        )
+        shared_id = str(UUID(int=1))
+        other_id = str(UUID(int=2))
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                first = tasks.create_task(protocol.send_notification(_request(shared_id)))
+                first_stream = await _receive_notification_stream(transport, server, shared_id)
+                retry = tasks.create_task(protocol.send_notification(_request(shared_id)))
+                other = tasks.create_task(protocol.send_notification(_request(other_id)))
+                other_stream = await _receive_notification_stream(transport, server, other_id)
+                server.send_headers(
+                    other_stream, [(":status", "403"), ("apns-id", other_id)], end_stream=True
+                )
+                protocol.data_received(server.data_to_send())
+                assert (await other).status == "403"
+                assert await _receive_h2_requests(transport, server) == []
+                assert not first.done() and not retry.done()
+
+                server.send_headers(first_stream, [(":status", "200"), ("apns-id", shared_id)])
+                protocol.data_received(server.data_to_send())
+                assert (await first).status == "200"
+                retry_stream = await _receive_notification_stream(transport, server, shared_id)
+                assert retry_stream != first_stream
+                server.send_headers(retry_stream, [(":status", "400"), ("apns-id", shared_id)])
+                server.end_stream(first_stream)
+                protocol.data_received(server.data_to_send())
+                assert not protocol.requests[shared_id].done()
+                assert protocol.request_streams == {retry_stream: shared_id}
+                assert protocol.free_channels._value == 1
+
+                server.send_data(retry_stream, b'{"reason":"BadDeviceToken"}', end_stream=True)
+                protocol.data_received(server.data_to_send())
+                result = await retry
+                assert (result.notification_id, result.status, result.description) == (
+                    shared_id,
+                    "400",
+                    "BadDeviceToken",
+                )
+                assert not protocol.requests and not protocol.request_streams
+                assert not protocol.request_statuses
+                assert protocol.free_channels._value == 2
+        finally:
+            protocol.connection_lost(None)
+
+    @pytest.mark.asyncio
+    async def test_cancelling_duplicate_waiter_preserves_the_active_send(self) -> None:
+        """A cancelled duplicate leaves the active request intact.
+
+        Given: A request owns a stream and a second send waits for the same identifier.
+        When: The caller cancels the waiter before the server replies.
+        Then: The original future receives the success response and both slots are free.
+        """
+        protocol, transport, server = _connected_h2_pair(
+            _TimeoutSafeDevelopmentClientProtocol,
+            asyncio.get_running_loop(),
+            max_concurrent_streams=2,
+        )
+        shared_id = str(UUID(int=1))
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                first = tasks.create_task(protocol.send_notification(_request(shared_id)))
+                stream = await _receive_notification_stream(transport, server, shared_id)
+                pending = protocol.requests[shared_id]
+                waiter = tasks.create_task(protocol.send_notification(_request(shared_id)))
+                assert await _receive_h2_requests(transport, server) == []
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+                assert protocol.requests[shared_id] is pending
+                assert protocol.request_streams == {stream: shared_id}
+                assert protocol.free_channels._value == 1
+                server.send_headers(
+                    stream, [(":status", "200"), ("apns-id", shared_id)], end_stream=True
+                )
+                protocol.data_received(server.data_to_send())
+                assert (await first).status == "200"
+                assert protocol.free_channels._value == 2
+        finally:
+            protocol.connection_lost(None)
+
+    @pytest.mark.asyncio
+    async def test_disconnect_fails_both_senders_without_opening_a_duplicate_stream(self) -> None:
+        """A blocked duplicate observes the same disconnect as the active sender.
+
+        Given: One send is in flight and its duplicate is waiting.
+        When: The connection drops before the server sends any response.
+        Then: Both sends fail with a connection error and no retry reaches the wire.
+        """
+        protocol, transport, server = _connected_h2_pair(
+            _TimeoutSafeDevelopmentClientProtocol,
+            asyncio.get_running_loop(),
+            max_concurrent_streams=2,
+        )
+        shared_id = str(UUID(int=1))
+
+        async def send_until_disconnect() -> None:
+            """Expect the active request and its queued retry to observe the same closure."""
+            with pytest.raises(ApnsConnectionClosed):
+                await protocol.send_notification(_request(shared_id))
+
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(send_until_disconnect())
+            await _receive_notification_stream(transport, server, shared_id)
+            waiter = tasks.create_task(send_until_disconnect())
+            assert await _receive_h2_requests(transport, server) == []
+            assert not waiter.done()
+            protocol.connection_lost(None)
+            await first
+            assert await _receive_h2_requests(transport, server) == []
+            await waiter
+        assert not protocol.request_streams
 
 
 class TestProtocolTimeoutSlotSafety:
