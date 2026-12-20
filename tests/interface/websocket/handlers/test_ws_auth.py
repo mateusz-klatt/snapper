@@ -3257,27 +3257,25 @@ class TestAuthenticateWebsocket:
         mock_ws_auth_manager.verify_session_cookie = AsyncMock(return_value=(mock_user, token_data))
         mock_websocket.receive_text.return_value = auth_payload
 
-        with patch.object(real_service, "mark_used", wraps=real_service.mark_used) as mark_spy:
-            first_result = await authenticate_websocket(
-                mock_websocket, mock_ws_auth_manager, real_service, tracker, MagicMock()
-            )
-            assert first_result.success is True
-            assert first_result.warn_task is not None
-            assert first_result.hard_task is not None
-            mark_spy.assert_not_called()
-            first_result.warn_task.cancel()
-            first_result.hard_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await first_result.warn_task
-            with contextlib.suppress(asyncio.CancelledError):
-                await first_result.hard_task
+        assert not hasattr(real_service, "mark_used")
+        first_result = await authenticate_websocket(
+            mock_websocket, mock_ws_auth_manager, real_service, tracker, MagicMock()
+        )
+        assert first_result.success is True
+        assert first_result.warn_task is not None
+        assert first_result.hard_task is not None
+        first_result.warn_task.cancel()
+        first_result.hard_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first_result.warn_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await first_result.hard_task
 
-            second_result = await authenticate_websocket(
-                mock_websocket, mock_ws_auth_manager, real_service, tracker, MagicMock()
-            )
-            assert second_result.success is False
-            mock_websocket.close.assert_called_with(code=4401, reason="ws_token replay")
-            mark_spy.assert_not_called()
+        second_result = await authenticate_websocket(
+            mock_websocket, mock_ws_auth_manager, real_service, tracker, MagicMock()
+        )
+        assert second_result.success is False
+        mock_websocket.close.assert_called_with(code=4401, reason="ws_token replay")
 
 
 class TestHandleReauth:
@@ -3477,36 +3475,34 @@ class TestHandleReauth:
             ws_token=issued.token,
         )
 
-        with patch.object(real_service, "mark_used", wraps=real_service.mark_used) as mark_spy:
-            first_result = await handle_reauth(
-                mock_websocket,
-                message,
-                mock_user,
-                mock_ws_auth_manager,
-                real_service,
-                tracker,
-            )
-            assert first_result is True
-            mark_spy.assert_not_called()
-            kwargs = mock_ws_auth_manager.update_ws_token_state.call_args.kwargs
-            kwargs["warn_task"].cancel()
-            kwargs["hard_task"].cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await kwargs["warn_task"]
-            with contextlib.suppress(asyncio.CancelledError):
-                await kwargs["hard_task"]
+        assert not hasattr(real_service, "mark_used")
+        first_result = await handle_reauth(
+            mock_websocket,
+            message,
+            mock_user,
+            mock_ws_auth_manager,
+            real_service,
+            tracker,
+        )
+        assert first_result is True
+        kwargs = mock_ws_auth_manager.update_ws_token_state.call_args.kwargs
+        kwargs["warn_task"].cancel()
+        kwargs["hard_task"].cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await kwargs["warn_task"]
+        with contextlib.suppress(asyncio.CancelledError):
+            await kwargs["hard_task"]
 
-            second_result = await handle_reauth(
-                mock_websocket,
-                message,
-                mock_user,
-                mock_ws_auth_manager,
-                real_service,
-                tracker,
-            )
-            assert second_result is False
-            mock_websocket.close.assert_called_with(code=4401, reason="ws_token replay")
-            mark_spy.assert_not_called()
+        second_result = await handle_reauth(
+            mock_websocket,
+            message,
+            mock_user,
+            mock_ws_auth_manager,
+            real_service,
+            tracker,
+        )
+        assert second_result is False
+        mock_websocket.close.assert_called_with(code=4401, reason="ws_token replay")
 
 
 class TestAuthHandlerConstants:
@@ -4186,7 +4182,7 @@ def test_refresh_ws_ticket_carries_the_rotation_scope_not_the_principal(
     response = client.post("/auth/refresh")
 
     assert response.status_code == 200
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         response.json()["payload"]["ws_token"],
         expected_sub="bob",
         expected_sid_hash=compute_sid_hash("session-ticket-scope"),
@@ -4249,7 +4245,7 @@ def test_refresh_ws_ticket_carries_the_migrated_v2_scope_not_the_raw_claim(
     response = client.post("/auth/refresh")
 
     assert response.status_code == 200
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         response.json()["payload"]["ws_token"],
         expected_sub="bob",
         expected_sid_hash=compute_sid_hash("session-v2-scope"),
@@ -4322,7 +4318,7 @@ def test_refresh_ws_ticket_preserves_an_empty_permission_scope(
     response = client.post("/auth/refresh")
 
     assert response.status_code == 200
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         response.json()["payload"]["ws_token"],
         expected_sub="bob",
         expected_sid_hash=compute_sid_hash("session-empty-scope"),
@@ -4381,7 +4377,7 @@ def test_refresh_ws_ticket_preserves_a_full_role_scope(
     response = client.post("/auth/refresh")
 
     assert response.status_code == 200
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         response.json()["payload"]["ws_token"],
         expected_sub="bob",
         expected_sid_hash=compute_sid_hash("session-full-role"),
@@ -4475,7 +4471,7 @@ def test_refresh_ws_ticket_carries_a_still_readable_wallet(
     response = client.post("/auth/refresh")
 
     assert response.status_code == 200
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         response.json()["payload"]["ws_token"],
         expected_sub="bob",
         expected_sid_hash=compute_sid_hash("session-readable-wallet"),
@@ -4901,7 +4897,7 @@ def test_refresh_grace_ws_ticket_carries_the_winner_scope_and_version(
     response = client.post("/auth/refresh")
 
     assert response.status_code == 200
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         response.json()["payload"]["ws_token"],
         expected_sub="bob",
         expected_sid_hash=compute_sid_hash("session-scoped-race"),
@@ -5970,7 +5966,7 @@ class TestAuthRoutesCoverage:
             assert "refresh_token" in response.cookies
             ws_token_value = data["ws_token"]
             ws_token_service = get_ws_token_service()
-            ws_payload = ws_token_service.verify(
+            ws_payload = ws_token_service.verify_and_consume(
                 ws_token_value,
                 expected_sub=original_refresh_data.sub,
                 expected_sid_hash=expected_sid_hash,
@@ -6012,14 +6008,13 @@ class TestAuthRoutesCoverage:
             assert response.status_code == 200
             ws_token_value = response.json()["payload"]["ws_token"]
             ws_token_service = get_ws_token_service()
-            ws_payload = ws_token_service.verify(
+            ws_token_service.verify_and_consume(
                 ws_token_value,
                 expected_sub=original_refresh_data.sub,
                 expected_sid_hash=expected_sid_hash,
             )
-            ws_token_service.mark_used(ws_payload)
             with pytest.raises(WsTokenAlreadyUsedError):
-                ws_token_service.verify(
+                ws_token_service.verify_and_consume(
                     ws_token_value,
                     expected_sub=original_refresh_data.sub,
                     expected_sid_hash=expected_sid_hash,

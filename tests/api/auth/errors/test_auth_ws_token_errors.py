@@ -119,7 +119,7 @@ def test_verify_valid_token() -> None:
     session_id = "test_session"
     result = service.generate(user_id=user_id, session_id=session_id)
     sid_hash = compute_sid_hash(session_id)
-    payload = service.verify(
+    payload = service.verify_and_consume(
         result.token,
         expected_sub=user_id,
         expected_sid_hash=sid_hash,
@@ -142,7 +142,7 @@ def test_verify_token_wrong_subject() -> None:
     result = service.generate(user_id="user1", session_id="session1")
     sid_hash = compute_sid_hash("session1")
     with pytest.raises(WsTokenError, match="ws_token_subject_mismatch"):
-        service.verify(
+        service.verify_and_consume(
             result.token,
             expected_sub="different_user",
             expected_sid_hash=sid_hash,
@@ -162,7 +162,7 @@ def test_verify_token_wrong_session() -> None:
     result = service.generate(user_id="user1", session_id="session1")
     wrong_sid_hash = compute_sid_hash("different_session")
     with pytest.raises(WsTokenError, match="ws_token_session_mismatch"):
-        service.verify(
+        service.verify_and_consume(
             result.token,
             expected_sub="user1",
             expected_sid_hash=wrong_sid_hash,
@@ -190,7 +190,7 @@ def test_verify_token_wrong_purpose() -> None:
         algorithm=service.settings.auth_algorithm,
     )
     with pytest.raises(WsTokenError, match="invalid_ws_token_purpose"):
-        service.verify(
+        service.verify_and_consume(
             tampered_token,
             expected_sub="user1",
             expected_sid_hash=sid_hash,
@@ -208,7 +208,7 @@ def test_verify_invalid_token() -> None:
     mock_settings_service = Mock(spec=SettingsService)
     service.set_settings_service(mock_settings_service)
     with pytest.raises(WsTokenError, match="invalid_ws_token"):
-        service.verify(
+        service.verify_and_consume(
             "invalid.token.here",
             expected_sub="user1",
             expected_sid_hash="hash",
@@ -229,14 +229,13 @@ def test_token_replay_protection() -> None:
     session_id = "test_session"
     result = service.generate(user_id=user_id, session_id=session_id)
     sid_hash = compute_sid_hash(session_id)
-    payload = service.verify(
+    service.verify_and_consume(
         result.token,
         expected_sub=user_id,
         expected_sid_hash=sid_hash,
     )
-    service.mark_used(payload)
     with pytest.raises(WsTokenAlreadyUsedError, match="ws_token_already_used"):
-        service.verify(
+        service.verify_and_consume(
             result.token,
             expected_sub=user_id,
             expected_sid_hash=sid_hash,
@@ -258,7 +257,7 @@ def test_expired_token() -> None:
     with patch.object(service, "_now", return_value=past_time):
         expired_result = service.generate(user_id="user1", session_id="session1")
     with pytest.raises(WsTokenError, match="invalid_ws_token"):
-        service.verify(
+        service.verify_and_consume(
             expired_result.token,
             expected_sub="user1",
             expected_sid_hash=sid_hash,
@@ -289,7 +288,7 @@ def test_expired_token_after_decode() -> None:
         ),
         pytest.raises(WsTokenError, match="ws_token_expired"),
     ):
-        service.verify(
+        service.verify_and_consume(
             result.token,
             expected_sub=user_id,
             expected_sid_hash=sid_hash,
@@ -511,45 +510,19 @@ def test_verify_and_consume_valid_token_and_rejects_replay() -> None:
             expected_sub=user_id,
             expected_sid_hash=sid_hash,
         )
-    with pytest.raises(WsTokenAlreadyUsedError, match="ws_token_already_used"):
-        service.verify(
-            result.token,
-            expected_sub=user_id,
-            expected_sid_hash=sid_hash,
-        )
 
 
-def test_verify_remains_non_consuming() -> None:
-    """Verify verify keeps its non-consuming contract alongside verify_and_consume.
+def test_ws_token_service_exposes_only_atomic_consume() -> None:
+    """Verify WsTokenService omits non-consuming verify and separate mark_used helpers.
 
-    Given: A newly generated valid WS token,
-    When: verify is called twice before verify_and_consume,
-    Then: Both verify calls succeed, verify_and_consume succeeds once, and replay then fails.
+    Given: The WsTokenService class,
+    When: Checking its public verification API,
+    Then: Only atomic verify_and_consume is exposed, preventing handlers from
+        verifying a ticket without consuming it.
     """
-    service = WsTokenService()
-    mock_settings_service = Mock(spec=SettingsService)
-    service.set_settings_service(mock_settings_service)
-    user_id = "test_user"
-    session_id = "test_session"
-    result = service.generate(user_id=user_id, session_id=session_id)
-    sid_hash = compute_sid_hash(session_id)
-
-    first = service.verify(result.token, expected_sub=user_id, expected_sid_hash=sid_hash)
-    second = service.verify(result.token, expected_sub=user_id, expected_sid_hash=sid_hash)
-    assert first.jti == second.jti == result.payload.jti
-
-    consumed = service.verify_and_consume(
-        result.token,
-        expected_sub=user_id,
-        expected_sid_hash=sid_hash,
-    )
-    assert consumed.jti == result.payload.jti
-    with pytest.raises(WsTokenAlreadyUsedError, match="ws_token_already_used"):
-        service.verify_and_consume(
-            result.token,
-            expected_sub=user_id,
-            expected_sid_hash=sid_hash,
-        )
+    assert hasattr(WsTokenService, "verify_and_consume")
+    assert not hasattr(WsTokenService, "verify")
+    assert not hasattr(WsTokenService, "mark_used")
 
 
 def test_verify_and_consume_raises_validation_errors_without_consuming() -> None:

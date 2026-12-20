@@ -64,6 +64,8 @@ make update
 and pre-commit hooks. The Python refresh also reinstalls the current project
 so its installed dependency metadata matches the updated manifest and lock file.
 `make update` additionally refreshes Docker build-tool pins.
+`make actions-refresh` checks the parent repository and the Android, frontend,
+iOS, MCP and delegate submodules with a local workflows directory.
 
 Every refresh step adopts only releases at least two days old. Dependabot uses
 the same window (`cooldown.default-days: 2`), and so does the frontend's pnpm
@@ -305,6 +307,7 @@ Executes the complete quality gate:
 | `make test` | Tests (parallel) |
 | `make test-serial` | Tests (sequential, debug) |
 | `make test-integration` | Paper-mode E2E tests (`tests/integration/`) |
+| `make test-pg-witness` | PostgreSQL cases the default suite skips (needs `SNAPPER_PG_WITNESS_URL`) |
 | `make test-coordinators` | Paper fills, closing to flat, reversals, partitioning and restart recovery |
 | `make cov` | Tests with coverage |
 | `make cov-xml` | Export coverage XML for SonarCloud (after `make cov`) |
@@ -739,6 +742,18 @@ make test TEST_DB_URL=postgresql+asyncpg://USER:PASS@HOST/DB
 Never point `TEST_DB_URL` at a live server's database: tests mutate
 state, and the `isolated_sqlite_db` conftest fixture only protects
 SQLite paths.
+
+The default suite and the hosted checks skip the PostgreSQL cases that read
+`SNAPPER_PG_WITNESS_URL`, among them the live wallet fence with two real
+connections. Run them before a release that changes live order admission:
+
+```bash
+make test-pg-witness SNAPPER_PG_WITNESS_URL=postgresql+asyncpg://USER:PASS@localhost/snapper_witness
+```
+
+The database must be a scratch one, migrated to the current head, and its name
+must end in `_witness` or `_scratch`. The target refuses any other URL, because
+the cases would be skipped without an error.
 
 ### Migration Strategy (Development)
 

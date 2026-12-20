@@ -54,6 +54,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.messaging.infrastructure.validated_socket import HWM_AUDIT
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
+from snapper.messaging.schemas.data import SettingChangedData
 
 _PEARSON_INTERVAL_S = 60.0
 """Cadence of the Pearson worker tick."""
@@ -371,6 +372,20 @@ class MarketStatsWorker:
             with contextlib.suppress(Exception):
                 context.term()
 
+    async def _handle_settings_event(self, payload: bytes) -> None:
+        """Refresh ``market_stats_pairs`` from the database and reload when owned.
+
+        Uses :attr:`SettingChangedData.key` strictly for routing so unrelated
+        settings frames perform zero database lookups, while updates or
+        deletions of ``market_stats_pairs`` reload committed database state
+        via :meth:`SettingsService.refresh_key` before re-parsing.
+        """
+        envelope = SettingChangedData.from_json(payload.decode("utf-8"))
+        if envelope.key != _STATS_PAIRS_KEY:
+            return
+        await self.settings_service.refresh_key(_STATS_PAIRS_KEY)
+        await self._reload_config()
+
     async def _reload_config(self) -> None:
         """Re-read ``market_stats_pairs``, swap the working set under lock.
 
@@ -560,10 +575,10 @@ class MarketStatsWorker:
                 frame = await self._recv_one_frame(subscriber)
                 if frame is None:
                     continue
-                topic, _payload = frame
+                topic, payload = frame
                 if topic == _SYSTEM_SETTINGS_TOPIC:
                     try:
-                        await self._reload_config()
+                        await self._handle_settings_event(payload)
                     except Exception as exc:
                         logger.error("MarketStatsWorker config reload raised: {}", exc)
         except asyncio.CancelledError:

@@ -10,14 +10,20 @@ from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
+import zmq
+from loguru import logger
 from sqlalchemy import select
+from sqlalchemy import update
 
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.oneshot_roundtrip.records import AdvanceResult
 from snapper.application.oneshot_roundtrip.records import PublishedSignal
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
+from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.cli.app import _REGISTERED_STRATEGIES
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -40,7 +46,9 @@ from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import OPERATOR
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import WALLET
+from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import journal
+from tests.application.oneshot_roundtrip.support import request
 
 
 def _always_tradeable(symbol: str, exchange: str) -> bool:
@@ -548,3 +556,90 @@ async def test_live_tick_ask_propagates_and_blocks_underfunded_claim(
     assert await journal(repo) is None
     strategy._clock = lambda: NOW + timedelta(seconds=16)
     assert strategy._request().ask_price is None
+
+
+async def _bought_past_its_exit_deadline(repo: SQLAlchemyRepository, *, admitted: bool) -> datetime:
+    """Store a round trip whose proven long is past its exit deadline, or an unadmitted buy."""
+    await advance_oneshot(repo, request())
+    bought: dict[str, object] = {
+        "phase": "buy_filled",
+        "buy_command_public_id": str(uuid7()),
+        "buy_execution_public_id": "execution",
+        "buy_checkpoint_watermark": 1,
+        "proven_long_text": str(QUANTITY),
+        "exit_deadline": NOW,
+    }
+    async with repo.session() as session:
+        await session.execute(
+            update(OneshotRoundtripJournal).values(
+                **(bought if admitted else {"buy_deadline": NOW})
+            )
+        )
+        await session.commit()
+    return NOW + timedelta(minutes=10)
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+async def test_exit_deadline_alerts_once(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, admitted: bool
+) -> None:
+    """Tell the owners once that a bought position has run out of closing attempts.
+
+    Given: A bought round trip past its exit deadline, or one whose buy was never admitted.
+    When: The strategy polls twice, restarts at once and restarts again after two hours.
+    Then: Each early process reports the bought one once, the late one and the empty one are silent.
+    """
+    late = await _bought_past_its_exit_deadline(repo, admitted=admitted)
+    _bind(monkeypatch, repo)
+    reports: list[int] = []
+    for now, polls in ((late, 2), (late, 1), (late + timedelta(hours=2), 1)):
+        strategy = _strategy(monkeypatch)
+        strategy._clock = lambda at=now: at
+        send = AsyncMock()
+        strategy.msg_publisher = SimpleNamespace(tracker=SequenceTracker(), send=send)
+        for _ in range(polls):
+            await strategy._poll_once()
+        reports.append(send.await_count)
+        for call in send.await_args_list:
+            topic, page = call.args
+            assert (topic, call.kwargs) == (STRATEGY_CLOSE_REFUSED_TOPIC, {"flags": zmq.NOBLOCK})
+            assert (page.strategy_name, page.wallet_public_id) == (NAME, WALLET)
+            assert (page.exchange, page.instrument, page.reason) == (
+                "kraken",
+                INSTRUMENT,
+                "deadline",
+            )
+    row = await journal(repo)
+    assert row is not None and (row.outcome, row.incident_reason) == ("incident", "deadline")
+    assert reports == ([1, 1, 0] if admitted else [0, 0, 0])
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_lost_incident_report_leaves_an_error(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, connected: bool
+) -> None:
+    """Keep polling when the notice can't be sent, and leave the incident in the log.
+
+    Given: A bought round trip past its exit deadline and a full or missing message socket.
+    When: The strategy polls.
+    Then: The poll succeeds and an error names the position that may be open.
+    """
+    late = await _bought_past_its_exit_deadline(repo, admitted=True)
+    _bind(monkeypatch, repo)
+    strategy = _strategy(monkeypatch)
+    strategy._clock = lambda: late
+    if connected:
+        strategy.msg_publisher = SimpleNamespace(
+            tracker=SequenceTracker(), send=AsyncMock(side_effect=zmq.Again())
+        )
+    errors: list[str] = []
+    sink = logger.add(errors.append, level="ERROR", format="{message}")
+    try:
+        await strategy._poll_once()
+    finally:
+        logger.remove(sink)
+    assert "may leave a position open: deadline" in errors[0]
+    assert len(errors) == (2 if connected else 1)
+    assert await advance_oneshot(repo, request(Poll(now=late))) == AdvanceResult(
+        None, "done", "incident", "deadline"
+    )

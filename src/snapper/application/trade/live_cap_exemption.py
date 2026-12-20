@@ -8,8 +8,11 @@ claim each require their own proof when a cap would refuse the order.
 
 The proof is the one the halt latch uses, see
 :mod:`snapper.application.trade.live_halt_admission`. It runs only after a cap
-has refused the order. An order without the proof keeps the refusal. Every
-exemption writes one audit row in the transaction that grants it.
+has refused the order. An order that is no reduction keeps the refusal. A
+possible reduction whose opt-in or proof cannot be read, or is not proven yet,
+gets the retryable ``live_cap_reduction_unproven`` instead, because every
+caller treats the cap's own code as final. Nothing is sent in either case.
+Every exemption writes one audit row in the transaction that grants it.
 """
 
 import asyncio
@@ -25,10 +28,12 @@ from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
-from snapper.application.trade.live_halt_admission import proves_reduction
+from snapper.application.trade.live_halt_admission import may_only_reduce
+from snapper.application.trade.live_halt_admission import order_verdict
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.data.models import Setting
 from snapper.data.repository import Repository
@@ -44,6 +49,24 @@ _EXEMPTION_TIMEOUT_SECONDS: Final[float] = 2.0
 _TRACKER: Final = SequenceTracker()
 
 
+async def _read_opt_in(session: AsyncSession) -> bool:
+    """Read the opt-in and let a failed read raise."""
+    async with asyncio.timeout(_EXEMPTION_TIMEOUT_SECONDS):
+        result = await session.execute(
+            select(Setting.value, Setting.is_encrypted).where(
+                *where_open_setting(LIVE_CAP_REDUCTION_EXEMPTION)
+            )
+        )
+        return result.one_or_none() == ("true", False)
+
+
+def _unreadable(order: LiveHaltOrder, refusal: LiveSubmitRefusalError) -> LiveSubmitRefusalError:
+    """Choose the refusal of an order whose opt-in or proof is missing."""
+    if may_only_reduce(order):
+        return LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN)
+    return refusal
+
+
 async def reduction_cap_exemption_enabled(session: AsyncSession) -> bool:
     """Read the explicit opt-in from the current transaction and fail closed.
 
@@ -54,13 +77,7 @@ async def reduction_cap_exemption_enabled(session: AsyncSession) -> bool:
         Whether the current setting is explicitly enabled.
     """
     try:
-        async with asyncio.timeout(_EXEMPTION_TIMEOUT_SECONDS):
-            result = await session.execute(
-                select(Setting.value, Setting.is_encrypted).where(
-                    *where_open_setting(LIVE_CAP_REDUCTION_EXEMPTION)
-                )
-            )
-            return result.one_or_none() == ("true", False)
+        return await _read_opt_in(session)
     except Exception as exc:
         logger.error("Live cap exemption setting unavailable: {}", type(exc).__name__)
         return False
@@ -95,12 +112,19 @@ async def exempt_reduction(
         refusal: Refusal of the cap.
 
     Raises:
-        LiveSubmitRefusalError: The given refusal, unless the order is proven
-            to only reduce the position.
+        LiveSubmitRefusalError: The given refusal when the opt-in is off or the
+            order is no reduction, or ``live_cap_reduction_unproven`` when a
+            possible reduction cannot be proven yet.
     """
-    if not await reduction_cap_exemption_enabled(session) or not await proves_reduction(
-        session, order
-    ):
+    try:
+        enabled = await _read_opt_in(session)
+    except Exception as exc:
+        logger.error("Live cap exemption setting unavailable: {}", type(exc).__name__)
+        raise _unreadable(order, refusal) from exc
+    verdict = await order_verdict(session, order) if enabled else None
+    if verdict == "unproven":
+        raise _unreadable(order, refusal)
+    if verdict != "reduces":
         raise refusal
     logger.warning(
         "Live cap {} not applied to proven reduction {} {} on {}",
@@ -138,8 +162,8 @@ async def commit_exemption(
         refusal: Refusal of the cap.
 
     Raises:
-        LiveSubmitRefusalError: The given refusal, also when the proof or its
-            audit row cannot be stored.
+        LiveSubmitRefusalError: As :func:`exempt_reduction`. A proof or audit row
+            that fails or takes too long counts as not proven yet.
     """
     try:
         async with asyncio.timeout(_EXEMPTION_TIMEOUT_SECONDS):
@@ -150,7 +174,7 @@ async def commit_exemption(
         raise
     except Exception as exc:
         logger.error("Live cap exemption failed: {}", type(exc).__name__)
-        raise refusal from exc
+        raise _unreadable(order, refusal) from exc
 
 
 async def require_live_notional_or_reduction(
@@ -170,7 +194,7 @@ async def require_live_notional_or_reduction(
 
     Raises:
         LiveSubmitRefusalError: When the order does not fit the cap and is no
-            proven reduction.
+            proven reduction, with the codes of :func:`exempt_reduction`.
     """
     try:
         await require_live_order_notional(repository, terms)

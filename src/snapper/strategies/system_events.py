@@ -36,21 +36,20 @@ class SystemMessageRouter:
         """
         self.strategy = strategy
 
-    def handle_settings_update(self, envelope: SettingChangedData) -> None:
-        """Handle dynamic settings update from ZMQ.
+    async def handle_settings_update(self, envelope: SettingChangedData) -> None:
+        """Re-read a setting that was changed or deleted elsewhere in the system.
 
         Args:
-            envelope: Settings change data with key and value.
+            envelope: Names the setting that changed.
         """
         try:
             settings_service = SettingsService.get_instance()
             if settings_service:
-                parsed_value = settings_service._parse_value(envelope.value)
-                settings_service._cache[envelope.key] = parsed_value
+                await settings_service.refresh_key(envelope.key)
                 logger.info(
-                    f"Strategy {self.strategy.name}: Setting {envelope.key} updated via ZMQ event"
+                    f"Strategy {self.strategy.name}: Setting {envelope.key} refreshed via ZMQ event"
                 )
-        except (ValueError, TypeError, KeyError, RuntimeError) as e:
+        except Exception as e:
             logger.exception(f"Strategy {self.strategy.name}: Error handling settings update: {e}")
 
     def handle_system_heartbeat(self, topic_str: str, payload_str: str) -> HeartbeatData | None:

@@ -21,6 +21,10 @@ Refusal codes separate what can change from what cannot:
 The last two are in :data:`LIVE_HALT_RETRYABLE_CODES`. A system reduction
 retries them instead of treating them as a final answer. Every other order is
 refused.
+
+:data:`LIVE_CAP_REDUCTION_UNPROVEN` is retryable too. A size cap raises it for a
+possible reduction it cannot prove yet. It says nothing about the latch, so it
+is not in :data:`LIVE_HALT_REFUSAL_CODES`, which count as evidence of a stop.
 """
 
 from dataclasses import dataclass
@@ -34,12 +38,20 @@ LIVE_HALT_UNFENCED_VENUE: Final = "live_halt_unfenced_venue"
 LIVE_HALT_LATCHED: Final[str] = "live_halt_latched"
 LIVE_HALT_REDUCTION_UNPROVEN: Final[str] = "live_halt_reduction_unproven"
 LIVE_HALT_STATE_UNAVAILABLE: Final[str] = "live_halt_state_unavailable"
-LIVE_HALT_RETRYABLE_CODES: Final[frozenset[str]] = frozenset(
-    {LIVE_HALT_REDUCTION_UNPROVEN, LIVE_HALT_STATE_UNAVAILABLE}
+LIVE_CAP_REDUCTION_UNPROVEN: Final[str] = "live_cap_reduction_unproven"
+LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
+    {
+        LIVE_HALT_REDUCTION_UNPROVEN,
+        LIVE_HALT_STATE_UNAVAILABLE,
+        LIVE_HALT_LATCHED,
+        LIVE_HALT_UNFENCED_VENUE,
+    }
 )
-LIVE_HALT_REFUSAL_CODES: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {
-    LIVE_HALT_LATCHED,
-    LIVE_HALT_UNFENCED_VENUE,
+LIVE_REDUCTION_UNPROVEN_CODES: Final[frozenset[str]] = frozenset(
+    {LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN}
+)
+LIVE_HALT_RETRYABLE_CODES: Final[frozenset[str]] = LIVE_REDUCTION_UNPROVEN_CODES | {
+    LIVE_HALT_STATE_UNAVAILABLE
 }
 
 LIVE_HALT_SCOPE: Final[str] = "live"

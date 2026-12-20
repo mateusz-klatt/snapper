@@ -1,6 +1,7 @@
 """SQLite fixtures for one-shot round-trip claims and admission."""
 
 import json
+from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
@@ -8,9 +9,13 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid7
 
+import pytest
 from sqlalchemy import select
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.oneshot_roundtrip import workflow
 from snapper.application.oneshot_roundtrip.cash_attestation import attest_cash_credential
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
@@ -21,8 +26,13 @@ from snapper.application.oneshot_roundtrip.venue import VenueObservation
 from snapper.application.oneshot_roundtrip.venue import _buy_key
 from snapper.application.oneshot_roundtrip.venue import _buy_prefix
 from snapper.application.oneshot_roundtrip.venue import _key
+from snapper.application.trade import live_cap_exemption
+from snapper.application.trade.live_halt_admission import LiveHaltOrder
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.types import ExchangeEnum
@@ -44,6 +54,7 @@ from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
+from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.strategies.oneshot_roundtrip import OneShotRoundtrip
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.live_loss import seed_loss_anchor
@@ -639,6 +650,48 @@ async def record_venue_observation(
         else:
             row.value = payload
         await session.commit()
+
+
+type SessionRead = Callable[[AsyncSession], Awaitable[bool]]
+
+
+async def interrupt_cap_exemption(
+    repository: SQLAlchemyRepository, fault: pytest.MonkeyPatch, stage: str, read: SessionRead
+) -> None:
+    """Make a size cap refuse the next leg and interrupt the opt-in read behind it.
+
+    Args:
+        repository: Repository that owns the cap setting.
+        fault: Patch context that ends with the fault.
+        stage: ``order cap`` uses the real check, ``reservation`` the savepoint.
+        read: Replacement for the opt-in read, which must fail.
+    """
+    fault.setattr(live_cap_exemption, "_read_opt_in", read)
+    if stage == "order cap":
+        async with repository.session() as session:
+            await session.execute(
+                update(Setting)
+                .where(Setting.key == LIVE_MAX_ORDER_NOTIONAL_EUR)
+                .values(value="0.00001")
+            )
+            await session.commit()
+        return
+
+    def reservation(
+        _repository: SQLAlchemyRepository, command: TradeCommandInsertRow
+    ) -> Callable[[AsyncSession], Awaitable[None]]:
+        """Build a reservation that the wallet cap refuses."""
+
+        async def admit(session: AsyncSession) -> None:
+            """Ask for an exemption inside the caller's savepoint."""
+            order = LiveHaltOrder(EXCHANGE, WALLET, command["side"], command["quantity"])
+            await live_cap_exemption.exempt_reduction(
+                session, order, LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
+            )
+
+        return admit
+
+    fault.setattr(workflow, "wallet_command_admission", reservation)
 
 
 def later(minutes: int = 4) -> datetime:

@@ -9,6 +9,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -18,6 +19,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.trade import live_wallet_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
@@ -298,9 +300,17 @@ def _checkpoint_row(
     )
 
 
+def _untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
+    """Keep financing-policy assertions independent of SQLite scheduling delays."""
+    return asyncio.timeout(None)
+
+
 @pytest.fixture
 async def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Harness]:
     """Create a fresh SQLite DB with one live Kraken wallet, two pairs, and loss anchor."""
+    monkeypatch.setattr(
+        live_wallet_admission, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout)
+    )
     url = f"sqlite+aiosqlite:///{(tmp_path / 'financing.db').as_posix()}"
     repo = SQLAlchemyRepository(url)
     try:
@@ -397,6 +407,39 @@ def test_spot_financing_refusal_code_is_registered() -> None:
     """
     assert LIVE_SPOT_FINANCING_CONFLICT == "live_spot_financing_conflict"
     assert LIVE_SPOT_FINANCING_CONFLICT in LIVE_SUBMIT_REFUSAL_CODES
+
+
+async def test_wallet_admission_deadline_refuses_without_persisting(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify that an expired wallet admission rolls back the transaction.
+
+    Given: A command for a live wallet with current evidence in SQLite.
+    When: The five-second admission deadline expires at its first suspension.
+    Then: Admission reports unverifiable exposure and commits neither a command nor a reservation.
+    """
+
+    def expire_immediately(seconds: float) -> asyncio.Timeout:
+        """Verify the production deadline and trigger its real cancellation path."""
+        assert seconds == 5
+        return asyncio.timeout(0)
+
+    monkeypatch.setattr(
+        live_wallet_admission, "asyncio", SimpleNamespace(timeout=expire_immediately)
+    )
+    request = harness.request()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE) as refusal:
+        await harness.admit(request)
+
+    reason = refusal.value.__cause__
+    assert isinstance(reason, LiveSubmitRefusalError)
+    assert isinstance(reason.__cause__, TimeoutError)
+    async with harness.repository.session() as session:
+        committed_command = await session.scalar(
+            select(TradeCommand).where(TradeCommand.client_order_id == request.client_order_id)
+        )
+        assert committed_command is None
+        assert (await session.scalars(select(LiveWalletReservation))).all() == []
 
 
 @pytest.mark.parametrize(
