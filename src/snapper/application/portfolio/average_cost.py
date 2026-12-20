@@ -110,17 +110,40 @@ def classify_transition(old_qty: float, new_qty: float) -> CycleTransition | Non
     return None
 
 
+def fill_notional(
+    size: float,
+    price: float,
+    multiplier: Decimal | float | None = None,
+) -> float:
+    """Compute quote notional identically across live portfolio and replay projections.
+
+    Args:
+        size: Unsigned fill quantity.
+        price: Execution price.
+        multiplier: Optional linear contract multiplier (Decimal or float).
+
+    Returns:
+        Quote notional in float64 using Decimal multiplication whenever a
+        contract multiplier is supplied so live and replay match bit-for-bit.
+    """
+    if multiplier is None:
+        return size * price
+    mult_dec = multiplier if isinstance(multiplier, Decimal) else Decimal(str(multiplier))
+    return float(Decimal(str(size)) * mult_dec * Decimal(str(price)))
+
+
 def weighted_average_price(
     old_qty: float,
     old_price: float,
     added_qty: float,
     fill_price: float,
 ) -> float:
-    """Compute an overflow-safe volume-weighted average entry price.
+    """Compute an overflow- and cancellation-safe volume-weighted average entry price.
 
-    Uses ``old_price + (fill_price - old_price) * (added_qty / (old_qty + added_qty))``
-    so the numerator never forms ``old_qty * old_price`` or ``added_qty * fill_price``
-    and stays finite when contract multipliers are smaller than one.
+    Evaluates ``(old_qty * old_price + added_qty * fill_price) / (old_qty + added_qty)``
+    with exact IEEE-754 float-to-Decimal conversion so large-notional legs never
+    overflow float64 intermediates and dominant added legs at lower prices never
+    suffer catastrophic cancellation.
 
     Args:
         old_qty: Existing unsigned inventory quantity.
@@ -136,7 +159,11 @@ def weighted_average_price(
         return fill_price
     if not math.isfinite(new_qty):
         return new_qty
-    return old_price + (fill_price - old_price) * (added_qty / new_qty)
+    d_old_q = Decimal.from_float(old_qty)
+    d_old_p = Decimal.from_float(old_price)
+    d_add_q = Decimal.from_float(added_qty)
+    d_fill_p = Decimal.from_float(fill_price)
+    return float((d_old_q * d_old_p + d_add_q * d_fill_p) / (d_old_q + d_add_q))
 
 
 def scaled_realized_close_pnl(
@@ -148,8 +175,9 @@ def scaled_realized_close_pnl(
 ) -> float:
     """Compute realized price P&L for a closing fill without pre-multiplier overflow.
 
-    Guards exact-zero unit P&L (preventing ``inf * 0.0`` NaN) and applies any
-    contract multiplier without first forming an overflowing unscaled product.
+    Guards exact-zero unit P&L (preventing ``inf * 0.0`` NaN) and uses one
+    unified Decimal calculation whenever a contract multiplier is supplied so
+    live portfolio and replay projections never diverge at float boundaries.
 
     Args:
         position_qty: Signed pre-fill position quantity.
@@ -168,14 +196,13 @@ def scaled_realized_close_pnl(
         return 0.0
     if multiplier is None:
         return close_qty * pnl_per_unit
-    if isinstance(multiplier, Decimal):
-        unit_diff = (
-            Decimal(str(entry_price)) - Decimal(str(fill_price))
-            if position_qty < 0.0
-            else Decimal(str(fill_price)) - Decimal(str(entry_price))
-        )
-        return float(Decimal(str(close_qty)) * unit_diff * multiplier)
-    return close_qty * (pnl_per_unit * multiplier)
+    mult_dec = multiplier if isinstance(multiplier, Decimal) else Decimal(str(multiplier))
+    unit_diff = (
+        Decimal(str(entry_price)) - Decimal(str(fill_price))
+        if position_qty < 0.0
+        else Decimal(str(fill_price)) - Decimal(str(entry_price))
+    )
+    return float(Decimal(str(close_qty)) * unit_diff * mult_dec)
 
 
 def _increasing_fill(

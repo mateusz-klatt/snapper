@@ -7,11 +7,13 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import Mock
+from uuid import uuid7
 
 import pytest
 from loguru import logger
@@ -21,17 +23,25 @@ from sqlalchemy.exc import IntegrityError
 
 from snapper.application.engine import trader as trader_module
 from snapper.application.engine.config import EngineConfigModel
+from snapper.application.engine.service import InstrumentSpec as EngineInstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.core.types import ExchangeEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
+from snapper.data.models import Order
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import OrderResolutionFact
 from snapper.data.models import Position
+from snapper.data.models import Symbol
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderRow
+from snapper.data.repository_types import PairedExecutionLegRow
 from snapper.data.repository_types import TradeProjectionCheckpointRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
@@ -1767,6 +1777,530 @@ async def test_startup_recovery_isolates_cross_instrument_guard_conflict_from_he
     assert not restarted._recovery_certification_failed
     assert guard_of(restarted).has_unbookable_fill((WALLET, "kraken", "ETH-USD"))
     assert eth_shard not in restarted._trusted_recovery_shards
+    assert xrp_engine._shard_key in restarted._trusted_recovery_shards
+    xrp_identity = restarted._projection_identities[xrp_engine._shard_key]
+    assert restarted._certified_projection_components(xrp_identity) == [xrp_engine._shard_key]
+
+
+async def _seed_futures_instrument_windows(
+    repository: SQLAlchemyRepository,
+    native_symbol: str,
+    windows: list[tuple[datetime, datetime, Decimal]],
+) -> str:
+    """Seed one Kraken Futures instrument with bitemporal linear contract specs."""
+    symbol_pid = str(uuid7())
+    inst_pid = str(uuid7())
+    base, quote = native_symbol.split("-", 1)
+    first_start = windows[0][0]
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=symbol_pid,
+                native_symbol=native_symbol,
+                base=base,
+                quote=quote,
+                created_at=first_start,
+                timestamp=first_start,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=inst_pid,
+                symbol_public_id=symbol_pid,
+                exchange="kraken_futures",
+                timestamp=first_start,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=2,
+            )
+        )
+        for seq, (valid_from, known_to, contract_size) in enumerate(windows, start=3):
+            session.add(
+                InstrumentSpec(
+                    public_id=str(uuid7()),
+                    instrument_public_id=inst_pid,
+                    timestamp=valid_from,
+                    known_to=known_to,
+                    session_id=SESSION,
+                    sequence_id=seq,
+                    quantity_unit="contract_count",
+                    contract_payoff_model="linear",
+                    contract_value_currency="USD",
+                    settlement_currency="USD",
+                    contract_size=contract_size,
+                )
+            )
+        await session.commit()
+    return inst_pid
+
+
+async def test_futures_historical_multiplier_resolved_before_checkpoint_and_live_validation(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Load historical event-time multipliers before fill refusal in recovery and live ingress.
+
+    Given: a Kraken Futures instrument whose contract size was 0.1 at t0 and changed to 1.0
+        at t1, with a durable 1e150 @ 1e159 delta fill at t0+1m and a delayed live fill at t0+2m
+        arriving while the live engine caches the newer 1.0 contract size,
+    When: checkpoint recovery runs without pre-injected multipliers and then the delayed live
+        fill arrives alongside an overflowing historical-window fill,
+    Then: checkpoint recovery enriches the historical 0.1 multiplier and certifies cleanly,
+        the delayed valid fill is admitted and booked using event-time 0.1, and an overflowing
+        historical-window fill is refused before booking.
+    """
+    t0 = NOW - timedelta(hours=2)
+    t1 = NOW - timedelta(hours=1)
+    await _seed_futures_instrument_windows(
+        repository,
+        "BTC-USD-PERP",
+        [(t0, t1, Decimal("0.1")), (t1, KNOWN_TO_MAX, Decimal("1.0"))],
+    )
+    fut_shard = f"kraken_futures.BTC-USD-PERP.live.w{WALLET[-12:]}"
+    base_cp = checkpoint_row(1, position=0.0)
+    base_cp["shard_key"] = fut_shard
+    base_cp["cash"] = 10000.0
+    base_cp["peak_equity"] = 10000.0
+    base_cp["last_venue_event_id"] = 0
+    base_cp["projection_calc_version"] = 3
+    await repository.upsert_checkpoint(base_cp)
+
+    await _record_recovery_fill(
+        repository,
+        fut_shard,
+        {
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "client_order_id": "cid-fut-cp",
+            "exchange_order_id": "native-fut-cp",
+            "exec_id": "E-fut-cp",
+            "trade_id": "T-fut-cp",
+            "fill_size": 1e150,
+            "cum_fill_size": 1e150,
+            "fill_price": 1e159,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": t0 + timedelta(minutes=1),
+            "received_at": t0 + timedelta(minutes=1),
+            "timestamp": t0 + timedelta(minutes=1),
+        },
+    )
+
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+    assert not restarted._recovery_certification_failed
+    assert fut_shard in restarted._trusted_recovery_shards
+    recovered = next(item for item in restarted.engines.values() if item._shard_key == fut_shard)
+    assert recovered.position_qty == 1e150
+    assert recovered.entry_price == 1e159
+
+    recovered.instrument_specs["BTC-USD-PERP"] = EngineInstrumentSpec(
+        quantity_unit="contract_count",
+        contract_payoff_model="linear",
+        contract_size=Decimal("1.0"),
+    )
+    await _record_recovery_fill(
+        repository,
+        fut_shard,
+        {
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "client_order_id": "cid-fut-delayed",
+            "exchange_order_id": "native-fut-delayed",
+            "exec_id": "E-fut-delayed",
+            "trade_id": "T-fut-delayed",
+            "sequence_id": 2,
+            "side": "sell",
+            "fill_size": 1e150,
+            "cum_fill_size": 1e150,
+            "fill_price": 1e158,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": t0 + timedelta(minutes=2),
+            "received_at": NOW,
+            "timestamp": NOW,
+        },
+    )
+    delayed_fill = fill("E-fut-delayed").model_copy(
+        update={
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "client_order_id": "cid-fut-delayed",
+            "exchange_order_id": "native-fut-delayed",
+            "side": "sell",
+            "size": 1e150,
+            "price": 1e158,
+            "last_size": 1e150,
+            "last_price": 1e158,
+            "fee": 0.0,
+            "executed_at": t0 + timedelta(minutes=2),
+        }
+    )
+    await restarted._handle_execution_fill(
+        "orders.events.kraken_futures.BTC-USD-PERP.executed", delayed_fill
+    )
+    assert recovered.position_qty == 0.0
+    assert recovered.portfolio.positions["BTC-USD-PERP"].realized_pnl == pytest.approx(-9e307)
+
+    overflow_fill = delayed_fill.model_copy(
+        update={
+            "trade_id": "E-fut-ovf-new",
+            "client_order_id": "cid-fut-ovf-new",
+            "last_price": 1e159,
+            "executed_at": t1 + timedelta(minutes=1),
+        }
+    )
+    await restarted._handle_execution_fill(
+        "orders.events.kraken_futures.BTC-USD-PERP.executed", overflow_fill
+    )
+    assert guard_of(restarted).is_unresolved("cid-fut-ovf-new")
+
+
+async def test_state_dependent_refusal_audit_persists_across_checkpoint_execution_and_paired_recovery(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Preserve audited owner-reset exclusion across state-dependent, execution and paired recovery.
+
+    Given: a sound 1e308 position followed by a state-dependent overflowing 1e308 fill on the
+        same order plus an already-booked fill, a synthetic Execution replay row lacking public_id,
+        and a paired leg whose durable observation carries unusable cum_fill_size=inf,
+    When: the owner audits and resets each guard and fresh coordinators recover via checkpoint,
+        no-checkpoint execution replay, and paired-leg startup,
+    Then: _review_detail snapshots only the unbooked refused fill (never the booked fill),
+        checkpoint and execution replay skip the reviewed fill and certify, and paired-leg
+        startup skips the reviewed unusable witness without setting global certification failure.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    previous = coordinator(monkeypatch, repository)
+    live = engine()
+    previous.engines["live"] = live
+    shard = live._shard_key
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-state",
+            "exchange_order_id": "native-state",
+            "exec_id": "E-state-1",
+            "trade_id": "T-state-1",
+            "sequence_id": 1,
+            "fill_size": 1e308,
+            "cum_fill_size": 1e308,
+            "fill_price": 0.1,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": NOW,
+        },
+    )
+    first_fill = fill("E-state-1").model_copy(
+        update={
+            "client_order_id": "cid-state",
+            "exchange_order_id": "native-state",
+            "size": 1e308,
+            "price": 0.1,
+            "last_size": 1e308,
+            "last_price": 0.1,
+        }
+    )
+    await previous._handle_execution_fill("orders.events.kraken.BTC-USD.executed", first_fill)
+    assert live.position_qty == 1e308
+
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-state",
+            "exchange_order_id": "native-state",
+            "exec_id": "E-state-2",
+            "trade_id": "T-state-2",
+            "sequence_id": 2,
+            "fill_size": 1e308,
+            "cum_fill_size": 1e308,
+            "fill_price": 0.1,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": NOW,
+        },
+    )
+    second_fill = first_fill.model_copy(update={"trade_id": "E-state-2", "sequence_id": 2})
+    await previous._handle_execution_fill("orders.events.kraken.BTC-USD.executed", second_fill)
+    store = OrderResolutionStore(repository)
+    open_guards = await store.list_open()
+    assert [row.key.client_order_id for row in open_guards] == ["cid-state"]
+    async with repository.session() as session:
+        await release_by_owner(session, open_guards, ("owner", "reconciled"), NOW)
+        await session.commit()
+
+    cp_restart = _restart_coordinator(monkeypatch, repository)
+    await cp_restart._recover_engine_state()
+    assert not cp_restart._recovery_certification_failed
+    assert shard in cp_restart._trusted_recovery_shards
+    cp_engine = next(item for item in cp_restart.engines.values() if item._shard_key == shard)
+    assert cp_engine.position_qty == 1e308
+    assert "E-state-2" not in cp_engine.seen_exec_ids
+
+    order_pid = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Order(
+                public_id=order_pid,
+                instrument_public_id=BTC,
+                mode="live",
+                wallet_public_id=WALLET,
+                client_order_id="cid-state",
+                created_at=NOW,
+                side="buy",
+                order_type="market",
+                size=1e308,
+                status="filled",
+                timestamp=NOW,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=10,
+            )
+        )
+        await session.commit()
+    await repository.insert_execution(
+        order_public_id=order_pid,
+        timestamp=NOW,
+        executed_at=NOW,
+        side="buy",
+        status="filled",
+        price=0.1,
+        size=1e308,
+        fee=0.0,
+        fee_asset="USD",
+        session_id=SESSION,
+        sequence_id=11,
+        wallet_public_id=WALLET,
+        exec_id="E-state-1",
+        trade_id="T-state-1",
+    )
+    await repository.insert_execution(
+        order_public_id=order_pid,
+        timestamp=NOW,
+        executed_at=NOW,
+        side="buy",
+        status="filled",
+        price=0.1,
+        size=1e308,
+        fee=0.0,
+        fee_asset="USD",
+        session_id=SESSION,
+        sequence_id=12,
+        wallet_public_id=WALLET,
+        exec_id="E-state-2",
+        trade_id="T-state-2",
+    )
+    exec_restart = _restart_coordinator(monkeypatch, repository)
+    monkeypatch.setattr(exec_restart, "_recover_from_checkpoints", AsyncMock(return_value=set()))
+    await exec_restart._recover_engine_state()
+    assert not exec_restart._recovery_certification_failed
+    assert shard in exec_restart._trusted_recovery_shards
+    exec_engine = next(item for item in exec_restart.engines.values() if item._shard_key == shard)
+    assert exec_engine.position_qty == 1e308
+    assert "E-state-2" not in exec_engine.seen_exec_ids
+
+
+async def test_paired_leg_startup_skips_owner_reviewed_unusable_witness_and_fails_unreviewed(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Skip owner-reviewed unusable paired-leg witnesses while keeping unreviewed ones fail-closed.
+
+    Given: two paired legs with durable cum_fill_size=inf observations, where only the first
+        order was audited and released via release_by_owner,
+    When: _reproject_leg_fill runs for the reviewed leg and then for the unreviewed leg,
+    Then: the reviewed leg does not set global certification failure, and the unreviewed leg
+        still fails global certification.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    coord = _restart_coordinator(monkeypatch, repository)
+    store = OrderResolutionStore(repository)
+    shard = engine()._shard_key
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-paired-rev",
+            "exec_id": "E-paired-rev",
+            "sequence_id": 20,
+            "fill_size": 1.0,
+            "cum_fill_size": math.inf,
+            "fill_price": 100.0,
+            "venue_timestamp": NOW,
+        },
+    )
+    await guard_of(coord).restore_unbookable_fills(repository, lambda _s: True)
+    paired_open = [
+        row for row in await store.list_open() if row.key.client_order_id == "cid-paired-rev"
+    ]
+    async with repository.session() as session:
+        await release_by_owner(session, paired_open, ("owner", "reconciled"), NOW)
+        await session.commit()
+    await guard_of(coord).restore_unbookable_fills(repository, lambda _s: True)
+    leg_row = cast(
+        PairedExecutionLegRow,
+        {
+            "public_id": str(uuid7()),
+            "shard_key": shard,
+            "side": "buy",
+            "client_order_id": "cid-paired-rev",
+        },
+    )
+    await coord._reproject_leg_fill(repository, leg_row, "cid-paired-rev", NOW)
+    assert coord._recovery_certification_failed is False
+
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-paired-unrev",
+            "exec_id": "E-paired-unrev",
+            "sequence_id": 21,
+            "fill_size": 1.0,
+            "cum_fill_size": math.inf,
+            "fill_price": 100.0,
+            "venue_timestamp": NOW,
+        },
+    )
+    unrev_leg = cast(
+        PairedExecutionLegRow,
+        {
+            "public_id": str(uuid7()),
+            "shard_key": shard,
+            "side": "buy",
+            "client_order_id": "cid-paired-unrev",
+        },
+    )
+    await coord._reproject_leg_fill(repository, unrev_leg, "cid-paired-unrev", NOW)
+    assert coord._recovery_certification_failed is True
+
+
+async def test_startup_recovery_isolates_retired_symbol_guard_conflict_using_observation_anchor(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Resolve conflicted historical symbols at observation time without global certification failure.
+
+    Given: a symbol OLDETH-USD active only in [t0, t1) before being renamed to ETH-USD at t1,
+        a cross-instrument CID guard conflict observed on OLDETH-USD at t0+10m, and a healthy
+        checkpointed XRP-USD shard,
+    When: startup recovery runs at current time after t1,
+    Then: conflict attribution resolves ETH at the observation anchor, _recovery_certification_failed
+        stays False, ETH is quarantined, and XRP-USD recovers and certifies cleanly.
+    """
+    t0 = NOW - timedelta(days=2)
+    t1 = NOW - timedelta(days=1)
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    await seed_instrument(repository, XRP, "XRP-USD", None)
+    eth_symbol_pid = ETH[:-4] + "5" + ETH[-3:]
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=eth_symbol_pid,
+                native_symbol="OLDETH-USD",
+                base="OLDETH",
+                quote="USD",
+                created_at=t0,
+                timestamp=t0,
+                known_to=t1,
+                session_id=SESSION,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Symbol(
+                public_id=eth_symbol_pid,
+                native_symbol="ETH-USD",
+                base="ETH",
+                quote="USD",
+                created_at=t0,
+                timestamp=t1,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=2,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=ETH,
+                symbol_public_id=eth_symbol_pid,
+                exchange="kraken",
+                timestamp=t0,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=3,
+            )
+        )
+        await session.commit()
+
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row("cid-renamed-conflict"))
+
+    previous = coordinator(monkeypatch, repository)
+    xrp_socket = MagicMock()
+    xrp_socket.tracker = SequenceTracker()
+    xrp_engine = TradingEngineService(
+        "XRP-USD",
+        xrp_socket,
+        cfg=EngineConfigModel(initial_cash=10000.0),
+        exchange="kraken",
+        wallet_public_id=WALLET,
+    )
+    previous.engines["xrp"] = xrp_engine
+    await _record_recovery_fill(
+        repository,
+        xrp_engine._shard_key,
+        {
+            "instrument": "XRP-USD",
+            "client_order_id": "cid-xrp-ok",
+            "exchange_order_id": "native-xrp-ok",
+            "exec_id": "E-xrp-ok",
+            "trade_id": "T-xrp-ok",
+            "sequence_id": 1,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    xrp_fill = fill("E-xrp-ok").model_copy(
+        update={
+            "instrument": "XRP-USD",
+            "client_order_id": "cid-xrp-ok",
+            "exchange_order_id": "native-xrp-ok",
+        }
+    )
+    await previous._handle_execution_fill("orders.events.kraken.XRP-USD.executed", xrp_fill)
+
+    old_eth_shard = f"kraken.OLDETH-USD.live.w{WALLET[-12:]}"
+    await _record_recovery_fill(
+        repository,
+        old_eth_shard,
+        {
+            "instrument": "OLDETH-USD",
+            "client_order_id": "cid-renamed-conflict",
+            "exchange_order_id": "native-oldeth-bad",
+            "exec_id": "E-oldeth-bad",
+            "trade_id": "T-oldeth-bad",
+            "sequence_id": 2,
+            "fill_size": 0.0,
+            "cum_fill_size": 0.0,
+            "fill_price": 100.0,
+            "fee": 0.5,
+            "fee_asset": "USD",
+            "venue_timestamp": t0 + timedelta(minutes=10),
+            "received_at": t0 + timedelta(minutes=10),
+            "timestamp": t0 + timedelta(minutes=10),
+        },
+    )
+
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+
+    assert not restarted._recovery_certification_failed
+    assert (ETH, "live", WALLET) in restarted._failed_recovery_identities
+    assert guard_of(restarted).has_unbookable_fill((WALLET, "kraken", "OLDETH-USD"))
     assert xrp_engine._shard_key in restarted._trusted_recovery_shards
     xrp_identity = restarted._projection_identities[xrp_engine._shard_key]
     assert restarted._certified_projection_components(xrp_identity) == [xrp_engine._shard_key]

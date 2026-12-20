@@ -1255,14 +1255,34 @@ def unbookable_live_fill_hold_kind(
     return UNUSABLE_FILL_AMOUNTS if unusable else None
 
 
+def _event_covered_by_review(
+    event: VenueEvent,
+    hold_kind: str,
+    multiplier: Decimal | None,
+    booked_keys: set[str],
+) -> bool:
+    """Return whether an observation should be snapshotted in an owner-reset receipt."""
+    if unbookable_live_fill_hold_kind(event, multiplier=multiplier) is not None:
+        return True
+    if hold_kind != UNUSABLE_FILL_AMOUNTS or _is_zero_quantity_fill_observation(event):
+        return False
+    aliases = {alias for alias in (event.exec_id, event.trade_id) if alias}
+    return aliases.isdisjoint(booked_keys)
+
+
 async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject | None:
     """Snapshot the exact unbookable observations covered by an owner review.
 
     An insert may commit after the reset with an older timestamp or a lower
     sequence number. Only the public IDs visible in this transaction qualify.
+    For ``UNUSABLE_FILL_AMOUNTS`` holds, any unbooked non-zero fill on the
+    guarded order (including fills refused for state-dependent post-fill
+    overflow whose isolated scalars look finite) is also captured so recovery
+    respects the audited reset without excluding already-booked fills.
     """
     if guard.hold_kind not in UNBOOKABLE_FILL_HOLD_KINDS:
         return None
+    hold_kind = guard.hold_kind
     events = [
         event
         for event in await scoped_events(session, guard.key)
@@ -1276,15 +1296,72 @@ async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject 
         if events and guard.key.exchange == ExchangeEnum.KRAKEN_FUTURES
         else {}
     )
+    booked_keys = (
+        set(
+            await session.scalars(
+                select(OrderBookedFill.exec_key).where(
+                    OrderBookedFill.wallet_public_id == guard.key.wallet_public_id,
+                    OrderBookedFill.exchange == guard.key.exchange,
+                    OrderBookedFill.client_order_id == guard.key.client_order_id,
+                )
+            )
+        )
+        if events and hold_kind == UNUSABLE_FILL_AMOUNTS
+        else set()
+    )
     ids: JsonArray = [
         event.public_id
         for event in events
-        if unbookable_live_fill_hold_kind(
-            event, multiplier=resolve_cached_futures_multiplier(multipliers, event)
+        if _event_covered_by_review(
+            event,
+            hold_kind,
+            resolve_cached_futures_multiplier(multipliers, event),
+            booked_keys,
         )
-        is not None
     ]
     return {"reviewed_fill_ids": ids}
+
+
+async def reviewed_fill_aliases(
+    session: AsyncSession,
+    reviewed: dict[tuple[GuardKey, str], set[str]],
+) -> dict[tuple[GuardKey, str], set[str]]:
+    """Resolve venue execution aliases for snapshotted owner-reviewed fill IDs.
+
+    Args:
+        session: Open startup scan session.
+        reviewed: Mapping from ``(GuardKey, instrument)`` to audited
+            ``VenueEvent.public_id`` sets returned by
+            :func:`reviewed_unidentified_fills`.
+
+    Returns:
+        Mapping from ``(GuardKey, instrument)`` to the non-empty ``exec_id``
+        and ``trade_id`` aliases carried by those audited venue observations,
+        used only to match synthetic execution-replay rows lacking ``public_id``.
+    """
+    scope_by_id: dict[str, list[tuple[GuardKey, str]]] = {}
+    for scope, public_ids in reviewed.items():
+        for public_id in public_ids:
+            scope_by_id.setdefault(public_id, []).append(scope)
+    all_ids = sorted(scope_by_id)
+    if not all_ids:
+        return {}
+    aliases: dict[tuple[GuardKey, str], set[str]] = {}
+    batch_size = 500
+    for offset in range(0, len(all_ids), batch_size):
+        chunk = all_ids[offset : offset + batch_size]
+        rows = await session.execute(
+            select(VenueEvent.public_id, VenueEvent.exec_id, VenueEvent.trade_id).where(
+                VenueEvent.public_id.in_(chunk)
+            )
+        )
+        for public_id, exec_id, trade_id in rows:
+            found = {alias for alias in (exec_id, trade_id) if alias}
+            if not found:
+                continue
+            for scope in scope_by_id[public_id]:
+                aliases.setdefault(scope, set()).update(found)
+    return aliases
 
 
 def _reviewed_ids(detail: JsonObject | None) -> set[str]:

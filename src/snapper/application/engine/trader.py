@@ -68,6 +68,7 @@ from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import fill_scalars_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
 from snapper.application.portfolio.models import PositionStateModel
@@ -887,11 +888,11 @@ class TraderCoordinator(RegisterableProcess):
             conflicts = await self.order_resolution.restore_unbookable_fills(
                 self.repository, self._venue_gap_shard_is_local
             )
-            for shard_key, wallet_public_id in conflicts:
+            for shard_key, wallet_public_id, anchor in conflicts:
                 await self._record_recovery_shard_failure(
                     shard_key,
                     durable_wallet_public_id=wallet_public_id or None,
-                    anchor=now,
+                    anchor=anchor,
                 )
         recovered_shards = await self._recover_from_checkpoints(now)
         await self._recover_from_executions(now, recovered_shards)
@@ -1091,30 +1092,26 @@ class TraderCoordinator(RegisterableProcess):
         if event is not None:
             raw_cum = event.get("cum_fill_size")
             if not optional_cumulative_fill_size_is_usable(raw_cum):
-                logger.error(
-                    "ZMQTrader: refusing paired-leg recovery for {}: unusable cum_fill_size={!r}",
-                    client_order_id,
-                    raw_cum,
+                if not self._handle_unusable_paired_leg_witness(client_order_id, event):
+                    return
+            else:
+                cum_fill_size = float(raw_cum) if raw_cum is not None else 0.0
+                signed_qty = cum_fill_size if leg["side"] == TradeSideEnum.BUY else -cum_fill_size
+                new_status = (
+                    PairedExecutionLegStatusEnum.FILLED.value
+                    if event["status"] == FillStatusEnum.FILLED.value
+                    else PairedExecutionLegStatusEnum.PARTIALLY_FILLED.value
                 )
-                self._recovery_certification_failed = True
-                return
-            cum_fill_size = float(raw_cum) if raw_cum is not None else 0.0
-            signed_qty = cum_fill_size if leg["side"] == TradeSideEnum.BUY else -cum_fill_size
-            new_status = (
-                PairedExecutionLegStatusEnum.FILLED.value
-                if event["status"] == FillStatusEnum.FILLED.value
-                else PairedExecutionLegStatusEnum.PARTIALLY_FILLED.value
-            )
-            await repository.project_paired_execution_leg_fill(
-                client_order_id,
-                signed_qty,
-                new_status,
-                now,
-                self._tracker.session_id,
-                self._tracker.next_sequence(f"paired.fill.recover.{client_order_id}"),
-                exchange_order_id=event["exchange_order_id"],
-                last_venue_event_id=event["id"],
-            )
+                await repository.project_paired_execution_leg_fill(
+                    client_order_id,
+                    signed_qty,
+                    new_status,
+                    now,
+                    self._tracker.session_id,
+                    self._tracker.next_sequence(f"paired.fill.recover.{client_order_id}"),
+                    exchange_order_id=event["exchange_order_id"],
+                    last_venue_event_id=event["id"],
+                )
         if _bootstrap_settings.paired_execution_guard_enabled:
             try:
                 await repository.reproject_paired_execution_leg_compensation(
@@ -1130,6 +1127,24 @@ class TraderCoordinator(RegisterableProcess):
                     exc,
                 )
                 self._recovery_certification_failed = True
+
+    def _handle_unusable_paired_leg_witness(
+        self, client_order_id: str, event: VenueEventRow
+    ) -> bool:
+        """Skip an owner-reviewed unusable paired-leg witness; otherwise fail closed."""
+        if self.order_resolution is not None and self.order_resolution.is_owner_reviewed(event):
+            logger.warning(
+                "ZMQTrader: skipping owner-reviewed unusable cumulative fill on paired leg {}",
+                client_order_id,
+            )
+            return True
+        logger.error(
+            "ZMQTrader: refusing paired-leg recovery for {}: unusable cum_fill_size={!r}",
+            client_order_id,
+            event.get("cum_fill_size"),
+        )
+        self._recovery_certification_failed = True
+        return False
 
     async def _recover_paired_execution_guard_state(self) -> None:
         """Rebuild paired-execution guard in-memory state from the DB on startup.
@@ -1362,6 +1377,7 @@ class TraderCoordinator(RegisterableProcess):
         delta_events = await self._load_checkpoint_delta_events(checkpoint, shard_key)
         if delta_events is None:
             return None
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(delta_events))
         if not self._validate_checkpoint_delta(
             context, delta_events
         ) or not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
@@ -1961,6 +1977,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(gap_fills))
         if not self._fill_events_sound(self._unreviewed_fill_events(gap_fills)):
             logger.warning(
                 f"ZMQTrader: {context.shard_key} full-history gap replay carries malformed "
@@ -2141,6 +2158,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(fill_events))
         if not self._fill_events_sound(self._unreviewed_fill_events(fill_events)):
             logger.warning(
                 f"ZMQTrader: checkpoint {shard_key} durable fill payloads are "
@@ -2651,6 +2669,7 @@ class TraderCoordinator(RegisterableProcess):
             self._trusted_recovery_shards.discard(shard_key)
             return None
         rebuild_fills = [event for event in events if event.get("event_type") == "fill_observed"]
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(rebuild_fills))
         if not self._fill_events_sound(self._unreviewed_fill_events(rebuild_fills)):
             logger.warning(
                 f"ZMQTrader: {shard_key} venue-only rebuild carries malformed or "
@@ -3523,6 +3542,7 @@ class TraderCoordinator(RegisterableProcess):
             self._build_replay_venue_event(engine, fill_row, synthetic_id=start_id + offset)
             for offset, fill_row in enumerate(fills)
         ]
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(replay_events))
         if self._fill_events_sound(self._unreviewed_fill_events(replay_events)):
             replay_events = self._bookable_recovery_events(replay_events)
             await self._resolve_contract_fill_units(replay_events)
@@ -5202,6 +5222,7 @@ class TraderCoordinator(RegisterableProcess):
         shard_key = await self._recovered_booking_shard(key, scope, events)
         if shard_key is None:
             return
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(events))
         confirmed = self._confirmed_booking_fills(events)
         if confirmed is None:
             logger.error("Refusing conflicting recovered fill evidence for {}", client_order_id)
@@ -5608,15 +5629,9 @@ class TraderCoordinator(RegisterableProcess):
         if fill.last_size == 0 and fill.fee == 0 and cumulative_fill_size_is_usable(fill.size):
             await self._handle_execution_status(engine, fill)
             return
-        if not fill_amounts_are_usable(
-            fill.last_size,
-            fill.last_price,
-            fill.fee,
-            multiplier=engine._preliminary_fill_multiplier(),
-        ) or not cumulative_fill_size_is_usable(fill.size):
-            await self._hold_unusable_fill(engine, fill)
+        venue_event = await self._prepare_live_fill_event(fill, engine)
+        if venue_event is None:
             return
-        venue_event = self._live_fill_event(fill, engine)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine, venue_event)
         admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
         if fill.status == FillStatusEnum.FILLED:
@@ -6041,31 +6056,68 @@ class TraderCoordinator(RegisterableProcess):
         await self._sync_position_cycle_on_fill(engine, old_qty, new_qty, fill)
         await self._persist_checkpoint(shard_key, consumed_fill=fill)
 
+    async def _prepare_live_fill_event(
+        self, fill: ExecutionData, engine: TradingEngineService
+    ) -> VenueEventRow | None:
+        """Validate live fill amounts against event-time contract terms before booking."""
+        if not fill_scalars_are_usable(
+            fill.last_size, fill.last_price, fill.fee
+        ) or not cumulative_fill_size_is_usable(fill.size):
+            await self._hold_unusable_fill(engine, fill)
+            return None
+        venue_event = self._live_fill_event(fill, engine)
+        if engine.exchange == ExchangeEnum.KRAKEN_FUTURES:
+            await self._enrich_futures_multipliers([venue_event])
+        if not fill_amounts_are_usable(
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+            multiplier=venue_event.get("linear_contract_size"),
+        ):
+            await self._hold_unusable_fill(engine, fill)
+            return None
+        return venue_event
+
+    async def _lookup_contract_multiplier(self, instrument: str, as_of: datetime) -> Decimal | None:
+        """Resolve one Kraken Futures linear contract multiplier at ``as_of``."""
+        public_id = await self.repository.get_instrument_public_id_by_symbol(
+            native_symbol=instrument, exchange=ExchangeEnum.KRAKEN_FUTURES, as_of=as_of
+        )
+        spec = (
+            await self.repository.get_instrument_spec(public_id, as_of=as_of) if public_id else None
+        )
+        if not isinstance(spec, dict):
+            return None
+        return linear_contract_size(
+            spec["quantity_unit"], spec.get("contract_payoff_model"), spec["contract_size"]
+        )
+
+    async def _enrich_futures_multipliers(self, events: list[VenueEventRow]) -> None:
+        """Attach available historical linear contract multipliers before fill validation."""
+        for event in events:
+            if (
+                event.get("exchange") != ExchangeEnum.KRAKEN_FUTURES
+                or event.get("event_type") != "fill_observed"
+                or event.get("linear_contract_size") is not None
+            ):
+                continue
+            as_of = event.get("venue_timestamp") or event["received_at"]
+            multiplier = await self._lookup_contract_multiplier(event["instrument"], as_of)
+            if multiplier is not None:
+                event["linear_contract_size"] = multiplier
+
     async def _resolve_contract_fill_units(self, events: list[VenueEventRow]) -> None:
         """Attach linear contract terms effective at each futures fill's venue time."""
         for event in events:
             if (
                 event["exchange"] != ExchangeEnum.KRAKEN_FUTURES
                 or event["event_type"] != "fill_observed"
+                or event.get("linear_contract_size") is not None
             ):
                 continue
             as_of = event["venue_timestamp"] or event["received_at"]
             instrument = event["instrument"]
-            public_id = await self.repository.get_instrument_public_id_by_symbol(
-                native_symbol=instrument, exchange=ExchangeEnum.KRAKEN_FUTURES, as_of=as_of
-            )
-            spec = (
-                await self.repository.get_instrument_spec(public_id, as_of=as_of)
-                if public_id
-                else None
-            )
-            multiplier = (
-                linear_contract_size(
-                    spec["quantity_unit"], spec.get("contract_payoff_model"), spec["contract_size"]
-                )
-                if spec is not None
-                else None
-            )
+            multiplier = await self._lookup_contract_multiplier(instrument, as_of)
             if multiplier is None:
                 raise ValueError(f"Missing linear contract terms for {instrument} at {as_of}")
             event["linear_contract_size"] = multiplier
@@ -6120,6 +6172,10 @@ class TraderCoordinator(RegisterableProcess):
     ) -> bool | None:
         """Apply a live fill or hold the shard when financing or amounts are unusable."""
         try:
+            if not self.trade_service.can_apply_venue_event(venue_event):
+                raise UnusableFillAmountError(
+                    f"unusable shadow fill state for {fill.client_order_id}"
+                )
             return engine.apply_fill(
                 engine_fill,
                 contract_size=venue_event.get("linear_contract_size"),

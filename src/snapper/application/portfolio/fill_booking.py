@@ -94,6 +94,25 @@ def _fill_notionals(
     return (float_notional, float_notional)
 
 
+def fill_scalars_are_usable(size: object, price: object, fee: object) -> bool:
+    """Check multiplier-independent fill scalar validity before term lookup.
+
+    Args:
+        size: Filled quantity of this fill alone.
+        price: Price of this fill alone.
+        fee: Signed fee, or None when the venue reported none.
+
+    Returns:
+        True when size and price are positive non-boolean finite numbers and
+        fee is absent or a finite non-boolean number.
+    """
+    if not _is_finite_number(size) or not _is_finite_number(price):
+        return False
+    if not is_positive_finite(size) or not is_positive_finite(price):
+        return False
+    return fee is None or _is_finite_number(fee)
+
+
 def fill_amounts_are_usable(
     size: object,
     price: object,
@@ -114,17 +133,15 @@ def fill_amounts_are_usable(
         their multiplier-adjusted live/replay notionals, scaled quantities, and
         fee-adjusted cash deltas stay finite.
     """
-    if not _is_finite_number(size) or not _is_finite_number(price):
+    if not fill_scalars_are_usable(size, price, fee):
         return False
-    if not is_positive_finite(size) or not is_positive_finite(price):
-        return False
-    if fee is not None and not _is_finite_number(fee):
-        return False
+    assert isinstance(size, int | float) and isinstance(price, int | float)
     notionals = _fill_notionals(size, price, multiplier)
     if notionals is None:
         return False
     if fee is None:
         return True
+    assert isinstance(fee, int | float)
     fee_f = float(fee)
     return all(
         math.isfinite(notional + fee_f) and math.isfinite(notional - fee_f)
@@ -559,9 +576,20 @@ def _base_fee_reduces_quantity(
     """
     if fill_size <= 0.0 or quantity_unit != _BASE_ASSET_QUANTITY_UNIT or not base_asset:
         return False
-    if fee_asset != base_asset or not math.isfinite(fee) or fee >= fill_size:
-        return False
-    return math.isfinite(fill_size + fee) and math.isfinite(fill_size - fee)
+    return fee_asset == base_asset and math.isfinite(fee) and fee < fill_size
+
+
+def _base_fee_applies_to_side(
+    gross_delta: float,
+    fee: float,
+    fee_asset: str | None,
+    base_asset: str,
+    quantity_unit: str,
+) -> bool:
+    """Return whether a base-asset fee folds finitely into one signed fill delta."""
+    return _base_fee_reduces_quantity(
+        abs(gross_delta), fee, fee_asset, base_asset, quantity_unit
+    ) and math.isfinite(gross_delta - fee)
 
 
 def booked_signed_quantity(
@@ -592,7 +620,7 @@ def booked_signed_quantity(
         only when the position itself is measured in the base asset.
     """
     gross_delta = fill_size if side == TradeSideEnum.BUY else -fill_size
-    if not _base_fee_reduces_quantity(fill_size, fee, fee_asset, base_asset, quantity_unit):
+    if not _base_fee_applies_to_side(gross_delta, fee, fee_asset, base_asset, quantity_unit):
         return gross_delta
     return gross_delta - fee
 
@@ -745,9 +773,8 @@ def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
         base_asset,
         quantity_unit,
     )
-    if _base_fee_reduces_quantity(
-        fill.fill_size, fill.fee, fill.fee_asset, base_asset, quantity_unit
-    ):
+    gross_delta = fill.fill_size if fill.side == TradeSideEnum.BUY else -fill.fill_size
+    if _base_fee_applies_to_side(gross_delta, fill.fee, fill.fee_asset, base_asset, quantity_unit):
         realized = _base_fee_in_quote(fill.fill_price, fill.fee)
         if _fee_requires_booking(fill.fee) and math.isclose(realized, 0.0, abs_tol=0.0):
             return FillBooking(

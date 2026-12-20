@@ -28,6 +28,7 @@ from snapper.application.portfolio.average_cost import CycleTransition
 from snapper.application.portfolio.average_cost import PoolFillOutcome
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.average_cost import fill_notional
 from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
 from snapper.application.portfolio.fill_booking import FillBooking
 from snapper.application.portfolio.fill_booking import FillBookingInput
@@ -615,12 +616,44 @@ class TradeService:
             )
         return booking, outcome, new_realized, new_cash, reset_dust
 
-    def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
-        """Apply a fill to position and cash projection."""
+    def can_apply_venue_event(self, event: VenueEventRow) -> bool:
+        """Return True when applying a venue event keeps shard state finite.
+
+        Runs the exact fill validation, spot-financing, turnover, and staging
+        checks of :meth:`apply_venue_event` without mutating shard state.
+
+        Args:
+            event: Venue event about to be applied to the live engine and shadow.
+
+        Returns:
+            True when the event is non-fill, already seen, or stages cleanly;
+            False when it would raise :class:`UnusableFillAmountError`.
+
+        Raises:
+            AmbiguousSpotFinancingError: If the event mixes Kraken Spot cash and
+                margin regimes on one active pool.
+            ValueError: If a Kraken Futures fill lacks linear contract terms.
+        """
+        if event["event_type"] != "fill_observed":
+            return True
+        shard = self._shards.get(event["shard_key"])
+        if shard is None:
+            shard = ShardState(cash=self._initial_cash, peak_equity=self._initial_cash)
+        if event["id"] <= shard.last_venue_event_id:
+            return True
+        try:
+            self._prepare_fill(shard, event)
+        except UnusableFillAmountError:
+            return False
+        return True
+
+    def _prepare_fill(
+        self, shard: ShardState, event: VenueEventRow
+    ) -> tuple[float, tuple[FillBooking, PoolFillOutcome, float, float, bool] | None] | None:
+        """Validate and stage a fill against shard state without mutating it."""
         multiplier = self._fill_multiplier(event)
         if self._is_duplicate_fill(shard, event):
-            return
-
+            return None
         raw_size = event.get("fill_size")
         raw_price = event.get("fill_price")
         raw_fee = event.get("fee")
@@ -629,24 +662,25 @@ class TradeService:
                 f"unusable fill amounts for {event.get('client_order_id') or event['shard_key']}"
             )
         assert isinstance(raw_size, int | float) and isinstance(raw_price, int | float)
-        fill_size = float(raw_size)
-        fill_price = float(raw_price)
-        notional = (
-            fill_size * fill_price
-            if multiplier is None
-            else float(Decimal(str(fill_size)) * multiplier * Decimal(str(fill_price)))
-        )
+        notional = fill_notional(float(raw_size), float(raw_price), multiplier)
         new_turnover = shard.turnover + notional
         if not math.isfinite(new_turnover):
             raise UnusableFillAmountError(
                 f"unusable post-fill turnover for {event.get('client_order_id') or event['shard_key']}"
             )
         side_lower = (event.get("side") or "").lower()
-        event_time = event.get("venue_timestamp") or event["received_at"]
         staged: tuple[FillBooking, PoolFillOutcome, float, float, bool] | None = None
         if side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL):
             staged = self._stage_sided_fill(shard, event, multiplier, notional)
+        return new_turnover, staged
 
+    def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
+        """Apply a fill to position and cash projection."""
+        prepared = self._prepare_fill(shard, event)
+        if prepared is None:
+            return
+        new_turnover, staged = prepared
+        event_time = event.get("venue_timestamp") or event["received_at"]
         self._record_seen_fill(shard, event)
         if staged is not None:
             booking, outcome, new_realized, new_cash, reset_dust = staged

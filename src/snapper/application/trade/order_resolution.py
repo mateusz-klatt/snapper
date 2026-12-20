@@ -57,6 +57,7 @@ from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.order_resolution_store import load_futures_fill_multipliers
 from snapper.data.order_resolution_store import resolve_cached_futures_multiplier
+from snapper.data.order_resolution_store import reviewed_fill_aliases
 from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import unbookable_live_fill_hold_kind
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
@@ -144,7 +145,7 @@ class _RecoveredUnbookableScope:
     row: OrderResolutionGuardInsertRow
     hold_kind: str
     observation_ids: set[str]
-    shard_keys: set[str]
+    shard_anchors: dict[str, datetime]
 
 
 def _merge_unbookable_hold_kind(existing: str | None, incoming: str) -> str:
@@ -224,6 +225,7 @@ class OrderResolutionGuard:
         self._unbookable_scopes: set[GuardScope] = set()
         self._conflict_unbookable_scopes: set[GuardScope] = set()
         self._reviewed_unbookable_fills: dict[tuple[GuardKey, str], set[str]] = {}
+        self._reviewed_unbookable_aliases: dict[tuple[GuardKey, str], set[str]] = {}
         self._refresh_started = 0
         self._refresh_applied = 0
 
@@ -233,6 +235,7 @@ class OrderResolutionGuard:
         self._unbookable_scopes.clear()
         self._conflict_unbookable_scopes.clear()
         self._reviewed_unbookable_fills.clear()
+        self._reviewed_unbookable_aliases.clear()
         self._refresh_applied = self._refresh_started
 
     def _lookup(self, client_order_id: str | GuardKey) -> _Tracked | None:
@@ -452,18 +455,19 @@ class OrderResolutionGuard:
                 "opened_at": event.received_at,
             }
             existing = recovered.get(scope)
+            anchor = event.venue_timestamp or event.received_at
             if existing is None:
                 recovered[scope] = _RecoveredUnbookableScope(
                     row=row,
                     hold_kind=hold_kind,
                     observation_ids={event.public_id},
-                    shard_keys={event.shard_key},
+                    shard_anchors={event.shard_key: anchor},
                 )
             else:
                 existing.row = row
                 existing.hold_kind = _merge_unbookable_hold_kind(existing.hold_kind, hold_kind)
                 existing.observation_ids.add(event.public_id)
-                existing.shard_keys.add(event.shard_key)
+                existing.shard_anchors.setdefault(event.shard_key, anchor)
 
     async def _scan_unbookable_fills(
         self,
@@ -475,6 +479,9 @@ class OrderResolutionGuard:
         async with repository.session() as session:
             multipliers = await load_futures_fill_multipliers(session)
             self._reviewed_unbookable_fills = await reviewed_unidentified_fills(session)
+            self._reviewed_unbookable_aliases = await reviewed_fill_aliases(
+                session, self._reviewed_unbookable_fills
+            )
             safe_bound, include_all_futures = _futures_scan_bounds(multipliers)
             base_query = (
                 select(VenueEvent)
@@ -504,7 +511,7 @@ class OrderResolutionGuard:
 
     async def restore_unbookable_fills(
         self, repository: GuardRepository, owns: Callable[[str], bool]
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[str, str, datetime]]:
         """Park live fills persisted before a crash or a lost publication.
 
         Covers both unidentified fills (missing ``exec_id`` and ``trade_id``)
@@ -520,11 +527,12 @@ class OrderResolutionGuard:
             owns: Whether this coordinator recovers the observation's shard.
 
         Returns:
-            ``(shard_key, wallet_public_id)`` pairs whose review scope
-            conflicted with an existing order-resolution guard.
+            ``(shard_key, wallet_public_id, anchor)`` tuples whose review scope
+            conflicted with an existing order-resolution guard, anchored to the
+            observation time so retired or renamed symbols still resolve cleanly.
         """
         recovered = await self._scan_unbookable_fills(repository, owns)
-        conflicts: list[tuple[str, str]] = []
+        conflicts: list[tuple[str, str, datetime]] = []
         conflict_scopes: set[GuardScope] = set()
         for (key, instrument), entry in recovered.items():
             reason = (
@@ -542,8 +550,8 @@ class OrderResolutionGuard:
                 )
             except ValueError as exc:
                 conflict_scopes.add((key.wallet_public_id, key.exchange, instrument))
-                for shard_key in sorted(entry.shard_keys):
-                    conflicts.append((shard_key, key.wallet_public_id))
+                for shard_key, anchor in sorted(entry.shard_anchors.items()):
+                    conflicts.append((shard_key, key.wallet_public_id, anchor))
                 logger.error(
                     "Order resolution guard scope conflict for {} on {} ({}): {}",
                     key.client_order_id,
@@ -558,25 +566,37 @@ class OrderResolutionGuard:
     def is_owner_reviewed(self, event: VenueEventRow) -> bool:
         """Return whether an audited owner reset explicitly covered this fill observation.
 
+        Durable venue events (with a non-empty ``public_id``) match strictly by
+        their exact snapshotted ``public_id`` so a later observation reusing an
+        alias is never masked. Synthetic execution-replay rows (whose
+        ``public_id`` is empty) match by their exact order scope and the venue
+        aliases of the snapshotted ``OWNER_RESET`` observations.
+
         Args:
             event: Durable venue observation or execution replay row.
 
         Returns:
-            True when ``event`` is a live ``fill_observed`` row whose exact
-            ``public_id`` was snapshotted in an audited ``OWNER_RESET`` release
-            for its wallet, exchange, client order id and instrument.
+            True when ``event`` is a live ``fill_observed`` row covered by an
+            audited ``OWNER_RESET`` release for its wallet, exchange, client
+            order id and instrument.
         """
         if event.get("event_type") != "fill_observed" or event.get("mode") != "live":
             return False
-        public_id = event.get("public_id")
         wallet_public_id = event.get("wallet_public_id")
         exchange = event.get("exchange")
         client_order_id = event.get("client_order_id")
         instrument = event.get("instrument")
-        if not (public_id and wallet_public_id and exchange and client_order_id and instrument):
+        if not (wallet_public_id and exchange and client_order_id and instrument):
             return False
-        key = GuardKey(wallet_public_id, exchange, client_order_id)
-        return public_id in self._reviewed_unbookable_fills.get((key, instrument), set())
+        scope = (GuardKey(wallet_public_id, exchange, client_order_id), instrument)
+        public_id = event.get("public_id")
+        if public_id:
+            return public_id in self._reviewed_unbookable_fills.get(scope, set())
+        reviewed_aliases = self._reviewed_unbookable_aliases.get(scope)
+        if not reviewed_aliases:
+            return False
+        aliases = {alias for alias in (event.get("exec_id"), event.get("trade_id")) if alias}
+        return not aliases.isdisjoint(reviewed_aliases)
 
     @staticmethod
     def blocks_replay(event: VenueEventRow) -> bool:

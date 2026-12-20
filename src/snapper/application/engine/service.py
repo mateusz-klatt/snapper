@@ -802,7 +802,6 @@ class TradingEngineService:
             fill.last_price,
         )
         portfolio_booking = replace(booking, signed_quantity=portfolio_delta)
-        mult_override = float(multiplier) if multiplier is not None else None
         if not (
             isfinite(position_delta)
             and isfinite(new_qty)
@@ -810,13 +809,13 @@ class TradingEngineService:
             and self.portfolio.can_apply_fill(
                 fill_input,
                 portfolio_booking,
-                multiplier=mult_override,
+                multiplier=multiplier,
                 reset_position=reset_dust,
             )
         ):
             raise UnusableFillAmountError(f"unusable post-fill state for {fill.client_order_id}")
         if multiplier is not None:
-            self.portfolio.set_contract_multiplier(self.instrument, float(multiplier))
+            self.portfolio.set_contract_multiplier(self.instrument, multiplier)
         if reset_dust:
             self._close_superseded_spot_dust(spot_financing)
         self.seen_exec_ids[guard_key] = None

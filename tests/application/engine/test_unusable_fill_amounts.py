@@ -1,6 +1,7 @@
 """Fills whose amounts would corrupt a position are refused before they change it."""
 
 import math
+import sys
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -1064,3 +1065,201 @@ def test_portfolio_can_apply_fill_covers_close_flip_reset_and_overflow_branches(
     bad_booking = resolve_fill_booking(buy_input)
     object.__setattr__(bad_booking, "signed_quantity", math.inf)
     assert tracker.can_apply_fill(buy_input, bad_booking) is False
+
+
+def test_dominant_added_leg_vwap_and_valid_sell_base_rebate_preserve_inventory() -> None:
+    """Avoid VWAP cancellation on dominant added legs and honor finite SELL base rebates.
+
+    Given: a 1 @ 1e16 position scaled by 1e17 @ 1, plus a spot margin SELL of
+        1e308 @ 0.1 with a -9e307 BTC base rebate (and a +9e307 BTC positive fee),
+    When: booked through both TradingEngineService and TradeService,
+    Then: VWAP converges to 1.1 (never 0.0), the finite SELL base rebate reduces the
+        booked delta to -1e307 with 9e306 realized P&L credit, and an overflowing
+        positive SELL base fee routes to unpriced_fees while booking -1e308.
+    """
+    engine, _ = _make_engine(exchange="kraken")
+    assert engine.apply_fill(_execution(1.0, 1e16, 0.0).model_copy(update={"trade_id": "V1"}))
+    assert engine.apply_fill(_execution(1e17, 1.0, 0.0).model_copy(update={"trade_id": "V2"}))
+    assert engine.entry_price == pytest.approx(1.1)
+    assert engine.portfolio.positions["BTC-USD"].average_price == pytest.approx(1.1)
+
+    vwap_svc = TradeService()
+    vwap_svc.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {"exec_id": "V1", "trade_id": "TV1", "fill_size": 1.0, "fill_price": 1e16},
+        )
+    )
+    vwap_svc.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(2))
+            | {"exec_id": "V2", "trade_id": "TV2", "fill_size": 1e17, "fill_price": 1.0},
+        )
+    )
+    assert vwap_svc.get_position(_SHARD).entry_price == pytest.approx(1.1)
+
+    sell_engine, _ = _make_engine(exchange="kraken")
+    sell_rebate = _execution(1e308, 0.1, -9e307).model_copy(
+        update={
+            "trade_id": "S-rebate",
+            "side": TradeSideEnum.SELL,
+            "fee_asset": "BTC",
+            "size": 1e308,
+        }
+    )
+    assert sell_engine.apply_fill(sell_rebate, spot_financing="margin") is True
+    assert sell_engine.position_qty == pytest.approx(-1e307)
+    assert sell_engine.portfolio.positions["BTC-USD"].fee_accounting_incomplete is False
+    assert sell_engine.portfolio.positions["BTC-USD"].realized_pnl == pytest.approx(9e306)
+
+    sell_svc = TradeService()
+    sell_svc.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "exec_id": "S-rebate",
+                "trade_id": "TS-rebate",
+                "side": "sell",
+                "fill_size": 1e308,
+                "cum_fill_size": 1e308,
+                "fill_price": 0.1,
+                "fee": -9e307,
+                "fee_asset": "BTC",
+                "spot_financing": "margin",
+            },
+        )
+    )
+    sell_pos = sell_svc.get_position(_SHARD)
+    assert sell_pos.position_qty == pytest.approx(-1e307)
+    assert sell_pos.fee_accounting_incomplete is False
+    assert sell_pos.realized_pnl == pytest.approx(9e306)
+
+    pos_fee_booking = resolve_fill_booking(
+        FillBookingInput(
+            instrument="BTC-USD",
+            exchange="kraken",
+            side=TradeSideEnum.SELL,
+            fill_size=1e308,
+            fill_price=0.1,
+            fee=9e307,
+            fee_asset="BTC",
+        )
+    )
+    assert pos_fee_booking.signed_quantity == -1e308
+    assert pos_fee_booking.fee_unpriced is True
+    assert pos_fee_booking.unpriced_fee_amount == 9e307
+
+
+async def test_live_and_shadow_agree_at_float_max_and_abort_before_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep live and shadow close P&L unified and block shadow overflow before mutation.
+
+    Given: a futures short at 1.0000000000000007 closed at 1.0 with multiplier 0.1
+        against float-max prior realized P&L, plus a coordinator whose TradeService
+        shadow has saturated turnover while its live engine does not,
+    When: both direct fill paths and _handle_execution_fill execute,
+    Then: both projections reject the float-max close identically, and the coordinator
+        refuses shadow overflow before mutating engine state or appending booked fills.
+    """
+    mult = Decimal("0.1")
+    fut_shard = f"kraken_futures.BTC-USD-PERP.live.w{_WALLET[-12:]}"
+    engine, _ = _make_engine(exchange=ExchangeEnum.KRAKEN_FUTURES, instrument="BTC-USD-PERP")
+    engine.position_qty = -1.45e308
+    engine.entry_price = 1.0000000000000007
+    engine.portfolio.set_contract_multiplier("BTC-USD-PERP", mult)
+    engine.portfolio.positions["BTC-USD-PERP"] = engine.portfolio.positions.setdefault(
+        "BTC-USD-PERP",
+        engine.portfolio._clone_position_for_preview("BTC-USD-PERP", reset_position=False),
+    )
+    engine.portfolio.positions["BTC-USD-PERP"].quantity = -1.45e308
+    engine.portfolio.positions["BTC-USD-PERP"].average_price = 1.0000000000000007
+    engine.portfolio.positions["BTC-USD-PERP"].realized_pnl = sys.float_info.max
+    close_fill = _execution(1.45e308, 1.0, 0.0).model_copy(
+        update={
+            "trade_id": "E-boundary-close",
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "size": 1.45e308,
+        }
+    )
+    with pytest.raises(UnusableFillAmountError):
+        engine.apply_fill(close_fill, contract_size=mult)
+    assert engine.position_qty == -1.45e308
+
+    service = TradeService()
+    shard = service._get_or_create_shard(fut_shard)
+    shard.position.position_qty = -1.45e308
+    shard.position.entry_price = 1.0000000000000007
+    shard.position.realized_pnl = sys.float_info.max
+    close_event = cast(
+        VenueEventRow,
+        dict(_fill(10))
+        | {
+            "shard_key": fut_shard,
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "exec_id": "E-boundary-close",
+            "trade_id": "T-boundary-close",
+            "fill_size": 1.45e308,
+            "cum_fill_size": 1.45e308,
+            "fill_price": 1.0,
+            "fee": 0.0,
+            "linear_contract_size": mult,
+        },
+    )
+    assert service.can_apply_venue_event(close_event) is False
+    assert (
+        service.can_apply_venue_event(
+            cast(VenueEventRow, dict(_fill(11)) | {"event_type": "order_terminal"})
+        )
+        is True
+    )
+    shard.last_venue_event_id = 12
+    assert service.can_apply_venue_event(close_event) is True
+
+    coord = _coord_with_events(monkeypatch, [])
+    live, _ = _make_engine(exchange="kraken")
+    live._shard_key = _SHARD
+    live.wallet_public_id = _WALLET
+    coord.trade_service._get_or_create_shard(_SHARD).turnover = 1e308
+    coord._trusted_recovery_shards.add(_SHARD)
+    monkeypatch.setattr(coord, "_find_engine_for_fill", Mock(return_value=live))
+    monkeypatch.setattr(
+        coord, "_engine_fill_with_durable_alias", AsyncMock(side_effect=lambda f, _e, _v: f)
+    )
+    booked_stub = {
+        "wallet_public_id": _WALLET,
+        "exchange": "kraken",
+        "client_order_id": "cid-1",
+        "exec_key": "E-shadow-ovf",
+        "quantity": 1e154,
+        "shard_key": _SHARD,
+        "booked_at": datetime.now(UTC),
+    }
+    monkeypatch.setattr(coord, "_admit_live_booking", AsyncMock(return_value=(True, booked_stub)))
+    monkeypatch.setattr(coord, "_resolve_spot_fill_financing", AsyncMock())
+    hold = AsyncMock()
+    monkeypatch.setattr(coord, "_hold_unusable_fill", hold)
+
+    shadow_ovf_fill = _execution(1e154, 1e154, 0.0).model_copy(
+        update={"trade_id": "E-shadow-ovf", "size": 1e154}
+    )
+    await coord._handle_execution_fill(_TOPIC, shadow_ovf_fill)
+
+    hold.assert_awaited_once_with(live, shadow_ovf_fill)
+    assert live.position_qty == 0.0
+    assert not live.seen_exec_ids
+    assert _SHARD not in coord._unbooked_fills
+    assert coord.trade_service.get_position(_SHARD).position_qty == 0.0
+
+    cast(AsyncMock, coord.repository).get_instrument_spec = AsyncMock(return_value=None)
+    missing_spec_event = cast(
+        VenueEventRow,
+        dict(_fill(15)) | {"exchange": ExchangeEnum.KRAKEN_FUTURES, "instrument": "UNLISTED-PERP"},
+    )
+    await coord._enrich_futures_multipliers([missing_spec_event])
+    assert missing_spec_event.get("linear_contract_size") is None

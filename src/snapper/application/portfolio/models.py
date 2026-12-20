@@ -7,8 +7,10 @@ It maintains cash balances, position states, and calculates realized PnL.
 import math
 from dataclasses import dataclass
 from dataclasses import field
+from decimal import Decimal
 from typing import Final
 
+from snapper.application.portfolio.average_cost import fill_notional
 from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
 from snapper.application.portfolio.average_cost import weighted_average_price
 from snapper.application.portfolio.fill_booking import FillBooking
@@ -73,20 +75,30 @@ class PortfolioTracker:
         self.cash = cash
         self.positions: dict[str, PositionStateModel] = {}
         self.contract_multipliers: dict[str, float] = {}
+        self._contract_multiplier_decimals: dict[str, Decimal] = {}
         self.turnover: float = 0.0
 
-    def set_contract_multiplier(self, instrument: str, multiplier: float) -> None:
+    def set_contract_multiplier(self, instrument: str, multiplier: float | Decimal) -> None:
         """Register the base-asset contract multiplier for an instrument.
 
         Args:
             instrument: Symbol whose positions are denominated in contracts.
             multiplier: Base-asset units represented by one contract.
         """
-        self.contract_multipliers[instrument] = multiplier
+        self.contract_multipliers[instrument] = float(multiplier)
+        self._contract_multiplier_decimals[instrument] = (
+            multiplier if isinstance(multiplier, Decimal) else Decimal(str(multiplier))
+        )
 
     def _contract_multiplier(self, instrument: str) -> float:
         """Return the registered contract multiplier for an instrument."""
         return self.contract_multipliers.get(instrument, 1.0)
+
+    def _fill_multiplier(self, instrument: str) -> Decimal | float | None:
+        """Return the exact registered contract multiplier, or None for spot."""
+        if instrument in self._contract_multiplier_decimals:
+            return self._contract_multiplier_decimals[instrument]
+        return self.contract_multipliers.get(instrument)
 
     def position_qty(self, instrument: str) -> float:
         """Get current position quantity for an instrument.
@@ -190,9 +202,9 @@ class PortfolioTracker:
                 cash and realized P&L.
         """
         pos = self.positions.setdefault(instrument, PositionStateModel())
-        multiplier = self._contract_multiplier(instrument)
-        unit_price = price * multiplier
-        self.turnover += size * unit_price
+        multiplier = self._fill_multiplier(instrument)
+        notional = fill_notional(size, price, multiplier)
+        self.turnover += notional
         if booking is not None:
             signed_delta = booking.signed_quantity
             charged_fee = booking.cash_fee
@@ -217,9 +229,9 @@ class PortfolioTracker:
             pos.quantity = 0.0
             pos.average_price = 0.0
         if side == TradeSideEnum.BUY:
-            self.cash -= size * unit_price + charged_fee
+            self.cash -= notional + charged_fee
         else:
-            self.cash += size * unit_price - charged_fee
+            self.cash += notional - charged_fee
         self._clamp_cash()
 
     def can_apply_fill(
@@ -227,7 +239,7 @@ class PortfolioTracker:
         fill: FillBookingInput,
         booking: FillBooking,
         *,
-        multiplier: float | None = None,
+        multiplier: Decimal | float | None = None,
         reset_position: bool = False,
     ) -> bool:
         """Return True when applying a fill keeps every portfolio scalar finite.
@@ -242,13 +254,13 @@ class PortfolioTracker:
             True when proposed quantity, average price, realized P&L, cash,
             turnover, and unpriced fee accumulators remain finite.
         """
-        mult = multiplier if multiplier is not None else self._contract_multiplier(fill.instrument)
-        unit_price = fill.fill_price * mult
-        new_turnover = self.turnover + fill.fill_size * unit_price
+        mult = multiplier if multiplier is not None else self._fill_multiplier(fill.instrument)
+        notional = fill_notional(fill.fill_size, fill.fill_price, mult)
+        new_turnover = self.turnover + notional
         new_cash = (
-            self.cash - (fill.fill_size * unit_price + booking.cash_fee)
+            self.cash - (notional + booking.cash_fee)
             if fill.side == TradeSideEnum.BUY
-            else self.cash + (fill.fill_size * unit_price - booking.cash_fee)
+            else self.cash + (notional - booking.cash_fee)
         )
         probe = self._clone_position_for_preview(fill.instrument, reset_position=reset_position)
         signed_delta = booking.signed_quantity
@@ -316,7 +328,7 @@ class PortfolioTracker:
         pos: PositionStateModel,
         fill_size: float,
         fill_price: float,
-        multiplier: float = 1.0,
+        multiplier: Decimal | float | None = None,
     ) -> None:
         """Realize PnL and handle overshoot for a position-decreasing fill.
 

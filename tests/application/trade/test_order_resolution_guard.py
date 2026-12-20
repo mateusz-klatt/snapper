@@ -894,7 +894,7 @@ async def test_restore_unbookable_fills_contains_cross_instrument_guard_conflict
 
     conflicts = await guard.restore_unbookable_fills(repository, lambda _shard: True)
 
-    assert conflicts == [(eth_shard, WALLET)]
+    assert conflicts == [(eth_shard, WALLET, NOW)]
     assert guard.has_unbookable_fill((WALLET, "kraken", "ETH-USD"))
     assert guard.has_unbookable_fill((WALLET, "kraken", "SOL-USD"))
     await guard.refresh()
@@ -1070,6 +1070,23 @@ async def test_restore_unbookable_fills_uses_bounded_sql_and_batches_futures_spe
                     "mode": "live",
                     "public_id": "",
                     "wallet_public_id": WALLET,
+                    "exchange": "kraken",
+                    "client_order_id": "cid-1",
+                    "instrument": "BTC-USD",
+                },
+            )
+        )
+        is False
+    )
+    assert (
+        guard.is_owner_reviewed(
+            cast(
+                VenueEventRow,
+                {
+                    "event_type": "fill_observed",
+                    "mode": "live",
+                    "public_id": "p-no-wallet",
+                    "wallet_public_id": "",
                     "exchange": "kraken",
                     "client_order_id": "cid-1",
                     "instrument": "BTC-USD",
