@@ -401,9 +401,14 @@ class KrakenWalletAdmission:
         if previous is not None and previous.spent:
             previous = None
         spent = False
+        open_orders = {
+            order.client_id for order in snapshot.evidence.orders if order.client_id is not None
+        }
         for client_id, reservation in _oldest_report_first(await store.reservations()):
             if reservation.send is None:
-                if await store.command_failed_before_send(client_id):
+                if not (
+                    reservation.accepted or reservation.settled or client_id in open_orders
+                ) and await store.command_failed_before_send(client_id):
                     store.record_fact(client_id, "closed", {"basis": "never_sent"})
                 continue
             fact = reservation.next_fact(previous, snapshot, delay)

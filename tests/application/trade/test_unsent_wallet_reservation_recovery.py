@@ -25,6 +25,7 @@ from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlre
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
@@ -634,3 +635,68 @@ async def test_sqlite_uuid_alias_and_venue_activity_govern_unsent_closure(
     await wallet_case.gate(wallet_case.rival).refresh()
     assert not await _is_closed_as_never_sent(wallet_case, ambiguous_request.client_order_id)
     assert await wallet_case.facts(ambiguous_request.client_order_id) == set()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["open-refresh", "open-submit-after-refresh", "terminal-refresh", "terminal-submit"],
+)
+async def test_owned_venue_evidence_preserves_reservation(
+    wallet_case: WalletCase, operation: str
+) -> None:
+    """Preserve reservations backed by authenticated open or terminal venue evidence.
+
+    Given: A reservation with no send claim whose local command failed while Kraken holds the order.
+    When: Refresh observes the open order or refresh and submit run after an operator release read.
+    Then: No never_sent closure commits and zero new orders reach Kraken.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    wallet_id, cid = wallet_case.credential.wallet_public_id, request.client_order_id
+    await _change_status(wallet_case, await wallet_case.command(request), "failed")
+    assert await wallet_case.facts(cid) == set()
+    native_id = wallet_case.venue.accept(request)
+    gate = wallet_case.gate()
+    if operation.startswith("terminal"):
+        wallet_case.venue.finish(native_id, "0.1", record=False)
+        async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
+            with pytest.raises(WalletReleaseRefusedError, match="settlement delay"):
+                await gate.release(session, cid)
+        async with wallet_case.primary.session() as session:
+            terminal = await session.get(LiveWalletReservationFact, (wallet_id, cid, "terminal"))
+            assert terminal is not None
+            assert terminal.detail == {"exchange_id": native_id, "filled": "0.1"}
+            reservation = (await LiveWalletStore(session, wallet_id).reservations())[cid]
+            assert reservation.accepted and reservation.send is None
+        assert await wallet_case.facts(cid) == {"terminal"}
+
+    wallet_case.venue.calls.clear()
+    if operation == "terminal-submit":
+        with pytest.raises(LiveSubmitRefusalError):
+            await gate.submit(request)
+        assert wallet_case.venue.calls == []
+    elif operation == "open-submit-after-refresh":
+        await gate.refresh()
+        wallet_case.venue.finish(native_id, "0.1", record=False)
+        wallet_case.venue.calls.clear()
+        with pytest.raises(LiveSubmitRefusalError):
+            await gate.submit(request)
+        assert wallet_case.venue.calls == []
+        await gate.refresh()
+    else:
+        await gate.refresh()
+
+    if operation == "open-refresh":
+        assert "OpenOrders" in wallet_case.venue.calls
+        assert wallet_case.venue.open[native_id]["cl_ord_id"] == cid
+        assert await wallet_case.venue_id(cid) == native_id
+        async with wallet_case.primary.session() as session:
+            snapshot = await LiveWalletStore(session, wallet_id).last_snapshot()
+            assert snapshot is not None
+            assert [order.client_id for order in snapshot.evidence.orders] == [cid]
+    else:
+        assert wallet_case.venue.closed[native_id]["cl_ord_id"] == cid
+    wallet_case.venue.create_order.assert_not_awaited()
+    async with wallet_case.primary.session() as session:
+        closed = await session.get(LiveWalletReservationFact, (wallet_id, cid, "closed"))
+        assert closed is None

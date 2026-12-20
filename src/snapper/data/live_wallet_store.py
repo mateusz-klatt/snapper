@@ -43,6 +43,8 @@ from snapper.data.order_resolution_store import scoped_events
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _VENUE = ExchangeEnum.KRAKEN
+_VENUE_FACTS = ("accepted", "terminal", "settled", "unusable_report")
+_NON_CLAIMABLE_FACTS = ("started", *_VENUE_FACTS, "closed")
 
 
 class WalletAccountSharedError(ValueError):
@@ -174,7 +176,7 @@ class LiveWalletStore(WalletInventory):
             client_id: Client order ID in this wallet.
 
         Returns:
-            Whether the reservation exists with neither a send claim nor a closing fact.
+            Whether the reservation exists without send, venue or closing facts.
         """
         reserved = exists().where(
             LiveWalletReservation.wallet_id == self.wallet_id,
@@ -183,7 +185,7 @@ class LiveWalletStore(WalletInventory):
         used = exists().where(
             LiveWalletReservationFact.wallet_id == self.wallet_id,
             LiveWalletReservationFact.client_id == client_id,
-            LiveWalletReservationFact.fact.in_(("started", "closed")),
+            LiveWalletReservationFact.fact.in_(_NON_CLAIMABLE_FACTS),
         )
         return bool(await self.session.scalar(select(and_(reserved, ~used))))
 
@@ -231,7 +233,7 @@ class LiveWalletStore(WalletInventory):
         )
 
     async def record_venue_order(self, client_id: str, exchange_id: str) -> None:
-        """Keep the first venue order ID of a claimed send, whichever answer showed it.
+        """Keep the first venue order ID of a reservation, whichever answer showed it.
 
         Args:
             client_id: Client order ID.
@@ -239,7 +241,7 @@ class LiveWalletStore(WalletInventory):
         """
         key = (self.wallet_id, client_id)
         if (
-            await self.has_send_claim(client_id)
+            await self.session.get(LiveWalletReservation, key) is not None
             and await self.session.get(LiveWalletReservationFact, (*key, "accepted")) is None
         ):
             self.record_fact(client_id, "accepted", {"exchange_id": exchange_id})
@@ -300,16 +302,17 @@ class LiveWalletStore(WalletInventory):
         )
 
     async def has_venue_order(self, client_id: str) -> bool:
-        """Check whether the executor ever stored a venue order ID for this client ID.
+        """Check whether local records or wallet facts show venue activity for this client ID.
 
-        This backs up the ``accepted`` fact with the executor's own records,
-        matching canonical wallet UUIDs across SQLite spelling aliases.
+        This backs up the ``accepted`` fact with the executor's own records and
+        authenticated reservation facts, matching canonical wallet UUIDs across
+        SQLite spelling aliases.
 
         Args:
             client_id: Client order ID.
 
         Returns:
-            Whether a local order or command row carries a venue ID.
+            Whether a local order, command row or wallet fact carries venue evidence.
         """
         canonical_id = canonical_wallet(self.wallet_id)
         rows = await self.session.scalars(
@@ -327,7 +330,11 @@ class LiveWalletStore(WalletInventory):
                     TradeCommand.mode == "live",
                     TradeCommand.exchange_order_id.is_not(None),
                     TradeCommand.exchange_order_id != "",
-                )
+                ),
+                select(LiveWalletReservationFact.wallet_id).where(
+                    LiveWalletReservationFact.client_id == client_id,
+                    LiveWalletReservationFact.fact.in_(_VENUE_FACTS),
+                ),
             )
         )
         return any(bool(wallet) and canonical_wallet(wallet) == canonical_id for wallet in rows)
