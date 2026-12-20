@@ -5549,9 +5549,17 @@ class TraderCoordinator(RegisterableProcess):
         if engine is None:
             self._quarantine_unowned_fill(fill)
             return
+        if engine._shard_key in getattr(self, "_diverged_live_fill_shards", ()):
+            return
         if fill.last_size == 0 and fill.fee == 0 and 0 <= fill.size < math.inf:
             await self._handle_execution_status(engine, fill)
             return
+        await self._process_owned_fill(parsed.exchange, fill, engine)
+
+    async def _process_owned_fill(
+        self, exchange: str, fill: ExecutionData, engine: TradingEngineService
+    ) -> None:
+        """Resolve, admit, apply, and shadow-fold one live fill on an owned healthy shard."""
         venue_event = self._live_fill_event(fill, engine)
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine, venue_event)
         admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
@@ -5565,11 +5573,11 @@ class TraderCoordinator(RegisterableProcess):
         if applied is None:
             return
         if applied:
-            await self._record_applied_fill(fill, engine, venue_event, booked_fill, parsed.exchange)
+            await self._record_applied_fill(fill, engine, venue_event, booked_fill, exchange)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
-                f"trade_id={fill.trade_id} {fill.instrument} on {parsed.exchange}"
+                f"trade_id={fill.trade_id} {fill.instrument} on {exchange}"
             )
 
     async def _record_applied_fill(
@@ -5940,25 +5948,38 @@ class TraderCoordinator(RegisterableProcess):
         return False
 
     def _fold_live_fill_to_shadow(
-        self, shard_key: str, venue_event: VenueEventRow
+        self, engine: TradingEngineService, venue_event: VenueEventRow
     ) -> tuple[float, float, bool] | None:
-        """Fold one engine-applied fill into TradeService synchronously and verify it applied."""
+        """Fold one engine-applied fill into TradeService synchronously and verify agreement."""
+        shard_key = engine._shard_key
         old_qty = self.trade_service.get_position(shard_key).position_qty
         shadow_event = cast(
             VenueEventRow,
             {**venue_event, "id": self.trade_service.next_synthetic_event_id(shard_key)},
         )
         was_seen = self.trade_service.has_seen_fill_alias(shadow_event)
-        dust_closed = self.trade_service.close_superseded_spot_dust(shadow_event)
-        self.trade_service.apply_venue_event(shadow_event)
+        try:
+            dust_closed = self.trade_service.close_superseded_spot_dust(shadow_event)
+            self.trade_service.apply_venue_event(shadow_event)
+        except Exception as exc:
+            logger.warning(
+                "ZMQTrader: shadow fold raised for {} on {}: {}",
+                venue_event.get("client_order_id"),
+                shard_key,
+                exc,
+            )
+            return None
+        new_qty = self.trade_service.get_position(shard_key).position_qty
         applied = (
             not was_seen
             and self.trade_service.has_seen_fill_alias(shadow_event)
             and self.trade_service.last_venue_event_id(shard_key) >= shadow_event["id"]
+            and math.isclose(
+                new_qty, engine.position_qty, rel_tol=1e-9, abs_tol=FLAT_POSITION_TOLERANCE
+            )
         )
         if not applied:
             return None
-        new_qty = self.trade_service.get_position(shard_key).position_qty
         return old_qty, new_qty, dust_closed
 
     async def _quarantine_diverged_live_fill(
@@ -5970,16 +5991,27 @@ class TraderCoordinator(RegisterableProcess):
         """Fail closed on one shard when shadow folding skips or diverges after engine mutation."""
         shard_key = engine._shard_key
         aliases = set(fill_aliases(venue_event))
+        wallet = canonical_wallet(engine.wallet_public_id)
         remaining = [
             row
             for row in self._unbooked_fills.get(shard_key, ())
-            if not (row["client_order_id"] == fill.client_order_id and row["exec_key"] in aliases)
+            if not (
+                canonical_wallet(row["wallet_public_id"]) == wallet
+                and row["exchange"] == engine.exchange
+                and row["client_order_id"] == fill.client_order_id
+                and row["exec_key"] in aliases
+            )
         ]
         if remaining:
             self._unbooked_fills[shard_key] = remaining
         else:
             self._unbooked_fills.pop(shard_key, None)
         self._trusted_recovery_shards.discard(shard_key)
+        diverged = getattr(self, "_diverged_live_fill_shards", None)
+        if diverged is None:
+            diverged = set()
+            self._diverged_live_fill_shards = diverged
+        diverged.add(shard_key)
         await self._record_recovery_shard_failure(
             shard_key,
             durable_wallet_public_id=engine.wallet_public_id or None,
@@ -6011,7 +6043,7 @@ class TraderCoordinator(RegisterableProcess):
         shard_key = engine._shard_key
         if engine.mode != ExecutionModeEnum.LIVE:
             await self._resolve_live_fill_aliases(venue_event)
-        folded = self._fold_live_fill_to_shadow(shard_key, venue_event)
+        folded = self._fold_live_fill_to_shadow(engine, venue_event)
         if folded is None:
             await self._quarantine_diverged_live_fill(engine, fill, venue_event)
             return

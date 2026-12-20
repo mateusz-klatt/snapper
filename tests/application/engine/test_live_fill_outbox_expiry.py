@@ -314,3 +314,111 @@ async def test_post_await_quarantine_refuses_checkpoint_and_watermark(
     assert coord._consumed_venue_event_watermarks.get(shard_key, 0) == 0
     await coord._record_applied_fill(publication, live, live_event, None, "kraken")
     resolve_guard.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["E1", "E2", "control", "mismatch", "financing"])
+async def test_quarantine_isolates_diverged_raised_and_redelivered_fills(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+    case: str,
+) -> None:
+    """Contain shadow mismatch, financing errors, and quarantined redeliveries to one shard.
+
+    Given: A live BTC-USD shard alongside a healthy ETH-USD sibling shard, seeded with
+        either prior quarantine, pre-existing shadow quantity mismatch, or financing conflict,
+    When: A live fill or redelivery arrives and checkpoint commits are attempted,
+    Then: Diverged or raised folds drop pending bookings and quarantine only BTC-USD,
+        global certification stays clear, and ETH-USD commits cleanly.
+    """
+    await seed_instrument(alias_repo, BTC, "BTC-USD", None)
+    await seed_instrument(alias_repo, ETH, "ETH-USD", None)
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    shard_key = live._shard_key
+    await fixtures._record_native_fill(alias_repo, live, 1)
+    if case == "E2":
+        await fixtures._record_native_fill(alias_repo, live, 2)
+    publication = fixtures.trader_fixtures.fill("E1")
+    sibling = f"kraken.ETH-USD.live.w{fixtures.WALLET[-12:]}"
+    if case in {"E1", "E2"}:
+        event: VenueEventRow = {
+            **coord._live_fill_event(publication, live),
+            "exec_id": "E1",
+            "trade_id": "T1",
+        }
+        coord.trade_service.apply_venue_event(
+            {**event, "id": coord.trade_service.next_synthetic_event_id(shard_key)}
+        )
+        await coord._sync_fill_to_trade_service(publication, live, event)
+    if case in {"mismatch", "financing"}:
+        shadow = coord.trade_service._get_or_create_shard(shard_key)
+        shadow.position.position_qty = 0.25
+        shadow.position.entry_price = 100.0
+    if case == "financing":
+        (witness,) = await alias_repo.get_venue_events_after(shard_key, 0)
+        monkeypatch.setattr(
+            alias_repo, "get_fill_financing", AsyncMock(return_value={witness["id"]: "spot"})
+        )
+        shadow.pool_spot_financing = "margin"
+    incoming = (
+        fixtures.trader_fixtures.fill("T2").model_copy(update={"size": 2.0, "sequence_id": 2})
+        if case == "E2"
+        else publication
+    )
+    await coord._handle_execution_fill(fixtures._TOPIC, incoming)
+    assert not coord._recovery_certification_failed
+    assert await coord._commit_checkpoint(sibling) is not None
+    if case == "control":
+        cp = await alias_repo.get_checkpoint(shard_key, datetime.now(UTC))
+        assert cp is not None and cp["position_qty"] == live.position_qty == 1.0
+    else:
+        assert coord._refuse_failed_recovery_shard(shard_key)
+        assert coord._unbooked_fills.get(shard_key, []) == []
+        assert await coord._commit_checkpoint(shard_key) is None
+        assert await fixtures.trader_fixtures.guard_of(coord).booked_exec_keys(fixtures._KEY) == (
+            set()
+        )
+
+
+@pytest.mark.parametrize("foreign", ["wallet_public_id", "exchange", "cid-control"])
+async def test_quarantine_cleanup_preserves_foreign_scoped_pending_bookings(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+    foreign: str,
+) -> None:
+    """Drop only the exact (wallet, exchange, client_order_id, exec_key) pending booking.
+
+    Given: A shard holding both the diverging live booking and a sibling row differing
+        by wallet, exchange, or client order id,
+    When: _sync_fill_to_trade_service triggers _quarantine_diverged_live_fill,
+    Then: Only the matching scoped booking is removed while the foreign row survives.
+    """
+    await seed_instrument(alias_repo, BTC, "BTC-USD", None)
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    shard_key = live._shard_key
+    await fixtures._record_native_fill(alias_repo, live, 1)
+    publication = fixtures.trader_fixtures.fill("E1")
+    event: VenueEventRow = {
+        **coord._live_fill_event(publication, live),
+        "exec_id": "E1",
+        "trade_id": "T1",
+    }
+    mine = fixtures.booked_row("cid-1", "E1", 1.0)
+    mine["wallet_public_id"] = fixtures.WALLET
+    mine["exchange"] = ExchangeEnum.KRAKEN
+    mine["shard_key"] = shard_key
+    other = mine.copy()
+    other["exec_key"] = "T1"
+    if foreign == "exchange":
+        other["exchange"] = "kraken_futures"
+    elif foreign == "wallet_public_id":
+        other["wallet_public_id"] = "01975a8b-3c7d-7000-8001-" + fixtures.WALLET[-12:]
+    else:
+        other["client_order_id"] = "other"
+    coord._unbooked_fills[shard_key] = [mine, other]
+    coord.trade_service.apply_venue_event(
+        {**event, "id": coord.trade_service.next_synthetic_event_id(shard_key)}
+    )
+    await coord._sync_fill_to_trade_service(publication, live, event)
+    assert coord._unbooked_fills.get(shard_key, []) == [other]
