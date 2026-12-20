@@ -2306,13 +2306,13 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Args:
             order_id: Venue order id (txid).
-            symbol: Native symbol to stamp on the snapshot.
+            symbol: Native symbol expected on the order.
 
         Returns:
             The converted order snapshot.
 
         Raises:
-            RuntimeError: If the answer shape is not interpretable.
+            RuntimeError: If the answer shape or instrument identity is unverifiable.
             Exception: If the venue query fails.
         """
         user_client = self._get_user_client()
@@ -2410,10 +2410,8 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Args:
             client_order_id: Client order id the submit was sent with.
-            symbol: Native symbol of the original request, stamped on
-                the returned snapshot — identity is established by the
-                echoed client id, and CCXT-unmapped pairs by definition
-                have no reverse mapping through the CCXT tables.
+            symbol: Expected native symbol. The matching row must identify
+                this instrument through its reported Kraken pair.
 
         Returns:
             The order snapshot when found; None only after BOTH queries
@@ -2421,7 +2419,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             client id (authoritative absence).
 
         Raises:
-            RuntimeError: If a response shape is not interpretable.
+            RuntimeError: If a response shape or the matched instrument is unverifiable.
             Exception: If either venue query fails — could-not-verify,
                 never absence.
         """
@@ -2502,13 +2500,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             orders: Native order mapping keyed by txid.
             key: Response set name used for diagnostics.
             client_order_id: Client id being verified.
-            symbol: Native symbol stamped on the returned snapshot.
+            symbol: Expected native symbol of the matched order.
 
         Returns:
-            Converted order snapshot when the echoed client id matches, else ``None``.
+            Verified order snapshot when the echoed client id matches, else ``None``.
 
         Raises:
-            RuntimeError: If any native order payload is malformed.
+            RuntimeError: For a malformed native payload or unverifiable matching pair.
         """
         for txid, payload in orders.items():
             if not isinstance(payload, dict):
@@ -2997,7 +2995,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         return False
 
     def _resolve_oneshot_open_order_pair(self, pair: str) -> str | None:
-        """Resolve an OpenOrders ``descr.pair`` to a native spot symbol.
+        """Resolve a raw Kraken pair to a native spot symbol.
 
         Checks the loaded CCXT spot catalog and ``marketsByAltname`` map first;
         when an entry is present and non-spot or malformed it fails closed
@@ -3005,8 +3003,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         :func:`kraken_rest_to_native`.
 
         Args:
-            pair: Raw pair name from ``OpenOrders``, usually a Kraken altname
-                such as ``XBTUSD`` or an AssetPairs id such as ``XXBTZUSD``.
+            pair: Raw pair name, usually a Kraken altname such as ``XBTUSD``
+                or an AssetPairs ID such as ``XXBTZUSD``.
 
         Returns:
             Native symbol, or None when unknown or unclassifiable.
@@ -5311,9 +5309,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         )
 
     def _convert_kraken_user_order(
-        self, txid: str, payload: dict[str, Any], native_symbol: str
+        self, txid: str, payload: dict[str, Any], expected_symbol: str
     ) -> ExchangeOrderSnapshot:
-        """Convert a native open/closed-orders entry to a snapshot.
+        """Convert a verified native order entry to a snapshot.
 
         Field semantics follow :meth:`_convert_ccxt_order`: the raw
         ``descr.ordertype`` is authoritative for the order type (the
@@ -5330,17 +5328,24 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Args:
             txid: Venue order id (the key of the orders dict entry).
-            payload: Raw order dict from ``get_open_orders`` /
-                ``get_closed_orders``.
-            native_symbol: Native symbol to stamp on the snapshot.
+            payload: Raw order returned by the native User API.
+            expected_symbol: Native symbol expected from the reported pair.
 
         Returns:
             The converted snapshot.
 
         Raises:
             KeyError: If the order ``status`` is missing or unknown.
+            RuntimeError: If the reported pair does not prove the expected instrument.
         """
         descr = _kraken_user_order_descr(payload)
+        pair = _mapping_string_value(descr, "pair")
+        native_symbol = self._resolve_oneshot_open_order_pair(pair)
+        if native_symbol is None or native_symbol != expected_symbol:
+            raise RuntimeError(
+                f"Kraken order {txid} returned pair {pair!r}, "
+                f"which does not verify expected instrument {expected_symbol!r}"
+            )
         raw_amount = _mapping_nonneg_finite_float(payload, "vol")
         raw_filled = _mapping_nonneg_finite_float(payload, "vol_exec")
         amount = _reported_float(raw_amount)

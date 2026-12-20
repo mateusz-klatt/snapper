@@ -290,7 +290,7 @@ _EXEC_STREAM_BACKOFF_INITIAL_S = 1.0
 
 
 _ORDER_TERMINAL_STATUSES = frozenset(
-    {"filled", "canceled", "cancelled", "rejected", "expired", "failed"}
+    {"closed", "filled", "canceled", "cancelled", "rejected", "expired", "failed"}
 )
 
 
@@ -4794,7 +4794,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         snapshot: ExchangeOrderSnapshot,
         client_order_id: str,
         *,
-        instrument: str | None = None,
+        instrument: str,
     ) -> bool:
         """Refuse to adopt a venue order whose id or scope cannot bind to the order.
 
@@ -4804,7 +4804,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             snapshot: Venue order found under the client id.
             client_order_id: Client id the lookup used.
-            instrument: Expected native instrument when adopting against an order.
+            instrument: Expected instrument of the order being recovered.
 
         Returns:
             True when the snapshot's id and execution scope match the order.
@@ -4826,7 +4826,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return False
         snap_symbol = getattr(snapshot, "symbol", None)
-        if instrument is not None and snap_symbol != instrument:
+        if snap_symbol != instrument:
             logger.critical(
                 f"[{self._get_exchange_name()}] Venue snapshot {snapshot.id} for "
                 f"{client_order_id} belongs to symbol {snap_symbol!r}, expected "
@@ -4901,10 +4901,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             snapshot: The venue's order snapshot for the client id.
 
         Returns:
-            False when the snapshot's id cannot address the order, so nothing
-            was adopted.
+            False when the snapshot's id or scope cannot bind to the order.
         """
-        if not self._can_address_snapshot(snapshot, order.client_order_id):
+        if not self._can_address_snapshot(
+            snapshot, order.client_order_id, instrument=order.instrument
+        ):
             return False
         exchange_name = self._get_exchange_name()
         pending.submit_ambiguous = False

@@ -8427,7 +8427,7 @@ class TestUnusableVenueOrderId:
         ex = self._live_executor(monkeypatch, "   ")
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="OREAL-1", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="OREAL-1", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
             )
         )
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
@@ -8608,7 +8608,7 @@ class TestAmbiguousVerification:
         ex = self._executor(monkeypatch)
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-ver-1", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-ver-1", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
             )
         )
         order = make_order()
@@ -8635,7 +8635,7 @@ class TestAmbiguousVerification:
         ex = self._executor(monkeypatch)
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-ver-2", status=base_module.ExchangeOrderStatusEnum.CLOSED
+                id="ex-ver-2", status=base_module.ExchangeOrderStatusEnum.CLOSED, symbol="BTC-USD"
             )
         )
         order = make_order()
@@ -8744,7 +8744,7 @@ class TestAmbiguousVerification:
         ex._try_process_orphaned = MagicMock()
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-ver-3", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-ver-3", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
             )
         )
         order = make_order()
@@ -8768,7 +8768,7 @@ class TestAmbiguousVerification:
         ex = self._executor(monkeypatch)
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-ver-4", status=base_module.ExchangeOrderStatusEnum.CLOSED
+                id="ex-ver-4", status=base_module.ExchangeOrderStatusEnum.CLOSED, symbol="BTC-USD"
             )
         )
         call_order: list[str] = []
@@ -8818,7 +8818,7 @@ class TestAmbiguousVerification:
         ex = self._executor(monkeypatch)
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-ver-fid", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-ver-fid", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
             )
         )
         order = make_order(client_order_id="core-id-1", instrument="BTC-USD")
@@ -8856,7 +8856,9 @@ class TestAmbiguousVerification:
         ex = self._executor(monkeypatch)
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-kraken-live", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-kraken-live",
+                status=base_module.ExchangeOrderStatusEnum.OPEN,
+                symbol="BTC-USD",
             )
         )
         order = make_order(client_order_id="core-id-2")
@@ -9675,7 +9677,9 @@ class TestStaleCommandGate:
         ex = self._executor(monkeypatch)
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-stale-live", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-stale-live",
+                status=base_module.ExchangeOrderStatusEnum.OPEN,
+                symbol="BTC-USD",
             )
         )
         _given_durable_intent(ex, _durable_command("c1"))
@@ -15845,7 +15849,9 @@ class TestAdoptedAcceptedMarker:
         Then: the ACCEPTED publish carries reason="adopted".
         """
         ex, order, _pending = self._executor_for_adopt()
-        snapshot = SimpleNamespace(id="ex-adopt-1", status=ExchangeOrderStatusEnum.OPEN)
+        snapshot = SimpleNamespace(
+            id="ex-adopt-1", status=ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
+        )
         await ex._adopt_found_order(order, ex.pending_orders[order.client_order_id], snapshot)
         kwargs = ex._publish_order_status.await_args.kwargs
         assert kwargs.get("reason") == "adopted"
@@ -15860,7 +15866,9 @@ class TestAdoptedAcceptedMarker:
             behind it.
         """
         ex, order, _pending = self._executor_for_adopt()
-        snapshot = SimpleNamespace(id="ex-adopt-2", status=ExchangeOrderStatusEnum.CANCELED)
+        snapshot = SimpleNamespace(
+            id="ex-adopt-2", status=ExchangeOrderStatusEnum.CANCELED, symbol="BTC-USD"
+        )
         await ex._adopt_found_order(order, ex.pending_orders[order.client_order_id], snapshot)
         kwargs = ex._publish_order_status.await_args.kwargs
         assert kwargs.get("reason") is None
@@ -15887,7 +15895,9 @@ class TestAdoptedAcceptedMarker:
         """
         ex, order, pending = self._executor_for_adopt()
         ex._publish_order_status = AsyncMock(return_value=False)
-        snapshot = SimpleNamespace(id="ex-adopt-3", status=ExchangeOrderStatusEnum.OPEN)
+        snapshot = SimpleNamespace(
+            id="ex-adopt-3", status=ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
+        )
         await ex._adopt_found_order(order, pending, snapshot)
         assert pending.adopted_accept_publish_pending is True
 
@@ -16684,7 +16694,7 @@ class TestVenueDuplicateIdRejectionDisposition:
         ex = self._executor(monkeypatch, self._bare_venue_error())
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-dup-1", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-dup-1", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
             )
         )
         _given_durable_intent(ex, _durable_command("dup-cl-ord-id"))
@@ -16730,7 +16740,7 @@ class TestVenueDuplicateIdRejectionDisposition:
         ex = self._executor(monkeypatch, ccxt.NetworkError("connection reset after send"))
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
-                id="ex-lost-1", status=base_module.ExchangeOrderStatusEnum.OPEN
+                id="ex-lost-1", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
             )
         )
         _given_durable_intent(ex, _durable_command("lost-cl-ord-id"))

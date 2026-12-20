@@ -1816,6 +1816,18 @@ async def test_spot_held_placeholder_cancel_reconcile_keeps_terminal_total_none(
 _ABSENT = object()
 
 
+def _native_kraken_converter() -> KrakenExchangeClient:
+    """Use a local spot catalog for native fill-provenance witnesses."""
+    client = KrakenExchangeClient()
+    client._ccxt_client = MagicMock(
+        markets={
+            "BTC/EUR": {"altname": "XBTEUR", "base": "BTC", "quote": "EUR", "spot": True},
+            "SHIB/EUR": {"altname": "SHIBEUR", "base": "SHIB", "quote": "EUR", "spot": True},
+        }
+    )
+    return client
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "raw_vol_exec",
@@ -1852,11 +1864,11 @@ async def test_native_kraken_incomplete_vol_exec_leaves_terminal_total_none(
         "vol": "2",
         "price": "100.0",
         "opentm": 1700000000.0,
-        "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+        "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
     }
     if raw_vol_exec is not _ABSENT:
         payload["vol_exec"] = raw_vol_exec
-    converter_client = KrakenExchangeClient()
+    converter_client = _native_kraken_converter()
     snapshot = converter_client._convert_kraken_user_order("ex-1", payload, order.instrument)
     assert snapshot.amount == pytest.approx(2.0)
     assert snapshot.filled == 0.0
@@ -1900,7 +1912,7 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
     Then: Only explicit finite reported quantities summing to amount prove a terminal fill total.
     """
     executor, order, pending, _, _ = _setup_durable_witness_executor()
-    converter_client = KrakenExchangeClient()
+    converter_client = _native_kraken_converter()
     explicit_zero = converter_client._convert_kraken_user_order(
         "ex-1",
         {
@@ -1909,7 +1921,7 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
             "vol_exec": "0",
             "price": "100.0",
             "opentm": 1700000000.0,
-            "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+            "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
         },
         order.instrument,
     )
@@ -4537,7 +4549,7 @@ async def test_kraken_spot_shib_eur_small_unbooked_gap_holds_while_exact_control
     executor._publish_stream_terminal_event = AsyncMock(return_value=True)
 
     if terminal_path == "rest-cancel":
-        snapshot = KrakenExchangeClient()._convert_kraken_user_order(
+        snapshot = _native_kraken_converter()._convert_kraken_user_order(
             "ex-1",
             {
                 "status": "canceled",
@@ -4545,7 +4557,12 @@ async def test_kraken_spot_shib_eur_small_unbooked_gap_holds_while_exact_control
                 "vol_exec": vol_exec,
                 "price": "0.00001",
                 "opentm": 1797440400.0,
-                "descr": {"type": "buy", "ordertype": "limit", "price": "0.00001"},
+                "descr": {
+                    "pair": "SHIBEUR",
+                    "type": "buy",
+                    "ordertype": "limit",
+                    "price": "0.00001",
+                },
             },
             "SHIB-EUR",
         )

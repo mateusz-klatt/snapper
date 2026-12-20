@@ -2161,6 +2161,57 @@ class TestAdoptedOrderRowRepair:
         assert "cid-1" not in ex_fail.pending_orders
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_venue_id", ["OREAL-OPEN", "   "])
+    async def test_ghost_adoption_refuses_persisted_closed_row(self, stored_venue_id: str) -> None:
+        """Keep a persisted closed order disarmed when the venue reports it open.
+
+        Given: A scoped closed order with a matching or unusable venue id,
+        When: The ghost sweep sees an open snapshot for its client id,
+        Then: The stored row is neither repaired nor adopted into pending orders.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-term", stored_venue_id, 0.5, "closed", None)
+        )
+        ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=12)
+
+        await ex._adopt_ghost_orders([_make_order_snapshot(order_id="OREAL-OPEN")], set(), set())
+
+        assert "cid-1" not in ex.pending_orders
+        ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+        ex._adopt_found_order.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("symbol", ["ETH-USD", "BTC-USD"])
+    async def test_ambiguous_adoption_requires_matching_instrument(self, symbol: str) -> None:
+        """Bind ambiguous-submit recovery to the order's instrument.
+
+        Given: An ambiguous BTC-USD request and a venue snapshot echoing its client id,
+        When: The executor sees the snapshot for a different or matching instrument,
+        Then: Only the matching snapshot resolves ambiguity and records acceptance.
+        """
+        ex = _make_executor()
+        ex._finalize_accepted_submit = AsyncMock()
+        order = order_request_from_command(_make_cmd_row())
+        pending = PendingOrderState(request=order)
+        pending.submit_ambiguous = True
+        snapshot = replace(_make_order_snapshot(), symbol=symbol)
+
+        matched = symbol == order.instrument
+        assert await ex._adopt_found_order(order, pending, snapshot) is matched
+        assert pending.submit_ambiguous is not matched
+        assert pending.exchange_order_id == (snapshot.id if matched else None)
+        if matched:
+            ex._finalize_accepted_submit.assert_awaited_once_with(
+                order, snapshot.id, flush_orphans=True, adopted=True
+            )
+        else:
+            ex._finalize_accepted_submit.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_repair_failure_defers_adoption(self) -> None:
         """A failed row repair defers the adoption — FAIL-CLOSED.
 

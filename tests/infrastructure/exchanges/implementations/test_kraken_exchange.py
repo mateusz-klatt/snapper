@@ -9655,7 +9655,7 @@ class TestFindOrderByClientIdNativeFallback:
             "oflags": "fciq",
             "opentm": 1718000000.5,
             "descr": {
-                "pair": "FOOEUR",
+                "pair": "XXBTZEUR",
                 "type": "sell",
                 "ordertype": "stop-loss",
                 "price": "105.00",
@@ -9673,28 +9673,34 @@ class TestFindOrderByClientIdNativeFallback:
         )
 
     @pytest.mark.asyncio
-    async def test_found_in_native_open_orders(self, kraken_client: KrakenExchangeClient) -> None:
-        """An open native order resolves with full field fidelity.
+    @pytest.mark.parametrize("pair", ["XXBTZEUR", "XBTEUR"])
+    async def test_found_in_native_open_orders(
+        self, kraken_client: KrakenExchangeClient, pair: str
+    ) -> None:
+        """An open native order resolves both REST pair spellings.
 
-        Given: The native open-orders answer containing the order,
-        When: find_order_by_client_id is called with a native-only symbol,
-        Then: The snapshot carries txid, echoed client id, the requested
+        Given: An order reported with either its Kraken pair ID or altname,
+        When: find_order_by_client_id uses the native lookup,
+        Then: The snapshot carries txid, echoed client id, the resolved
             native symbol, the RAW stop-loss ordertype, the executed
             average as price (descr.price is the TRIGGER on stop types,
             never a usable price), and the cl_ord_id filter reached the
             venue call; the closed endpoint and the CCXT client are
             never queried.
         """
+        payload = self._native_order("cid-n1")
+        payload["descr"]["pair"] = pair
         user_mock = MagicMock()
-        user_mock.get_open_orders.return_value = {"open": {"TXID-N1": self._native_order("cid-n1")}}
+        user_mock.get_open_orders.return_value = {"open": {"TXID-N1": payload}}
         ccxt_mock = AsyncMock()
+        ccxt_mock.options = {"marketsByAltname": {"XBTEUR": {"id": "XXBTZEUR", "spot": True}}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, patch.object(kraken_client, "_ccxt_client", ccxt_mock):
-            snapshot = await kraken_client.find_order_by_client_id("cid-n1", "FOO-EUR")
+            snapshot = await kraken_client.find_order_by_client_id("cid-n1", "BTC-EUR")
         assert snapshot is not None
         assert snapshot.id == "TXID-N1"
         assert snapshot.client_order_id == "cid-n1"
-        assert snapshot.symbol == "FOO-EUR"
+        assert snapshot.symbol == "BTC-EUR"
         assert snapshot.side == OrderSideEnum.SELL
         assert snapshot.type == ExchangeOrderTypeEnum.STOP_LOSS
         assert snapshot.status == ExchangeOrderStatusEnum.OPEN
@@ -9728,7 +9734,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_open_orders.return_value = {"open": {"TXID-N10": payload}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch:
-            snapshot = await kraken_client.find_order_by_client_id("cid-n10", "FOO-EUR")
+            snapshot = await kraken_client.find_order_by_client_id("cid-n10", "BTC-EUR")
         assert snapshot is not None
         assert snapshot.type == ExchangeOrderTypeEnum.STOP_LOSS_LIMIT
         assert snapshot.price == pytest.approx(104.00)
@@ -9737,10 +9743,10 @@ class TestFindOrderByClientIdNativeFallback:
     async def test_found_in_native_closed_orders_market_defaults(
         self, kraken_client: KrakenExchangeClient
     ) -> None:
-        """A descr-less closed order falls back to executed-average pricing.
+        """A closed order with no limit price uses its executed average.
 
-        Given: An empty open answer and a closed order without a descr
-            block (no limit price, no ordertype) but with executed volume,
+        Given: An empty open answer and a closed order with a verified pair
+            and executed volume but no limit price or ordertype,
         When: find_order_by_client_id is called,
         Then: The snapshot uses the average price, the LIMIT type
             fallback, a wall-clock timestamp, BUY side default, and no fee.
@@ -9751,13 +9757,14 @@ class TestFindOrderByClientIdNativeFallback:
             "vol": "1.0",
             "vol_exec": "1.0",
             "price": "99.5",
+            "descr": {"pair": "XXBTZEUR"},
         }
         user_mock = MagicMock()
         user_mock.get_open_orders.return_value = {"open": {}}
         user_mock.get_closed_orders.return_value = {"closed": {"TXID-N2": payload}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch:
-            snapshot = await kraken_client.find_order_by_client_id("cid-n2", "FOO-EUR")
+            snapshot = await kraken_client.find_order_by_client_id("cid-n2", "BTC-EUR")
         assert snapshot is not None
         assert snapshot.status == ExchangeOrderStatusEnum.CLOSED
         assert snapshot.type == ExchangeOrderTypeEnum.LIMIT
@@ -9787,16 +9794,37 @@ class TestFindOrderByClientIdNativeFallback:
             "vol_exec": "0",
             "price": "0.00000",
             "opentm": 1718000001.0,
-            "descr": {"type": "buy", "ordertype": "market"},
+            "descr": {"pair": "XXBTZEUR", "type": "buy", "ordertype": "market"},
         }
         user_mock = MagicMock()
         user_mock.get_open_orders.return_value = {"open": {"TXID-N3": payload}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch:
-            snapshot = await kraken_client.find_order_by_client_id("cid-n3", "FOO-EUR")
+            snapshot = await kraken_client.find_order_by_client_id("cid-n3", "BTC-EUR")
         assert snapshot is not None
         assert snapshot.price is None
         assert snapshot.type == ExchangeOrderTypeEnum.MARKET
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pair", [None, 42, "UNMAPPEDPAIR", "XETHZUSD"])
+    async def test_matching_client_id_with_unverified_pair_raises(
+        self, kraken_client: KrakenExchangeClient, pair: object
+    ) -> None:
+        """A matching client ID with unproven pair is indeterminate.
+
+        Given: A native order echoing the requested client ID whose pair is
+            missing, malformed, unknown, or mapped to a different instrument,
+        When: find_order_by_client_id reads the matching order,
+        Then: RuntimeError prevents both adoption and an authoritative absence.
+        """
+        payload = self._native_order("cid-pair")
+        payload["descr"]["pair"] = pair
+        user_mock = MagicMock()
+        user_mock.get_open_orders.return_value = {"open": {"TXID-PAIR": payload}}
+        mapper_patch, user_patch = self._patched(kraken_client, user_mock)
+        with mapper_patch, user_patch, pytest.raises(RuntimeError, match="expected instrument"):
+            await kraken_client.find_order_by_client_id("cid-pair", "BTC-EUR")
+        user_mock.get_closed_orders.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_absent_in_both_returns_none(self, kraken_client: KrakenExchangeClient) -> None:
@@ -9811,7 +9839,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_closed_orders.return_value = {"closed": {}, "count": 0}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch:
-            snapshot = await kraken_client.find_order_by_client_id("cid-n4", "FOO-EUR")
+            snapshot = await kraken_client.find_order_by_client_id("cid-n4", "BTC-EUR")
         assert snapshot is None
         user_mock.get_closed_orders.assert_called_once()
 
@@ -9836,7 +9864,7 @@ class TestFindOrderByClientIdNativeFallback:
         }
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(RuntimeError, match="provably exhaustive"):
-            await kraken_client.find_order_by_client_id("cid-n11", "FOO-EUR")
+            await kraken_client.find_order_by_client_id("cid-n11", "BTC-EUR")
 
     @pytest.mark.asyncio
     async def test_mismatched_echo_is_not_a_match(
@@ -9844,21 +9872,23 @@ class TestFindOrderByClientIdNativeFallback:
     ) -> None:
         """A venue ignoring the cl_ord_id filter cannot false-match.
 
-        Given: Both answers containing orders with a different echoed
-            client id,
+        Given: Both answers contain orders with a different echoed client ID,
+            including an unrelated closed row with no pair,
         When: find_order_by_client_id is called,
-        Then: None is returned — only an exact echo counts as found.
+        Then: The unrelated rows do not prevent an exhaustive absence result.
         """
         user_mock = MagicMock()
         user_mock.get_open_orders.return_value = {"open": {"TX-A": self._native_order("other-cid")}}
         user_mock.get_closed_orders.return_value = {
-            "closed": {"TX-B": self._native_order("another-cid", status="closed")},
+            "closed": {"TX-B": {"cl_ord_id": "another-cid", "status": "closed"}},
             "count": 1,
         }
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch:
-            snapshot = await kraken_client.find_order_by_client_id("cid-n5", "FOO-EUR")
+            snapshot = await kraken_client.find_order_by_client_id("cid-n5", "BTC-EUR")
         assert snapshot is None
+        user_mock.get_open_orders.assert_called_once()
+        user_mock.get_closed_orders.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_countless_closed_answer_cannot_prove_absence(
@@ -9876,7 +9906,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_closed_orders.return_value = {"closed": {}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(RuntimeError, match="provably exhaustive"):
-            await kraken_client.find_order_by_client_id("cid-n14", "FOO-EUR")
+            await kraken_client.find_order_by_client_id("cid-n14", "BTC-EUR")
 
     def test_native_fee_currency_resolution(self) -> None:
         """Oflags drive fee currency exactly like the vendored ccxt parser."""
@@ -9897,7 +9927,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_open_orders.return_value = {"open": ["not-a-dict"]}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(RuntimeError, match="malformed open-orders"):
-            await kraken_client.find_order_by_client_id("cid-n6", "FOO-EUR")
+            await kraken_client.find_order_by_client_id("cid-n6", "BTC-EUR")
 
     @pytest.mark.asyncio
     async def test_malformed_order_entry_raises(self, kraken_client: KrakenExchangeClient) -> None:
@@ -9915,7 +9945,7 @@ class TestFindOrderByClientIdNativeFallback:
             user_patch,
             pytest.raises(RuntimeError, match="malformed open order entry"),
         ):
-            await kraken_client.find_order_by_client_id("cid-n7", "FOO-EUR")
+            await kraken_client.find_order_by_client_id("cid-n7", "BTC-EUR")
 
     @pytest.mark.asyncio
     async def test_unknown_status_raises(self, kraken_client: KrakenExchangeClient) -> None:
@@ -9931,7 +9961,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_open_orders.return_value = {"open": {"TX-Y": payload}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(KeyError):
-            await kraken_client.find_order_by_client_id("cid-n8", "FOO-EUR")
+            await kraken_client.find_order_by_client_id("cid-n8", "BTC-EUR")
 
     @pytest.mark.asyncio
     async def test_query_failure_propagates(self, kraken_client: KrakenExchangeClient) -> None:
@@ -9945,7 +9975,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_open_orders.side_effect = requests.exceptions.ConnectionError("down")
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(requests.exceptions.ConnectionError):
-            await kraken_client.find_order_by_client_id("cid-n9", "FOO-EUR")
+            await kraken_client.find_order_by_client_id("cid-n9", "BTC-EUR")
 
     def test_get_user_client_requires_credentials(self) -> None:
         """Missing credentials raise before any native client is built."""
@@ -9970,10 +10000,8 @@ class TestFindOrderByClientIdNativeFallback:
         Given: A native-only symbol (no CCXT mapping) and an orders-info
             answer keyed by the requested txid,
         When: get_order is called,
-        Then: The snapshot comes from the native converter with the
-            requested symbol stamped, and the CCXT fetch_order path is
-            never used — post-adoption reconciliation of natively
-            adopted orders cannot wedge on the symbol mapping.
+        Then: The snapshot contains the native symbol proven from the pair,
+            and the CCXT fetch_order path is never used.
         """
         payload = self._native_order("cid-n12", status="closed")
         user_mock = MagicMock()
@@ -9981,12 +10009,30 @@ class TestFindOrderByClientIdNativeFallback:
         ccxt_mock = AsyncMock()
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, patch.object(kraken_client, "_ccxt_client", ccxt_mock):
-            snapshot = await kraken_client.get_order("TXID-N12", "FOO-EUR")
+            snapshot = await kraken_client.get_order("TXID-N12", "BTC-EUR")
         assert snapshot.id == "TXID-N12"
-        assert snapshot.symbol == "FOO-EUR"
+        assert snapshot.symbol == "BTC-EUR"
         assert snapshot.status == ExchangeOrderStatusEnum.CLOSED
         assert user_mock.get_orders_info.call_args.args == ("TXID-N12",)
         ccxt_mock.fetch_order.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_get_order_native_rejects_wrong_pair(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """A matching venue order ID does not substitute for pair proof.
+
+        Given: The requested txid is present but its pair resolves elsewhere,
+        When: get_order reads the native response,
+        Then: The response is unverifiable instead of being assigned the requested symbol.
+        """
+        payload = self._native_order("cid-other-pair", status="closed")
+        payload["descr"]["pair"] = "XETHZUSD"
+        user_mock = MagicMock()
+        user_mock.get_orders_info.return_value = {"TXID-OTHER-PAIR": payload}
+        mapper_patch, user_patch = self._patched(kraken_client, user_mock)
+        with mapper_patch, user_patch, pytest.raises(RuntimeError, match="expected instrument"):
+            await kraken_client.get_order("TXID-OTHER-PAIR", "BTC-EUR")
 
     @pytest.mark.asyncio
     async def test_get_order_native_malformed_answer_raises(
@@ -10002,7 +10048,7 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_orders_info.return_value = {"SOMETHING-ELSE": {}}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(RuntimeError, match="malformed orders-info"):
-            await kraken_client.get_order("TXID-N13", "FOO-EUR")
+            await kraken_client.get_order("TXID-N13", "BTC-EUR")
 
 
 class TestStopOrderTranslation:
