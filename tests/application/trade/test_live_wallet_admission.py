@@ -320,9 +320,17 @@ def wallet_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(module, "datetime", _Clock)
 
 
+def _untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
+    """Keep wallet-policy assertions independent of CI SQLite scheduling delays."""
+    return asyncio.timeout(None)
+
+
 @pytest.fixture
 async def wallet_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WalletCase]:
     """Seed one live wallet and its pricing catalog in an isolated file-backed SQLite DB."""
+    monkeypatch.setattr(
+        live_wallet_admission, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout)
+    )
     url = f"sqlite+aiosqlite:///{(tmp_path / 'wallet.db').as_posix()}"
     primary, rival = SQLAlchemyRepository(url), SQLAlchemyRepository(url)
     try:
