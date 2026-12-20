@@ -20,6 +20,7 @@ after the release (released again by proof), or when the executor parks the
 order for recovery review (held until an owner reset).
 """
 
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -28,6 +29,7 @@ from datetime import datetime
 from decimal import Decimal
 from math import isclose
 from math import isfinite
+from math import isnan
 from typing import Final
 from typing import Protocol
 from uuid import UUID
@@ -38,6 +40,7 @@ from sqlalchemy import exists
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
@@ -61,6 +64,7 @@ from snapper.data.order_locks import begin_order_transaction
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
+from snapper.data.repository_types import VenueEventRow
 
 RELEASED: Final = "released"
 HOLD: Final = "hold"
@@ -1072,23 +1076,56 @@ async def _hold_open_generation(
     guard: OrderResolutionGuard,
     terms: tuple[str, str, str],
     now: datetime,
+    *,
+    refused_fill_ids: Collection[str] = (),
 ) -> GuardKey:
     """Hold the current generation or open the next one after a release.
 
-    Keep the first hold immutable. An unidentified fill also prevents
-    position publication for the life of this generation.
+    Keep the first hold immutable while accumulating exact refused fill
+    observation identities on the active unbookable hold fact. An unidentified
+    or unusable fill also prevents position publication for the life of this
+    generation.
     """
     held, facts = await _open_generation(session, guard, now)
+    refused = _valid_uuid_set(refused_fill_ids)
+    detail: JsonObject | None = {"refused_fill_ids": [*sorted(refused)]} if refused else None
     if HOLD not in facts:
-        session.add(_fact(held, HOLD, now, terms))
-    elif (
-        terms[0] in UNBOOKABLE_FILL_HOLD_KINDS
-        and _UNBOOKABLE not in facts
-        and facts[HOLD] not in UNBOOKABLE_FILL_HOLD_KINDS
-    ):
-        session.add(_fact(held, _UNBOOKABLE, now, terms))
+        session.add(_fact(held, HOLD, now, terms, detail))
+    elif terms[0] in UNBOOKABLE_FILL_HOLD_KINDS:
+        if _UNBOOKABLE not in facts and facts[HOLD] not in UNBOOKABLE_FILL_HOLD_KINDS:
+            session.add(_fact(held, _UNBOOKABLE, now, terms, detail))
+        elif refused:
+            target = _UNBOOKABLE if _UNBOOKABLE in facts else HOLD
+            await _merge_refused_fill_ids(session, held, target, refused)
     await session.flush()
     return held
+
+
+def _valid_uuid_set(values: Collection[str]) -> set[str]:
+    """Keep only canonical UUID strings from an iterable of observation IDs."""
+    valid: set[str] = set()
+    for value in values:
+        try:
+            UUID(value)
+        except ValueError:
+            continue
+        valid.add(value)
+    return valid
+
+
+async def _merge_refused_fill_ids(
+    session: AsyncSession, key: GuardKey, fact_name: str, refused_fill_ids: set[str]
+) -> None:
+    """Merge additional refused observation IDs onto an existing open hold fact."""
+    existing = await session.get(
+        OrderResolutionFact,
+        (key.wallet_public_id, key.exchange, key.client_order_id, key.generation, fact_name),
+    )
+    assert existing is not None
+    merged = sorted(_fact_fill_ids(existing.detail, "refused_fill_ids") | refused_fill_ids)
+    base: JsonObject = dict(existing.detail) if isinstance(existing.detail, dict) else {}
+    ids: JsonArray = [*merged]
+    existing.detail = {**base, "refused_fill_ids": ids}
 
 
 def guard_row_for_order(order: OrderRow) -> OrderResolutionGuardInsertRow | None:
@@ -1231,6 +1268,80 @@ def resolve_cached_futures_multiplier(
     return None
 
 
+def _float_matches(left: float | None, right: float | None) -> bool:
+    """Compare optional fill floats with exact NaN and infinity equivalence."""
+    if left is None or right is None:
+        return left is None and right is None
+    if isnan(left) or isnan(right):
+        return isnan(left) and isnan(right)
+    return isclose(left, right, rel_tol=0.0, abs_tol=0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedFillEvidence:
+    """Exact identity and payload of one live fill refused before booking."""
+
+    public_id: str | None = None
+    exec_id: str | None = None
+    trade_id: str | None = None
+    exchange_order_id: str | None = None
+    fill_size: float | None = None
+    fill_price: float | None = None
+    fee: float | None = None
+    fee_asset: str | None = None
+    cum_fill_size: float | None = None
+
+    def matches_event(self, event: VenueEvent) -> bool:
+        """Return whether a durable fill observation matches this refused fill."""
+        if self.public_id:
+            return event.public_id == self.public_id
+        event_aliases = {alias for alias in (event.exec_id, event.trade_id) if alias}
+        self_aliases = {alias for alias in (self.exec_id, self.trade_id) if alias}
+        if bool(self_aliases) != bool(event_aliases):
+            return False
+        if self_aliases and self_aliases.isdisjoint(event_aliases):
+            return False
+        return (
+            _float_matches(self.fill_size, event.fill_size)
+            and _float_matches(self.fill_price, event.fill_price)
+            and _float_matches(self.fee, event.fee)
+            and self.fee_asset == event.fee_asset
+            and _float_matches(self.cum_fill_size, event.cum_fill_size)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedFillWitness:
+    """Durable venue observation covered by an audited owner reset."""
+
+    aliases: frozenset[str]
+    side: str | None
+    fill_size: float | None
+    fill_price: float | None
+    fee: float | None
+    fee_asset: str | None
+    exchange_order_id: str | None
+
+    def matches_synthetic_execution(self, event: VenueEventRow) -> bool:
+        """Require durable payload equivalence before suppressing an execution row."""
+        aliases = {alias for alias in (event.get("exec_id"), event.get("trade_id")) if alias}
+        if aliases.isdisjoint(self.aliases):
+            return False
+        if (
+            self.exchange_order_id
+            and event.get("exchange_order_id")
+            and self.exchange_order_id != event.get("exchange_order_id")
+        ):
+            return False
+        return (
+            event.get("side") == self.side
+            and _float_matches(event.get("fill_size"), self.fill_size)
+            and _float_matches(event.get("fill_price"), self.fill_price)
+            and _float_matches(event.get("fee"), self.fee)
+            and event.get("fee_asset") == self.fee_asset
+        )
+
+
 def unbookable_live_fill_hold_kind(
     event: VenueEvent, *, multiplier: Decimal | None = None
 ) -> str | None:
@@ -1250,39 +1361,69 @@ def unbookable_live_fill_hold_kind(
     if not (event.exec_id or event.trade_id):
         return FILL_WITHOUT_EXEC_ID
     unusable = not fill_amounts_are_usable(
-        event.fill_size, event.fill_price, event.fee, multiplier=multiplier
+        event.fill_size,
+        event.fill_price,
+        event.fee,
+        context=FillUsabilityContext(
+            instrument=event.instrument,
+            exchange=event.exchange,
+            side=event.side,
+            fee_asset=event.fee_asset,
+            multiplier=multiplier,
+        ),
     ) or not optional_cumulative_fill_size_is_usable(event.cum_fill_size)
     return UNUSABLE_FILL_AMOUNTS if unusable else None
 
 
-def _event_covered_by_review(
-    event: VenueEvent,
-    hold_kind: str,
-    multiplier: Decimal | None,
-    booked_keys: set[str],
-) -> bool:
-    """Return whether an observation should be snapshotted in an owner-reset receipt."""
-    if unbookable_live_fill_hold_kind(event, multiplier=multiplier) is not None:
-        return True
-    if hold_kind != UNUSABLE_FILL_AMOUNTS or _is_zero_quantity_fill_observation(event):
-        return False
-    aliases = {alias for alias in (event.exec_id, event.trade_id) if alias}
-    return aliases.isdisjoint(booked_keys)
+async def _explicit_refused_fill_ids(session: AsyncSession, key: GuardKey) -> set[str]:
+    """Read exact refused observation IDs persisted on the open generation's holds."""
+    rows = await session.scalars(
+        select(OrderResolutionFact.detail).where(
+            OrderResolutionFact.wallet_public_id == key.wallet_public_id,
+            OrderResolutionFact.exchange == key.exchange,
+            OrderResolutionFact.client_order_id == key.client_order_id,
+            OrderResolutionFact.generation == key.generation,
+            OrderResolutionFact.fact.in_((HOLD, _UNBOOKABLE)),
+            OrderResolutionFact.detail.is_not(None),
+        )
+    )
+    ids: set[str] = set()
+    for detail in rows:
+        ids.update(_fact_fill_ids(detail, "refused_fill_ids"))
+    return ids
+
+
+async def _resolve_refused_fill_ids(
+    session: AsyncSession,
+    key: GuardKey,
+    scope: tuple[str, str],
+    refused_fill: RefusedFillEvidence,
+) -> set[str]:
+    """Locate the exact durable venue observation IDs matching one refused fill."""
+    instrument, side = scope
+    events = await scoped_events(session, key)
+    return {
+        event.public_id
+        for event in events
+        if event.wallet_public_id
+        and event.instrument == instrument
+        and event.side == side
+        and event.event_type == "fill_observed"
+        and refused_fill.matches_event(event)
+    }
 
 
 async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject | None:
     """Snapshot the exact unbookable observations covered by an owner review.
 
     An insert may commit after the reset with an older timestamp or a lower
-    sequence number. Only the public IDs visible in this transaction qualify.
-    For ``UNUSABLE_FILL_AMOUNTS`` holds, any unbooked non-zero fill on the
-    guarded order (including fills refused for state-dependent post-fill
-    overflow whose isolated scalars look finite) is also captured so recovery
-    respects the audited reset without excluding already-booked fills.
+    sequence number. Only the public IDs visible in this transaction qualify:
+    raw-unbookable observations plus observations explicitly persisted as
+    refused on the active hold facts. Sound unbooked siblings recorded while
+    the order was held are never swept into the receipt.
     """
     if guard.hold_kind not in UNBOOKABLE_FILL_HOLD_KINDS:
         return None
-    hold_kind = guard.hold_kind
     events = [
         event
         for event in await scoped_events(session, guard.key)
@@ -1296,48 +1437,70 @@ async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject 
         if events and guard.key.exchange == ExchangeEnum.KRAKEN_FUTURES
         else {}
     )
-    booked_keys = (
-        set(
-            await session.scalars(
-                select(OrderBookedFill.exec_key).where(
-                    OrderBookedFill.wallet_public_id == guard.key.wallet_public_id,
-                    OrderBookedFill.exchange == guard.key.exchange,
-                    OrderBookedFill.client_order_id == guard.key.client_order_id,
-                )
-            )
-        )
-        if events and hold_kind == UNUSABLE_FILL_AMOUNTS
-        else set()
-    )
+    explicit_refused = await _explicit_refused_fill_ids(session, guard.key)
     ids: JsonArray = [
         event.public_id
         for event in events
-        if _event_covered_by_review(
-            event,
-            hold_kind,
-            resolve_cached_futures_multiplier(multipliers, event),
-            booked_keys,
+        if event.public_id in explicit_refused
+        or unbookable_live_fill_hold_kind(
+            event, multiplier=resolve_cached_futures_multiplier(multipliers, event)
         )
+        is not None
     ]
     return {"reviewed_fill_ids": ids}
 
 
-async def reviewed_fill_aliases(
+async def _protected_replay_aliases(
+    session: AsyncSession,
+    key: GuardKey,
+    instrument: str,
+    reviewed_ids: set[str],
+    multipliers: dict[str, list[FuturesMultiplierWindow]],
+) -> set[str]:
+    """Collect aliases backed by booked fills or unreviewed sound observations."""
+    booked = set(
+        await session.scalars(
+            select(OrderBookedFill.exec_key).where(
+                OrderBookedFill.wallet_public_id == key.wallet_public_id,
+                OrderBookedFill.exchange == key.exchange,
+                OrderBookedFill.client_order_id == key.client_order_id,
+            )
+        )
+    )
+    for event in await scoped_events(session, key):
+        if (
+            event.event_type != "fill_observed"
+            or event.instrument != instrument
+            or event.public_id in reviewed_ids
+            or _is_zero_quantity_fill_observation(event)
+        ):
+            continue
+        multiplier = resolve_cached_futures_multiplier(multipliers, event)
+        if unbookable_live_fill_hold_kind(event, multiplier=multiplier) is None:
+            booked.update(alias for alias in (event.exec_id, event.trade_id) if alias)
+    return booked
+
+
+async def reviewed_fill_witnesses(
     session: AsyncSession,
     reviewed: dict[tuple[GuardKey, str], set[str]],
-) -> dict[tuple[GuardKey, str], set[str]]:
-    """Resolve venue execution aliases for snapshotted owner-reviewed fill IDs.
+    multipliers: dict[str, list[FuturesMultiplierWindow]],
+) -> dict[tuple[GuardKey, str], tuple[ReviewedFillWitness, ...]]:
+    """Load audited venue witnesses for matching synthetic execution-replay rows.
+
+    Excludes aliases already backed by an :class:`OrderBookedFill` row or an
+    unreviewed sound venue observation so a raw-invalid redelivery can never
+    suppress a booked or sound execution during no-checkpoint replay.
 
     Args:
         session: Open startup scan session.
         reviewed: Mapping from ``(GuardKey, instrument)`` to audited
             ``VenueEvent.public_id`` sets returned by
             :func:`reviewed_unidentified_fills`.
+        multipliers: Cached bitemporal Kraken Futures multipliers.
 
     Returns:
-        Mapping from ``(GuardKey, instrument)`` to the non-empty ``exec_id``
-        and ``trade_id`` aliases carried by those audited venue observations,
-        used only to match synthetic execution-replay rows lacking ``public_id``.
+        Mapping from ``(GuardKey, instrument)`` to audited fill witnesses.
     """
     scope_by_id: dict[str, list[tuple[GuardKey, str]]] = {}
     for scope, public_ids in reviewed.items():
@@ -1346,27 +1509,40 @@ async def reviewed_fill_aliases(
     all_ids = sorted(scope_by_id)
     if not all_ids:
         return {}
-    aliases: dict[tuple[GuardKey, str], set[str]] = {}
+    protected = {
+        scope: await _protected_replay_aliases(session, scope[0], scope[1], public_ids, multipliers)
+        for scope, public_ids in reviewed.items()
+    }
+    collected: dict[tuple[GuardKey, str], list[ReviewedFillWitness]] = {}
     batch_size = 500
     for offset in range(0, len(all_ids), batch_size):
         chunk = all_ids[offset : offset + batch_size]
-        rows = await session.execute(
-            select(VenueEvent.public_id, VenueEvent.exec_id, VenueEvent.trade_id).where(
-                VenueEvent.public_id.in_(chunk)
-            )
-        )
-        for public_id, exec_id, trade_id in rows:
-            found = {alias for alias in (exec_id, trade_id) if alias}
-            if not found:
+        rows = await session.scalars(select(VenueEvent).where(VenueEvent.public_id.in_(chunk)))
+        for row in rows:
+            raw_aliases = frozenset(alias for alias in (row.exec_id, row.trade_id) if alias)
+            if not raw_aliases:
                 continue
-            for scope in scope_by_id[public_id]:
-                aliases.setdefault(scope, set()).update(found)
-    return aliases
+            for scope in scope_by_id[row.public_id]:
+                eligible = raw_aliases - protected[scope]
+                if not eligible:
+                    continue
+                collected.setdefault(scope, []).append(
+                    ReviewedFillWitness(
+                        aliases=eligible,
+                        side=row.side,
+                        fill_size=row.fill_size,
+                        fill_price=row.fill_price,
+                        fee=row.fee,
+                        fee_asset=row.fee_asset,
+                        exchange_order_id=row.exchange_order_id,
+                    )
+                )
+    return {scope: tuple(items) for scope, items in collected.items()}
 
 
-def _reviewed_ids(detail: JsonObject | None) -> set[str]:
-    """Ignore a legacy or malformed review receipt in its entirety."""
-    values = detail.get("reviewed_fill_ids") if isinstance(detail, dict) else None
+def _fact_fill_ids(detail: JsonObject | None, key: str) -> set[str]:
+    """Ignore a legacy or malformed UUID list on a guard fact in its entirety."""
+    values = detail.get(key) if isinstance(detail, dict) else None
     if not isinstance(values, list):
         return set()
     ids: set[str] = set()
@@ -1379,6 +1555,11 @@ def _reviewed_ids(detail: JsonObject | None) -> set[str]:
             return set()
         ids.add(value)
     return ids
+
+
+def _reviewed_ids(detail: JsonObject | None) -> set[str]:
+    """Ignore a legacy or malformed review receipt in its entirety."""
+    return _fact_fill_ids(detail, "reviewed_fill_ids")
 
 
 async def reviewed_unidentified_fills(
@@ -1439,6 +1620,14 @@ async def release_by_owner(
         released.append(guard.key.client_order_id)
     await session.flush()
     return released
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewEvidence:
+    """Optional observation identities attached when parking an order for review."""
+
+    observation_ids: set[str] | None = None
+    refused_fill: RefusedFillEvidence | None = None
 
 
 class OrderResolutionStore:
@@ -1608,7 +1797,7 @@ class OrderResolutionStore:
         now: datetime,
         terms: tuple[str, str] = (RECOVERY_REVIEW, "executor"),
         *,
-        observation_ids: set[str] | None = None,
+        evidence: ReviewEvidence | None = None,
     ) -> GuardKey | None:
         """Guard and hold an order that must not trade until an owner reviews it.
 
@@ -1622,7 +1811,7 @@ class OrderResolutionStore:
             reason: Why the order needs review.
             now: Time the order was parked.
             terms: Hold kind and the component that parks the order.
-            observation_ids: Public IDs from the recovery scan to recheck under the order lock.
+            evidence: Optional recovery observation IDs and refused live fill payload.
 
         Returns:
             The held guard's key, or None if the owner reviewed every observation
@@ -1633,6 +1822,8 @@ class OrderResolutionStore:
         """
         key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
         row = {**row, "wallet_public_id": key.wallet_public_id}
+        observation_ids = evidence.observation_ids if evidence is not None else None
+        refused_fill = evidence.refused_fill if evidence is not None else None
         async with self._repository.session() as session:
             await begin_guard_transaction(session, self._repository.dialect_name, key, fence=True)
             guard = await _latest_guard(
@@ -1648,7 +1839,16 @@ class OrderResolutionStore:
                 guard = OrderResolutionGuard(**row)
                 session.add(guard)
                 await session.flush()
-            held = await _hold_open_generation(session, guard, (*terms, reason), now)
+            refused_ids = set(observation_ids or ())
+            if refused_fill is not None:
+                refused_ids.update(
+                    await _resolve_refused_fill_ids(
+                        session, key, (row["instrument"], row["side"]), refused_fill
+                    )
+                )
+            held = await _hold_open_generation(
+                session, guard, (*terms, reason), now, refused_fill_ids=refused_ids
+            )
             await session.commit()
             return held
 

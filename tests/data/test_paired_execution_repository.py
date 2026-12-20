@@ -38,7 +38,10 @@ from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_store import UNUSABLE_FILL_AMOUNTS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
@@ -4873,3 +4876,125 @@ async def test_max_cumulative_fill_queries_are_bounded_limit_one(
         assert "LIMIT" in sql_log[0]
     finally:
         sqlalchemy_event.remove(_repo.engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+
+@pytest.mark.asyncio
+async def test_compensation_skips_owner_reviewed_invalid_witness_and_recovers_valid_max(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Exclude audited owner-reset fill IDs while recovering the highest valid cumulative fill.
+
+    Given: a compensating live leg whose flatten order has cum=2.0 plus an
+        owner-reviewed cum=+inf observation, and a paper leg whose flatten
+        order has only valid cum=1.0,
+    When: reproject_paired_execution_leg_compensation runs for both legs,
+    Then: the live leg skips the reviewed +inf witness and recovers 2.0, and
+        the paper leg recovers 1.0 cleanly.
+    """
+    leg_live = _pid(490)
+    orig_live = _pid(790)
+    await _insert_created_command(_repo, public_id=orig_live, correlation_id=_pid(102))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_live,
+            side="buy",
+            command_public_id=orig_live,
+            client_order_id="cid-orig-rev",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=2.0,
+            group_public_id=_pid(102),
+            leg_index=0,
+        )
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(895),
+        supersedes_command_id=orig_live,
+        client_order_id="flat-rev",
+        side="sell",
+        quantity=2.0,
+    )
+    await _repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _WALLET_ID,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "flat-rev",
+            "exchange_order_id": "exch-flat-rev",
+            "exec_id": "E-flat-ok",
+            "trade_id": "T-flat-ok",
+            "side": "sell",
+            "status": "filled",
+            "fill_size": 2.0,
+            "fill_price": 100.0,
+            "cum_fill_size": 2.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "received_at": _T0,
+            "session_id": _SESSION_ID,
+            "sequence_id": 1,
+            "timestamp": _T0,
+        }
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-rev", cum_fill_size=math.inf, side="sell")
+    store = OrderResolutionStore(_repo)
+    await store.park_for_review(
+        {
+            "wallet_public_id": _WALLET_ID,
+            "exchange": "kraken",
+            "client_order_id": "flat-rev",
+            "instrument": "BTC-USD",
+            "side": "sell",
+            "quantity": 2.0,
+            "opened_at": _T0,
+        },
+        "reviewed inf witness",
+        _T0,
+        (UNUSABLE_FILL_AMOUNTS, "engine"),
+    )
+    open_guards = await store.list_open()
+    async with _repo.session() as session:
+        await release_by_owner(session, open_guards, ("owner", "reconciled"), _T1)
+        await session.commit()
+    result = await _repo.reproject_paired_execution_leg_compensation(
+        leg_live, _T1, _NEXT_SESSION_ID, 2
+    )
+    assert result == PairedFillProjection.COMPENSATION_APPLIED
+    active = await _active_leg_versions(_repo, leg_live, _T2)
+    assert active[0].compensated_signed_qty == pytest.approx(2.0)
+    assert active[0].status == PairedExecutionLegStatusEnum.FLATTENED.value
+
+    leg_paper = _pid(491)
+    orig_paper = _pid(792)
+    await _insert_created_command(_repo, public_id=orig_paper, correlation_id=_pid(103))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_paper,
+            mode="paper",
+            side="buy",
+            command_public_id=orig_paper,
+            client_order_id="cid-orig-paper",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=1.0,
+            group_public_id=_pid(103),
+            leg_index=0,
+        )
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(896),
+        supersedes_command_id=orig_paper,
+        client_order_id="flat-paper",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-paper", cum_fill_size=1.0, side="sell")
+    paper_res = await _repo.reproject_paired_execution_leg_compensation(
+        leg_paper, _T1, _NEXT_SESSION_ID, 3
+    )
+    assert paper_res == PairedFillProjection.COMPENSATION_APPLIED
+    paper_active = await _active_leg_versions(_repo, leg_paper, _T2)
+    assert paper_active[0].compensated_signed_qty == pytest.approx(1.0)

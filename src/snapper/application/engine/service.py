@@ -38,6 +38,7 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.average_cost import weighted_average_price
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
@@ -706,7 +707,10 @@ class TradingEngineService:
             return 0.0, None
         if old_qty <= 0 < new_qty or old_qty >= 0 > new_qty:
             return new_qty, fill_price
-        if old_entry is not None and abs(new_qty) > abs(old_qty):
+        same_side = (old_qty > 0.0 and position_delta > 0.0) or (
+            old_qty < 0.0 and position_delta < 0.0
+        )
+        if old_entry is not None and same_side:
             return new_qty, weighted_average_price(
                 abs(old_qty), old_entry, abs(position_delta), fill_price
             )
@@ -746,7 +750,13 @@ class TradingEngineService:
             fill.last_size,
             fill.last_price,
             fill.fee,
-            multiplier=self._preliminary_fill_multiplier(contract_size),
+            context=FillUsabilityContext(
+                instrument=self.instrument,
+                exchange=self.exchange,
+                side=fill.side,
+                fee_asset=fill.fee_asset,
+                multiplier=self._preliminary_fill_multiplier(contract_size),
+            ),
         ):
             raise UnusableFillAmountError(f"unusable fill amounts for {fill.client_order_id}")
         guard_key = (

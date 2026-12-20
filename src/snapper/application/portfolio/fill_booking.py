@@ -66,32 +66,72 @@ def optional_cumulative_fill_size_is_usable(size: object) -> bool:
     return size is None or cumulative_fill_size_is_usable(size)
 
 
-def _fill_notionals(
+@dataclass(frozen=True, slots=True)
+class FillUsabilityContext:
+    """Optional venue, instrument, side, and fee-asset context for fill staging."""
+
+    instrument: str | None = None
+    exchange: str | None = None
+    side: str | None = None
+    fee_asset: str | None = None
+    multiplier: Decimal | float | None = None
+
+
+def _fill_notional_value(
     size: int | float, price: int | float, multiplier: Decimal | float | None
-) -> tuple[float, float] | None:
-    """Return finite quote notionals for every live and replay booking path, or None on overflow."""
+) -> float | None:
+    """Return the exact finite quote notional for a fill, or None on overflow."""
     size_f = float(size)
     price_f = float(price)
     if multiplier is None:
         notional = size_f * price_f
-        return (notional, notional) if math.isfinite(notional) else None
+        return notional if math.isfinite(notional) else None
     mult_f = float(multiplier)
-    unit_price = price_f * mult_f
     scaled_size = size_f * mult_f
-    float_notional = size_f * unit_price
-    if not (
-        math.isfinite(mult_f)
-        and math.isfinite(unit_price)
-        and math.isfinite(scaled_size)
-        and math.isfinite(float_notional)
-    ):
+    if not (math.isfinite(mult_f) and math.isfinite(scaled_size)):
         return None
-    if isinstance(multiplier, Decimal):
-        decimal_notional = float(Decimal(str(size)) * multiplier * Decimal(str(price)))
-        if not math.isfinite(decimal_notional):
-            return None
-        return (float_notional, decimal_notional)
-    return (float_notional, float_notional)
+    mult_dec = multiplier if isinstance(multiplier, Decimal) else Decimal(str(multiplier))
+    notional = float(Decimal(str(size)) * mult_dec * Decimal(str(price)))
+    return notional if math.isfinite(notional) else None
+
+
+def _fee_amounts_are_usable(
+    size: float,
+    price: float,
+    fee: float,
+    notional: float,
+    context: FillUsabilityContext | None,
+) -> bool:
+    """Check that fee-adjusted cash deltas stay finite using actual fee units and side."""
+    side_lower = (context.side or "").lower() if context is not None else ""
+    if (
+        context is not None
+        and context.instrument
+        and context.exchange
+        and side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL)
+    ):
+        booking = resolve_fill_booking(
+            FillBookingInput(
+                instrument=context.instrument,
+                exchange=context.exchange,
+                side=side_lower,
+                fill_size=size,
+                fill_price=price,
+                fee=fee,
+                fee_asset=context.fee_asset,
+            )
+        )
+        cash_delta = (
+            notional + booking.cash_fee
+            if side_lower == TradeSideEnum.BUY
+            else notional - booking.cash_fee
+        )
+        return (
+            math.isfinite(cash_delta)
+            and math.isfinite(booking.signed_quantity)
+            and math.isfinite(booking.realized_fee)
+        )
+    return math.isfinite(notional + fee) and math.isfinite(notional - fee)
 
 
 def fill_scalars_are_usable(size: object, price: object, fee: object) -> bool:
@@ -119,6 +159,7 @@ def fill_amounts_are_usable(
     fee: object,
     *,
     multiplier: Decimal | float | None = None,
+    context: FillUsabilityContext | None = None,
 ) -> bool:
     """Check that a fill can change a position without corrupting it.
 
@@ -127,26 +168,27 @@ def fill_amounts_are_usable(
         price: Price of this fill alone.
         fee: Signed fee, or None when the venue reported none.
         multiplier: Optional linear contract multiplier for futures fills.
+        context: Optional venue, instrument, side, and fee-asset context so
+            quote and base fees are checked in their actual units and side.
 
     Returns:
         True when size and price are positive, non-boolean finite numbers and
-        their multiplier-adjusted live/replay notionals, scaled quantities, and
-        fee-adjusted cash deltas stay finite.
+        their multiplier-adjusted notional, scaled quantity, and fee-adjusted
+        cash delta stay finite.
     """
     if not fill_scalars_are_usable(size, price, fee):
         return False
     assert isinstance(size, int | float) and isinstance(price, int | float)
-    notionals = _fill_notionals(size, price, multiplier)
-    if notionals is None:
+    effective_multiplier = (
+        context.multiplier if context is not None and context.multiplier is not None else multiplier
+    )
+    notional = _fill_notional_value(size, price, effective_multiplier)
+    if notional is None:
         return False
     if fee is None:
         return True
     assert isinstance(fee, int | float)
-    fee_f = float(fee)
-    return all(
-        math.isfinite(notional + fee_f) and math.isfinite(notional - fee_f)
-        for notional in notionals
-    )
+    return _fee_amounts_are_usable(float(size), float(price), float(fee), notional, context)
 
 
 class AmbiguousSpotFinancingError(ValueError):

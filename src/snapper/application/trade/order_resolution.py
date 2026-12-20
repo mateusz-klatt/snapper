@@ -37,6 +37,7 @@ from sqlalchemy import and_
 from sqlalchemy import or_
 from sqlalchemy import select
 
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
@@ -54,10 +55,13 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import RefusedFillEvidence
 from snapper.data.order_resolution_store import ResolutionProof
+from snapper.data.order_resolution_store import ReviewedFillWitness
+from snapper.data.order_resolution_store import ReviewEvidence
 from snapper.data.order_resolution_store import load_futures_fill_multipliers
 from snapper.data.order_resolution_store import resolve_cached_futures_multiplier
-from snapper.data.order_resolution_store import reviewed_fill_aliases
+from snapper.data.order_resolution_store import reviewed_fill_witnesses
 from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import unbookable_live_fill_hold_kind
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
@@ -225,7 +229,9 @@ class OrderResolutionGuard:
         self._unbookable_scopes: set[GuardScope] = set()
         self._conflict_unbookable_scopes: set[GuardScope] = set()
         self._reviewed_unbookable_fills: dict[tuple[GuardKey, str], set[str]] = {}
-        self._reviewed_unbookable_aliases: dict[tuple[GuardKey, str], set[str]] = {}
+        self._reviewed_unbookable_witnesses: dict[
+            tuple[GuardKey, str], tuple[ReviewedFillWitness, ...]
+        ] = {}
         self._refresh_started = 0
         self._refresh_applied = 0
 
@@ -235,7 +241,7 @@ class OrderResolutionGuard:
         self._unbookable_scopes.clear()
         self._conflict_unbookable_scopes.clear()
         self._reviewed_unbookable_fills.clear()
-        self._reviewed_unbookable_aliases.clear()
+        self._reviewed_unbookable_witnesses.clear()
         self._refresh_applied = self._refresh_started
 
     def _lookup(self, client_order_id: str | GuardKey) -> _Tracked | None:
@@ -404,25 +410,45 @@ class OrderResolutionGuard:
         )
         return True
 
-    async def park_unbookable_fill(self, row: OrderResolutionGuardInsertRow) -> None:
+    async def park_unbookable_fill(
+        self,
+        row: OrderResolutionGuardInsertRow,
+        *,
+        refused_fill: RefusedFillEvidence | None = None,
+    ) -> None:
         """Atomically guard and hold a live order that lacks a stable execution id.
 
         Args:
             row: Observed order scope and cumulative size if its guard is missing.
+            refused_fill: Exact live fill refused before booking, if available.
         """
         await self._store.park_for_review(
-            row, "live fill without an id", self._clock(), (FILL_WITHOUT_EXEC_ID, "engine")
+            row,
+            "live fill without an id",
+            self._clock(),
+            (FILL_WITHOUT_EXEC_ID, "engine"),
+            evidence=ReviewEvidence(refused_fill=refused_fill),
         )
         await self.refresh()
 
-    async def park_unusable_fill(self, row: OrderResolutionGuardInsertRow) -> None:
+    async def park_unusable_fill(
+        self,
+        row: OrderResolutionGuardInsertRow,
+        *,
+        refused_fill: RefusedFillEvidence | None = None,
+    ) -> None:
         """Atomically guard and hold a live order whose fill carried unusable amounts.
 
         Args:
             row: Observed order scope and sanitized cumulative size if its guard is missing.
+            refused_fill: Exact live fill refused before booking, if available.
         """
         await self._store.park_for_review(
-            row, "live fill with unusable amounts", self._clock(), (UNUSABLE_FILL_AMOUNTS, "engine")
+            row,
+            "live fill with unusable amounts",
+            self._clock(),
+            (UNUSABLE_FILL_AMOUNTS, "engine"),
+            evidence=ReviewEvidence(refused_fill=refused_fill),
         )
         await self.refresh()
 
@@ -479,8 +505,8 @@ class OrderResolutionGuard:
         async with repository.session() as session:
             multipliers = await load_futures_fill_multipliers(session)
             self._reviewed_unbookable_fills = await reviewed_unidentified_fills(session)
-            self._reviewed_unbookable_aliases = await reviewed_fill_aliases(
-                session, self._reviewed_unbookable_fills
+            self._reviewed_unbookable_witnesses = await reviewed_fill_witnesses(
+                session, self._reviewed_unbookable_fills, multipliers
             )
             safe_bound, include_all_futures = _futures_scan_bounds(multipliers)
             base_query = (
@@ -546,7 +572,7 @@ class OrderResolutionGuard:
                     reason,
                     self._clock(),
                     (entry.hold_kind, "engine"),
-                    observation_ids=entry.observation_ids,
+                    evidence=ReviewEvidence(observation_ids=entry.observation_ids),
                 )
             except ValueError as exc:
                 conflict_scopes.add((key.wallet_public_id, key.exchange, instrument))
@@ -563,14 +589,38 @@ class OrderResolutionGuard:
         await self.refresh()
         return conflicts
 
+    def reviewed_fill_ids_for(
+        self,
+        wallet_public_id: str,
+        exchange: str,
+        client_order_id: str,
+        instrument: str,
+    ) -> frozenset[str]:
+        """Return exact audited observation IDs covered by owner resets for one order.
+
+        Args:
+            wallet_public_id: Owning wallet public id.
+            exchange: Order venue.
+            client_order_id: Client order id.
+            instrument: Native instrument symbol.
+
+        Returns:
+            Exact ``VenueEvent.public_id`` values snapshotted by owner resets.
+        """
+        if not (wallet_public_id and exchange and client_order_id and instrument):
+            return frozenset()
+        scope = (GuardKey(wallet_public_id, exchange, client_order_id), instrument)
+        return frozenset(self._reviewed_unbookable_fills.get(scope, ()))
+
     def is_owner_reviewed(self, event: VenueEventRow) -> bool:
         """Return whether an audited owner reset explicitly covered this fill observation.
 
         Durable venue events (with a non-empty ``public_id``) match strictly by
         their exact snapshotted ``public_id`` so a later observation reusing an
         alias is never masked. Synthetic execution-replay rows (whose
-        ``public_id`` is empty) match by their exact order scope and the venue
-        aliases of the snapshotted ``OWNER_RESET`` observations.
+        ``public_id`` is empty) require a durable payload-equivalence proof
+        against a snapshotted witness whose alias is neither durably booked nor
+        backed by an unreviewed sound observation.
 
         Args:
             event: Durable venue observation or execution replay row.
@@ -592,11 +642,10 @@ class OrderResolutionGuard:
         public_id = event.get("public_id")
         if public_id:
             return public_id in self._reviewed_unbookable_fills.get(scope, set())
-        reviewed_aliases = self._reviewed_unbookable_aliases.get(scope)
-        if not reviewed_aliases:
+        witnesses = self._reviewed_unbookable_witnesses.get(scope)
+        if not witnesses:
             return False
-        aliases = {alias for alias in (event.get("exec_id"), event.get("trade_id")) if alias}
-        return not aliases.isdisjoint(reviewed_aliases)
+        return any(witness.matches_synthetic_execution(event) for witness in witnesses)
 
     @staticmethod
     def blocks_replay(event: VenueEventRow) -> bool:
@@ -624,7 +673,13 @@ class OrderResolutionGuard:
             event.get("fill_size"),
             event.get("fill_price"),
             event.get("fee"),
-            multiplier=parse_positive_decimal(event.get("linear_contract_size")),
+            context=FillUsabilityContext(
+                instrument=event["instrument"],
+                exchange=event["exchange"],
+                side=event.get("side"),
+                fee_asset=event.get("fee_asset"),
+                multiplier=parse_positive_decimal(event.get("linear_contract_size")),
+            ),
         )
 
     def has_unbookable_fill(self, scope: GuardScope) -> bool:

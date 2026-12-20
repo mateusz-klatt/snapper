@@ -16,6 +16,7 @@ from snapper.application.engine.trader import CheckpointRecoveryContext
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.portfolio.fill_booking import SPOT_POOL_DUST_QUANTITY
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
@@ -30,6 +31,7 @@ from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.schemas.data import ExecutionData
 from tests.application.engine.test_checkpoint_recovery import _make_checkpoint
@@ -120,7 +122,7 @@ def test_amount_rule(size: object, price: object, fee: object, usable: bool) -> 
         (1.0, 1e300, 0.0, 1e20, False),
         (1e200, 1e100, 0.0, 1e20, False),
         (1.0, 1.0, 0.0, Decimal("1e400"), False),
-        (1.4856968056713353e308, 1.1, 0.0, Decimal("1.1"), False),
+        (1.4856968056713353e308, 1.1, 0.0, Decimal("1.1"), True),
         (1.7976931348623157e308, 1.0, 0.0, Decimal("1.0000000000000001"), False),
         (1e308, 0.1, 0.0, Decimal("2"), False),
         (1e308, 0.1, 0.0, 2.0, False),
@@ -448,7 +450,7 @@ async def test_apply_live_fill_holds_shard_on_futures_multiplier_overflow(
     result = await coord._apply_live_fill(fill, fill, engine, event)
 
     assert result is None
-    hold.assert_awaited_once_with(engine, fill)
+    hold.assert_awaited_once_with(engine, fill, venue_event=event)
 
 
 async def test_checkpoint_delta_with_nan_fee_aborts_restore_and_blocks_checkpoint_commit(
@@ -1250,7 +1252,9 @@ async def test_live_and_shadow_agree_at_float_max_and_abort_before_mutation(
     )
     await coord._handle_execution_fill(_TOPIC, shadow_ovf_fill)
 
-    hold.assert_awaited_once_with(live, shadow_ovf_fill)
+    hold.assert_awaited_once()
+    assert hold.await_args is not None
+    assert hold.await_args.args == (live, shadow_ovf_fill)
     assert live.position_qty == 0.0
     assert not live.seen_exec_ids
     assert _SHARD not in coord._unbooked_fills
@@ -1273,3 +1277,188 @@ def _assert_stale_event_checks_duplicate(
     assert service.can_apply_venue_event(close_event) is False
     shard.seen_exec_ids["E-boundary-close"] = None
     assert service.can_apply_venue_event(close_event) is True
+
+
+def test_engine_and_shadow_agree_when_increment_rounds_out_of_quantity() -> None:
+    """Update weighted entry on same-side fills even when float quantity does not grow.
+
+    Given: a long 1e16 @ 1.0 position in TradingEngineService, PortfolioTracker,
+        and TradeService,
+    When: a same-side BUY fill of 1.0 @ 1e16 is applied,
+    Then: all three projections keep qty=1e16 and update entry price to ~2.0.
+    """
+    engine, _ = _make_engine(exchange="kraken")
+    engine.portfolio.cash = 1e30
+    open_fill = _execution(1e16, 1.0, 0.0).model_copy(
+        update={"trade_id": "E-round-1", "size": 1e16}
+    )
+    add_fill = _execution(1.0, 1e16, 0.0).model_copy(update={"trade_id": "E-round-2", "size": 1e16})
+    engine.apply_fill(open_fill)
+    engine.apply_fill(add_fill)
+
+    service = TradeService(initial_cash=1e30)
+    service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "exec_id": "E-round-1",
+                "trade_id": "T-round-1",
+                "fill_size": 1e16,
+                "cum_fill_size": 1e16,
+                "fill_price": 1.0,
+                "fee": 0.0,
+            },
+        )
+    )
+    service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(2))
+            | {
+                "exec_id": "E-round-2",
+                "trade_id": "T-round-2",
+                "fill_size": 1.0,
+                "cum_fill_size": 1e16,
+                "fill_price": 1e16,
+                "fee": 0.0,
+            },
+        )
+    )
+    shadow = service.get_position(_SHARD)
+    assert engine.position_qty == 1e16
+    assert shadow.position_qty == 1e16
+    assert engine.entry_price == pytest.approx(2.0)
+    assert engine.portfolio.positions["BTC-USD"].average_price == pytest.approx(2.0)
+    assert shadow.entry_price == pytest.approx(2.0)
+
+
+def test_fill_amounts_accept_finite_scaled_notional_and_base_rebate_units() -> None:
+    """Reject only genuinely non-finite final amounts, not unneeded intermediates.
+
+    Given: a linear futures fill .001 @ 1e308 with multiplier 10 (whose raw
+        price*multiplier overflows while scaled size and notional are finite)
+        and a spot sell 1e308 @ 0.99 with -9e307 BTC rebate vs USD quote fee,
+    When: fill_amounts_are_usable evaluates each fill with its unit context,
+    Then: the finite scaled futures fill and finite base-rebate sell pass,
+        while overflowing quote fees and overflowing scaled size fail.
+    """
+    assert fill_amounts_are_usable(0.001, 1e308, 0.0, multiplier=Decimal("10")) is True
+    assert fill_amounts_are_usable(0.001, 1e308, 0.0, multiplier=10.0) is True
+    assert fill_amounts_are_usable(1e308, 1.0, 0.0, multiplier=Decimal("10")) is False
+    assert fill_amounts_are_usable(1e308, 1e308, 0.0, multiplier=Decimal("2")) is False
+    assert (
+        fill_amounts_are_usable(
+            1e308,
+            0.99,
+            -9e307,
+            context=FillUsabilityContext(
+                instrument="BTC-USD",
+                exchange=ExchangeEnum.KRAKEN,
+                side="sell",
+                fee_asset="BTC",
+            ),
+        )
+        is True
+    )
+    assert (
+        fill_amounts_are_usable(
+            1e308,
+            0.99,
+            -9e307,
+            context=FillUsabilityContext(
+                instrument="BTC-USD",
+                exchange=ExchangeEnum.KRAKEN,
+                side="sell",
+                fee_asset="USD",
+            ),
+        )
+        is False
+    )
+
+
+async def test_live_futures_missing_historical_terms_holds_shard_before_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail closed before booking when a live futures fill lacks historical terms.
+
+    Given: a live Kraken Futures fill whose event-time multiplier lookup misses,
+    When: _handle_execution_fill processes it,
+    Then: it holds the affected shard before _admit_live_booking and returns cleanly.
+    """
+    coord = _coord_with_events(monkeypatch, [])
+    fut_shard = f"kraken_futures.UNLISTED-PERP.live.w{_WALLET[-12:]}"
+    fut_engine, _ = _make_engine(exchange=ExchangeEnum.KRAKEN_FUTURES)
+    fut_engine.instrument = "UNLISTED-PERP"
+    fut_engine._shard_key = fut_shard
+    fut_engine.wallet_public_id = _WALLET
+    admit = AsyncMock()
+    hold = AsyncMock()
+    monkeypatch.setattr(coord, "_find_engine_for_fill", Mock(return_value=fut_engine))
+    monkeypatch.setattr(coord, "_admit_live_booking", admit)
+    monkeypatch.setattr(coord, "_hold_unusable_fill", hold)
+    cast(AsyncMock, coord.repository).get_instrument_public_id_by_symbol = AsyncMock(
+        return_value=None
+    )
+    fut_fill = _execution(1.0, 100.0, 0.0).model_copy(
+        update={
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "UNLISTED-PERP",
+            "trade_id": "E-fut-miss",
+            "size": 1.0,
+        }
+    )
+    await coord._handle_execution_fill(
+        "orders.events.kraken_futures.UNLISTED-PERP.executed", fut_fill
+    )
+    hold.assert_awaited_once()
+    admit.assert_not_awaited()
+    assert fut_engine.position_qty == 0.0
+
+
+async def test_execution_replay_missing_futures_terms_quarantines_only_affected_shard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quarantine only the affected shard when execution replay lacks futures terms.
+
+    Given: a Kraken Futures execution replay bucket whose historical contract
+        multiplier lookup misses on _resolve_contract_fill_units,
+    When: _sound_execution_replay_events runs,
+    Then: it records failure for that shard and returns None instead of raising.
+    """
+    coord = _coord_with_events(monkeypatch, [])
+    fut_shard = f"kraken_futures.MISSING-PERP.live.w{_WALLET[-12:]}"
+    fut_engine, _ = _make_engine(exchange=ExchangeEnum.KRAKEN_FUTURES)
+    fut_engine.instrument = "MISSING-PERP"
+    fut_engine._shard_key = fut_shard
+    fut_engine.wallet_public_id = _WALLET
+    failure = AsyncMock()
+    monkeypatch.setattr(coord, "_record_recovery_shard_failure", failure)
+    monkeypatch.setattr(coord, "_enrich_futures_multipliers", AsyncMock())
+    monkeypatch.setattr(
+        coord, "_resolve_contract_fill_units", AsyncMock(side_effect=ValueError("missing terms"))
+    )
+    replay_row = {
+        "exchange": ExchangeEnum.KRAKEN_FUTURES,
+        "instrument": "MISSING-PERP",
+        "client_order_id": "cid-miss",
+        "exchange_order_id": "native-miss",
+        "exec_id": "E-miss",
+        "trade_id": "T-miss",
+        "side": "buy",
+        "status": "filled",
+        "price": 100.0,
+        "size": 1.0,
+        "fee": 0.0,
+        "fee_asset": "USD",
+        "executed_at": datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+        "timestamp": datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+        "wallet_public_id": _WALLET,
+    }
+    result = await coord._sound_execution_replay_events(
+        fut_engine, [cast(ExecutionRow, replay_row)], _WALLET
+    )
+    assert result is None
+    failure.assert_awaited_once_with(
+        fut_shard, durable_wallet_public_id=_WALLET, anchor=replay_row["timestamp"]
+    )

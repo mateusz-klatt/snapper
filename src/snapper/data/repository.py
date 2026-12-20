@@ -392,6 +392,7 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
+from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import scoped_events
 from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
@@ -31511,7 +31512,11 @@ class SQLAlchemyRepository(Repository):
                     "paired-execution data integrity: flatten command "
                     f"{client_order_id} has unexpected side {side!r}"
                 )
-            cum_fill = await self._max_cumulative_fill(s, client_order_id)
+            cum_fill = await self._max_cumulative_fill(
+                s,
+                client_order_id,
+                exclude_public_ids=await self._reviewed_leg_fill_ids(s, leg, client_order_id),
+            )
             if idempotency_key == current_seq_key:
                 current_flatten = (client_order_id, quantity, cum_fill)
             if cum_fill <= 0.0:
@@ -31636,22 +31641,40 @@ class SQLAlchemyRepository(Repository):
         return terminal_event.first() is not None
 
     @staticmethod
+    async def _reviewed_leg_fill_ids(
+        s: AsyncSession, leg: PairedExecutionLeg, client_order_id: str
+    ) -> set[str]:
+        """Return audited owner-reset fill IDs excluded from a live paired leg order."""
+        if leg.mode != ExecutionModeEnum.LIVE or not leg.wallet_public_id:
+            return set()
+        key = GuardKey(leg.wallet_public_id, leg.exchange, client_order_id)
+        reviewed = await reviewed_unidentified_fills(s, key)
+        return reviewed.get((key, leg.instrument), set())
+
+    @staticmethod
     async def _max_cumulative_fill_event(
-        s: AsyncSession, client_order_id: str
+        s: AsyncSession,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
     ) -> VenueEvent | None:
-        """Return an unusable cumulative fill witness if present, else the max row.
+        """Return an unreviewed unusable cumulative fill witness, else the max valid row.
 
         Uses at most two bounded ``LIMIT 1`` queries instead of reading an
         order's full fill history: the descending top row catches ``NaN``,
         ``+inf`` or the greatest finite cumulative fill, and a bounded
         negative witness check catches any negative or ``-inf`` row masked by
-        a larger finite fill.
+        a larger finite fill. Audited owner-reset observation IDs in
+        ``exclude_public_ids`` are omitted so a valid earlier cumulative
+        witness is still recovered.
         """
         base = select(VenueEvent).where(
             VenueEvent.client_order_id == client_order_id,
             VenueEvent.event_type == "fill_observed",
             VenueEvent.cum_fill_size.isnot(None),
         )
+        if exclude_public_ids:
+            base = base.where(VenueEvent.public_id.notin_(sorted(exclude_public_ids)))
         top = (
             await s.execute(
                 base.order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc()).limit(1)
@@ -31671,8 +31694,13 @@ class SQLAlchemyRepository(Repository):
         return negative if negative is not None else top
 
     @staticmethod
-    async def _max_cumulative_fill(s: AsyncSession, client_order_id: str) -> float:
-        """Return the MAX cumulative ``fill_observed`` size for an order, or 0.0.
+    async def _max_cumulative_fill(
+        s: AsyncSession,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
+    ) -> float:
+        """Return the MAX valid cumulative ``fill_observed`` size for an order, or 0.0.
 
         Session-bound twin of :meth:`get_max_cumulative_fill_venue_event` used
         inside the compensation recompute so the leg lock and the venue-event read
@@ -31680,7 +31708,9 @@ class SQLAlchemyRepository(Repository):
         an out-of-order executor write can never make the recompute read a smaller
         cumulative than was actually filled.
         """
-        event = await SQLAlchemyRepository._max_cumulative_fill_event(s, client_order_id)
+        event = await SQLAlchemyRepository._max_cumulative_fill_event(
+            s, client_order_id, exclude_public_ids=exclude_public_ids
+        )
         if event is None:
             return 0.0
         if not cumulative_fill_size_is_usable(event.cum_fill_size):
@@ -32760,7 +32790,10 @@ class SQLAlchemyRepository(Repository):
             return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
 
     async def get_max_cumulative_fill_venue_event(
-        self, client_order_id: str
+        self,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
     ) -> VenueEventRow | None:
         """Return the ``fill_observed`` venue event with the MAX cumulative fill for an order.
 
@@ -32771,11 +32804,15 @@ class SQLAlchemyRepository(Repository):
         ``cum_fill_size`` BEFORE publishing — so a leg whose order filled while the
         coordinator was down is re-projected on restart. Selecting by MAX cumulative
         (NOT latest ``id``) ensures an out-of-order executor write can never make
-        recovery read a smaller cumulative than was actually filled. Returns ``None``
-        when no cumulative fill event exists for the order.
+        recovery read a smaller cumulative than was actually filled. Audited
+        owner-reset observation IDs in ``exclude_public_ids`` are ignored so a
+        valid earlier witness is still recovered. Returns ``None`` when no
+        cumulative fill event exists for the order.
         """
         async with self.session() as s:
-            event = await self._max_cumulative_fill_event(s, client_order_id)
+            event = await self._max_cumulative_fill_event(
+                s, client_order_id, exclude_public_ids=exclude_public_ids
+            )
             if event is None:
                 return None
             return self._venue_event_to_row(event)
