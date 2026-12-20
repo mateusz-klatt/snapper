@@ -22,10 +22,10 @@ from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import ProcessRun
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
-from snapper.data.repository import where_current_revision
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(

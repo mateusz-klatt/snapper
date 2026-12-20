@@ -9,6 +9,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -18,6 +19,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.trade import live_wallet_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
@@ -49,6 +51,7 @@ from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -298,9 +301,17 @@ def _checkpoint_row(
     )
 
 
+def _untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
+    """Keep financing-policy assertions independent of SQLite scheduling delays."""
+    return asyncio.timeout(None)
+
+
 @pytest.fixture
 async def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Harness]:
     """Create a fresh SQLite DB with one live Kraken wallet, two pairs, and loss anchor."""
+    monkeypatch.setattr(
+        live_wallet_admission, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout)
+    )
     url = f"sqlite+aiosqlite:///{(tmp_path / 'financing.db').as_posix()}"
     repo = SQLAlchemyRepository(url)
     try:
@@ -397,6 +408,39 @@ def test_spot_financing_refusal_code_is_registered() -> None:
     """
     assert LIVE_SPOT_FINANCING_CONFLICT == "live_spot_financing_conflict"
     assert LIVE_SPOT_FINANCING_CONFLICT in LIVE_SUBMIT_REFUSAL_CODES
+
+
+async def test_wallet_admission_deadline_refuses_without_persisting(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify that an expired wallet admission rolls back the transaction.
+
+    Given: A command for a live wallet with current evidence in SQLite.
+    When: The five-second admission deadline expires at its first suspension.
+    Then: Admission reports unverifiable exposure and commits neither a command nor a reservation.
+    """
+
+    def expire_immediately(seconds: float) -> asyncio.Timeout:
+        """Verify the production deadline and trigger its real cancellation path."""
+        assert seconds == 5
+        return asyncio.timeout(0)
+
+    monkeypatch.setattr(
+        live_wallet_admission, "asyncio", SimpleNamespace(timeout=expire_immediately)
+    )
+    request = harness.request()
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE) as refusal:
+        await harness.admit(request)
+
+    reason = refusal.value.__cause__
+    assert isinstance(reason, LiveSubmitRefusalError)
+    assert isinstance(reason.__cause__, TimeoutError)
+    async with harness.repository.session() as session:
+        committed_command = await session.scalar(
+            select(TradeCommand).where(TradeCommand.client_order_id == request.client_order_id)
+        )
+        assert committed_command is None
+        assert (await session.scalars(select(LiveWalletReservation))).all() == []
 
 
 @pytest.mark.parametrize(
@@ -566,7 +610,7 @@ async def test_flat_shard_with_open_cash_order_refuses_leveraged_order(
         cash order is submitted alongside an open leveraged reservation.
     Then: Each opposite-financing order is refused with
         ``live_spot_financing_conflict``, while a second same-financing order
-        is accepted.
+        passes this check and waits only for the unresolved first order.
     """
     open_cash = harness.request(0.1, leverage=None)
     await harness.admit(open_cash)
@@ -576,7 +620,8 @@ async def test_flat_shard_with_open_cash_order_refuses_leveraged_order(
     harness.venue.create_order.assert_not_awaited()
 
     second_cash = harness.request(0.05, leverage=None)
-    await harness.admit(second_cash)
+    with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+        await harness.admit(second_cash)
 
 
 async def test_flat_shard_with_open_margin_order_refuses_cash_order(harness: _Harness) -> None:
@@ -585,7 +630,8 @@ async def test_flat_shard_with_open_margin_order_refuses_cash_order(harness: _Ha
     Given: A flat shard with an open leveraged order reservation.
     When: A cash order is submitted, followed by a second leveraged order.
     Then: The cash order is refused with ``live_spot_financing_conflict`` and
-        the second leveraged order is accepted.
+        the second leveraged order passes this check and waits only for the
+        unresolved first order.
     """
     await harness.admit(harness.request(0.1, leverage=2))
 
@@ -593,7 +639,8 @@ async def test_flat_shard_with_open_margin_order_refuses_cash_order(harness: _Ha
         await harness.admit(harness.request(0.1, leverage=None))
     harness.venue.create_order.assert_not_awaited()
 
-    await harness.admit(harness.request(0.05, leverage=3))
+    with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+        await harness.admit(harness.request(0.05, leverage=3))
 
 
 async def test_flat_shard_without_open_orders_accepts_cash_and_leveraged(

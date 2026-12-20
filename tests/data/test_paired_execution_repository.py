@@ -30,10 +30,12 @@ from snapper.core.types import PairedFillProjection
 from snapper.core.types import PairedGroupTerminalizeOutcome
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
@@ -854,16 +856,27 @@ async def _insert_created_command(
     public_id: str,
     correlation_id: str,
     supersedes_command_id: str | None = None,
-    creation: tuple[datetime, str] = (_T0, "BTC-USD"),
+    creation: tuple[datetime, str, str] = (_T0, "BTC-USD", _WALLET_ID),
 ) -> None:
-    """Insert a 'created' submit command with an explicit public_id.
+    """Insert a guarded 'created' submit command with an explicit public_id.
 
     Inserts the ORM row directly (rather than via ``insert_trade_command``)
     so the outbox-gate tests can pin the command's ``public_id`` and bind a
-    paired-execution leg to it. ``creation`` sets its timestamp and instrument.
+    paired-execution leg to it. ``creation`` sets its timestamp, instrument and wallet.
     """
-    now, instrument = creation
+    now, instrument, wallet_id = creation
     async with repo.session() as session:
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=wallet_id,
+                exchange="kraken",
+                client_order_id=public_id,
+                instrument=instrument,
+                side="buy",
+                quantity=1.0,
+                opened_at=now,
+            )
+        )
         session.add(
             TradeCommand(
                 public_id=public_id,
@@ -883,7 +896,7 @@ async def _insert_created_command(
                 created_at=now,
                 correlation_id=correlation_id,
                 supersedes_command_id=supersedes_command_id,
-                wallet_public_id="",
+                wallet_public_id=wallet_id,
                 session_id=_SESSION_ID,
                 sequence_id=1,
                 timestamp=now,
@@ -1124,22 +1137,25 @@ async def test_outbox_releases_current_armed_pair_ahead_of_poll_clock(
 async def _seed_pair_across_sweep(
     repo: SQLAlchemyRepository, *, shift_seconds: int = 0, early_at: datetime = _T0
 ) -> tuple[str, str, str, str, str]:
-    """Seed a held pair straddling a standalone command, followed by a tail."""
+    """Interleave the held pair with other wallets on the same legacy FIFO shards."""
     group_id = _pid(100)
     early, late, standalone, tail = (_pid(slot) for slot in range(300, 304))
     shift = timedelta(seconds=shift_seconds)
     await _seed_two_leg_group(repo, group_public_id=group_id, leg0_command=early, leg1_command=late)
     await _insert_created_command(
-        repo, public_id=early, correlation_id=group_id, creation=(early_at, "BTC-USD")
+        repo, public_id=early, correlation_id=group_id, creation=(early_at, "BTC-USD", _WALLET_ID)
     )
     await _insert_created_command(
-        repo, public_id=late, correlation_id=group_id, creation=(_T2 + shift, "ETH-USD")
+        repo, public_id=late, correlation_id=group_id, creation=(_T2 + shift, "ETH-USD", _WALLET_ID)
     )
     await _insert_created_command(
-        repo, public_id=standalone, correlation_id=_pid(400), creation=(_T1 + shift, "BTC-USD")
+        repo,
+        public_id=standalone,
+        correlation_id=_pid(400),
+        creation=(_T1 + shift, "BTC-USD", _pid(500)),
     )
     await _insert_created_command(
-        repo, public_id=tail, correlation_id=_pid(401), creation=(_T3 + shift, "BTC-USD")
+        repo, public_id=tail, correlation_id=_pid(401), creation=(_T3 + shift, "BTC-USD", _pid(501))
     )
     return group_id, early, late, standalone, tail
 
@@ -1210,7 +1226,7 @@ async def test_outbox_shard_failure_only_defers_later_commands(
             _repo,
             public_id=progress,
             correlation_id=_pid(403),
-            creation=(_T1 + timedelta(milliseconds=500), "ETH-USD"),
+            creation=(_T1 + timedelta(milliseconds=500), "ETH-USD", _pid(502)),
         )
     monkeypatch.setattr("snapper.application.trade.outbox._RETRY_BACKOFF_BASE_S", 60.0)
     monkeypatch.setattr("snapper.application.trade.outbox._RETRY_BACKOFF_TTL_CAP_S", 60.0)
@@ -1394,7 +1410,7 @@ async def test_outbox_expires_retried_blocker_before_fresh_shard_command(
     read_evidence = _repo.has_order_submit_evidence
     fail_read = True
 
-    async def _read_evidence(client_order_id: str) -> bool:
+    async def _read_evidence(client_order_id: str | GuardKey) -> bool:
         nonlocal fail_read
         if fail_read:
             fail_read = False

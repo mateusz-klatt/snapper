@@ -24,11 +24,28 @@ from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.order_resolution_dispatch import require_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
 
 _ROW_SEQUENCE = count(1)
+
+
+@pytest.fixture(autouse=True)
+def _queue_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply positive admission evidence for mock queues, preserving SQL checks."""
+
+    async def verify(
+        repository: GuardRepository, key: GuardKey, instrument: str, side: str, quantity: float
+    ) -> None:
+        """Only SQL queues own an admission ledger."""
+        if not isinstance(repository, (MagicMock, AsyncMock)):
+            await require_dispatch_guard(repository, key, instrument, side, quantity)
+
+    monkeypatch.setattr(outbox_module, "require_dispatch_guard", verify)
 
 
 def _make_cmd_row(public_id: str = "cmd-1") -> TradeCommandRow:
@@ -1899,7 +1916,8 @@ class TestOutboxRetryBackoff:
             created_at=datetime.now(UTC) - timedelta(seconds=5),
         )
 
-        async def _evidence(client_order_id: str) -> bool:
+        async def _evidence(identity: GuardKey) -> bool:
+            client_order_id = identity.client_order_id
             return client_order_id == stale_with_evidence["client_order_id"]
 
         repo.has_order_submit_evidence = AsyncMock(side_effect=_evidence)
@@ -2156,7 +2174,8 @@ class TestOutboxRetryBackoff:
             events.append("bulk_dispatch")
             return len(updates)
 
-        async def _evidence(client_order_id: str) -> bool:
+        async def _evidence(identity: GuardKey) -> bool:
+            client_order_id = identity.client_order_id
             events.append(f"evidence:{client_order_id}")
             return False
 
@@ -2311,6 +2330,9 @@ class TestOutboxRetryBackoff:
         )
         queue = [[head]]
         repo = _make_queue_repo(queue)
+        identity = GuardKey(
+            stale["wallet_public_id"] or "", stale["exchange"], stale["client_order_id"]
+        )
         repo.has_order_submit_evidence = AsyncMock(side_effect=[True, evidence_remains])
         publish_fn = AsyncMock(
             side_effect=[RuntimeError("ZMQ down"), RuntimeError("ZMQ down"), None, None]
@@ -2325,13 +2347,13 @@ class TestOutboxRetryBackoff:
         queue[0] = [head, stale, fresh]
         await dispatcher._dispatch_batch()
         publish_fn.assert_awaited_once_with(head)
-        repo.has_order_submit_evidence.assert_awaited_once_with(stale["client_order_id"])
+        repo.has_order_submit_evidence.assert_awaited_once_with(identity)
         expire_fn.assert_not_awaited()
 
         clock.advance(0.20)
         await dispatcher._dispatch_batch()
         assert [attempt.args[0] for attempt in publish_fn.await_args_list] == [head, head]
-        repo.has_order_submit_evidence.assert_awaited_once_with(stale["client_order_id"])
+        repo.has_order_submit_evidence.assert_awaited_once_with(identity)
         expire_fn.assert_not_awaited()
 
         clock.advance(0.01)
@@ -2342,10 +2364,7 @@ class TestOutboxRetryBackoff:
         effects.attach_mock(expire_fn, "expire")
         await dispatcher._dispatch_batch()
 
-        assert [attempt.args[0] for attempt in repo.has_order_submit_evidence.await_args_list] == [
-            stale["client_order_id"],
-            stale["client_order_id"],
-        ]
+        assert repo.has_order_submit_evidence.await_args_list == [call(identity)] * 2
         if evidence_remains:
             assert effects.mock_calls == [call.publish(stale), call.publish(fresh)]
             repo.cas_trade_command_status.assert_not_awaited()
@@ -2493,9 +2512,10 @@ class TestOutboxRetryBackoff:
             call(stale),
             call(head),
         ]
-        assert (
-            repo.has_order_submit_evidence.await_args_list == [call(stale["client_order_id"])] * 3
+        identity = GuardKey(
+            stale["wallet_public_id"] or "", stale["exchange"], stale["client_order_id"]
         )
+        assert repo.has_order_submit_evidence.await_args_list == [call(identity)] * 3
         probe = dispatcher._retry[stale["public_id"]]
         assert probe.kind is outbox_module._RetryKind.EXPIRY_PROBE
         assert probe.failures == 1
@@ -2534,7 +2554,7 @@ def _make_fair_scan_insert(
     instrument: str,
     offset_seconds: int,
 ) -> TradeCommandInsertRow:
-    """Build a CREATED TradeCommandInsertRow on a specific shard for SQLite fair-scan tests.
+    """Give independently admitted wallets the same legacy shard for SQLite fair-scan tests.
 
     Args:
         client_order_id: Client order ID for the command row.
@@ -2554,6 +2574,7 @@ def _make_fair_scan_insert(
     )
     row["shard_key"] = shard_key
     row["instrument"] = instrument
+    row["wallet_public_id"] = f"01975a8b-3c7d-7000-8000-{offset_seconds:012d}"
     return row
 
 
@@ -2571,6 +2592,9 @@ class TestOutboxFairScanCursor:
         When: A normal poll advances, the cancels hydrate and wake the outbox,
         Then: The owned cancel gets a turn, foreign rows cannot hide it, and
             the ordinary cursor still advances. A restarted outbox reads the live head.
+
+        The seeded submits share one live scope, so the order-resolution
+        guards are seeded directly. Admission is covered by its own tests.
         """
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'outbox_late_cancel.db'}")
         await repo.create_all()
@@ -2592,7 +2616,9 @@ class TestOutboxFairScanCursor:
             )
             for i in range(1, 4):
                 await repo.insert_trade_command(
-                    _make_insert_row(f"submit-{i}", "submit", "created", 2 + i)
+                    _make_fair_scan_insert(
+                        f"submit-{i}", "submit", "kraken.BTC-USD.live", "BTC-USD", 2 + i
+                    )
                 )
             ownership = MagicMock()
             ownership.owns.side_effect = lambda key: key != "kraken.FOREIGN.live"

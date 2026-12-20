@@ -270,7 +270,7 @@
     },
     "src/snapper/application/portfolio/models.py": {
       "PortfolioTracker.update_fill": {
-        "PLR0913": 7
+        "PLR0913": 6
       }
     },
     "src/snapper/application/portfolio/pnl_timeline.py": {

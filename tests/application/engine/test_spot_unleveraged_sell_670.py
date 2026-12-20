@@ -770,6 +770,7 @@ async def _seed_conflicting_spot_sell(
                     instrument="ETH-EUR",
                     mode="live",
                     client_order_id="cid-conflict-e2e",
+                    exchange_order_id="exch-trade-conflict-e2e",
                     side="sell",
                     status="filled",
                     fill_price=2000.0,
@@ -867,6 +868,8 @@ async def test_conflicting_spot_financing_holds_live_restart_recovery_and_timeli
         shard = await _seed_conflicting_spot_sell(repo, order_leverage, command_leverage)
 
         live_coord = _make_coordinator(repo)
+        live_coord.order_resolution = live_coord._build_order_resolution()
+        assert live_coord.order_resolution is not None
         engine = _make_engine(leverage=None)
         engine_key = live_coord._build_engine_key("ETH-EUR", "kraken", "live", _WALLET_ID)
         live_coord.engines[engine_key] = engine
@@ -876,10 +879,11 @@ async def test_conflicting_spot_financing_holds_live_restart_recovery_and_timeli
             2000.0,
             trade_id="trade-conflict-e2e",
             client_order_id="cid-conflict-e2e",
-        )
+        ).model_copy(update={"executed_at": _T1})
         await live_coord._handle_execution_fill("orders.events.kraken.ETH-EUR.executed", live_fill)
         assert engine.position_qty == 0.0
         assert not engine.seen_exec_ids
+        assert live_coord._unbooked_fills == {}
         assert live_coord._refuse_failed_recovery_shard(shard) is True
 
         replay_coord = _make_coordinator(repo)
@@ -3315,3 +3319,81 @@ async def test_conflicting_entry_unknown_to_margin_and_homogeneous_legacy_behavi
         assert coord_conflict._refuse_failed_recovery_shard(shard) is True
     finally:
         await repo.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset", "expected_cash"),
+    [
+        (2.0, "EUR", 10_126.0),
+        (0.001, "ETH", 10_128.0),
+    ],
+)
+def test_cash_sell_above_inventory_books_quote_and_base_fees_in_engine(
+    fee: float,
+    fee_asset: str,
+    expected_cash: float,
+) -> None:
+    """Engine cash spot oversell clamps portfolio flat while booking quote and base fees.
+
+    Given: A live Kraken Spot ETH-EUR engine holding 0.04 ETH bought at 1800.0 EUR,
+    When: a proven cash sell of 0.10 ETH at 2000.0 EUR arrives with a quote or base fee,
+    Then: engine and portfolio both clamp flat at 0.0, realized PnL equals 6.0 EUR,
+        quote cash deducts only the quote fee, and subsequent buy sizing stays exact.
+    """
+    engine = _make_engine(leverage=None)
+    policy = _make_policy()
+    buy_fill = _make_fill("buy", 0.04, 1800.0, trade_id="oversell-buy-1")
+    assert engine.apply_fill(buy_fill, spot_financing="spot") is True
+
+    sell_fill = _make_fill("sell", 0.10, 2000.0, trade_id="oversell-sell-1").model_copy(
+        update={"fee": fee, "fee_asset": fee_asset}
+    )
+    assert engine.apply_fill(sell_fill, spot_financing="spot") is True
+
+    pos = engine.portfolio.positions["ETH-EUR"]
+    assert engine.position_qty == 0.0
+    assert engine.entry_price is None
+    assert pos.quantity == 0.0
+    assert pos.average_price == 0.0
+    assert pos.realized_pnl == pytest.approx(6.0)
+    assert pos.fee_accounting_incomplete is False
+    assert pos.unpriced_fees == {}
+    assert engine.portfolio.cash == pytest.approx(expected_cash)
+
+    prepared = engine.prepare_desired_units(0.05, 1900.0, policy)
+    assert prepared is not None
+    assert prepared.side == "buy"
+    assert isinstance(prepared.quantity, _LiveQuantity)
+    assert prepared.quantity.exact == Decimal("0.05")
+
+
+@pytest.mark.parametrize(
+    ("fee", "fee_asset"),
+    [
+        (2.0, "EUR"),
+        (0.001, "ETH"),
+        (5.0, "KFEE"),
+    ],
+)
+def test_ambiguous_spot_financing_with_fee_leaves_engine_clean(
+    fee: float,
+    fee_asset: str,
+) -> None:
+    """Ambiguous financing refuses before engine fee booking, unpriced logging, or dedup.
+
+    Given: A flat live Kraken Spot ETH-EUR engine,
+    When: a sell fill with unknown financing carries a quote, base, or unpriced fee,
+    Then: AmbiguousSpotFinancingError raises without mutating position, cash, realized PnL,
+        unpriced fee tracking, or seen execution IDs.
+    """
+    engine = _make_engine(leverage=None)
+    fill = _make_fill("sell", 0.10, 2000.0, trade_id="ambig-fee-1").model_copy(
+        update={"fee": fee, "fee_asset": fee_asset}
+    )
+    with pytest.raises(AmbiguousSpotFinancingError):
+        engine.apply_fill(fill, spot_financing="unknown")
+
+    assert engine.position_qty == 0.0
+    assert not engine.seen_exec_ids
+    assert engine.portfolio.cash == pytest.approx(10_000.0)
+    assert "ETH-EUR" not in engine.portfolio.positions
