@@ -11,6 +11,7 @@ executor / exchange-client path.
 
 import json
 import math
+import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -314,6 +315,31 @@ class TradeService:
         """
         shard = self._get_or_create_shard(event["shard_key"])
         self._apply_event_to_shard(shard, event)
+
+    def next_synthetic_event_id(self, shard_key: str) -> int:
+        """Return a monotonic synthetic event id strictly above the shard's watermark.
+
+        Args:
+            shard_key: Shard whose synthetic watermark must not be outpaced.
+
+        Returns:
+            A synthetic venue-event id guaranteed to exceed ``last_venue_event_id``.
+        """
+        shard = self._shards.get(shard_key)
+        floor = shard.last_venue_event_id + 1 if shard is not None else 1
+        return max(int(time.monotonic_ns()), floor)
+
+    def last_venue_event_id(self, shard_key: str) -> int:
+        """Return the last venue event id folded into a shard, or zero if unseen.
+
+        Args:
+            shard_key: Shard whose shadow watermark is requested.
+
+        Returns:
+            The shard's ``last_venue_event_id``, or 0 when the shard has no state.
+        """
+        shard = self._shards.get(shard_key)
+        return shard.last_venue_event_id if shard is not None else 0
 
     def has_seen_fill_alias(self, event: VenueEventRow) -> bool:
         """Check the shard's fill aliases without creating or changing its state.
@@ -640,7 +666,7 @@ class TradeService:
         if shard is None:
             shard = ShardState(cash=self._initial_cash, peak_equity=self._initial_cash)
         if event["id"] <= shard.last_venue_event_id:
-            return True
+            return self._is_duplicate_fill(shard, event)
         try:
             self._prepare_fill(shard, event)
         except UnusableFillAmountError:

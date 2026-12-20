@@ -23,6 +23,7 @@ from snapper.application.portfolio.fill_booking import optional_cumulative_fill_
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.application.trade.trade_service import ShardState
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -1218,8 +1219,7 @@ async def test_live_and_shadow_agree_at_float_max_and_abort_before_mutation(
         )
         is True
     )
-    shard.last_venue_event_id = 12
-    assert service.can_apply_venue_event(close_event) is True
+    _assert_stale_event_checks_duplicate(service, shard, close_event)
 
     coord = _coord_with_events(monkeypatch, [])
     live, _ = _make_engine(exchange="kraken")
@@ -1263,3 +1263,13 @@ async def test_live_and_shadow_agree_at_float_max_and_abort_before_mutation(
     )
     await coord._enrich_futures_multipliers([missing_spec_event])
     assert missing_spec_event.get("linear_contract_size") is None
+
+
+def _assert_stale_event_checks_duplicate(
+    service: TradeService, shard: ShardState, close_event: VenueEventRow
+) -> None:
+    """Confirm stale event IDs return True only when already recorded as duplicates."""
+    shard.last_venue_event_id = 12
+    assert service.can_apply_venue_event(close_event) is False
+    shard.seen_exec_ids["E-boundary-close"] = None
+    assert service.can_apply_venue_event(close_event) is True

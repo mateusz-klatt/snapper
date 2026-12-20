@@ -42,6 +42,7 @@ from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionLegRow
+from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import TradeProjectionCheckpointRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
@@ -2304,3 +2305,335 @@ async def test_startup_recovery_isolates_retired_symbol_guard_conflict_using_obs
     assert xrp_engine._shard_key in restarted._trusted_recovery_shards
     xrp_identity = restarted._projection_identities[xrp_engine._shard_key]
     assert restarted._certified_projection_components(xrp_identity) == [xrp_engine._shard_key]
+
+
+def _expired_sibling_command(shard_key: str, client_order_id: str) -> TradeCommandRow:
+    """Build an expired same-shard command for outbox expiry interleaving tests."""
+    return cast(
+        TradeCommandRow,
+        {
+            "id": 901,
+            "public_id": str(uuid7()),
+            "timestamp": NOW,
+            "session_id": SESSION,
+            "sequence_id": 901,
+            "command_type": "submit",
+            "shard_key": shard_key,
+            "wallet_public_id": WALLET,
+            "operator_public_id": None,
+            "user_public_id": None,
+            "plan_public_id": None,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "strategy_id": "manual",
+            "client_order_id": client_order_id,
+            "venue_client_id": client_order_id,
+            "exchange_order_id": None,
+            "side": "buy",
+            "order_type": "limit",
+            "quantity": 1.0,
+            "price": 100.0,
+            "stop_price": None,
+            "leverage": None,
+            "reduce_only": False,
+            "post_only": False,
+            "status": "expired",
+            "created_at": NOW,
+            "correlation_id": client_order_id,
+        },
+    )
+
+
+async def test_live_fill_and_same_shard_outbox_expiry_stay_consistent_across_restart(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """A same-shard outbox expiry during awaited fill intake must not drop the shadow fold.
+
+    Given: a live Kraken shard with an active order, its durable fill observation,
+        and a sibling command on the same shard expiring via the outbox while
+        live fill intake awaits its durable alias lookup,
+    When: the fill completes, the coordinator restarts from persisted state, and
+        the same fill is redelivered,
+    Then: engine, shadow, checkpoint, durable booking, and consumed DB watermark
+        all reflect the fill, restart preserves the exact position cleanly, and
+        redelivery is deduplicated.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    coord = coordinator(monkeypatch, repository)
+    coord.msg_publisher = AsyncMock(tracker=Mock(session_id="s1"))
+    live = engine()
+    coord.engines["live"] = live
+    shard_key = live._shard_key
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
+    await _record_recovery_fill(
+        repository,
+        shard_key,
+        {
+            "instrument": "BTC-USD",
+            "client_order_id": "cid-1",
+            "exchange_order_id": "native-848-1",
+            "exec_id": "E-848-1",
+            "trade_id": "T-848-1",
+            "sequence_id": 1,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    sibling = _expired_sibling_command(shard_key, "cid-expired-sibling")
+    original_lookup = repository.get_fill_venue_events_for_order_identity
+    expired_once = False
+
+    async def interleaved_lookup(*args: object, **kwargs: object) -> list[VenueEventRow]:
+        nonlocal expired_once
+        result = await original_lookup(*args, **kwargs)
+        if not expired_once:
+            expired_once = True
+            await coord._on_command_expired(sibling)
+        return result
+
+    monkeypatch.setattr(repository, "get_fill_venue_events_for_order_identity", interleaved_lookup)
+    live_fill = fill("E-848-1").model_copy(update={"exchange_order_id": "native-848-1"})
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", live_fill)
+
+    assert expired_once
+    assert math.isclose(live.position_qty, 1.0, rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(
+        coord.trade_service.get_position(shard_key).position_qty, 1.0, rel_tol=0.0, abs_tol=1e-12
+    )
+    checkpoint = await repository.get_checkpoint(shard_key, as_of=None)
+    assert checkpoint is not None
+    assert math.isclose(checkpoint["position_qty"], 1.0, rel_tol=0.0, abs_tol=1e-12)
+    durable_events = await repository.get_venue_events_after(shard_key, 0)
+    assert checkpoint["last_venue_event_id"] == durable_events[0]["id"]
+    assert coord.trade_service.last_venue_event_id(shard_key) > durable_events[0]["id"]
+    booked = await guard_of(coord).booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1"))
+    assert booked == {"E-848-1"}
+
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+    assert not restarted._recovery_certification_failed
+    assert shard_key in restarted._trusted_recovery_shards
+    assert math.isclose(
+        restarted.trade_service.get_position(shard_key).position_qty,
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )
+    await restarted._handle_execution_fill("orders.events.kraken.BTC-USD.executed", live_fill)
+    assert math.isclose(
+        restarted.trade_service.get_position(shard_key).position_qty,
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )
+
+
+async def test_live_spot_dust_fill_with_concurrent_outbox_expiry_keeps_shadow_aligned(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """An outbox expiry during spot-dust cycle sync cannot skip the incoming shadow fold.
+
+    Given: a live Kraken Spot shard holding a one-step margin dust remainder
+        and a spot BUY fill superseding that dust while a sibling command
+        expires during position-cycle closure,
+    When: the fill is processed,
+    Then: both dust closure and the new fill fold synchronously before the
+        cycle await, so shadow and checkpoint record the exact 1.0 position.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    coord = coordinator(monkeypatch, repository)
+    coord.msg_publisher = AsyncMock(tracker=Mock(session_id="s1"))
+    live = engine()
+    coord.engines["live"] = live
+    shard_key = live._shard_key
+    live.position_qty = 1e-8
+    live.entry_price = 100.0
+    live.pool_spot_financing = "margin"
+    live.portfolio.update_fill("BTC-USD", "buy", 1e-8, 100.0, 0.0)
+    shard = coord.trade_service._get_or_create_shard(shard_key)
+    shard.position.position_qty = 1e-8
+    shard.position.entry_price = 100.0
+    shard.pool_spot_financing = "margin"
+    await seed_trade_command(
+        repository, {**command_row("cid-1", "accepted"), "shard_key": shard_key}
+    )
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
+    await _record_recovery_fill(
+        repository,
+        shard_key,
+        {
+            "instrument": "BTC-USD",
+            "client_order_id": "cid-1",
+            "exchange_order_id": "native-848-dust",
+            "exec_id": "E-848-dust",
+            "trade_id": "T-848-dust",
+            "sequence_id": 1,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    sibling = _expired_sibling_command(shard_key, "cid-dust-sibling")
+    original_cycle = coord._sync_position_cycle_on_fill
+    expired_during_dust = False
+
+    async def interleaved_cycle(
+        eng: TradingEngineService, old_qty: float, new_qty: float, exec_fill: ExecutionData
+    ) -> None:
+        nonlocal expired_during_dust
+        await original_cycle(eng, old_qty, new_qty, exec_fill)
+        if not expired_during_dust and math.isclose(new_qty, 0.0, rel_tol=0.0, abs_tol=1e-12):
+            expired_during_dust = True
+            await coord._on_command_expired(sibling)
+
+    monkeypatch.setattr(coord, "_sync_position_cycle_on_fill", interleaved_cycle)
+    live_fill = fill("T-848-dust").model_copy(update={"exchange_order_id": "native-848-dust"})
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", live_fill)
+
+    assert expired_during_dust
+    assert math.isclose(live.position_qty, 1.0, rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(
+        coord.trade_service.get_position(shard_key).position_qty, 1.0, rel_tol=0.0, abs_tol=1e-12
+    )
+    checkpoint = await repository.get_checkpoint(shard_key, as_of=None)
+    assert checkpoint is not None
+    assert math.isclose(checkpoint["position_qty"], 1.0, rel_tol=0.0, abs_tol=1e-12)
+
+
+async def test_live_fill_shadow_skip_fails_closed_and_blocks_later_checkpoints(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Silent shadow skip after engine fold withholds booking and blocks future checkpoints.
+
+    Given: a live Kraken shard where TradeService rejects stale unseen ids and
+        a shadow fold silently skips an engine-applied fill,
+    When: the fill is processed and a later checkpoint write is attempted,
+    Then: no booking or checkpoint commits, certification fails closed, unrelated
+        pending bookings stay intact, and later checkpoints on the shard fail closed.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    coord.engines["live"] = live
+    shard_key = live._shard_key
+    shard = coord.trade_service._get_or_create_shard(shard_key)
+    shard.last_venue_event_id = 500
+    stale_unseen = coord._live_fill_event(fill("T-stale"), live)
+    stale_unseen["id"] = 400
+    assert not coord.trade_service.can_apply_venue_event(stale_unseen)
+    shard.seen_exec_ids["T-stale"] = None
+    assert coord.trade_service.can_apply_venue_event(stale_unseen)
+
+    await open_tracked(repository, guard_of(coord), guard_row("cid-1"))
+    await _record_recovery_fill(
+        repository,
+        shard_key,
+        {
+            "instrument": "BTC-USD",
+            "client_order_id": "cid-1",
+            "exchange_order_id": "native-div-1",
+            "exec_id": "E-div-1",
+            "trade_id": "T-div-1",
+            "sequence_id": 1,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    other_pending = booked_row("cid-other", "E-other", shard_key)
+    coord._unbooked_fills[shard_key] = [other_pending]
+    monkeypatch.setattr(coord.trade_service, "apply_venue_event", lambda _event: None)
+    live_fill = fill("T-div-1").model_copy(update={"exchange_order_id": "native-div-1"})
+    await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", live_fill)
+
+    assert coord._recovery_certification_failed
+    assert coord._refuse_failed_recovery_shard(shard_key)
+    assert coord._unbooked_fills[shard_key] == [other_pending]
+    assert await repository.get_checkpoint(shard_key, as_of=None) is None
+    assert await coord._commit_checkpoint(shard_key) is None
+    assert await guard_of(coord).booked_exec_keys(GuardKey(WALLET, "kraken", "cid-1")) == set()
+
+
+async def test_live_fill_shadow_exception_fails_closed_and_clears_diverged_booking(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """An exception during shadow folding quarantines the shard and drops its pending booking.
+
+    Given: a live Kraken shard with a pending unbooked fill and a TradeService
+        fold that raises unexpectedly after engine mutation,
+    When: _sync_fill_to_trade_service runs,
+    Then: the error propagates, the diverged unbooked fill is cleared,
+        certification fails closed, and later checkpoints are refused.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    coord = coordinator(monkeypatch, repository)
+    live = engine()
+    coord.engines["live"] = live
+    shard_key = live._shard_key
+    live_fill = fill("T-div-err").model_copy(update={"exchange_order_id": "native-div-err"})
+    coord._unbooked_fills[shard_key] = [booked_row("cid-1", "E-div-err", shard_key)]
+    event_err = coord._live_fill_event(live_fill, live)
+    event_err["exec_id"] = "E-div-err"
+    monkeypatch.setattr(
+        coord.trade_service,
+        "apply_venue_event",
+        Mock(side_effect=RuntimeError("injected shadow failure")),
+    )
+    with pytest.raises(RuntimeError, match="injected shadow failure"):
+        await coord._sync_fill_to_trade_service(live_fill, live, event_err)
+    assert coord._recovery_certification_failed
+    assert shard_key not in coord._unbooked_fills
+    assert await coord._commit_checkpoint(shard_key) is None
+
+
+async def test_paper_fill_resolves_aliases_before_synchronous_shadow_fold(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Paper fills fold synchronously without awaiting alias resolution mid-fold.
+
+    Given: a paper engine with an incoming execution carrying a trade_id,
+    When: the fill is processed through _handle_execution_fill,
+    Then: engine and TradeService both advance to the exact position and
+        last_venue_event_id reports the folded synthetic watermark.
+    """
+    coord = coordinator(monkeypatch, repository)
+    socket = MagicMock()
+    socket.tracker = SequenceTracker()
+    paper_engine = TradingEngineService(
+        "BTC-USD",
+        socket,
+        cfg=EngineConfigModel(initial_cash=10000.0),
+        exchange="paper",
+        wallet_public_id=WALLET,
+    )
+    coord.engines["paper"] = paper_engine
+    shard_key = paper_engine._shard_key
+    assert coord.trade_service.last_venue_event_id(shard_key) == 0
+    await _record_recovery_fill(
+        repository,
+        shard_key,
+        {
+            "exchange": "paper",
+            "mode": "paper",
+            "instrument": "BTC-USD",
+            "client_order_id": "cid-1",
+            "exchange_order_id": "native-paper-848",
+            "exec_id": "E-paper-848",
+            "trade_id": "T-paper-848",
+            "sequence_id": 1,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    paper_fill = fill("T-paper-848").model_copy(
+        update={"exchange": "paper", "exchange_order_id": "native-paper-848"}
+    )
+    await coord._handle_execution_fill("orders.events.paper.BTC-USD.executed", paper_fill)
+    assert math.isclose(paper_engine.position_qty, 1.0, rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(
+        coord.trade_service.get_position(shard_key).position_qty, 1.0, rel_tol=0.0, abs_tol=1e-12
+    )
+    assert coord.trade_service.last_venue_event_id(shard_key) > 0
