@@ -618,11 +618,18 @@ is the guard working as intended, not a regression.
 ### Ambiguous submits — the UNKNOWN order state
 
 On every venue client, an otherwise-successful submit response whose
-snapshot or venue order id is missing or empty is placement-unproven
+snapshot is missing or whose venue order id is unusable is placement-unproven
 and enters this ambiguity path; it never directly fabricates REJECTED.
+An id is usable when it is text that is not blank. It is never trimmed or
+converted from another type, so a null Kraken `txid` counts as missing.
 The same applies to a submit that fails *after the request may have left
 the process* (request timeout, connection reset, gateway 5xx, or an
 unparseable success body) where the adapter can establish that timing.
+
+Adoption has the same check. When a lookup finds the order but returns an
+unusable id, the executor logs CRITICAL and does not adopt it. The venue did
+answer, so this never counts as proof that the order is absent. The command
+stays unresolved and later sweeps ask again. Check the order on the venue.
 On the Kraken Spot
 ccxt path the same treatment covers a submit whose placement is simply
 *unproven*: a venue error ccxt could not classify — the bare

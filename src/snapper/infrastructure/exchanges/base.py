@@ -63,6 +63,7 @@ from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.contracts import to_fill_status
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.rest.tracker import get_rest_call_tracker
@@ -1440,6 +1441,12 @@ class ExchangeClientBase(ABC):
         """
         if self.repository is None or self._tracker is None:
             return None
+        if not is_usable_venue_order_id(order.id):
+            logger.warning(
+                f"Skipping DB order log for {order.client_order_id}: "
+                f"unusable exchange order id {order.id!r}"
+            )
+            return None
         try:
             order_time = datetime.fromtimestamp(order.timestamp, tz=UTC)
             symbol_pid = await resolve_symbol_public_id(
@@ -1526,11 +1533,14 @@ class ExchangeClientBase(ABC):
         try:
             now = datetime.now(tz=UTC)
             seq = self._tracker.next_sequence("orders")
+            safe_exchange_order_id = (
+                exchange_order_id if is_usable_venue_order_id(exchange_order_id) else None
+            )
             return await self.repository.update_order(
                 order_id=db_order_id,
                 status=status.value,
                 updated_at=now,
-                exchange_order_id=exchange_order_id,
+                exchange_order_id=safe_exchange_order_id,
                 error=error,
                 filled_size=filled_size,
                 average_price=average_price,

@@ -6512,9 +6512,14 @@ class TestFindOrderByClientIdFutures:
                 ]
             }
         )
-        snapshot = await auth_client.find_order_by_client_id("cid-fut-1", "BTC-USD-PERP")
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            side_effect=lambda s: {"PF_XBTUSD": "BTC-USD-PERP"}[s],
+        ):
+            snapshot = await auth_client.find_order_by_client_id("cid-fut-1", "BTC-USD-PERP")
         assert snapshot is not None
         assert snapshot.id == "fut-ord-1"
+        assert snapshot.symbol == "BTC-USD-PERP"
         kwargs = auth_client._trade_client.get_orders_status.call_args.kwargs
         assert kwargs == {"cliOrdIds": ["cid-fut-1"]}
 
@@ -6602,6 +6607,72 @@ class TestFindOrderByClientIdFutures:
         )
         with pytest.raises(RuntimeError, match="refusing a false match"):
             await auth_client.find_order_by_client_id("cid-fut-7")
+
+    @pytest.mark.asyncio
+    async def test_symbol_mismatch_and_blank_id_raise(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Reject cross-symbol snapshots and whitespace-only venue order IDs.
+
+        Given: Kraken Futures status entries whose symbol differs from the
+            requested native instrument or whose order_id is whitespace-only,
+        When: find_order_by_client_id runs with an expected symbol,
+        Then: RuntimeError is raised rather than returning a false match.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "status": "ENTERED_BOOK",
+                        "order": {
+                            "order_id": "fut-ord-eth",
+                            "cliOrdId": "cid-fut-8",
+                            "symbol": "PF_ETHUSD",
+                            "side": "buy",
+                            "orderType": "mkt",
+                            "size": 1.0,
+                            "filled": 0.0,
+                        },
+                    }
+                ]
+            }
+        )
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+                side_effect=lambda s: {"PF_XBTUSD": "BTC-USD-PERP", "PF_ETHUSD": "ETH-USD-PERP"}[s],
+            ),
+            pytest.raises(RuntimeError, match="refusing a false match"),
+        ):
+            await auth_client.find_order_by_client_id("cid-fut-8", "BTC-USD-PERP")
+
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "status": "ENTERED_BOOK",
+                        "order": {
+                            "order_id": " \t\n ",
+                            "cliOrdId": "cid-fut-9",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "orderType": "mkt",
+                            "size": 1.0,
+                            "filled": 0.0,
+                        },
+                    }
+                ]
+            }
+        )
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+                side_effect=lambda s: {"PF_XBTUSD": "BTC-USD-PERP", "PF_ETHUSD": "ETH-USD-PERP"}[s],
+            ),
+            pytest.raises(RuntimeError, match="refusing a false match"),
+        ):
+            await auth_client.find_order_by_client_id("cid-fut-9", "BTC-USD-PERP")
 
 
 class TestGetOrderFillSummary:
