@@ -43,6 +43,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from decimal import InvalidOperation
 from functools import partial
 from time import monotonic
 from typing import Any
@@ -66,6 +67,7 @@ from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
@@ -710,6 +712,20 @@ def _resolve_kraken_user_fee_currency(
 
 _WALLET_ACCOUNT_ID = re.compile(r"AA[A-Z0-9]{2}(?: [A-Z0-9]{4}){3}")
 """Shape of the internal IBAN that Kraken documents as the account of an API key."""
+
+_WALLET_CURRENCY_CODE = re.compile(r"[^.\s]+(?:\.[^.\s]+)?")
+"""Shape of a Kraken currency code with at most one non-empty suffix."""
+
+
+def _is_finite_signed_balance(value: object) -> bool:
+    """Return whether a raw Kraken balance parses to a finite signed Decimal."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        return False
+    try:
+        return Decimal(str(value)).is_finite()
+    except InvalidOperation:
+        return False
+
 
 _WALLET_ORDER_SETS: Final[tuple[tuple[KrakenPrivateLookupOperation, str], ...]] = (
     ("OpenOrders", "open"),
@@ -2871,25 +2887,54 @@ class KrakenExchangeClient(ExchangeClientBase):
                 return self._wallet_order_report(txid, row)
         return None
 
-    async def read_wallet_spot_totals(self) -> dict[str, Decimal]:
-        """Read exact authenticated native balance totals and reject negative inventory.
+    def _wallet_currency_code(self, raw_asset: str) -> str | None:
+        """Decode a Kraken balance key without allowing empty parts or extra suffixes."""
+        if not _WALLET_CURRENCY_CODE.fullmatch(raw_asset):
+            return None
+        code = self._ccxt_client.safe_currency_code(raw_asset)
+        if not isinstance(code, str) or not _WALLET_CURRENCY_CODE.fullmatch(code):
+            return None
+        return code
 
-        The settlement currency is left out. It is not exposure, and margin
-        fees may take its balance below zero.
+    async def read_wallet_spot_totals(self) -> WalletSpotTotals:
+        """Read exact authenticated native balance totals and isolate corrupt rows.
+
+        The settlement currency is left out when finite. It is not exposure, and
+        margin fees may take its balance below zero. Zero rows are omitted after
+        validating key uniqueness and numeric format. Any negative, malformed or
+        duplicate row is recorded in ``unresolved`` so unrelated exits continue
+        while exposure-increasing orders fail closed.
 
         Returns:
-            Total held balances by canonical currency, including reserved units.
+            Positive non-settlement balances by canonical currency and any
+            unresolved currency rows.
         """
         result = await self._read_oneshot_private_result("Balance", {})
-        balances: dict[str, Decimal] = {}
+        seen: set[str] = set()
+        held: dict[str, Decimal] = {}
+        unresolved: dict[str, str] = {}
         for raw_asset, raw_amount in result.items():
-            asset = self._oneshot_currency_code(raw_asset)
-            if not asset or asset in balances:
-                raise ValueError("Ambiguous Kraken balance asset")
-            if asset == SETTLEMENT_CURRENCY:
+            asset = self._wallet_currency_code(raw_asset)
+            if asset is None:
+                unresolved[raw_asset.strip() or "unnamed asset"] = "Invalid Kraken currency code"
                 continue
-            balances[asset] = wallet_decimal(raw_amount)
-        return balances
+            if asset in seen:
+                unresolved[asset] = "Kraken reports it under two names"
+                held.pop(asset, None)
+                continue
+            seen.add(asset)
+            if asset == SETTLEMENT_CURRENCY:
+                if not _is_finite_signed_balance(raw_amount):
+                    unresolved[asset] = "Invalid settlement balance"
+                continue
+            try:
+                amount = wallet_decimal(raw_amount)
+            except ValueError as exc:
+                unresolved[asset] = str(exc)
+                continue
+            if amount:
+                held[asset] = amount
+        return WalletSpotTotals(held, unresolved)
 
     async def read_account_balances(self) -> dict[str, Decimal]:
         """Read every account balance, with EUR and the amounts held by open orders.
@@ -2906,13 +2951,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         result = await self._read_oneshot_private_result("Balance", {})
         balances: dict[str, Decimal] = {}
         for raw_asset, raw_amount in result.items():
-            asset = self._oneshot_currency_code(raw_asset)
-            if not asset or asset in balances:
+            asset = self._wallet_currency_code(raw_asset)
+            if asset is None or asset in balances:
                 raise ValueError("Ambiguous Kraken balance asset")
-            amount = Decimal(str(raw_amount))
-            if not amount.is_finite():
+            if not _is_finite_signed_balance(raw_amount):
                 raise ValueError("Nonfinite Kraken balance")
-            balances[asset] = amount
+            balances[asset] = Decimal(str(raw_amount))
         return balances
 
     def ledger_asset(self, asset: str) -> str:

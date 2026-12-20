@@ -22,6 +22,7 @@ from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_loss_gate import live_loss_refusal
 from snapper.application.trade.live_loss_gate import require_live_loss_admission
+from snapper.application.trade.live_notional import LiveMarkUnavailableError
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
@@ -46,6 +47,7 @@ from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import pending_quantities
+from snapper.core.live_wallet_risk import spot_valuation_asset
 from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_exposure_eur
 from snapper.core.types import ExchangeEnum
@@ -144,7 +146,7 @@ async def insert_wallet_admitted_command(
             row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
-        raise CapsViolationError(exc.refusal_reason) from exc
+        raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
     except OrderResolutionRefusalError as exc:
         raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
 
@@ -528,23 +530,51 @@ async def _position_mark(
 def _cash_mark_id(asset: str, catalog: _Catalog) -> str:
     """Select the instrument that values a spot balance, in EUR when it trades there."""
     marks = {(base, quote): instrument_id for instrument_id, base, quote in catalog.values()}
-    return marks.get((asset, SETTLEMENT_CURRENCY)) or marks[(asset, _CASH_QUOTE)]
+    mark_id = marks.get((asset, SETTLEMENT_CURRENCY)) or marks.get((asset, _CASH_QUOTE))
+    if mark_id is None:
+        raise LiveMarkUnavailableError(f"{asset} has no EUR or USD pair on Kraken")
+    return mark_id
+
+
+def _refusal(reason: str, detail: str) -> LiveSubmitRefusalError:
+    """Build a named wallet refusal and log the affected asset."""
+    logger.warning("Live wallet refuses an order with {}: {}", reason, detail)
+    return LiveSubmitRefusalError(reason, detail)
+
+
+def _unresolved_detail(evidence: WalletEvidence) -> str:
+    """Format unresolved balance rows for operator diagnostics."""
+    return ", ".join(f"{name}: {reason}" for name, reason in evidence.unresolved.items())
+
+
+async def _cash_value(
+    repository: Repository, asset: str, quantity: Decimal, catalog: _Catalog
+) -> Decimal:
+    """Value one spot or Earn balance, refusing by name what has no current value."""
+    underlying = spot_valuation_asset(asset)
+    if underlying == SETTLEMENT_CURRENCY:
+        return Decimal(0)
+    try:
+        if underlying == _CASH_QUOTE:
+            return await marked_usd_cash_eur(repository, quantity)
+        return await marked_kraken_notional(
+            repository, _cash_mark_id(underlying, catalog), quantity
+        )
+    except LiveMarkUnavailableError as exc:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{asset}: {exc}") from exc
 
 
 async def _gross_positions(
     repository: Repository, evidence: WalletEvidence, catalog: _Catalog
 ) -> Decimal:
-    """Mark spot assets and gross margin quantities using current EUR valuation."""
+    """Mark spot assets, Earn balances and gross margin quantities using current EUR valuation."""
+    if evidence.unresolved:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, _unresolved_detail(evidence))
     with localcontext(_VALUATION_CONTEXT):
         gross = Decimal(0)
         for asset, quantity in evidence.inventory.items():
-            if not quantity:
-                continue
-            if asset == _CASH_QUOTE:
-                gross += await marked_usd_cash_eur(repository, quantity)
-                continue
-            mark_id = _cash_mark_id(asset, catalog)
-            gross += await marked_kraken_notional(repository, mark_id, quantity)
+            if quantity:
+                gross += await _cash_value(repository, asset, quantity, catalog)
         for native, position in evidence.margin.items():
             quantity = position.long + position.short
             if quantity:

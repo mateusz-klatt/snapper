@@ -91,6 +91,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
+from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -3355,7 +3356,9 @@ async def test_native_kraken_wallet_evidence(wallet_case: WalletCase) -> None:
     limit_order, market_order = await client.read_wallet_open_orders()
     assert limit_order.filled == Decimal("0.1") and limit_order.terms.price == 100
     assert market_order.terms.price is None and market_order.terms.leverage == 2
-    assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
+    assert await client.read_wallet_spot_totals() == WalletSpotTotals(
+        {"BTC": Decimal("0.123456789012345678")}
+    )
     size = (await client.read_wallet_margin_sizes())[_PAIR]
     assert (size.long, size.short) == (Decimal("0.25"), Decimal("0.3"))
 
