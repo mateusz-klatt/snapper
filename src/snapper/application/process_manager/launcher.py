@@ -457,6 +457,16 @@ class _RunFinalization:
     clear_active_if_matching: bool = True
 
 
+def _request_task_cancellation(task: asyncio.Task[object]) -> None:
+    """Let an existing cancellation finish its asynchronous cleanup.
+
+    Args:
+        task: Exact task to cancel.
+    """
+    if not task.cancelling():
+        task.cancel()
+
+
 @dataclass(slots=True)
 class _TaskChain:
     """Track one launch through task handoffs, independent of the process name."""
@@ -465,10 +475,14 @@ class _TaskChain:
     finished: asyncio.Event
     cancelling: bool = False
 
+    def cancel(self) -> None:
+        """Request cancellation without interrupting an existing cleanup."""
+        self.cancelling = True
+        _request_task_cancellation(self.task)
+
     async def cancel_and_join(self) -> None:
         """Bound the whole chain's shutdown, including results awaiting their callback."""
-        self.cancelling = True
-        self.task.cancel()
+        self.cancel()
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(_REAP_PREDECESSOR_TIMEOUT_S):
                 await self.finished.wait()
@@ -536,6 +550,7 @@ class ProcessLauncherService:
         self.settings = settings
         self.started_processes: dict[str, RegisterableProcess] = {}
         self.process_tasks: dict[str, asyncio.Task[object]] = {}
+        self._task_chains: dict[asyncio.Task[object], _TaskChain] = {}
         self.process_lifecycles: dict[str, ProcessLifecycleEnum] = {}
         self.process_roles: dict[str, ProcessRoleEnum] = {}
         self.instance_configs: dict[str, ProcessConfigModel] = {}
@@ -1225,6 +1240,50 @@ class ProcessLauncherService:
                 ) from exc
             raise
 
+    def _detach_completed_task(self, name: str, task: asyncio.Task[object]) -> None:
+        """Drop a completed handle only if its callback has not already removed it.
+
+        Args:
+            name: Logical process name.
+            task: Final task of the launch being stopped.
+        """
+        if self.process_tasks.get(name) is task:
+            del self.process_tasks[name]
+
+    async def _reap_predecessor_task(self, name: str, task: asyncio.Task[object]) -> None:
+        """Wait for the exact predecessor and refuse to replace a surviving launch.
+
+        Args:
+            name: Process name being replaced.
+            task: Tracked task at entry, possibly awaiting a handoff.
+
+        Raises:
+            RuntimeError: When the task or a continuation survives cancellation.
+        """
+        chain = self._task_chains.get(task)
+        if chain is not None:
+            await chain.cancel_and_join()
+            if chain.finished.is_set():
+                self._detach_completed_task(name, chain.task)
+                return
+        else:
+            del self.process_tasks[name]
+            if task.done():
+                return
+            _request_task_cancellation(task)
+            try:
+                done, _pending = await asyncio.wait({task}, timeout=_REAP_PREDECESSOR_TIMEOUT_S)
+            except BaseException:
+                self.process_tasks[name] = task
+                raise
+            if done:
+                return
+            self.process_tasks[name] = task
+        raise RuntimeError(
+            f"Live predecessor task of '{name}' survived cancellation for "
+            f"{_REAP_PREDECESSOR_TIMEOUT_S}s; refusing to start a successor"
+        )
+
     async def _reap_superseded_instance(self, name: str) -> None:
         """Stop and finalize a live predecessor before a successor starts.
 
@@ -1237,17 +1296,10 @@ class ProcessLauncherService:
         still-running instance, which is exactly how the 2026-07-08
         zombie strategy survived every stop/disable/reconcile.
 
-        The predecessor's tracking slots are popped BEFORE its task is
-        cancelled / its instance stopped — INCLUDING a done-but-still
-        tracked task slot, whose pending done-callback could otherwise
-        classify itself as the slot owner during the reap awaits and
-        CHAIN a fresh live task into a slot the successor is about to
-        overwrite. With the slots detached, the predecessor's completion
-        callback classifies itself as SUPERSEDED and can only finalize
-        its own run — it can never take the current-completion path,
-        chain, reach the watchdog under the released lock, or tombstone
-        the SUCCESSOR's config. A cancellation-timeout refusal restores
-        the popped task slot, so the wedge stays stoppable.
+        A registered task can be done while its returned continuation
+        still runs. Keep the chain attached until the last callback
+        confirms there is no further result to adopt. Other task slots
+        are detached before waiting and restored on abandonment.
 
         A live predecessor receives at most one cancellation request so
         its asynchronous cleanup can finish. It is awaited for
@@ -1278,27 +1330,12 @@ class ProcessLauncherService:
         instance = self.started_processes.get(name)
         if task is None and instance is None:
             return
-        live_task = task is not None and not task.done()
         logger.warning(
             "start_process: live predecessor of '{}' still tracked; reaping before successor",
             name,
         )
         if task is not None:
-            del self.process_tasks[name]
-        if task is not None and live_task:
-            if not task.cancelling():
-                task.cancel()
-            try:
-                done, _pending = await asyncio.wait({task}, timeout=_REAP_PREDECESSOR_TIMEOUT_S)
-            except BaseException:
-                self.process_tasks[name] = task
-                raise
-            if not done:
-                self.process_tasks[name] = task
-                raise RuntimeError(
-                    f"Live predecessor task of '{name}' survived cancellation for "
-                    f"{_REAP_PREDECESSOR_TIMEOUT_S}s; refusing to start a successor"
-                )
+            await self._reap_predecessor_task(name, task)
         if instance is not None:
             self.started_processes.pop(name, None)
             await self._stop_superseded_predecessor_instance(name, instance)
@@ -2822,12 +2859,10 @@ class ProcessLauncherService:
         ]
         tasks_with_priority.sort(key=lambda x: x[2], reverse=True)
         for name, task, _priority in tasks_with_priority:
-            if not task.done():
+            if self._has_pending_work(task):
                 self.expected_terminations.add(name)
                 logger.info(f"Cancelling task '{name}'")
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await self._join_stopped_task(task)
 
     async def _stop_started_instances_for_shutdown(
         self, registry: dict[str, ProcessRegistryEntry]
@@ -2982,12 +3017,14 @@ class ProcessLauncherService:
             One handle shared by all continuations of this exact launch.
         """
         chain = _TaskChain(task, asyncio.Event())
+        self._task_chains[task] = chain
 
         def _callback(completed_task: asyncio.Task[Any]) -> None:
             """Schedule async completion handling from the task callback."""
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
+                self._task_chains.pop(completed_task)
                 logger.warning(
                     "Event loop closed before handling completion for process '{}'", name
                 )
@@ -2995,6 +3032,7 @@ class ProcessLauncherService:
 
             async def _handle_completion() -> None:
                 """Process completion and chain coroutine/task results."""
+                self._task_chains.pop(completed_task)
                 if (
                     not completed_task.cancelled()
                     and completed_task.exception() is None
@@ -3003,9 +3041,10 @@ class ProcessLauncherService:
                     )
                 ):
                     chain.task = self.process_tasks[name]
+                    self._task_chains[chain.task] = chain
                     chain.task.add_done_callback(_callback)
                     if chain.cancelling:
-                        chain.task.cancel()
+                        chain.cancel()
                     return
                 chain.finished.set()
                 await self._handle_task_completion(
@@ -4908,6 +4947,38 @@ class ProcessLauncherService:
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending
 
+    def _has_pending_work(self, task: asyncio.Task[object]) -> bool:
+        """Include a finished wrapper whose continuation is awaiting adoption.
+
+        Args:
+            task: Tracked task for one launch.
+
+        Returns:
+            Whether the stop must join this task or its chain.
+        """
+        return not task.done() or task in self._task_chains
+
+    async def _join_stopped_task(self, task: asyncio.Task[object]) -> asyncio.Task[object]:
+        """Wait without forwarding cancellation of the waiter into resource cleanup.
+
+        Args:
+            task: Task that owned the name at the start of the stop.
+
+        Returns:
+            The final task owned by this launch.
+        """
+        chain = self._task_chains.get(task)
+        if chain is not None:
+            chain.cancel()
+            await chain.finished.wait()
+            task = chain.task
+        else:
+            _request_task_cancellation(task)
+            await asyncio.wait({task})
+        with contextlib.suppress(asyncio.CancelledError):
+            task.result()
+        return task
+
     async def _cancel_process_task(self, name: str) -> None:
         """Cancel and await the asyncio task for a process.
 
@@ -4917,12 +4988,10 @@ class ProcessLauncherService:
         if name not in self.process_tasks:
             return
         task = self.process_tasks[name]
-        if not task.done():
+        if self._has_pending_work(task):
             logger.info(f"Cancelling task '{name}'")
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        del self.process_tasks[name]
+            task = await self._join_stopped_task(task)
+        self._detach_completed_task(name, task)
 
     async def stop_process_by_name(self, name: str) -> ProcessStopResult:
         """Stop a running process by name.
@@ -4975,7 +5044,7 @@ class ProcessLauncherService:
             async with self._restart_lock_for(name):
                 await self._cancel_restart_tasks_locked(name)
                 live_task = self.process_tasks.get(name)
-                has_live_task = live_task is not None and not live_task.done()
+                has_live_task = live_task is not None and self._has_pending_work(live_task)
                 if name not in self.started_processes and not has_live_task:
                     logger.warning(f"Process '{name}' is not running")
                     self._clear_watchdog_state(name)

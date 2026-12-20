@@ -11,6 +11,7 @@ import pytest
 from snapper.application.process_manager import launcher as launcher_module
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
+from snapper.core.types import StopProcessStatusEnum
 
 
 class _Child:
@@ -20,7 +21,18 @@ class _Child:
         self.entered = asyncio.Event()
         self.cancelling = asyncio.Event()
         self.release = asyncio.Event()
+        self.released = asyncio.Event()
         self.resist = False
+
+    async def run_with_cleanup(self) -> None:
+        """Suspend in an asynchronous finally block until the test permits release."""
+        self.entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.cancelling.set()
+            await self.release.wait()
+            self.released.set()
 
     async def run(self) -> None:
         """Wait for release, optionally deferring cancellation until then."""
@@ -334,26 +346,14 @@ async def test_successor_waits_for_interrupted_start_cleanup(
     Then: The reaper refuses the start without interrupting the release a second time.
     """
     launch = _Launch(monkeypatch)
-    child = launch.child
-    released = asyncio.Event()
-
-    async def run() -> None:
-        child.entered.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            child.cancelling.set()
-            await child.release.wait()
-            released.set()
-
-    monkeypatch.setattr(child, "run", run)
+    monkeypatch.setattr(launch.child, "run", launch.child.run_with_cleanup)
     monkeypatch.setattr(launcher_module, "_REAP_PREDECESSOR_TIMEOUT_S", 0.0)
     parent, task = await launch.start()
     try:
         parent.cancel()
         with pytest.raises(asyncio.CancelledError):
             await parent
-        await child.cancelling.wait()
+        await launch.child.cancelling.wait()
         with pytest.raises(RuntimeError, match="refusing to start a successor"):
             await launch.launcher._reap_superseded_instance("worker")
         assert launch.launcher.process_tasks["worker"] is task
@@ -362,5 +362,141 @@ async def test_successor_waits_for_interrupted_start_cleanup(
         launch.create.assert_awaited_once()
     finally:
         await launch.finish(task)
-    assert released.is_set()
+    assert launch.child.released.is_set()
     launch.update.assert_awaited_once()
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["stop", "shutdown"])
+@pytest.mark.parametrize("cancel_waiter", [False, True], ids=["join", "cancel-waiter"])
+async def test_stop_preserves_interrupted_start_cleanup(
+    monkeypatch: pytest.MonkeyPatch, shutdown: bool, cancel_waiter: bool
+) -> None:
+    """A later stop must not interrupt cleanup started by startup cancellation.
+
+    Given: The startup join timed out while the child was releasing a resource.
+    When: An explicit stop or shutdown joins the child, possibly losing its own caller.
+    Then: The resource is released exactly once and the child stays tracked until it exits.
+    """
+    launch = _Launch(monkeypatch)
+    launcher = launch.launcher
+    stopping = asyncio.Event()
+
+    async def stop() -> None:
+        stopping.set()
+        if shutdown:
+            await launcher.stop_all_processes()
+        else:
+            result = await launcher.stop_process_by_name("worker")
+            assert result.status is StopProcessStatusEnum.SUCCESS
+
+    monkeypatch.setattr(launch.child, "run", launch.child.run_with_cleanup)
+    parent, task = await launch.start()
+    with monkeypatch.context() as grace:
+        grace.setattr(launcher_module, "_REAP_PREDECESSOR_TIMEOUT_S", 0.0)
+        parent.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await parent
+    await launch.child.cancelling.wait()
+    waiter = asyncio.create_task(stop())
+    try:
+        await stopping.wait()
+        assert not waiter.done()
+        if cancel_waiter:
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+        assert task.cancelling() == 1
+        assert not task.done()
+        assert launcher.process_tasks["worker"] is task
+        assert launcher.active_runs["worker"] == "run-1"
+        launch.child.release.set()
+        if not cancel_waiter:
+            await waiter
+            assert launch.child.released.is_set()
+    finally:
+        launch.child.release.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await launch.finish(task)
+    assert launch.child.released.is_set()
+    assert "worker" not in launcher.process_tasks
+    launch.update.assert_awaited_once()
+
+
+async def test_successor_cannot_skip_a_pending_task_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The predecessor still owns a returned task before its callback runs.
+
+    Given: A cancelled start returns an already running continuation after its join expired.
+    When: A successor starts before the completed wrapper's callback can adopt the task.
+    Then: The successor is refused while the continuation cleans up under the original run.
+    """
+    launch = _Launch(monkeypatch)
+    launcher = launch.launcher
+    handoff = asyncio.Event()
+    returned = asyncio.Event()
+    continuation: asyncio.Task[None]
+
+    async def start_child() -> asyncio.Task[None]:
+        nonlocal continuation
+        continuation = asyncio.create_task(launch.child.run_with_cleanup())
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await handoff.wait()
+        returned.set()
+        return continuation
+
+    importer = MagicMock(side_effect=[lambda: SimpleNamespace(run=start_child), AssertionError()])
+    monkeypatch.setattr(launcher, "import_class", importer)
+    monkeypatch.setattr(launcher_module, "_REAP_PREDECESSOR_TIMEOUT_S", 0.0)
+    parent, wrapper = await launch.start()
+    try:
+        parent.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await parent
+        handoff.set()
+        await returned.wait()
+        assert wrapper.done()
+        assert launcher.process_tasks["worker"] is wrapper
+        with pytest.raises(RuntimeError, match="refusing to start a successor"):
+            await launcher.start_process(launch.config)
+        await launch.child.cancelling.wait()
+        assert not continuation.done()
+        assert launcher.process_tasks["worker"] is continuation
+        assert launcher.active_runs["worker"] == "run-1"
+        launch.create.assert_awaited_once()
+        launch.update.assert_not_awaited()
+    finally:
+        handoff.set()
+        if not continuation.cancelling():
+            continuation.cancel()
+        await launch.finish(continuation)
+    assert launch.child.released.is_set()
+    launch.update.assert_awaited_once()
+
+
+@pytest.mark.parametrize("delay_completion", [True, False])
+async def test_reap_joins_a_registered_child(
+    monkeypatch: pytest.MonkeyPatch, delay_completion: bool
+) -> None:
+    """A reaped child remains owned until its work has settled.
+
+    Given: The child is running with a completion handler that can lag behind.
+    When: A replacement reaps it while the old handle is still registered.
+    Then: The join detaches only the original task, irrespective of callback ordering.
+    """
+    launch = _Launch(monkeypatch)
+    launcher = launch.launcher
+    if delay_completion:
+        launch.allow_completion.clear()
+    task = asyncio.create_task(launch.child.run())
+    launcher.process_tasks["worker"] = task
+    launcher._register_task_completion("worker", task)
+    try:
+        await launch.child.entered.wait()
+        await launcher._reap_superseded_instance("worker")
+        assert task.cancelled()
+        assert "worker" not in launcher.process_tasks
+    finally:
+        await launch.finish(task)
