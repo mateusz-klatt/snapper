@@ -6488,6 +6488,7 @@ async def test_read_order_fill_legs_parses_both_legs() -> None:
     legs = await client.read_order_fill_legs("O1")
     assert legs is not None
     assert isinstance(legs, VenueOrderFillLegs)
+    assert legs.order_id == "O1"
     assert legs.bought_amount == Decimal("10")
     assert legs.sold_amount == Decimal("50")
     assert legs.commission_amount == Decimal("0.02")
@@ -6495,6 +6496,81 @@ async def test_read_order_fill_legs_parses_both_legs() -> None:
     assert legs.sold_currency == "PLN"
     assert legs.commission_currency == "EUR"
     assert legs.buy_sell == "BUY"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_order_id",
+    [None, "", "   ", "\t\n", 12345, True],
+)
+async def test_read_order_fill_legs_rejects_unusable_order_id(bad_order_id: object) -> None:
+    """Given: A market_fx/orders row whose orderId is null, blank, or non-string.
+
+    When: read_order_fill_legs is called,
+    Then: ValueError is raised instead of coercing the value to text.
+    """
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    row: dict[str, object] = {
+        "orderId": bad_order_id,
+        "boughtAmount": "10",
+        "soldAmount": "50",
+        "commissionAmount": "0.02",
+        "boughtCurrency": "EUR",
+        "soldCurrency": "PLN",
+        "commissionCurrency": "EUR",
+        "buySell": "BUY",
+    }
+    get_resp = StubResponse({"success": True, "result": [row]})
+    client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[get_resp]))
+    with pytest.raises(ValueError, match="unusable orderId"):
+        await client.read_order_fill_legs("O1")
+
+
+@pytest.mark.asyncio
+async def test_read_order_fill_legs_rejects_missing_order_id() -> None:
+    """Given: A market_fx/orders row that omits orderId entirely.
+
+    When: read_order_fill_legs is called,
+    Then: ValueError is raised.
+    """
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    row: dict[str, object] = {
+        "boughtAmount": "10",
+        "soldAmount": "50",
+        "commissionAmount": "0.02",
+        "boughtCurrency": "EUR",
+        "soldCurrency": "PLN",
+        "commissionCurrency": "EUR",
+        "buySell": "BUY",
+    }
+    get_resp = StubResponse({"success": True, "result": [row]})
+    client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[get_resp]))
+    with pytest.raises(ValueError, match="unusable orderId"):
+        await client.read_order_fill_legs("O1")
+
+
+@pytest.mark.asyncio
+async def test_read_order_fill_legs_rejects_mismatched_order_id() -> None:
+    """Given: A market_fx/orders row whose orderId differs from the requested id.
+
+    When: read_order_fill_legs is called,
+    Then: ValueError is raised naming the returned and expected ids.
+    """
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    row: dict[str, object] = {
+        "orderId": "O2",
+        "boughtAmount": "10",
+        "soldAmount": "50",
+        "commissionAmount": "0.02",
+        "boughtCurrency": "EUR",
+        "soldCurrency": "PLN",
+        "commissionCurrency": "EUR",
+        "buySell": "BUY",
+    }
+    get_resp = StubResponse({"success": True, "result": [row]})
+    client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[get_resp]))
+    with pytest.raises(ValueError, match="expected 'O1'"):
+        await client.read_order_fill_legs("O1")
 
 
 @pytest.mark.asyncio
