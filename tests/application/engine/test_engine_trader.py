@@ -39,10 +39,12 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.trade_service import PositionProjection
 from snapper.config.app import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import FundingRateRow
 from snapper.data.repository_types import InstrumentSpecRow
+from snapper.data.repository_types import OrderRow
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
@@ -3426,11 +3428,11 @@ class TestRejectClearsIntent:
         engine.clear_pending_intent.assert_called_once_with("order-123")
 
     async def test_cancel_event_no_matching_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify cancel for non-matching order iterates all engines without clearing.
+        """Verify a foreign cancel cannot acquire a guard by instrument alone.
 
         Given: Engine with different pending order,
         When: Cancel arrives for unrelated order,
-        Then: clear_pending_intent is called but returns False, no state change.
+        Then: The active engine is untouched.
         """
         coord, engine = _make_engine_with_inflight(monkeypatch, client_order_id="active-order")
         engine.clear_pending_intent.return_value = False
@@ -3444,9 +3446,11 @@ class TestRejectClearsIntent:
             instrument="BTC-USD",
             exchange="kraken",
             event="cancelled",
+            cumulative_filled_quantity=0.25,
         )
         await coord._handle_order_event("orders.events.kraken.BTC-USD.cancelled", cancel_event)
-        engine.clear_pending_intent.assert_called_once_with("stale-order")
+        engine.clear_pending_intent.assert_not_called()
+        engine.hold_terminal_fill.assert_not_called()
 
 
 class TestEngineApplyFill:
@@ -3630,7 +3634,6 @@ class TestClearPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-123"
-        engine._in_flight_since = 100.0
         result = engine.clear_pending_intent("order-123")
         assert result is True
         assert engine.order_in_flight is False
@@ -3641,7 +3644,6 @@ class TestClearPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-456"
-        engine._in_flight_since = 100.0
         result = engine.clear_pending_intent("order-123")
         assert result is False
         assert engine.order_in_flight is True
@@ -3670,7 +3672,7 @@ class TestInFlightTimeout:
         )
         engine.order_in_flight = True
         engine.pending_client_order_id = "old-order"
-        engine._in_flight_since = time.monotonic() - 120.0
+        engine.pending_intents["old-order"].since = time.monotonic() - 120.0
         await engine.execute_desired_units(1.0, current_price=100.0)
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id != "old-order"
@@ -3696,7 +3698,6 @@ class TestInFlightTimeout:
         engine.position_qty = position
         engine.order_in_flight = True
         engine.pending_client_order_id = "active-order"
-        engine._in_flight_since = time.monotonic()
         assert await engine.execute_desired_units(target, current_price=100.0) is None
         assert engine.last_sizing_refusal_reason == "order-in-flight"
         socket.send.assert_not_awaited()
@@ -4174,7 +4175,7 @@ class TestRecovery:
 
         Given: DB with execution and active order for BTC-USD,
         When: _recover_engine_state runs,
-        Then: Engine has order_in_flight=True with fresh _in_flight_since.
+        Then: Engine has order_in_flight=True with a fresh timeout.
         """
         _configure_settings(monkeypatch)
         coord = TraderCoordinator()
@@ -4237,8 +4238,7 @@ class TestRecovery:
         engine = coord.engines["BTC-USD@kraken-live"]
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "c1"
-        assert engine._in_flight_since is not None
-        assert engine._in_flight_since >= before
+        assert engine.pending_intents["c1"].since >= before
 
     @pytest.mark.asyncio
     async def test_recover_no_executions_no_orders(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5899,7 +5899,7 @@ class TestUnknownSubmitGuard:
         )
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-123"
-        engine._in_flight_since = time.monotonic() - 120.0
+        engine.pending_intents["order-123"].since = time.monotonic() - 120.0
         return engine
 
     def test_mark_pending_unknown_matches_current_order(self) -> None:
@@ -5911,9 +5911,9 @@ class TestUnknownSubmitGuard:
         """
         engine = self._make_engine_inflight()
         assert engine.mark_pending_unknown("stale-order") is False
-        assert engine._pending_unknown is False
+        assert engine.pending_intents["order-123"].unknown is False
         assert engine.mark_pending_unknown("order-123") is True
-        assert engine._pending_unknown is True
+        assert engine.pending_intents["order-123"].unknown is True
 
     def test_timeout_holds_guard_while_unknown(self) -> None:
         """The in-flight timeout never clears the guard in UNKNOWN state.
@@ -5971,7 +5971,7 @@ class TestUnknownSubmitGuard:
         engine = self._make_engine_inflight()
         engine.mark_pending_unknown("order-123")
         assert engine.clear_pending_intent("order-123") is True
-        assert engine._pending_unknown is False
+        assert not engine.pending_intents
         assert engine.order_in_flight is False
 
     def test_full_fill_clears_unknown_flag(self) -> None:
@@ -5987,7 +5987,7 @@ class TestUnknownSubmitGuard:
         fill = _make_fill(client_order_id="order-123", status="filled")
         assert engine.apply_fill(fill) is True
         assert engine.order_in_flight is False
-        assert engine._pending_unknown is False
+        assert not engine.pending_intents
 
 
 @pytest.mark.asyncio
@@ -6108,15 +6108,12 @@ class TestRearmPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = False
         engine.pending_client_order_id = None
-        engine._in_flight_since = None
-        engine._pending_unknown = True
         before = time.monotonic()
         assert engine.rearm_pending_intent("adopted-1") is True
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "adopted-1"
-        assert engine._in_flight_since is not None
-        assert engine._in_flight_since >= before
-        assert engine._pending_unknown is False
+        assert engine.pending_intents["adopted-1"].since >= before
+        assert engine.pending_intents["adopted-1"].unknown is False
 
     def test_rearm_never_clobbers_newer_intent(self) -> None:
         """An in-flight engine refuses a re-arm for a different order.
@@ -6128,12 +6125,11 @@ class TestRearmPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "order-B"
-        engine._in_flight_since = 100.0
-        engine._pending_unknown = False
+        engine.pending_intents["order-B"].since = 100.0
         assert engine.rearm_pending_intent("order-A") is False
         assert engine.order_in_flight is True
         assert engine.pending_client_order_id == "order-B"
-        assert engine._in_flight_since == pytest.approx(100.0)
+        assert engine.pending_intents["order-B"].since == pytest.approx(100.0)
 
     def test_rearm_exact_match_refreshes_window_only(self) -> None:
         """A live observation of the SAME order refreshes the valve window.
@@ -6147,12 +6143,12 @@ class TestRearmPendingIntent:
         engine = TradingEngineService.__new__(TradingEngineService)
         engine.order_in_flight = True
         engine.pending_client_order_id = "adopted-1"
-        engine._in_flight_since = 100.0
-        engine._pending_unknown = True
+        engine.pending_intents["adopted-1"].since = 100.0
+        engine.pending_intents["adopted-1"].unknown = True
         assert engine.rearm_pending_intent("adopted-1") is True
         assert engine.order_in_flight is True
-        assert engine._in_flight_since != pytest.approx(100.0)
-        assert engine._pending_unknown is True
+        assert engine.pending_intents["adopted-1"].since != pytest.approx(100.0)
+        assert engine.pending_intents["adopted-1"].unknown is True
 
 
 @pytest.mark.asyncio
@@ -6391,7 +6387,6 @@ class TestAdoptedRearmDoubleExposure:
         wire_live_order_backend(engine)
         engine.order_in_flight = True
         engine.pending_client_order_id = "adopted-1"
-        engine._in_flight_since = time.monotonic()
         assert engine.clear_pending_intent("adopted-1") is True
         return engine, socket
 
@@ -6434,7 +6429,7 @@ class TestAdoptedRearmDoubleExposure:
         """
         engine, socket = self._make_real_released_engine()
         assert engine.rearm_pending_intent("adopted-1") is True
-        engine._in_flight_since = time.monotonic() - 120.0
+        engine.pending_intents["adopted-1"].since = time.monotonic() - 120.0
         await engine.execute_desired_units(1.0, current_price=100.0, policy=live_order_policy())
         assert engine._repository is not None
         engine._repository.insert_trade_command.assert_awaited_once()
@@ -6492,13 +6487,12 @@ class TestAdoptedRearmDoubleExposure:
         engine, _socket = self._make_real_released_engine()
         engine.order_in_flight = True
         engine.pending_client_order_id = "adopted-1"
-        engine._in_flight_since = time.monotonic()
         assert engine.mark_pending_unknown("adopted-1") is True
         assert engine.clear_pending_intent("adopted-1") is True
-        assert engine._pending_unknown is False
+        assert not engine.pending_intents
         assert engine.rearm_pending_intent("adopted-1") is True
         assert engine.order_in_flight is True
-        assert engine._pending_unknown is False
+        assert engine.pending_intents["adopted-1"].unknown is False
 
 
 @pytest.mark.asyncio
@@ -6666,3 +6660,804 @@ class TestAdoptedRearmTerminalGuards:
         assert "cid-3" in coord._rearm_retired_cids
         coord._retire_rearmable_cid("")
         assert "" not in coord._rearm_retired_cids
+
+    async def test_retired_weak_routes_are_bounded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Routes kept for late fills share the retired-cid bound.
+
+        Given: a bound of one and two cancelled orders with a known shard,
+        When: both routes are retired,
+        Then: only the newer one is still kept for a late fill.
+        """
+        _configure_settings(monkeypatch)
+        coord = TraderCoordinator()
+        monkeypatch.setattr(trader_module, "_REARM_RETIRED_CIDS_MAX", 1)
+        for cid in ("cid-1", "cid-2"):
+            coord._order_shard_keys[cid] = "kraken.BTC-USD.live"
+            coord._retire_weak_order_route(cid, 0.25)
+        assert list(coord._rearm_retired_cids) == ["cid-2"]
+
+
+def _finish_fill_review(engine: TradingEngineService, client_id: str = "order-123") -> None:
+    """Expire just this order's review while preserving concurrent working orders."""
+    assert engine.order_in_flight
+    intent = engine.pending_intents[client_id]
+    assert intent.review_until is not None
+    intent.review_until = time.monotonic()
+    engine._check_in_flight_timeout()
+    assert client_id not in engine.pending_intents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_booked", [False, True])
+async def test_partial_cancel_after_submission_timeout_blocks_stale_close(
+    monkeypatch: pytest.MonkeyPatch,
+    already_booked: bool,
+) -> None:
+    """Route a resting limit order's late cancel back to its dispatch wallet.
+
+    Given: Order A rests for 61 seconds and a signal expires its submission guard,
+    When: A cancel reports half the sell before or after its fill reaches the trader,
+    Then: Only A's owner waits for a missing fill and sells just the remaining half.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    twin = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id="1" + WALLET[1:]
+    )
+    coord.engines["twin"] = twin
+    socket = MagicMock(tracker=SequenceTracker())
+    engine = TradingEngineService("BTC-USD", socket, exchange="kraken", wallet_public_id=WALLET)
+    coord.engines["owner"] = engine
+    assert engine._shard_key == twin._shard_key
+    submit = wire_live_order_backend(engine).insert_trade_command
+    engine.position_qty = 0.00006
+    assert coord._mark_order_in_flight(engine, "A")
+    engine.pending_intents["A"].since -= 61
+    engine._check_in_flight_timeout()
+    assert not engine.order_in_flight
+    assert coord._find_engine_by_pending_client_order_id("A") is None
+    terminal = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="cancel-A",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="A",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+        cumulative_filled_quantity=0.00003,
+    )
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    coord._sync_fill_to_trade_service = AsyncMock()
+    fill = _make_fill(
+        client_order_id="A", side="sell", size=0.00003, last_size=0.00003, fee=0.0, status="partial"
+    )
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    if already_booked:
+        await coord._handle_execution_fill(fill_topic, fill)
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    await coord._dispatch_order_event(topic, terminal.publish_to(topic))
+    assert not twin.order_in_flight
+    if not already_booked:
+        assert engine.order_in_flight
+        assert coord._find_engine_by_pending_client_order_id("A") is engine
+        await engine.execute_desired_units(0.0, current_price=50000.0, policy=live_order_policy())
+        submit.assert_not_awaited()
+        await coord._handle_execution_fill(fill_topic, fill)
+    await engine.execute_desired_units(0.0, current_price=50000.0, policy=live_order_policy())
+    submit.assert_not_awaited()
+    _finish_fill_review(engine, "A")
+    assert not engine.order_in_flight
+    assert "A" not in coord._order_shard_keys
+    assert "A" not in coord._order_shard_wallets
+    await engine.execute_desired_units(0.0, current_price=50000.0, policy=live_order_policy())
+    submit.assert_awaited_once()
+    assert submit.await_args.args[0]["quantity"] == pytest.approx(0.00003)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timing", "expected", "event_type"),
+    [
+        ("late", 0.00003, "cancelled"),
+        ("first", 0.00003, "cancelled"),
+        ("none", 0.0, "cancelled"),
+        ("missing", 0.00003, "expired"),
+    ],
+)
+async def test_live_terminal_waits_for_booked_fill_before_next_signal(
+    monkeypatch: pytest.MonkeyPatch, timing: str, expected: float, event_type: str
+) -> None:
+    """Verify new signal sizing after a live terminal.
+
+    Given: A matching live order and a terminal with venue cumulative quantity,
+    When: Fills arrive before, after, or never,
+    Then: The next close waits for the booked position or the logged deadline.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    socket = MagicMock()
+    socket.tracker = SequenceTracker()
+    engine = TradingEngineService("BTC-USD", socket, exchange="kraken", wallet_public_id=WALLET)
+    repo = wire_live_order_backend(engine)
+    engine.position_qty = 0.00006
+    coord.engines["live-btc"] = engine
+    assert coord._mark_order_in_flight(engine, "order-123")
+    submit = repo.insert_trade_command
+    fill = _make_fill(side="sell", size=0.00003, last_size=0.00003, fee=0.0, status="partial")
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    coord._sync_fill_to_trade_service = AsyncMock()
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    terminal = OrderEventData(
+        session_id="",
+        sequence_id=0,
+        public_id="cancel-1",
+        timestamp=datetime.now(UTC),
+        event=event_type,
+        client_order_id="order-123",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+        cumulative_filled_quantity=expected,
+    )
+    if timing == "first":
+        await coord._handle_execution_fill(fill_topic, fill)
+    terminal_topic = f"orders.events.kraken.BTC-USD.{event_type}"
+    await coord._dispatch_order_event(terminal_topic, terminal.publish_to(terminal_topic))
+    coord._project_paired_execution_leg_terminal.assert_awaited_once()
+    policy = live_order_policy()
+    if timing in {"late", "missing"}:
+        assert "order-123" in coord._order_shard_keys
+        engine.pending_intents["order-123"].since = (
+            time.monotonic() - engine.IN_FLIGHT_TIMEOUT - 1.0
+        )
+        await engine.execute_desired_units(0.0, current_price=50000.0, policy=policy)
+        submit.assert_not_awaited()
+    if timing == "late":
+        rejection = OrderData(
+            session_id="",
+            sequence_id=1,
+            public_id="stale-reject",
+            timestamp=terminal.timestamp,
+            exchange_order_id=terminal.exchange_order_id,
+            client_order_id=fill.client_order_id,
+            exchange=fill.exchange,
+            instrument=fill.instrument,
+            side=fill.side,
+            status="rejected",
+            order_type="market",
+            size=0.00006,
+            filled_size=0.0,
+            created_at=terminal.timestamp,
+        )
+        await coord._handle_order_status("orders.events.kraken.BTC-USD.rejected", rejection)
+        assert engine.order_in_flight
+        first = fill.model_copy(update={"last_size": 0.00001, "trade_id": "first"})
+        await coord._handle_execution_fill(fill_topic, first)
+        await coord._handle_execution_fill(fill_topic, first)
+        assert engine.order_in_flight
+        await coord._dispatch_order_event(
+            terminal_topic,
+            terminal.model_copy(update={"cumulative_filled_quantity": None}).publish_to(
+                terminal_topic
+            ),
+        )
+        assert engine.order_in_flight
+        assert engine.position_qty == pytest.approx(0.00005)
+        await coord._handle_execution_fill(
+            fill_topic, fill.model_copy(update={"last_size": 0.00002})
+        )
+    if timing in {"late", "first"}:
+        _finish_fill_review(engine)
+    if timing == "missing":
+        engine.pending_intents["order-123"].since = (
+            time.monotonic() - engine.TERMINAL_FILL_TIMEOUT - 1.0
+        )
+    await engine.execute_desired_units(0.0, current_price=50000.0, policy=policy)
+    submit.assert_awaited_once()
+    assert "order-123" not in coord._order_shard_keys
+    assert "order-123" not in coord._order_shard_wallets
+    order = submit.await_args.args[0]
+    assert order["quantity"] == pytest.approx(0.00006 if timing in {"none", "missing"} else 0.00003)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", ["missing-fill", "supplement", "booked", "unquantified", "foreign"]
+)
+async def test_active_order_recovery_restores_terminal_fill_hold(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """Verify recovery starts a fresh window for the highest scoped terminal quantity.
+
+    Given: An active order row, a durable terminal, and a recovered fill alias,
+    When: A new coordinator recovers that order,
+    Then: It waits for the missing delta and reviews the covered quantity.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    now = datetime.now(UTC)
+    fill = _make_fill(side="sell", last_size=0.25, size=0.25, fee=0.0, status="partial")
+    assert engine.apply_fill(fill)
+    booked_row = coord._live_fill_event(fill, engine)
+    unbooked_row = {**booked_row, "trade_id": "unbooked"}
+    terminal_row = {
+        **booked_row,
+        "event_type": "order_terminal",
+        "fill_size": None,
+        "cum_fill_size": {"booked": 0.25, "unquantified": None}.get(state, 0.5),
+        "received_at": now - timedelta(seconds=120),
+    }
+    repo.get_order_lifecycle_events.return_value = [
+        {**terminal_row, "exchange_order_id": "other-order"},
+        {**terminal_row, "shard_key": "other-shard"},
+        {**terminal_row, "wallet_public_id": "other-wallet"},
+        booked_row,
+        booked_row,
+        unbooked_row,
+        {**terminal_row, "cum_fill_size": None},
+        {**terminal_row, "cum_fill_size": 0.25 if state == "missing-fill" else None},
+        {
+            **terminal_row,
+            "event_type": "order_terminal_quantity" if state == "supplement" else "order_terminal",
+        },
+        {**terminal_row, "cum_fill_size": 0.3 if state == "missing-fill" else None},
+    ]
+    order = cast(
+        OrderRow,
+        {
+            "client_order_id": fill.client_order_id,
+            "exchange_order_id": fill.exchange_order_id,
+            "exchange": fill.exchange,
+        },
+    )
+    coord._load_active_orders_for_recovery = AsyncMock(return_value=[order])
+    coord._recover_active_order_row = AsyncMock()
+    if state != "foreign":
+        coord._recover_active_order_row.side_effect = lambda *_: coord._mark_order_in_flight(
+            engine, fill.client_order_id
+        )
+    started = time.monotonic()
+    await coord._recover_active_orders(now)
+    gap = state in {"missing-fill", "supplement"}
+    if state == "booked":
+        _finish_fill_review(engine)
+    assert engine.order_in_flight is gap
+    intent = engine.pending_intents.get(fill.client_order_id)
+    assert (intent.terminal_quantity if intent else None) == (0.5 if gap else None)
+    if gap:
+        assert started <= engine.pending_intents["order-123"].since <= time.monotonic()
+        engine.pending_intents["order-123"].since -= 360
+        engine._check_in_flight_timeout()
+        assert engine.order_in_flight
+        assert engine.apply_fill(fill.model_copy(update={"trade_id": "unbooked"}))
+        _finish_fill_review(engine)
+        assert not engine.order_in_flight
+
+
+@pytest.mark.asyncio
+async def test_recovered_working_order_keeps_its_booked_quantity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review an already booked cancellation without waiting for a duplicate fill.
+
+    Given: A working order whose partial fill was booked before the restart,
+    When: The order is recovered without a terminal and then cancelled,
+    Then: Its reported quantity counts as booked, and a larger one still holds.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    fill = _make_fill(side="sell", last_size=0.25, size=0.25, fee=0.0, status="partial")
+    assert fill.trade_id
+    engine.seen_exec_ids[fill.trade_id] = None
+    repo.get_order_lifecycle_events.return_value = [coord._live_fill_event(fill, engine)]
+    order = cast(
+        OrderRow,
+        {
+            "client_order_id": fill.client_order_id,
+            "exchange_order_id": fill.exchange_order_id,
+            "exchange": fill.exchange,
+        },
+    )
+    coord._load_active_orders_for_recovery = AsyncMock(return_value=[order])
+    coord._recover_active_order_row = AsyncMock(
+        side_effect=lambda *_: coord._mark_order_in_flight(engine, fill.client_order_id)
+    )
+    await coord._recover_active_orders(datetime.now(UTC))
+    assert engine.order_in_flight
+    assert engine.pending_intents[fill.client_order_id].terminal_quantity is None
+    assert engine.hold_terminal_fill(fill.client_order_id, 0.25)
+    _finish_fill_review(engine)
+    assert engine.hold_terminal_fill(fill.client_order_id, 0.5)
+
+
+def test_adopted_order_keeps_its_booked_quantity() -> None:
+    """Verify releasing and adopting an order again keeps its booked fills.
+
+    Given: An order with one fill booked while armed and one while released,
+    When: The order is adopted again and its terminal reports both fills,
+    Then: Review completes without a further fill and old orders are dropped from memory.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    assert engine.rearm_pending_intent("order-123")
+    fill = _make_fill(last_size=0.25, size=0.5, fee=0.0, status="partial")
+    assert engine.apply_fill(fill)
+    assert engine.clear_pending_intent("order-123")
+    assert engine.apply_fill(fill.model_copy(update={"trade_id": "released"}))
+    assert engine.rearm_pending_intent("order-123")
+    assert engine.hold_terminal_fill("order-123", 0.5)
+    _finish_fill_review(engine)
+    assert engine.hold_terminal_fill("order-123", 0.75)
+    engine.booked_by_order.update({f"old-{index}": Decimal(1) for index in range(9_999)})
+    later = fill.model_copy(update={"trade_id": "later", "client_order_id": "order-456"})
+    assert engine.apply_fill(later)
+    assert len(engine.booked_by_order) == 10_000
+    assert "order-123" not in engine.booked_by_order
+
+
+def test_terminal_fill_hold_compares_futures_contracts() -> None:
+    """Verify the terminal comparison uses the original futures contract count.
+
+    Given: A terminal reporting 12 contracts of 0.001 BTC each,
+    When: Two fills add up to 12 contracts,
+    Then: The guard releases after booking and reviewing the second fill.
+    """
+    engine = TradingEngineService("BTC-USD-PERP", MagicMock(), exchange="kraken_futures")
+    assert engine.rearm_pending_intent("order-123")
+    assert not engine.hold_terminal_fill("old-order", None)
+    assert engine.hold_terminal_fill("order-123", 12.0)
+    fill = _make_fill(
+        instrument="BTC-USD-PERP",
+        exchange="kraken_futures",
+        last_size=5.0,
+        size=12.0,
+        status="partial",
+    )
+    acknowledgement = fill.model_copy(update={"trade_id": "ack", "last_size": 0.0})
+    assert engine.apply_fill(acknowledgement, contract_size=Decimal("0.001"))
+    assert engine.order_in_flight
+    assert engine.apply_fill(fill, contract_size=Decimal("0.001"))
+    assert engine.order_in_flight
+    last = fill.model_copy(update={"trade_id": "final", "last_size": 7.0})
+    assert engine.apply_fill(last, contract_size=Decimal("0.001"))
+    _finish_fill_review(engine)
+    assert not engine.order_in_flight
+    assert engine.position_qty == 12.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_first", [False, True])
+@pytest.mark.parametrize("settle_first", ["live", "terminal", "timeout"])
+async def test_recover_terminal_and_working_order_independently(
+    monkeypatch: pytest.MonkeyPatch, terminal_first: bool, settle_first: str
+) -> None:
+    """Keep the live order and the terminal gap guarded in either recovery order.
+
+    Given: Two active rows on one engine, one with an outstanding terminal fill,
+    When: Either order settles first or the ordinary in-flight window elapses,
+    Then: The other guard survives and its own completion permits the next signal.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    now = datetime.now(UTC)
+    late = _make_fill(status="partial", fee=0.0)
+    working = _make_fill(client_order_id="working", trade_id="working-fill", fee=0.0).model_copy(
+        update={"exchange_order_id": "working-exchange-id"}
+    )
+    rows = [
+        cast(
+            OrderRow,
+            {
+                "client_order_id": fill.client_order_id,
+                "exchange_order_id": fill.exchange_order_id,
+                "exchange": fill.exchange,
+            },
+        )
+        for fill in (late, working)
+    ]
+    repo.get_order_lifecycle_events.return_value = [
+        {
+            **coord._live_fill_event(late, engine),
+            "event_type": "order_terminal",
+            "fill_size": None,
+            "received_at": now - timedelta(seconds=120),
+        }
+    ]
+    witnesses = {
+        fill.client_order_id: {**coord._live_fill_event(fill, engine), "exec_id": fill.trade_id}
+        for fill in (late, working)
+    }
+    repo.get_fill_venue_events_for_order_identity.side_effect = lambda **scope: [
+        witnesses[scope["client_order_id"]]
+    ]
+    coord._load_active_orders_for_recovery = AsyncMock(
+        return_value=rows if terminal_first else rows[::-1]
+    )
+    coord._recover_active_order_row = AsyncMock(
+        side_effect=lambda row, *_: coord._mark_order_in_flight(engine, row["client_order_id"])
+    )
+    coord._sync_fill_to_trade_service = AsyncMock()
+    topic = "orders.events.kraken.BTC-USD.executed"
+    await coord._recover_active_orders(now)
+    if settle_first == "timeout":
+        monkeypatch.setattr(time, "monotonic", lambda start=time.monotonic(): start + 61.0)
+        engine._check_in_flight_timeout()
+    else:
+        await coord._handle_execution_fill(topic, working if settle_first == "live" else late)
+    assert engine.order_in_flight
+    await coord._handle_execution_fill(topic, working if settle_first == "terminal" else late)
+    _finish_fill_review(engine, late.client_order_id)
+    assert not engine.order_in_flight
+    assert late.client_order_id not in coord._order_shard_keys
+
+
+def test_recover_idless_fill_counts_only_seen_fallback_once() -> None:
+    """Match the id-less replay key when counting a recovered partial fill.
+
+    Given: One booked id-less fill and another absent from the checkpoint,
+    When: Recovery encounters duplicate observations of the booked fill,
+    Then: The terminal only waits for the genuinely unbooked amount.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    fill = _make_fill(trade_id=None, last_size=0.25, size=0.25, fee=0.0, status="partial")
+    assert engine.apply_fill(fill)
+    engine.booked_by_order.clear()
+    row = TraderCoordinator._live_fill_event(fill, engine)
+    unseen = TraderCoordinator._live_fill_event(
+        fill.model_copy(update={"last_price": 49999.0}), engine
+    )
+    assert TraderCoordinator._recovered_order_booked_quantity(
+        engine, [row, row, unseen]
+    ) == Decimal("0.25")
+
+
+def test_recovered_routes_survive_repeat_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep routes in sync across repeated recovery, replacements and removal.
+
+    Given: A recovered guard waiting for fills,
+    When: Recovery repeats and another working id is registered,
+    Then: The original deadline and both routes survive until individually cleared.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    coord.engines["live-btc"] = engine
+    engine.pending_client_order_id = "stale"
+    engine.pending_client_order_id = "old"
+    assert coord._find_engine_by_pending_client_order_id("stale") is None
+    engine.pending_client_order_id = None
+    assert coord._find_engine_by_pending_client_order_id("old") is None
+    assert coord._mark_order_in_flight(engine, "terminal")
+    assert engine.hold_terminal_fill("terminal", 0.5)
+    since = engine.pending_intents["terminal"].since
+    assert coord._mark_order_in_flight(engine, "working")
+    assert coord._mark_order_in_flight(engine, "terminal")
+    assert engine.pending_intents["terminal"].since == since
+    coord._engines_by_pending_coid.clear()
+    coord._register_engine_pending_lookup(engine)
+    assert coord._find_engine_by_pending_client_order_id("working") is engine
+    assert coord._find_engine_by_pending_client_order_id("terminal") is engine
+    coord.engines = {"live-btc": engine}
+    assert coord._find_engine_by_pending_client_order_id("terminal") is engine
+    assert engine.clear_pending_intent("terminal")
+    assert "terminal" not in coord._engines_by_pending_coid
+    assert coord._find_engine_by_pending_client_order_id("terminal") is None
+    assert engine.pending_client_order_id == "working"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instances", [1, 2])
+@pytest.mark.parametrize("booked", [0.0, 0.25])
+async def test_weak_terminal_route_survives_for_larger_report(
+    monkeypatch: pytest.MonkeyPatch, instances: int, booked: float
+) -> None:
+    """Recover a recently retired route without routing by instrument.
+
+    Given: A weak terminal releases order A and a different order B starts,
+    When: A larger terminal arrives through the partitioned broker,
+    Then: A waits for the remaining delta without displacing B or the other wallet.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    owner = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET)
+    coord.engines["owner"] = owner
+    coord._ownership = ShardOwnership(
+        instance_id=ShardOwnership._hash(owner._shard_key) % instances, instance_count=instances
+    )
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    coord._sync_fill_to_trade_service = AsyncMock()
+    assert coord._mark_order_in_flight(owner, "A")
+    owner.booked_by_order["A"] = Decimal(str(booked))
+    event = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="cancel-A",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="A",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+        cumulative_filled_quantity=booked or None,
+    )
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    if booked:
+        _finish_fill_review(owner, "A")
+    assert not owner.order_in_flight
+    assert coord._mark_order_in_flight(owner, "B")
+    stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
+    await coord._dispatch_order_event(topic, stronger.publish_to(topic))
+    assert owner.pending_intents["A"].terminal_quantity == 0.5
+    assert coord._order_shard_wallets["A"] == WALLET
+    fill = _make_fill(client_order_id="A", last_size=0.5 - booked, status="partial")
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    _finish_fill_review(owner, "A")
+    assert set(owner.pending_intents) == {"B"}
+    assert "A" not in coord._order_shard_keys
+    weak_b = event.model_copy(update={"client_order_id": "B", "cumulative_filled_quantity": None})
+    await coord._dispatch_order_event(topic, weak_b.publish_to(topic))
+    with patch.object(trader_module, "time", wraps=time) as clock:
+        clock.monotonic.return_value = time.monotonic() + 421.0
+        late = stronger.model_copy(update={"client_order_id": "B"})
+        await coord._dispatch_order_event(topic, late.publish_to(topic))
+        assert not owner.order_in_flight
+        assert "B" not in coord._order_shard_keys
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["terminal", "fill", "order"])
+async def test_recovery_missing_venue_id_keeps_owned_evidence(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Allow an absent venue ID while preserving shard and wallet scope.
+
+    Given: A replayed fill and a confirmed cancel with one missing venue ID,
+    When: Recovery joins them by client ID, wallet and shard,
+    Then: It counts the booked fill once and reviews the covered quantity.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["owner"] = engine
+    fill = _make_fill(status="partial", size=0.25, last_size=0.25)
+    assert engine.apply_fill(fill)
+    engine.booked_by_order.clear()
+    row = coord._live_fill_event(fill, engine)
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    coord.repository = repo
+    repo.get_order_lifecycle_events.return_value = [
+        {**row, "exchange_order_id": None if missing == "fill" else "exec-456"},
+        {
+            **row,
+            "event_type": "order_terminal",
+            "exchange_order_id": "" if missing == "terminal" else "exec-456",
+            "cum_fill_size": 0.25 if missing == "fill" else 0.5,
+        },
+    ]
+    order = {
+        "client_order_id": fill.client_order_id,
+        "exchange_order_id": None if missing == "order" else "exec-456",
+        "exchange": "kraken",
+    }
+    coord._load_active_orders_for_recovery = AsyncMock(return_value=[order])
+    coord._recover_active_order_row = AsyncMock(
+        side_effect=lambda *_: coord._mark_order_in_flight(engine, fill.client_order_id)
+    )
+    await coord._recover_active_orders(datetime.now(UTC))
+    assert engine.booked_by_order[fill.client_order_id] == Decimal("0.25")
+    if missing == "fill":
+        _finish_fill_review(engine)
+        assert not engine.order_in_flight
+        assert coord._find_engine_for_fill(fill) is engine
+        assert coord._recent_terminal_route(fill.client_order_id) is not None
+    else:
+        assert engine.pending_intents[fill.client_order_id].terminal_quantity == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_late_terminal_route_keeps_owner_after_release(
+    monkeypatch: pytest.MonkeyPatch, timeout: bool
+) -> None:
+    """Restore the owner after a booked or timed-out terminal gap.
+
+    Given: A partitioned order with an unbooked quarter-unit confirmation,
+    When: The hold ends and both a duplicate and a stronger terminal arrive,
+    Then: Only remaining time permits rearming and the fill reaches its original wallet.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    coord._ownership = ShardOwnership(
+        instance_id=ShardOwnership._hash(engine._shard_key) % 2, instance_count=2
+    )
+    coord._sync_fill_to_trade_service = AsyncMock()
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    assert coord._mark_order_in_flight(engine, "order-123")
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    event = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="partial",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="order-123",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+        cumulative_filled_quantity=0.25,
+    )
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    assert engine.order_in_flight
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    fill = _make_fill(status="partial", last_size=0.25, size=0.25)
+    if timeout:
+        engine.pending_intents["order-123"].since -= 421
+        engine._check_in_flight_timeout()
+    else:
+        await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+        _finish_fill_review(engine)
+    assert not engine.order_in_flight
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    assert not engine.order_in_flight
+    if timeout:
+        await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    assert engine.booked_by_order["order-123"] == Decimal("0.25")
+    stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
+    await coord._dispatch_order_event(topic, stronger.publish_to(topic))
+    assert engine.order_in_flight is not timeout
+    if not timeout:
+        assert coord._order_shard_wallets["order-123"] == WALLET
+    last = fill.model_copy(update={"trade_id": "last", "size": 0.5})
+    await coord._dispatch_order_event(fill_topic, last.publish_to(fill_topic))
+    if not timeout:
+        _finish_fill_review(engine)
+    assert not engine.order_in_flight
+    assert engine.booked_by_order["order-123"] == Decimal("0.50")
+
+
+@pytest.mark.parametrize("prebooked", [False, True])
+def test_review_blocks_sizing_until_first_deadline(
+    monkeypatch: pytest.MonkeyPatch, prebooked: bool
+) -> None:
+    """Keep the original guard while a partial terminal is still under review.
+
+    Given: A quarter unit books before or after a positive cancellation,
+    When: A higher report arrives near the end of the review interval,
+    Then: There is no admission gap and the first 420-second deadline still releases.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    fill = _make_fill(last_size=0.25, size=0.25, status="partial")
+    if prebooked:
+        assert engine.apply_fill(fill)
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    if not prebooked:
+        now = 200.0
+        assert engine.apply_fill(fill)
+    now += 59
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    assert engine.hold_terminal_fill("order-123", 0.5)
+    now = 519.0
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight
+    now = 520.0
+    engine._check_in_flight_timeout()
+    assert not engine.order_in_flight
+    assert not engine.hold_terminal_fill("order-123", 0.75)
+
+
+@pytest.mark.parametrize("booked_at", [200.0, 510.0])
+def test_review_release_preserves_budget_for_late_report(
+    monkeypatch: pytest.MonkeyPatch, booked_at: float
+) -> None:
+    """Preserve elapsed time across review release and subsequent reactivation.
+
+    Given: A quarter-unit gap closes before the deadline,
+    When: A duplicate then a larger cumulative arrive after booking,
+    Then: Review lasts at most sixty seconds and reactivation uses only the remaining budget.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    now = booked_at
+    assert engine.apply_fill(_make_fill(last_size=0.25, size=0.25, status="partial"))
+    now = min(booked_at + 60, 520.0) - 1
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    engine._check_in_flight_timeout()
+    assert engine.order_in_flight
+    engine._released_terminal_starts.update((str(index), 0.0) for index in range(10_000))
+    now += 1
+    engine._check_in_flight_timeout()
+    assert len(engine._released_terminal_starts) == 10_000
+    assert "0" not in engine._released_terminal_starts
+    assert not engine.order_in_flight
+    assert engine.hold_terminal_fill("order-123", 0.5) is (now < 520.0)
+    now = 520.0
+    engine._check_in_flight_timeout()
+    assert not engine.order_in_flight
+
+
+@pytest.mark.parametrize("elapsed", [420.0, 600.0])
+def test_stronger_terminal_before_timeout_sweep(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float
+) -> None:
+    """Enforce the first terminal deadline even without intervening signals.
+
+    Given: A resting order whose submission guard predates the first terminal,
+    When: A higher report arrives at or beyond the deadline before the timeout sweep,
+    Then: The expired terminal releases immediately and cannot start another budget.
+    """
+    engine = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    engine.track_pending_intent("order-123")
+    now += 600.0
+    assert engine.hold_terminal_fill("order-123", 0.25)
+    now += elapsed
+    assert not engine.hold_terminal_fill("order-123", 0.5)
+    assert not engine.order_in_flight
+    assert not engine.hold_terminal_fill("order-123", 0.75)
+
+
+@pytest.mark.parametrize("reported", [0.25, 0.5])
+def test_trader_restart_after_release_rearms_one_bounded_window(
+    monkeypatch: pytest.MonkeyPatch, reported: float
+) -> None:
+    """Re-arm a released terminal only for what a restart cannot prove booked.
+
+    Given: A quarter unit that booked and was released before a trader restart,
+    When: The restarted engine restores the booked quantity and the durable terminal,
+    Then: A covered report gets one review and a larger one waits at most one full window.
+    """
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    before = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    assert before.hold_terminal_fill("order-123", 0.25)
+    assert before.apply_fill(_make_fill(last_size=0.25, size=0.25, status="partial"))
+    now = 160.0
+    before._check_in_flight_timeout()
+    assert not before.order_in_flight
+    restarted = TradingEngineService("BTC-USD", MagicMock(), exchange="kraken")
+    restarted.booked_by_order["order-123"] = before.booked_by_order["order-123"]
+    now = 1000.0
+    assert restarted.hold_terminal_fill("order-123", reported)
+    gap = reported > 0.25
+    assert restarted.pending_intents["order-123"].review_until == (None if gap else 1060.0)
+    now = 1419.0
+    restarted._check_in_flight_timeout()
+    assert restarted.order_in_flight is gap
+    now = 1420.0
+    restarted._check_in_flight_timeout()
+    assert not restarted.order_in_flight
+    assert not restarted.hold_terminal_fill("order-123", 0.75)

@@ -86,6 +86,7 @@ from snapper.infrastructure.exchanges.contracts import PrivateExecutionObservati
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
@@ -2005,10 +2006,17 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 quantity_role="total",
                 expected_amount=expected_amount,
             )
-        if status_str == "notFound":
+        if (
+            status_str == "notFound"
+            or _map_kraken_status(status_str) == ExchangeOrderStatusEnum.CANCELED
+        ):
             try:
                 return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
-            except Exception:
+            except Exception as exc:
+                if status_str != "notFound":
+                    raise AmbiguousOrderCancelError(
+                        f"Cancellation for {order_id} lacks fill evidence and read-back failed"
+                    ) from exc
                 logger.warning("cancel_order: notFound and get_order failed for {}", order_id)
         return ExchangeOrderSnapshot(
             id=order_id,

@@ -71,7 +71,9 @@ REJECTION_CONTRADICTED: Final = "rejection_contradicted"
 
 LOCAL_REFUSALS: Final = frozenset({"order_breaker_open", "order_interlock_blocked"})
 _REJECTION_TYPES: Final = LOCAL_REFUSALS | {"order_rejected"}
-_CONTRADICTING_TYPES: Final = frozenset({"order_accepted", "order_terminal", "fill_observed"})
+_CONTRADICTING_TYPES: Final = frozenset(
+    {"order_accepted", "order_terminal", "order_terminal_quantity", "fill_observed"}
+)
 _NEVER_DISPATCHED_STATUSES: Final = frozenset({"expired", "cancelled"})
 _CREATE_COMMAND_TYPES: Final = frozenset({"create", "submit"})
 TERMINAL_WITHOUT_CUMULATIVE: Final = "terminal_without_cumulative"
@@ -242,7 +244,7 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
         return None
     if evidence.terminal_cums:
         return None
-    if evidence.filled_terminal or "order_terminal" in types:
+    if evidence.filled_terminal or "order_terminal" in types or "order_terminal_quantity" in types:
         return TERMINAL_WITHOUT_CUMULATIVE
     return "not_terminal"
 
@@ -485,8 +487,29 @@ def conflicting_disposition(
     )
 
 
+def _exceeds_order_bound(bound: float, observed: float) -> bool:
+    """Return whether the guard's order size is invalid or observed fills exceed it.
+
+    Args:
+        bound: Admitted order quantity on the original guard.
+        observed: Highest cumulative or summed fill quantity observed.
+
+    Returns:
+        True when the bound is non-positive/non-finite or observed fills overfill it.
+    """
+    return (
+        not isfinite(bound)
+        or bound <= 0.0
+        or (observed > bound and not quantities_match(observed, bound))
+    )
+
+
 async def _conflicting_lineage(
-    session: AsyncSession, key: GuardKey, command: TradeCommand | None, rows: list[VenueEvent]
+    session: AsyncSession,
+    key: GuardKey,
+    command: TradeCommand | None,
+    rows: list[VenueEvent],
+    observed_total: float,
 ) -> bool:
     """Compare every witness with the original admission, even after a reopen.
 
@@ -507,6 +530,8 @@ async def _conflicting_lineage(
     admission = guards[0]
     terms = (admission.instrument, admission.side, admission.quantity)
     if (guards[-1].instrument, guards[-1].side, guards[-1].quantity) != terms:
+        return True
+    if _exceeds_order_bound(admission.quantity, observed_total):
         return True
     if command and (
         (command.instrument, command.side, command.quantity) != terms
@@ -533,7 +558,11 @@ async def _conflicting_lineage(
 
 
 async def _conflicting_history(
-    session: AsyncSession, key: GuardKey, rows: list[VenueEvent], types: frozenset[str]
+    session: AsyncSession,
+    key: GuardKey,
+    rows: list[VenueEvent],
+    types: frozenset[str],
+    observed_total: float,
 ) -> bool:
     """Apply the dispatch identity and refusal rules to release as well."""
     commands = await current_creates(session, key)
@@ -542,7 +571,7 @@ async def _conflicting_history(
     command = commands[0] if commands else None
     if command and any(conflicts_with_command(row, command) for row in rows):
         return True
-    if await _conflicting_lineage(session, key, command, rows):
+    if await _conflicting_lineage(session, key, command, rows, observed_total):
         return True
     return conflicting_disposition(
         rows,
@@ -655,21 +684,24 @@ async def read_venue_evidence(
     executions = _distinct_executions(fills)
     summed = sum(execution.delta for execution in executions or ())
     filled_rows = [row for row in fills if str(row.status or "").lower() == "filled"]
-    terminal_rows = [row for row in rows if row.event_type == "order_terminal"] + filled_rows
+    terminal_rows = [
+        row for row in rows if row.event_type in ("order_terminal", "order_terminal_quantity")
+    ] + filled_rows
     terminal_cums = tuple(
         float(row.cum_fill_size) for row in terminal_rows if row.cum_fill_size is not None
     )
+    observed_total = max(highest, summed)
     never_dispatched = not rows and await _never_reached_venue(session, key, refused_before_send)
     return VenueEvidence(
         types,
-        max(highest, summed),
+        observed_total,
         bool(filled_rows),
         never_dispatched,
         terminal_cums,
         executions is None
         or (
             (bool(rows) or never_dispatched)
-            and await _conflicting_history(session, key, rows, types)
+            and await _conflicting_history(session, key, rows, types, observed_total)
         ),
         executions or (),
     )
@@ -998,7 +1030,13 @@ async def reopen_released_guard(
     if check_replay:
         evidence = await read_venue_evidence(session, current)
         booked, valid = await _booked_summary(session, key, evidence.executions)
-        if not evidence.conflicting and valid and quantities_match(booked, evidence.venue_cum):
+        if (
+            not evidence.conflicting
+            and assess_evidence(evidence) is None
+            and valid
+            and quantities_match(booked, evidence.venue_cum)
+            and evidence.matches_finals(booked)
+        ):
             return None, False
     reopened, _ = await _open_generation(session, guard, now)
     if key.exchange == ExchangeEnum.KRAKEN:

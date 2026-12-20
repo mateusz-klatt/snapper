@@ -976,7 +976,10 @@ expiry, and sweeps open guards every 15 seconds. The wallet fence precedes
 the per-order locks. Terminal fills and cancels require a venue cumulative
 quantity that agrees with durable bookings. Every terminal total must be
 finite and nonnegative. Conflicting totals, including zero and a positive
-quantity, keep the guard open. An uncontradicted rejection can
+quantity, keep the guard open. This is on purpose: no later report can show
+which total was right, so the guard stays open until an owner reset. A first
+report without a quantity is no contradiction, and a later one may supply it.
+An uncontradicted rejection can
 also end the order. A Kraken send claim requires the wallet's definitive
 rejection record as well. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a

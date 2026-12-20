@@ -26,3 +26,20 @@ def is_positive_finite(value: float | None) -> TypeIs[float]:
         Whether ``value`` is a positive finite float.
     """
     return value is not None and math.isfinite(value) and value > 0.0
+
+
+def covers_fill_quantity(booked: float, reported: float) -> bool:
+    """Compare gross quantities in the same venue units, allowing float roundoff.
+
+    Cap four ULPs at half the tenth decimal, the same absolute ceiling
+    used for position rounding, to preserve real lot differences.
+
+    Args:
+        booked: Sum of booked fill deltas.
+        reported: Venue's cumulative fill quantity.
+
+    Returns:
+        Whether the booked quantity covers the reported quantity.
+    """
+    tolerance = min(4 * math.ulp(reported), 5e-11)
+    return booked >= reported or (booked > 0 and reported - booked <= tolerance)

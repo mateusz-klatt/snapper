@@ -3,6 +3,8 @@
 Processes order requests and reports fills for Walutomat FX exchange.
 """
 
+from typing import ClassVar
+
 from snapper.application.process_manager.registry import register_process
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
@@ -25,8 +27,12 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
     """Order executor for Walutomat exchange.
 
-    Processes order requests and submits them to the Walutomat API.
+    Processes order requests and submits them to the Walutomat API. The
+    client polls REST, so its cancellation frames are not private stream
+    confirmations.
     """
+
+    PRIVATE_TERMINAL_STREAM: ClassVar[bool] = False
 
     def _create_exchange_client(self) -> WalutomatExchangeClient:
         """Create the Walutomat exchange client.

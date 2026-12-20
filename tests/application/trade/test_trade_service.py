@@ -1403,6 +1403,24 @@ def test_apply_order_terminal_cancel() -> None:
     assert cmd.status == "cancelled"
 
 
+def test_terminal_quantity_does_not_settle_a_newer_command() -> None:
+    """Advance the replay watermark without booking or cancelling another order.
+
+    Given: A new command is in flight on the same shard,
+    When: The previous order's terminal quantity increases,
+    Then: The new command and position are unchanged.
+    """
+    service = TradeService()
+    shard = service._get_or_create_shard("kraken.BTC-USD.live")
+    shard.command.in_flight = True
+    event = _make_venue_event(event_id=2, event_type="order_terminal_quantity", fill_size=None)
+    event["cum_fill_size"] = 0.5
+    service.apply_venue_event(event)
+    assert shard.last_venue_event_id == 2
+    assert shard.command.in_flight
+    assert service.get_position(event["shard_key"]).position_qty == 0.0
+
+
 def test_apply_unknown_event_type() -> None:
     """Unknown venue event type is logged but does not crash.
 
