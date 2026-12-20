@@ -207,7 +207,9 @@ async def test_nonzero_dust_requires_fresh_mark_for_buys_without_blocking_covere
         ({"   ": "1"}, UNNAMED_WALLET_ASSET),
         ({"EUR.": "1"}, "EUR"),
         ({".F": "1"}, UNNAMED_WALLET_ASSET),
-        ({"EUR.HOLD.X": "1"}, "EUR.HOLD"),
+        ({"EUR.HOLD.X": "1"}, UNNAMED_WALLET_ASSET),
+        ({"XETH XXBT": "-1"}, UNNAMED_WALLET_ASSET),
+        ({"XX BT": "-1"}, UNNAMED_WALLET_ASSET),
     ],
 )
 async def test_corrupt_or_duplicate_balance_rows_isolate_to_unresolved(
@@ -256,6 +258,8 @@ async def test_non_string_settlement_and_ccxt_none_currency_fail_closed(
         {"BTC ": "0", "XXBT": "0.3", "ZEUR": "500"},
         {"XXBT ": "0.3", "ZEUR": "500"},
         {"XXBT": "0.3", "": "0", "ZEUR": "500"},
+        {"XXBT": "0.3", "XETH XXBT": "-1", "ZEUR": "500"},
+        {"XXBT": "0.3", "XX BT": "-1", "ZEUR": "500"},
     ],
 )
 async def test_malformed_alias_collision_refuses_presend_in_both_orders_and_matches_roundtrip(
@@ -303,6 +307,8 @@ async def test_unrelated_malformed_alias_still_permits_covered_btc_exit(
         {"ZEUR": "480", "XXBT ": "bad"},
         {"ZEUR": "480", "XXBT.": "0.6"},
         {"ZEUR": "480", "": "0.6"},
+        {"ZEUR": "480", "XETH XXBT": "-1"},
+        {"ZEUR": "480", "XX BT": "-1"},
     ],
 )
 async def test_malformed_or_unidentifiable_balance_keeps_filled_reservation_open(

@@ -2898,13 +2898,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         return code
 
     def _unresolved_currency_key(self, raw_asset: str) -> str:
-        """Map a malformed Kraken balance key to its canonical block-only identity."""
+        """Map an unambiguous outer-whitespace or single-trailing-dot key, else unnamed."""
         stripped = raw_asset.strip()
-        if not stripped or stripped.startswith("."):
-            return UNNAMED_WALLET_ASSET
-        first_token = stripped.split()[0]
-        parts = [part for part in first_token.split(".") if part]
-        candidate = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else parts[0]
+        candidate = stripped[:-1] if stripped.endswith(".") else stripped
         return self._wallet_currency_code(candidate) or UNNAMED_WALLET_ASSET
 
     def _record_unresolved_spot_asset(
