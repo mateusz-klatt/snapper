@@ -500,3 +500,56 @@ async def test_reap_joins_a_registered_child(
         assert "worker" not in launcher.process_tasks
     finally:
         await launch.finish(task)
+
+
+@pytest.mark.parametrize("finish_early", [False, True])
+async def test_shutdown_follows_handoff_while_stopping_a_higher_priority_task(
+    monkeypatch: pytest.MonkeyPatch, finish_early: bool
+) -> None:
+    """Shutdown resolves the current child when its priority is reached.
+
+    Given: A high-priority task blocks shutdown while a second wrapper returns a child.
+    When: The child continues or finishes before shutdown reaches its name.
+    Then: Shutdown joins any surviving continuation before clearing the registry.
+    """
+    launch = _Launch(monkeypatch)
+    launcher = launch.launcher
+    high = _Child()
+    handoff = asyncio.Event()
+    monkeypatch.setattr(
+        launcher_module,
+        "get_registered_processes",
+        MagicMock(return_value={"high": SimpleNamespace(priority=100)}),
+    )
+
+    async def wrapper() -> Awaitable[None]:
+        await handoff.wait()
+        return launch.child.run()
+
+    lower = asyncio.create_task(wrapper())
+    launcher.process_tasks["worker"] = lower
+    launcher._register_task_completion("worker", lower)
+    first = asyncio.create_task(high.run_with_cleanup())
+    launcher.process_tasks["high"] = first
+    await high.entered.wait()
+    shutdown = asyncio.create_task(launcher.stop_all_processes())
+    await high.cancelling.wait()
+    handoff.set()
+    await launch.child.entered.wait()
+    continuation = launcher.process_tasks["worker"]
+    try:
+        assert continuation is not lower
+        if finish_early:
+            launch.child.release.set()
+            await launch.completed.wait()
+            assert "worker" not in launcher.process_tasks
+        high.release.set()
+        await shutdown
+        assert high.released.is_set()
+        assert continuation.done()
+        assert continuation.cancelled() is not finish_early
+        assert not launcher.process_tasks
+    finally:
+        high.release.set()
+        await launch.finish(continuation)
+        await asyncio.gather(shutdown, return_exceptions=True)

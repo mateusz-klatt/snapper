@@ -2874,24 +2874,22 @@ class ProcessLauncherService:
     ) -> None:
         """Cancel tracked asyncio tasks in reverse priority order.
 
-        Sorts :attr:`process_tasks` by registry priority (descending,
-        defaulting to 50 for unregistered names such as per-wallet
-        instances) and cancels each not-yet-done task, awaiting it with
-        ``asyncio.CancelledError`` suppressed. Each cancelled name is
-        added to :attr:`expected_terminations` so the completion handler
-        treats the cancellation as intentional.
+        Snapshot names in descending priority order. A task may finish
+        or return a continuation while an earlier stop is awaiting cleanup,
+        so look up its current handle when its turn arrives.
 
         Args:
             registry: Registered process entries keyed by name, used to
                 resolve teardown priority.
         """
-        tasks_with_priority = [
-            (name, task, registry[name].priority if name in registry else 50)
-            for name, task in self.process_tasks.items()
-        ]
-        tasks_with_priority.sort(key=lambda x: x[2], reverse=True)
-        for name, task, _priority in tasks_with_priority:
-            if self._has_pending_work(task):
+        names = sorted(
+            self.process_tasks,
+            key=lambda name: registry[name].priority if name in registry else 50,
+            reverse=True,
+        )
+        for name in names:
+            task = self.process_tasks.get(name)
+            if task is not None and self._has_pending_work(task):
                 self.expected_terminations.add(name)
                 logger.info(f"Cancelling task '{name}'")
                 await self._join_stopped_task(task)
