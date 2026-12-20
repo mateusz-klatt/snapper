@@ -198,6 +198,7 @@ class SettingsService:
         self.zmq_broker_xsub = zmq_broker_xsub
         self._cache: dict[str, JsonValue] = {}
         self._refresh_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._loaded = False
         self._zmq_context: zmq.asyncio.Context | None = None
         self._tracker: SequenceTracker = SequenceTracker()
@@ -216,24 +217,29 @@ class SettingsService:
         reach it via ``get_settings_service``), so gating it here covers the
         whole startup.
         """
-        await get_repository(self.db_url).wait_until_ready()
-        await self._load_all_settings()
-        await self._setup_zmq_publisher()
+        async with self._lifecycle_lock:
+            if self._loaded:
+                return
+            await get_repository(self.db_url).wait_until_ready()
+            await self._load_all_settings()
+            self._setup_zmq_publisher()
+            self._loaded = True
 
     async def shutdown(self) -> None:
-        """Shutdown the service and cleanup resources."""
-        if self._msg_publisher:
-            with contextlib.suppress(Exception):
-                self._msg_publisher.setsockopt(zmq.LINGER, 0)
-            with contextlib.suppress(Exception):
-                self._msg_publisher.close()
-            self._msg_publisher = None
-        if self._zmq_context:
-            with contextlib.suppress(Exception):
-                self._zmq_context.term()
-            self._zmq_context = None
-        logger.info("SettingsService shutdown complete")
-        await asyncio.sleep(0)
+        """Close the shared publisher and make future access initialize it again."""
+        async with self._lifecycle_lock:
+            self._loaded = False
+            if self._msg_publisher:
+                with contextlib.suppress(Exception):
+                    self._msg_publisher.setsockopt(zmq.LINGER, 0)
+                with contextlib.suppress(Exception):
+                    self._msg_publisher.close()
+                self._msg_publisher = None
+            if self._zmq_context:
+                with contextlib.suppress(Exception):
+                    self._zmq_context.term()
+                self._zmq_context = None
+            logger.info("SettingsService shutdown complete")
 
     async def _load_all_settings(self) -> None:
         """Load all settings from database into cache.
@@ -248,7 +254,6 @@ class SettingsService:
             for setting in settings:
                 raw_value = decrypt_if_encrypted(setting.value, setting.is_encrypted)
                 self._cache[setting.key] = self._parse_value(raw_value)
-            self._loaded = True
             logger.info(f"Loaded {len(settings)} settings from database")
 
     def _parse_value(self, value: str) -> JsonValue:
@@ -295,20 +300,25 @@ class SettingsService:
         else:
             return str(value)
 
-    async def _setup_zmq_publisher(self) -> None:
+    def _setup_zmq_publisher(self) -> None:
         """Set up ZMQ publisher for broadcasting changes.
 
         Per the broker proxy contract (`Publishers ──[connect]──> XSUB
         ── proxy ── XPUB ──[connect]──> Subscribers`), the PUB socket
         connects to the broker's XSUB endpoint.
         """
-        self._zmq_context = zmq.asyncio.Context()
-        raw_pub_socket = self._zmq_context.socket(zmq.PUB)
-        apply_hwm(raw_pub_socket, sndhwm=HWM_MARKET_DATA)
-        raw_pub_socket.connect(self.zmq_broker_xsub)
-        self._msg_publisher = MessagePublisher(ValidatedPublisher(raw_pub_socket), self._tracker)
+        context = zmq.asyncio.Context()
+        try:
+            raw_pub_socket = context.socket(zmq.PUB)
+            apply_hwm(raw_pub_socket, sndhwm=HWM_MARKET_DATA)
+            raw_pub_socket.connect(self.zmq_broker_xsub)
+            publisher = MessagePublisher(ValidatedPublisher(raw_pub_socket), self._tracker)
+        except Exception:
+            context.destroy(linger=0)
+            raise
+        self._zmq_context = context
+        self._msg_publisher = publisher
         logger.info(f"Settings service connected to ZMQ broker: {self.zmq_broker_xsub}")
-        await asyncio.sleep(0)
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         """Get a setting value from cache.
