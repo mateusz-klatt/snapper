@@ -624,6 +624,11 @@ class DummyZMQContext:
         """Terminate the context."""
         self.terminated = True
 
+    def destroy(self, linger: int | None = None) -> None:
+        """Destroy the context and any open sockets."""
+        self.terminated = True
+        self.destroy_linger = linger
+
 
 class FakeStrategy(BaseStrategy):
     """Fake strategy that records candle reception and emits signals."""
@@ -2119,8 +2124,9 @@ class TestLifecycle:
         mock_publisher = MagicMock()
         mock_publisher.close = MagicMock()
         strategy.publisher = mock_publisher
-        strategy.zmq_context = MagicMock()
-        strategy.zmq_context.term = MagicMock()
+        mock_context = MagicMock()
+        strategy.zmq_context = mock_context
+        strategy.msg_publisher = MagicMock()
 
         async def never() -> None:
             await asyncio.sleep(10)
@@ -2131,11 +2137,181 @@ class TestLifecycle:
         mock_subscriber.close.assert_called_once()
         mock_publisher.setsockopt.assert_called_once()
         mock_publisher.close.assert_called_once()
+        mock_context.destroy.assert_called_once_with(linger=0)
         assert strategy.subscriber is None
         assert strategy.publisher is None
+        assert strategy.msg_publisher is None
         assert strategy.zmq_context is None
         assert strategy._heartbeat_task.cancelled()
         assert strategy._listen_task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_start_failure_destroys_real_zmq_context_and_unwrapped_socket(
+        self, strategy_config: StrategyConfig
+    ) -> None:
+        """A failed start destroys its real ZMQ context even with an unwrapped socket.
+
+        Given: A strategy whose start opens a real ZMQ context, starts its
+            listen task, and then fails during publisher setup with an
+            unwrapped socket still open on that context.
+        When: start() raises the setup failure.
+        Then: The original error propagates, running is reset to False, the
+            listen task is cancelled, and the real ZMQ context and socket are closed.
+        """
+        strategy = SimpleTestStrategy(strategy_config)
+        created_contexts: list[zmq.asyncio.Context] = []
+        unwrapped_sockets: list[zmq.asyncio.Socket] = []
+        real_context_cls = zmq.asyncio.Context
+
+        def _capture_context() -> zmq.asyncio.Context:
+            ctx = real_context_cls()
+            created_contexts.append(ctx)
+            return ctx
+
+        async def _fail_setup_publisher() -> None:
+            assert strategy.zmq_context is not None
+            unwrapped_sockets.append(strategy.zmq_context.socket(zmq.PUB))
+            raise RuntimeError("broker unreachable")
+
+        with (
+            patch("zmq.asyncio.Context", side_effect=_capture_context),
+            patch.object(strategy, "_warmup_candle_buffer", new_callable=AsyncMock),
+            patch.object(strategy, "_setup_publisher", side_effect=_fail_setup_publisher),
+            pytest.raises(RuntimeError, match="broker unreachable"),
+        ):
+            await strategy.start()
+
+        assert len(created_contexts) == 1
+        assert created_contexts[0].closed is True
+        assert len(unwrapped_sockets) == 1
+        assert unwrapped_sockets[0].closed is True
+        assert strategy.is_running is False
+        assert strategy.zmq_context is None
+        assert strategy.subscriber is None
+        assert strategy.publisher is None
+        assert strategy.msg_publisher is None
+        assert strategy._listen_task is not None and strategy._listen_task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_start_cancellation_destroys_real_zmq_context(
+        self, strategy_config: StrategyConfig
+    ) -> None:
+        """Cancelling start() releases the ZMQ context before propagating.
+
+        Given: A strategy suspended in warmup after creating its ZMQ context.
+        When: The start task is cancelled.
+        Then: CancelledError propagates, running is False, and the context is closed.
+        """
+        strategy = SimpleTestStrategy(strategy_config)
+        created_contexts: list[zmq.asyncio.Context] = []
+        real_context_cls = zmq.asyncio.Context
+        entered_warmup = asyncio.Event()
+
+        def _capture_context() -> zmq.asyncio.Context:
+            ctx = real_context_cls()
+            created_contexts.append(ctx)
+            return ctx
+
+        async def _blocking_warmup() -> None:
+            entered_warmup.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch("zmq.asyncio.Context", side_effect=_capture_context),
+            patch.object(strategy, "_warmup_candle_buffer", side_effect=_blocking_warmup),
+        ):
+            task = asyncio.create_task(strategy.start())
+            await entered_warmup.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert len(created_contexts) == 1
+        assert created_contexts[0].closed is True
+        assert strategy.is_running is False
+        assert strategy.zmq_context is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancelled", [False, True], ids=["startup-error", "cancelled"])
+    async def test_start_preserves_original_failure_when_stop_fails(
+        self, strategy_config: StrategyConfig, cancelled: bool
+    ) -> None:
+        """Keep the initiating failure when normal teardown also reports an error.
+
+        Given: A start task in warmup with a real ZMQ context and unwrapped socket.
+        When: Warmup raises or its task is cancelled, and stop fails during unsubscribe.
+        Then: The initiating failure propagates, the cleanup failure is logged, and the
+            original ZMQ context and socket are closed.
+        """
+        strategy = SimpleTestStrategy(strategy_config)
+        startup_error = RuntimeError("warmup failed")
+        cleanup_error = RuntimeError("unsubscribe failed")
+        entered_warmup = asyncio.Event()
+        release_warmup = asyncio.Event()
+        contexts: list[zmq.asyncio.Context] = []
+        unwrapped_sockets: list[zmq.asyncio.Socket] = []
+
+        async def warmup() -> None:
+            """Open an unwrapped socket and wait for the test to fail or cancel warmup."""
+            context = strategy.zmq_context
+            assert context is not None
+            contexts.append(context)
+            unwrapped_sockets.append(context.socket(zmq.PUB))
+            entered_warmup.set()
+            await release_warmup.wait()
+            raise startup_error
+
+        with (
+            patch.object(strategy, "_warmup_candle_buffer", side_effect=warmup),
+            patch.object(strategy, "_unsubscribe_inputs", side_effect=cleanup_error) as unsubscribe,
+            patch("snapper.strategies.base.logger.warning") as warn,
+        ):
+            task = asyncio.create_task(strategy.start())
+            try:
+                await asyncio.wait_for(entered_warmup.wait(), timeout=2.0)
+                if cancelled:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert task.cancelled()
+                else:
+                    release_warmup.set()
+                    with pytest.raises(RuntimeError) as caught:
+                        await task
+                    assert caught.value is startup_error
+                unsubscribe.assert_awaited_once()
+                warn.assert_called_once()
+                assert "unsubscribe failed" in str(warn.call_args)
+                [context] = contexts
+                [raw_socket] = unwrapped_sockets
+                assert context.closed and raw_socket.closed
+                assert not strategy.is_running and strategy.zmq_context is None
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                for context in contexts:
+                    if not context.closed:
+                        context.destroy(linger=0)
+
+    @pytest.mark.asyncio
+    async def test_stop_destroys_context_with_untracked_socket(
+        self, strategy_config: StrategyConfig
+    ) -> None:
+        """stop() closes untracked sockets via destroy(linger=0) without hanging.
+
+        Given: A strategy holding a real ZMQ context with an open untracked socket.
+        When: stop() runs.
+        Then: stop() returns promptly and the context and socket are closed.
+        """
+        strategy = SimpleTestStrategy(strategy_config)
+        real_context = zmq.asyncio.Context()
+        raw_socket = real_context.socket(zmq.PUB)
+        strategy.zmq_context = real_context
+        await asyncio.wait_for(strategy.stop(), timeout=2.0)
+        assert real_context.closed is True
+        assert raw_socket.closed is True
+        assert strategy.zmq_context is None
 
     def test_del_cleans_up_resources(self, strategy_config: StrategyConfig) -> None:
         """Verify __del__ releases sockets, tasks, and context."""

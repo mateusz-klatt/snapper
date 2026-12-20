@@ -11,6 +11,7 @@ from unittest.mock import patch
 from uuid import uuid7
 
 import pytest
+import zmq.asyncio
 
 from snapper.application.process_manager import command_listener as mod
 from snapper.application.process_manager.command_listener import ProcessCommandListener
@@ -444,7 +445,39 @@ class TestLifecycle:
             await listener.stop()
             assert listener._task is None
             fake_subscriber.close.assert_called_once()
-            fake_context.term.assert_called_once()
+            fake_context.destroy.assert_called_once_with(linger=0)
+
+    @pytest.mark.asyncio
+    async def test_start_failure_destroys_real_zmq_context_and_unwrapped_socket(self) -> None:
+        """A failed start destroys its real ZMQ context even before socket wrapping.
+
+        Given: A command listener given an invalid ZMQ endpoint so raw_socket.connect
+            raises after the real context and socket are allocated,
+        When: start is called,
+        Then: The ZMQ error propagates, the context is closed via destroy(linger=0),
+            and no listener references remain populated.
+        """
+        listener = ProcessCommandListener(_launcher(slug="coord-fail"))
+        created_contexts: list[zmq.asyncio.Context] = []
+        real_context_cls = zmq.asyncio.Context
+
+        def _capture_context() -> zmq.asyncio.Context:
+            ctx = real_context_cls()
+            created_contexts.append(ctx)
+            return ctx
+
+        with (
+            patch.object(mod.zmq.asyncio, "Context", side_effect=_capture_context),
+            pytest.raises(mod.zmq.ZMQError),
+        ):
+            await listener.start("not-a-valid-zmq-endpoint")
+
+        assert len(created_contexts) == 1
+        assert created_contexts[0].closed is True
+        assert listener._context is None
+        assert listener._subscriber is None
+        assert listener._task is None
+        assert listener._running is False
 
     @pytest.mark.asyncio
     async def test_start_is_idempotent_while_running(self) -> None:

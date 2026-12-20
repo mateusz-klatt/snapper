@@ -3659,7 +3659,54 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     }
                 )
             return True
-        return await self._is_live_trading_interlocked(order, exchange_name)
+        return await self._interlock_before_first_submit(order, exchange_name)
+
+    async def _interlock_before_first_submit(
+        self, order: OrderRequestData, exchange_name: str
+    ) -> bool:
+        """Check live mode on a first submit, tracking possible reductions first.
+
+        Tracking a possible reduction before the fresh mode read yields lets a
+        transient mode-read failure schedule the same bounded retry as later
+        checks while keeping duplicate dispatch and concurrent adoption safe.
+
+        Args:
+            order: Order request that passed earlier pre-submit checks.
+            exchange_name: Actual executor venue.
+
+        Returns:
+            True when the submit is blocked, deferred, or superseded.
+        """
+        pending: PendingOrderState | None = None
+        if exchange_name != ExchangeEnum.PAPER and may_only_reduce(
+            self._live_halt_order(order, exchange_name)
+        ):
+            client_id = order.client_order_id
+            if client_id in self.pending_orders or client_id in self._unhealed_accept_events:
+                return True
+            pending = PendingOrderState(request=order)
+            self.pending_orders[client_id] = pending
+        try:
+            interlocked = await self._is_live_trading_interlocked(order, exchange_name, pending)
+        except BaseException:
+            self._clear_unscheduled_reduction(pending)
+            raise
+        if interlocked:
+            self._clear_unscheduled_reduction(pending)
+        return interlocked
+
+    def _clear_unscheduled_reduction(self, pending: PendingOrderState | None) -> None:
+        """Drop a first-submit reduction entry that was neither deferred nor adopted.
+
+        Args:
+            pending: Pending state created before the first live-mode read, if any.
+        """
+        if (
+            pending is not None
+            and pending.live_halt_deferrals == 0
+            and self._owns_deferred_reduction(pending)
+        ):
+            self._forget_pending_order(pending.request.client_order_id)
 
     async def _require_final_live_notional(
         self, order: OrderRequestData, exchange_name: str
@@ -3983,7 +4030,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         if await self._refuse_before_live_submit(order):
             return
-        self.pending_orders[order.client_order_id] = PendingOrderState(request=order)
+        self.pending_orders.setdefault(order.client_order_id, PendingOrderState(request=order))
         await self._submit_checked_order(order)
 
     async def _submit_checked_order(self, order: OrderRequestData) -> None:

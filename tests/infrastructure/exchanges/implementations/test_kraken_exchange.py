@@ -9827,6 +9827,26 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_closed_orders.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_matching_client_id_without_native_description_raises(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """A matching client ID cannot borrow pair identity outside the native description.
+
+        Given: A matching open order with a top-level pair and no native description,
+        When: Recovery looks for that client ID on the requested instrument,
+        Then: The incomplete order raises instead of allowing adoption or claiming absence.
+        """
+        payload = self._native_order("cid-no-description")
+        payload.pop("descr")
+        payload["pair"] = "XXBTZEUR"
+        user_mock = MagicMock()
+        user_mock.get_open_orders.return_value = {"open": {"TXID-NO-DESCRIPTION": payload}}
+        mapper_patch, user_patch = self._patched(kraken_client, user_mock)
+        with mapper_patch, user_patch, pytest.raises(RuntimeError, match="expected instrument"):
+            await kraken_client.find_order_by_client_id("cid-no-description", "BTC-EUR")
+        user_mock.get_closed_orders.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_absent_in_both_returns_none(self, kraken_client: KrakenExchangeClient) -> None:
         """None is returned only after BOTH native queries succeed empty.
 

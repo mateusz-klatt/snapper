@@ -3,7 +3,7 @@
 import asyncio
 import os
 import re
-import resource
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -61,17 +61,22 @@ _MINUTE = timedelta(minutes=1)
 
 
 @pytest.fixture(autouse=True)
-def _contain_address_space_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the probe's ``RLIMIT_AS`` from leaking into the pytest worker process.
+def resource(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Simulate POSIX resources without changing the address-space limit of a test worker.
 
-    ``main()`` applies ``resource.setrlimit(RLIMIT_AS, ...)`` to the current
-    process on Linux; without this fixture the cap would persist for the rest
-    of an xdist worker's lifetime and crash unrelated tests with MemoryError.
-    Tests that verify ``_apply_address_space_limit`` override ``setrlimit`` inside
-    the test itself, while RSS checks measure growth over startup baseline and
-    require no ``getrusage`` stub.
+    The real Linux limit is exercised in a child process. The in-process tests
+    can exercise both Linux and macOS paths on hosts without the resource module.
     """
-    monkeypatch.setattr(probe.resource, "setrlimit", lambda _kind, _bounds: None)
+    limits = SimpleNamespace(
+        RLIMIT_AS=9,
+        RLIM_INFINITY=-1,
+        RUSAGE_SELF=0,
+        getrlimit=lambda _kind: (-1, -1),
+        setrlimit=lambda _kind, _bounds: None,
+        getrusage=lambda _who: SimpleNamespace(ru_maxrss=0),
+    )
+    monkeypatch.setattr(probe, "import_module", lambda _name: limits)
+    return limits
 
 
 class _RecordingCursor:
@@ -2994,7 +2999,27 @@ def test_opt_in_real_postgres_probe_e2e(
         asyncio.run(_pg_drop_ro_db(async_base, db_name, role_name))
 
 
+def test_windows_without_resource(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Import the probe without POSIX resources and measure the Windows working set.
+
+    Given: Python cannot load resource and the current process reports a 32 MiB RSS.
+    When: The probe loads and applies its memory controls on Windows.
+    Then: RSS growth remains bounded without reading or changing POSIX process limits.
+    """
+    monkeypatch.setitem(sys.modules, "resource", None)
+    namespace = runpy.run_path(probe.__file__)
+    monkeypatch.setattr(probe.sys, "platform", "win32")
+    process = Mock()
+    process.memory_info.return_value = SimpleNamespace(rss=32 * 1024**2)
+    monkeypatch.setattr(probe.psutil, "Process", lambda: process)
+    namespace["_apply_address_space_limit"](256)
+    assert namespace["_current_rss_mb"]() == pytest.approx(32.0)
+    with pytest.raises(namespace["CheckpointResumeProbeError"], match="max_rss_exceeded"):
+        namespace["_check_rss_mb"](16)
+
+
 def test_rss_readers_statm_darwin_fallback_and_baseline_growth(
+    resource: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3007,13 +3032,14 @@ def test_rss_readers_statm_darwin_fallback_and_baseline_growth(
         returns ``0.0``, high baselines with low growth pass, and excessive growth refuses.
 
     Args:
+        resource: Isolated POSIX resource calls for this test.
         tmp_path: Pytest isolated directory hosting a fake ``/proc/self/statm`` file.
         monkeypatch: Pytest fixture overriding platform, proc path, ``sysconf``, and ``getrusage``.
     """
     statm_file = tmp_path / "statm"
     statm_file.write_text("10000 2048 500 10 0 8000 0\n", encoding="utf-8")
     monkeypatch.setattr(probe, "_PROC_STATM_PATH", statm_file)
-    monkeypatch.setattr(probe.os, "sysconf", lambda _name: 4096)
+    monkeypatch.setattr(probe.os, "sysconf", lambda _name: 4096, raising=False)
     monkeypatch.setattr(probe.sys, "platform", "linux")
     assert probe._current_rss_mb() == pytest.approx(8.0)
 
@@ -3022,13 +3048,13 @@ def test_rss_readers_statm_darwin_fallback_and_baseline_growth(
 
     monkeypatch.setattr(probe.sys, "platform", "darwin")
     monkeypatch.setattr(
-        probe.resource,
+        resource,
         "getrusage",
         lambda _who: SimpleNamespace(ru_maxrss=64 * 1024 * 1024),
     )
     assert probe._current_rss_mb() == pytest.approx(64.0)
 
-    monkeypatch.setattr(probe.sys, "platform", "win32")
+    monkeypatch.setattr(probe.sys, "platform", "unsupported")
     assert probe._current_rss_mb() == 0.0
 
     monkeypatch.setattr(probe, "_current_rss_mb", lambda: 3600.0)
@@ -3040,13 +3066,14 @@ def test_rss_readers_statm_darwin_fallback_and_baseline_growth(
         probe._check_rss_mb(200, baseline_rss_mb=3500.0)
 
 
-def test_apply_address_space_limit_real_getrlimit_and_non_linux_skip(
+def test_apply_address_space_limit_and_non_linux_skip(
+    resource: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise relative ``RLIMIT_AS`` calculation and unchanged limits or unavailable ``/proc``.
 
-    Given: Real ``resource.getrlimit(RLIMIT_AS)``, a fake ``/proc/self/status`` file holding
+    Given: Simulated ``resource.getrlimit(RLIMIT_AS)``, a fake ``/proc/self/status`` file holding
         ``VmSize``, a local ``setrlimit`` recorder overriding the autouse stub, erroring
         ``setrlimit``, and non-Linux or unreadable-``/proc`` inputs.
     When: Calling ``_apply_address_space_limit`` across Linux and fallback paths.
@@ -3055,12 +3082,13 @@ def test_apply_address_space_limit_real_getrlimit_and_non_linux_skip(
         ``/proc`` readings and non-Linux platforms.
 
     Args:
+        resource: Isolated POSIX resource calls for this test.
         tmp_path: Pytest isolated directory hosting a fake ``/proc/self/status`` file.
         monkeypatch: Pytest fixture patching platform, status path, and ``setrlimit``.
     """
     recorded: list[tuple[int, tuple[int, int]]] = []
     monkeypatch.setattr(
-        probe.resource,
+        resource,
         "setrlimit",
         lambda kind, bounds: recorded.append((kind, bounds)),
     )
@@ -3078,28 +3106,16 @@ def test_apply_address_space_limit_real_getrlimit_and_non_linux_skip(
     assert recorded == []
 
     monkeypatch.setattr(probe.sys, "platform", "linux")
-    real_soft, real_hard = resource.getrlimit(resource.RLIMIT_AS)
     headroom_bytes = (probe.ADDRESS_SPACE_HEADROOM_FACTOR * 256) * 1024 * 1024
     desired_soft = vmsize_bytes + headroom_bytes
-    probe._apply_address_space_limit(256)
-    if real_soft == resource.RLIM_INFINITY or real_soft > desired_soft:
-        assert recorded[-1] == (resource.RLIMIT_AS, (desired_soft, real_hard))
-    else:
-        assert recorded == []
-
-    recorded.clear()
     unlimited = (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
-    monkeypatch.setattr(probe.resource, "getrlimit", lambda _kind: unlimited)
+    monkeypatch.setattr(resource, "getrlimit", lambda _kind: unlimited)
     probe._apply_address_space_limit(256)
     high_finite_hard = desired_soft + 32 * 1024 * 1024
-    monkeypatch.setattr(
-        probe.resource, "getrlimit", lambda _kind: (high_finite_hard, high_finite_hard)
-    )
+    monkeypatch.setattr(resource, "getrlimit", lambda _kind: (high_finite_hard, high_finite_hard))
     probe._apply_address_space_limit(256)
     low_finite_hard = vmsize_bytes + 64 * 1024 * 1024
-    monkeypatch.setattr(
-        probe.resource, "getrlimit", lambda _kind: (low_finite_hard, low_finite_hard)
-    )
+    monkeypatch.setattr(resource, "getrlimit", lambda _kind: (low_finite_hard, low_finite_hard))
     probe._apply_address_space_limit(256)
     assert recorded == [
         (resource.RLIMIT_AS, (desired_soft, resource.RLIM_INFINITY)),
@@ -3107,7 +3123,7 @@ def test_apply_address_space_limit_real_getrlimit_and_non_linux_skip(
     ]
 
     recorded.clear()
-    monkeypatch.setattr(probe.resource, "getrlimit", lambda _kind: unlimited)
+    monkeypatch.setattr(resource, "getrlimit", lambda _kind: unlimited)
     status_file.write_text("Name:\tpython\nVmRSS:\t4096 kB\n", encoding="utf-8")
     probe._apply_address_space_limit(256)
     monkeypatch.setattr(probe, "_PROC_STATUS_PATH", tmp_path / "missing_status")
@@ -3117,19 +3133,20 @@ def test_apply_address_space_limit_real_getrlimit_and_non_linux_skip(
     monkeypatch.setattr(probe, "_PROC_STATUS_PATH", status_file)
     status_file.write_text(f"VmSize:\t{vmsize_kb} kB\n", encoding="utf-8")
     monkeypatch.setattr(
-        probe.resource,
+        resource,
         "setrlimit",
         lambda _kind, _bounds: (_ for _ in ()).throw(ValueError("not supported")),
     )
     probe._apply_address_space_limit(256)
 
     recorded.clear()
-    monkeypatch.delattr(probe.resource, "RLIMIT_AS", raising=False)
+    monkeypatch.delattr(resource, "RLIMIT_AS", raising=False)
     probe._apply_address_space_limit(256)
     assert recorded == []
 
 
 def test_address_space_limit_preserves_tighter_inherited_soft_limit(
+    resource: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preserve a tighter inherited address-space limit.
@@ -3139,6 +3156,7 @@ def test_address_space_limit_preserves_tighter_inherited_soft_limit(
     Then: The inherited soft and hard limits stay in effect.
 
     Args:
+        resource: Isolated POSIX resource calls for this test.
         monkeypatch: Fixture for simulating Linux, the process size, and resource limit calls.
     """
     inherited = (1024**3, resource.RLIM_INFINITY)
@@ -3149,8 +3167,8 @@ def test_address_space_limit_preserves_tighter_inherited_soft_limit(
 
     monkeypatch.setattr(probe.sys, "platform", "linux")
     monkeypatch.setattr(probe, "_read_linux_vmsize_bytes", lambda: 128 * 1024**2)
-    monkeypatch.setattr(probe.resource, "getrlimit", lambda _kind: inherited)
-    monkeypatch.setattr(probe.resource, "setrlimit", assert_limit_preserved)
+    monkeypatch.setattr(resource, "getrlimit", lambda _kind: inherited)
+    monkeypatch.setattr(resource, "setrlimit", assert_limit_preserved)
     probe._apply_address_space_limit(probe.DEFAULT_MAX_RSS_MB)
 
 
