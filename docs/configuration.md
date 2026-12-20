@@ -986,7 +986,15 @@ The typed `CatchupPolicy.priority_symbols` defaults to `XRP-EUR`, `EUR-USD`,
 `USDT-USD`, `XRP-USD` and `SOL-USD`, restricted to the actual persisted subscription roster.
 These pairs value wallets and convert currencies. Without a running strategy, each
 of the twelve is visited at least once every six regular passes. The list is fixed
-in code and does not follow the wallet's holdings. The first pass visits the first three priority symbols immediately. Later passes
+in code and is a minimum. In `trade_built` mode the publisher adds up to eight
+persisted Kraken pairs that value what is held now: the spot pairs of open
+positions, and the USD pairs of their quote currencies and of nonzero wallet
+balances. Live accounts come before paper ones, and positions before balances. The set
+is read at start, at most once a minute afterwards, and on a reconnect. A failed read
+keeps the last set, and the feed never waits for it. With all eight, each pair is
+visited at least once every ten passes. Pairs of running strategies share the same
+two slots and make the rotation longer. A warning says when more than eight pairs
+qualify; logs never name them. The first pass visits the first three priority symbols immediately. Later passes
 reserve two rotating priority slots and one independent fair slot, reusing spare
 capacity when either pool is small. The fair attempt comes first so an expired
 pass budget cannot repeatedly skip it; pool cursors advance only when a symbol
