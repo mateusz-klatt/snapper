@@ -21,7 +21,9 @@ _ENDED_OR_COMPENSATING: Final[frozenset[str]] = frozenset(
 )
 
 
-async def paired_leg_open_since(session: AsyncSession, leg_public_id: str) -> datetime | None:
+async def paired_leg_open_since(
+    session: AsyncSession, group_public_id: str, leg_public_id: str
+) -> datetime | None:
     """Return when the current open span of an ended leg began.
 
     The span covers every compensation round, so a closing order that fails and
@@ -29,6 +31,8 @@ async def paired_leg_open_since(session: AsyncSession, leg_public_id: str) -> da
 
     Args:
         session: Session that reads the stored versions.
+        group_public_id: Group of the leg. Its index covers every stored
+            version, while the one on the leg covers only current rows.
         leg_public_id: Leg to look up.
 
     Returns:
@@ -42,7 +46,10 @@ async def paired_leg_open_since(session: AsyncSession, leg_public_id: str) -> da
             PairedExecutionLeg.compensated_signed_qty,
             PairedExecutionLeg.timestamp,
         )
-        .where(PairedExecutionLeg.public_id == leg_public_id)
+        .where(
+            PairedExecutionLeg.group_public_id == group_public_id,
+            PairedExecutionLeg.public_id == leg_public_id,
+        )
         .order_by(PairedExecutionLeg.id.desc())
     )
     since: datetime | None = None

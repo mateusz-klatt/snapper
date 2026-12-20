@@ -95,6 +95,8 @@ from snapper.core.types import StopProcessStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.database_outage import database_outage_boundary
+from snapper.data.database_outage import is_database_outage
 from snapper.data.models import Setting
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active_now
@@ -129,6 +131,16 @@ _RESTART_MAX_DELAY_S: Final[float] = 60.0
 _RESTART_JITTER_FRACTION: Final[float] = 0.25
 _UPSTREAM_RESTART_DELAYS_S: Final = (30.0, 60.0, 120.0, 240.0)
 """Exponential retry bases with room for jitter under a 300-second ceiling."""
+
+_DATABASE_RESTART_DELAYS_S: Final = (2.0, 5.0, 10.0)
+"""Retry bases while the database is unreachable.
+
+Short, because a live strategy may hold a position and needs its exit as soon
+as the database is back.
+"""
+
+_DATABASE_OUTAGE_ALERT_INTERVAL: Final[int] = 6
+"""Retry attempts between ERROR alerts while the database is unreachable."""
 
 _UPSTREAM_OUTAGE_FIRST_ALERT_ATTEMPT: Final[int] = 4
 """First retry logged at ERROR to trigger operator alerting during a continuous outage.
@@ -259,6 +271,20 @@ def _monotonic() -> float:
         The current monotonic time in seconds.
     """
     return time.monotonic()
+
+
+def _task_reports_database_outage(task: asyncio.Task[object] | None) -> bool:
+    """Return whether a process task ended because the database was unreachable.
+
+    Args:
+        task: Completed process task, if the process ran as one.
+
+    Returns:
+        Whether the task failed with a named database outage.
+    """
+    if task is None or not task.done() or task.cancelled():
+        return False
+    return is_database_outage(task.exception())
 
 
 def _jitter(name: str, base: float) -> float:
@@ -532,6 +558,7 @@ class ProcessLauncherService:
         self._restart_attempts: dict[str, int] = {}
         self._total_failed_restarts: dict[str, int] = {}
         self._upstream_restart_attempts: dict[str, int] = {}
+        self._database_restart_attempts: dict[str, int] = {}
         self._restart_uptime_start: dict[str, float] = {}
         self._restart_configs: dict[str, ProcessConfigModel] = {}
         self._restart_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1797,7 +1824,8 @@ class ProcessLauncherService:
         if live_strategy_parameters(classification) is None:
             return
         repository = get_repository(self.settings.db_url)
-        persisted = await resolve_live_strategy_start(repository, config.name)
+        with database_outage_boundary():
+            persisted = await resolve_live_strategy_start(repository, config.name)
         if persisted != config.parameters:
             raise StrategyScopeError(f"Live strategy configuration changed for '{config.name}'")
 
@@ -2155,6 +2183,7 @@ class ProcessLauncherService:
         self._restart_attempts.pop(name, None)
         self._total_failed_restarts.pop(name, None)
         self._upstream_restart_attempts.pop(name, None)
+        self._database_restart_attempts.pop(name, None)
         await self._cancel_pending_restart(name)
         if name in self.started_processes:
             await self.stop_process_by_name(name)
@@ -2234,7 +2263,8 @@ class ProcessLauncherService:
         reconcile loop rather than the watchdog or a manual call.
         Consecutive start failures are counted per name and park it after
         ``_RECONCILE_START_FAILURE_BUDGET`` attempts
-        (:meth:`_register_reconcile_start_failure`); a CHANGED restart
+        (:meth:`_register_reconcile_start_failure`), except failures to
+        reach the database, which the next tick retries; a CHANGED restart
         nonce re-arms a full budget so an operator retry is never starved
         by an earlier config's failures.
 
@@ -2265,8 +2295,9 @@ class ProcessLauncherService:
             self._terminal_no_restart_generation.pop(name, None)
             try:
                 await self._reconcile_restart(config)
-            except Exception:
-                await self._register_reconcile_start_failure(config)
+            except Exception as error:
+                if not is_database_outage(error):
+                    await self._register_reconcile_start_failure(config)
                 raise
             self._reconcile_start_failures.pop(name, None)
             return
@@ -2280,8 +2311,9 @@ class ProcessLauncherService:
         logger.info("reconcile: starting '{}' (enabled and stopped)", name)
         try:
             await self._reconcile_start_owned(config)
-        except Exception:
-            await self._register_reconcile_start_failure(config)
+        except Exception as error:
+            if not is_database_outage(error):
+                await self._register_reconcile_start_failure(config)
             raise
         self._reconcile_start_failures.pop(name, None)
 
@@ -2839,6 +2871,7 @@ class ProcessLauncherService:
         self._restart_attempts.clear()
         self._total_failed_restarts.clear()
         self._upstream_restart_attempts.clear()
+        self._database_restart_attempts.clear()
         self._restart_uptime_start.clear()
         self._restart_configs.clear()
         self._restart_tasks.clear()
@@ -3225,6 +3258,7 @@ class ProcessLauncherService:
         self._desired_state.pop(name, None)
         self._restart_attempts.pop(name, None)
         self._upstream_restart_attempts.pop(name, None)
+        self._database_restart_attempts.pop(name, None)
         self._restart_uptime_start.pop(name, None)
         self._restart_tasks.pop(name, None)
         self._restart_configs.pop(name, None)
@@ -3425,16 +3459,20 @@ class ProcessLauncherService:
         config: ProcessConfigModel,
         run_status: ProcessRunStatusEnum,
         completed_instance: RegisterableProcess | None,
+        completed_task: asyncio.Task[object] | None,
     ) -> None:
         """Apply restart accounting and schedule the next policy-eligible attempt.
 
         Only market-data publishers are expected to emit EX_TEMPFAIL, but
-        the native exit contract applies regardless of process role.
+        the native exit contract applies regardless of process role. A task
+        that reports an unreachable database is retried outside the restart
+        budget too.
 
         Args:
             config: Configuration for the process to restart.
             run_status: The resolved terminal run status.
             completed_instance: The dead lineage's instance, if known.
+            completed_task: The dead lineage's task, if it ran as one.
         """
         name = config.name
         now = _monotonic()
@@ -3443,12 +3481,17 @@ class ProcessLauncherService:
         long_healthy = uptime > _TOTAL_RESET_UPTIME_S
         if healthy:
             self._upstream_restart_attempts.pop(name, None)
+            self._database_restart_attempts.pop(name, None)
         if (
             isinstance(completed_instance, ProcessInstanceInfo)
             and completed_instance.process.returncode == EX_TEMPFAIL
         ):
             self._record_non_failed_restart_attempt(name, healthy, long_healthy)
             self._schedule_upstream_restart(name)
+            return
+        if _task_reports_database_outage(completed_task):
+            self._record_non_failed_restart_attempt(name, healthy, long_healthy)
+            self._schedule_database_restart(name)
             return
         if run_status is ProcessRunStatusEnum.FAILED:
             self._record_failed_restart_attempt(name, healthy, long_healthy)
@@ -3459,6 +3502,26 @@ class ProcessLauncherService:
             self._clear_watchdog_state(name)
             return
         self._schedule_delayed_restart(name)
+
+    def _schedule_database_restart(self, name: str) -> None:
+        """Schedule a retry that waits for the database outside the restart budget.
+
+        Args:
+            name: Process that could not reach the database.
+        """
+        attempt = self._database_restart_attempts.get(name, 0) + 1
+        self._database_restart_attempts[name] = attempt
+        base = _DATABASE_RESTART_DELAYS_S[min(attempt, len(_DATABASE_RESTART_DELAYS_S)) - 1]
+        delay = base + _jitter(name, base)
+        level = "ERROR" if attempt % _DATABASE_OUTAGE_ALERT_INTERVAL == 0 else "WARNING"
+        logger.log(
+            level,
+            "Process '{}' cannot reach the database; retrying in {:.2f}s (attempt {})",
+            name,
+            delay,
+            attempt,
+        )
+        self._restart_tasks[name] = asyncio.create_task(self._delayed_restart(name, delay))
 
     def _schedule_upstream_restart(self, name: str) -> None:
         """Schedule an outage retry outside the ordinary restart budget.
@@ -3584,7 +3647,9 @@ class ProcessLauncherService:
             config = self._restart_config_for_status(name, run_status)
             if config is None:
                 return
-            self._schedule_restart_after_death(config, run_status, completed_instance)
+            self._schedule_restart_after_death(
+                config, run_status, completed_instance, completed_task
+            )
 
     def _park(self, name: str) -> None:
         """Record a give-up parking and invalidate the health cache.
@@ -3812,8 +3877,10 @@ class ProcessLauncherService:
         clears the watchdog state and returns WITHOUT re-arming or
         rescheduling, so a stop that raced the failing respawn can never
         be resurrected and never orphans a successor task.
-        Only when desired is still RUNNING does it bump both escalation
-        counters and either escalate or schedule the next backoff — it
+        A respawn that could not reach the database retries without spending
+        the budget, because the process itself has not failed.
+        Otherwise, while desired is still RUNNING, it bumps both escalation
+        counters and either escalates or schedules the next backoff — it
         never abandons a still-wanted process. Because
         :meth:`start_process` no longer clears the watchdog
         desired-state/config on a startup exception, those markers
@@ -3853,6 +3920,9 @@ class ProcessLauncherService:
                             f"RUNNING; a stop won, not re-arming"
                         )
                         self._clear_watchdog_state(name)
+                        return
+                    if is_database_outage(exc):
+                        self._schedule_database_restart(name)
                         return
                     self._total_failed_restarts[name] = self._total_failed_restarts.get(name, 0) + 1
                     self._restart_attempts[name] = self._restart_attempts.get(name, 0) + 1
@@ -4228,7 +4298,8 @@ class ProcessLauncherService:
         )
         if live_strategy_parameters(classification) is not None:
             repository = get_repository(self.settings.db_url)
-            parameters = await resolve_live_strategy_start(repository, config.name)
+            with database_outage_boundary():
+                parameters = await resolve_live_strategy_start(repository, config.name)
             config = _copy_process_config_with_parameters(config, parameters)
         await self.start_process(config)
 

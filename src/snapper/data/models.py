@@ -376,6 +376,7 @@ _CK_PAIRING_MODE = "pairing_mode IN ('auto', 'manual')"
 _KNOWN_TO_ACTIVE_PG = text("known_to = '9999-12-31T23:59:59+00:00'")
 _KNOWN_TO_ACTIVE_SQLITE = text("known_to = '9999-12-31 23:59:59.000000'")
 _PAIRED_GROUP_ID_NOT_NULL = text("paired_group_id IS NOT NULL")
+_VENUE_FILL_OBSERVED = text("event_type = 'fill_observed'")
 _NOTIFICATION_DEVICE_ACTIVE_PG = text(
     "known_to = '9999-12-31T23:59:59+00:00' AND token_status = 'active'"
 )
@@ -3603,6 +3604,20 @@ class VenueEvent(TemporalMixin, Base):
     __tablename__ = "venue_events"
     __table_args__ = (
         Index("ix_venue_events_shard_id", "shard_key", "id"),
+        Index(
+            "ix_venue_events_fill_shard_exec",
+            "shard_key",
+            "exec_id",
+            sqlite_where=_VENUE_FILL_OBSERVED,
+            postgresql_where=_VENUE_FILL_OBSERVED,
+        ),
+        Index(
+            "ix_venue_events_fill_shard_trade",
+            "shard_key",
+            "trade_id",
+            sqlite_where=_VENUE_FILL_OBSERVED,
+            postgresql_where=_VENUE_FILL_OBSERVED,
+        ),
         Index("ix_venue_events_command_public_id", "command_public_id"),
         Index(
             "ix_venue_events_public_id",
