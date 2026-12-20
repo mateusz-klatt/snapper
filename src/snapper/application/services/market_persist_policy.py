@@ -72,6 +72,7 @@ from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.validated_socket import HWM_AUDIT
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.infrastructure.validated_socket import apply_hwm
+from snapper.messaging.schemas.data import SettingChangedData
 
 MarketDataType = Literal["ticks", "trades", "candles"]
 """Per-data-type axis driving the three independent persist sets."""
@@ -130,14 +131,16 @@ _PERSIST_MODE_KEYS: dict[MarketDataType, str] = {
     "candles": _PERSIST_CANDLES_KEY,
 }
 
-_PERSIST_SETTING_KEYS: tuple[str, ...] = (
-    _PERSIST_TICKS_KEY,
-    _PERSIST_TRADES_KEY,
-    _PERSIST_CANDLES_KEY,
-    _PERSIST_EXTRA_KEY,
-    _PERSIST_EXCLUDE_KEY,
+_PERSIST_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        _PERSIST_TICKS_KEY,
+        _PERSIST_TRADES_KEY,
+        _PERSIST_CANDLES_KEY,
+        _PERSIST_EXTRA_KEY,
+        _PERSIST_EXCLUDE_KEY,
+    }
 )
-"""Every settings key Branch B reads; all five are refreshed on ``system.settings``."""
+"""Settings keys Branch B owns; only events for these keys trigger a DB refresh."""
 
 
 class MarketPersistPolicy:
@@ -444,8 +447,8 @@ class MarketPersistPolicy:
                 frame = await self._recv_one_frame(subscriber)
                 if frame is None:
                     continue
-                topic, _payload = frame
-                await self._dispatch_topic(topic)
+                topic, payload = frame
+                await self._dispatch_topic(topic, payload)
         except asyncio.CancelledError:
             logger.info("MarketPersistPolicy: listen loop cancelled")
             raise
@@ -466,29 +469,22 @@ class MarketPersistPolicy:
             return None
         return topic, payload
 
-    async def _dispatch_topic(self, topic: str) -> None:
-        """Route one decoded topic string to its refresh branch.
+    async def _dispatch_topic(self, topic: str, payload: str = "") -> None:
+        """Route one decoded frame to its refresh branch.
 
         Handler exceptions other than ``CancelledError`` are logged
         and swallowed so one bad frame cannot stop the listener.
-        Payloads are intentionally ignored — these are wake-up signals
-        only, mirroring the
-        :class:`ScopeRevokedData` documented contract. The conditional
-        Branch A run on a settings event is handled INSIDE
-        :meth:`_refresh_from_settings` under the policy lock so the
-        decision cannot race a concurrent settings refresh.
-
-        Before re-reading the policy keys, :meth:`_invalidate_settings_cache`
-        refreshes every ``market_persist_*`` entry from the database so a
-        setting edited or deleted by another process takes effect live
-        instead of re-reading this process's unchanged cache.
+        Admin scope frames carry wake-up signals only, mirroring the
+        :class:`ScopeRevokedData` contract. Settings frames are parsed
+        as :class:`SettingChangedData` so only keys owned by this policy
+        trigger a targeted :meth:`SettingsService.refresh_key` read and
+        policy rebuild; unrelated settings events incur zero DB waits.
         """
         try:
             if topic in _ADMIN_SCOPE_TOPICS:
                 await self._refresh_from_scope_grants()
             elif topic == _SYSTEM_SETTINGS_TOPIC:
-                await self._invalidate_settings_cache()
-                await self._refresh_from_settings()
+                await self._handle_settings_event(payload)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -498,16 +494,18 @@ class MarketPersistPolicy:
                 exc,
             )
 
-    async def _invalidate_settings_cache(self) -> None:
-        """Refresh every ``market_persist_*`` setting from the database.
+    async def _handle_settings_event(self, payload: str) -> None:
+        """Refresh one owned ``market_persist_*`` key from the database and rebuild.
 
-        Treats each ``system.settings`` frame as a pure invalidation signal
-        and reloads all five policy keys from committed rows via
-        :meth:`SettingsService.refresh_key`, making updates and deletions
-        from other processes visible without relying on bus ordering.
+        Uses :attr:`SettingChangedData.key` strictly for routing; the
+        authoritative value (or absence on deletion) is always reloaded
+        from committed database state via :meth:`SettingsService.refresh_key`.
         """
-        for key in _PERSIST_SETTING_KEYS:
-            await self.settings_service.refresh_key(key)
+        envelope = SettingChangedData.from_json(payload)
+        if envelope.key not in _PERSIST_SETTING_KEYS:
+            return
+        await self.settings_service.refresh_key(envelope.key)
+        await self._refresh_from_settings()
 
     async def _refresh_from_settings(self) -> None:
         """Branch B: re-read settings, optionally chain Branch A under one lock.
