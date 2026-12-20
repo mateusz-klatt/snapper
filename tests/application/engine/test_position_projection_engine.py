@@ -67,6 +67,8 @@ def _make_coord(repo: Any) -> TraderCoordinator:
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
     coord.trade_service = TradeService()
+    coord._unbooked_fills = {}
+    coord.order_resolution = None
     coord._tracker = MagicMock()
     coord._tracker.session_id = "s-test"
     coord._tracker.next_sequence = MagicMock(return_value=7)

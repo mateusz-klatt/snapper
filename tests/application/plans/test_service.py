@@ -51,6 +51,7 @@ from snapper.messaging.schemas.data import SignalData
 from snapper.messaging.schemas.data import TickData
 from snapper.server.order_routes import _plan_to_data
 from tests.helpers.live_admission import admitting_caps_enforcer
+from tests.helpers.order_resolution import seed_trade_command
 
 
 def _make_plan_row(
@@ -4689,7 +4690,7 @@ async def _seed_stranded_child(
     create["plan_public_id"] = plan_pid
     create["correlation_id"] = plan_pid
     create["exchange_order_id"] = spec.command_exchange_order_id
-    _command_id, command_pid = await repo.insert_trade_command(create)
+    _command_id, command_pid = await seed_trade_command(repo, create)
     if spec.status != "dispatched":
         await repo.advance_trade_command_lifecycle(
             public_id=command_pid,

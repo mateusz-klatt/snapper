@@ -23,6 +23,7 @@ from sqlalchemy import func
 from sqlalchemy import literal_column
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
@@ -44,8 +45,8 @@ from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data.live_wallet_store import LiveWalletStore
-from snapper.data.live_wallet_store import operator_releases
+from snapper.data.live_wallet_inventory import WalletInventory
+from snapper.data.live_wallet_inventory import operator_releases
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
@@ -57,8 +58,9 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.models import is_open_ended_version
-from snapper.data.repository import where_current_revision
+from snapper.data.models import where_current_revision
 from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 
 ORDER_COMMAND_TYPES: Final[tuple[str, ...]] = ("create", "submit")
 """Command types that place an order. Cancels and replaces reuse its client id."""
@@ -406,7 +408,7 @@ async def committed_same_side_quantity(session: AsyncSession, scope: SiblingScop
     total = await _legacy_sibling_quantity(session, scope, wallet)
     if scope.market[0] != ExchangeEnum.KRAKEN:
         return total
-    reservations = await LiveWalletStore(session, wallet).reservations()
+    reservations = await WalletInventory(session, wallet).reservations()
     contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
     reservations.update(contradicted)
     reservations.update({item.client_id: item for item in unconfirmed})
@@ -478,7 +480,7 @@ async def wallet_reservation_claims(
     conflicts = await _contradicted_orders(
         session, wallet_id, {wallet_id: _confirmed_release_ids(releases)}
     )
-    reservations = await LiveWalletStore(session, wallet_id).reservations_by_client(
+    reservations = await WalletInventory(session, wallet_id).reservations_by_client(
         [order.client_order_id for order in conflicts]
     )
     return (
@@ -881,9 +883,9 @@ def _live_order_filters() -> tuple[ColumnElement[bool], ...]:
     )
 
 
-def _venue_order_id() -> ColumnElement[str | None]:
-    """Recover a wallet acknowledgement before the trade projection catches up."""
-    accepted = (
+def _accepted_fact_venue_id() -> ColumnElement[str | None]:
+    """Read the Kraken wallet acknowledgement venue order ID for a command."""
+    return (
         select(LiveWalletReservationFact.detail["exchange_id"].as_string())
         .where(
             TradeCommand.exchange == ExchangeEnum.KRAKEN.value,
@@ -894,7 +896,6 @@ def _venue_order_id() -> ColumnElement[str | None]:
         .correlate(TradeCommand)
         .scalar_subquery()
     )
-    return func.coalesce(func.nullif(TradeCommand.exchange_order_id, ""), accepted)
 
 
 async def inventory_command(
@@ -918,33 +919,46 @@ async def inventory_command(
         whose venue id is still unknown.
     """
     exchange, instrument = market
-    known_id = _venue_order_id()
+    accepted_id = _accepted_fact_venue_id()
     local = TradeCommand.wallet_public_id == wallet
-    return await session.scalar(
-        select(TradeCommand)
-        .where(
-            *_live_order_filters(),
-            TradeCommand.exchange == exchange,
-            TradeCommand.instrument == instrument,
-            or_(
-                known_id == venue_id,
-                and_(
-                    known_id.is_(None),
-                    local,
-                    or_(
-                        TradeCommand.client_order_id == client_id,
-                        TradeCommand.venue_client_id == client_id,
+    rows = (
+        await session.execute(
+            select(TradeCommand, accepted_id.label("accepted_venue_id")).where(
+                *_live_order_filters(),
+                TradeCommand.exchange == exchange,
+                TradeCommand.instrument == instrument,
+                or_(
+                    TradeCommand.exchange_order_id == venue_id,
+                    accepted_id == venue_id,
+                    and_(
+                        local,
+                        or_(
+                            TradeCommand.client_order_id == client_id,
+                            TradeCommand.venue_client_id == client_id,
+                        ),
                     ),
                 ),
-            ),
+            )
         )
-        .order_by(
-            known_id.is_not(None).desc(),
-            local.desc(),
-            TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES).desc(),
+    ).all()
+    matches: list[tuple[tuple[bool, bool, bool], TradeCommand]] = []
+    for command, accepted in rows:
+        known = (
+            command.exchange_order_id
+            if is_usable_venue_order_id(command.exchange_order_id)
+            else (accepted if is_usable_venue_order_id(accepted) else None)
         )
-        .limit(1)
-    )
+        if known == venue_id or (known is None and command.wallet_public_id == wallet):
+            rank = (
+                known is not None,
+                command.wallet_public_id == wallet,
+                command.status not in TERMINAL_COMMAND_STATUSES,
+            )
+            matches.append((rank, command))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
 
 
 def _admitted_in_episode(episode_id: str) -> ColumnElement[bool]:
@@ -1010,16 +1024,19 @@ async def halt_target_id(session: AsyncSession, cancel: TradeCommandRow) -> str 
     wallet, client = cancel["wallet_public_id"], cancel["client_order_id"]
     exchange, instrument = cancel["exchange"], cancel["instrument"]
     target = cancel["supersedes_command_id"]
-    venue_id = _venue_order_id()
-    command = select(venue_id).where(
+    command_filters = (
         *_live_order_filters(),
         TradeCommand.public_id == target,
         TradeCommand.wallet_public_id == wallet,
         TradeCommand.client_order_id == client,
         TradeCommand.exchange == exchange,
         TradeCommand.instrument == instrument,
-        venue_id != "",
     )
+    command = select(TradeCommand.exchange_order_id).where(
+        *command_filters,
+        TradeCommand.exchange_order_id.is_not(None),
+    )
+    accepted = select(_accepted_fact_venue_id()).where(*command_filters)
     events = select(VenueEvent.exchange_order_id).where(
         VenueEvent.wallet_public_id == wallet,
         VenueEvent.client_order_id == client,
@@ -1047,7 +1064,14 @@ async def halt_target_id(session: AsyncSession, cancel: TradeCommandRow) -> str 
             where_current_revision(Symbol.known_to),
         )
     )
-    return (await session.scalars(command.union(events, orders))).one_or_none()
+    candidates = {
+        raw
+        for raw in await session.scalars(command.union(accepted, events, orders))
+        if is_usable_venue_order_id(raw)
+    }
+    if len(candidates) > 1:
+        raise MultipleResultsFound(f"Multiple venue order IDs found for halt cancel {client}")
+    return next(iter(candidates), None)
 
 
 async def latch_cancel_commands(session: AsyncSession, episode_id: str) -> Sequence[TradeCommand]:

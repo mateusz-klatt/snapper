@@ -71,6 +71,7 @@ from snapper.core.types import PairedExecutionPolicyEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.live_halt_store import stopped_by_live_halt
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.paired_leg_history import paired_leg_open_since
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PairedExecutionGroupRow
@@ -719,7 +720,10 @@ class PairedExecutionGuardScanner:
         net short → buy) via the atomic claim-leg-and-insert DAL, keeping the leg
         bound to its ORIGINAL command. The outbox is notified on a successful
         claim. The group is moved to ``compensating`` first so the pair stays
-        halted while compensation runs.
+        halted while compensation runs. An order resolution refusal escalates
+        to manual intervention and leaves the unresolved order guarded. A
+        transient halt refusal can wait for the next scan. In either case
+        the scanner continues with the other legs and projects the pair's halt.
         """
         open_qty = leg["filled_signed_qty"] - leg["compensated_signed_qty"]
         if abs(open_qty) < _QTY_EPSILON:
@@ -767,7 +771,7 @@ class PairedExecutionGuardScanner:
                 leg_event=(self._tracker.session_id, self._tracker.next_sequence("guard.flatten")),
                 wallet_admission=wallet_command_admission(self._repo, command),
             )
-        except LiveSubmitRefusalError as exc:
+        except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
             await self._refuse_flatten(group, leg, now, exc.refusal_reason)
             return
         if inserted is not None and self._outbox is not None:
@@ -826,7 +830,7 @@ class PairedExecutionGuardScanner:
         round starts it again. A leg that is flat by now does not wait.
         """
         async with self._repo.session() as session:
-            since = await paired_leg_open_since(session, leg["public_id"])
+            since = await paired_leg_open_since(session, leg["group_public_id"], leg["public_id"])
         if since is None:
             return timedelta(0)
         return now - max(since, group["halted_at"] or group["timestamp"])

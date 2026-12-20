@@ -24,6 +24,7 @@ User Management:
     - ``reset-password``: Reset user password
     - ``caps-set``: Set a human user's trading caps
     - ``live-wallet-release``: Release one stuck live wallet reservation
+    - ``order-resolution-reset``: Release unresolved order guards by owner decision
     - ``token preflight``: Prove a live credential still authenticates
 
 Ledger Maintenance:
@@ -178,6 +179,7 @@ from snapper.cli.live_loss import live_loss_app
 from snapper.cli.live_wallet_release import live_wallet_release
 from snapper.cli.mcp_oauth import mcp_oauth_app
 from snapper.cli.oneshot_cash_attestation import oneshot_attest_cash
+from snapper.cli.order_resolution_reset import order_resolution_reset
 from snapper.cli.pnl_minimum_activation_gate import pnl_minimum_gate_app
 from snapper.cli.synthesized_candle_rebuild import rebuild_synthesized_candles
 from snapper.cli.token_preflight import token_app
@@ -3347,6 +3349,9 @@ app.command(name="void-candles", context_settings=VOID_CANDLES_CONTEXT)(void_can
 app.command(name="caps-set", context_settings=CAPS_SET_CONTEXT)(caps_set)
 app.command(name="stop-live-trading")(stop_live_trading)
 app.command(name="live-wallet-release", context_settings=CAPS_SET_CONTEXT)(live_wallet_release)
+app.command(name="order-resolution-reset", context_settings=CAPS_SET_CONTEXT)(
+    order_resolution_reset
+)
 app.command(name="check-candle-identities")(check_candle_identities)
 app.command(
     name="plan-kraken-spot-trade-recovery", context_settings=PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT

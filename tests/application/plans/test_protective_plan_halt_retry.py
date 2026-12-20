@@ -20,6 +20,7 @@ from uuid import uuid7
 import pytest
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
 
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.plans import service as plan_service
@@ -53,7 +54,9 @@ from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data import live_wallet_inventory
 from snapper.data import live_wallet_store
+from snapper.data import protective_plan_recovery
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
@@ -63,6 +66,7 @@ from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import TradeCommand
@@ -70,6 +74,10 @@ from snapper.data.models import User
 from snapper.data.models import UserTradingCaps
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.order_resolution_admission import REFUSAL_CODE
+from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionPlanRow
@@ -81,6 +89,8 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.schemas.data import ExecutionData
+from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import TickData
@@ -90,6 +100,7 @@ from tests.helpers.kraken_account import margin_position
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
@@ -98,6 +109,7 @@ from tests.helpers.live_halt import seed_cap_reduction_exemption
 from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import set_live_mode
 from tests.helpers.live_halt import stop
+from tests.helpers.order_resolution import command_row
 from tests.messaging.executors.test_executor_live_halt import _HaltExecutor
 from tests.messaging.executors.test_executor_live_halt import _snapshot
 
@@ -400,7 +412,11 @@ async def fired_exit(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> _FiredExit:
-    """Fire a short-cover stop with a real Kraken adapter backed by a synthetic account."""
+    """Fire a short-cover stop with a real Kraken adapter backed by a synthetic account.
+
+    The executor's final reads get the long test bound, so a slow test host
+    can't turn a correct refusal into a timeout. Production keeps two seconds.
+    """
     repo = plan_halt_repo
     await set_live_mode(repo, "enabled")
     await seed_cap_reduction_exemption(repo, "true")
@@ -424,6 +440,7 @@ async def fired_exit(
         executor_base,
         live_wallet_reconciliation,
         live_wallet_admission,
+        live_wallet_inventory,
         live_wallet_store,
         outbox_module,
         plan_service,
@@ -431,6 +448,9 @@ async def fired_exit(
         monkeypatch.setattr(module, "datetime", _ExitClock)
     monkeypatch.setattr(_ExitClock, "elapsed", timedelta())
     monkeypatch.setattr(executor_base, "_LIVE_HALT_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(
+        executor_base, "_LIVE_TRADING_MODE_READ_TIMEOUT_S", HALT_READ_TEST_BOUND_SECONDS
+    )
     monkeypatch.setattr(client, "find_order_by_client_id", AsyncMock(return_value=None))
     wallet = KrakenWalletAdmission(repo, client, credential)
     blocked_plan_type: str | None = getattr(request, "param", None)
@@ -484,11 +504,36 @@ async def _place_sibling(wallet: KrakenWalletAdmission, venue: KrakenAccount) ->
         reduce_only=True,
         wallet_public_id=HALT_WALLET,
     )
+    now = _ExitClock.now(UTC)
+    row: TradeCommandInsertRow = {
+        **command_row(sibling.client_order_id, "dispatched"),
+        "instrument": HALT_MARKET,
+        "wallet_public_id": HALT_WALLET,
+        "shard_key": f"kraken.{HALT_MARKET}.live.{HALT_WALLET}",
+        "order_type": "limit",
+        "quantity": sibling.amount,
+        "price": sibling.price,
+        "leverage": sibling.leverage,
+        "reduce_only": True,
+        "created_at": now,
+        "timestamp": now,
+    }
+    _, command_id = await wallet.repository.insert_trade_command(row)
     venue.create_order.return_value = _snapshot("sibling")
     placed = await wallet.submit(sibling, probe=True)
     txid = venue.accept(venue.sent())
     venue.open[placed.id] = venue.open.pop(txid)
     venue.finish(placed.id, "0", "canceled", record=False)
+    terminal = halt_event(sibling.client_order_id, event_type="order_terminal", total=0.0)
+    terminal.shard_key = row["shard_key"]
+    terminal.command_public_id = command_id
+    terminal.status = "canceled"
+    terminal.exchange_order_id = placed.id
+    await add_rows(wallet.repository, terminal)
+    proof = await OrderResolutionStore(wallet.repository).prove_and_release(
+        GuardKey(HALT_WALLET, "kraken", sibling.client_order_id), _ExitClock.now(UTC)
+    )
+    assert proof.released
     await wallet.refresh()
     venue.create_order.reset_mock()
     return sibling.client_order_id
@@ -584,6 +629,14 @@ async def _assert_single_replacement(fired_exit: _FiredExit) -> None:
     assert candidate.created_at > fired_exit.command["created_at"]
     assert candidate.idempotency_key != fired_exit.command["idempotency_key"]
     assert candidate.supersedes_command_id == fired_exit.command["public_id"]
+    async with fired_exit.repo.session() as session:
+        guard = await session.get(
+            OrderResolutionGuard,
+            (candidate.wallet_public_id, candidate.exchange, candidate.client_order_id, 0),
+        )
+        assert guard is not None
+        assert guard.opened_at == candidate.created_at
+        assert guard.quantity == candidate.quantity
     current = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert current is not None
     assert current["params"]["child_client_order_ids"] == [candidate.client_order_id]
@@ -648,6 +701,107 @@ async def test_fired_protection_recovers_outbox_expiry(fired_exit: _FiredExit) -
     assert expired == TradeCommandStatusEnum.EXPIRED
     await fired_exit.restart_plans()
     await _assert_single_replacement(fired_exit)
+
+
+async def _expire_and_replace(fired_exit: _FiredExit) -> OrderRequestData:
+    """Let the outbox retire the unsent child, and return the frame of its replacement."""
+    await fired_exit.wallet.refresh()
+    dispatcher = OutboxDispatcher(fired_exit.repo, publish_fn=AsyncMock(), dispatch_ttl_s=30.0)
+    await dispatcher._dispatch_batch()
+    await fired_exit.recover_at_market_price()
+    latest = max(await fired_exit.children(), key=lambda child: child.created_at)
+    command = await fired_exit.repo.get_active_create_command_by_client_order_id(
+        latest.client_order_id, "kraken"
+    )
+    assert command is not None
+    return order_request_from_command(command)
+
+
+def _record_heartbeats(service: PlanExecutorService) -> list[HealthStatusEnum]:
+    """Collect the health that the plan service publishes, one entry per frame."""
+    seen: list[HealthStatusEnum] = []
+
+    async def capture(*, topic: str, payload: bytes) -> None:
+        """Keep the status of one heartbeat frame."""
+        if topic.startswith("system.heartbeats."):
+            seen.append(HeartbeatData.model_validate_json(payload).status)
+
+    service._publisher = MagicMock(send_multipart=AsyncMock(side_effect=capture))
+    return seen
+
+
+async def _end_unsent_exit(fired_exit: _FiredExit, frame: OrderRequestData, outcome: str) -> None:
+    """End the wait of a fired exit by acceptance, a fill or the end of its plan."""
+    if outcome == "accepted":
+        assert await fired_exit.executor._publish_order_status(frame, OrderEventEnum.ACCEPTED)
+    elif outcome == "filled":
+        now = _ExitClock.now(UTC)
+        await fired_exit.service._handle_execution(
+            ExecutionData(
+                public_id=str(uuid7()),
+                timestamp=now,
+                session_id="venue-s1",
+                sequence_id=1,
+                client_order_id=frame.client_order_id,
+                instrument=HALT_MARKET,
+                exchange="kraken",
+                side="buy",
+                size=1.0,
+                price=106.0,
+                last_size=1.0,
+                last_price=106.0,
+                fee=0.0,
+                fee_asset="USD",
+                status="filled",
+                executed_at=now,
+            )
+        )
+    else:
+        fired_exit.service._unregister_plan(fired_exit.plan_id)
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["outbox"], indirect=True)
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("outcome", ["accepted", "filled", "plan_ended"])
+async def test_unsent_exit_alerts_from_the_fired_stop_until_it_ends(
+    fired_exit: _FiredExit, restarted: bool, outcome: str
+) -> None:
+    """Report a fired stop whose closes expire unsent, however often they are replaced.
+
+    Given: A fired stop whose close expires in the outbox without being sent.
+    When: Each replacement expires too, also across a restart, until one ends the wait.
+    Then: Operators are alerted once, counted from the fired stop, and then told it is over.
+    """
+    await _settle_sibling(fired_exit)
+    plan = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert plan is not None and plan["started_at"] is not None
+    health = _record_heartbeats(fired_exit.service)
+
+    first = await _expire_and_replace(fired_exit)
+    if restarted:
+        _ExitClock.elapsed += timedelta(seconds=35)
+        await fired_exit.restart_plans()
+        health = _record_heartbeats(fired_exit.service)
+        await fired_exit.recover_at_market_price()
+        first = await _expire_and_replace(fired_exit)
+    service = fired_exit.service
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert service._halt_retry_state[fired_exit.plan_id].first_blocked_at == plan["started_at"]
+    assert health == [HealthStatusEnum.WARNING] * 3
+
+    _ExitClock.elapsed += timedelta(seconds=35)
+    second = await _expire_and_replace(fired_exit)
+    assert second.client_order_id != first.client_order_id
+    assert await fired_exit.executor._publish_order_status(second, OrderEventEnum.SUBMITTED)
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert service._halt_retry_state[fired_exit.plan_id].first_blocked_at == plan["started_at"]
+    assert health == [HealthStatusEnum.WARNING] * 3
+
+    await _end_unsent_exit(fired_exit, second, outcome)
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert service._halt_retry_state == {}
+    assert health == [HealthStatusEnum.WARNING] * 3 + [HealthStatusEnum.HEALTHY]
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
@@ -784,6 +938,163 @@ async def test_protective_replacement_rejection_refreshes_pending_cancel(
     stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert stored is not None and stored["status"] == ExecutionPlanStatusEnum.CANCEL_REQUESTED
     assert fired_exit.service.plans[fired_exit.plan_id] == stored
+
+
+async def _record_short(repo: SQLAlchemyRepository, quantity: str) -> None:
+    """Record a fresh private wallet snapshot holding one short margin position."""
+    now = datetime.now(UTC)
+    evidence = WalletEvidence({}, {HALT_MARKET: WalletMarginSize(short=Decimal(quantity))})
+    async with repo.session() as session:
+        store = await LiveWalletStore.open(session, HALT_WALLET)
+        store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+async def test_first_protective_close_waits_for_the_open_entry_guard(
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str
+) -> None:
+    """Keep the stop armed while the entry order is unresolved and then close once.
+
+    Given: An unresolved entry order and a wallet snapshot that covers only part of it.
+    When: The stop fires, and fires again after a fresh snapshot covers the position.
+    Then: The first close is refused with the plan still armed, and one exit follows.
+    """
+    repo = plan_halt_repo
+    await set_live_mode(repo, "enabled")
+    await seed_cap_reduction_exemption(repo, "true")
+    async with repo.session() as session:
+        session.add(
+            OrderResolutionGuard(
+                wallet_public_id=HALT_WALLET,
+                exchange="kraken",
+                client_order_id=str(uuid7()),
+                instrument=HALT_MARKET,
+                side="sell",
+                quantity=1.0,
+                opened_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+    await _record_short(repo, "0.4")
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+
+    await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    refused = await repo.get_execution_plan(plan_id, as_of=None)
+    assert refused is not None
+    assert (refused["status"], refused["last_error"]) == (ExecutionPlanStatusEnum.ARMED, None)
+    assert await _plan_commands(repo, plan_id) == []
+    state = service._halt_retry_state[plan_id]
+    assert (state.attempts, state.last_code) == (1, REFUSAL_CODE)
+
+    await _record_short(repo, "1")
+    state.next_attempt_at = datetime.now(UTC)
+    for _ in range(2):
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    [exit_order] = await _plan_commands(repo, plan_id)
+    assert (exit_order.side, exit_order.quantity, exit_order.reduce_only) == ("buy", 1.0, True)
+    closing = await repo.get_execution_plan(plan_id, as_of=None)
+    assert closing is not None and closing["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert plan_id not in service._halt_retry_state
+
+
+async def _record_stale_short(repo: SQLAlchemyRepository) -> None:
+    """Make the last account read older than the admission allows."""
+    requested_at = datetime.now(UTC) - timedelta(seconds=120)
+    evidence = WalletEvidence({}, {HALT_MARKET: WalletMarginSize(short=Decimal(1))})
+    async with repo.session() as session:
+        store = await LiveWalletStore.open(session, HALT_WALLET)
+        store.record_snapshot(requested_at, WalletSnapshot(requested_at, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+@pytest.mark.parametrize(
+    "fault",
+    [None, TimeoutError(), OperationalError("SELECT 1", {}, OSError("connection lost"))],
+    ids=["stale", "timeout", "failed_read"],
+)
+async def test_first_protective_close_waits_for_wallet_evidence(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    plan_type: str,
+    fault: Exception | None,
+) -> None:
+    """Keep the stop armed while the wallet cannot be proven and then close once.
+
+    Given: A held short whose account evidence is stale, times out or cannot be read.
+    When: The stop fires, and fires again after a fresh account read.
+    Then: The first close is refused with the plan still armed, and one exit follows.
+    """
+    repo = plan_halt_repo
+    await set_live_mode(repo, "enabled")
+    await seed_cap_reduction_exemption(repo, "true")
+    plan_id = await _insert_protective_plan(repo, plan_type=plan_type, side="sell")
+    service = _build_service(repo)
+    await service._recover_plans()
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+
+    with monkeypatch.context() as broken:
+        if fault is None:
+            await _record_stale_short(repo)
+        else:
+            broken.setattr(
+                live_wallet_admission, "reserve_wallet_order", AsyncMock(side_effect=fault)
+            )
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    refused = await repo.get_execution_plan(plan_id, as_of=None)
+    assert refused is not None
+    assert (refused["status"], refused["last_error"]) == (ExecutionPlanStatusEnum.ARMED, None)
+    assert await _plan_commands(repo, plan_id) == []
+    state = service._halt_retry_state[plan_id]
+    assert (state.attempts, state.last_code) == (1, LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+
+    await _record_short(repo, "1")
+    state.next_attempt_at = datetime.now(UTC)
+    for _ in range(2):
+        await service._handle_tick(topic, _tick(106.0, datetime.now(UTC)))
+
+    [exit_order] = await _plan_commands(repo, plan_id)
+    assert (exit_order.side, exit_order.quantity, exit_order.reduce_only) == ("buy", 1.0, True)
+    assert plan_id not in service._halt_retry_state
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["bracket"], indirect=True)
+async def test_protective_resolution_refusal_rolls_back_replacement(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original child and retry if resolution admission refuses a replacement.
+
+    Given: The sibling is settled and the expired protective child has never been sent.
+    When: Resolution admission refuses after the new wallet reservation is staged.
+    Then: The new reservation and command roll back and the plan retains its retry state.
+    """
+    await _settle_sibling(fired_exit)
+    await fired_exit.submit_frame(fired_exit.frame)
+    refuse = AsyncMock(side_effect=OrderResolutionRefusalError("insufficient coverage"))
+    monkeypatch.setattr(protective_plan_recovery, "admit_live_create", refuse)
+
+    await fired_exit.recover_at_market_price()
+
+    refuse.assert_awaited_once()
+    assert refuse.await_args is not None
+    replacement = refuse.await_args.args[1]
+    async with fired_exit.repo.session() as session:
+        key = (replacement["wallet_public_id"], replacement["client_order_id"])
+        assert await session.get(LiveWalletReservation, key) is None
+    assert fired_exit.service._halt_retry_state[fired_exit.plan_id].last_code == REFUSAL_CODE
+    [original] = await fired_exit.children()
+    assert original.client_order_id == fired_exit.frame.client_order_id
+    fired_exit.venue.create_order.assert_not_awaited()
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)

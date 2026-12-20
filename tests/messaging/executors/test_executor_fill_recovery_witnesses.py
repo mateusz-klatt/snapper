@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import cast
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -123,7 +124,7 @@ def _setup_durable_futures_witness_executor() -> tuple[
 
     repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
     repo.insert_execution = AsyncMock(return_value=1)
-    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenFuturesExchangeClient)
@@ -282,7 +283,7 @@ def _setup_durable_witness_executor(
 
     repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
     repo.insert_execution = AsyncMock(return_value=1)
-    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
@@ -730,7 +731,7 @@ async def test_failed_unblock_replay_does_not_let_live_fill_absorb_retained_fees
     assert len(executor._unresolved_fill_frames["ex-1"]) == 2
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1061,7 +1062,7 @@ async def test_unblock_retires_retained_delta_duplicate_after_durable_queue_comm
     assert executor._unresolved_fill_frames == {"ex-1": [d1, f2]}
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1171,7 +1172,7 @@ async def test_quantityless_status_frame_while_blocked_does_not_wedge_order() ->
     pending.published_exec_ids.add("F0")
     pending.recorded_exec_ids.add("F0")
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1388,7 +1389,9 @@ async def test_blocked_cumulative_fill_behind_retained_frame_keeps_durable_live_
     assert ledger == []
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [_as_venue_event_row(inserted[0], 1)]
+    repo.get_fill_venue_events_for_order_identity.return_value = [
+        _as_venue_event_row(inserted[0], 1)
+    ]
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
     )
@@ -1484,7 +1487,7 @@ async def test_preexisting_durable_fills_and_delayed_retained_frame_keep_planes_
         ),
     ]
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = durable_events
+    repo.get_fill_venue_events_for_order_identity.return_value = durable_events
 
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
@@ -1600,8 +1603,10 @@ async def test_placeholder_cancel_reply_leaves_order_terminal_cum_fill_size_unkn
 
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    publish_cancel.assert_awaited_once_with(cancel, OrderEventEnum.CANCELLED)
-    assert order.client_order_id not in executor.pending_orders
+    publish_cancel.assert_awaited_once_with(
+        cancel, OrderEventEnum.CANCELLED, cumulative_filled_quantity=None, holder=ANY
+    )
+    assert executor.pending_orders[order.client_order_id].awaiting_terminal_review()
 
 
 @pytest.mark.asyncio
@@ -1811,6 +1816,18 @@ async def test_spot_held_placeholder_cancel_reconcile_keeps_terminal_total_none(
 _ABSENT = object()
 
 
+def _native_kraken_converter() -> KrakenExchangeClient:
+    """Use a local spot catalog for native fill-provenance witnesses."""
+    client = KrakenExchangeClient()
+    client._ccxt_client = MagicMock(
+        markets={
+            "BTC/EUR": {"altname": "XBTEUR", "base": "BTC", "quote": "EUR", "spot": True},
+            "SHIB/EUR": {"altname": "SHIBEUR", "base": "SHIB", "quote": "EUR", "spot": True},
+        }
+    )
+    return client
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "raw_vol_exec",
@@ -1847,11 +1864,11 @@ async def test_native_kraken_incomplete_vol_exec_leaves_terminal_total_none(
         "vol": "2",
         "price": "100.0",
         "opentm": 1700000000.0,
-        "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+        "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
     }
     if raw_vol_exec is not _ABSENT:
         payload["vol_exec"] = raw_vol_exec
-    converter_client = KrakenExchangeClient()
+    converter_client = _native_kraken_converter()
     snapshot = converter_client._convert_kraken_user_order("ex-1", payload, order.instrument)
     assert snapshot.amount == pytest.approx(2.0)
     assert snapshot.filled == 0.0
@@ -1881,7 +1898,8 @@ async def test_native_kraken_incomplete_vol_exec_leaves_terminal_total_none(
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -1894,7 +1912,7 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
     Then: Only explicit finite reported quantities summing to amount prove a terminal fill total.
     """
     executor, order, pending, _, _ = _setup_durable_witness_executor()
-    converter_client = KrakenExchangeClient()
+    converter_client = _native_kraken_converter()
     explicit_zero = converter_client._convert_kraken_user_order(
         "ex-1",
         {
@@ -1903,7 +1921,7 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
             "vol_exec": "0",
             "price": "100.0",
             "opentm": 1700000000.0,
-            "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+            "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
         },
         order.instrument,
     )
@@ -2026,7 +2044,8 @@ async def test_ccxt_kraken_missing_vol_exec_leaves_terminal_total_none(
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -2249,7 +2268,8 @@ async def test_kraken_futures_incomplete_fill_leaves_terminal_total_none(
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -2597,7 +2617,10 @@ async def test_kraken_futures_conflicting_higher_fill_superseded_by_authoritativ
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.5)
     cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
-        cancel, OrderEventEnum.CANCELLED
+        cancel,
+        OrderEventEnum.CANCELLED,
+        cumulative_filled_quantity=pytest.approx(0.5),
+        holder=ANY,
     )
     assert order.client_order_id not in executor.pending_orders
 
@@ -2685,7 +2708,10 @@ async def test_kraken_futures_missed_ws_fill_recovers_after_status_window_expire
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(0.75)
     cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
-        cancel, OrderEventEnum.CANCELLED
+        cancel,
+        OrderEventEnum.CANCELLED,
+        cumulative_filled_quantity=pytest.approx(0.75),
+        holder=ANY,
     )
     assert order.client_order_id not in executor.pending_orders
 
@@ -3089,7 +3115,8 @@ async def test_kraken_futures_conflicting_remaining_and_quantity_never_proves_ze
     assert record_terminal.await_count == 1
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
-    assert order.client_order_id not in executor.pending_orders
+    retained = executor.pending_orders.get(order.client_order_id)
+    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
 
 
 @pytest.mark.asyncio
@@ -3793,7 +3820,10 @@ async def test_kraken_futures_near_full_multi_fill_cancel_books_all_fills_withou
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] == pytest.approx(1_999_999.0)
     cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
-        cancel, OrderEventEnum.CANCELLED
+        cancel,
+        OrderEventEnum.CANCELLED,
+        cumulative_filled_quantity=pytest.approx(1_999_999.0),
+        holder=ANY,
     )
     assert order.client_order_id not in executor.pending_orders
     assert executor.orphaned_executions == {}
@@ -4211,7 +4241,8 @@ async def test_kraken_futures_three_fill_binary64_drift_finalizes_both_terminal_
         16666.630299999997 (> 1e-12 below 16666.6303),
     When: Either REST cancel + native recon, stream cancel + native recon, or pre-booked WS fills
         followed by REST cancel runs,
-    Then: All three fills are booked exactly once, one terminal is recorded at cum_fill_size
+    Then: The pre-booked cancel closes at once, since the fills cover it up to float roundoff.
+        In every mode all three fills are booked exactly once, one terminal is recorded at cum_fill_size
         16666.6303, CANCELLED publishes once, and tracking clears.
     """
     executor, futures_client, order, pending, ledger = _setup_native_futures_reconcile_executor(
@@ -4313,12 +4344,14 @@ async def test_kraken_futures_three_fill_binary64_drift_finalizes_both_terminal_
                 exchange_order_id="ex-1",
             )
             await executor._process_cancel(cancel)
-            assert record_terminal.await_count == 0
-            assert order.client_order_id in executor.pending_orders
+            assert record_terminal.await_count == 1
+            assert order.client_order_id not in executor.pending_orders
             await executor._reconcile_with_exchange()
-            assert futures_client._trade_client.get_fills.call_count == 1
             cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
-                cancel, OrderEventEnum.CANCELLED
+                cancel,
+                OrderEventEnum.CANCELLED,
+                cumulative_filled_quantity=16666.6303,
+                holder=ANY,
             )
         elif terminal_mode == "rest-cancel":
             cancel = OrderCancelData(
@@ -4334,7 +4367,10 @@ async def test_kraken_futures_three_fill_binary64_drift_finalizes_both_terminal_
             await executor._process_cancel(cancel)
             await executor._reconcile_with_exchange()
             cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
-                cancel, OrderEventEnum.CANCELLED
+                cancel,
+                OrderEventEnum.CANCELLED,
+                cumulative_filled_quantity=16666.6303,
+                holder=ANY,
             )
         else:
             stream_cancel = ExecutionUpdate(
@@ -4513,7 +4549,7 @@ async def test_kraken_spot_shib_eur_small_unbooked_gap_holds_while_exact_control
     executor._publish_stream_terminal_event = AsyncMock(return_value=True)
 
     if terminal_path == "rest-cancel":
-        snapshot = KrakenExchangeClient()._convert_kraken_user_order(
+        snapshot = _native_kraken_converter()._convert_kraken_user_order(
             "ex-1",
             {
                 "status": "canceled",
@@ -4521,7 +4557,12 @@ async def test_kraken_spot_shib_eur_small_unbooked_gap_holds_while_exact_control
                 "vol_exec": vol_exec,
                 "price": "0.00001",
                 "opentm": 1797440400.0,
-                "descr": {"type": "buy", "ordertype": "limit", "price": "0.00001"},
+                "descr": {
+                    "pair": "SHIBEUR",
+                    "type": "buy",
+                    "ordertype": "limit",
+                    "price": "0.00001",
+                },
             },
             "SHIB-EUR",
         )
@@ -4737,7 +4778,10 @@ async def test_kraken_futures_49_fill_empty_unmatched_page_carries_proof_without
         cast(AsyncMock, executor._publish_stream_terminal_event).assert_awaited_once()
     else:
         cast(AsyncMock, executor._publish_cancel_event).assert_awaited_once_with(
-            cancel, OrderEventEnum.CANCELLED
+            cancel,
+            OrderEventEnum.CANCELLED,
+            cumulative_filled_quantity=pytest.approx(514.4),
+            holder=ANY,
         )
 
 

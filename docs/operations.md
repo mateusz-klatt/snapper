@@ -618,11 +618,18 @@ is the guard working as intended, not a regression.
 ### Ambiguous submits — the UNKNOWN order state
 
 On every venue client, an otherwise-successful submit response whose
-snapshot or venue order id is missing or empty is placement-unproven
+snapshot is missing or whose venue order id is unusable is placement-unproven
 and enters this ambiguity path; it never directly fabricates REJECTED.
+An id is usable when it is text that is not blank. It is never trimmed or
+converted from another type, so a null Kraken `txid` counts as missing.
 The same applies to a submit that fails *after the request may have left
 the process* (request timeout, connection reset, gateway 5xx, or an
 unparseable success body) where the adapter can establish that timing.
+
+Adoption has the same check. When a lookup finds the order but returns an
+unusable id, the executor logs CRITICAL and does not adopt it. The venue did
+answer, so this never counts as proof that the order is absent. The command
+stays unresolved and later sweeps ask again. Check the order on the venue.
 On the Kraken Spot
 ccxt path the same treatment covers a submit whose placement is simply
 *unproven*: a venue error ccxt could not classify — the bare
@@ -931,6 +938,163 @@ cancelled/expired confirm; rejections never retire) refuses late
 duplicate adopted frames. A failed adopted ACCEPTED publish parks on
 the executor and the 60s reconciliation loop retries it until it
 lands.
+
+### Order-resolution guard
+
+The in-flight timer controls when the engine can try its next order. The
+database decides whether it can commit that order. Each live CREATE or
+SUBMIT records an `order_resolution_guards` row in the same transaction as
+its command under the wallet execution fence. This includes strategy
+orders, manual REST and MCP orders, plan children, guard-scanner
+compensations and one-shot legs.
+
+When an order remains unresolved on a wallet, exchange and instrument,
+another order on that scope needs proof that it can only reduce exposure.
+The Kraken wallet snapshot must cover the entire exit after deducting
+other reservations and working orders, including claims on the same asset
+from other pairs. Each sibling claims its full sent quantity until its
+release is confirmed. An operator release awaiting confirmation and a
+closed order with conflicting fill evidence still count. A sibling with
+multiple claims counts once. Margin exits also require reduce-only. The
+command needs its own matching reservation. A projection checkpoint, a cached guard or
+the reduce-only flag alone cannot establish inventory. A failed proof
+raises `order-resolution-pending`. Wallet evidence that is missing, older than 90
+seconds or unreadable raises `live_wallet_exposure_unverifiable`. An exit does not
+give up on either code. A stop or trailing plan stays armed, retries with a backoff of 2 to 30 seconds and
+alerts after 60 seconds. After fresh evidence arrives, the close can therefore
+still wait up to 30 seconds. The alert also covers a committed close that expires
+without being sent and is replaced: it counts from the commit of the first close until the
+venue accepts or fills the close. A one-shot sell returns to the next poll until its exit deadline. A
+refused paired compensation goes to an operator at once, and a refused one-shot
+buy is an incident. Other orders are refused at once.
+Paper commands and cancels do not require a live CREATE guard.
+
+The outbox and executor both check the original admission. A legacy command
+without a matching guard remains blocked. Never create a replacement guard
+to authorize a replay. Kraken checks again in the wallet transaction before
+the send claim commits. If another guard has reopened since admission, the
+fresh wallet check must still prove a covered exit. Rotating a Kraken
+trading credential invalidates cached inventory in the same transaction.
+The new credential must supply fresh evidence before admission can resume.
+Recovery holds, owner resets and reopened generations
+cannot authorize a new send. Missing evidence and read failures hold the
+order for verification. A durable rejection prevents resubmission even
+before the coordinator sweeps the order.
+
+The coordinator checks for release after fills, rejections, cancels and
+expiry, and sweeps open guards every 15 seconds. The wallet fence precedes
+the per-order locks. Terminal fills and cancels require a venue cumulative
+quantity that agrees with durable bookings. Every terminal total must be
+finite and nonnegative. Conflicting totals, including zero and a positive
+quantity, keep the guard open. This is on purpose: no later report can show
+which total was right, so the guard stays open until an owner reset. A first
+report without a quantity is no contradiction, and a later one may supply it.
+An uncontradicted rejection can
+also end the order. A Kraken send claim requires the wallet's definitive
+rejection record as well. Conflicting wallet activity requires review.
+The absence of venue events is sufficient only for a
+proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
+A wallet `started` marker rules out this absence proof even if the command
+has since expired. Elapsed time alone never releases a guard.
+
+The sweep identifies each order by wallet, exchange, client order ID and
+guard generation. When wallets share a client order ID, the coordinator
+defers an ambiguous notification to the next scoped sweep. A proof that
+finishes after the guard reopens can only release the generation it read.
+Conflicting venue order IDs, instruments, sides or shard identities
+prevent automatic release.
+
+Fill dedupe is durable as well. Every booked fill is written to
+`order_booked_fills` in the checkpoint transaction that books it. The table
+has a unique key on wallet, exchange, client order id and venue execution id.
+A fill already booked before a restart is dropped before it reaches the
+engine. Consistent redeliveries of the same identified execution contribute
+one quantity to the proof. A cumulative report alone adds no extra fill.
+Each booking needs a matching native execution or trade identifier on the
+same shard. The guard stays open when a receipt has no matching execution,
+even if the total equals a terminal report. Once the individual deltas
+account for the full quantity, an identified cumulative status report
+needs no separate receipt. Each running total must agree directly with
+both the reported and the booked fills up to that point. The proof checks
+totals in increasing order and can place fills that lack a running total
+together in one gap or at the end. More ambiguous sequences stay guarded.
+Without complete deltas, only a single identified execution with one
+receipt matching its cumulative quantity can pass. Contradictory details and
+unidentified positive cumulative fills keep the order guarded.
+
+When a live fill lacks a unique venue execution identifier and
+no durable alias can establish it, the coordinator logs an ERROR and holds
+the order (`fill_without_exec_id`) until an audited owner reset. A reset
+records the public IDs of the unidentified events reviewed under the order
+lock. A later observation with a new ID needs its own review, even when its
+timestamp precedes the reset. A reset cannot authorize replay.
+A terminal update with
+zero size delta and no fee can still settle the order status without a new
+booking. During recovery the event must identify one matching engine shard
+before the coordinator can adopt a booking. It withholds
+the affected position projection. Proven reductions and unrelated wallets
+remain available. If the hold cannot be persisted, recovery fails closed.
+If a checkpoint still meets a duplicate, the database refuses the whole
+checkpoint. The coordinator then logs a CRITICAL `checkpoint for ... refused`
+line, stops checkpointing that shard and marks its projection as no longer
+certified until a restart recovers it from the database.
+
+A rejection contradicted by an acceptance, a terminal report or a fill is
+stored as a `rejection_contradicted` hold. If the rejection already released
+the guard, the coordinator reopens a new generation before rearming the
+engine. When the reconciler restores a rejected live order to accepted,
+it records the hold in the same transaction as the command update. This
+also protects a guarded order whose acceptance notification was lost.
+A held guard requires an audited reset.
+
+A fill can still arrive after a cancellation or an owner reset released the
+guard. The venue event writer reopens the guard in the same transaction as
+the new fill evidence. This includes a redelivered execution that was never
+booked. A consistent replay of an already booked execution leaves the guard
+released. The coordinator also checks the guard before applying a live fill
+and logs a warning if it reopens the guard itself.
+
+The new generation blocks increases in exposure until the recorded fills
+and the venue's cumulative quantity agree again. If a guard reopens after
+a reset, reconcile the venue executions with the latest checkpoint before
+considering another reset. If the coordinator cannot persist the reopen,
+it withholds the fill and marks the projection uncertified. Conflicting
+spot financing evidence also prevents the fill from entering the booking
+queue.
+
+Recovery review: when the executor cannot restore a live order on start-up,
+it opens or reopens the order's guard and holds it (`recovery_review`). New
+exposure on that wallet and instrument stays refused until an owner reset,
+not only flagged in the executor heartbeat.
+
+On start-up the coordinator rebuilds the guards from the database. It opens
+guards for recovered active live orders that lack one, and books the fills
+that the recovered checkpoint already contains. A restart never clears a
+guard.
+
+Alerts: an unresolved order logs a WARNING after 2 minutes and an ERROR after
+15 minutes, once per level. The reconciler heartbeat
+(`system.heartbeats.reconciler.{exchange}`) turns WARNING or ERROR at the same
+ages. Its meta carries `unresolved_order_count`,
+`oldest_unresolved_order_seconds` and up to ten
+`unresolved_client_order_ids`.
+
+Runbook for a guard that stays unresolved:
+
+1. Read the client order id from the alert or the heartbeat meta.
+2. Check the order at the venue: is it open, and what quantity did it fill?
+3. If it is open, cancel it at the venue and wait for the next sweep.
+4. If the venue's fill does not match the booked position, repair the
+   position first.
+5. Once the position is right, release the guard with
+   [`snapper order-resolution-reset`](cli.md#order-resolution-reset). Run it
+   with `--dry-run` first.
+
+Orders that were partially filled and still open when this guard was
+deployed have no booked fills to prove against, by design: they stay guarded
+until the venue position is checked and this reset is run. Holds
+(`rejection_contradicted`, `fill_without_exec_id`, `recovery_review`) also
+need this reset.
 
 ### Private fill-stream supervision
 

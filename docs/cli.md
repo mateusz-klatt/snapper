@@ -1389,6 +1389,51 @@ snapper live-wallet-release --wallet WALLET --client-order-id ID --operator USER
 
 Errors are printed to stderr.
 
+### `order-resolution-reset`
+
+Releases order-resolution guards of one live wallet and instrument when proof
+cannot release them. While a guard is open, the engine refuses every order on
+that wallet and instrument that could increase exposure. An order passes only
+when the fresh Kraken wallet snapshot proves that it can only reduce exposure,
+after other reservations and working orders are deducted. See
+[Order-resolution guard](operations.md#order-resolution-guard) for when a
+guard opens and when proof releases it. Check the venue first: after the reset,
+the engine trusts its booked position for that instrument again.
+
+The operator must be an active user whose role has `configure:system`, which
+only `admin` has. With `--client-order-id`, one guard is released. Without it,
+every open guard of the wallet and instrument is released. The `owner_reset`
+facts and one `control` audit row (`transport=cli`,
+`message_type=order-resolution-reset`) commit in one transaction. The row holds
+the operator, the scope, the reason and every released order with its booked
+quantity and hold. For a `fill_without_exec_id` hold, the release fact
+records the event IDs under review in `detail.reviewed_fill_ids`.
+Recovery can raise a new hold for any unidentified fill outside that set.
+A running coordinator picks the release up within 15 seconds.
+
+```bash
+snapper order-resolution-reset --wallet WALLET --exchange kraken --instrument BTC-EUR --operator USER --reason TEXT
+```
+
+**Options:**
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `--wallet` | string | (required) | Live wallet public id |
+| `--exchange` | string | (required) | Exchange of the guarded orders |
+| `--instrument` | string | (required) | Instrument of the guarded orders |
+| `--client-order-id` | string | all | Release only this order's guard |
+| `--operator` | string | (required) | Public id or username of an active administrator |
+| `--reason` | string | (required) | Why the position is known to be right, stored on the audit row |
+| `--dry-run` | flag | off | List what would be released and write nothing |
+
+**Exit codes:**
+
+- `0` — The guards were printed. A run without `--dry-run` also committed the release and its audit row.
+- `1` — The operator is not an active administrator, no open guard matches, an argument is invalid, or the database refused the write.
+
+Errors are printed to stderr.
+
 ## Symbol Synchronization
 
 ### `update-kraken-symbols`
@@ -2404,6 +2449,7 @@ snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
   contiguous, gap-free execution range proof, so restoring executions is
   refused. An anchor-aware offline replay is required before executions
   can be restored; that path does not yet exist.
+- **User exception (restore refused):** `snapper restore --table users` fails closed with `UserRestoreUnsupportedError` because `user_trading_caps` is not archived, so restoring `users` alone would reintroduce accounts without their trading limits until a paired `users+caps` archive protocol exists.
 
 ## Encryption Management
 

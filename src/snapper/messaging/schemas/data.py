@@ -714,8 +714,8 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
             zero-coerced).
         unrealized_pnl: Mark-based unrealized profit/loss — honest
             NULL when no usable mark or entry exists.
-        realized_pnl: Realized profit/loss (execution-fee-exclusive,
-            funding-inclusive).
+        realized_pnl: Realized profit/loss net of quote- and base-denominated
+            execution fees and funding accruals.
         mark_price: Last valid 1m candle close, including aged closes.
         marked_at: Compatibility field for the mark's evidence time.
         mark_as_of: Candle evidence time, null when the mark is unavailable.
@@ -1043,6 +1043,8 @@ class OrderEventData(StrictDataSchema[Literal["order_event"]]):
         instrument: Trading pair symbol.
         event: Event type matching topic suffix (OrderEventType).
         reason: Optional rejection, cancellation, or ambiguity diagnostic reason.
+        cumulative_filled_quantity: Venue-reported gross fill at cancellation or expiry,
+            in order units (contracts for futures).
     """
 
     type: Literal["order_event"] = "order_event"
@@ -1052,6 +1054,9 @@ class OrderEventData(StrictDataSchema[Literal["order_event"]]):
     instrument: str
     event: OrderEventType
     reason: str | None = None
+    cumulative_filled_quantity: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
     wallet_public_id: str = ""
     operator_public_id: str | None = None
     user_public_id: str | None = None

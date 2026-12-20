@@ -59,9 +59,11 @@ from snapper.core.types import MarketDataExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
+from snapper.data.valuation_symbols import list_valuation_symbols
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_sdk_patches import _RECONNECT_LIMIT
@@ -91,12 +93,14 @@ from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupRepairWindow
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
 from snapper.messaging.publishers.minute_completion import live_from_minute
+from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.topics.builders import parse_market_topic
 
 apply_kraken_retry_after_honoring()
@@ -125,6 +129,12 @@ _STRATEGY_SYMBOL_REFRESH_S: Final = 60.0
 _STRATEGY_SYMBOL_FAILURE_RETRY_S: Final = 10.0
 _STRATEGY_SYMBOL_READ_TIMEOUT_S: Final = 5.0
 _STRATEGY_CATCHUP_PREFIX_LIMIT: Final = 5
+_DERIVED_VALUATION_SYMBOL_LIMIT: Final = 8
+"""Most pairs added to the fixed priority list for what the wallets hold.
+
+With the twelve fixed pairs and two priority slots per one-minute pass, a full
+rotation takes ten minutes, inside the fifteen minutes that P&L repairs itself.
+"""
 _LIVENESS_RECOVERY_THRESHOLD_S: Final[int] = 60
 """Message-silence threshold (seconds) before Spot liveness recovery fires.
 
@@ -576,6 +586,9 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         self._startup_liveness_armed = False
         self._candle_catchup: KrakenCandleCatchup | None = None
         self._strategy_symbols = _KrakenStrategySymbols()
+        self._derived_valuation_symbols: tuple[str, ...] = ()
+        self._valuation_symbol_read_failed = False
+        self._valuation_symbols_over_limit = False
         self._strategy_symbol_refresh_at = -math.inf
         self._strategy_symbol_refresh_task: asyncio.Task[None] | None = None
         self._strategy_symbol_read_failed = False
@@ -1388,7 +1401,11 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         Returns:
             True for a symbol a running strategy reads or a catchup priority symbol.
         """
-        return key.symbol in self._strategy_symbols or key.symbol in CatchupPolicy.priority_symbols
+        return key.symbol in self._strategy_symbols or key.symbol in self._valuation_symbols()
+
+    def _valuation_symbols(self) -> tuple[str, ...]:
+        """Name the fixed valuation pairs and the cached ones for what is held."""
+        return (*CatchupPolicy.priority_symbols, *self._derived_valuation_symbols)
 
     def _candle_repair_priority_symbols(self) -> _KrakenStrategySymbols | None:
         """Use cached strategy subscriptions while a bounded refresh runs independently."""
@@ -1396,7 +1413,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             return None
         if self.running and (
             self._strategy_symbol_read_failed
-            or not self._voided_candle_windows.isdisjoint(self._pending_candle_repairs)
+            or not self._pending_candle_repairs.keys().isdisjoint(self._voided_candle_windows)
         ):
             retry_at = self._request_strategy_symbol_refresh()
             if self._strategy_symbol_read_failed:
@@ -1419,7 +1436,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         if not force and now < self._strategy_symbol_refresh_at:
             return self._strategy_symbol_refresh_at
         self._strategy_symbol_refresh_at = now + _STRATEGY_SYMBOL_REFRESH_S
-        task = asyncio.create_task(self._refresh_strategy_symbols())
+        task = asyncio.create_task(self._refresh_priority_symbols())
         self._strategy_symbol_refresh_task = task
         self._recovery_tasks.add(task)
         task.add_done_callback(self._recovery_tasks.discard)
@@ -1431,6 +1448,43 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             return None
         self._request_strategy_symbol_refresh(force=True)
         return self._strategy_symbol_refresh_task
+
+    async def _refresh_priority_symbols(self) -> None:
+        """Refresh both cached sets side by side, each within its own time limit."""
+        await asyncio.gather(self._refresh_strategy_symbols(), self._refresh_valuation_symbols())
+
+    async def _refresh_valuation_symbols(self) -> None:
+        """Replace the cached pairs that value the open positions and balances.
+
+        A failed read keeps the last set, and the fixed pairs always stay. Logs
+        never name or count the pairs, because they tell what the wallets hold.
+        """
+        try:
+            async with asyncio.timeout(_STRATEGY_SYMBOL_READ_TIMEOUT_S):
+                candidates = await list_valuation_symbols(self._require_repository())
+            roster = set(self._catchup_symbols(self.symbols)).difference(
+                CatchupPolicy.priority_symbols
+            )
+            needed = tuple(symbol for symbol in candidates if symbol in roster)
+            derived = needed[:_DERIVED_VALUATION_SYMBOL_LIMIT]
+            over_limit = needed != derived
+            if over_limit and not self._valuation_symbols_over_limit:
+                logger.warning(
+                    "Kraken candle recovery has more valuation pairs than its priority limit; "
+                    "the rest wait for the roster sweep"
+                )
+            self._valuation_symbols_over_limit = over_limit
+            if derived != self._derived_valuation_symbols:
+                self._derived_valuation_symbols = derived
+                self._reclassify_candle_repair_protection()
+                self._apply_fast_dark_recovery()
+            self._valuation_symbol_read_failed = False
+        except Exception as error:
+            if not self._valuation_symbol_read_failed:
+                logger.warning(
+                    "Kraken candle recovery valuation lookup failed ({})", type(error).__name__
+                )
+            self._valuation_symbol_read_failed = True
 
     async def _refresh_strategy_symbols(self) -> None:
         """Replace the cached native symbols and prefixes after a successful read."""
@@ -1549,23 +1603,143 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         timeframes = [tf for tf in self.settings.timeframes if tf in SUPPORTED_SYNTHESIS_TIMEFRAMES]
         if not timeframes:
             return
+        now = datetime.now(UTC)
         rows = await self._require_repository().get_candles(
             symbol,
             "1m",
             repair_read_start(start, timeframes),
             end - timedelta(microseconds=1),
             ExchangeEnum.KRAKEN,
-            datetime.now(UTC),
+            now,
             limit=_CATCHUP_REPAIR_SOURCE_ROW_LIMIT,
             order="asc",
         )
-        for window in complete_repair_windows(rows, start, end, timeframes):
+        windows = complete_repair_windows(rows, start, end, timeframes)
+        revised_windows = [window for window in windows if not window.minutes.isdisjoint(changed)]
+        unchanged_windows = [window for window in windows if window.minutes.isdisjoint(changed)]
+        for window in revised_windows:
             self._schedule_seeded_incomplete_candle_repair_key(
                 _CandleRepairKey(symbol, window.timeframe, window.begin),
                 window.minutes,
                 historical_only=True,
-                revised=not window.minutes.isdisjoint(changed),
+                revised=True,
             )
+        existing = await self._existing_higher_tf_windows(symbol, unchanged_windows, rows)
+        for window in unchanged_windows:
+            if (window.timeframe, window.begin) in existing:
+                continue
+            self._schedule_seeded_incomplete_candle_repair_key(
+                _CandleRepairKey(symbol, window.timeframe, window.begin),
+                window.minutes,
+                historical_only=True,
+                revised=False,
+            )
+
+    async def _existing_higher_tf_windows(
+        self,
+        symbol: str,
+        windows: list[CatchupRepairWindow],
+        source_rows: list[CandleRow],
+    ) -> set[tuple[str, datetime]]:
+        """Read which unchanged higher-timeframe windows already match their 1m sources.
+
+        Uses ``as_of=None`` so PostgreSQL and SQLite read current active rows through
+        the partial unique index ``uq_candle_itf_open``. Only complete rows that either
+        hold non-synthesized authority or match the OHLCV/vwap/trades derived from
+        ``source_rows`` are skipped, so stale synthesized bars after restarts or
+        evictions are still repaired.
+
+        Args:
+            symbol: Canonical symbol whose higher-timeframe rows are checked.
+            windows: Complete closed windows with no changed source minute.
+            source_rows: Committed 1m rows already loaded for ``symbol``.
+
+        Returns:
+            ``(timeframe, open_at)`` pairs whose persisted higher-timeframe row is
+            already complete and consistent with ``source_rows``.
+        """
+        if not windows:
+            return set()
+        by_timeframe: dict[str, dict[datetime, CatchupRepairWindow]] = {}
+        for window in windows:
+            by_timeframe.setdefault(window.timeframe, {})[window.begin] = window
+        source_by_minute = {row["open_at"]: row for row in source_rows if row["complete"]}
+        repository = self._require_repository()
+        existing: set[tuple[str, datetime]] = set()
+        for timeframe, window_by_begin in by_timeframe.items():
+            persisted = await repository.get_candles(
+                symbol,
+                timeframe,
+                min(window_by_begin),
+                max(window_by_begin),
+                ExchangeEnum.KRAKEN,
+                None,
+                complete=True,
+                order="asc",
+            )
+            for row in persisted:
+                matched = window_by_begin.get(row["open_at"])
+                if (
+                    matched is not None
+                    and row["timeframe"] == timeframe
+                    and row["complete"]
+                    and self._persisted_higher_tf_matches_sources(
+                        symbol, matched, row, source_by_minute
+                    )
+                ):
+                    existing.add((timeframe, row["open_at"]))
+        return existing
+
+    def _persisted_higher_tf_matches_sources(
+        self,
+        symbol: str,
+        window: CatchupRepairWindow,
+        persisted: CandleRow,
+        source_by_minute: dict[datetime, CandleRow],
+    ) -> bool:
+        """Return whether a persisted higher-timeframe row already equals its 1m sources.
+
+        Args:
+            symbol: Canonical symbol owning the window.
+            window: Complete closed higher-timeframe window being checked.
+            persisted: Active complete higher-timeframe row read from storage.
+            source_by_minute: Committed 1m rows indexed by ``open_at``.
+
+        Returns:
+            True when repairing the window would be a no-op against storage.
+        """
+        if persisted["source"] != "synthesized":
+            return True
+        window_end = window.begin + timedelta(seconds=window_seconds(window.timeframe))
+        repair_aggregator = CandleAggregator(
+            [window.timeframe], live_epoch=window.begin, forward_fill=True
+        )
+        for minute in sorted(window.minutes):
+            repair_aggregator.fold(self._candle_update_from_row(source_by_minute[minute], symbol))
+        persisted_values: tuple[object, ...] = (
+            persisted["open"],
+            persisted["high"],
+            persisted["low"],
+            persisted["close"],
+            persisted["volume"],
+            persisted["vwap"],
+            persisted["trades"],
+        )
+        return any(
+            timeframe == window.timeframe
+            and candidate.interval_begin == window.begin
+            and persisted_values
+            == (
+                candidate.open,
+                candidate.high,
+                candidate.low,
+                candidate.close,
+                candidate.volume,
+                candidate.vwap,
+                candidate.trades,
+            )
+            for timeframe, candidate in repair_aggregator.flush(window_end)
+        )
 
     async def _start_extra_background_tasks(
         self, symbols_to_subscribe: list[str]
@@ -1597,6 +1771,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                     insert_missing=self._insert_catchup_candle_rows,
                     correct_zero=self._correct_catchup_candle_rows,
                     strategy_priority=self._catchup_strategy_priority,
+                    valuation_priority=lambda: self._derived_valuation_symbols,
                     refresh_strategy=self._refresh_catchup_strategy_symbols,
                     pending_identity=self._catchup_pending_identity,
                     interrupted_hour=self._interrupted_strategy_hour,
@@ -1716,20 +1891,20 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
     def _apply_fast_dark_recovery(self) -> None:
         """Offer the priority and strategy trade streams for early dark recovery.
 
-        The catchup's priority symbols and the symbols running strategies read
+        The valuation pairs and the symbols running strategies read
         exactly are listed; broad prefixes do not count. The tracker still
         recovers a listed stream early only while its own data arrives
         in most recent minutes, so a listed but quiet or never-streaming symbol keeps the
         long threshold. The list is set when background tasks start and again
         on each strategy roster refresh; in native candle mode the roster is
         refreshed only by the trade-built catchup, so there the list normally
-        holds the static priority symbols.
+        holds the fixed valuation pairs.
         """
         client = self._exchange_client
         if client is None:
             return
         client.set_fast_trade_dark_recovery(
-            frozenset(CatchupPolicy.priority_symbols) | self._strategy_symbols.symbols
+            frozenset(self._valuation_symbols()) | self._strategy_symbols.symbols
         )
 
     def _replay_subscription_first(self, subscription: dict[str, object]) -> bool:
@@ -1750,13 +1925,13 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         symbols = subscription.get("symbol")
         if not isinstance(symbols, list):
             return False
-        exact = self._strategy_symbols.symbols
+        first = self._strategy_symbols.symbols.union(self._valuation_symbols())
         for wire in symbols:
             try:
                 native = kraken_websocket_to_native(str(wire))
             except ValueError:
                 continue
-            if native in CatchupPolicy.priority_symbols or native in exact:
+            if native in first:
                 return True
         return False
 

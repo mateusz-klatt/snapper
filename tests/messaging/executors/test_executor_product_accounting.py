@@ -164,6 +164,7 @@ def _bind_product_intent(executor: ProductGuardExecutor, command: TradeCommandRo
     repository.get_active_create_command_by_client_order_id = AsyncMock(side_effect=lookup)
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=require)
     executor.repository = repository
+    executor._require_dispatch_guard = AsyncMock()
 
 
 def _snapshot(instrument: str, status: ExchangeOrderStatusEnum) -> ExchangeOrderSnapshot:
@@ -325,7 +326,9 @@ async def test_existing_unsupported_product_order_can_still_be_cancelled(
     )
     await executor._process_cancel(cancel)
     client.cancel_order.assert_awaited_once_with("existing-product-order", "AAPL")
-    publish.assert_awaited_once_with(cancel, OrderEventEnum.CANCELLED)
+    publish.assert_awaited_once_with(
+        cancel, OrderEventEnum.CANCELLED, cumulative_filled_quantity=None, holder=None
+    )
     policy.assert_not_called()
 
 

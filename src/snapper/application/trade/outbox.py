@@ -27,6 +27,11 @@ from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
+from snapper.data.order_resolution_dispatch import DispatchRejectedError
+from snapper.data.order_resolution_dispatch import require_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandDispatchUpdate
 from snapper.data.repository_types import TradeCommandRow
@@ -186,6 +191,19 @@ class _ScanSweep:
     cancel_probe: _ReadinessProbe | None = None
     pair_probe: _ReadinessProbe | None = None
     next_turn: _ScanTurn = _ScanTurn.CANCEL_OR_PAIR
+
+
+def _dispatch_update(cmd: TradeCommandRow) -> TradeCommandDispatchUpdate:
+    """Build the same dispatch CAS for a new publish and a proven older delivery."""
+    bus_time = datetime.now(UTC)
+    return TradeCommandDispatchUpdate(
+        public_id=cmd["public_id"],
+        bus_time=bus_time,
+        session_id=cmd["session_id"],
+        sequence_id=cmd["sequence_id"],
+        dispatched_at=bus_time,
+        attempt_count=cmd["attempt_count"] + 1,
+    )
 
 
 def _keyset_cursor(cmd: TradeCommandRow) -> tuple[datetime, str, int]:
@@ -922,7 +940,14 @@ class OutboxDispatcher:
         if age_s <= ttl:
             return _ExpiryOutcome.INELIGIBLE
         try:
-            if await self._repo.has_order_submit_evidence(cmd["client_order_id"]):
+            identity = (
+                cmd["client_order_id"]
+                if cmd["mode"] == "paper"
+                else GuardKey(
+                    cmd["wallet_public_id"] or "", cmd["exchange"], cmd["client_order_id"]
+                )
+            )
+            if await self._repo.has_order_submit_evidence(identity):
                 if publish_on_evidence:
                     logger.warning(
                         f"OutboxDispatcher: command {cmd['public_id']} is stale "
@@ -967,6 +992,68 @@ class OutboxDispatcher:
         await self._invoke_expire_callback(cmd)
         return _ExpiryOutcome.HANDLED
 
+    async def _recover_prior_delivery(self, command: TradeCommandRow, *, rejected: bool) -> None:
+        """Recover the missed CAS without publishing again.
+
+        A matching refusal can close the command. Other delivery evidence
+        needs the normal lifecycle fold, including UNKNOWN and local
+        breaker or interlock dispositions interrupted by a restart.
+        """
+        try:
+            if rejected:
+                now = datetime.now(UTC)
+                await self._repo.cas_trade_command_status(
+                    public_id=command["public_id"],
+                    expected_status=TradeCommandStatusEnum.CREATED,
+                    new_status=TradeCommandStatusEnum.REJECTED,
+                    bus_time=now,
+                    session_id=command["session_id"],
+                    sequence_id=command["sequence_id"],
+                    terminal_at=now,
+                    last_error="live CREATE already rejected",
+                )
+            else:
+                await self._repo.bulk_dispatch_trade_commands([_dispatch_update(command)])
+        except Exception:
+            self._record_retry_failure(
+                command,
+                error_message=f"Cannot recover delivered CREATE {command['public_id']}",
+                reason="delivered CREATE status write failed",
+                include_traceback=True,
+                blocks_shard=False,
+            )
+            return
+        self._retry.pop(command["public_id"], None)
+        self._retire_sweep_blockers({command["shard_key"]: frozenset({_command_order(command)})})
+
+    async def _guard_permits_dispatch(self, command: TradeCommandRow) -> bool:
+        """Never send live CREATEs missing original admission, even across a deployment."""
+        if command["mode"] == "paper":
+            return True
+        key = GuardKey(
+            command["wallet_public_id"] or "", command["exchange"], command["client_order_id"]
+        )
+        try:
+            await require_dispatch_guard(
+                self._repo, key, command["instrument"], command["side"], command["quantity"]
+            )
+        except DispatchRejectedError:
+            await self._recover_prior_delivery(command, rejected=True)
+            return False
+        except DispatchAlreadyDeliveredError:
+            await self._recover_prior_delivery(command, rejected=False)
+            return False
+        except DispatchGuardUnavailableError as exc:
+            self._record_retry_failure(
+                command,
+                error_message=f"Outbox holds live CREATE {command['public_id']}: {exc}",
+                reason="order-resolution evidence unavailable",
+                include_traceback=False,
+                blocks_shard=False,
+            )
+            return False
+        return True
+
     async def _material_permits_dispatch(self, command: TradeCommandRow) -> bool:
         """Hold a durably blocked logical CREATE with backoff while retaining healthy peers.
 
@@ -996,7 +1083,7 @@ class OutboxDispatcher:
                 blocks_shard=False,
             )
             return False
-        return True
+        return await self._guard_permits_dispatch(command)
 
     async def _publish_or_hold(self, cmd: TradeCommandRow) -> bool:
         """Publish when possible and hold only unresolved cancels without mutation.
@@ -1064,15 +1151,7 @@ class OutboxDispatcher:
                     )
             return None
         self._retry.pop(cmd["public_id"], None)
-        bus_time = datetime.now(UTC)
-        return TradeCommandDispatchUpdate(
-            public_id=cmd["public_id"],
-            bus_time=bus_time,
-            session_id=cmd["session_id"],
-            sequence_id=cmd["sequence_id"],
-            dispatched_at=bus_time,
-            attempt_count=cmd["attempt_count"] + 1,
-        )
+        return _dispatch_update(cmd)
 
     async def _handle_expire_only(self, cmd: TradeCommandRow) -> None:
         """Verify material consistency then expire a stale shard-deferred row without publishing.

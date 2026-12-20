@@ -13,6 +13,7 @@ from sqlalchemy import JSON
 from sqlalchemy import BigInteger
 from sqlalchemy import Boolean
 from sqlalchemy import CheckConstraint
+from sqlalchemy import ColumnElement
 from sqlalchemy import DateTime
 from sqlalchemy import Float
 from sqlalchemy import ForeignKeyConstraint
@@ -29,6 +30,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -99,6 +101,18 @@ def is_open_ended_version(known_to: datetime) -> bool:
 
     Returns:
         True only when the version is still open-ended.
+    """
+    return known_to == KNOWN_TO_MAX
+
+
+def where_current_revision(known_to: InstrumentedAttribute[datetime]) -> ColumnElement[bool]:
+    """Select the latest committed version regardless of wall-clock skew.
+
+    Args:
+        known_to: Temporal model column holding the exclusive version end.
+
+    Returns:
+        The sentinel predicate for the current version of a temporal row.
     """
     return known_to == KNOWN_TO_MAX
 
@@ -362,6 +376,7 @@ _CK_PAIRING_MODE = "pairing_mode IN ('auto', 'manual')"
 _KNOWN_TO_ACTIVE_PG = text("known_to = '9999-12-31T23:59:59+00:00'")
 _KNOWN_TO_ACTIVE_SQLITE = text("known_to = '9999-12-31 23:59:59.000000'")
 _PAIRED_GROUP_ID_NOT_NULL = text("paired_group_id IS NOT NULL")
+_VENUE_FILL_OBSERVED = text("event_type = 'fill_observed'")
 _NOTIFICATION_DEVICE_ACTIVE_PG = text(
     "known_to = '9999-12-31T23:59:59+00:00' AND token_status = 'active'"
 )
@@ -1565,9 +1580,11 @@ class Position(TemporalMixin, Base):
     venue-event WATERMARK consumed into this state, not the exact causal
     fill: recovery may advance it over non-fill lifecycle events and
     funding changes ``realized_pnl`` without advancing it (funding
-    provenance lives in the accrual ledger). ``realized_pnl`` is
-    execution-fee-exclusive but funding-inclusive, mirroring
-    TradeService semantics.
+    provenance lives in the accrual ledger). ``realized_pnl`` is net of
+    quote- and base-denominated execution fees and funding accruals,
+    mirroring TradeService semantics. Unpriced third-currency fees are
+    excluded from quote cash and ``realized_pnl`` and handled in the
+    P&L timeline via FX conversion.
     """
 
     __tablename__ = "positions"
@@ -3587,6 +3604,20 @@ class VenueEvent(TemporalMixin, Base):
     __tablename__ = "venue_events"
     __table_args__ = (
         Index("ix_venue_events_shard_id", "shard_key", "id"),
+        Index(
+            "ix_venue_events_fill_shard_exec",
+            "shard_key",
+            "exec_id",
+            sqlite_where=_VENUE_FILL_OBSERVED,
+            postgresql_where=_VENUE_FILL_OBSERVED,
+        ),
+        Index(
+            "ix_venue_events_fill_shard_trade",
+            "shard_key",
+            "trade_id",
+            sqlite_where=_VENUE_FILL_OBSERVED,
+            postgresql_where=_VENUE_FILL_OBSERVED,
+        ),
         Index("ix_venue_events_command_public_id", "command_public_id"),
         Index(
             "ix_venue_events_public_id",
@@ -4327,6 +4358,92 @@ class LiveWalletObservation(Base):
     evidence: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
     spent: Mapped[bool] = mapped_column(Boolean)
     """Whether this snapshot closed a filled reservation and cannot confirm another."""
+
+
+class OrderResolutionGuard(Base):
+    """Immutable guard for one live order that may still change its wallet's position.
+
+    The engine refuses new exposure on the guard's wallet and instrument while
+    any guard there has no ``released`` fact. Facts are append-only, so the
+    release and its audit can never be rewritten.
+    """
+
+    __tablename__ = "order_resolution_guards"
+    __table_args__ = (
+        Index("ix_order_resolution_guards_scope", "wallet_public_id", "exchange", "instrument"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True, default=0)
+    """Zero when the command commits; a contradiction after a release opens the next one."""
+    instrument: Mapped[str] = mapped_column(String(64))
+    side: Mapped[str] = mapped_column(String(4))
+    quantity: Mapped[float] = mapped_column(Float)
+    opened_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class OrderResolutionFact(Base):
+    """One append-only fact about a guard: ``hold`` or ``released``.
+
+    The primary key admits one fact of each kind per guard, so a release is
+    recorded once. A ``released`` fact names its kind (``proof`` or
+    ``owner_reset``), who released it and why.
+    """
+
+    __tablename__ = "order_resolution_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["wallet_public_id", "exchange", "client_order_id", "generation"],
+            [
+                "order_resolution_guards.wallet_public_id",
+                "order_resolution_guards.exchange",
+                "order_resolution_guards.client_order_id",
+                "order_resolution_guards.generation",
+            ],
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fact: Mapped[str] = mapped_column(String(16), primary_key=True)
+    recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+    kind: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(128))
+    reason: Mapped[str] = mapped_column(String(512))
+    detail: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
+
+
+class OrderBookedFill(Base):
+    """One execution the consumer booked into a position, written with its checkpoint.
+
+    The unique key makes a second booking of the same execution of the same
+    order fail inside the booking transaction, so the projection and this
+    record can never disagree.
+    """
+
+    __tablename__ = "order_booked_fills"
+    __table_args__ = (
+        UniqueConstraint(
+            "wallet_public_id",
+            "exchange",
+            "client_order_id",
+            "exec_key",
+            name="uq_order_booked_fills_order_exec",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(String(36))
+    exchange: Mapped[str] = mapped_column(String(32))
+    client_order_id: Mapped[str] = mapped_column(String(64))
+    exec_key: Mapped[str] = mapped_column(String(192))
+    quantity: Mapped[float] = mapped_column(Float)
+    shard_key: Mapped[str] = mapped_column(String(256))
+    booked_at: Mapped[datetime] = mapped_column(TZDateTime())
 
 
 class WalletCredential(TemporalMixin, Base):

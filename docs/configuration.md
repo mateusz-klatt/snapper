@@ -861,7 +861,9 @@ administrator can release them one by one with
 The other refusals are `live_wallet_exposure_cap_exceeded` and
 `live_wallet_exposure_unverifiable`, which means that account evidence is
 missing, failed, or older than 90 seconds. The executor refreshes it at
-startup, during reconciliation, and before each submit.
+startup, during reconciliation, and before each submit. A stop, trailing stop
+or one-shot sell refused with `live_wallet_exposure_unverifiable` tries again;
+an entry does not.
 
 Two cases need an operator: Kraken reports a finished order with an executed
 quantity that is missing or larger than reserved, or it acknowledged an order
@@ -884,21 +886,20 @@ limited to one order's per-order cap. It grows with every stale pair.
 
 Migration 0082 refuses a schema downgrade while any of its three ledger tables has rows.
 
-The standalone `scripts/test_live_orders.py` probe requires
-`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, a released
-live halt latch, and a proven EUR notional bound for each submit. It rejects
-orders whose instrument or price evidence cannot support the shared valuation.
-Kraken spot probes use the same wallet reservation and require a unique
-configured Kraken credential. Exposure increases also need a sealed wallet
-and account, fresh equity below the limit, no recent breach and no pending funding.
-The latch is checked in the transaction that
-claims the send. When a stop commits while a probe is on the wire, the probe
-tries to cancel it and reports the stop. That cancel is best effort, so an
-aggressive probe can still fill.
-Kraken spot verifies CCXT volume and limit-price formatting before AddOrder.
-Walutomat and Kraken Futures lack a transactional halt check at send time.
-Live submissions and probes return `live_halt_unfenced_venue` even with
-the latch released. Cancels and paper trading are unaffected.
+The standalone `scripts/test_live_orders.py` scenarios create fresh client
+order IDs without durable CREATE admission. The probe refuses these live
+orders even with `--allow-live-orders` and `live_trading_mode=enabled`.
+A mode read, an EUR notional bound and valid credentials cannot substitute
+for the original command and its [order-resolution guard](operations.md#order-resolution-guard).
+Kraken verifies both records again when claiming the send under the wallet
+fence. The direct Walutomat and Futures probe paths also refuse live orders.
+
+The halt and loss checks still apply to admitted Kraken spot orders. When
+a stop commits while a probe is on the wire, cancellation is best effort
+and a marketable order can still fill. Walutomat and Kraken Futures lack
+a transactional halt check at send time. Live submissions return
+`live_halt_unfenced_venue` even with the latch released. Cancels and paper
+trading are unaffected.
 
 With open positions, use the [live halt](operations.md#wallet-wide-live-halt)
 first. Leave the mode enabled for proven reductions until the wallet is flat.
@@ -985,7 +986,15 @@ The typed `CatchupPolicy.priority_symbols` defaults to `XRP-EUR`, `EUR-USD`,
 `USDT-USD`, `XRP-USD` and `SOL-USD`, restricted to the actual persisted subscription roster.
 These pairs value wallets and convert currencies. Without a running strategy, each
 of the twelve is visited at least once every six regular passes. The list is fixed
-in code and does not follow the wallet's holdings. The first pass visits the first three priority symbols immediately. Later passes
+in code and is a minimum. In `trade_built` mode the publisher adds up to eight
+persisted Kraken pairs that value what is held now: the spot pairs of open
+positions, and the USD pairs of their quote currencies and of nonzero wallet
+balances. Live accounts come before paper ones, and positions before balances. The set
+is read at start, at most once a minute afterwards, and on a reconnect. A failed read
+keeps the last set, and the feed never waits for it. With all eight, each pair is
+visited at least once every ten passes. Pairs of running strategies share the same
+two slots and make the rotation longer. A warning says when more than eight pairs
+qualify; logs never name them. The first pass visits the first three priority symbols immediately. Later passes
 reserve two rotating priority slots and one independent fair slot, reusing spare
 capacity when either pool is small. The fair attempt comes first so an expired
 pass budget cannot repeatedly skip it; pool cursors advance only when a symbol

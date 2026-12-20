@@ -74,6 +74,7 @@ from snapper.data.protective_plan_recovery import load_protective_retry_source
 from snapper.data.protective_plan_recovery import release_refused_protective_reservation
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import dispose_repositories
@@ -103,6 +104,7 @@ from snapper.data.repository_types import TradeUpsertRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import protective_plan_cancel_child
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
+from tests.helpers.order_resolution import skip_resolution_admission
 
 
 class _DummyAsyncSession:
@@ -5623,7 +5625,9 @@ async def test_get_plan_public_id_for_client_order_id_missing(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_get_plan_public_ids_for_client_order_ids_batched(tmp_path: Path) -> None:
+async def test_get_plan_public_ids_for_client_order_ids_batched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Batched resolver returns one row per known child id.
 
     Given: three plan-linked create commands plus one unrelated id,
@@ -5631,6 +5635,7 @@ async def test_get_plan_public_ids_for_client_order_ids_batched(tmp_path: Path) 
     Then: the returned dict has exactly the three resolved entries; the
         unknown id is absent.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "plan_cid_batch.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -5688,6 +5693,7 @@ async def test_get_plan_public_ids_for_client_order_ids_empty_shortcircuits(
 @pytest.mark.asyncio
 async def test_get_plan_public_ids_for_client_order_ids_picks_latest_on_duplicate_cid(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When a client_order_id appears on multiple plan-linked create rows, the most recent wins.
 
@@ -5699,6 +5705,7 @@ async def test_get_plan_public_ids_for_client_order_ids_picks_latest_on_duplicat
         duplicate-cid ``continue`` branch in the resolver is exercised
         by the older row.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "plan_cid_batch_dup.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -6241,6 +6248,7 @@ async def test_update_trade_command_status_carries_forward_leverage_and_reduce_o
 @pytest.mark.asyncio
 async def test_bulk_dispatch_trade_commands_transitions_all_to_dispatched(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify bulk_dispatch_trade_commands SCD2-transitions N commands in one session.
 
@@ -6251,6 +6259,7 @@ async def test_bulk_dispatch_trade_commands_transitions_all_to_dispatched(
         sequence (one bulk SELECT + per-row UPDATE/INSERT) replaces N calls to
         update_trade_command_status.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_bulk_dispatch.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -6394,6 +6403,7 @@ async def test_bulk_dispatch_trade_commands_skips_missing_public_id(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_bulk_dispatch_trade_commands_clamps_stale_clock_spec(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A lagging dispatcher clock cannot strand a published command.
 
@@ -6406,6 +6416,7 @@ async def test_bulk_dispatch_trade_commands_clamps_stale_clock_spec(
         successfully published command can never stay ``created`` and be
         redispatched just because the dispatcher's clock lagged.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_bulk_dispatch_per_row.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -10990,6 +11001,7 @@ async def test_get_undispatched_commands_stable_across_same_created_at(
 @pytest.mark.asyncio
 async def test_get_undispatched_commands_preserves_order_after_failure_version(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Retry failure SCD2 versions keep the original enqueue order on tied created_at.
 
@@ -10999,6 +11011,7 @@ async def test_get_undispatched_commands_preserves_order_after_failure_version(
     Then: ``get_undispatched_commands`` still returns A before B and reflects A's
         bumped ``attempt_count`` and ``last_error``.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "stable_retry_order.db"
     r = repo_module.SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -11088,6 +11101,7 @@ async def test_get_undispatched_commands_preserves_order_after_failure_version(
 @pytest.mark.asyncio
 async def test_get_undispatched_commands_keyset_after_strictly_advances_including_tied_created_at(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keyset ``after`` returns strictly later rows in ``(created_at, public_id, id)`` order.
 
@@ -11097,6 +11111,7 @@ async def test_get_undispatched_commands_keyset_after_strictly_advances_includin
     Then: Each page returns strictly greater keys in ``(created_at, public_id, id)``
         order without skipping or repeating rows across the ``created_at`` tie.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "keyset_after.db"
     r = repo_module.SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -12515,6 +12530,7 @@ def _phase_e_event(cid: str, event_type: str, sequence_id: int) -> VenueEventIns
     """Build a venue-event insert row for Phase E sweep tests."""
     now = datetime.now(UTC)
     return {
+        "wallet_public_id": "wallet-1",
         "event_type": event_type,
         "shard_key": "kraken.BTC-USD.live",
         "exchange": "kraken",
@@ -12529,7 +12545,9 @@ def _phase_e_event(cid: str, event_type: str, sequence_id: int) -> VenueEventIns
 
 
 @pytest.mark.asyncio
-async def test_get_active_create_command_by_cid_ignores_cancels(tmp_path: Path) -> None:
+async def test_get_active_create_command_by_cid_ignores_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The strict lookup targets create/submit rows only, fail-closed on >1.
 
     Given: a create command and a cancel command sharing the same cid,
@@ -12538,6 +12556,7 @@ async def test_get_active_create_command_by_cid_ignores_cancels(tmp_path: Path) 
         active create with the same cid raises (broken idempotency must
         never be adopted ambiguously).
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_strict_lookup.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -12555,7 +12574,9 @@ async def test_get_active_create_command_by_cid_ignores_cancels(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path) -> None:
+async def test_get_unresolved_dispatched_commands_evidence_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The sweep queue applies the any-resolving-evidence exemption.
 
     Given: dispatched commands with no evidence, unknown-only evidence,
@@ -12565,11 +12586,21 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path)
     Then: only the evidence-less and unknown-only dispatched rows of the
         requested wallet older than the cutoff return, in created order.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_unresolved.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
     old = datetime.now(UTC) - timedelta(seconds=600)
     await r.insert_trade_command(_phase_e_command("cmd-bare", "cid-bare", created_at=old))
+    foreign = _phase_e_event("cid-bare", "order_accepted", 4)
+    foreign["wallet_public_id"] = "wallet-2"
+    await r.insert_venue_event(foreign)
+    stale = _phase_e_event("cid-bare", "fill_observed", 5)
+    stale["received_at"] = old - timedelta(seconds=1)
+    await r.insert_venue_event(stale)
+    superseded = _phase_e_event("cid-bare", "order_accepted", 6)
+    superseded["command_public_id"] = "different-command"
+    await r.insert_venue_event(superseded)
     await r.insert_trade_command(
         _phase_e_command("cmd-unknown", "cid-unknown", created_at=old + timedelta(seconds=1))
     )
@@ -12591,6 +12622,39 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(tmp_path: Path)
     cutoff = datetime.now(UTC) - timedelta(seconds=120)
     rows = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
     assert [row["client_order_id"] for row in rows] == ["cid-bare", "cid-unknown"]
+
+
+@pytest.mark.asyncio
+async def test_rejection_permanently_removes_a_command_from_the_sweep(tmp_path: Path) -> None:
+    """An ``order_rejected`` row is the terminal that ends sweep revisits (#103).
+
+    Given: a dispatched command old enough for the sweep, first with
+        only a non-resolving ``order_submit_unknown`` row and then with
+        the ``order_rejected`` row a verified-absent ambiguous submit
+        writes,
+    When: get_unresolved_dispatched_commands runs before and after,
+    Then: the command is queued while merely UNKNOWN and disappears
+        permanently once rejected.
+
+    This is the durable half of the #103 outcome. A blank venue order id
+    parks as UNKNOWN, and an UNKNOWN row deliberately does NOT exempt —
+    that is what keeps the order being re-verified instead of stranded.
+    Only the rejection, once venue truth authorizes it, takes the
+    command out of the queue for good, so the sweep can neither loop on
+    it forever nor reject it twice on stale absence evidence.
+    """
+    db_path = tmp_path / "cmd_rejected_exempt.db"
+    r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    await r.create_all()
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    await r.insert_trade_command(_phase_e_command("cmd-blank", "cid-blank", created_at=old))
+    await r.insert_venue_event(_phase_e_event("cid-blank", "order_submit_unknown", 1))
+    cutoff = datetime.now(UTC) - timedelta(seconds=120)
+    queued = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    assert [row["client_order_id"] for row in queued] == ["cid-blank"]
+    await r.insert_venue_event(_phase_e_event("cid-blank", "order_rejected", 2))
+    after = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    assert after == []
 
 
 @pytest.mark.asyncio
@@ -12639,7 +12703,9 @@ async def test_advance_trade_command_lifecycle_clears_terminal_at(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_get_rejected_commands_with_later_live_evidence(tmp_path: Path) -> None:
+async def test_get_rejected_commands_with_later_live_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Resurrection candidates require live evidence AFTER the rejection.
 
     Given: three rejected commands — one with accepted evidence after its
@@ -12649,6 +12715,7 @@ async def test_get_rejected_commands_with_later_live_evidence(tmp_path: Path) ->
     When: get_rejected_commands_with_later_live_evidence runs,
     Then: only the postdated-evidence and no-rejection-event rows return.
     """
+    skip_resolution_admission(monkeypatch)
     db_path = tmp_path / "cmd_resurrect.db"
     r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
@@ -12725,7 +12792,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident", 0.0)
+    assert identity == (oid, opid, "ex-ident", 0.0, "open", None)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
     ahead = now + timedelta(hours=1)
     oid_ahead, opid_ahead = await r.insert_order(
@@ -12759,6 +12826,123 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         opid_ahead,
         "ex-ahead",
         0.4,
+        "partially_filled",
+        None,
+    )
+
+    async with r.session() as s:
+        s.add(
+            Symbol(
+                native_symbol="ETH-USD",
+                base="ETH",
+                quote="USD",
+                asset_type="crypto",
+                created_at=now,
+                timestamp=now,
+                session_id="s1",
+                sequence_id=6,
+            )
+        )
+        await s.commit()
+    eth_spid = await resolve_symbol_public_id(r, "ETH-USD", as_of=now)
+    assert eth_spid is not None
+    _eth_iid, eth_ipid = await r.ensure_instrument(
+        symbol_public_id=eth_spid, exchange="kraken", session_id="s1", sequence_id=7, timestamp=now
+    )
+    target_oid, target_opid = await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=now,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="open",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=8,
+        timestamp=now,
+        mode="live",
+        wallet_public_id="wallet-1",
+    )
+    target_oid = await r.update_order(
+        order_id=target_oid,
+        status="canceled",
+        updated_at=now,
+        error="venue canceled",
+        session_id="s1",
+        sequence_id=12,
+        timestamp=now,
+    )
+    later = now + timedelta(minutes=5)
+    await r.insert_order(
+        instrument_public_id=eth_ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=later,
+        side="buy",
+        order_type="limit",
+        price=200.0,
+        size=1.0,
+        status="pending",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=9,
+        timestamp=later,
+        mode="live",
+        wallet_public_id="wallet-1",
+    )
+    await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=later + timedelta(minutes=1),
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="pending",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=10,
+        timestamp=later + timedelta(minutes=1),
+        mode="paper",
+        wallet_public_id="wallet-1",
+    )
+    btc_scope = OrderIdentityScope(
+        exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-1"
+    )
+    assert await r.get_order_identity_for_client_order_id("cid-shared", now, scope=btc_scope) == (
+        target_oid,
+        target_opid,
+        "   ",
+        0.0,
+        "canceled",
+        "venue canceled",
+    )
+    other_wallet_scope = OrderIdentityScope(
+        exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-other"
+    )
+    assert (
+        await r.get_order_identity_for_client_order_id("cid-shared", now, scope=other_wallet_scope)
+        is None
+    )
+    assert await r.get_exchange_order_id_for_client_order_id("cid-shared", later) is None
+    await r.update_order(
+        order_id=target_oid,
+        status="canceled",
+        updated_at=later + timedelta(minutes=2),
+        exchange_order_id="ex-usable",
+        session_id="s1",
+        sequence_id=11,
+        timestamp=later + timedelta(minutes=2),
+    )
+    assert (
+        await r.get_exchange_order_id_for_client_order_id(
+            "cid-shared", later + timedelta(minutes=3)
+        )
+        == "ex-usable"
     )
 
 
