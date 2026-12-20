@@ -11669,7 +11669,13 @@ async def test_recovery_replays_execution_insert_hole(
         db_order = _make_db_order(instrument=instrument, exchange=exchange, size=2.0)
         assert await recovered._recover_single_order(db_order, {"ex-1": snapshot}, exchange)
     else:
-        repo.get_order_identity_for_client_order_id.return_value = (1, "pub-c1", "ex-1", 0.0)
+        repo.get_order_identity_for_client_order_id.return_value = (
+            1,
+            "pub-c1",
+            "ex-1",
+            0.0,
+            "open",
+        )
         command = _durable_command(material={"instrument": instrument, "quantity": 2.0})
         await recovered._adopt_dispatched_snapshot(command, order, snapshot, "c1", exchange)
         adopted = recovered.pending_orders[order.client_order_id]
@@ -12451,7 +12457,13 @@ async def test_adoption_blocks_on_order_row_published_total() -> None:
     rows = cast(list[VenueEventRow], [row])
     repo.get_fill_venue_events_for_order.return_value = rows
     repo.get_executions_for_order.return_value = []
-    repo.get_order_identity_for_client_order_id.return_value = (1, "pub-c1", "ex-1", 0.4)
+    repo.get_order_identity_for_client_order_id.return_value = (
+        1,
+        "pub-c1",
+        "ex-1",
+        0.4,
+        "partially_filled",
+    )
     ledger: list[ExecutionData] = []
     executor, _ = _fresh_ledger_executor(order, "walutomat", repo, [], ledger)
     snapshot = _venue_snapshot(order, 0.4)
@@ -21367,31 +21379,151 @@ async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
     assert holder.cancel_reported_filled == {"open": 0.0, "unproven": 0.5, "filled": 1.0}[answer]
 
 
+def _blank_recovery_db_order(wallet_public_id: str) -> OrderRow:
+    """Build a legacy active DB order row carrying a whitespace venue order ID."""
+    now = datetime.now(UTC)
+    return cast(
+        OrderRow,
+        {
+            "id": 7,
+            "public_id": "ord-pub-blank",
+            "client_order_id": "cid-blank",
+            "exchange_order_id": "   ",
+            "instrument": "BTC-USD",
+            "side": "buy",
+            "order_type": "market",
+            "size": 1.0,
+            "price": None,
+            "status": "open",
+            "filled_size": 0.0,
+            "mode": "live",
+            "created_at": now,
+            "timestamp": now,
+            "session_id": "s1",
+            "sequence_id": 1,
+            "wallet_public_id": wallet_public_id,
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_startup_recovery_ignores_whitespace_exchange_order_id() -> None:
-    """Startup recovery skips active order rows carrying a whitespace venue id.
+    """Startup recovery refuses blank venue IDs and parks unprovable legacy rows.
 
     Given: An active DB order row whose exchange_order_id is whitespace-only,
-    When: _restore_confirmed_terminal and _recover_single_order inspect it,
-    Then: Both return False without reading lifecycle events or registering
-        client_by_exchange with a blank key.
+    When: _restore_confirmed_terminal inspects it, client_order_id is empty, or
+        the venue cannot prove the order by client_order_id,
+    Then: Blank IDs never register in client_by_exchange and unprovable rows
+        are parked durably for operator review.
     """
     ex, _repo = _cancel_executor(tracked=False, live=True)
-    db_order = {
-        "id": 7,
-        "public_id": "ord-pub-blank",
-        "client_order_id": "cid-blank",
-        "exchange_order_id": "   ",
-        "instrument": "BTC-USD",
-        "side": "buy",
-        "order_type": "market",
-        "size": 1.0,
-        "price": None,
-        "status": "pending",
-        "filled_size": 0.0,
-        "wallet_public_id": ex.wallet_public_id,
-    }
+    db_order = _blank_recovery_db_order(ex.wallet_public_id)
     assert await ex._restore_confirmed_terminal(db_order, "kraken") is False
-    assert await ex._recover_single_order(db_order, {}, "kraken") is False
+    assert (
+        await ex._recover_single_order({**db_order, "client_order_id": ""}, {}, "kraken") is False
+    )
+
+    ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+    park = AsyncMock()
+    ex._park_for_recovery_review = park
+    failed: set[str] = set()
+    assert (
+        await ex._recover_or_schedule(db_order, {}, "kraken", repeated=False, failed=failed)
+        is False
+    )
+    assert failed == set()
+    assert ex._terminal_recovery_review["ord-pub-blank"] == "cid-blank"
+    park.assert_awaited_once()
     assert not ex.pending_orders
     assert not ex.client_by_exchange
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_resolves_legacy_blank_id_open_and_terminal_across_reconcile() -> (
+    None
+):
+    """Legacy blank-ID rows recover open or terminal orders across startup and reconcile.
+
+    Given: An accepted legacy active order row carrying whitespace exchange_order_id,
+    When: Startup hits a transient venue outage and the next reconcile cycle gets
+        a terminal venue snapshot, or startup finds the open snapshot directly,
+        or DB venue-ID repair returns None,
+    Then: Transient errors retry on reconcile and finalize terminal outcomes,
+        open matches repair and track directly, and repair failure schedules retry.
+    """
+    ex_retry, retry_repo = _cancel_executor(tracked=False, live=True)
+    db_order = _blank_recovery_db_order(ex_retry.wallet_public_id)
+    terminal_snap = ExchangeOrderSnapshot(
+        id="OREAL-TERM-1",
+        client_order_id="cid-blank",
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.MARKET,
+        amount=1.0,
+        filled=1.0,
+        remaining=0.0,
+        price=100.0,
+        status=ExchangeOrderStatusEnum.CLOSED,
+        timestamp=datetime.now(UTC),
+    )
+    retry_repo.get_active_orders_for_recovery = AsyncMock(return_value=[db_order])
+    retry_repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    retry_repo.get_executions_for_order = AsyncMock(return_value=[])
+    retry_repo.get_order_lifecycle_events = AsyncMock(return_value=[])
+    ex_retry.exchange_client.get_orders = AsyncMock(return_value=[])
+    ex_retry.exchange_client.find_order_by_client_id = AsyncMock(
+        side_effect=[ConnectionError("temporary venue outage"), terminal_snap]
+    )
+    ex_retry.exchange_client._log_order_update_to_db = AsyncMock(return_value=14)
+    ex_retry._reconcile_fill_gap = AsyncMock(return_value="emitted")
+    emit_terminal = AsyncMock()
+    ex_retry._emit_disappeared_terminal = emit_terminal
+
+    await ex_retry._recover_pending_orders("kraken")
+    assert ex_retry._spot_restore_ids == {"ord-pub-blank"}
+    assert not ex_retry.pending_orders
+
+    await ex_retry._retry_failed_spot_recoveries("kraken")
+    assert ex_retry._spot_restore_ids == set()
+    ex_retry.exchange_client._log_order_update_to_db.assert_awaited_once_with(
+        db_order_id=7,
+        status=ExchangeOrderStatusEnum.OPEN,
+        exchange_order_id="OREAL-TERM-1",
+    )
+    emit_terminal.assert_awaited_once()
+    assert emit_terminal.await_args is not None
+    assert emit_terminal.await_args.args[1] == "OREAL-TERM-1"
+
+    ex_open, open_repo = _cancel_executor(tracked=False, live=True)
+    open_snap = replace(
+        terminal_snap,
+        id="OREAL-OPEN-1",
+        filled=0.0,
+        remaining=1.0,
+        status=ExchangeOrderStatusEnum.OPEN,
+    )
+    open_repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    open_repo.get_executions_for_order = AsyncMock(return_value=[])
+    open_repo.get_order_lifecycle_events = AsyncMock(return_value=[])
+    ex_open.exchange_client.find_order_by_client_id = AsyncMock()
+    ex_open.exchange_client._log_order_update_to_db = AsyncMock(return_value=21)
+    ex_open._publish_order_status = AsyncMock(return_value=True)
+    ex_open._recovered_oneshot = AsyncMock(return_value=False)
+    assert (
+        await ex_open._recover_single_order(db_order, {"OREAL-OPEN-1": open_snap}, "kraken") is True
+    )
+    ex_open.exchange_client.find_order_by_client_id.assert_not_awaited()
+    assert ex_open.pending_orders["cid-blank"].db_order_id == 21
+    assert ex_open.client_by_exchange["OREAL-OPEN-1"] == "cid-blank"
+
+    ex_db_fail, _fail_repo = _cancel_executor(tracked=False, live=True)
+    ex_db_fail.exchange_client.find_order_by_client_id = AsyncMock(return_value=terminal_snap)
+    ex_db_fail.exchange_client._log_order_update_to_db = AsyncMock(return_value=None)
+    retry_failed: set[str] = set()
+    assert (
+        await ex_db_fail._recover_or_schedule(
+            db_order, {}, "kraken", repeated=False, failed=retry_failed
+        )
+        is False
+    )
+    assert retry_failed == {"ord-pub-blank"}

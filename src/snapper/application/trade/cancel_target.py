@@ -22,6 +22,7 @@ from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 
 CancelHydrationOutcome = Literal["hydrated", "unresolved", "race_lost", "error"]
 """Result of attempting to resolve and CAS-hydrate one awaiting_target cancel."""
@@ -164,22 +165,23 @@ async def cancel_target_exchange_order_id(
     order_id = await reader.get_exchange_order_id_for_client_order_id(
         client_order_id, as_of, scope=scope
     )
-    if order_id:
+    if is_usable_venue_order_id(order_id):
         return order_id
     create = await reader.get_active_create_command_by_client_order_id(
         client_order_id, exchange, scope=scope
     )
     command_id = None if create is None else create.get("exchange_order_id")
-    if command_id:
+    if is_usable_venue_order_id(command_id):
         return command_id
     events = await reader.get_order_lifecycle_events([client_order_id])
     for event in reversed(events):
+        event_order_id = event["exchange_order_id"]
         if (
             event["event_type"] in ("order_accepted", "fill_observed")
-            and event["exchange_order_id"]
+            and is_usable_venue_order_id(event_order_id)
             and (scope is None or matches_lifecycle_event(create or scope, event))
         ):
-            return event["exchange_order_id"]
+            return event_order_id
     return None
 
 
@@ -278,7 +280,7 @@ async def resolve_and_hydrate_awaiting_target_cancel(
                 exc,
             )
         return "error"
-    if not exchange_order_id:
+    if not is_usable_venue_order_id(exchange_order_id):
         return "unresolved"
     return await hydrate_awaiting_target_cancel(
         store,
