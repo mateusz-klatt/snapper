@@ -1043,6 +1043,8 @@ class OrderEventData(StrictDataSchema[Literal["order_event"]]):
         instrument: Trading pair symbol.
         event: Event type matching topic suffix (OrderEventType).
         reason: Optional rejection, cancellation, or ambiguity diagnostic reason.
+        cumulative_filled_quantity: Venue-reported gross fill at cancellation or expiry,
+            in order units (contracts for futures).
     """
 
     type: Literal["order_event"] = "order_event"
@@ -1052,6 +1054,9 @@ class OrderEventData(StrictDataSchema[Literal["order_event"]]):
     instrument: str
     event: OrderEventType
     reason: str | None = None
+    cumulative_filled_quantity: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
     wallet_public_id: str = ""
     operator_public_id: str | None = None
     user_public_id: str | None = None
