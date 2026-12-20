@@ -38066,9 +38066,10 @@ class SQLAlchemyRepository(Repository):
         the duplicate as a "boundary already applied" no-op without
         losing earlier writes from the same outer transaction. On
         SQLite, Python's sqlite3 driver does not emit ``BEGIN`` before
-        ``SAVEPOINT``, so a caller-managed session flushes directly
-        instead of releasing a nested transaction that would autocommit
-        without prior DML.
+        ``SAVEPOINT``, so start an outer transaction first when the
+        driver is not already in one so releasing the savepoint cannot
+        autocommit and rolling back the savepoint keeps the caller
+        session usable.
         """
         row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
         if session is None:
@@ -38080,9 +38081,10 @@ class SQLAlchemyRepository(Repository):
                 return int(obj.id)
         obj = AccrualLedger(**row_with_defaults)
         if session.get_bind().dialect.name == "sqlite":
-            session.add(obj)
-            await session.flush()
-            return int(obj.id)
+            conn = await session.connection()
+            driver = (await conn.get_raw_connection()).driver_connection
+            if not getattr(driver, "in_transaction", True):
+                await session.execute(text("BEGIN"))
         async with session.begin_nested():
             session.add(obj)
             await session.flush()

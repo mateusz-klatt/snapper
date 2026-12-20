@@ -2680,7 +2680,12 @@ async def test_paper_fill_resolves_aliases_before_synchronous_shadow_fold(
 async def test_commit_checkpoint_rechecks_failed_shard_after_watermark_await(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
-    """An in-flight checkpoint refuses to advance watermark or commit after shard failure."""
+    """An in-flight checkpoint refuses to advance watermark or commit after shard failure.
+
+    Given: a shard whose watermark lookup awaits while the shard becomes quarantined,
+    When: _commit_checkpoint resumes from get_consumed_fill_venue_event_id,
+    Then: neither the durable watermark nor the checkpoint commit proceeds.
+    """
     await seed_instrument(repository, BTC, "BTC-USD", None)
     coord = coordinator(monkeypatch, repository)
     live = engine()
@@ -2956,7 +2961,12 @@ async def test_funding_accrual_skips_quarantined_shard_while_healthy_sibling_acc
 async def test_refused_fill_merges_and_matches_by_public_id_and_alias_presence(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
-    """Cover merging refused observation IDs onto open holds and alias-presence checks."""
+    """Cover merging refused observation IDs onto open holds and alias-presence checks.
+
+    Given: an order with one persisted fill observation parked twice with its public_id,
+    When: additional refused-fill evidence omits or contradicts the observation aliases,
+    Then: duplicate public_id evidence merges cleanly while mismatched aliases stay excluded.
+    """
     await seed_instrument(repository, BTC, "BTC-USD", None)
     store = OrderResolutionStore(repository)
     shard = engine()._shard_key
@@ -3295,7 +3305,12 @@ async def test_gap_recovery_preserves_historical_scope_on_retired_futures_symbol
 async def test_execution_replay_uses_executed_at_anchor_for_delayed_retired_fill(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
-    """Execution replay anchors failures on executed_at before receipt timestamp."""
+    """Execution replay anchors failures on executed_at before receipt timestamp.
+
+    Given: a retired futures symbol active at executed_at but retired before delayed receipt,
+    When: _execution_recovery_shard_matches and _sound_execution_replay_events quarantine it,
+    Then: attribution uses executed_at so only that historical scope fails without global halt.
+    """
     t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
     t1 = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
     delayed = t1 + timedelta(days=5)
@@ -3399,12 +3414,60 @@ async def test_execution_replay_uses_executed_at_anchor_for_delayed_retired_fill
 async def test_refused_fill_and_reviewed_witness_protect_native_order_and_booked_aliases(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
-    """Reject ambiguous native order IDs and protect whole executions with any booked alias."""
+    """Reject ambiguous native order IDs and protect whole executions with any booked alias.
+
+    Given: durable fills matched via live alias enrichment, colliding native order IDs,
+        and a reviewed unbookable row sharing one alias with an OrderBookedFill record,
+    When: live enrichment feeds _refused_fill_evidence, matchers compare identities, and
+        reviewed_fill_witnesses loads witnesses,
+    Then: live enrichment retains durable public_id, contradictory or missing native order IDs
+        fail to match, and any execution sharing a protected alias emits no witness.
+    """
     await seed_instrument(repository, BTC, "BTC-USD", None)
     coord = coordinator(monkeypatch, repository)
-    live_ev = coord._live_fill_event(fill("E-pub"), engine())
-    live_ev["public_id"] = "pub-123"
-    assert TraderCoordinator._refused_fill_evidence(fill("E-pub"), live_ev).public_id == "pub-123"
+    eng = engine()
+    shard = eng._shard_key
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-live-pub",
+            "exchange_order_id": "native-live-pub",
+            "exec_id": "E-live-pub",
+            "trade_id": "T-live-pub",
+            "sequence_id": 99,
+            "fill_size": 1.0,
+            "cum_fill_size": 1.0,
+            "fill_price": 100.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": NOW,
+        },
+    )
+    async with repository.session() as session:
+        durable_live = await session.scalar(
+            select(VenueEvent).where(VenueEvent.client_order_id == "cid-live-pub")
+        )
+        assert durable_live is not None
+    live_pub_fill = fill("E-live-pub").model_copy(
+        update={
+            "client_order_id": "cid-live-pub",
+            "exchange_order_id": "native-live-pub",
+            "last_size": 1.0,
+            "size": 1.0,
+            "last_price": 100.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        }
+    )
+    live_ev = coord._live_fill_event(live_pub_fill, eng)
+    assert live_ev["public_id"] == ""
+    await coord._engine_fill_with_durable_alias(live_pub_fill, eng, live_ev)
+    assert live_ev["public_id"] == durable_live.public_id
+    assert (
+        TraderCoordinator._refused_fill_evidence(live_pub_fill, live_ev).public_id
+        == durable_live.public_id
+    )
     refused = RefusedFillEvidence(
         exec_id="E-coll",
         trade_id="T-coll",
@@ -3415,7 +3478,6 @@ async def test_refused_fill_and_reviewed_witness_protect_native_order_and_booked
         fee_asset="USD",
         cum_fill_size=1.0,
     )
-    shard = engine()._shard_key
     await _record_recovery_fill(
         repository,
         shard,
@@ -3548,7 +3610,12 @@ async def test_refused_fill_and_reviewed_witness_protect_native_order_and_booked
 async def test_funding_accrual_rolls_back_real_sqlite_write_if_quarantined_during_flush(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
-    """Quarantine observed during a real DB flush rolls back before commit."""
+    """Quarantine observed during a real DB flush rolls back before commit.
+
+    Given: a funding accrual flushed inside a caller-managed SQLite session paused mid-flight,
+    When: the shard is quarantined before commit, plus duplicate and non-SQLAlchemy cases run,
+    Then: the paused SQLite write rolls back to zero rows while duplicates return False.
+    """
     coord = coordinator(monkeypatch, repository)
     shard_key = f"kraken_futures.BTC-USD-PERP.live.w{WALLET[-12:]}"
     row = cast(
@@ -3617,7 +3684,12 @@ async def test_funding_accrual_rolls_back_real_sqlite_write_if_quarantined_durin
 async def test_accrue_one_boundary_and_pg_savepoint_respect_quarantine(
     monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
 ) -> None:
-    """_accrue_one_boundary skips post-write state on rollback; PG uses SAVEPOINT."""
+    """_accrue_one_boundary skips post-write state on rollback; PG uses SAVEPOINT.
+
+    Given: a due perpetual funding boundary paused during SQLite flush and a PostgreSQL mock,
+    When: the shard is quarantined mid-flush and insert_accrual runs on the PostgreSQL session,
+    Then: no SQLite row or checkpoint persists on rollback and PostgreSQL enters begin_nested().
+    """
     coord = coordinator(monkeypatch, repository)
     shard_key = f"kraken_futures.BTC-USD-PERP.live.w{WALLET[-12:]}"
     orig_insert = repository.insert_accrual
@@ -3715,3 +3787,108 @@ async def test_accrue_one_boundary_and_pg_savepoint_respect_quarantine(
     )
     assert await orig_insert(pg_row, session=pg_session) == 42
     pg_session.begin_nested.assert_called_once()
+
+
+async def test_gap_recovery_keeps_lineage_anchor_when_reviewed_row_precedes_post_retirement_fill(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Gap recovery keeps the pre-filter lineage anchor after excluding reviewed rows.
+
+    Given: a retired futures symbol with an owner-reviewed in-window observation and a
+        sole bookable fill carrying venue_timestamp=None and a post-retirement received_at,
+    When: _recover_venue_event_gap filters the reviewed row and fails contract-term lookup,
+    Then: failure attribution keeps the in-window lineage anchor instead of shifting to the
+        post-retirement receipt timestamp, so global certification stays clear.
+    """
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
+    post_retire = t1 + timedelta(days=5)
+    fut_symbol_pid = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=fut_symbol_pid,
+                native_symbol="PF_REV-USD",
+                base="ETH",
+                quote="USD",
+                created_at=t0,
+                timestamp=t0,
+                known_to=t1,
+                session_id=SESSION,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=ETH,
+                symbol_public_id=fut_symbol_pid,
+                exchange=ExchangeEnum.KRAKEN_FUTURES,
+                timestamp=t0,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=2,
+            )
+        )
+        await session.commit()
+    shard = f"kraken_futures.PF_REV-USD.live.w{WALLET[-12:]}"
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "PF_REV-USD",
+            "client_order_id": "cid-rev-old",
+            "exchange_order_id": "native-rev-old",
+            "exec_id": "E-rev-old",
+            "trade_id": "T-rev-old",
+            "sequence_id": 1,
+            "fill_size": 1.0,
+            "cum_fill_size": 1.0,
+            "fill_price": 100.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": t0 + timedelta(minutes=10),
+            "received_at": t0 + timedelta(minutes=10),
+            "timestamp": t0 + timedelta(minutes=10),
+        },
+    )
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "PF_REV-USD",
+            "client_order_id": "cid-rev-late",
+            "exchange_order_id": "native-rev-late",
+            "exec_id": "E-rev-late",
+            "trade_id": "T-rev-late",
+            "sequence_id": 2,
+            "fill_size": 1.0,
+            "cum_fill_size": 1.0,
+            "fill_price": 100.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": None,
+            "received_at": post_retire,
+            "timestamp": post_retire,
+        },
+    )
+    coord = _restart_coordinator(monkeypatch, repository)
+    coord._wallet_short_to_id[WALLET[-12:]] = WALLET
+    monkeypatch.setattr(repository, "shard_has_fill_gap", AsyncMock(return_value=True))
+    fake_eng = engine()
+    fake_eng.exchange = ExchangeEnum.KRAKEN_FUTURES
+    fake_eng.instrument = "PF_REV-USD"
+    fake_eng._shard_key = shard
+    monkeypatch.setattr(
+        coord, "_resolve_gap_recovery_engine", AsyncMock(return_value=(fake_eng, False))
+    )
+    monkeypatch.setattr(
+        coord,
+        "_bookable_recovery_events",
+        lambda events: [ev for ev in events if ev.get("exec_id") == "E-rev-late"],
+    )
+    await coord._recover_venue_event_gap(shard, post_retire)
+    assert not coord._recovery_certification_failed
+    assert (ETH, "live", WALLET) in coord._failed_recovery_identities
+    assert shard not in coord._trusted_recovery_shards

@@ -2599,11 +2599,7 @@ class TraderCoordinator(RegisterableProcess):
             if resolved_engine is None:
                 return False
             engine, created = resolved_engine
-            bookable_events = self._bookable_recovery_events(context.events)
-            context = replace(context, events=bookable_events)
-            recovery_anchor = self._event_recovery_anchor(bookable_events, recovery_anchor)
-            if scopes is not None:
-                scopes[shard_key] = (context.effective_wallet or None, recovery_anchor)
+            context = replace(context, events=self._bookable_recovery_events(context.events))
             await self._resolve_contract_fill_units(context.events)
             await self._resolve_spot_fill_financing(context.events)
             if (
@@ -6604,6 +6600,7 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             raise
         if durable is not None:
+            event["public_id"] = durable.get("public_id") or ""
             event["exec_id"] = durable["exec_id"]
             event["trade_id"] = durable["trade_id"]
         return event["exec_id"] or event["trade_id"]
