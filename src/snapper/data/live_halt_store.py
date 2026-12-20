@@ -23,6 +23,7 @@ from sqlalchemy import func
 from sqlalchemy import literal_column
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
@@ -59,6 +60,7 @@ from snapper.data.models import VenueEvent
 from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
 from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 
 ORDER_COMMAND_TYPES: Final[tuple[str, ...]] = ("create", "submit")
 """Command types that place an order. Cancels and replaces reuse its client id."""
@@ -1047,7 +1049,14 @@ async def halt_target_id(session: AsyncSession, cancel: TradeCommandRow) -> str 
             where_current_revision(Symbol.known_to),
         )
     )
-    return (await session.scalars(command.union(events, orders))).one_or_none()
+    candidates = {
+        raw
+        for raw in await session.scalars(command.union(events, orders))
+        if is_usable_venue_order_id(raw)
+    }
+    if len(candidates) > 1:
+        raise MultipleResultsFound(f"Multiple venue order IDs found for halt cancel {client}")
+    return next(iter(candidates), None)
 
 
 async def latch_cancel_commands(session: AsyncSession, episode_id: str) -> Sequence[TradeCommand]:
