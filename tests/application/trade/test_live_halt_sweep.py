@@ -34,8 +34,8 @@ from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository import where_current_revision
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.application.trade.test_live_halt_venue import _venue
 from tests.helpers.live_halt import HALT_MARKET

@@ -884,21 +884,20 @@ limited to one order's per-order cap. It grows with every stale pair.
 
 Migration 0082 refuses a schema downgrade while any of its three ledger tables has rows.
 
-The standalone `scripts/test_live_orders.py` probe requires
-`--allow-live-orders`, a fresh `live_trading_mode=enabled` read, a released
-live halt latch, and a proven EUR notional bound for each submit. It rejects
-orders whose instrument or price evidence cannot support the shared valuation.
-Kraken spot probes use the same wallet reservation and require a unique
-configured Kraken credential. Exposure increases also need a sealed wallet
-and account, fresh equity below the limit, no recent breach and no pending funding.
-The latch is checked in the transaction that
-claims the send. When a stop commits while a probe is on the wire, the probe
-tries to cancel it and reports the stop. That cancel is best effort, so an
-aggressive probe can still fill.
-Kraken spot verifies CCXT volume and limit-price formatting before AddOrder.
-Walutomat and Kraken Futures lack a transactional halt check at send time.
-Live submissions and probes return `live_halt_unfenced_venue` even with
-the latch released. Cancels and paper trading are unaffected.
+The standalone `scripts/test_live_orders.py` scenarios create fresh client
+order IDs without durable CREATE admission. The probe refuses these live
+orders even with `--allow-live-orders` and `live_trading_mode=enabled`.
+A mode read, an EUR notional bound and valid credentials cannot substitute
+for the original command and its [order-resolution guard](operations.md#order-resolution-guard).
+Kraken verifies both records again when claiming the send under the wallet
+fence. The direct Walutomat and Futures probe paths also refuse live orders.
+
+The halt and loss checks still apply to admitted Kraken spot orders. When
+a stop commits while a probe is on the wire, cancellation is best effort
+and a marketable order can still fill. Walutomat and Kraken Futures lack
+a transactional halt check at send time. Live submissions return
+`live_halt_unfenced_venue` even with the latch released. Cancels and paper
+trading are unaffected.
 
 With open positions, use the [live halt](operations.md#wallet-wide-live-halt)
 first. Leave the mode enabled for proven reductions until the wallet is flat.

@@ -18,6 +18,7 @@ from snapper.application.trade import reconciler as reconciler_module
 from snapper.application.trade.cancel_target import CancelHydrationStamp
 from snapper.application.trade.cancel_target import hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
+from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.reconciler import DEFAULT_AWAITING_TARGET_STALE_THRESHOLD_S
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.reconciler import fold_lifecycle_advance
@@ -57,7 +58,7 @@ def _make_cmd(**overrides: Any) -> TradeCommandRow:
         "status": "dispatched",
         "attempt_count": 1,
         "last_error": None,
-        "created_at": now,
+        "created_at": now - timedelta(seconds=1),
         "dispatched_at": now,
         "acked_at": None,
         "terminal_at": None,
@@ -80,6 +81,7 @@ def _make_event(**overrides: Any) -> VenueEventRow:
     row: dict[str, Any] = {
         "id": 1,
         "public_id": "ve-1",
+        "wallet_public_id": "wallet-1",
         "timestamp": now,
         "session_id": "s1",
         "sequence_id": 1,
@@ -140,6 +142,47 @@ def _make_loop(repo: Any, interval_seconds: float = 60.0) -> tuple[Reconciliatio
 
 class TestFoldLifecycleAdvance:
     """Pure fold of venue events into a command status advance."""
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"wallet_public_id": None},
+            {"wallet_public_id": "wallet-2"},
+            {"mode": "paper"},
+            {"instrument": "ETH-USD"},
+            {"exchange": "other"},
+            {"client_order_id": "cid-2"},
+            {"command_public_id": "another-command"},
+            {"side": "sell"},
+            {"received_at": datetime(2020, 1, 1, tzinfo=UTC)},
+        ],
+    )
+    def test_fold_rejects_mismatched_evidence(
+        self, changes: dict[str, str | datetime | None]
+    ) -> None:
+        """Only evidence attributable to the command advances it.
+
+        Given: an acceptance with missing or contradictory identity or timing,
+        When: the command's lifecycle is folded,
+        Then: the evidence leaves the command untouched.
+        """
+        assert fold_lifecycle_advance(_make_cmd(), [_make_event(**changes)]) is None
+
+    def test_fold_recognizes_equivalent_wallet_ids(self) -> None:
+        """Equivalent UUID spellings keep legitimate evidence visible.
+
+        Given: an acceptance stored with a compact uppercase wallet UUID,
+        When: a command carrying the canonical form is folded,
+        Then: the command advances on its own acceptance.
+        """
+        wallet = "00000000-0000-7000-8000-0000000000ab"
+        cmd = _make_cmd(wallet_public_id=wallet)
+        event = _make_event(
+            wallet_public_id=wallet.replace("-", "").upper(), command_public_id=cmd["public_id"]
+        )
+        advance = fold_lifecycle_advance(cmd, [event])
+        assert advance is not None
+        assert advance.status == TradeCommandStatusEnum.ACCEPTED
 
     def test_no_events_is_noop(self) -> None:
         """No evidence folds to no advance.
@@ -552,14 +595,15 @@ class TestReconcileCycleFold:
         Then: no lifecycle events are read, the retirement pass looks the
             target up only, and no advance happens.
         """
-        repo = _make_repo(cmds=[_make_cmd(command_type="cancel")])
+        cancel = _make_cmd(command_type="cancel")
+        repo = _make_repo(cmds=[cancel])
         repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
         repo.get_latest_venue_event_received_at = AsyncMock(return_value=None)
         recon, _ = _make_loop(repo)
         await recon._reconcile_cycle()
         repo.get_order_lifecycle_events.assert_not_awaited()
         repo.get_active_create_command_by_client_order_id.assert_awaited_once_with(
-            "cid-1", "kraken"
+            "cid-1", "kraken", scope=cancel
         )
         repo.get_latest_venue_event_received_at.assert_not_awaited()
         repo.advance_trade_command_lifecycle.assert_not_awaited()
@@ -1065,8 +1109,11 @@ def _retirement_repo(
         client_order_id: str,
         event_types: tuple[str, ...],
         statuses: tuple[str, ...] | None = None,
+        *,
+        scope: TradeCommandRow,
     ) -> datetime | None:
         """Return the configured evidence time for one query shape."""
+        assert scope == target
         return evidence.get((tuple(event_types), statuses))
 
     repo.get_latest_venue_event_received_at = AsyncMock(side_effect=latest)
@@ -1291,7 +1338,7 @@ class TestCancelRetirement:
         """
         received = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
         advance = fold_lifecycle_advance(
-            _make_cmd(status="accepted"),
+            _make_cmd(status="accepted", created_at=received),
             [
                 _make_event(id=1, event_type="order_accepted", received_at=received),
                 _make_event(
@@ -1445,6 +1492,53 @@ class TestStaleAwaitingTargetMonitoring:
         await recon._reconcile_cycle()
         warns_after_reopen = [m for m in loguru_warnings if m.startswith("WARNING|")]
         assert len(warns_after_reopen) == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("age_minutes", "stale", "status"),
+        [
+            (3, False, HealthStatusEnum.WARNING),
+            (16, False, HealthStatusEnum.ERROR),
+            (16, True, HealthStatusEnum.ERROR),
+            (1, True, HealthStatusEnum.WARNING),
+        ],
+    )
+    async def test_unresolved_order_guard_raises_heartbeat_level(
+        self, age_minutes: int, stale: bool, status: HealthStatusEnum
+    ) -> None:
+        """An unresolved order guard warns after two minutes and errors after fifteen.
+
+        Given: An unresolved guard of the given age, with or without a stale held cancel,
+        When: A reconciliation cycle publishes its heartbeat,
+        Then: The heartbeat carries the higher level and the guard's metadata.
+        """
+        cmds = [_awaiting_target_cmd("cancel-old", age_seconds=1200.0)] if stale else []
+        publisher, sent = _make_heartbeat_publisher()
+        guard = OrderResolutionGuard(MagicMock())
+        guard.track(
+            {
+                "wallet_public_id": "w",
+                "exchange": "kraken",
+                "client_order_id": "cid-guarded",
+                "instrument": "BTC-USD",
+                "side": "buy",
+                "quantity": 1.0,
+                "opened_at": datetime.now(UTC) - timedelta(minutes=age_minutes),
+            }
+        )
+        recon = ReconciliationLoop(
+            "kraken",
+            _make_repo(cmds=cmds),
+            TradeService(),
+            stale_threshold_s=900.0,
+            msg_publisher=publisher,
+            order_resolution=guard,
+        )
+        await recon._reconcile_cycle()
+        frame = sent[-1][1]
+        assert frame.status == status
+        assert frame.meta["unresolved_client_order_ids"] == ["cid-guarded"]
+        assert frame.lag_ms >= age_minutes * 60_000
 
     @pytest.mark.asyncio
     async def test_reconciler_heartbeat_feeds_critical_system_error_rule_without_flood(

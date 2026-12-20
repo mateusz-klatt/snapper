@@ -35,8 +35,8 @@ from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository import where_current_revision
 from tests.data.conftest import make_alembic_config
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET

@@ -51,6 +51,7 @@ from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -609,7 +610,7 @@ async def test_flat_shard_with_open_cash_order_refuses_leveraged_order(
         cash order is submitted alongside an open leveraged reservation.
     Then: Each opposite-financing order is refused with
         ``live_spot_financing_conflict``, while a second same-financing order
-        is accepted.
+        passes this check and waits only for the unresolved first order.
     """
     open_cash = harness.request(0.1, leverage=None)
     await harness.admit(open_cash)
@@ -619,7 +620,8 @@ async def test_flat_shard_with_open_cash_order_refuses_leveraged_order(
     harness.venue.create_order.assert_not_awaited()
 
     second_cash = harness.request(0.05, leverage=None)
-    await harness.admit(second_cash)
+    with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+        await harness.admit(second_cash)
 
 
 async def test_flat_shard_with_open_margin_order_refuses_cash_order(harness: _Harness) -> None:
@@ -628,7 +630,8 @@ async def test_flat_shard_with_open_margin_order_refuses_cash_order(harness: _Ha
     Given: A flat shard with an open leveraged order reservation.
     When: A cash order is submitted, followed by a second leveraged order.
     Then: The cash order is refused with ``live_spot_financing_conflict`` and
-        the second leveraged order is accepted.
+        the second leveraged order passes this check and waits only for the
+        unresolved first order.
     """
     await harness.admit(harness.request(0.1, leverage=2))
 
@@ -636,7 +639,8 @@ async def test_flat_shard_with_open_margin_order_refuses_cash_order(harness: _Ha
         await harness.admit(harness.request(0.1, leverage=None))
     harness.venue.create_order.assert_not_awaited()
 
-    await harness.admit(harness.request(0.05, leverage=3))
+    with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+        await harness.admit(harness.request(0.05, leverage=3))
 
 
 async def test_flat_shard_without_open_orders_accepts_cash_and_leveraged(
