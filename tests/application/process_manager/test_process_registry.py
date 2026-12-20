@@ -352,6 +352,51 @@ async def test_strategy_process_stop_retries_factory_cleanup(
 
 
 @pytest.mark.asyncio
+async def test_strategy_process_queued_stop_leaves_replacement_registered() -> None:
+    """Keep a replacement strategy when a stop waiting for its predecessor resumes.
+
+    Given: Two stops for a real factory registration, with the first teardown paused.
+    When: The factory releases the original strategy and registers its replacement
+        before the queued stop resumes.
+    Then: The queued stop leaves the replacement and its factory registration intact.
+    """
+    process_cls = create_strategy_process(
+        process_name="test_strategy_queued_stop",
+        strategy_class="MACDCrossover",
+        default_config={"name": "macd_test"},
+    )
+    process = process_cls(
+        name="my_strategy", inputs=["market.kraken.BTC-USD.candles.1m"], outputs=["BTC-USD"]
+    )
+    original = process.factory.create_strategy(process.config)
+    process.strategy = original
+    stop_entered = asyncio.Event()
+    finish_stop = asyncio.Event()
+
+    async def stop_original() -> None:
+        """Hold the first teardown until the second stop has reached the lock."""
+        stop_entered.set()
+        await finish_stop.wait()
+
+    with patch.object(original, "stop", side_effect=stop_original) as stop:
+        first = asyncio.create_task(process.stop())
+        await stop_entered.wait()
+        queued = asyncio.create_task(process.stop())
+        await asyncio.sleep(0)
+        finish_stop.set()
+        await asyncio.sleep(0)
+        assert first.done() and not queued.done()
+        replacement = process.factory.create_strategy(process.config)
+        process.strategy = replacement
+        await asyncio.gather(first, queued)
+        stop.assert_awaited_once()
+
+    assert process.strategy is replacement
+    assert process.factory.get_strategy(process.config.name) is replacement
+    await process.stop()
+
+
+@pytest.mark.asyncio
 async def test_strategy_process_stop(mock_strategy: MagicMock) -> None:
     """Verify stop delegates to factory and clears strategy.
 

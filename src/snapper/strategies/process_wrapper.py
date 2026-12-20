@@ -8,6 +8,7 @@ import asyncio
 import copy
 from collections.abc import Mapping
 from typing import Any
+from typing import Protocol
 from typing import TypedDict
 from typing import Unpack
 from typing import cast
@@ -35,6 +36,39 @@ class _StrategyProcessScope(TypedDict, total=False):
     operator_public_id: str
     max_order_base_qty: int | float | None
     order_base_qty: int | float | None
+
+
+class _StrategyTeardownState(Protocol):
+    """The process state needed to stop its current strategy."""
+
+    config: StrategyConfig
+    factory: StrategyFactory
+    strategy: BaseStrategy | None
+    _stop_event: asyncio.Event | None
+    _stop_lock: asyncio.Lock
+
+
+async def _stop_owned_strategy(
+    process: _StrategyTeardownState, *, request_stop: bool = False
+) -> None:
+    """Stop the strategy captured before waiting and clear it only on success.
+
+    Args:
+        process: State of the process that owns the strategy.
+        request_stop: Signal the run to exit before its strategy is torn down.
+    """
+    strategy = process.strategy
+    event = process._stop_event
+    if request_stop and event is not None and not event.is_set():
+        event.set()
+    if strategy is None:
+        return
+    async with process._stop_lock:
+        if process.strategy is not strategy:
+            return
+        await process.factory.stop_strategy(process.config.name)
+        process.strategy = None
+        logger.success(f"Strategy '{process.config.name}' stopped")
 
 
 def _supervised_strategy_tasks(strategy: BaseStrategy | None) -> set[asyncio.Task[None]]:
@@ -191,20 +225,11 @@ def create_strategy_process(
         async def _cleanup_failed_run(self) -> None:
             """Try to stop a failed run while preserving its original error."""
             try:
-                await self._stop_owned_strategy()
+                await _stop_owned_strategy(self)
             except Exception as cleanup_error:
                 logger.warning(
                     f"Failed to stop strategy '{self.config.name}' during cleanup: {cleanup_error}"
                 )
-
-        async def _stop_owned_strategy(self) -> None:
-            """Serialize factory teardown and keep ownership until it succeeds."""
-            async with self._stop_lock:
-                if self.strategy is None:
-                    return
-                await self.factory.stop_strategy(self.config.name)
-                self.strategy = None
-                logger.success(f"Strategy '{self.config.name}' stopped")
 
         async def _wait_stop_or_listen_death(self) -> None:
             """Block until stop is requested or the listen loop dies.
@@ -247,9 +272,7 @@ def create_strategy_process(
 
         async def stop(self) -> None:
             logger.info(f"Stopping strategy process: {self.process_name}")
-            if self._stop_event and not self._stop_event.is_set():
-                self._stop_event.set()
-            await self._stop_owned_strategy()
+            await _stop_owned_strategy(self, request_stop=True)
 
         def get_status(self) -> dict[str, Any]:
             is_running = self.strategy is not None and self.strategy.is_running
