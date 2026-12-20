@@ -1,6 +1,7 @@
 """Synthetic witnesses for the unsent Kraken wallet reservation boundary."""
 
 import asyncio
+import sqlite3
 from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
@@ -10,8 +11,14 @@ from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy import select
+from sqlalchemy import text
+from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.pool import PoolProxiedConnection
 
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
@@ -168,16 +175,19 @@ async def test_started_uncertain_send_survives_local_failure_and_late_replay(
 
 
 def _fence_entry(
-    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
-) -> asyncio.Event:
-    """Observe an attempt at the real SQLite or PostgreSQL wallet write fence."""
-    entered = asyncio.Event()
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, proceed: asyncio.Event
+) -> asyncio.Future[int | None]:
+    """Capture a SQLite busy result or identify the PostgreSQL waiter."""
+    entered: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
     if repository.dialect_name == "sqlite":
         begin = repository._begin_execution_insert_transaction
 
         async def watch_begin(session: AsyncSession) -> None:
-            """Signal at SQLite's first write-locking statement."""
-            entered.set()
+            """Prove the native writer refused entry, then retry after release."""
+            if not entered.done():
+                await _assert_sqlite_writer_busy(repository, session, begin)
+                entered.set_result(None)
+                await proceed.wait()
             await begin(session)
 
         monkeypatch.setattr(repository, "_begin_execution_insert_transaction", watch_begin)
@@ -185,12 +195,78 @@ def _fence_entry(
         lock = repository._acquire_execution_fence_lock
 
         async def watch_lock(session: AsyncSession, wallet_id: str) -> None:
-            """Signal at the PostgreSQL advisory lock statement."""
-            entered.set()
+            """Identify the backend immediately before its native lock attempt."""
+            if not entered.done():
+                entered.set_result(await _writer_pid(session))
             await lock(session, wallet_id)
 
         monkeypatch.setattr(repository, "_acquire_execution_fence_lock", watch_lock)
     return entered
+
+
+async def _assert_sqlite_writer_busy(
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    begin: Callable[[AsyncSession], Awaitable[None]],
+) -> None:
+    """Require the actual rival BEGIN IMMEDIATE to return SQLITE_BUSY."""
+    timeout: int | None = None
+
+    def fail_immediately(
+        connection: DBAPIConnection, _record: ConnectionPoolEntry, _proxy: PoolProxiedConnection
+    ) -> None:
+        """Disable the wait only on the connection that attempts the native BEGIN."""
+        nonlocal timeout
+        cursor = connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout")
+            row = cursor.fetchone()
+            assert row is not None
+            timeout = int(row[0])
+            cursor.execute("PRAGMA busy_timeout = 0")
+        finally:
+            cursor.close()
+
+    engine = repository.engine.sync_engine
+    event.listen(engine, "checkout", fail_immediately)
+    try:
+        with pytest.raises(OperationalError) as caught:
+            await begin(session)
+    finally:
+        event.remove(engine, "checkout", fail_immediately)
+    assert caught.value.statement == "BEGIN IMMEDIATE"
+    assert getattr(caught.value.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+    assert timeout is not None
+    await session.execute(text(f"PRAGMA busy_timeout = {timeout}"))
+    await session.rollback()
+
+
+async def _writer_pid(session: AsyncSession) -> int | None:
+    """Return the ID of the PostgreSQL writer owning this session."""
+    if session.get_bind().dialect.name == "sqlite":
+        return None
+    pid = await session.scalar(text("SELECT pg_backend_pid()"))
+    assert isinstance(pid, int)
+    return pid
+
+
+async def _wait_for_contention(
+    case: WalletCase, entered: asyncio.Future[int | None], winner_pid: int | None
+) -> None:
+    """Observe the native contention before allowing the winner to commit."""
+    rival_pid = await entered
+    if rival_pid is None:
+        assert winner_pid is None
+        return
+    assert winner_pid is not None and rival_pid != winner_pid
+    blocked = text(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks "
+        "WHERE pid = :rival AND locktype = 'advisory' AND objsubid = 2 AND NOT granted "
+        "AND :winner = ANY(pg_catalog.pg_blocking_pids(pid)))"
+    )
+    async with case.primary.session() as observer:
+        while not await observer.scalar(blocked, {"rival": rival_pid, "winner": winner_pid}):
+            await asyncio.sleep(0.01)
 
 
 async def _submit_refuses(gate: KrakenWalletAdmission, request: ExchangeOrderRequest) -> None:
@@ -206,8 +282,9 @@ async def _assert_close_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
     await _change_status(case, await case.command(request), "failed")
     closer = case.gate()
     observed = KrakenWalletAdmission._observe
-    staged, proceed = asyncio.Event(), asyncio.Event()
-    entered = _fence_entry(case.rival, monkeypatch)
+    staged: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
+    proceed = asyncio.Event()
+    entered = _fence_entry(case.rival, monkeypatch, proceed)
 
     async def pause_before_commit(
         gate: KrakenWalletAdmission, store: LiveWalletStore
@@ -220,7 +297,7 @@ async def _assert_close_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
             LiveWalletReservationFact, (store.wallet_id, request.client_order_id, "closed")
         )
         assert fact is not None and fact.detail == {"basis": "never_sent"}
-        staged.set()
+        staged.set_result(await _writer_pid(store.session))
         await proceed.wait()
         return snapshot
 
@@ -228,9 +305,9 @@ async def _assert_close_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
     rival = case.gate(case.rival)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         tasks.create_task(closer.refresh())
-        await staged.wait()
+        winner_pid = await staged
         send = tasks.create_task(_submit_refuses(rival, request))
-        await entered.wait()
+        await _wait_for_contention(case, entered, winner_pid)
         assert not send.done()
         case.venue.create_order.assert_not_awaited()
         proceed.set()
@@ -275,8 +352,9 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
     claimant, rival = case.gate(), case.gate(case.rival)
     claim = KrakenWalletAdmission._claim_observed
     observe = KrakenWalletAdmission._observe
-    staged, proceed, rival_observed = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    entered = _fence_entry(case.rival, monkeypatch)
+    staged: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
+    proceed, rival_observed = asyncio.Event(), asyncio.Event()
+    entered = _fence_entry(case.rival, monkeypatch, proceed)
 
     async def pause_before_commit(
         gate: KrakenWalletAdmission,
@@ -291,7 +369,7 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
         await store.session.flush()
         assert await store.has_send_claim(request.client_order_id)
         await _stage_local_failure(store, command_id)
-        staged.set()
+        staged.set_result(await _writer_pid(store.session))
         await proceed.wait()
         return deadline
 
@@ -309,10 +387,11 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(KrakenWalletAdmission, "_observe", observe_terminal_proof)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         tasks.create_task(claimant.submit(request))
-        await staged.wait()
+        winner_pid = await staged
         close = tasks.create_task(rival.refresh())
-        await entered.wait()
+        await _wait_for_contention(case, entered, winner_pid)
         assert not close.done()
+        assert not rival_observed.is_set()
         case.venue.create_order.assert_not_awaited()
         proceed.set()
     with pytest.raises(LiveWalletSubmitAlreadyStartedError):
