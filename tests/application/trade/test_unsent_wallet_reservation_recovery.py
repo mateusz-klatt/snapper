@@ -25,11 +25,14 @@ from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlre
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import close_and_insert_existing
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -431,18 +434,14 @@ async def test_wallet_fence_orders_closure_and_claim_on_postgresql(
         await winner(case, monkeypatch)
 
 
-@pytest.mark.integration
 async def test_closed_reservation_replay_needs_no_account_observation(
     wallet_case: WalletCase,
 ) -> None:
-    """Specify the early-denial contract for the pending unsent-recovery change.
-
-    This is an opt-in RED witness on the #604 baseline, where the gate denies
-    the replay only after reading the account again.
+    """Deny a late submit for a committed never-sent closure before any venue read.
 
     Given: A committed never-sent closure backed by a terminal local failure.
     When: A late submit reaches the wallet gate after the close has committed.
-    Then: The stored closure is enough to deny the submit before any venue read or send.
+    Then: The stored closure denies the submit before any venue read or send.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
@@ -455,3 +454,249 @@ async def test_closed_reservation_replay_needs_no_account_observation(
 
     wallet_case.venue.create_order.assert_not_awaited()
     assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("basis", ["never_sent", "operator", "unreserved"])
+async def test_unclaimable_order_refuses_without_account_observation(
+    wallet_case: WalletCase,
+    basis: str,
+) -> None:
+    """Deny closed or unreserved orders inside the writer fence before venue reads.
+
+    Given: A never-sent closed reservation, an operator-released reservation, or an unreserved ID.
+    When: Submit reaches the wallet gate.
+    Then: The writer fence denies submit immediately with zero venue reads and zero sends.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    if basis == "never_sent":
+        await _change_status(wallet_case, await wallet_case.command(request), "failed")
+        await wallet_case.gate().refresh()
+        assert await _is_closed_as_never_sent(wallet_case, request.client_order_id)
+    elif basis == "operator":
+        await wallet_case.command(request)
+        async with wallet_case.primary.live_wallet_writer(request.wallet_public_id) as session:
+            released = await wallet_case.gate().release(session, request.client_order_id)
+            await session.commit()
+        assert released["basis"] == "operator"
+    wallet_case.venue.calls.clear()
+
+    await _submit_refuses(wallet_case.gate(wallet_case.rival), request)
+
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", "rejected", "cancelled", "expired"])
+async def test_locally_failed_unsent_order_closes_and_refuses_without_account_observation(
+    wallet_case: WalletCase,
+    terminal_status: str,
+) -> None:
+    """Close and deny an un-refreshed locally terminal unsent order without venue calls.
+
+    Given: An unclaimed reservation whose local command already ended before any refresh ran.
+    When: A late submit reaches the wallet gate.
+    Then: The writer fence records never_sent closure and denies submit with zero venue calls.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await _change_status(wallet_case, await wallet_case.command(request), terminal_status)
+    wallet_case.venue.calls.clear()
+
+    await _submit_refuses(wallet_case.gate(wallet_case.rival), request)
+
+    assert await _is_closed_as_never_sent(wallet_case, request.client_order_id)
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+async def test_probe_admission_preserved_while_closed_probe_replay_skips_observation(
+    wallet_case: WalletCase,
+) -> None:
+    """Preserve fresh probe observation while denying a closed probe replay before venue reads.
+
+    Given: An unguarded fresh probe and an already-closed never-sent reservation.
+    When: Both requests are submitted with probe=True.
+    Then: The fresh probe observes and fails at dispatch guard while the closed replay makes no reads.
+    """
+    fresh_probe = wallet_case.request(0.1)
+    wallet_case.venue.calls.clear()
+    with pytest.raises(DispatchGuardUnavailableError):
+        await wallet_case.gate().submit(fresh_probe, probe=True)
+    assert wallet_case.venue.calls != []
+    wallet_case.venue.create_order.assert_not_awaited()
+
+    closed_request = wallet_case.request(0.1)
+    await _change_status(wallet_case, await wallet_case.command(closed_request), "failed")
+    await wallet_case.gate().refresh()
+    assert await _is_closed_as_never_sent(wallet_case, closed_request.client_order_id)
+    wallet_case.venue.calls.clear()
+
+    with pytest.raises(LiveSubmitRefusalError):
+        await wallet_case.gate(wallet_case.rival).submit(closed_request, probe=True)
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("operation", ["submit", "refresh"])
+@pytest.mark.parametrize("sibling", ["cancel", "paper", "plain", "replay_cancel", "replay_create"])
+async def test_failed_sibling_command_never_closes_active_live_reservation(
+    wallet_case: WalletCase,
+    operation: str,
+    sibling: str,
+) -> None:
+    """Keep an active live reservation open when a same-CID sibling command fails.
+
+    Given: An admitted dispatched live CREATE and an optional failed sibling sharing its CID.
+    When: Either submit or refresh runs on the wallet gate.
+    Then: Neither path commits a false never_sent closure and the plain control claims cleanly.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    create_id = await wallet_case.command(request)
+    await _change_status(wallet_case, create_id, "dispatched")
+    if sibling != "plain":
+        row = wallet_case.command_row(request)
+        if "cancel" in sibling:
+            row["command_type"] = "cancel"
+            row["supersedes_command_id"] = create_id
+        if sibling == "paper":
+            row["mode"] = "paper"
+        if "replay" in sibling:
+            row["origin"] = "replay"
+        if sibling == "replay_create":
+            row["status"] = "failed"
+            sibling_id = str(uuid7())
+            async with wallet_case.primary.session() as session:
+                session.add(TradeCommand(**row, public_id=sibling_id))
+                await session.commit()
+        else:
+            _, sibling_id = await wallet_case.primary.insert_trade_command(row)
+            await _change_status(wallet_case, sibling_id, "failed")
+    wallet_case.venue.calls.clear()
+
+    if operation == "submit":
+        if sibling == "replay_create":
+            with pytest.raises(DispatchGuardUnavailableError):
+                await wallet_case.gate(wallet_case.rival).submit(request)
+        else:
+            await wallet_case.gate(wallet_case.rival).submit(request)
+            assert "started" in await wallet_case.facts(request.client_order_id)
+    else:
+        await wallet_case.gate(wallet_case.rival).refresh()
+        assert await wallet_case.facts(request.client_order_id) == set()
+
+    assert not await _is_closed_as_never_sent(wallet_case, request.client_order_id)
+
+
+async def test_sqlite_uuid_alias_and_venue_activity_govern_unsent_closure(
+    wallet_case: WalletCase,
+) -> None:
+    """Match SQLite UUID spelling aliases while withholding closure on any venue activity.
+
+    Given: One uppercase-wallet failed live CREATE and one failed live CREATE with venue unknown.
+    When: Submit and refresh evaluate pre-send failure proof.
+    Then: Uppercase UUID closes as never_sent without venue reads while unknown stays reserved.
+    """
+    await wallet_case.observation("0")
+
+    upper_request = wallet_case.request(0.1)
+    upper_row = wallet_case.command_row(upper_request)
+    upper_row["wallet_public_id"] = wallet_case.credential.wallet_public_id.upper()
+    _, upper_id = await insert_wallet_admitted_command(wallet_case.primary, upper_row)
+    await _change_status(wallet_case, upper_id, "failed")
+    wallet_case.venue.calls.clear()
+    await _submit_refuses(wallet_case.gate(wallet_case.rival), upper_request)
+    assert await _is_closed_as_never_sent(wallet_case, upper_request.client_order_id)
+    assert wallet_case.venue.calls == []
+
+    ambiguous_request = await wallet_case.other_buy(0.1)
+    ambiguous_id = await wallet_case.command(ambiguous_request)
+    await _change_status(wallet_case, ambiguous_id, "failed")
+    now = datetime.now(UTC)
+    async with wallet_case.primary.session() as session:
+        session.add(
+            VenueEvent(
+                event_type="order_submit_unknown",
+                shard_key="wallet-test",
+                exchange="kraken",
+                instrument="ETH-EUR",
+                mode="live",
+                client_order_id=ambiguous_request.client_order_id,
+                wallet_public_id=wallet_case.credential.wallet_public_id.upper(),
+                received_at=now,
+                timestamp=now,
+                session_id=str(uuid7()),
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+
+    await wallet_case.gate(wallet_case.rival).refresh()
+    assert not await _is_closed_as_never_sent(wallet_case, ambiguous_request.client_order_id)
+    assert await wallet_case.facts(ambiguous_request.client_order_id) == set()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["open-refresh", "open-submit-after-refresh", "terminal-refresh", "terminal-submit"],
+)
+async def test_owned_venue_evidence_preserves_reservation(
+    wallet_case: WalletCase, operation: str
+) -> None:
+    """Preserve reservations backed by authenticated open or terminal venue evidence.
+
+    Given: A reservation with no send claim whose local command failed while Kraken holds the order.
+    When: Refresh observes the open order or refresh and submit run after an operator release read.
+    Then: No never_sent closure commits and zero new orders reach Kraken.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    wallet_id, cid = wallet_case.credential.wallet_public_id, request.client_order_id
+    await _change_status(wallet_case, await wallet_case.command(request), "failed")
+    assert await wallet_case.facts(cid) == set()
+    native_id = wallet_case.venue.accept(request)
+    gate = wallet_case.gate()
+    if operation.startswith("terminal"):
+        wallet_case.venue.finish(native_id, "0.1", record=False)
+        async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
+            with pytest.raises(WalletReleaseRefusedError, match="settlement delay"):
+                await gate.release(session, cid)
+        async with wallet_case.primary.session() as session:
+            terminal = await session.get(LiveWalletReservationFact, (wallet_id, cid, "terminal"))
+            assert terminal is not None
+            assert terminal.detail == {"exchange_id": native_id, "filled": "0.1"}
+            reservation = (await LiveWalletStore(session, wallet_id).reservations())[cid]
+            assert reservation.accepted and reservation.send is None
+        assert await wallet_case.facts(cid) == {"terminal"}
+
+    wallet_case.venue.calls.clear()
+    if operation == "terminal-submit":
+        with pytest.raises(LiveSubmitRefusalError):
+            await gate.submit(request)
+        assert wallet_case.venue.calls == []
+    elif operation == "open-submit-after-refresh":
+        await gate.refresh()
+        wallet_case.venue.finish(native_id, "0.1", record=False)
+        wallet_case.venue.calls.clear()
+        with pytest.raises(LiveSubmitRefusalError):
+            await gate.submit(request)
+        assert wallet_case.venue.calls == []
+        await gate.refresh()
+    else:
+        await gate.refresh()
+
+    if operation == "open-refresh":
+        assert "OpenOrders" in wallet_case.venue.calls
+        assert wallet_case.venue.open[native_id]["cl_ord_id"] == cid
+        assert await wallet_case.venue_id(cid) == native_id
+        async with wallet_case.primary.session() as session:
+            snapshot = await LiveWalletStore(session, wallet_id).last_snapshot()
+            assert snapshot is not None
+            assert [order.client_id for order in snapshot.evidence.orders] == [cid]
+    else:
+        assert wallet_case.venue.closed[native_id]["cl_ord_id"] == cid
+    wallet_case.venue.create_order.assert_not_awaited()
+    async with wallet_case.primary.session() as session:
+        closed = await session.get(LiveWalletReservationFact, (wallet_id, cid, "closed"))
+        assert closed is None
