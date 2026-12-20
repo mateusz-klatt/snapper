@@ -19,6 +19,7 @@ from snapper.data.models import ExecutionPlan
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.plan_settlement_reads import SessionPlanSettlementReader
 from snapper.data.plan_settlement_reads import lock_active_execution_plans
 from snapper.data.plan_settlement_reads import lock_child_create_commands
@@ -363,6 +364,7 @@ async def replace_refused_protective_child(
         if plan["expires_at"] is not None and plan["expires_at"] <= replacement["created_at"]:
             return None
         await admission(session)
+        await admit_live_create(session, replacement)
         session.add(TradeCommand(**replacement))
         params = dict(plan["params"])
         params.pop("child_client_order_id", None)

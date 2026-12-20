@@ -25,7 +25,7 @@ from snapper.data.models import Instrument
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
-from snapper.data.repository import where_current_revision
+from snapper.data.models import where_current_revision
 
 _DETAILS_TIMEOUT_SECONDS: Final = 0.25
 _PROTECTIVE_TYPES: Final = frozenset(

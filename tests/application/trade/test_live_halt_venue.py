@@ -29,8 +29,8 @@ from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository import where_current_revision
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum

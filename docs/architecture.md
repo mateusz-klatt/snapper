@@ -147,7 +147,7 @@ Persistence layer with SQLAlchemy:
 - **CandleCacheArchiver** (`archiver.py`) — Exports active candle data to polygon-compatible CSV cache files per exchange/archive_symbol
 - **EventArchiver** (`archiver.py`) — Exports append-only event rows (Tick, Trade, Signal, Execution, Telemetry, Control) to per-day CSV archive files with full temporal metadata, merge/dedup, and optional purge. Execution *purge* is refused (`ExecutionPurgeUnsupportedError`): deciding which execution rows are purgeable requires reading active anchor watermarks and per-scope `max(scope_sequence)` tips, but the archiver's reads and its delete are separate transactions in a separate process, serialized against the spot reconciliation anchor writer by nothing. An anchor committing between the protection read and the delete would strand rows above a live watermark and fail the counted range proof closed forever against an immutable anchor, so a filtered purge is only as sound as a lock that does not exist. Executions still export to CSV in full; only the DB delete is refused, and `executions` is rejected from `RETENTION_POLICIES` at import. Lifting the refusal requires one cross-process lock shared from anchor capture through anchor commit and by the protection-plus-delete path. Execution exports include the full scope plane (`wallet_public_id`, `exchange`, `mode`, `scope_sequence`); execution *restore* is likewise refused (`ExecutionRestoreUnsupportedError`) because the generic audit restore bypasses the execution fence and counter protocol — an anchor-aware offline reconstruction protocol is a prerequisite. These process-level refusals are backed by a **physical append-only trigger** on `executions` (`ledger_triggers.py`): on both dialects `UPDATE` and `DELETE` (and, on PostgreSQL, `TRUNCATE`) are rejected at the database with an `append-only` error through any channel — ORM, Core, raw `text()` SQL, `quoted_name(quote=False)` identifier injection, or a console on the same connection — while `INSERT` stays permitted so the fenced `max+1` ingest keeps working. The Python-layer `_guard_immutable_ledger` remains the fast, legible refusal for the six generic ORM mutation primitives; the trigger is the theorem that closes the raw-SQL / raw-identifier hole no target-parameter guard can reach. It installs from a single source both ways the table is ever built: an `after_create` DDL event on `Execution.__table__` (every `create_all`-built database) and migration 0030 (the already-existing production table), so the DDL is byte-identical by construction
 - **CandleAuditArchiver** (`archiver.py`) — Exports candle SCD2 versions with full temporal metadata, grouped by `open_at` date. Closed-only exports can select a half-open UTC window on `known_to` and purge the exact versions after durable CSV publication.
-- **StateArchiver** (`archiver.py`) — Generic archiver for state-SCD2 tables (Order, Position, Instrument, Setting, Symbol, etc.) with closed_only filtering and Symbol anchor row protection
+- **StateArchiver** (`archiver.py`) — Generic archiver for state-SCD2 tables (Order, Position, Instrument, Setting, Symbol, etc.) with closed_only filtering and Symbol anchor row protection. Restoring `users` via `ArchiveRestorer` fails closed with `UserRestoreUnsupportedError` while `user_trading_caps` is unarchived, preventing accounts from returning without their trading caps.
 - **Archive symbol resolution** (`archive_symbols.py`) — Stable filesystem-safe symbol naming derived from Symbol anchor rows, with seniority-based collision handling
 
 ### Strategies (`src/snapper/strategies/`)
@@ -661,6 +661,16 @@ indefinitely and never escalates. The ceiling deliberately
 exceeds the launcher's 1200 s healthy-uptime budget reset, so
 escalation-driven restarts retry slowly forever instead of exhausting
 the restart budget; only fast startup crash-loops exhaust it.
+
+An unreachable database does not spend the restart budget of a live
+strategy. The one-shot round trip waits in its poll loop and reads its
+journal again once the database answers, so a claim that did commit is
+observed and never repeated. When the launcher itself cannot read the
+live configuration, it retries with delays of 2, 5 and then 10 s (plus
+jitter) until the database is back, without parking the process. A
+refused scope still spends the budget and parks it. Waiting does not
+extend the journal's deadlines: a leg that passes its three-minute
+deadline during the outage becomes an incident for the operator.
 
 Executor heartbeats report honest status derived from these
 supervision seams instead of a hardcoded HEALTHY: active death
@@ -2083,7 +2093,9 @@ BacktestComparison) all with TemporalMixin.
 
 - JWT tokens via HTTP-only cookies (access: 15min, refresh: 7 days)
 - CSRF tokens for mutating requests
-- WebSocket tokens (one-time)
+- WebSocket tokens (single-use per API worker; spent tickets are kept in each
+  worker's in-memory store, so a multi-worker deployment enforces one-shot
+  consumption independently per worker)
 - Bcrypt password hashing
 
 ## Kraken FCM market data (TradFi)

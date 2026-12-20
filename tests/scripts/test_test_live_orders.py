@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -1407,9 +1408,49 @@ async def test_direct_runner_cannot_submit_without_operator_policy() -> None:
     client.create_order.assert_not_awaited()
 
 
-@pytest.mark.parametrize("exchange", ["kraken"])
+@pytest.mark.parametrize(
+    ("exchange", "reason"),
+    [
+        ("kraken", "order_resolution_guard_required"),
+        ("kraken_futures", "live_halt_unfenced_venue"),
+        ("walutomat", "live_halt_unfenced_venue"),
+    ],
+)
+async def test_live_probe_requires_preexisting_durable_admission(
+    exchange: str, reason: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct scenarios have no durable guard and cannot send a fresh client ID.
+
+    Given: The mode and amount permit the order but the database has no original CREATE.
+    When: An operator probe attempts to place it.
+    Then: Neither the wallet submit nor a direct venue write is attempted.
+    """
+    policy, repository, _ = _probe_policy(exchange)
+    evidence = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'guards.db'}")
+    await evidence.create_all()
+    repository.session = evidence.session
+    repository.dialect_name = evidence.dialect_name
+    client = AsyncMock(spec=KrakenExchangeClient)
+    credential = CredentialVersion(
+        "revision",
+        "00000000-0000-7000-8000-000000000001",
+        exchange,
+        "api_key_secret",
+        datetime.now(UTC),
+    )
+    submit = AsyncMock()
+    monkeypatch.setattr(KrakenWalletAdmission, "submit", submit)
+    try:
+        with pytest.raises(LiveSubmitRefusalError, match=reason):
+            await policy.submit(exchange, client, _probe_request(), credential=credential)
+        submit.assert_not_awaited()
+        client.create_order.assert_not_awaited()
+    finally:
+        await evidence.engine.dispose()
+
+
 async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
-    exchange: str, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Apply the shared live cap and repeat the mode read after pricing.
 
@@ -1417,8 +1458,10 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
     When: Each request reaches the common submit policy.
     Then: Only the admitted request reaches the mocked venue.
     """
+    exchange = "kraken"
     policy, _, mode = _probe_policy(exchange)
-    client = AsyncMock(spec=KrakenExchangeClient if exchange == "kraken" else ExchangeClientBase)
+    client = AsyncMock(spec=KrakenExchangeClient)
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     credential = CredentialVersion(
         "credential", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
     )
@@ -1428,7 +1471,7 @@ async def test_probe_applies_exact_bound_and_fresh_mode_on_each_submit(
     await policy.submit(exchange, client, _probe_request(), credential=credential)
     call = client.create_order.await_args
     assert call is not None
-    assert call.args[0].enforce_notional_bound is (exchange == "kraken")
+    assert call.args[0].enforce_notional_bound is True
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
         await policy.submit(exchange, client, _probe_request(25_000.1))
     mode.return_value = "halted"
@@ -1448,6 +1491,7 @@ async def test_probe_is_cancelled_when_a_stop_lands_during_its_send(
     Then: The probe cancels it at once and reports the stop.
     """
     policy, repository, _ = _probe_policy()
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     scalars = repository.session.return_value.__aenter__.return_value.scalars
     placed = MagicMock(id="venue-1", symbol="BTC-EUR")
     client = AsyncMock(spec=KrakenExchangeClient)
@@ -1479,6 +1523,7 @@ async def test_probe_reports_the_stop_when_it_filled_before_the_cancel(
     Then: The probe still reports the stop, not the cancel failure.
     """
     policy, repository, _ = _probe_policy()
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     scalars = repository.session.return_value.__aenter__.return_value.scalars
     placed = MagicMock(id="venue-1", symbol="BTC-EUR")
     client = AsyncMock(spec=KrakenExchangeClient)
@@ -1512,6 +1557,7 @@ async def test_probe_refuses_broken_submit_evidence(
     Then: It surfaces the relevant stable refusal.
     """
     policy, repository, mode = _probe_policy()
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     client = AsyncMock(spec=KrakenExchangeClient)
     credential = (
         None
@@ -1559,6 +1605,7 @@ async def test_probe_reports_a_stale_credential_as_a_submit_refusal(
     Then: The caller is told to restart and no accepted placement problem is recorded.
     """
     policy, _, _ = _probe_policy()
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     credential = CredentialVersion(
         "revision",
         "00000000-0000-7000-8000-000000000001",
@@ -1637,6 +1684,7 @@ def test_kraken_probe_reports_wallet_result_after_cancel(
     Then: The cancel happens once, and failures report the client ID and exit non-zero.
     """
     policy, _, _ = _probe_policy()
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     credential = CredentialVersion(
         "fixture", "wallet", "kraken", "api_key_secret", datetime.now(UTC)
     )
@@ -2137,6 +2185,7 @@ def test_main_spot_only_probe_succeeds_when_demo_kraken_futures_credentials_exis
     )
     monkeypatch.setattr("scripts.test_live_orders.KrakenFuturesExchangeClient", futures_constructor)
     monkeypatch.setattr(LiveOrderProbe, "_kraken_gate", MagicMock(return_value=gate))
+    monkeypatch.setattr("scripts.test_live_orders.require_dispatch_guard", AsyncMock())
     monkeypatch.setattr(
         "sys.argv", ["test_live_orders.py", "--allow-live-orders", "kraken", "cancel_inflight"]
     )

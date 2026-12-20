@@ -164,6 +164,7 @@ def _bind_product_intent(executor: ProductGuardExecutor, command: TradeCommandRo
     repository.get_active_create_command_by_client_order_id = AsyncMock(side_effect=lookup)
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=require)
     executor.repository = repository
+    executor._require_dispatch_guard = AsyncMock()
 
 
 def _snapshot(instrument: str, status: ExchangeOrderStatusEnum) -> ExchangeOrderSnapshot:

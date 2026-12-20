@@ -239,3 +239,36 @@ def test_insert_site_matrix_matches_canonical_set() -> None:
         "update CANONICAL_SITES + SITE_POLICY:\n"
         + "\n".join(f"  {f}::{fn}" for f, fn in sorted(unexpected))
     )
+
+
+def test_every_insert_site_reaches_central_live_admission() -> None:
+    """Every canonical site writes through a repository method that admits live CREATEs.
+
+    Given: the canonical ``insert_trade_command`` call sites (engine strategy
+        orders, manual REST and MCP orders, plan children, cancels),
+    When: the repository's ``insert_trade_command`` body is parsed,
+    Then: it calls ``admit_live_create`` before it constructs the command, so
+        every listed site, and any future one, passes the central admission;
+        ``tests/meta/test_live_create_admission.py`` audits the other writers.
+    """
+    repository = SRC_ROOT / "data" / "repository.py"
+    tree = ast.parse(repository.read_text(encoding="utf-8"))
+    methods = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == _INSERT_METHOD
+    ]
+    concrete = [method for method in methods if len(method.body) > 2]
+    assert len(concrete) == 1
+    calls = [node for node in ast.walk(concrete[0]) if isinstance(node, ast.Call)]
+    admit = [
+        call.lineno
+        for call in calls
+        if isinstance(call.func, ast.Name) and call.func.id == "admit_live_create"
+    ]
+    construct = [
+        call.lineno
+        for call in calls
+        if isinstance(call.func, ast.Name) and call.func.id == "TradeCommand"
+    ]
+    assert admit and construct and min(admit) < min(construct)

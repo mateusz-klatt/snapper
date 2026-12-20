@@ -15,6 +15,7 @@ import pytest
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import CheckpointRecoveryContext
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.trade.trade_service import PositionProjection
 from snapper.application.trade.trade_service import ShardState
 from snapper.data.repository import SQLAlchemyRepository
@@ -30,6 +31,7 @@ from tests.application.engine.test_engine_trader import _make_spec
 _SHARD = "kraken.XRP-EUR.live"
 _WALLET = "w-1"
 _OPENED = datetime(2026, 11, 8, 20, 10, tzinfo=UTC)
+_FILL_FEE = 0.03281039
 _CHARGE = 0.001025324575
 _FIRST_LEDGER_SESSION = "01a1bda8-6be9-70ab-aab4-da4b9a7a8dbe"
 _SECOND_LEDGER_SESSION = "01a1bdca-bd78-7344-80f2-9c0f30515a25"
@@ -52,7 +54,7 @@ def _rollover_case(
         {
             "instrument": "XRP-EUR",
             "wallet_public_id": _WALLET,
-            "fee": 0.03281039,
+            "fee": _FILL_FEE,
             "fee_asset": "EUR",
             "venue_timestamp": _OPENED,
             "timestamp": _OPENED,
@@ -160,9 +162,9 @@ async def test_checkpoint_229_identical_charges_certify_at_startup(
         realized -= row["amount"]
         assert struct.pack(">d", row["amount"]).hex() == "3f50cc85e11d3f40"
     assert checkpoint["cash"] == cash == 9995.862815336277
-    assert checkpoint["realized_pnl"] == realized == -0.003075973725
+    assert checkpoint["realized_pnl"] == realized == -0.035886363725
     assert struct.pack(">d", cash).hex() == "40c385ee70bba1e6"
-    assert struct.pack(">d", realized).hex() == "bf6932c8d1abdee0"
+    assert struct.pack(">d", realized).hex() == "bfa25fb28d247903"
     assert checkpoint["position_qty"] == 4.07
     assert checkpoint["turnover"] == 4.1012983
     repository.get_venue_events_after = AsyncMock(side_effect=[[], events])
@@ -222,7 +224,7 @@ async def test_multisession_rollover_invalid_ledger_refuses(
         rows[-1]["rate"] = math.nextafter(rows[-1]["rate"], math.inf)
         rows[-1]["amount"] = rows[-1]["notional"] * rows[-1]["rate"]
         assert struct.pack(">d", rows[-1]["amount"]).hex() == "3f50cc85e11d3f41"
-        checkpoint["realized_pnl"] = 0.0
+        checkpoint["realized_pnl"] = -_FILL_FEE
         for row in rows:
             checkpoint["realized_pnl"] -= row["amount"]
     elif problem == "duplicate-boundary":
@@ -276,7 +278,7 @@ async def test_exact_rollover_certifies_at_startup(monkeypatch: pytest.MonkeyPat
     events = cast(list[VenueEventRow], await repository.get_venue_events_after(_SHARD, 0))
     repository.get_venue_events_after = AsyncMock(side_effect=[[], events])
     assert checkpoint["cash"] == 9995.864865985426
-    assert checkpoint["realized_pnl"] == -_CHARGE
+    assert checkpoint["realized_pnl"] == -_FILL_FEE - _CHARGE
 
     engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
 
@@ -312,7 +314,7 @@ async def test_refreshed_checkpoint_can_certify_on_next_restart(
     ("field", "value"),
     [
         ("cash", math.nextafter(9995.864865985426, math.inf)),
-        ("realized_pnl", math.nextafter(-_CHARGE, math.inf)),
+        ("realized_pnl", math.nextafter(-_FILL_FEE - _CHARGE, math.inf)),
         ("position_qty", math.nextafter(4.07, math.inf)),
         ("entry_price", math.nextafter(1.00769, math.inf)),
         ("turnover", math.nextafter(4.1012983, math.inf)),
@@ -602,3 +604,67 @@ async def test_perpetual_funding_does_not_require_spot_margin_evidence(
     await coord._accrue_engine("engine", engine, _OPENED + timedelta(hours=5))
     accrue.assert_awaited_once()
     repository.get_shard_fill_financing.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_v2_checkpoint_229_with_accruals_fails_closed_until_upgraded_to_v3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An actual v2 accrual-bearing checkpoint holds fail-closed until upgraded.
+
+    Given: the exact production v2 checkpoint 229 row for kraken.XRP-EUR.live
+        (projection_calc_version=v3-1, realized_pnl=-0.003075973725 without the
+        0.03281039 EUR buy fee, carrying three historical rollover accruals),
+    When: startup first evaluates the unupgraded v2 row and then evaluates the
+        operator-upgraded v3 row (realized_pnl adjusted by -0.03281039 EUR),
+    Then: the unupgraded v2 row quarantines fail-closed without execution
+        replay overwriting accrual cash, and the upgraded v3 row certifies
+        cleanly with matching TradeService and PortfolioTracker realized PnL.
+    """
+    coord_v2, checkpoint_v3, rows = _production_rollover_case(monkeypatch)
+    v2_realized = -3 * _CHARGE
+    assert struct.pack(">d", v2_realized).hex() == "bf6932c8d1abdee0"
+    checkpoint_v2 = cast(
+        TradeProjectionCheckpointRow,
+        dict(checkpoint_v3)
+        | {
+            "projection_calc_version": PROJECTION_CALC_VERSION - 1,
+            "realized_pnl": v2_realized,
+        },
+    )
+
+    recovered_v2 = await coord_v2._recover_checkpoint_row(checkpoint_v2, datetime.now(UTC))
+
+    assert recovered_v2 is None
+    assert _SHARD in coord_v2._checkpoint_recovered_shard_keys
+    assert _SHARD not in coord_v2._trusted_recovery_shards
+    assert ("inst-pid", "live", _WALLET) in coord_v2._failed_recovery_identities
+    assert coord_v2._checkpoint_execution_replay_should_skip(_SHARD, _WALLET) is True
+
+    coord_v3, upgraded_base, upgraded_rows = _production_rollover_case(monkeypatch)
+    upgraded_realized = v2_realized - _FILL_FEE
+    assert struct.pack(">d", upgraded_realized).hex() == "bfa25fb28d247903"
+    checkpoint_upgraded = cast(
+        TradeProjectionCheckpointRow,
+        dict(upgraded_base)
+        | {
+            "projection_calc_version": PROJECTION_CALC_VERSION,
+            "realized_pnl": upgraded_realized,
+        },
+    )
+    repo_v3 = cast(AsyncMock, coord_v3.repository)
+    events = cast(list[VenueEventRow], await repo_v3.get_venue_events_after(_SHARD, 0))
+    repo_v3.get_venue_events_after = AsyncMock(side_effect=[[], events])
+
+    engine_key = await coord_v3._recover_checkpoint_row(checkpoint_upgraded, datetime.now(UTC))
+
+    assert engine_key is not None
+    assert _SHARD in coord_v3._trusted_recovery_shards
+    assert not coord_v3._recovery_certification_failed
+    assert coord_v3._verified_checkpoint_rollovers[_SHARD] == upgraded_rows
+    assert upgraded_rows == rows
+    assert coord_v3.trade_service.get_position(_SHARD).realized_pnl == upgraded_realized
+    assert (
+        coord_v3.engines[engine_key].portfolio.positions["XRP-EUR"].realized_pnl
+        == upgraded_realized
+    )
