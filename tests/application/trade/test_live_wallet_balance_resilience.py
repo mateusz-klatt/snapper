@@ -15,7 +15,6 @@ from sqlalchemy import update
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_loss_account import read_marks
-from snapper.application.trade.live_notional import LiveMarkUnavailableError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_loss_risk import account_holdings
 from snapper.core.live_loss_risk import holds_assets
@@ -23,10 +22,12 @@ from snapper.core.live_loss_risk import read_equity
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import UNNAMED_WALLET_ASSET
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import spot_valuation_asset
+from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.data.models import Candle
 from snapper.data.models import LiveWalletObservation
@@ -198,14 +199,15 @@ async def test_nonzero_dust_requires_fresh_mark_for_buys_without_blocking_covere
     [
         ({"XETH": "-0.01"}, "ETH"),
         ({"XETH": "bad"}, "ETH"),
+        ({"XETH ": "0.2"}, "ETH"),
         ({"XXBT": "0.3", "XETH": "0.2", "ETH": "0"}, "ETH"),
         ({"ZEUR": "100", "EUR": "0"}, "EUR"),
         ({"ZEUR": "NaN"}, "EUR"),
-        ({"": "0"}, "unnamed asset"),
-        ({"   ": "1"}, "unnamed asset"),
-        ({"EUR.": "1"}, "EUR."),
-        ({".F": "1"}, ".F"),
-        ({"EUR.HOLD.X": "1"}, "EUR.HOLD.X"),
+        ({"": "0"}, UNNAMED_WALLET_ASSET),
+        ({"   ": "1"}, UNNAMED_WALLET_ASSET),
+        ({"EUR.": "1"}, "EUR"),
+        ({".F": "1"}, UNNAMED_WALLET_ASSET),
+        ({"EUR.HOLD.X": "1"}, "EUR.HOLD"),
     ],
 )
 async def test_corrupt_or_duplicate_balance_rows_isolate_to_unresolved(
@@ -243,8 +245,89 @@ async def test_non_string_settlement_and_ccxt_none_currency_fail_closed(
     monkeypatch.setattr(wallet_case.client._ccxt_client, "safe_currency_code", lambda _raw: None)
     wallet_case.venue.balances = {"XXBT": "0.5"}
     degraded = await wallet_case.client.read_wallet_spot_totals()
-    assert "XXBT" in degraded.unresolved
+    assert UNNAMED_WALLET_ASSET in degraded.unresolved
     assert degraded.held == {}
+
+
+@pytest.mark.parametrize(
+    "ambiguous_balances",
+    [
+        {"XXBT": "0.3", "BTC ": "0", "ZEUR": "500"},
+        {"BTC ": "0", "XXBT": "0.3", "ZEUR": "500"},
+        {"XXBT ": "0.3", "ZEUR": "500"},
+        {"XXBT": "0.3", "": "0", "ZEUR": "500"},
+    ],
+)
+async def test_malformed_alias_collision_refuses_presend_in_both_orders_and_matches_roundtrip(
+    wallet_case: WalletCase,
+    ambiguous_balances: dict[str, str],
+) -> None:
+    """Refuse presend when a malformed alias or nameless row taints BTC in either order."""
+    wallet_case.venue.balances = {"XXBT": "0.3", "ZEUR": "500"}
+    await wallet_case.gate().refresh()
+    sell = wallet_case.request(0.2, OrderSideEnum.SELL)
+    await wallet_case.command(sell)
+
+    wallet_case.venue.balances = ambiguous_balances
+    totals = await wallet_case.client.read_wallet_spot_totals()
+    in_memory = WalletEvidence(totals.held, {}, (), totals.unresolved)
+    round_tripped = WalletEvidence.from_document(in_memory.document())
+    terms = WalletOrderTerms("BTC-EUR", "sell", "limit", Decimal("0.2"), Decimal("100"), None)
+    assert in_memory.held(("BTC", "spot")) == Decimal(0)
+    assert round_tripped.held(("BTC", "spot")) == Decimal(0)
+    assert uncovered_quantity(in_memory, terms, []) == uncovered_quantity(round_tripped, terms, [])
+    assert uncovered_quantity(in_memory, terms, []) == Decimal("0.2")
+
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        await wallet_case.gate().submit(sell)
+    assert wallet_case.venue.create_order.await_count == 0
+
+
+async def test_unrelated_malformed_alias_still_permits_covered_btc_exit(
+    wallet_case: WalletCase,
+) -> None:
+    """Keep unrelated identifiable malformed aliases isolated so covered BTC exits proceed."""
+    wallet_case.venue.balances = {"XXBT": "0.3", "ZEUR": "500"}
+    await wallet_case.gate().refresh()
+    sell = wallet_case.request(0.2, OrderSideEnum.SELL)
+    await wallet_case.command(sell)
+
+    wallet_case.venue.balances = {"XXBT": "0.3", "XETH ": "bad", "ZEUR": "500"}
+    await wallet_case.gate().submit(sell)
+    assert wallet_case.venue.create_order.await_count == 1
+
+
+@pytest.mark.parametrize(
+    "corrupt_balances",
+    [
+        {"ZEUR": "480", "XXBT ": "bad"},
+        {"ZEUR": "480", "XXBT.": "0.6"},
+        {"ZEUR": "480", "": "0.6"},
+    ],
+)
+async def test_malformed_or_unidentifiable_balance_keeps_filled_reservation_open(
+    wallet_case: WalletCase,
+    corrupt_balances: dict[str, str],
+) -> None:
+    """Withhold settlement and closure when malformed or nameless rows hide the traded asset."""
+    wallet_case.venue.balances = {"ZEUR": "500", "XXBT": "0.4"}
+    await wallet_case.gate().refresh()
+    order = wallet_case.request(0.2)
+    txid = await wallet_case.place(order)
+    wallet_case.venue.finish(txid, "0.2")
+
+    wallet_case.venue.balances = corrupt_balances
+    await wallet_case.gate().refresh()
+    await wallet_case.refresh_after(61)
+    await wallet_case.refresh_after(1)
+    assert await wallet_case.facts(order.client_order_id) == {"started", "terminal"}
+
+    wallet_case.venue.balances = {"ZEUR": "480", "XXBT": "0.6"}
+    await wallet_case.refresh_after(1)
+    assert "settled" in await wallet_case.facts(order.client_order_id)
+    assert "closed" not in await wallet_case.facts(order.client_order_id)
+    await wallet_case.refresh_after(1)
+    assert "closed" in await wallet_case.facts(order.client_order_id)
 
 
 async def _read_totals_with_payload(
@@ -321,6 +404,10 @@ def test_wallet_evidence_agrees_checks_every_leg_and_rejects_conflicting_documen
     bad_doc["unresolved"] = {"BTC": "duplicate"}
     with pytest.raises(ValueError, match="Unresolved wallet asset BTC also has a balance"):
         WalletEvidence.from_document(bad_doc)
+    with pytest.raises(ValueError, match="Unresolved wallet asset BTC also has a balance"):
+        WalletSpotTotals({"BTC": Decimal("0.5")}, {"BTC": "duplicate"})
+    with pytest.raises(ValueError, match="Unresolved wallet asset BTC also has a balance"):
+        WalletEvidence({"BTC": Decimal("0.5")}, {}, (), {"BTC": "duplicate"})
 
 
 async def test_undecodable_prior_snapshot_breaks_pair_fail_closed_without_failing_refresh(
@@ -438,4 +525,3 @@ async def test_supervised_cash_round_trip_with_earn_zero_hold_and_marked_dust(
     await wallet_case.refresh_after(61)
     await wallet_case.refresh_after(1)
     assert "closed" in await wallet_case.facts(sell.client_order_id)
-    assert isinstance(LiveMarkUnavailableError("missing"), Exception)

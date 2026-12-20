@@ -64,6 +64,7 @@ from snapper.config.settings import get_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
+from snapper.core.live_wallet_risk import UNNAMED_WALLET_ASSET
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
@@ -2896,14 +2897,39 @@ class KrakenExchangeClient(ExchangeClientBase):
             return None
         return code
 
+    def _unresolved_currency_key(self, raw_asset: str) -> str:
+        """Map a malformed Kraken balance key to its canonical block-only identity."""
+        stripped = raw_asset.strip()
+        if not stripped or stripped.startswith("."):
+            return UNNAMED_WALLET_ASSET
+        first_token = stripped.split()[0]
+        parts = [part for part in first_token.split(".") if part]
+        candidate = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else parts[0]
+        return self._wallet_currency_code(candidate) or UNNAMED_WALLET_ASSET
+
+    def _record_unresolved_spot_asset(
+        self,
+        raw_asset: str,
+        seen: set[str],
+        held: dict[str, Decimal],
+        unresolved: dict[str, str],
+    ) -> None:
+        """Record a malformed Kraken balance key and strip any usable balance for that identity."""
+        target = self._unresolved_currency_key(raw_asset)
+        if target != UNNAMED_WALLET_ASSET:
+            seen.add(target)
+            held.pop(target, None)
+        unresolved.setdefault(target, "Invalid Kraken currency code")
+
     async def read_wallet_spot_totals(self) -> WalletSpotTotals:
         """Read exact authenticated native balance totals and isolate corrupt rows.
 
         The settlement currency is left out when finite. It is not exposure, and
         margin fees may take its balance below zero. Zero rows are omitted after
         validating key uniqueness and numeric format. Any negative, malformed or
-        duplicate row is recorded in ``unresolved`` so unrelated exits continue
-        while exposure-increasing orders fail closed.
+        duplicate row is recorded in ``unresolved`` under its canonical identity
+        with zero usable quantity, so unrelated exits continue while affected or
+        exposure-increasing orders fail closed.
 
         Returns:
             Positive non-settlement balances by canonical currency and any
@@ -2916,7 +2942,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         for raw_asset, raw_amount in result.items():
             asset = self._wallet_currency_code(raw_asset)
             if asset is None:
-                unresolved[raw_asset.strip() or "unnamed asset"] = "Invalid Kraken currency code"
+                self._record_unresolved_spot_asset(raw_asset, seen, held, unresolved)
                 continue
             if asset in seen:
                 unresolved[asset] = "Kraken reports it under two names"

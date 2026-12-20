@@ -52,6 +52,9 @@ LIVE_SPOT_FINANCING_CONFLICT = "live_spot_financing_conflict"
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""
 
+UNNAMED_WALLET_ASSET = "unnamed asset"
+"""Unidentifiable Kraken balance row that withholds all cash coverage and agreement."""
+
 EARN_ASSET_SUFFIXES = (".F", ".S", ".M", ".B")
 """Documented Kraken Balance suffixes for Earn, staking, and yield-bearing holdings."""
 
@@ -293,12 +296,23 @@ class WalletMarginSize:
     short: Decimal = Decimal(0)
 
 
+def _require_disjoint_unresolved(balances: dict[str, Decimal], unresolved: dict[str, str]) -> None:
+    """Forbid any asset from carrying both a usable balance and an unresolved fault."""
+    overlap = sorted(balances.keys() & unresolved.keys())
+    if overlap:
+        raise ValueError(f"Unresolved wallet asset {overlap[0]} also has a balance")
+
+
 @dataclass(frozen=True)
 class WalletSpotTotals:
     """Usable positive non-settlement spot balances and any unresolved rows."""
 
     held: dict[str, Decimal]
     unresolved: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Reject overlapping usable and unresolved currency identities."""
+        _require_disjoint_unresolved(self.held, self.unresolved)
 
 
 @dataclass(frozen=True)
@@ -310,17 +324,26 @@ class WalletEvidence:
     orders: tuple[WalletVenueOrder, ...] = ()
     unresolved: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        """Reject overlapping usable and unresolved currency identities."""
+        _require_disjoint_unresolved(self.inventory, self.unresolved)
+
     def held(self, holding: tuple[str, str]) -> Decimal:
         """Read the size of one reducible holding.
+
+        An unidentifiable balance fault makes every cash holding unproven so a
+        nameless corrupt row cannot mask a duplicate or negative spot balance.
 
         Args:
             holding: Key from :attr:`WalletOrderTerms.reduces`.
 
         Returns:
-            Held base units, zero when the venue lists none.
+            Held base units, zero when the venue lists none or cash is unproven.
         """
         name, kind = holding
         if kind == "spot":
+            if UNNAMED_WALLET_ASSET in self.unresolved:
+                return Decimal(0)
             return self.inventory.get(name, Decimal(0))
         size = self.margin.get(name, WalletMarginSize())
         return size.long if kind == "long" else size.short
@@ -331,9 +354,9 @@ class WalletEvidence:
         Agreement is exact equality of the quantities the order can move: every
         non-settlement leg of the traded pair for a cash order, or both the long
         and the short size of the pair for a margin order. An unresolved balance
-        on either leg of a cash pair prevents agreement. Nothing else is
-        compared, so an unrelated asset or Earn accrual cannot prevent
-        agreement.
+        on either leg of a cash pair, or an unidentifiable balance row on either
+        snapshot, prevents agreement. Nothing else is compared, so an unrelated
+        identifiable asset or Earn accrual cannot prevent agreement.
 
         A snapshot that misses the fill differs from one that shows it, so one
         stale snapshot on either side keeps the floor. The quantities are not
@@ -351,6 +374,8 @@ class WalletEvidence:
             Whether both snapshots hold the same quantity.
         """
         if terms.leverage is None:
+            if UNNAMED_WALLET_ASSET in self.unresolved or UNNAMED_WALLET_ASSET in other.unresolved:
+                return False
             legs = terms.instrument.split("-")
             if any(leg in self.unresolved or leg in other.unresolved for leg in legs):
                 return False
@@ -542,6 +567,8 @@ class WalletReservation:
         earliest = self.terminal.received_at + delay
         account = self.send.account_id
         if current.account_id != account or current.requested_at < earliest:
+            return None
+        if not current.evidence.agrees(current.evidence, self.terms):
             return None
         if self.terminal.filled and not self.settled:
             return "settled"
