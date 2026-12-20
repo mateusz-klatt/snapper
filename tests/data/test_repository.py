@@ -74,6 +74,7 @@ from snapper.data.protective_plan_recovery import load_protective_retry_source
 from snapper.data.protective_plan_recovery import release_refused_protective_reservation
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import dispose_repositories
@@ -12791,7 +12792,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident", 0.0)
+    assert identity == (oid, opid, "ex-ident", 0.0, "open")
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
     ahead = now + timedelta(hours=1)
     oid_ahead, opid_ahead = await r.insert_order(
@@ -12825,6 +12826,112 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         opid_ahead,
         "ex-ahead",
         0.4,
+        "partially_filled",
+    )
+
+    async with r.session() as s:
+        s.add(
+            Symbol(
+                native_symbol="ETH-USD",
+                base="ETH",
+                quote="USD",
+                asset_type="crypto",
+                created_at=now,
+                timestamp=now,
+                session_id="s1",
+                sequence_id=6,
+            )
+        )
+        await s.commit()
+    eth_spid = await resolve_symbol_public_id(r, "ETH-USD", as_of=now)
+    assert eth_spid is not None
+    _eth_iid, eth_ipid = await r.ensure_instrument(
+        symbol_public_id=eth_spid, exchange="kraken", session_id="s1", sequence_id=7, timestamp=now
+    )
+    target_oid, target_opid = await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=now,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="canceled",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=8,
+        timestamp=now,
+        mode="live",
+        wallet_public_id="wallet-1",
+    )
+    later = now + timedelta(minutes=5)
+    await r.insert_order(
+        instrument_public_id=eth_ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=later,
+        side="buy",
+        order_type="limit",
+        price=200.0,
+        size=1.0,
+        status="pending",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=9,
+        timestamp=later,
+        mode="live",
+        wallet_public_id="wallet-1",
+    )
+    await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=later + timedelta(minutes=1),
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="pending",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=10,
+        timestamp=later + timedelta(minutes=1),
+        mode="paper",
+        wallet_public_id="wallet-1",
+    )
+    btc_scope = OrderIdentityScope(
+        exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-1"
+    )
+    assert await r.get_order_identity_for_client_order_id("cid-shared", now, scope=btc_scope) == (
+        target_oid,
+        target_opid,
+        "   ",
+        0.0,
+        "canceled",
+    )
+    other_wallet_scope = OrderIdentityScope(
+        exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-other"
+    )
+    assert (
+        await r.get_order_identity_for_client_order_id("cid-shared", now, scope=other_wallet_scope)
+        is None
+    )
+    assert await r.get_exchange_order_id_for_client_order_id("cid-shared", later) is None
+    await r.update_order(
+        order_id=target_oid,
+        status="canceled",
+        updated_at=later + timedelta(minutes=2),
+        exchange_order_id="ex-usable",
+        session_id="s1",
+        sequence_id=11,
+        timestamp=later + timedelta(minutes=2),
+    )
+    assert (
+        await r.get_exchange_order_id_for_client_order_id(
+            "cid-shared", later + timedelta(minutes=3)
+        )
+        == "ex-usable"
     )
 
 
