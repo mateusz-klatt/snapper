@@ -13405,16 +13405,17 @@ async def test_kraken_stream_c_heals_failed_a_and_queued_b_with_all_fees() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("increment", [0.0, 5e-13])
-async def test_seed_skips_nonadvancing_durable_fills(increment: float) -> None:
-    """Seed each increasing cumulative once, even under different IDs.
+async def test_seed_skips_missing_or_nonadvancing_durable_fills(increment: float) -> None:
+    """Seed and replay each increasing cumulative once.
 
-    Given: A durable fill followed by another row within the cumulative tolerance,
+    Given: A row without cumulative quantity and a repeated durable cumulative under another ID,
     When: Recovery seeds and republishes the tail,
     Then: Only the advancing rows enter the queue and both publish once.
     """
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live")
     executor, pending, published, _ = _kraken_fee_executor(order)
     rows = [
+        {**_fill_row(0.1, 0.1, "missing-cumulative"), "cum_fill_size": None},
         _fill_row(0.4, 0.4, "first"),
         _fill_row(0.4 + increment, 0.4, "alias"),
         _fill_row(0.8, 0.4, "next"),
