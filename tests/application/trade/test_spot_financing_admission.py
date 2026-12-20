@@ -412,7 +412,12 @@ def test_spot_financing_refusal_code_is_registered() -> None:
 async def test_wallet_admission_deadline_refuses_without_persisting(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Expire the wallet deadline on its first suspension and verify transaction rollback."""
+    """Verify that an expired wallet admission rolls back the transaction.
+
+    Given: A command for a live wallet with current evidence in SQLite.
+    When: The five-second admission deadline expires at its first suspension.
+    Then: Admission reports unverifiable exposure and commits neither a command nor a reservation.
+    """
 
     def expire_immediately(seconds: float) -> asyncio.Timeout:
         """Verify the production deadline and trigger its real cancellation path."""
