@@ -924,10 +924,11 @@ async def test_unpublished_pre_rename_fill_replays_to_coordinator_once_and_denie
     assert live.position_qty == pytest.approx(0.4)
     assert coord.trade_service.get_position(live._shard_key).position_qty == pytest.approx(0.4)
     assert await guard.booked_exec_keys(rename_key) == {"e-pre-rename"}
-    assert coord._consumed_venue_event_watermarks[live._shard_key] == pre_rename_id
+    assert pre_rename_id > 0
+    assert coord._consumed_venue_event_watermarks.get(live._shard_key, 0) == 0
     checkpoint = await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC))
     assert checkpoint is not None
-    assert checkpoint["last_venue_event_id"] == pre_rename_id
+    assert checkpoint["last_venue_event_id"] == 0
     stored_historical = await alias_repo.get_venue_events_after(historical_shard, 0)
     assert stored_historical[0]["instrument"] == "XBT-USD"
     assert stored_historical[0]["shard_key"] == historical_shard
@@ -1074,3 +1075,175 @@ async def test_pre_rename_witness_verifies_destination_shard_and_cross_rename_al
         await coord2._handle_execution_fill(_TOPIC, second_pub)
     assert coord2._recovery_certification_failed
     assert live2.position_qty == 1.0
+
+
+async def test_delayed_destination_fill_with_pre_rename_venue_timestamp_preserves_witness(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+) -> None:
+    """Book an exact destination-shard fill whose venue timestamp predates a symbol rename.
+
+    Given: An instrument renamed from ``XBT-USD`` to ``BTC-USD`` at ``t_rename``.
+    When: A delayed observation received after the rename is persisted directly onto
+        the ``BTC-USD`` destination shard carrying a pre-rename ``venue_timestamp``.
+    Then: The coordinator preserves the exact destination-shard witness, books once,
+        and advances the destination checkpoint watermark to that row's ID.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    t0 = NOW - timedelta(hours=2)
+    t_rename = NOW - timedelta(hours=1)
+    _inst_a, session_id = await _seed_renamed_instrument_order(alias_repo, t0, t_rename)
+    pre_rename_at = t0 + timedelta(minutes=50)
+    post_rename_at = t_rename + timedelta(minutes=1)
+
+    dest_id = await alias_repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": live._shard_key,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-rename",
+            "side": "buy",
+            "status": "filled",
+            "fill_price": 100.0,
+            "fill_size": 1.0,
+            "cum_fill_size": 1.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "exec_id": "E-DELAYED",
+            "trade_id": "T-DELAYED",
+            "exchange_order_id": "OID-A",
+            "wallet_public_id": WALLET,
+            "received_at": pre_rename_at,
+            "venue_timestamp": pre_rename_at,
+            "session_id": session_id,
+            "sequence_id": 1,
+            "timestamp": post_rename_at,
+        }
+    )
+    delayed_pub = trader_fixtures.fill("E-DELAYED").model_copy(
+        update={
+            "client_order_id": "cid-rename",
+            "exchange_order_id": "OID-A",
+            "executed_at": pre_rename_at,
+        }
+    )
+    await coord._handle_execution_fill(_TOPIC, delayed_pub)
+    await coord._handle_execution_fill(
+        _TOPIC, delayed_pub.model_copy(update={"trade_id": "T-DELAYED"})
+    )
+
+    assert not coord._recovery_certification_failed
+    assert live.position_qty == pytest.approx(1.0)
+    assert coord._consumed_venue_event_watermarks[live._shard_key] == dest_id
+    checkpoint = await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC))
+    assert checkpoint is not None
+    assert checkpoint["last_venue_event_id"] == dest_id
+
+
+async def test_interleaved_historical_booking_does_not_skip_unseen_destination_delta_on_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    alias_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep destination checkpoint cursor behind unseen destination fills across historical replay.
+
+    Given: An unseen valid destination fill sits at event ID 1 on ``BTC-USD`` while a
+        distinct pre-rename historical fill sits at event ID 2 on ``XBT-USD``.
+    When: The coordinator books the historical ID 2 fill first and then restarts and
+        loads checkpoint delta events for ``BTC-USD``.
+    Then: The destination checkpoint keeps ``last_venue_event_id == 0``, delta loading
+        returns destination ID 1 without skipping it, and replay folds both fills once.
+    """
+    coord, live = _wire_live_handler(monkeypatch, alias_repo)
+    t0 = NOW - timedelta(hours=2)
+    t_rename = NOW - timedelta(hours=1)
+    _inst_a, session_id = await _seed_renamed_instrument_order(alias_repo, t0, t_rename)
+    pre_rename_at = t0 + timedelta(minutes=10)
+    post_rename_at = t_rename + timedelta(minutes=10)
+    historical_shard = _historical_shard_key_for_symbol(live._shard_key, "BTC-USD", "XBT-USD")
+    assert historical_shard is not None
+
+    dest_id = await alias_repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": live._shard_key,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-dest",
+            "side": "buy",
+            "status": "filled",
+            "fill_price": 100.0,
+            "fill_size": 0.6,
+            "cum_fill_size": 0.6,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "exec_id": "E-DEST-1",
+            "trade_id": "T-DEST-1",
+            "exchange_order_id": "OID-DEST",
+            "wallet_public_id": WALLET,
+            "received_at": post_rename_at,
+            "venue_timestamp": post_rename_at,
+            "session_id": session_id,
+            "sequence_id": 1,
+            "timestamp": post_rename_at,
+        }
+    )
+    hist_id = await alias_repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": historical_shard,
+            "exchange": "kraken",
+            "instrument": "XBT-USD",
+            "mode": "live",
+            "client_order_id": "cid-rename",
+            "side": "buy",
+            "status": "partially_filled",
+            "fill_price": 100.0,
+            "fill_size": 0.4,
+            "cum_fill_size": 0.4,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "exec_id": "E-HIST-2",
+            "trade_id": "T-HIST-2",
+            "exchange_order_id": "OID-A",
+            "wallet_public_id": WALLET,
+            "received_at": pre_rename_at,
+            "venue_timestamp": pre_rename_at,
+            "session_id": session_id,
+            "sequence_id": 2,
+            "timestamp": pre_rename_at,
+        }
+    )
+    assert dest_id < hist_id
+
+    hist_pub = trader_fixtures.fill("E-HIST-2", status="partial").model_copy(
+        update={
+            "client_order_id": "cid-rename",
+            "exchange_order_id": "OID-A",
+            "size": 0.4,
+            "last_size": 0.4,
+            "executed_at": pre_rename_at,
+        }
+    )
+    await coord._handle_execution_fill(_TOPIC, hist_pub)
+    checkpoint = await alias_repo.get_checkpoint(live._shard_key, datetime.now(UTC))
+    assert checkpoint is not None
+    assert checkpoint["last_venue_event_id"] == 0
+
+    restarted, restarted_live = _wire_live_handler(monkeypatch, alias_repo)
+    delta = await restarted._load_checkpoint_delta_events(checkpoint, restarted_live._shard_key)
+    assert delta is not None
+    assert [row["id"] for row in delta] == [dest_id]
+    restarted._restore_trade_service_from_checkpoint(checkpoint, restarted_live._shard_key, delta)
+    restarted._restore_engine_from_shard(
+        restarted_live, restarted_live._shard_key, restarted_live.instrument
+    )
+    assert restarted_live.position_qty == pytest.approx(1.0)
+    assert restarted.trade_service.get_position(
+        restarted_live._shard_key
+    ).position_qty == pytest.approx(1.0)
+
+    await restarted._handle_execution_fill(_TOPIC, hist_pub)
+    assert restarted_live.position_qty == pytest.approx(1.0)

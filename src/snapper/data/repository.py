@@ -2026,32 +2026,6 @@ def _project_fill_witness_to_destination_shard(
     }
 
 
-def _consumed_fill_match_predicate(
-    *,
-    exec_id: str | None,
-    cum_fill_size: float,
-    trade_id: str | None,
-) -> ColumnElement[bool]:
-    """Build the SQL predicate identifying one consumed fill observation within an order.
-
-    Args:
-        exec_id: Venue execution identifier when present.
-        cum_fill_size: Cumulative fill quantity fallback for id-less venues.
-        trade_id: Venue trade identifier fallback when ``exec_id`` is absent.
-
-    Returns:
-        SQLAlchemy boolean predicate matching the consumed fill row.
-    """
-    if exec_id is not None:
-        return VenueEvent.exec_id == exec_id
-    if trade_id is not None:
-        return VenueEvent.trade_id == trade_id
-    return and_(
-        VenueEvent.cum_fill_size.isnot(None),
-        func.abs(VenueEvent.cum_fill_size - cum_fill_size) < 1e-9,
-    )
-
-
 def _order_identity_scope_filters(
     scope: OrderIdentityScope | None, dialect: str
 ) -> tuple[ColumnElement[bool], ...]:
@@ -13851,9 +13825,52 @@ class SQLAlchemyRepository(Repository):
         if not authoritative:
             return not event.instrument or event.instrument == scope.instrument
         observed_at = event.venue_timestamp or event.timestamp
-        return any(
+        if any(
             event.instrument == native_symbol and valid_from <= observed_at < valid_to
             for native_symbol, valid_from, valid_to in intervals
+        ):
+            return True
+        if event.instrument != scope.instrument or not intervals:
+            return False
+        earliest_valid_from = min(valid_from for _sym, valid_from, _to in intervals)
+        recorded_at = event.received_at or event.timestamp
+        return observed_at >= earliest_valid_from and any(
+            native_symbol == scope.instrument and valid_from <= recorded_at < valid_to
+            for native_symbol, valid_from, valid_to in intervals
+        )
+
+    @classmethod
+    def _order_identity_event_in_scope(
+        cls,
+        event: VenueEvent,
+        scope: OrderIdentityScope,
+        *,
+        authoritative: bool,
+        intervals: Sequence[_SymbolValidityInterval],
+    ) -> bool:
+        """Preserve exact destination receipts while lineage-checking other rows.
+
+        Args:
+            event: Candidate ``fill_observed`` ORM row.
+            scope: Requested order identity scope.
+            authoritative: Whether catalog-backed temporal intervals govern.
+            intervals: Temporal symbol validity intervals for the instrument.
+
+        Returns:
+            True when ``event`` is an exact destination-shard receipt or passes
+            temporal instrument lineage verification.
+        """
+        if (
+            scope.destination_shard_key is not None
+            and event.shard_key == scope.destination_shard_key
+            and event.instrument == scope.instrument
+        ):
+            return True
+        return cls._matches_fill_instrument_scope(
+            event,
+            scope,
+            authoritative=authoritative,
+            intervals=intervals,
         )
 
     async def get_fill_venue_events_for_order_identity(
@@ -13914,7 +13931,7 @@ class SQLAlchemyRepository(Repository):
                 events = [
                     event
                     for event in events
-                    if self._matches_fill_instrument_scope(
+                    if self._order_identity_event_in_scope(
                         event,
                         scope,
                         authoritative=authoritative,
@@ -32973,7 +32990,7 @@ class SQLAlchemyRepository(Repository):
         scope: OrderIdentityScope,
         intervals: Sequence[_SymbolValidityInterval],
     ) -> bool:
-        """Keep same-shard anomalies visible while scoping historical shard witnesses.
+        """Preserve exact destination-shard rows while lineage-scoping historical shards.
 
         Args:
             row: Candidate ``fill_observed`` ORM row.
@@ -32982,10 +32999,10 @@ class SQLAlchemyRepository(Repository):
             intervals: Temporal symbol validity intervals for the instrument.
 
         Returns:
-            True when ``row`` is either an explicit anomaly on ``shard_key`` itself
-            or a temporally valid observation of the same logical shard lineage.
+            True when ``row`` sits on ``shard_key`` itself or is a temporally valid
+            observation on a historical shard of the same instrument lineage.
         """
-        if row.shard_key == shard_key and row.instrument != scope.instrument:
+        if row.shard_key == shard_key:
             return True
         expected_shard = _historical_shard_key_for_symbol(
             shard_key,
@@ -33023,8 +33040,15 @@ class SQLAlchemyRepository(Repository):
             )
             shard_filter = (
                 VenueEvent.shard_key == shard_key
-                if not historical_shards
-                else VenueEvent.shard_key.in_(sorted({shard_key, *historical_shards}))
+                if scope is None or not historical_shards
+                else or_(
+                    VenueEvent.shard_key == shard_key,
+                    and_(
+                        VenueEvent.shard_key.in_(sorted(historical_shards)),
+                        VenueEvent.exchange == scope.exchange,
+                        VenueEvent.mode == scope.mode,
+                    ),
+                )
             )
             query = (
                 select(VenueEvent)
@@ -33163,42 +33187,23 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Lowest matching ``VenueEvent.id``, or ``None`` if no match.
         """
-        predicate = _consumed_fill_match_predicate(
-            exec_id=exec_id,
-            cum_fill_size=cum_fill_size,
-            trade_id=trade_id,
-        )
         async with self.session() as s:
             query = select(func.min(VenueEvent.id)).where(
                 VenueEvent.shard_key == shard_key,
                 VenueEvent.client_order_id == client_order_id,
                 VenueEvent.event_type == "fill_observed",
-                predicate,
             )
-            direct_id = (await s.execute(query)).scalar()
-            if direct_id is not None:
-                return direct_id
-            scope, intervals, historical_shards = await self._resolve_shard_symbol_intervals(
-                s,
-                shard_key,
-            )
-            if scope is None or not historical_shards:
-                return None
-            hist_query = (
-                select(VenueEvent)
-                .where(
-                    VenueEvent.shard_key.in_(sorted(historical_shards)),
-                    VenueEvent.client_order_id == client_order_id,
-                    VenueEvent.event_type == "fill_observed",
-                    predicate,
+            if exec_id is not None:
+                query = query.where(VenueEvent.exec_id == exec_id)
+            elif trade_id is not None:
+                query = query.where(VenueEvent.trade_id == trade_id)
+            else:
+                query = query.where(
+                    VenueEvent.cum_fill_size.isnot(None),
+                    func.abs(VenueEvent.cum_fill_size - cum_fill_size) < 1e-9,
                 )
-                .order_by(VenueEvent.id.asc())
-            )
-            hist_rows = (await s.execute(hist_query)).scalars().all()
-            for row in hist_rows:
-                if self._shard_alias_witness_in_scope(row, shard_key, scope, intervals):
-                    return row.id
-            return None
+            result = await s.execute(query)
+            return result.scalar()
 
     async def get_latest_venue_event_id(self, shard_key: str) -> int | None:
         """Return the highest VenueEvent.id for a shard, or None if empty.
