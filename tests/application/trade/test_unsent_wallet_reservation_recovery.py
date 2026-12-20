@@ -30,6 +30,7 @@ from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import close_and_insert_existing
@@ -534,3 +535,102 @@ async def test_probe_admission_preserved_while_closed_probe_replay_skips_observa
         await wallet_case.gate(wallet_case.rival).submit(closed_request, probe=True)
     wallet_case.venue.create_order.assert_not_awaited()
     assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("operation", ["submit", "refresh"])
+@pytest.mark.parametrize("sibling", ["cancel", "paper", "plain", "replay_cancel", "replay_create"])
+async def test_failed_sibling_command_never_closes_active_live_reservation(
+    wallet_case: WalletCase,
+    operation: str,
+    sibling: str,
+) -> None:
+    """Keep an active live reservation open when a same-CID sibling command fails.
+
+    Given: An admitted dispatched live CREATE and an optional failed sibling sharing its CID.
+    When: Either submit or refresh runs on the wallet gate.
+    Then: Neither path commits a false never_sent closure and the plain control claims cleanly.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    create_id = await wallet_case.command(request)
+    await _change_status(wallet_case, create_id, "dispatched")
+    if sibling != "plain":
+        row = wallet_case.command_row(request)
+        if "cancel" in sibling:
+            row["command_type"] = "cancel"
+            row["supersedes_command_id"] = create_id
+        if sibling == "paper":
+            row["mode"] = "paper"
+        if "replay" in sibling:
+            row["origin"] = "replay"
+        if sibling == "replay_create":
+            row["status"] = "failed"
+            sibling_id = str(uuid7())
+            async with wallet_case.primary.session() as session:
+                session.add(TradeCommand(**row, public_id=sibling_id))
+                await session.commit()
+        else:
+            _, sibling_id = await wallet_case.primary.insert_trade_command(row)
+            await _change_status(wallet_case, sibling_id, "failed")
+    wallet_case.venue.calls.clear()
+
+    if operation == "submit":
+        if sibling == "replay_create":
+            with pytest.raises(DispatchGuardUnavailableError):
+                await wallet_case.gate(wallet_case.rival).submit(request)
+        else:
+            await wallet_case.gate(wallet_case.rival).submit(request)
+            assert "started" in await wallet_case.facts(request.client_order_id)
+    else:
+        await wallet_case.gate(wallet_case.rival).refresh()
+        assert await wallet_case.facts(request.client_order_id) == set()
+
+    assert not await _is_closed_as_never_sent(wallet_case, request.client_order_id)
+
+
+async def test_sqlite_uuid_alias_and_venue_activity_govern_unsent_closure(
+    wallet_case: WalletCase,
+) -> None:
+    """Match SQLite UUID spelling aliases while withholding closure on any venue activity.
+
+    Given: One uppercase-wallet failed live CREATE and one failed live CREATE with venue unknown.
+    When: Submit and refresh evaluate pre-send failure proof.
+    Then: Uppercase UUID closes as never_sent without venue reads while unknown stays reserved.
+    """
+    await wallet_case.observation("0")
+
+    upper_request = wallet_case.request(0.1)
+    upper_row = wallet_case.command_row(upper_request)
+    upper_row["wallet_public_id"] = wallet_case.credential.wallet_public_id.upper()
+    _, upper_id = await insert_wallet_admitted_command(wallet_case.primary, upper_row)
+    await _change_status(wallet_case, upper_id, "failed")
+    wallet_case.venue.calls.clear()
+    await _submit_refuses(wallet_case.gate(wallet_case.rival), upper_request)
+    assert await _is_closed_as_never_sent(wallet_case, upper_request.client_order_id)
+    assert wallet_case.venue.calls == []
+
+    ambiguous_request = await wallet_case.other_buy(0.1)
+    ambiguous_id = await wallet_case.command(ambiguous_request)
+    await _change_status(wallet_case, ambiguous_id, "failed")
+    now = datetime.now(UTC)
+    async with wallet_case.primary.session() as session:
+        session.add(
+            VenueEvent(
+                event_type="order_submit_unknown",
+                shard_key="wallet-test",
+                exchange="kraken",
+                instrument="ETH-EUR",
+                mode="live",
+                client_order_id=ambiguous_request.client_order_id,
+                wallet_public_id=wallet_case.credential.wallet_public_id.upper(),
+                received_at=now,
+                timestamp=now,
+                session_id=str(uuid7()),
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+
+    await wallet_case.gate(wallet_case.rival).refresh()
+    assert not await _is_closed_as_never_sent(wallet_case, ambiguous_request.client_order_id)
+    assert await wallet_case.facts(ambiguous_request.client_order_id) == set()

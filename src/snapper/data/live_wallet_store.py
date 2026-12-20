@@ -15,7 +15,6 @@ from datetime import timedelta
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
 from sqlalchemy import exists
-from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,6 +36,10 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
+from snapper.data.order_locks import canonical_wallet
+from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import current_creates
+from snapper.data.order_resolution_store import scoped_events
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _VENUE = ExchangeEnum.KRAKEN
@@ -299,7 +302,8 @@ class LiveWalletStore(WalletInventory):
     async def has_venue_order(self, client_id: str) -> bool:
         """Check whether the executor ever stored a venue order ID for this client ID.
 
-        This backs up the ``accepted`` fact with the executor's own records.
+        This backs up the ``accepted`` fact with the executor's own records,
+        matching canonical wallet UUIDs across SQLite spelling aliases.
 
         Args:
             client_id: Client order ID.
@@ -307,45 +311,54 @@ class LiveWalletStore(WalletInventory):
         Returns:
             Whether a local order or command row carries a venue ID.
         """
-        return bool(
-            await self.session.scalar(
-                select(
-                    or_(
-                        *(
-                            exists().where(
-                                model.wallet_public_id == self.wallet_id,
-                                model.client_order_id == client_id,
-                                model.exchange_order_id.is_not(None),
-                            )
-                            for model in (Order, TradeCommand)
-                        )
-                    )
+        canonical_id = canonical_wallet(self.wallet_id)
+        rows = await self.session.scalars(
+            select(Order.wallet_public_id)
+            .where(
+                Order.client_order_id == client_id,
+                Order.mode == "live",
+                Order.exchange_order_id.is_not(None),
+                Order.exchange_order_id != "",
+            )
+            .union_all(
+                select(TradeCommand.wallet_public_id).where(
+                    TradeCommand.client_order_id == client_id,
+                    TradeCommand.exchange == _VENUE,
+                    TradeCommand.mode == "live",
+                    TradeCommand.exchange_order_id.is_not(None),
+                    TradeCommand.exchange_order_id != "",
                 )
             )
         )
+        return any(bool(wallet) and canonical_wallet(wallet) == canonical_id for wallet in rows)
 
     async def command_failed_before_send(self, client_id: str) -> bool:
-        """Check for a command that ended without reaching the send claim.
+        """Check that the unique live order command owning this reservation ended unsent.
 
         Args:
             client_id: Client order ID of a reservation with no send claim.
 
         Returns:
-            Whether its command is durably terminal.
+            Whether the unique live-origin order command is durably terminal without venue proof.
         """
-        return bool(
-            await self.session.scalar(
-                select(
-                    exists().where(
-                        TradeCommand.wallet_public_id == self.wallet_id,
-                        TradeCommand.exchange == _VENUE,
-                        TradeCommand.client_order_id == client_id,
-                        where_current_revision(TradeCommand.known_to),
-                        TradeCommand.status.in_(("failed", "rejected", "cancelled", "expired")),
-                        TradeCommand.exchange_order_id.is_(None),
-                    )
-                )
-            )
+        key = GuardKey(self.wallet_id, _VENUE, client_id)
+        commands = await current_creates(self.session, key)
+        if len(commands) != 1:
+            return False
+        command = commands[0]
+        if (
+            command.origin != "live"
+            or command.status not in ("failed", "rejected", "cancelled", "expired")
+            or bool(command.exchange_order_id)
+            or await self.has_venue_order(client_id)
+        ):
+            return False
+        events = await scoped_events(self.session, key)
+        return not any(
+            event.event_type
+            in ("order_accepted", "order_terminal", "fill_observed", "order_submit_unknown")
+            or bool(event.exchange_order_id)
+            for event in events
         )
 
     async def instruments(self) -> Sequence[tuple[str, str, str, str]]:

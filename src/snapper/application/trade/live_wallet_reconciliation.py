@@ -318,15 +318,15 @@ class KrakenWalletAdmission:
     async def _require_open_for_claim(
         store: LiveWalletStore, send: WalletSendRequest, *, probe: bool
     ) -> None:
-        """Deny non-current replacements, closed reservations or failed unsent orders early."""
+        """Deny closed, unreserved or locally failed unsent orders before venue reads."""
         client_id = send.client_id
-        if send.terms.reduce_only:
-            await _require_current_protective_replacement(store, client_id)
         if probe:
             if await store.has_closed_fact(client_id):
                 raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
             return
         if not await store.has_claimable_reservation(client_id):
+            if send.terms.reduce_only:
+                await _require_current_protective_replacement(store, client_id)
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
         if await store.command_failed_before_send(client_id):
             store.record_fact(client_id, "closed", {"basis": "never_sent"})
