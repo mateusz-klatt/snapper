@@ -168,7 +168,7 @@ class TestWsTokenRouteHappyPath:
         response = client.post("/api/auth/ws_token")
         assert response.status_code == 200
         token = response.json()["payload"]["ws_token"]
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             token,
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -203,7 +203,7 @@ class TestWsTokenRouteHappyPath:
             response = client.post("/api/auth/ws_token")
 
         assert response.status_code == 200
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -243,7 +243,7 @@ class TestWsTokenRouteHappyPath:
         client = _create_client(principal=_principal(), claims=claims)
         response = client.post("/api/auth/ws_token")
         assert response.status_code == 200
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -327,7 +327,7 @@ class TestWsTokenRouteHappyPath:
         client = _create_client(principal=_principal(), claims=claims)
         response = client.post("/api/auth/ws_token")
         assert response.status_code == 200
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -361,7 +361,7 @@ class TestWsTokenRouteHappyPath:
         client = _create_client(principal=_principal(), claims=claims)
         response = client.post("/api/auth/ws_token")
         assert response.status_code == 200
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -399,7 +399,7 @@ class TestWsTokenRouteHappyPath:
         client = _create_client(principal=_principal(), claims=claims)
         response = client.post("/api/auth/ws_token")
         assert response.status_code == 200
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -424,7 +424,7 @@ class TestWsTokenRouteHappyPath:
         client = _create_client(principal=_principal(), claims=claims)
         response = client.post("/api/auth/ws_token")
         assert response.status_code == 200
-        verified = WsTokenService.get_instance().verify(
+        verified = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=_TEST_USERNAME,
             expected_sid_hash=compute_sid_hash(claims.sid),

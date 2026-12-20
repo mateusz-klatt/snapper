@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import lru_cache
 from time import monotonic
 
 from loguru import logger
@@ -45,6 +46,7 @@ class CatchupPolicy:
 
     The priority symbols are the pairs that value wallets and convert currencies.
     A minute of P&L stays incomplete while one of them has no recent candle.
+    They are a minimum: the publisher adds the pairs that value what is held.
     """
 
     history_minutes: int = 120
@@ -110,6 +112,7 @@ class CatchupCallbacks:
     )
     correct_zero: Callable[[list[CandleUpsertRow]], Awaitable[list[CandleUpsertRow]]] | None = None
     strategy_priority: Callable[[list[str], tuple[str, ...]], list[str]] | None = None
+    valuation_priority: Callable[[], tuple[str, ...]] = tuple
     refresh_strategy: Callable[[], asyncio.Task[None] | None] | None = None
     pending_identity: Callable[[CandleUpsertRow], bool] = lambda _row: False
     interrupted_hour: Callable[[str, datetime, set[datetime]], datetime | None] = (
@@ -169,6 +172,20 @@ def repair_read_start(start: datetime, timeframes: list[str]) -> datetime:
     return min((_floor(start, window_seconds(tf)) for tf in timeframes), default=start)
 
 
+@lru_cache(maxsize=4096)
+def _catchup_window_minutes(begin: datetime, width: int) -> frozenset[datetime]:
+    """Return the full minute grid of one higher-timeframe window, shared across symbols.
+
+    Args:
+        begin: UTC start of the window.
+        width: Window width in seconds.
+
+    Returns:
+        Frozen set of every minute boundary within the window.
+    """
+    return frozenset(begin + timedelta(minutes=i) for i in range(width // 60))
+
+
 def complete_repair_windows(
     rows: list[CandleRow], start: datetime, end: datetime, timeframes: list[str]
 ) -> list[CatchupRepairWindow]:
@@ -196,7 +213,7 @@ def complete_repair_windows(
         width = window_seconds(timeframe)
         begin = _floor(start, width)
         while begin + timedelta(seconds=width) <= end:
-            minutes = frozenset(begin + timedelta(minutes=i) for i in range(width // 60))
+            minutes = _catchup_window_minutes(begin, width)
             if minutes.issubset(valid):
                 result.append(CatchupRepairWindow(timeframe, begin, minutes))
             begin += timedelta(seconds=width)
@@ -268,7 +285,7 @@ class KrakenCandleCatchup:
         """Reserve fair work without increasing the fixed request budget."""
         allowed = set(symbols)
         priority = list(
-            dict.fromkeys(s for s in (*strategy, *self._policy.priority_symbols) if s in allowed)
+            dict.fromkeys(s for s in (*strategy, *self._valuation_priority()) if s in allowed)
         )
         fair = sorted(allowed.difference(priority))
         self._priority_size, self._fair_size = len(priority), len(fair)
@@ -287,10 +304,14 @@ class KrakenCandleCatchup:
             return priority_work + fair_work
         return fair_work[:1] + priority_work + fair_work[1:]
 
+    def _valuation_priority(self) -> tuple[str, ...]:
+        """Name the fixed pairs, then the ones that value what is held now."""
+        return (*self._policy.priority_symbols, *self._callbacks.valuation_priority())
+
     def _strategy_priority(self, symbols: list[str]) -> list[str]:
         """Get the publisher's cached strategy subset for the permitted roster."""
         callback = self._callbacks.strategy_priority
-        return [] if callback is None else callback(symbols, self._policy.priority_symbols)
+        return [] if callback is None else callback(symbols, self._valuation_priority())
 
     def _record_attempt(self, priority: bool) -> None:
         """Advance only the selected pool after a symbol actually starts work."""
@@ -405,9 +426,7 @@ class KrakenCandleCatchup:
             Whether the failed attempt is eligible for a retry.
         """
         end = _floor(self._callbacks.clock(), 60)
-        start = self._history_start(
-            end, priority=priority or symbol in self._policy.priority_symbols
-        )
+        start = self._history_start(end, priority=priority or symbol in self._valuation_priority())
         retryable = False
         try:
             async with asyncio.timeout(self._policy.attempt_seconds):

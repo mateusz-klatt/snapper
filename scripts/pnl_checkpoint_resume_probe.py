@@ -56,7 +56,6 @@ import asyncio
 import math
 import os
 import re
-import resource
 import sys
 import time
 from collections.abc import Iterator
@@ -68,6 +67,7 @@ from dataclasses import fields
 from dataclasses import is_dataclass
 from datetime import datetime
 from datetime import timedelta
+from importlib import import_module
 from itertools import pairwise
 from pathlib import Path
 from typing import Final
@@ -77,6 +77,7 @@ from typing import Protocol
 from typing import cast
 from weakref import WeakKeyDictionary
 
+import psutil
 from aiosqlite import Connection as SQLiteConnection
 from sqlalchemy import Select
 from sqlalchemy import event
@@ -1038,13 +1039,16 @@ _PROC_STATUS_PATH: Final[Path] = Path("/proc/self/status")
 
 
 def _current_rss_mb() -> float:
-    """Return current resident memory in MiB (Linux statm, macOS ``ru_maxrss``, or ``0.0``)."""
+    """Sample resident memory in MiB, using the peak on macOS and zero on unsupported platforms."""
     if sys.platform.startswith("linux"):
         fields_raw = _PROC_STATM_PATH.read_text(encoding="utf-8").split()
         resident_pages = int(fields_raw[1]) if len(fields_raw) > 1 else 0
         page_size = os.sysconf("SC_PAGE_SIZE")
         return float(resident_pages * page_size) / (1024.0 * 1024.0)
+    if sys.platform == "win32":
+        return float(psutil.Process().memory_info().rss) / (1024.0 * 1024.0)
     if sys.platform == "darwin":
+        resource = import_module("resource")
         return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / (1024.0 * 1024.0)
     return 0.0
 
@@ -1074,8 +1078,11 @@ def _check_rss_mb(max_rss_mb: int, baseline_rss_mb: float = 0.0) -> None:
 
 def _apply_address_space_limit(max_rss_mb: int) -> None:
     """Lower soft ``RLIMIT_AS`` on Linux relative to current ``VmSize`` with allocator headroom."""
+    if not sys.platform.startswith("linux"):
+        return
+    resource = import_module("resource")
     rlimit_as = getattr(resource, "RLIMIT_AS", None)
-    if rlimit_as is None or not sys.platform.startswith("linux"):
+    if rlimit_as is None:
         return
     current_vmsize = _read_linux_vmsize_bytes()
     if current_vmsize is None:

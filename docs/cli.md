@@ -1393,8 +1393,9 @@ Errors are printed to stderr.
 
 Releases order-resolution guards of one live wallet and instrument when proof
 cannot release them. While a guard is open, the engine refuses every order on
-that wallet and instrument that could increase exposure. Only orders that are
-proven to reduce the booked position pass. See
+that wallet and instrument that could increase exposure. An order passes only
+when the fresh Kraken wallet snapshot proves that it can only reduce exposure,
+after other reservations and working orders are deducted. See
 [Order-resolution guard](operations.md#order-resolution-guard) for when a
 guard opens and when proof releases it. Check the venue first: after the reset,
 the engine trusts its booked position for that instrument again.
@@ -2448,6 +2449,7 @@ snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
   contiguous, gap-free execution range proof, so restoring executions is
   refused. An anchor-aware offline replay is required before executions
   can be restored; that path does not yet exist.
+- **User exception (restore refused):** `snapper restore --table users` fails closed with `UserRestoreUnsupportedError` because `user_trading_caps` is not archived, so restoring `users` alone would reintroduce accounts without their trading limits until a paired `users+caps` archive protocol exists.
 
 ## Encryption Management
 
