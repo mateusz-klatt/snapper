@@ -2923,7 +2923,7 @@ async def test_open_span_of_a_leg_survives_rounds_and_ends_when_flat(
             updates={"filled_signed_qty": filled, "compensated_signed_qty": compensated},
         )
         async with _repo.session() as session:
-            since = await paired_leg_open_since(session, "leg-0")
+            since = await paired_leg_open_since(session, "grp-1", "leg-0")
         starts.append(None if since is None else (since - _T0).total_seconds())
     assert starts == [1.0, 1.0, 1.0, None, 5.0]
 

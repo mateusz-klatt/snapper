@@ -2020,6 +2020,22 @@ class ExecutionRestoreUnsupportedError(RuntimeError):
     """
 
 
+class UserRestoreUnsupportedError(RuntimeError):
+    """Raised when an archive restore targets the ``users`` table.
+
+    Every principal may carry an active ``user_trading_caps`` row defining
+    what it is allowed to trade, and ``user_trading_caps`` is in neither
+    ``EVENT_TABLES`` nor ``STATE_TABLES`` — it is never archived, so an
+    audit restore cannot bring those caps back. Restoring ``users`` alone
+    into a database whose caps rows are absent would reintroduce
+    restricted principals without their caps (which the caps enforcer
+    treats as unlimited on paper and unprovisioned on live). Restoring
+    users requires a paired protocol that archives and restores trading
+    caps atomically with the user rows; until that protocol exists,
+    restore fails closed with this error.
+    """
+
+
 @dataclass(slots=True)
 class RestoreResult:
     """Result of an archive restore operation.
@@ -2042,9 +2058,12 @@ class ArchiveRestorer:
     """Restore archived CSV data back into the database.
 
     Supports audit restore (full history with temporal metadata) for
-    all table types EXCEPT ``executions``, which fails closed with
+    all table types EXCEPT two that fail closed: ``executions`` raises
     :class:`ExecutionRestoreUnsupportedError` (the direct insert would
-    bypass the execution fence and the scope counter protocol).
+    bypass the execution fence and the scope counter protocol), and
+    ``users`` raises :class:`UserRestoreUnsupportedError` (the paired
+    ``user_trading_caps`` rows are not archived, so restored accounts
+    would lose their trading limits).
     Deduplicates against existing rows by
     ``(public_id, timestamp, known_to)`` to prevent double-inserts.
     Candle batches are classified and inserted under the candle writer
@@ -2095,6 +2114,9 @@ class ArchiveRestorer:
 
         Raises:
             ValueError: If table unknown or source not supported.
+            UserRestoreUnsupportedError: If the table is ``users`` —
+                ``user_trading_caps`` is not archived, so restored
+                accounts would return without their trading caps.
             ExecutionRestoreUnsupportedError: If the table is
                 ``executions`` — the direct insert would bypass the
                 execution fence and the scope counter protocol.
@@ -2102,6 +2124,13 @@ class ArchiveRestorer:
         model = _ALL_TABLE_SPECS.get(table)
         if model is None:
             raise ValueError(f"Unknown table for restore: {table}")
+        if model is User:
+            raise UserRestoreUnsupportedError(
+                "user archive restore is refused: user_trading_caps is not an "
+                "archived table, so restoring users alone would reintroduce "
+                "principals without their trading caps; a paired users+caps "
+                "archive protocol is required before users can be restored"
+            )
         if model is Execution:
             raise ExecutionRestoreUnsupportedError(
                 "execution archive restore is refused: the audit restore's "
