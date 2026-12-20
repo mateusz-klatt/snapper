@@ -150,6 +150,40 @@ class LiveWalletStore(WalletInventory):
             is not None
         )
 
+    async def has_closed_fact(self, client_id: str) -> bool:
+        """Check whether this reservation already carries a durable closing fact.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the reservation has already closed.
+        """
+        return (
+            await self.session.get(LiveWalletReservationFact, (self.wallet_id, client_id, "closed"))
+            is not None
+        )
+
+    async def has_claimable_reservation(self, client_id: str) -> bool:
+        """Check whether an open, unclaimed reservation exists before reading the venue.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the reservation exists with neither a send claim nor a closing fact.
+        """
+        reserved = exists().where(
+            LiveWalletReservation.wallet_id == self.wallet_id,
+            LiveWalletReservation.client_id == client_id,
+        )
+        used = exists().where(
+            LiveWalletReservationFact.wallet_id == self.wallet_id,
+            LiveWalletReservationFact.client_id == client_id,
+            LiveWalletReservationFact.fact.in_(("started", "closed")),
+        )
+        return bool(await self.session.scalar(select(and_(reserved, ~used))))
+
     def record_snapshot(self, requested_at: datetime, snapshot: WalletSnapshot | None) -> None:
         """Append a complete snapshot, or a failed attempt that invalidates earlier ones.
 

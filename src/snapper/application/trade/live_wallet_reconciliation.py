@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
+from snapper.application.trade.live_wallet_admission import _require_current_protective_replacement
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
 from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.config.credentials import CredentialVersion
@@ -284,6 +285,7 @@ class KrakenWalletAdmission:
                 store = await self._open_current(session)
                 if await store.has_send_claim(send.client_id):
                     raise LiveWalletSubmitAlreadyStartedError(send.client_id)
+                await self._require_open_for_claim(store, send, probe=probe)
                 snapshot = await self._observe(store)
                 try:
                     async with session.begin_nested():
@@ -311,6 +313,25 @@ class KrakenWalletAdmission:
             raise LiveSubmitRefusalError(str(exc)) from exc
         except Exception as exc:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
+
+    @staticmethod
+    async def _require_open_for_claim(
+        store: LiveWalletStore, send: WalletSendRequest, *, probe: bool
+    ) -> None:
+        """Deny non-current replacements, closed reservations or failed unsent orders early."""
+        client_id = send.client_id
+        if send.terms.reduce_only:
+            await _require_current_protective_replacement(store, client_id)
+        if probe:
+            if await store.has_closed_fact(client_id):
+                raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+            return
+        if not await store.has_claimable_reservation(client_id):
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+        if await store.command_failed_before_send(client_id):
+            store.record_fact(client_id, "closed", {"basis": "never_sent"})
+            await store.session.commit()
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
 
     async def _claim_observed(
         self, store: LiveWalletStore, send: WalletSendRequest, snapshot: WalletSnapshot

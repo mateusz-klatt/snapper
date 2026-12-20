@@ -30,6 +30,7 @@ from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import close_and_insert_existing
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -431,18 +432,14 @@ async def test_wallet_fence_orders_closure_and_claim_on_postgresql(
         await winner(case, monkeypatch)
 
 
-@pytest.mark.integration
 async def test_closed_reservation_replay_needs_no_account_observation(
     wallet_case: WalletCase,
 ) -> None:
-    """Specify the early-denial contract for the pending unsent-recovery change.
-
-    This is an opt-in RED witness on the #604 baseline, where the gate denies
-    the replay only after reading the account again.
+    """Deny a late submit for a committed never-sent closure before any venue read.
 
     Given: A committed never-sent closure backed by a terminal local failure.
     When: A late submit reaches the wallet gate after the close has committed.
-    Then: The stored closure is enough to deny the submit before any venue read or send.
+    Then: The stored closure denies the submit before any venue read or send.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
@@ -453,5 +450,87 @@ async def test_closed_reservation_replay_needs_no_account_observation(
 
     await _submit_refuses(wallet_case.gate(wallet_case.rival), request)
 
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("basis", ["never_sent", "operator", "unreserved"])
+async def test_unclaimable_order_refuses_without_account_observation(
+    wallet_case: WalletCase,
+    basis: str,
+) -> None:
+    """Deny closed or unreserved orders inside the writer fence before venue reads.
+
+    Given: A never-sent closed reservation, an operator-released reservation, or an unreserved ID.
+    When: Submit reaches the wallet gate.
+    Then: The writer fence denies submit immediately with zero venue reads and zero sends.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    if basis == "never_sent":
+        await _change_status(wallet_case, await wallet_case.command(request), "failed")
+        await wallet_case.gate().refresh()
+        assert await _is_closed_as_never_sent(wallet_case, request.client_order_id)
+    elif basis == "operator":
+        await wallet_case.command(request)
+        async with wallet_case.primary.live_wallet_writer(request.wallet_public_id) as session:
+            released = await wallet_case.gate().release(session, request.client_order_id)
+            await session.commit()
+        assert released["basis"] == "operator"
+    wallet_case.venue.calls.clear()
+
+    await _submit_refuses(wallet_case.gate(wallet_case.rival), request)
+
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", "rejected", "cancelled", "expired"])
+async def test_locally_failed_unsent_order_closes_and_refuses_without_account_observation(
+    wallet_case: WalletCase,
+    terminal_status: str,
+) -> None:
+    """Close and deny an un-refreshed locally terminal unsent order without venue calls.
+
+    Given: An unclaimed reservation whose local command already ended before any refresh ran.
+    When: A late submit reaches the wallet gate.
+    Then: The writer fence records never_sent closure and denies submit with zero venue calls.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await _change_status(wallet_case, await wallet_case.command(request), terminal_status)
+    wallet_case.venue.calls.clear()
+
+    await _submit_refuses(wallet_case.gate(wallet_case.rival), request)
+
+    assert await _is_closed_as_never_sent(wallet_case, request.client_order_id)
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+async def test_probe_admission_preserved_while_closed_probe_replay_skips_observation(
+    wallet_case: WalletCase,
+) -> None:
+    """Preserve fresh probe observation while denying a closed probe replay before venue reads.
+
+    Given: An unguarded fresh probe and an already-closed never-sent reservation.
+    When: Both requests are submitted with probe=True.
+    Then: The fresh probe observes and fails at dispatch guard while the closed replay makes no reads.
+    """
+    fresh_probe = wallet_case.request(0.1)
+    wallet_case.venue.calls.clear()
+    with pytest.raises(DispatchGuardUnavailableError):
+        await wallet_case.gate().submit(fresh_probe, probe=True)
+    assert wallet_case.venue.calls != []
+    wallet_case.venue.create_order.assert_not_awaited()
+
+    closed_request = wallet_case.request(0.1)
+    await _change_status(wallet_case, await wallet_case.command(closed_request), "failed")
+    await wallet_case.gate().refresh()
+    assert await _is_closed_as_never_sent(wallet_case, closed_request.client_order_id)
+    wallet_case.venue.calls.clear()
+
+    with pytest.raises(LiveSubmitRefusalError):
+        await wallet_case.gate(wallet_case.rival).submit(closed_request, probe=True)
     wallet_case.venue.create_order.assert_not_awaited()
     assert wallet_case.venue.calls == []
