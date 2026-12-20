@@ -3729,7 +3729,7 @@ async def test_on_command_expired_releases_engine_intent() -> None:
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
-    engine = MagicMock()
+    engine = MagicMock(pending_client_order_id="cid-exp")
     engine.clear_pending_intent = MagicMock(return_value=True)
     coord.engines = {"BTC-USD@kraken-live": engine}
     coord._order_shard_keys = {}

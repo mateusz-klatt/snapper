@@ -666,6 +666,12 @@ can be EXPIRED but never REJECTED."""
 ReplaceEventType = Literal[OrderEventEnum.REPLACED, OrderEventEnum.REJECTED]
 """Event types for replace command responses."""
 
+TERMINAL_FILL_TIMEOUT_SECONDS = 420.0
+"""Maximum wait for a confirmed cancel or expiry's outstanding fills."""
+
+TERMINAL_REVIEW_SECONDS = 60.0
+"""Review a provisional terminal for one reconciliation interval."""
+
 ORDER_STATUS_REASON_ADOPTED = "adopted"
 """``OrderData.reason`` marker on adoption-shaped ACCEPTED publishes (#155).
 

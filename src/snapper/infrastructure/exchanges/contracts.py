@@ -11,6 +11,7 @@ from decimal import Decimal
 from enum import Enum
 from enum import StrEnum
 from typing import Literal
+from typing import TypeGuard
 
 from snapper.core.execution_route_authority import ExecutionRouteSelection
 from snapper.core.types import FillStatus
@@ -653,6 +654,24 @@ class VenueAccountHistoryTip:
     item_id: int
     items: tuple[VenueAccountHistoryItem, ...]
     reached_genesis: bool
+
+
+def is_usable_venue_order_id(value: object) -> TypeGuard[str]:
+    """Check whether a venue order id can address an order.
+
+    A blank or non-string id is worse than a missing one: converting another
+    type with ``str()`` turns ``None`` into ``"None"``, and accepting a blank
+    id records an order the venue can never answer for. The id itself is not
+    trimmed, because fills, cancels, and fill-leg lookups must match it
+    exactly.
+
+    Args:
+        value: The order id as the venue returned it.
+
+    Returns:
+        True for a string that is not blank.
+    """
+    return isinstance(value, str) and bool(value.strip())
 
 
 @dataclass(frozen=True)

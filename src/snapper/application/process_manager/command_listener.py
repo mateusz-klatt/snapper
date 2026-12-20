@@ -87,14 +87,18 @@ class ProcessCommandListener:
             if not zmq_broker_xpub:
                 logger.info("ProcessCommandListener: empty XPUB, skipping listener")
                 return
-            self._context = zmq.asyncio.Context()
-            raw_socket = self._context.socket(zmq.SUB)
-            apply_hwm(raw_socket, rcvhwm=HWM_AUDIT)
-            raw_socket.connect(zmq_broker_xpub)
-            self._subscriber = ValidatedSubscriber(raw_socket)
-            self._subscriber.subscribe(self._command_topic)
-            self._running = True
-            self._task = asyncio.create_task(self._listen_loop())
+            try:
+                self._context = zmq.asyncio.Context()
+                raw_socket = self._context.socket(zmq.SUB)
+                apply_hwm(raw_socket, rcvhwm=HWM_AUDIT)
+                raw_socket.connect(zmq_broker_xpub)
+                self._subscriber = ValidatedSubscriber(raw_socket)
+                self._subscriber.subscribe(self._command_topic)
+                self._running = True
+                self._task = asyncio.create_task(self._listen_loop())
+            except BaseException:
+                await self._reap_unlocked()
+                raise
             logger.info(
                 "ProcessCommandListener subscribed to {} on {}",
                 self._command_topic,
@@ -102,7 +106,7 @@ class ProcessCommandListener:
             )
 
     async def stop(self) -> None:
-        """Cancel the loop, close the subscriber, terminate the context (idempotent)."""
+        """Cancel the loop, close the subscriber, destroy the context (idempotent)."""
         async with self._lock:
             await self._reap_unlocked()
 
@@ -110,7 +114,8 @@ class ProcessCommandListener:
         """Tear down listener resources; caller MUST hold the lock.
 
         Captures resource references into locals BEFORE nulling the attributes
-        so an overlapping start sees a clean slate.
+        so an overlapping start sees a clean slate. Uses ``destroy(linger=0)``
+        so an unwrapped raw socket from a failed start cannot hang teardown.
         """
         self._running = False
         task = self._task
@@ -128,7 +133,7 @@ class ProcessCommandListener:
                 subscriber.close()
         if context is not None:
             with contextlib.suppress(Exception):
-                context.term()
+                context.destroy(linger=0)
 
     async def _listen_loop(self) -> None:
         """Receive command frames and handle each; only cancellation unwinds it."""

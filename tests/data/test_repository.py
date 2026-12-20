@@ -74,6 +74,7 @@ from snapper.data.protective_plan_recovery import load_protective_retry_source
 from snapper.data.protective_plan_recovery import release_refused_protective_reservation
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import dispose_repositories
@@ -12624,6 +12625,39 @@ async def test_get_unresolved_dispatched_commands_evidence_rules(
 
 
 @pytest.mark.asyncio
+async def test_rejection_permanently_removes_a_command_from_the_sweep(tmp_path: Path) -> None:
+    """An ``order_rejected`` row is the terminal that ends sweep revisits (#103).
+
+    Given: a dispatched command old enough for the sweep, first with
+        only a non-resolving ``order_submit_unknown`` row and then with
+        the ``order_rejected`` row a verified-absent ambiguous submit
+        writes,
+    When: get_unresolved_dispatched_commands runs before and after,
+    Then: the command is queued while merely UNKNOWN and disappears
+        permanently once rejected.
+
+    This is the durable half of the #103 outcome. A blank venue order id
+    parks as UNKNOWN, and an UNKNOWN row deliberately does NOT exempt —
+    that is what keeps the order being re-verified instead of stranded.
+    Only the rejection, once venue truth authorizes it, takes the
+    command out of the queue for good, so the sweep can neither loop on
+    it forever nor reject it twice on stale absence evidence.
+    """
+    db_path = tmp_path / "cmd_rejected_exempt.db"
+    r = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
+    await r.create_all()
+    old = datetime.now(UTC) - timedelta(seconds=600)
+    await r.insert_trade_command(_phase_e_command("cmd-blank", "cid-blank", created_at=old))
+    await r.insert_venue_event(_phase_e_event("cid-blank", "order_submit_unknown", 1))
+    cutoff = datetime.now(UTC) - timedelta(seconds=120)
+    queued = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    assert [row["client_order_id"] for row in queued] == ["cid-blank"]
+    await r.insert_venue_event(_phase_e_event("cid-blank", "order_rejected", 2))
+    after = await r.get_unresolved_dispatched_commands("kraken", "wallet-1", cutoff)
+    assert after == []
+
+
+@pytest.mark.asyncio
 async def test_advance_trade_command_lifecycle_clears_terminal_at(tmp_path: Path) -> None:
     """The restore path can NULL a stale terminal stamp.
 
@@ -12758,7 +12792,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident", 0.0)
+    assert identity == (oid, opid, "ex-ident", 0.0, "open", None)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
     ahead = now + timedelta(hours=1)
     oid_ahead, opid_ahead = await r.insert_order(
@@ -12792,6 +12826,123 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         opid_ahead,
         "ex-ahead",
         0.4,
+        "partially_filled",
+        None,
+    )
+
+    async with r.session() as s:
+        s.add(
+            Symbol(
+                native_symbol="ETH-USD",
+                base="ETH",
+                quote="USD",
+                asset_type="crypto",
+                created_at=now,
+                timestamp=now,
+                session_id="s1",
+                sequence_id=6,
+            )
+        )
+        await s.commit()
+    eth_spid = await resolve_symbol_public_id(r, "ETH-USD", as_of=now)
+    assert eth_spid is not None
+    _eth_iid, eth_ipid = await r.ensure_instrument(
+        symbol_public_id=eth_spid, exchange="kraken", session_id="s1", sequence_id=7, timestamp=now
+    )
+    target_oid, target_opid = await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=now,
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="open",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=8,
+        timestamp=now,
+        mode="live",
+        wallet_public_id="wallet-1",
+    )
+    target_oid = await r.update_order(
+        order_id=target_oid,
+        status="canceled",
+        updated_at=now,
+        error="venue canceled",
+        session_id="s1",
+        sequence_id=12,
+        timestamp=now,
+    )
+    later = now + timedelta(minutes=5)
+    await r.insert_order(
+        instrument_public_id=eth_ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=later,
+        side="buy",
+        order_type="limit",
+        price=200.0,
+        size=1.0,
+        status="pending",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=9,
+        timestamp=later,
+        mode="live",
+        wallet_public_id="wallet-1",
+    )
+    await r.insert_order(
+        instrument_public_id=ipid,
+        client_order_id="cid-shared",
+        exchange_order_id="   ",
+        created_at=later + timedelta(minutes=1),
+        side="buy",
+        order_type="limit",
+        price=100.0,
+        size=1.0,
+        status="pending",
+        time_in_force=None,
+        session_id="s1",
+        sequence_id=10,
+        timestamp=later + timedelta(minutes=1),
+        mode="paper",
+        wallet_public_id="wallet-1",
+    )
+    btc_scope = OrderIdentityScope(
+        exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-1"
+    )
+    assert await r.get_order_identity_for_client_order_id("cid-shared", now, scope=btc_scope) == (
+        target_oid,
+        target_opid,
+        "   ",
+        0.0,
+        "canceled",
+        "venue canceled",
+    )
+    other_wallet_scope = OrderIdentityScope(
+        exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-other"
+    )
+    assert (
+        await r.get_order_identity_for_client_order_id("cid-shared", now, scope=other_wallet_scope)
+        is None
+    )
+    assert await r.get_exchange_order_id_for_client_order_id("cid-shared", later) is None
+    await r.update_order(
+        order_id=target_oid,
+        status="canceled",
+        updated_at=later + timedelta(minutes=2),
+        exchange_order_id="ex-usable",
+        session_id="s1",
+        sequence_id=11,
+        timestamp=later + timedelta(minutes=2),
+    )
+    assert (
+        await r.get_exchange_order_id_for_client_order_id(
+            "cid-shared", later + timedelta(minutes=3)
+        )
+        == "ex-usable"
     )
 
 
