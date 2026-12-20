@@ -1967,6 +1967,89 @@ class OrderIdentityScope:
     exchange_order_id: str | None = None
     instrument_public_id: str | None = None
     order_public_id: str | None = None
+    destination_shard_key: str | None = None
+
+
+def _historical_shard_key_for_symbol(
+    destination_shard_key: str,
+    current_instrument: str,
+    historical_instrument: str,
+) -> str | None:
+    """Derive a historical shard key preserving exchange, mode, wallet, and strategy.
+
+    Args:
+        destination_shard_key: Canonical shard key under the current symbol.
+        current_instrument: Active instrument symbol encoded in ``destination_shard_key``.
+        historical_instrument: Historical native symbol from a prior catalog revision.
+
+    Returns:
+        Historical shard key with only the symbol segment replaced, or ``None``
+        when ``destination_shard_key`` is malformed or does not match ``current_instrument``.
+    """
+    parsed = parse_shard_key(destination_shard_key)
+    if parsed is None or parsed[1] != current_instrument:
+        return None
+    parts = destination_shard_key.split(".")
+    return ".".join([parts[0], historical_instrument, *parts[2:]])
+
+
+def _project_fill_witness_to_destination_shard(
+    row: VenueEventRow,
+    *,
+    destination_shard_key: str,
+    destination_instrument: str,
+) -> VenueEventRow:
+    """Project a lineage-proven historical fill witness onto its destination shard view.
+
+    Args:
+        row: Durable fill observation already verified against temporal symbol intervals.
+        destination_shard_key: Active destination shard key consuming the fill.
+        destination_instrument: Active native symbol of the destination shard.
+
+    Returns:
+        Projected shallow copy when ``row`` carries a prior symbol on the matching
+        historical shard; otherwise ``row`` unchanged so shard mismatches fail closed.
+    """
+    if row["instrument"] == destination_instrument:
+        return row
+    expected_shard = _historical_shard_key_for_symbol(
+        destination_shard_key,
+        destination_instrument,
+        row["instrument"],
+    )
+    if expected_shard != row["shard_key"]:
+        return row
+    return {
+        **row,
+        "instrument": destination_instrument,
+        "shard_key": destination_shard_key,
+    }
+
+
+def _consumed_fill_match_predicate(
+    *,
+    exec_id: str | None,
+    cum_fill_size: float,
+    trade_id: str | None,
+) -> ColumnElement[bool]:
+    """Build the SQL predicate identifying one consumed fill observation within an order.
+
+    Args:
+        exec_id: Venue execution identifier when present.
+        cum_fill_size: Cumulative fill quantity fallback for id-less venues.
+        trade_id: Venue trade identifier fallback when ``exec_id`` is absent.
+
+    Returns:
+        SQLAlchemy boolean predicate matching the consumed fill row.
+    """
+    if exec_id is not None:
+        return VenueEvent.exec_id == exec_id
+    if trade_id is not None:
+        return VenueEvent.trade_id == trade_id
+    return and_(
+        VenueEvent.cum_fill_size.isnot(None),
+        func.abs(VenueEvent.cum_fill_size - cum_fill_size) < 1e-9,
+    )
 
 
 def _order_identity_scope_filters(
@@ -13820,6 +13903,7 @@ class SQLAlchemyRepository(Repository):
                 select(VenueEvent).where(*filters).order_by(VenueEvent.id.asc())
             )
             events = list(result.scalars().all())
+            authoritative = False
             if scope is not None and events:
                 inst_id, authoritative = await self._resolve_fill_scope_instrument_id(s, scope)
                 intervals = (
@@ -13838,6 +13922,15 @@ class SQLAlchemyRepository(Repository):
                     )
                 ]
             rows = [self._venue_event_to_row(ve) for ve in events]
+        if scope is not None and scope.destination_shard_key is not None and authoritative:
+            rows = [
+                _project_fill_witness_to_destination_shard(
+                    row,
+                    destination_shard_key=scope.destination_shard_key,
+                    destination_instrument=scope.instrument,
+                )
+                for row in rows
+            ]
         if is_usable_venue_order_id(venue_order_id):
             return [
                 row
@@ -32834,6 +32927,78 @@ class SQLAlchemyRepository(Repository):
             "paired_group_id": ve.paired_group_id,
         }
 
+    async def _resolve_shard_symbol_intervals(
+        self,
+        session: AsyncSession,
+        shard_key: str,
+    ) -> tuple[OrderIdentityScope | None, list[_SymbolValidityInterval], set[str]]:
+        """Resolve authoritative symbol validity intervals and historical shard keys.
+
+        Args:
+            session: Active database session.
+            shard_key: Destination shard key under the current active symbol.
+
+        Returns:
+            ``(scope, intervals, historical_shards)`` when ``shard_key`` parses and
+            resolves to an active catalog instrument; ``(None, [], set())`` otherwise.
+        """
+        parsed = parse_shard_key(shard_key)
+        if parsed is None:
+            return None, [], set()
+        exchange, current_instrument, mode, _wallet_short, _strategy = parsed
+        scope = OrderIdentityScope(
+            exchange=exchange,
+            instrument=current_instrument,
+            mode=mode,
+            wallet_public_id="",
+            destination_shard_key=shard_key,
+        )
+        inst_id, _authoritative = await self._resolve_fill_scope_instrument_id(session, scope)
+        if inst_id is None:
+            return None, [], set()
+        intervals = await self._read_instrument_symbol_intervals(session, inst_id, exchange)
+        parts = shard_key.split(".")
+        historical_shards = {
+            ".".join([parts[0], native_symbol, *parts[2:]])
+            for native_symbol, _valid_from, _valid_to in intervals
+            if native_symbol != current_instrument
+        }
+        return scope, intervals, historical_shards
+
+    @classmethod
+    def _shard_alias_witness_in_scope(
+        cls,
+        row: VenueEvent,
+        shard_key: str,
+        scope: OrderIdentityScope,
+        intervals: Sequence[_SymbolValidityInterval],
+    ) -> bool:
+        """Keep same-shard anomalies visible while scoping historical shard witnesses.
+
+        Args:
+            row: Candidate ``fill_observed`` ORM row.
+            shard_key: Destination shard key under review.
+            scope: Resolved order identity scope for ``shard_key``.
+            intervals: Temporal symbol validity intervals for the instrument.
+
+        Returns:
+            True when ``row`` is either an explicit anomaly on ``shard_key`` itself
+            or a temporally valid observation of the same logical shard lineage.
+        """
+        if row.shard_key == shard_key and row.instrument != scope.instrument:
+            return True
+        expected_shard = _historical_shard_key_for_symbol(
+            shard_key,
+            scope.instrument,
+            row.instrument,
+        )
+        return expected_shard == row.shard_key and cls._matches_fill_instrument_scope(
+            row,
+            scope,
+            authoritative=True,
+            intervals=intervals,
+        )
+
     async def get_live_fill_venue_events_touching_aliases(
         self, shard_key: str, aliases: set[str]
     ) -> list[VenueEventRow]:
@@ -32851,22 +33016,45 @@ class SQLAlchemyRepository(Repository):
         Returns:
             The complete bounded witness set, or no evidence if the bound is exceeded.
         """
-        query = (
-            select(VenueEvent)
-            .where(
-                VenueEvent.shard_key == shard_key,
-                VenueEvent.event_type == literal("fill_observed", literal_execute=True),
-                or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
-            )
-            .order_by(VenueEvent.id)
-            .limit(_LIVE_FILL_ALIAS_WITNESS_LIMIT + 1)
-        )
         async with self.session() as session:
+            scope, intervals, historical_shards = await self._resolve_shard_symbol_intervals(
+                session,
+                shard_key,
+            )
+            shard_filter = (
+                VenueEvent.shard_key == shard_key
+                if not historical_shards
+                else VenueEvent.shard_key.in_(sorted({shard_key, *historical_shards}))
+            )
+            query = (
+                select(VenueEvent)
+                .where(
+                    shard_filter,
+                    VenueEvent.event_type == literal("fill_observed", literal_execute=True),
+                    or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
+                )
+                .order_by(VenueEvent.id)
+                .limit(_LIVE_FILL_ALIAS_WITNESS_LIMIT + 1)
+            )
             result = await session.execute(query)
-            rows = result.scalars().all()
+            rows = list(result.scalars().all())
             if len(rows) > _LIVE_FILL_ALIAS_WITNESS_LIMIT:
                 return []
-            return [self._venue_event_to_row(row) for row in rows]
+            if scope is None:
+                return [self._venue_event_to_row(row) for row in rows]
+            scoped_rows = [
+                self._venue_event_to_row(row)
+                for row in rows
+                if self._shard_alias_witness_in_scope(row, shard_key, scope, intervals)
+            ]
+            return [
+                _project_fill_witness_to_destination_shard(
+                    item,
+                    destination_shard_key=shard_key,
+                    destination_instrument=scope.instrument,
+                )
+                for item in scoped_rows
+            ]
 
     async def get_venue_events_after(self, shard_key: str, after_id: int) -> list[VenueEventRow]:
         """Return venue events for a shard after the given watermark (id)."""
@@ -32975,23 +33163,42 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Lowest matching ``VenueEvent.id``, or ``None`` if no match.
         """
+        predicate = _consumed_fill_match_predicate(
+            exec_id=exec_id,
+            cum_fill_size=cum_fill_size,
+            trade_id=trade_id,
+        )
         async with self.session() as s:
             query = select(func.min(VenueEvent.id)).where(
                 VenueEvent.shard_key == shard_key,
                 VenueEvent.client_order_id == client_order_id,
                 VenueEvent.event_type == "fill_observed",
+                predicate,
             )
-            if exec_id is not None:
-                query = query.where(VenueEvent.exec_id == exec_id)
-            elif trade_id is not None:
-                query = query.where(VenueEvent.trade_id == trade_id)
-            else:
-                query = query.where(
-                    VenueEvent.cum_fill_size.isnot(None),
-                    func.abs(VenueEvent.cum_fill_size - cum_fill_size) < 1e-9,
+            direct_id = (await s.execute(query)).scalar()
+            if direct_id is not None:
+                return direct_id
+            scope, intervals, historical_shards = await self._resolve_shard_symbol_intervals(
+                s,
+                shard_key,
+            )
+            if scope is None or not historical_shards:
+                return None
+            hist_query = (
+                select(VenueEvent)
+                .where(
+                    VenueEvent.shard_key.in_(sorted(historical_shards)),
+                    VenueEvent.client_order_id == client_order_id,
+                    VenueEvent.event_type == "fill_observed",
+                    predicate,
                 )
-            result = await s.execute(query)
-            return result.scalar()
+                .order_by(VenueEvent.id.asc())
+            )
+            hist_rows = (await s.execute(hist_query)).scalars().all()
+            for row in hist_rows:
+                if self._shard_alias_witness_in_scope(row, shard_key, scope, intervals):
+                    return row.id
+            return None
 
     async def get_latest_venue_event_id(self, shard_key: str) -> int | None:
         """Return the highest VenueEvent.id for a shard, or None if empty.

@@ -134,6 +134,7 @@ from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import guard_row_for_order
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import AccrualLedgerInsertRow
@@ -6200,12 +6201,19 @@ class TraderCoordinator(RegisterableProcess):
         if not isinstance(self.repository, SQLAlchemyRepository):
             return None
         try:
+            scope = OrderIdentityScope(
+                exchange=event["exchange"],
+                instrument=event["instrument"],
+                mode=event["mode"],
+                wallet_public_id=event.get("wallet_public_id") or "",
+                destination_shard_key=event["shard_key"],
+            )
             events = await self.repository.get_fill_venue_events_for_order_identity(
                 client_order_id=event["client_order_id"] or "",
                 wallet_public_id=event.get("wallet_public_id") or "",
                 mode=event["mode"],
                 exchange=event["exchange"],
-                exchange_order_id=None,
+                exchange_order_id=scope,
             )
             durable = resolve_live_fill_event(event, events)
             if durable is None and not park_if_missing and (event["fill_size"] or 0.0) > 0.0:

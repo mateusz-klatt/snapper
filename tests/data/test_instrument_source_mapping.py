@@ -25,6 +25,8 @@ from snapper.data.models import Order
 from snapper.data.models import Symbol
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import _historical_shard_key_for_symbol
+from snapper.data.repository import _project_fill_witness_to_destination_shard
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 
@@ -688,6 +690,321 @@ async def test_fill_events_for_order_identity_resolves_symbol_rename_intervals(
                 "cid-shared", wallet, "live", "kraken", dangling_scope
             )
             == []
+        )
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_historical_shard_witness_projection_and_consumed_watermark_across_rename(
+    tmp_path: Path,
+) -> None:
+    """Verify historical shard projection, alias witnesses, and consumed watermarks across rename.
+
+    Given: An instrument renamed from ``XBT-USD`` to ``BTC-USD`` at ``t_rename``, a
+        competing instrument reusing ``XBT-USD`` from ``t_rename``, and a separate
+        unrenamed ``SOL-USD`` instrument,
+    When: Querying historical shard helpers, ``get_live_fill_venue_events_touching_aliases``,
+        and ``get_consumed_fill_venue_event_id`` across valid pre-rename, post-rename
+        competing, malformed-shard, and same-shard anomaly rows,
+    Then: Valid pre-rename rows project to the destination shard and advance consumed
+        watermarks across ``exec_id``, ``trade_id``, and ``cum_fill_size``, while
+        competing reused-symbol, wrong-shard, and malformed-shard cases fail closed.
+    """
+    assert _historical_shard_key_for_symbol("invalid", "BTC-USD", "XBT-USD") is None
+    assert _historical_shard_key_for_symbol("kraken.ETH-USD.live", "BTC-USD", "XBT-USD") is None
+    assert (
+        _historical_shard_key_for_symbol(
+            "kraken.BTC-USD.paper.w00000001.sma50", "BTC-USD", "XBT-USD"
+        )
+        == "kraken.XBT-USD.paper.w00000001.sma50"
+    )
+
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'hist_shard_witness.db'}")
+    await repo.create_all()
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=UTC)
+    t_rename = t0 + timedelta(hours=1)
+    wallet = "00000000-0000-7000-8000-0000000000bb"
+    sym_a = "00000000-0000-7000-8000-000000000a11"
+    sym_b = "00000000-0000-7000-8000-000000000a12"
+    sym_sol = "00000000-0000-7000-8000-000000000a13"
+    inst_a = "00000000-0000-7000-8000-000000000b11"
+    inst_b = "00000000-0000-7000-8000-000000000b12"
+    inst_sol = "00000000-0000-7000-8000-000000000b13"
+    session_id = "00000000-0000-7000-8000-000000000911"
+
+    try:
+        async with repo.session() as s:
+            s.add_all(
+                [
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="XBT-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t0,
+                        known_to=t_rename,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="BTC-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Symbol(
+                        public_id=sym_b,
+                        native_symbol="XBT-USD",
+                        base="XBT",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t_rename,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                    Symbol(
+                        public_id=sym_sol,
+                        native_symbol="SOL-USD",
+                        base="SOL",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=4,
+                    ),
+                    Instrument(
+                        public_id=inst_a,
+                        symbol_public_id=sym_a,
+                        exchange="kraken",
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id=inst_b,
+                        symbol_public_id=sym_b,
+                        exchange="kraken",
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Instrument(
+                        public_id=inst_sol,
+                        symbol_public_id=sym_sol,
+                        exchange="kraken",
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                ]
+            )
+            await s.commit()
+
+        pre_at = t0 + timedelta(minutes=10)
+        post_at = t_rename + timedelta(minutes=10)
+
+        async def _insert(seq: int, overrides: VenueEventInsertRow) -> int:
+            payload: VenueEventInsertRow = {
+                "event_type": "fill_observed",
+                "shard_key": "kraken.XBT-USD.live",
+                "exchange": "kraken",
+                "instrument": "XBT-USD",
+                "mode": "live",
+                "client_order_id": "cid-1",
+                "side": "buy",
+                "status": "filled",
+                "fill_price": 100.0,
+                "fill_size": 0.5,
+                "cum_fill_size": 0.5,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "exec_id": None,
+                "trade_id": None,
+                "exchange_order_id": "OID-1",
+                "wallet_public_id": wallet,
+                "received_at": pre_at,
+                "venue_timestamp": pre_at,
+                "session_id": session_id,
+                "sequence_id": seq,
+                "timestamp": pre_at,
+            }
+            payload.update(overrides)
+            return await repo.insert_venue_event(payload)
+
+        valid_id = await _insert(1, {"exec_id": "E-PRE", "trade_id": "T-PRE"})
+        trade_only_id = await _insert(
+            2,
+            {
+                "client_order_id": "cid-trade",
+                "trade_id": "T-ONLY",
+                "fill_size": 0.25,
+                "cum_fill_size": 0.25,
+            },
+        )
+        idless_id = await _insert(
+            3, {"client_order_id": "cid-idless", "fill_size": 0.75, "cum_fill_size": 0.75}
+        )
+        await _insert(
+            4,
+            {
+                "client_order_id": "cid-reused",
+                "exec_id": "E-REUSED",
+                "trade_id": "T-REUSED",
+                "received_at": post_at,
+                "venue_timestamp": post_at,
+                "timestamp": post_at,
+            },
+        )
+        await _insert(
+            5,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "ETH-USD",
+                "client_order_id": "cid-anom",
+                "exec_id": "E-ANOM",
+                "trade_id": "T-ANOM",
+                "received_at": post_at,
+                "venue_timestamp": post_at,
+                "timestamp": post_at,
+            },
+        )
+        await _insert(
+            6,
+            {
+                "instrument": "ETH-USD",
+                "client_order_id": "cid-bad-hist",
+                "exec_id": "E-BADH",
+                "trade_id": "T-BADH",
+            },
+        )
+        direct_id = await _insert(
+            7,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "BTC-USD",
+                "client_order_id": "cid-now",
+                "exec_id": "E-NOW",
+                "trade_id": "T-NOW",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "received_at": post_at,
+                "venue_timestamp": post_at,
+                "timestamp": post_at,
+            },
+        )
+
+        projected_rows = await repo.get_fill_venue_events_for_order_identity(
+            "cid-now",
+            wallet,
+            "live",
+            "kraken",
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                destination_shard_key="kraken.BTC-USD.live",
+            ),
+        )
+        assert len(projected_rows) == 1
+        assert projected_rows[0]["id"] == direct_id
+        assert (
+            _project_fill_witness_to_destination_shard(
+                projected_rows[0],
+                destination_shard_key="kraken.BTC-USD.live",
+                destination_instrument="BTC-USD",
+            )
+            is projected_rows[0]
+        )
+
+        witnesses = await repo.get_live_fill_venue_events_touching_aliases(
+            "kraken.BTC-USD.live", {"E-PRE", "E-REUSED", "E-ANOM", "E-BADH"}
+        )
+        assert [(w["exec_id"], w["instrument"], w["shard_key"]) for w in witnesses] == [
+            ("E-PRE", "BTC-USD", "kraken.BTC-USD.live"),
+            ("E-ANOM", "ETH-USD", "kraken.BTC-USD.live"),
+        ]
+        assert await repo.get_live_fill_venue_events_touching_aliases("malformed", {"E-PRE"}) == []
+
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-now",
+                exec_id="E-NOW",
+                cum_fill_size=1.0,
+            )
+            == direct_id
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-1",
+                exec_id="E-PRE",
+                cum_fill_size=0.5,
+            )
+            == valid_id
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-trade",
+                exec_id=None,
+                cum_fill_size=0.25,
+                trade_id="T-ONLY",
+            )
+            == trade_only_id
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-idless",
+                exec_id=None,
+                cum_fill_size=0.75,
+            )
+            == idless_id
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-reused",
+                exec_id="E-REUSED",
+                cum_fill_size=0.5,
+            )
+            is None
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.SOL-USD.live",
+                client_order_id="cid-missing",
+                exec_id="E-NONE",
+                cum_fill_size=1.0,
+            )
+            is None
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="malformed",
+                client_order_id="cid-1",
+                exec_id="E-PRE",
+                cum_fill_size=0.5,
+            )
+            is None
         )
     finally:
         await repo.engine.dispose()
