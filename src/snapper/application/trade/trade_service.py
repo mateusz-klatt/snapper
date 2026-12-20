@@ -33,6 +33,7 @@ from snapper.application.portfolio.average_cost import fill_notional
 from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
 from snapper.application.portfolio.fill_booking import FillBooking
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
@@ -683,7 +684,18 @@ class TradeService:
         raw_size = event.get("fill_size")
         raw_price = event.get("fill_price")
         raw_fee = event.get("fee")
-        if not fill_amounts_are_usable(raw_size, raw_price, raw_fee, multiplier=multiplier):
+        if not fill_amounts_are_usable(
+            raw_size,
+            raw_price,
+            raw_fee,
+            context=FillUsabilityContext(
+                instrument=event.get("instrument"),
+                exchange=event.get("exchange"),
+                side=event.get("side"),
+                fee_asset=event.get("fee_asset"),
+                multiplier=multiplier,
+            ),
+        ):
             raise UnusableFillAmountError(
                 f"unusable fill amounts for {event.get('client_order_id') or event['shard_key']}"
             )

@@ -1301,6 +1301,8 @@ class RefusedFillEvidence:
             return False
         if self_aliases and self_aliases.isdisjoint(event_aliases):
             return False
+        if (self.exchange_order_id or None) != (event.exchange_order_id or None):
+            return False
         return (
             _float_matches(self.fill_size, event.fill_size)
             and _float_matches(self.fill_price, event.fill_price)
@@ -1321,17 +1323,14 @@ class ReviewedFillWitness:
     fee: float | None
     fee_asset: str | None
     exchange_order_id: str | None
+    protected_aliases: frozenset[str] = frozenset()
 
     def matches_synthetic_execution(self, event: VenueEventRow) -> bool:
         """Require durable payload equivalence before suppressing an execution row."""
         aliases = {alias for alias in (event.get("exec_id"), event.get("trade_id")) if alias}
-        if aliases.isdisjoint(self.aliases):
+        if aliases.isdisjoint(self.aliases) or not aliases.isdisjoint(self.protected_aliases):
             return False
-        if (
-            self.exchange_order_id
-            and event.get("exchange_order_id")
-            and self.exchange_order_id != event.get("exchange_order_id")
-        ):
+        if (self.exchange_order_id or None) != (event.get("exchange_order_id") or None):
             return False
         return (
             event.get("side") == self.side
@@ -1523,18 +1522,19 @@ async def reviewed_fill_witnesses(
             if not raw_aliases:
                 continue
             for scope in scope_by_id[row.public_id]:
-                eligible = raw_aliases - protected[scope]
-                if not eligible:
+                protected_scope = protected[scope]
+                if not raw_aliases.isdisjoint(protected_scope):
                     continue
                 collected.setdefault(scope, []).append(
                     ReviewedFillWitness(
-                        aliases=eligible,
+                        aliases=raw_aliases,
                         side=row.side,
                         fill_size=row.fill_size,
                         fill_price=row.fill_price,
                         fee=row.fee,
                         fee_asset=row.fee_asset,
                         exchange_order_id=row.exchange_order_id,
+                        protected_aliases=frozenset(protected_scope),
                     )
                 )
     return {scope: tuple(items) for scope, items in collected.items()}

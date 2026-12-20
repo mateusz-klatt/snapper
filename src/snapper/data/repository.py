@@ -38064,7 +38064,11 @@ class SQLAlchemyRepository(Repository):
         from the partial unique index only rolls back the savepoint —
         the outer transaction stays usable and the caller can swallow
         the duplicate as a "boundary already applied" no-op without
-        losing earlier writes from the same outer transaction.
+        losing earlier writes from the same outer transaction. On
+        SQLite, Python's sqlite3 driver does not emit ``BEGIN`` before
+        ``SAVEPOINT``, so a caller-managed session flushes directly
+        instead of releasing a nested transaction that would autocommit
+        without prior DML.
         """
         row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
         if session is None:
@@ -38075,6 +38079,10 @@ class SQLAlchemyRepository(Repository):
                 await s.refresh(obj)
                 return int(obj.id)
         obj = AccrualLedger(**row_with_defaults)
+        if session.get_bind().dialect.name == "sqlite":
+            session.add(obj)
+            await session.flush()
+            return int(obj.id)
         async with session.begin_nested():
             session.add(obj)
             await session.flush()

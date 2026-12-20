@@ -2499,6 +2499,10 @@ class TraderCoordinator(RegisterableProcess):
 
     async def _recover_venue_event_gap(self, shard_key: str, now: datetime) -> None:
         """Recover one venue-only gap without blocking the remaining shards."""
+        scopes = getattr(self, "_gap_recovery_scopes", None)
+        if scopes is None:
+            scopes = {}
+            self._gap_recovery_scopes = scopes
         try:
             rebuilt = await self._rebuild_shard_if_gapped(shard_key, now)
             if not rebuilt:
@@ -2506,13 +2510,25 @@ class TraderCoordinator(RegisterableProcess):
             if shard_key in self._projection_identities:
                 self._trusted_recovery_shards.add(shard_key)
             else:
-                await self._record_recovery_shard_failure(shard_key, anchor=now)
+                wallet_id, anchor = scopes.get(shard_key, (None, now))
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_id,
+                    anchor=anchor,
+                )
         except Exception as e:
             logger.error(
                 f"ZMQTrader: venue-event gap rebuild failed for {shard_key}: {e}; skipping"
             )
             self._trusted_recovery_shards.discard(shard_key)
-            await self._record_recovery_shard_failure(shard_key, anchor=now)
+            wallet_id, anchor = scopes.get(shard_key, (None, now))
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=wallet_id,
+                anchor=anchor,
+            )
+        finally:
+            scopes.pop(shard_key, None)
 
     def _venue_events_match_shard(
         self,
@@ -2574,26 +2590,45 @@ class TraderCoordinator(RegisterableProcess):
         context = await self._load_gap_recovery_context(shard_key, now)
         if context is None:
             return False
-        resolved_engine = await self._resolve_gap_recovery_engine(context, now)
-        if resolved_engine is None:
-            return False
-        engine, created = resolved_engine
-        context = replace(context, events=self._bookable_recovery_events(context.events))
         recovery_anchor = self._event_recovery_anchor(context.events, now)
-        await self._resolve_contract_fill_units(context.events)
-        await self._resolve_spot_fill_financing(context.events)
-        if (
-            await self._project_fills_or_quarantine(
+        scopes = getattr(self, "_gap_recovery_scopes", None)
+        if scopes is not None:
+            scopes[shard_key] = (context.effective_wallet or None, recovery_anchor)
+        try:
+            resolved_engine = await self._resolve_gap_recovery_engine(context, recovery_anchor)
+            if resolved_engine is None:
+                return False
+            engine, created = resolved_engine
+            bookable_events = self._bookable_recovery_events(context.events)
+            context = replace(context, events=bookable_events)
+            recovery_anchor = self._event_recovery_anchor(bookable_events, recovery_anchor)
+            if scopes is not None:
+                scopes[shard_key] = (context.effective_wallet or None, recovery_anchor)
+            await self._resolve_contract_fill_units(context.events)
+            await self._resolve_spot_fill_financing(context.events)
+            if (
+                await self._project_fills_or_quarantine(
+                    shard_key,
+                    context.events,
+                    wallet_public_id=context.effective_wallet or None,
+                    anchor=recovery_anchor,
+                )
+                is None
+            ):
+                self._trusted_recovery_shards.discard(shard_key)
+                return False
+            self._apply_gap_recovery(context, engine, created=created)
+        except Exception as e:
+            logger.error(
+                f"ZMQTrader: venue-event gap rebuild failed for {shard_key}: {e}; skipping"
+            )
+            self._trusted_recovery_shards.discard(shard_key)
+            await self._record_recovery_shard_failure(
                 shard_key,
-                context.events,
-                wallet_public_id=context.effective_wallet or None,
+                durable_wallet_public_id=context.effective_wallet or None,
                 anchor=recovery_anchor,
             )
-            is None
-        ):
-            self._trusted_recovery_shards.discard(shard_key)
             return False
-        self._apply_gap_recovery(context, engine, created=created)
         return True
 
     async def _load_gap_recovery_context(
@@ -2631,12 +2666,25 @@ class TraderCoordinator(RegisterableProcess):
         )
         if effective_wallet is None:
             return None
-        if await repository.shard_has_accruals(
-            effective_wallet,
-            exchange_str,
-            mode_str,
-            now,
-        ):
+        try:
+            has_accruals = await repository.shard_has_accruals(
+                effective_wallet,
+                exchange_str,
+                mode_str,
+                now,
+            )
+        except Exception as e:
+            logger.error(
+                f"ZMQTrader: venue-event gap accrual check failed for {shard_key}: {e}; skipping"
+            )
+            self._trusted_recovery_shards.discard(shard_key)
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=effective_wallet,
+                anchor=recovery_anchor,
+            )
+            return None
+        if has_accruals:
             logger.warning(
                 f"ZMQTrader: {shard_key} has a venue-event fill gap but carries funding "
                 f"accruals; leaving to status-quo recovery (R9 rebuild is spot-scoped)"
@@ -3457,11 +3505,13 @@ class TraderCoordinator(RegisterableProcess):
         if engine is None:
             return
         shard_key = engine._shard_key
+        replay_anchor = self._execution_recovery_anchor(fills)
         if not await self._execution_recovery_shard_matches(
             engine,
             expected_shard_key,
             wallet_public_id,
             fills[0],
+            anchor=replay_anchor,
         ):
             return
         replay_events = await self._sound_execution_replay_events(
@@ -3491,7 +3541,7 @@ class TraderCoordinator(RegisterableProcess):
             engine,
             shard_key,
             wallet_public_id,
-            fills[0].get("timestamp"),
+            replay_anchor,
         )
         logger.info(
             f"ZMQTrader: Recovered {engine_key} via full-replay shadow: "
@@ -3516,12 +3566,24 @@ class TraderCoordinator(RegisterableProcess):
             operator_public_id=operator_public_id,
         )
 
+    @staticmethod
+    def _execution_recovery_anchor(fills: Sequence[ExecutionRow]) -> datetime | None:
+        """Return the earliest execution timestamp (falling back to receipt time)."""
+        anchors = [
+            anchor
+            for fill_row in fills
+            if (anchor := fill_row.get("executed_at") or fill_row.get("timestamp")) is not None
+        ]
+        return min(anchors) if anchors else None
+
     async def _execution_recovery_shard_matches(
         self,
         engine: TradingEngineService,
         expected_shard_key: str | None,
         wallet_public_id: str,
         first_fill: ExecutionRow,
+        *,
+        anchor: datetime | None = None,
     ) -> bool:
         """Reject a recreated engine that diverges from durable bucket lineage."""
         shard_key = engine._shard_key
@@ -3533,16 +3595,20 @@ class TraderCoordinator(RegisterableProcess):
             f"failed and skipping the replay (a divergent shard must never "
             f"certify as truth)"
         )
-        anchor = first_fill.get("timestamp")
+        failure_anchor = (
+            anchor
+            if anchor is not None
+            else first_fill.get("executed_at") or first_fill.get("timestamp")
+        )
         await self._record_recovery_shard_failure(
             expected_shard_key,
             durable_wallet_public_id=wallet_public_id or None,
-            anchor=anchor,
+            anchor=failure_anchor,
         )
         await self._record_recovery_shard_failure(
             shard_key,
             durable_wallet_public_id=wallet_public_id or None,
-            anchor=anchor,
+            anchor=failure_anchor,
         )
         return False
 
@@ -3560,6 +3626,7 @@ class TraderCoordinator(RegisterableProcess):
             self._build_replay_venue_event(engine, fill_row, synthetic_id=start_id + offset)
             for offset, fill_row in enumerate(fills)
         ]
+        replay_anchor = self._execution_recovery_anchor(fills)
         await self._enrich_futures_multipliers(self._unreviewed_fill_events(replay_events))
         if self._fill_events_sound(self._unreviewed_fill_events(replay_events)):
             replay_events = self._bookable_recovery_events(replay_events)
@@ -3575,7 +3642,7 @@ class TraderCoordinator(RegisterableProcess):
                 await self._record_recovery_shard_failure(
                     shard_key,
                     durable_wallet_public_id=wallet_public_id or None,
-                    anchor=fills[0].get("timestamp"),
+                    anchor=replay_anchor,
                 )
                 return None
             await self._resolve_spot_fill_financing(replay_events)
@@ -3584,7 +3651,7 @@ class TraderCoordinator(RegisterableProcess):
                     shard_key,
                     replay_events,
                     wallet_public_id=wallet_public_id or None,
-                    anchor=fills[0].get("timestamp"),
+                    anchor=replay_anchor,
                 )
                 is None
             ):
@@ -3600,7 +3667,7 @@ class TraderCoordinator(RegisterableProcess):
         await self._record_recovery_shard_failure(
             shard_key,
             durable_wallet_public_id=wallet_public_id or None,
-            anchor=fills[0].get("timestamp"),
+            anchor=replay_anchor,
         )
         return None
 
@@ -6256,6 +6323,7 @@ class TraderCoordinator(RegisterableProcess):
     ) -> RefusedFillEvidence:
         """Capture exact refused live fill identity and scalars for reset receipts."""
         return RefusedFillEvidence(
+            public_id=(venue_event.get("public_id") or None) if venue_event is not None else None,
             exec_id=venue_event.get("exec_id") if venue_event is not None else fill.trade_id,
             trade_id=venue_event.get("trade_id") if venue_event is not None else fill.trade_id,
             exchange_order_id=fill.exchange_order_id,
@@ -8312,9 +8380,7 @@ class TraderCoordinator(RegisterableProcess):
             "wallet_public_id": engine.wallet_public_id,
             "operator_public_id": engine.operator_public_id or None,
         }
-        try:
-            await self.repository.insert_accrual(row)
-        except IntegrityError:
+        if not await self._persist_funding_accrual(engine._shard_key, row):
             return
         self.trade_service.add_funding_accrual(engine._shard_key, signed_charge)
         engine.portfolio.accrue_funding(engine.instrument, signed_charge)
@@ -8338,6 +8404,36 @@ class TraderCoordinator(RegisterableProcess):
                 position_quantity=position.position_qty,
             )
             await self.msg_publisher.send(topic, envelope)
+
+    async def _persist_funding_accrual(
+        self,
+        shard_key: str,
+        row: AccrualLedgerInsertRow,
+    ) -> bool:
+        """Insert a model funding accrual without committing against a quarantined scope.
+
+        Uses an explicit session and SAVEPOINT on SQLAlchemy repositories so a
+        hold recorded while the flush awaits rolls back before commit.
+        """
+        if self._refuse_failed_recovery_shard(shard_key):
+            return False
+        if isinstance(self.repository, SQLAlchemyRepository):
+            async with self.repository.session() as session:
+                try:
+                    await self.repository.insert_accrual(row, session=session)
+                except IntegrityError:
+                    await session.rollback()
+                    return False
+                if self._refuse_failed_recovery_shard(shard_key):
+                    await session.rollback()
+                    return False
+                await session.commit()
+            return not self._refuse_failed_recovery_shard(shard_key)
+        try:
+            await self.repository.insert_accrual(row)
+        except IntegrityError:
+            return False
+        return not self._refuse_failed_recovery_shard(shard_key)
 
     async def _run_trading_loop(self) -> None:
         """Supervise required intake and join every incrementally acquired child."""
