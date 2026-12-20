@@ -289,6 +289,11 @@ _EXEC_STREAM_BACKOFF_INITIAL_S = 1.0
 """Supervisor backoff after the first execution-stream death."""
 
 
+_ORDER_TERMINAL_STATUSES = frozenset(
+    {"filled", "canceled", "cancelled", "rejected", "expired", "failed"}
+)
+
+
 def _preserved_exchange_order_status(status: str) -> ExchangeOrderStatusEnum | None:
     """Map a persisted order status to ExchangeOrderStatusEnum without downgrading."""
     normalized = status.strip().lower()
@@ -1744,12 +1749,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> bool:
         """Classify a failed restore, park permanent failures durably, and decide retry.
 
-        A ``ValueError`` is deterministic for the stored row, such as an unknown
-        order type or side or corrupt terminal evidence. Retrying it would repeat
-        the failure forever, so the order is logged once at CRITICAL, recorded in
-        the in-memory review map for heartbeat reporting, and parked durably via
-        :meth:`_park_for_recovery_review` so new exposure stays blocked across
-        restarts. Other errors are retried.
+        A ``ValueError`` (deterministic corrupt row or unresolvable legacy id)
+        or ``NotImplementedError`` (adapter cannot prove the order by client id)
+        cannot heal by retrying the same lookup. It is logged once at CRITICAL,
+        recorded in the in-memory review map for heartbeat reporting, and parked
+        durably via :meth:`_park_for_recovery_review` so new exposure stays
+        blocked across restarts. If the durable guard write itself fails, the
+        order remains in the retry set until the review park commits. Other
+        errors are treated as transient and retried.
 
         Args:
             order: Active DB order row whose recovery failed.
@@ -1762,7 +1769,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         identity = order["public_id"]
         client_id = order.get("client_order_id") or ""
-        if isinstance(exc, ValueError):
+        if isinstance(exc, (ValueError, NotImplementedError)):
             if identity not in self._terminal_recovery_review:
                 self._terminal_recovery_review[identity] = client_id
                 logger.critical(
@@ -1772,7 +1779,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     client_id,
                     exc,
                 )
-            await self._park_for_recovery_review(order, f"recovery needs review: {exc}")
+            parked = await self._park_for_recovery_review(order, f"recovery needs review: {exc}")
+            if not parked:
+                logger.warning(
+                    "[{}] Durable recovery review park failed for order {}; keeping in retry set",
+                    exchange,
+                    client_id,
+                )
+                return True
             return False
         if repeated:
             logger.warning("[{}] Recovery retry for order {} failed: {}", exchange, client_id, exc)
@@ -1955,7 +1969,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return False
         snapshot, _ = await self._resolve_recovery_snapshot(venue_id, order, {}, exchange)
         seeds = await self._read_recovery_watermarks(
-            client_id, order["public_id"], exchange, order.get("filled_size")
+            client_id,
+            order["public_id"],
+            OrderIdentityScope(
+                exchange=exchange,
+                instrument=order["instrument"],
+                mode=order.get("mode") or ExecutionModeEnum.LIVE,
+                wallet_public_id=wallet,
+                exchange_order_id=venue_id,
+            ),
+            order.get("filled_size"),
         )
         if client_id in self.pending_orders:
             return True
@@ -2022,7 +2045,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _recover_single_order(
         self,
         db_order: OrderRow,
-        exchange_by_id: dict[str, Any],
+        exchange_by_id: dict[str, ExchangeOrderSnapshot],
         exchange_name: OrderExchange,
     ) -> bool:
         """Recover one DB-active order: honest seeds, healing, tracking.
@@ -2084,7 +2107,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         db_order, _ = _terminal_recovery_types(db_order)
         OrderSideEnum(db_order["side"])
         seeds = await self._read_recovery_watermarks(
-            client_order_id, db_order["public_id"], exchange_name, db_order.get("filled_size")
+            client_order_id,
+            db_order["public_id"],
+            OrderIdentityScope(
+                exchange=exchange_name,
+                instrument=db_order["instrument"],
+                mode=db_order.get("mode") or ExecutionModeEnum.LIVE,
+                wallet_public_id=db_order.get("wallet_public_id") or self.wallet_public_id,
+                exchange_order_id=exchange_order_id,
+            ),
+            db_order.get("filled_size"),
         )
         snapshot, classification = (
             (pre_resolved, _classify_recovery_snapshot(pre_resolved))
@@ -2543,11 +2575,24 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             totals[asset] = totals.get(asset, 0.0) + fee
         return totals
 
+    @staticmethod
+    def _cumulative_recovery_fills(
+        rows: list[VenueEventRow], instrument: str
+    ) -> list[VenueEventRow]:
+        """Filter scoped fill rows to cumulative fills on the order instrument."""
+        matched = [
+            row
+            for row in rows
+            if row["cum_fill_size"] is not None
+            and (not row.get("instrument") or row["instrument"] == instrument)
+        ]
+        return sorted(matched, key=lambda row: (row["cum_fill_size"] or 0.0, row.get("id", 0)))
+
     async def _read_recovery_watermarks(
         self,
         client_order_id: str,
         order_public_id: str,
-        exchange_name: OrderExchange,
+        scope: OrderIdentityScope,
         published_total_record: float | None = None,
     ) -> _RecoveryWatermarks | None:
         """Seed published quantity from the contiguous prefix proven by identity.
@@ -2566,6 +2611,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         its fill.
         """
         repository = self._require_repository()
+        exchange_name = scope.exchange
         now = datetime.now(UTC)
         if not isinstance(repository, SQLAlchemyRepository):
             try:
@@ -2581,12 +2627,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 published_exec_ids = set()
             return _RecoveryWatermarks(exec_sum, exec_sum, [], exec_fees, published_exec_ids)
         try:
-            fill_rows = await repository.get_fill_venue_events_for_order(client_order_id)
+            raw_fill_rows = await repository.get_fill_venue_events_for_order_identity(
+                client_order_id,
+                scope.wallet_public_id,
+                scope.mode,
+                scope.exchange,
+                scope.exchange_order_id,
+            )
         except Exception as e:
             logger.error(
                 f"[{exchange_name}] Recovery: venue_events unreadable for {client_order_id}: {e}"
             )
             return None
+        fill_rows = self._cumulative_recovery_fills(raw_fill_rows, scope.instrument)
         durable_max = self._durable_fill_max(fill_rows)
         try:
             execs = await repository.get_executions_for_order(order_public_id, now, clock_free=True)
@@ -2611,7 +2664,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self,
         exchange_order_id: str,
         db_order: OrderRow,
-        exchange_by_id: dict[str, Any],
+        exchange_by_id: dict[str, ExchangeOrderSnapshot],
         exchange_name: OrderExchange,
     ) -> tuple[ExchangeOrderSnapshot | None, str]:
         """Resolve the venue snapshot for a recovering order and classify it.
@@ -2637,7 +2690,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _ensure_recovery_venue_order_id(
         self,
         db_order: OrderRow,
-        exchange_by_id: dict[str, Any],
+        exchange_by_id: dict[str, ExchangeOrderSnapshot],
         exchange_name: OrderExchange,
     ) -> tuple[OrderRow, str, ExchangeOrderSnapshot | None]:
         """Return a usable venue order ID, resolving legacy blank rows by client order ID.
@@ -2646,7 +2699,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ``client_order_id`` and ``instrument`` so both open and already-terminal
         legacy rows recover. Transient venue or DB repair failures raise
         ``RuntimeError`` so reconciliation retries; unresolvable legacy rows raise
-        ``ValueError`` so :meth:`_restore_failed` parks them durably for review.
+        ``ValueError`` (or adapter ``NotImplementedError``) so :meth:`_restore_failed`
+        parks them durably for review.
         """
         existing_id = db_order.get("exchange_order_id")
         if _is_usable_venue_order_id(existing_id):
@@ -2671,7 +2725,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if (
             snapshot is None
             or not _is_usable_venue_order_id(snapshot.id)
-            or (snapshot.symbol and snapshot.symbol != instrument)
+            or snapshot.symbol != instrument
             or (snapshot.client_order_id and snapshot.client_order_id != client_order_id)
         ):
             raise ValueError(
@@ -2679,7 +2733,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"usable exchange_order_id and could not be resolved by client_order_id"
             )
         repaired_id = await self._repair_order_row_venue_id(
-            db_order["id"], db_order["status"], snapshot.id
+            db_order["id"], db_order["status"], snapshot.id, db_order.get("error")
         )
         if repaired_id is None:
             raise RuntimeError(
@@ -2695,8 +2749,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         db_order_id: int,
         existing_status: str,
         venue_order_id: str,
+        existing_error: str | None = None,
     ) -> int | None:
-        """Persist a repaired venue order ID while preserving the row's current status."""
+        """Persist a repaired venue order ID while preserving status and error metadata."""
         if self.exchange_client is None:
             return None
         preserved = _preserved_exchange_order_status(existing_status)
@@ -2705,6 +2760,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 db_order_id=db_order_id,
                 status=preserved,
                 exchange_order_id=venue_order_id,
+                error=existing_error,
             )
         if not isinstance(self.repository, SQLAlchemyRepository):
             return None
@@ -2715,6 +2771,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 status=existing_status,
                 updated_at=now,
                 exchange_order_id=venue_order_id,
+                error=existing_error,
                 session_id=self._tracker.session_id,
                 sequence_id=self._tracker.next_sequence("orders"),
                 timestamp=now,
@@ -4732,8 +4789,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             reason = f"{reason}; originating failure: {error}"
         return reason[:512]
 
-    def _can_address_snapshot(self, snapshot: ExchangeOrderSnapshot, client_order_id: str) -> bool:
-        """Refuse to adopt a venue order whose id is unusable, and alert.
+    def _can_address_snapshot(
+        self,
+        snapshot: ExchangeOrderSnapshot,
+        client_order_id: str,
+        *,
+        instrument: str | None = None,
+    ) -> bool:
+        """Refuse to adopt a venue order whose id or scope cannot bind to the order.
 
         The venue answered, so this is not proof that the order is absent. The
         command stays unresolved and later sweeps ask again.
@@ -4741,19 +4804,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             snapshot: Venue order found under the client id.
             client_order_id: Client id the lookup used.
+            instrument: Expected native instrument when adopting against an order.
 
         Returns:
-            True when the snapshot's id can address the order.
+            True when the snapshot's id and execution scope match the order.
         """
-        if _is_usable_venue_order_id(snapshot.id):
-            return True
-        logger.critical(
-            f"[{self._get_exchange_name()}] Venue found {client_order_id} "
-            f"(status={snapshot.status}) but returned an unusable order id "
-            f"({snapshot.id!r}) — not adopting it. The order exists on the venue and "
-            f"needs operator attention"
-        )
-        return False
+        if not _is_usable_venue_order_id(snapshot.id):
+            logger.critical(
+                f"[{self._get_exchange_name()}] Venue found {client_order_id} "
+                f"(status={snapshot.status}) but returned an unusable order id "
+                f"({snapshot.id!r}) — not adopting it. The order exists on the venue and "
+                f"needs operator attention"
+            )
+            return False
+        echoed_cid = getattr(snapshot, "client_order_id", None)
+        if echoed_cid and echoed_cid != client_order_id:
+            logger.critical(
+                f"[{self._get_exchange_name()}] Venue snapshot {snapshot.id} echoed "
+                f"client_order_id {echoed_cid!r}, expected "
+                f"{client_order_id!r} — refusing cross-order adoption"
+            )
+            return False
+        snap_symbol = getattr(snapshot, "symbol", None)
+        if instrument is not None and snap_symbol != instrument:
+            logger.critical(
+                f"[{self._get_exchange_name()}] Venue snapshot {snapshot.id} for "
+                f"{client_order_id} belongs to symbol {snap_symbol!r}, expected "
+                f"{instrument!r} — refusing cross-symbol adoption"
+            )
+            return False
+        return True
 
     async def _adopt_found_order(
         self,
@@ -6228,25 +6308,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 order.client_order_id,
             )
 
-    async def _park_for_recovery_review(self, order: OrderRow, reason: str) -> None:
+    async def _park_for_recovery_review(self, order: OrderRow, reason: str) -> bool:
         """Hold the order-resolution guard of an order that recovery could not restore.
 
         Until an owner reset, the coordinator refuses new exposure on the
-        order's wallet and instrument. A failed write is logged at CRITICAL;
-        the order's ordinary guard, if any, still blocks new exposure.
+        order's wallet and instrument. A failed write is logged at CRITICAL and
+        returns False so callers keep the order in the retry set until the
+        durable guard commits.
+
+        Args:
+            order: Active DB order row requiring operator review.
+            reason: Human-readable reason stored on the hold fact.
+
+        Returns:
+            True when the durable guard committed (or no guard store applies);
+            False when writing the durable guard failed.
         """
         store = self._order_resolution_store()
         if store is None:
-            return
+            return True
         try:
             row = guard_row_for_order(order)
             if row is not None:
                 await store.park_for_review(row, reason, datetime.now(UTC))
+            return True
         except Exception:
             logger.opt(exception=True).critical(
                 "Order {} needs recovery review but its guard could not be held",
                 order.get("client_order_id"),
             )
+            return False
 
     async def _execute_live_order(self, order: OrderRequestData) -> str:
         """Execute an order on the exchange and return the exchange order ID.
@@ -9012,14 +9103,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
     ) -> None:
         """Run adoption work after a command has consumed the cycle budget."""
-        if cid in self.pending_orders or not self._can_address_snapshot(snapshot, cid):
+        if cid in self.pending_orders or not self._can_address_snapshot(
+            snapshot, cid, instrument=cmd["instrument"]
+        ):
             return
         order = self._reconstruct_ghost_order(cmd, cid, exchange_name)
         if order is None:
             return
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)
-        if not await self._seed_adoption_watermarks(pending, cid):
+        if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return
         self.pending_orders[cid] = pending
         logger.warning(
@@ -9099,10 +9192,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 scope=scope,
             )
             if existing is not None:
-                db_order_id, order_public_id, venue_id, filled, existing_status = existing
+                (
+                    db_order_id,
+                    order_public_id,
+                    venue_id,
+                    filled,
+                    existing_status,
+                    existing_error,
+                ) = existing
+                if _is_usable_venue_order_id(venue_id) and venue_id != snapshot.id:
+                    logger.critical(
+                        f"[{self._get_exchange_name()}] Recon: refusing adoption of "
+                        f"{order.client_order_id} — existing orders row {db_order_id} "
+                        f"already carries usable exchange_order_id {venue_id!r} != "
+                        f"venue snapshot {snapshot.id!r}"
+                    )
+                    return
+                if (
+                    existing_status.strip().lower() in _ORDER_TERMINAL_STATUSES
+                    and _classify_recovery_snapshot(snapshot) == "open"
+                ):
+                    logger.critical(
+                        f"[{self._get_exchange_name()}] Recon: refusing to re-arm "
+                        f"{order.client_order_id} — existing orders row {db_order_id} "
+                        f"is terminal ({existing_status!r}) while venue snapshot "
+                        f"{snapshot.id} is open ({snapshot.status})"
+                    )
+                    return
                 if not _is_usable_venue_order_id(venue_id):
                     repaired = await self._repair_order_row_venue_id(
-                        db_order_id, existing_status, snapshot.id
+                        db_order_id, existing_status, snapshot.id, existing_error
                     )
                     if repaired is None:
                         return
@@ -9135,7 +9254,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         while len(self._ghost_foreign_warned) > _GHOST_FOREIGN_WARNED_MAX:
             self._ghost_foreign_warned.popitem(last=False)
 
-    async def _seed_adoption_watermarks(self, pending: PendingOrderState, cid: str) -> bool:
+    async def _seed_adoption_watermarks(
+        self,
+        pending: PendingOrderState,
+        cid: str,
+        *,
+        exchange_order_id: str | None = None,
+    ) -> bool:
         """Seed an adopted entry's watermarks with full dual-plane recovery rules.
 
         A fresh ``PendingOrderState`` starts every watermark at zero; if
@@ -9164,6 +9289,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending: The freshly-built pending entry being adopted
                 (row repair must have run first).
             cid: The order's client id.
+            exchange_order_id: Verified venue order id from the adopted snapshot
+                when available before tracking starts.
 
         Returns:
             True when the watermarks are trustworthy; False to defer
@@ -9180,7 +9307,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return False
         seeds = await self._read_recovery_watermarks(
-            cid, pending.order_public_id, exchange_name, pending.published_total_record
+            cid,
+            pending.order_public_id,
+            OrderIdentityScope(
+                exchange=exchange_name,
+                instrument=pending.request.instrument,
+                mode=pending.request.mode,
+                wallet_public_id=pending.request.wallet_public_id or self.wallet_public_id,
+                exchange_order_id=exchange_order_id or pending.exchange_order_id,
+            ),
+            pending.published_total_record,
         )
         if seeds is None:
             logger.warning(
@@ -9408,11 +9544,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Adopt an unresolved dispatched command that venue lookup found."""
         self._dispatched_absence_counts.pop(cid, None)
-        if cid in self.pending_orders or not self._can_address_snapshot(snapshot, cid):
+        if cid in self.pending_orders or not self._can_address_snapshot(
+            snapshot, cid, instrument=order.instrument
+        ):
             return
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)
-        if not await self._seed_adoption_watermarks(pending, cid):
+        if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return
         self.pending_orders[cid] = pending
         logger.warning(
@@ -9922,7 +10060,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 return await self._read_recovery_watermarks(
                     pending.request.client_order_id,
                     pending.order_public_id,
-                    exchange_name,
+                    OrderIdentityScope(
+                        exchange=exchange_name,
+                        instrument=pending.request.instrument,
+                        mode=pending.request.mode,
+                        wallet_public_id=pending.request.wallet_public_id or self.wallet_public_id,
+                        exchange_order_id=pending.exchange_order_id,
+                    ),
                     pending.published_total_record,
                 )
         except TimeoutError:

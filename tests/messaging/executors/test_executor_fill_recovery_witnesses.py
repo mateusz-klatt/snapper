@@ -124,7 +124,7 @@ def _setup_durable_futures_witness_executor() -> tuple[
 
     repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
     repo.insert_execution = AsyncMock(return_value=1)
-    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenFuturesExchangeClient)
@@ -283,7 +283,7 @@ def _setup_durable_witness_executor(
 
     repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
     repo.insert_execution = AsyncMock(return_value=1)
-    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
@@ -731,7 +731,7 @@ async def test_failed_unblock_replay_does_not_let_live_fill_absorb_retained_fees
     assert len(executor._unresolved_fill_frames["ex-1"]) == 2
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1062,7 +1062,7 @@ async def test_unblock_retires_retained_delta_duplicate_after_durable_queue_comm
     assert executor._unresolved_fill_frames == {"ex-1": [d1, f2]}
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1172,7 +1172,7 @@ async def test_quantityless_status_frame_while_blocked_does_not_wedge_order() ->
     pending.published_exec_ids.add("F0")
     pending.recorded_exec_ids.add("F0")
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1389,7 +1389,9 @@ async def test_blocked_cumulative_fill_behind_retained_frame_keeps_durable_live_
     assert ledger == []
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [_as_venue_event_row(inserted[0], 1)]
+    repo.get_fill_venue_events_for_order_identity.return_value = [
+        _as_venue_event_row(inserted[0], 1)
+    ]
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
     )
@@ -1485,7 +1487,7 @@ async def test_preexisting_durable_fills_and_delayed_retained_frame_keep_planes_
         ),
     ]
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = durable_events
+    repo.get_fill_venue_events_for_order_identity.return_value = durable_events
 
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
