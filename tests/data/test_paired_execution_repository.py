@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -4802,3 +4803,73 @@ async def test_paired_leg_fill_and_compensation_reject_unusable_cumulatives(
         )
     overflow_active = await _active_leg_versions(_repo, leg_overflow, _T2)
     assert overflow_active[0].compensated_signed_qty == 0.0
+
+
+@pytest.mark.asyncio
+async def test_max_cumulative_fill_queries_are_bounded_limit_one(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Read cumulative fill maxima and invalid witnesses via at most two LIMIT 1 queries.
+
+    Given: orders with 20 valid cumulative fills, a negative witness masked by larger
+        valid fills, and a +inf witness alongside valid fills,
+    When: get_max_cumulative_fill_venue_event and reproject_paired_execution_leg_compensation run,
+    Then: each lookup executes at most two LIMIT 1 queries on venue_events and surfaces
+        the true max or invalid witness without loading full fill history.
+    """
+    for idx in range(1, 21):
+        await _insert_fill_event(
+            _repo,
+            client_order_id="cid-bounded-ok",
+            cum_fill_size=idx * 0.1,
+        )
+    for idx in range(1, 11):
+        await _insert_fill_event(
+            _repo,
+            client_order_id="cid-bounded-neg",
+            cum_fill_size=idx * 0.1,
+        )
+    await _insert_fill_event(_repo, client_order_id="cid-bounded-neg", cum_fill_size=-0.25)
+    for idx in range(1, 11):
+        await _insert_fill_event(
+            _repo,
+            client_order_id="cid-bounded-inf",
+            cum_fill_size=idx * 0.1,
+        )
+    await _insert_fill_event(_repo, client_order_id="cid-bounded-inf", cum_fill_size=math.inf)
+
+    sql_log: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        """Record SELECT queries against venue_events."""
+        if "FROM venue_events" in statement:
+            sql_log.append(statement)
+
+    sqlalchemy_event.listen(_repo.engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        sql_log.clear()
+        best = await _repo.get_max_cumulative_fill_venue_event("cid-bounded-ok")
+        assert best is not None and best["cum_fill_size"] == pytest.approx(2.0)
+        assert len(sql_log) == 2
+        assert all("LIMIT" in stmt for stmt in sql_log)
+
+        sql_log.clear()
+        neg = await _repo.get_max_cumulative_fill_venue_event("cid-bounded-neg")
+        assert neg is not None and neg["cum_fill_size"] == -0.25
+        assert len(sql_log) == 2
+        assert all("LIMIT" in stmt for stmt in sql_log)
+
+        sql_log.clear()
+        pos_inf = await _repo.get_max_cumulative_fill_venue_event("cid-bounded-inf")
+        assert pos_inf is not None and pos_inf["cum_fill_size"] == math.inf
+        assert len(sql_log) == 1
+        assert "LIMIT" in sql_log[0]
+    finally:
+        sqlalchemy_event.remove(_repo.engine.sync_engine, "before_cursor_execute", _capture_sql)

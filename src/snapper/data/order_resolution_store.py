@@ -1133,39 +1133,102 @@ def _is_zero_quantity_fill_observation(event: VenueEvent) -> bool:
     )
 
 
-async def futures_fill_multiplier(session: AsyncSession, event: VenueEvent) -> Decimal | None:
-    """Resolve the active linear contract multiplier for a Kraken Futures fill.
+@dataclass(frozen=True, slots=True)
+class FuturesMultiplierWindow:
+    """One bitemporal linear-contract multiplier window for a Kraken Futures symbol."""
+
+    valid_from: datetime
+    known_to: datetime
+    multiplier: Decimal | None
+
+
+async def load_futures_fill_multipliers(
+    session: AsyncSession, instruments: Iterable[str] | None = None
+) -> dict[str, list[FuturesMultiplierWindow]]:
+    """Batch-load bitemporal linear contract multipliers for Kraken Futures symbols.
 
     Args:
         session: Open database session.
+        instruments: Optional native Kraken Futures symbols to restrict the query;
+            when None, loads all Kraken Futures multiplier windows once.
+
+    Returns:
+        Mapping from native symbol to overlapping bitemporal multiplier windows.
+    """
+    query = (
+        select(
+            Symbol.native_symbol,
+            Symbol.timestamp,
+            Symbol.known_to,
+            Instrument.timestamp,
+            Instrument.known_to,
+            InstrumentSpec.timestamp,
+            InstrumentSpec.known_to,
+            InstrumentSpec.quantity_unit,
+            InstrumentSpec.contract_payoff_model,
+            InstrumentSpec.contract_size,
+        )
+        .join(Instrument, Instrument.symbol_public_id == Symbol.public_id)
+        .join(InstrumentSpec, InstrumentSpec.instrument_public_id == Instrument.public_id)
+        .where(
+            Instrument.exchange == ExchangeEnum.KRAKEN_FUTURES,
+            Symbol.timestamp < Instrument.known_to,
+            Instrument.timestamp < Symbol.known_to,
+            Symbol.timestamp < InstrumentSpec.known_to,
+            InstrumentSpec.timestamp < Symbol.known_to,
+            Instrument.timestamp < InstrumentSpec.known_to,
+            InstrumentSpec.timestamp < Instrument.known_to,
+        )
+    )
+    windows: dict[str, list[FuturesMultiplierWindow]] = {}
+    if instruments is not None:
+        symbols = sorted({instrument for instrument in instruments if instrument})
+        if not symbols:
+            return {}
+        query = query.where(Symbol.native_symbol.in_(symbols))
+        windows = {symbol: [] for symbol in symbols}
+    for (
+        native_symbol,
+        symbol_from,
+        symbol_to,
+        instrument_from,
+        instrument_to,
+        spec_from,
+        spec_to,
+        quantity_unit,
+        payoff_model,
+        contract_size,
+    ) in await session.execute(query):
+        windows.setdefault(native_symbol, []).append(
+            FuturesMultiplierWindow(
+                valid_from=max(symbol_from, instrument_from, spec_from),
+                known_to=min(symbol_to, instrument_to, spec_to),
+                multiplier=linear_contract_size(quantity_unit, payoff_model, contract_size),
+            )
+        )
+    return windows
+
+
+def resolve_cached_futures_multiplier(
+    cache: dict[str, list[FuturesMultiplierWindow]], event: VenueEvent
+) -> Decimal | None:
+    """Resolve the active linear contract multiplier for a fill from a batch cache.
+
+    Args:
+        cache: Multiplier windows loaded by :func:`load_futures_fill_multipliers`.
         event: Durable ``fill_observed`` row.
 
     Returns:
-        Positive linear contract multiplier when an active Kraken Futures spec
-        exists at the fill's observation time, otherwise None.
+        Positive linear contract multiplier active at the fill's observation time,
+        otherwise None.
     """
     if event.exchange != ExchangeEnum.KRAKEN_FUTURES:
         return None
     as_of = event.venue_timestamp or event.received_at
-    spec = await session.scalar(
-        select(InstrumentSpec)
-        .join(Instrument, Instrument.public_id == InstrumentSpec.instrument_public_id)
-        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
-        .where(
-            Symbol.native_symbol == event.instrument,
-            Symbol.timestamp <= as_of,
-            Symbol.known_to > as_of,
-            Instrument.exchange == ExchangeEnum.KRAKEN_FUTURES,
-            Instrument.timestamp <= as_of,
-            Instrument.known_to > as_of,
-            InstrumentSpec.timestamp <= as_of,
-            InstrumentSpec.known_to > as_of,
-        )
-        .limit(1)
-    )
-    if spec is None:
-        return None
-    return linear_contract_size(spec.quantity_unit, spec.contract_payoff_model, spec.contract_size)
+    for window in cache.get(event.instrument, ()):
+        if window.valid_from <= as_of < window.known_to:
+            return window.multiplier
+    return None
 
 
 def unbookable_live_fill_hold_kind(
@@ -1200,18 +1263,27 @@ async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject 
     """
     if guard.hold_kind not in UNBOOKABLE_FILL_HOLD_KINDS:
         return None
-    ids: JsonArray = []
-    for event in await scoped_events(session, guard.key):
-        if not (
-            event.wallet_public_id
-            and event.instrument == guard.instrument
-            and event.side == guard.side
-            and event.event_type == "fill_observed"
-        ):
-            continue
-        multiplier = await futures_fill_multiplier(session, event)
-        if unbookable_live_fill_hold_kind(event, multiplier=multiplier) is not None:
-            ids.append(event.public_id)
+    events = [
+        event
+        for event in await scoped_events(session, guard.key)
+        if event.wallet_public_id
+        and event.instrument == guard.instrument
+        and event.side == guard.side
+        and event.event_type == "fill_observed"
+    ]
+    multipliers = (
+        await load_futures_fill_multipliers(session, (guard.instrument,))
+        if events and guard.key.exchange == ExchangeEnum.KRAKEN_FUTURES
+        else {}
+    )
+    ids: JsonArray = [
+        event.public_id
+        for event in events
+        if unbookable_live_fill_hold_kind(
+            event, multiplier=resolve_cached_futures_multiplier(multipliers, event)
+        )
+        is not None
+    ]
     return {"reviewed_fill_ids": ids}
 
 

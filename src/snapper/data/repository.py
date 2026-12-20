@@ -31636,6 +31636,41 @@ class SQLAlchemyRepository(Repository):
         return terminal_event.first() is not None
 
     @staticmethod
+    async def _max_cumulative_fill_event(
+        s: AsyncSession, client_order_id: str
+    ) -> VenueEvent | None:
+        """Return an unusable cumulative fill witness if present, else the max row.
+
+        Uses at most two bounded ``LIMIT 1`` queries instead of reading an
+        order's full fill history: the descending top row catches ``NaN``,
+        ``+inf`` or the greatest finite cumulative fill, and a bounded
+        negative witness check catches any negative or ``-inf`` row masked by
+        a larger finite fill.
+        """
+        base = select(VenueEvent).where(
+            VenueEvent.client_order_id == client_order_id,
+            VenueEvent.event_type == "fill_observed",
+            VenueEvent.cum_fill_size.isnot(None),
+        )
+        top = (
+            await s.execute(
+                base.order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc()).limit(1)
+            )
+        ).scalar_one_or_none()
+        if top is None:
+            return None
+        if not cumulative_fill_size_is_usable(top.cum_fill_size):
+            return top
+        negative = (
+            await s.execute(
+                base.where(VenueEvent.cum_fill_size < 0.0)
+                .order_by(VenueEvent.cum_fill_size.asc(), VenueEvent.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return negative if negative is not None else top
+
+    @staticmethod
     async def _max_cumulative_fill(s: AsyncSession, client_order_id: str) -> float:
         """Return the MAX cumulative ``fill_observed`` size for an order, or 0.0.
 
@@ -31645,22 +31680,14 @@ class SQLAlchemyRepository(Repository):
         an out-of-order executor write can never make the recompute read a smaller
         cumulative than was actually filled.
         """
-        result = await s.execute(
-            select(VenueEvent.cum_fill_size).where(
-                VenueEvent.client_order_id == client_order_id,
-                VenueEvent.event_type == "fill_observed",
-                VenueEvent.cum_fill_size.isnot(None),
+        event = await SQLAlchemyRepository._max_cumulative_fill_event(s, client_order_id)
+        if event is None:
+            return 0.0
+        if not cumulative_fill_size_is_usable(event.cum_fill_size):
+            raise UnusableFillAmountError(
+                f"unusable cumulative fill size {event.cum_fill_size!r} for {client_order_id}"
             )
-        )
-        values = result.scalars().all()
-        maximum = 0.0
-        for raw in values:
-            if not cumulative_fill_size_is_usable(raw):
-                raise UnusableFillAmountError(
-                    f"unusable cumulative fill size {raw!r} for {client_order_id}"
-                )
-            maximum = max(maximum, float(raw))
-        return maximum
+        return float(event.cum_fill_size)
 
     async def project_paired_execution_leg_terminal(
         self,
@@ -32748,22 +32775,10 @@ class SQLAlchemyRepository(Repository):
         when no cumulative fill event exists for the order.
         """
         async with self.session() as s:
-            result = await s.execute(
-                select(VenueEvent)
-                .where(
-                    VenueEvent.client_order_id == client_order_id,
-                    VenueEvent.event_type == "fill_observed",
-                    VenueEvent.cum_fill_size.isnot(None),
-                )
-                .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-            )
-            events = result.scalars().all()
-            if not events:
+            event = await self._max_cumulative_fill_event(s, client_order_id)
+            if event is None:
                 return None
-            for ve in events:
-                if not cumulative_fill_size_is_usable(ve.cum_fill_size):
-                    return self._venue_event_to_row(ve)
-            return self._venue_event_to_row(events[0])
+            return self._venue_event_to_row(event)
 
     async def get_fill_venue_events_for_order(self, client_order_id: str) -> list[VenueEventRow]:
         """Return all cumulative ``fill_observed`` venue events for an order.

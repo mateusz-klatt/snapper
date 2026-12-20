@@ -13,10 +13,13 @@ import pytest
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.trader import CheckpointRecoveryContext
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import SPOT_POOL_DUST_QUANTITY
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
+from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.trade_service import TradeService
@@ -526,3 +529,538 @@ async def test_restore_and_project_quarantine_unusable_fill_amount_error(
         is None
     )
     assert isinstance(coord.repository, SQLAlchemyRepository)
+
+
+def test_base_rebate_overflow_and_subsequent_position_overflow_stay_finite() -> None:
+    """Route overflowing base fee rebates to unpriced_fees and reject post-fill overflow.
+
+    Given: a spot buy of 1e308 BTC at 0.1 with a -1e308 BTC base fee rebate followed
+        by a second 1e308 BTC buy in both TradingEngineService and TradeService,
+    When: the first fill is booked and the second fill is attempted,
+    Then: the first fill stays finite with the base rebate routed to unpriced_fees,
+        and the second fill raises UnusableFillAmountError with zero state mutation.
+    """
+    engine, _ = _make_engine(exchange="kraken")
+    first_fill = _execution(1e308, 0.1, -1e308).model_copy(
+        update={"trade_id": "E-rebate-1", "fee_asset": "BTC", "size": 1e308}
+    )
+    assert engine.apply_fill(first_fill) is True
+    assert engine.position_qty == 1e308
+    assert engine.entry_price == 0.1
+    assert engine.portfolio.positions["BTC-USD"].quantity == 1e308
+    assert engine.portfolio.positions["BTC-USD"].fee_accounting_incomplete is True
+    assert engine.portfolio.positions["BTC-USD"].unpriced_fees == {"BTC": -1e308}
+
+    second_fill = _execution(1e308, 0.1, 0.0).model_copy(
+        update={"trade_id": "E-rebate-2", "fee_asset": "USD", "size": 1e308}
+    )
+    cash_before = engine.portfolio.cash
+    turnover_before = engine.portfolio.turnover
+    with pytest.raises(UnusableFillAmountError):
+        engine.apply_fill(second_fill)
+    assert engine.position_qty == 1e308
+    assert engine.entry_price == 0.1
+    assert engine.portfolio.cash == cash_before
+    assert engine.portfolio.turnover == turnover_before
+    assert "E-rebate-2" not in engine.seen_exec_ids
+    assert engine.portfolio.positions["BTC-USD"].unpriced_fees == {"BTC": -1e308}
+
+    service = TradeService()
+    first_event = cast(
+        VenueEventRow,
+        dict(_fill(1))
+        | {
+            "exec_id": "E-rebate-1",
+            "trade_id": "T-rebate-1",
+            "fill_size": 1e308,
+            "cum_fill_size": 1e308,
+            "fill_price": 0.1,
+            "fee": -1e308,
+            "fee_asset": "BTC",
+        },
+    )
+    service.apply_venue_event(first_event)
+    pos = service.get_position(_SHARD)
+    assert pos.position_qty == 1e308
+    assert pos.entry_price == 0.1
+    assert pos.fee_accounting_incomplete is True
+    assert pos.unpriced_fees == {"BTC": -1e308}
+    before = service.snapshot_for_checkpoint(_SHARD)
+
+    second_event = cast(
+        VenueEventRow,
+        dict(_fill(2))
+        | {
+            "exec_id": "E-rebate-2",
+            "trade_id": "T-rebate-2",
+            "fill_size": 1e308,
+            "cum_fill_size": 1e308,
+            "fill_price": 0.1,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    with pytest.raises(UnusableFillAmountError):
+        service.apply_venue_event(second_event)
+    assert (
+        service.snapshot_for_checkpoint(_SHARD)
+        | {
+            "checkpoint_at": before["checkpoint_at"],
+            "last_venue_event_at": before["last_venue_event_at"],
+        }
+        == before
+    )
+
+
+def test_futures_sub_unit_multiplier_vwap_and_realized_pnl_stay_finite() -> None:
+    """Keep sub-unit-multiplier futures VWAP and realized close P&L finite in live and replay.
+
+    Given: Kraken Futures fills with linear contract multiplier 0.1 whose unscaled
+        products exceed float max while scaled economics stay finite,
+    When: two 1e150 @ 1e158 buys add together, and a 1e150 @ 1e159 long closes at 1e158,
+    Then: both TradingEngineService and TradeService produce finite 1e158 entry and
+        finite -9e307 realized P&L without overflow.
+    """
+    mult = Decimal("0.1")
+    fut_shard = f"kraken_futures.BTC-USD-PERP.live.w{_WALLET[-12:]}"
+
+    engine_vwap, _ = _make_engine(exchange=ExchangeEnum.KRAKEN_FUTURES, instrument="BTC-USD-PERP")
+    for idx in (1, 2):
+        buy_fill = _execution(1e150, 1e158, 0.0).model_copy(
+            update={
+                "trade_id": f"E-vwap-{idx}",
+                "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                "instrument": "BTC-USD-PERP",
+                "size": 1e150,
+            }
+        )
+        assert engine_vwap.apply_fill(buy_fill, contract_size=mult) is True
+    assert engine_vwap.position_qty == 2e150
+    assert engine_vwap.entry_price == pytest.approx(1e158)
+    assert engine_vwap.portfolio.positions["BTC-USD-PERP"].average_price == pytest.approx(1e158)
+    assert math.isfinite(engine_vwap.portfolio.cash)
+    assert math.isfinite(engine_vwap.portfolio.turnover)
+
+    service_vwap = TradeService()
+    for idx in (1, 2):
+        service_vwap.apply_venue_event(
+            cast(
+                VenueEventRow,
+                dict(_fill(idx))
+                | {
+                    "shard_key": fut_shard,
+                    "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                    "instrument": "BTC-USD-PERP",
+                    "exec_id": f"E-vwap-{idx}",
+                    "trade_id": f"T-vwap-{idx}",
+                    "fill_size": 1e150,
+                    "cum_fill_size": 1e150,
+                    "fill_price": 1e158,
+                    "fee": 0.0,
+                    "linear_contract_size": mult,
+                },
+            )
+        )
+    replay_vwap = service_vwap.get_position(fut_shard)
+    assert replay_vwap.position_qty == 2e150
+    assert replay_vwap.entry_price == pytest.approx(1e158)
+
+    engine_close, _ = _make_engine(exchange=ExchangeEnum.KRAKEN_FUTURES, instrument="BTC-USD-PERP")
+    open_fill = _execution(1e150, 1e159, 0.0).model_copy(
+        update={
+            "trade_id": "E-close-1",
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "size": 1e150,
+        }
+    )
+    close_fill = _execution(1e150, 1e158, 0.0).model_copy(
+        update={
+            "trade_id": "E-close-2",
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "side": TradeSideEnum.SELL,
+            "size": 1e150,
+        }
+    )
+    assert engine_close.apply_fill(open_fill, contract_size=mult) is True
+    assert engine_close.apply_fill(close_fill, contract_size=mult) is True
+    assert engine_close.position_qty == 0.0
+    assert engine_close.entry_price is None
+    assert engine_close.portfolio.positions["BTC-USD-PERP"].realized_pnl == pytest.approx(-9e307)
+
+    service_close = TradeService()
+    service_close.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "shard_key": fut_shard,
+                "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                "instrument": "BTC-USD-PERP",
+                "exec_id": "E-close-1",
+                "trade_id": "T-close-1",
+                "fill_size": 1e150,
+                "cum_fill_size": 1e150,
+                "fill_price": 1e159,
+                "fee": 0.0,
+                "linear_contract_size": mult,
+            },
+        )
+    )
+    service_close.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(2))
+            | {
+                "shard_key": fut_shard,
+                "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                "instrument": "BTC-USD-PERP",
+                "exec_id": "E-close-2",
+                "trade_id": "T-close-2",
+                "side": "sell",
+                "fill_size": 1e150,
+                "cum_fill_size": 1e150,
+                "fill_price": 1e158,
+                "fee": 0.0,
+                "linear_contract_size": mult,
+            },
+        )
+    )
+    replay_close = service_close.get_position(fut_shard)
+    assert replay_close.position_qty == 0.0
+    assert replay_close.entry_price is None
+    assert replay_close.realized_pnl == pytest.approx(-9e307)
+
+
+def test_post_fill_scalar_overflows_refuse_without_mutating_engine_or_trade_service() -> None:
+    """Reject post-fill turnover, cash, realized P&L, unpriced fee and dust-reset overflows.
+
+    Given: live engines and TradeService shards near float limits across turnover,
+        realized P&L, unpriced fees and superseded spot dust,
+    When: a fill would push any post-fill scalar non-finite,
+    Then: UnusableFillAmountError is raised and every pre-fill field remains untouched.
+    """
+    engine, _ = _make_engine(exchange="kraken")
+    first = _execution(1e154, 1e154, 0.0).model_copy(update={"trade_id": "E-turn-1", "size": 1e154})
+    assert engine.apply_fill(first) is True
+    second = _execution(1e154, 1e154, 0.0).model_copy(
+        update={"trade_id": "E-turn-2", "side": TradeSideEnum.SELL, "size": 1e154}
+    )
+    with pytest.raises(UnusableFillAmountError):
+        engine.apply_fill(second)
+    assert engine.position_qty == 1e154
+    assert "E-turn-2" not in engine.seen_exec_ids
+
+    dust_qty = SPOT_POOL_DUST_QUANTITY / 2.0
+    dust_engine, _ = _make_engine(exchange="kraken")
+    dust_fill = _execution(dust_qty, 100.0, 0.0).model_copy(
+        update={"trade_id": "E-dust-1", "size": dust_qty}
+    )
+    assert dust_engine.apply_fill(dust_fill, spot_financing="spot") is True
+    dust_engine.portfolio.turnover = 1e308
+    overflow_margin = _execution(1e154, 1e154, 0.0).model_copy(
+        update={"trade_id": "E-dust-ovf", "size": 1e154}
+    )
+    with pytest.raises(UnusableFillAmountError):
+        dust_engine.apply_fill(overflow_margin, spot_financing="margin")
+    assert dust_engine.position_qty == pytest.approx(dust_qty)
+    assert dust_engine.pool_spot_financing == "spot"
+    assert "E-dust-ovf" not in dust_engine.seen_exec_ids
+    dust_engine.portfolio.turnover = 0.0
+    valid_margin = _execution(2.0, 100.0, 0.0).model_copy(
+        update={"trade_id": "E-dust-ok", "size": 2.0}
+    )
+    assert dust_engine.apply_fill(valid_margin, spot_financing="margin") is True
+    assert dust_engine.position_qty == 2.0
+    assert dust_engine.pool_spot_financing == "margin"
+    partial_reduce = _execution(1.0, 105.0, 0.0).model_copy(
+        update={"trade_id": "E-dust-reduce", "side": TradeSideEnum.SELL, "size": 1.0}
+    )
+    assert dust_engine.apply_fill(partial_reduce, spot_financing="margin") is True
+    assert dust_engine.position_qty == 1.0
+    assert dust_engine.entry_price == 100.0
+
+    service = TradeService()
+    service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "exec_id": "E-svc-1",
+                "trade_id": "T-svc-1",
+                "fill_size": 1e154,
+                "cum_fill_size": 1e154,
+                "fill_price": 1e154,
+                "fee": 0.0,
+            },
+        )
+    )
+    before_turn = service.snapshot_for_checkpoint(_SHARD)
+    with pytest.raises(UnusableFillAmountError):
+        service.apply_venue_event(
+            cast(
+                VenueEventRow,
+                dict(_fill(2))
+                | {
+                    "exec_id": "E-svc-2",
+                    "trade_id": "T-svc-2",
+                    "side": "sell",
+                    "fill_size": 1e154,
+                    "cum_fill_size": 1e154,
+                    "fill_price": 1e154,
+                    "fee": 0.0,
+                },
+            )
+        )
+    assert (
+        service.snapshot_for_checkpoint(_SHARD)
+        | {
+            "checkpoint_at": before_turn["checkpoint_at"],
+            "last_venue_event_at": before_turn["last_venue_event_at"],
+        }
+        == before_turn
+    )
+
+    fee_service = TradeService()
+    fee_service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "exec_id": "E-ufee-1",
+                "trade_id": "T-ufee-1",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "fill_price": 100.0,
+                "fee": 1e308,
+                "fee_asset": "EUR",
+            },
+        )
+    )
+    before_fee = fee_service.snapshot_for_checkpoint(_SHARD)
+    with pytest.raises(UnusableFillAmountError):
+        fee_service.apply_venue_event(
+            cast(
+                VenueEventRow,
+                dict(_fill(2))
+                | {
+                    "exec_id": "E-ufee-2",
+                    "trade_id": "T-ufee-2",
+                    "fill_size": 1.0,
+                    "cum_fill_size": 1.0,
+                    "fill_price": 100.0,
+                    "fee": 1e308,
+                    "fee_asset": "EUR",
+                },
+            )
+        )
+    assert (
+        fee_service.snapshot_for_checkpoint(_SHARD)
+        | {
+            "checkpoint_at": before_fee["checkpoint_at"],
+            "last_venue_event_at": before_fee["last_venue_event_at"],
+        }
+        == before_fee
+    )
+
+    pnl_service = TradeService()
+    pnl_service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "exec_id": "E-pnl-1",
+                "trade_id": "T-pnl-1",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "fill_price": 100.0,
+                "fee": 0.0,
+            },
+        )
+    )
+    pnl_service._shards[_SHARD].position.realized_pnl = 1.7976931348623157e308
+    before_pnl = pnl_service.snapshot_for_checkpoint(_SHARD)
+    with pytest.raises(UnusableFillAmountError):
+        pnl_service.apply_venue_event(
+            cast(
+                VenueEventRow,
+                dict(_fill(2))
+                | {
+                    "exec_id": "E-pnl-2",
+                    "trade_id": "T-pnl-2",
+                    "side": "sell",
+                    "fill_size": 1.0,
+                    "cum_fill_size": 1.0,
+                    "fill_price": 1e308,
+                    "fee": 0.0,
+                },
+            )
+        )
+    assert (
+        pnl_service.snapshot_for_checkpoint(_SHARD)
+        | {
+            "checkpoint_at": before_pnl["checkpoint_at"],
+            "last_venue_event_at": before_pnl["last_venue_event_at"],
+        }
+        == before_pnl
+    )
+
+
+def test_trade_service_superseded_spot_dust_refuses_overflow_then_resets() -> None:
+    """Keep superseded spot dust intact on post-fill overflow and reset it on valid fill.
+
+    Given: a TradeService Kraken Spot shard holding dust under spot financing,
+    When: an overflowing margin fill is refused and a valid margin fill then arrives,
+    Then: the refused fill leaves dust and financing intact, and the valid fill resets dust.
+    """
+    dust_qty = SPOT_POOL_DUST_QUANTITY / 2.0
+    dust_service = TradeService()
+    dust_service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(1))
+            | {
+                "exec_id": "E-svc-dust-1",
+                "trade_id": "T-svc-dust-1",
+                "fill_size": dust_qty,
+                "cum_fill_size": dust_qty,
+                "fill_price": 100.0,
+                "fee": 0.0,
+                "spot_financing": "spot",
+            },
+        )
+    )
+    dust_service._shards[_SHARD].turnover = 1e308
+    with pytest.raises(UnusableFillAmountError):
+        dust_service.apply_venue_event(
+            cast(
+                VenueEventRow,
+                dict(_fill(2))
+                | {
+                    "exec_id": "E-svc-dust-ovf",
+                    "trade_id": "T-svc-dust-ovf",
+                    "fill_size": 1e154,
+                    "cum_fill_size": 1e154,
+                    "fill_price": 1e154,
+                    "fee": 0.0,
+                    "spot_financing": "margin",
+                },
+            )
+        )
+    assert dust_service.get_position(_SHARD).position_qty == pytest.approx(dust_qty)
+    assert dust_service._shards[_SHARD].pool_spot_financing == "spot"
+    dust_service._shards[_SHARD].turnover = 0.0
+    dust_service.apply_venue_event(
+        cast(
+            VenueEventRow,
+            dict(_fill(3))
+            | {
+                "exec_id": "E-svc-dust-ok",
+                "trade_id": "T-svc-dust-ok",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "fill_price": 100.0,
+                "fee": 0.0,
+                "spot_financing": "margin",
+            },
+        )
+    )
+    assert dust_service.get_position(_SHARD).position_qty == 1.0
+    assert dust_service._shards[_SHARD].pool_spot_financing == "margin"
+
+
+def test_portfolio_can_apply_fill_covers_close_flip_reset_and_overflow_branches() -> None:
+    """Exercise every PortfolioTracker.can_apply_fill preview branch without mutation.
+
+    Given: a PortfolioTracker across open, flip, close, reset_position and overflow states,
+    When: can_apply_fill evaluates candidate fills,
+    Then: valid fills return True, overflowing fills return False, and tracker state stays intact.
+    """
+    tracker = PortfolioTracker(cash=10000.0)
+    buy_input = FillBookingInput(
+        instrument="BTC-USD",
+        exchange="kraken",
+        side=TradeSideEnum.BUY,
+        fill_size=1.0,
+        fill_price=100.0,
+        fee=0.0,
+        fee_asset="USD",
+    )
+    buy_booking = resolve_fill_booking(buy_input)
+    assert tracker.can_apply_fill(buy_input, buy_booking) is True
+    tracker.update_fill("BTC-USD", "buy", 1.0, 100.0, fee=0.0)
+
+    flip_input = FillBookingInput(
+        instrument="BTC-USD",
+        exchange="kraken",
+        side=TradeSideEnum.SELL,
+        fill_size=2.0,
+        fill_price=110.0,
+        fee=0.0,
+        fee_asset="USD",
+    )
+    flip_booking = resolve_fill_booking(flip_input)
+    assert tracker.can_apply_fill(flip_input, flip_booking) is True
+    assert tracker.can_apply_fill(flip_input, flip_booking, reset_position=True) is True
+    assert tracker.positions["BTC-USD"].quantity == 1.0
+
+    tracker.positions["BTC-USD"].unpriced_fees["EUR"] = 1e308
+    ufee_input = FillBookingInput(
+        instrument="BTC-USD",
+        exchange="kraken",
+        side=TradeSideEnum.BUY,
+        fill_size=1.0,
+        fill_price=100.0,
+        fee=1e308,
+        fee_asset="EUR",
+    )
+    ufee_booking = resolve_fill_booking(ufee_input)
+    assert tracker.can_apply_fill(ufee_input, ufee_booking) is False
+    assert tracker.positions["BTC-USD"].unpriced_fees["EUR"] == 1e308
+
+    tracker.positions["BTC-USD"].unpriced_fees.clear()
+    tracker.cash = -1e308
+    big_buy = FillBookingInput(
+        instrument="BTC-USD",
+        exchange="kraken",
+        side=TradeSideEnum.BUY,
+        fill_size=1e154,
+        fill_price=1e154,
+        fee=0.0,
+        fee_asset="USD",
+    )
+    big_booking = resolve_fill_booking(big_buy)
+    assert tracker.can_apply_fill(big_buy, big_booking) is False
+
+    short_tracker = PortfolioTracker(cash=10000.0)
+    short_tracker.update_fill("BTC-USD", "sell", 1.0, 100.0, fee=0.0)
+    close_short = FillBookingInput(
+        instrument="BTC-USD",
+        exchange="kraken",
+        side=TradeSideEnum.BUY,
+        fill_size=1.0,
+        fill_price=90.0,
+        fee=0.0,
+        fee_asset="USD",
+    )
+    close_short_booking = resolve_fill_booking(close_short)
+    assert short_tracker.can_apply_fill(close_short, close_short_booking) is True
+    assert short_tracker.positions["BTC-USD"].quantity == -1.0
+
+    short_tracker.positions["BTC-USD"].quantity = -1e308
+    add_short = FillBookingInput(
+        instrument="BTC-USD",
+        exchange="kraken",
+        side=TradeSideEnum.SELL,
+        fill_size=1e308,
+        fill_price=0.1,
+        fee=0.0,
+        fee_asset="USD",
+    )
+    add_short_booking = resolve_fill_booking(add_short)
+    assert short_tracker.can_apply_fill(add_short, add_short_booking) is False
+
+    bad_booking = resolve_fill_booking(buy_input)
+    object.__setattr__(bad_booking, "signed_quantity", math.inf)
+    assert tracker.can_apply_fill(buy_input, bad_booking) is False

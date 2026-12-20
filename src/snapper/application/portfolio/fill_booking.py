@@ -68,13 +68,13 @@ def optional_cumulative_fill_size_is_usable(size: object) -> bool:
 
 def _fill_notionals(
     size: int | float, price: int | float, multiplier: Decimal | float | None
-) -> tuple[float, ...] | None:
+) -> tuple[float, float] | None:
     """Return finite quote notionals for every live and replay booking path, or None on overflow."""
     size_f = float(size)
     price_f = float(price)
     if multiplier is None:
         notional = size_f * price_f
-        return (notional,) if math.isfinite(notional) else None
+        return (notional, notional) if math.isfinite(notional) else None
     mult_f = float(multiplier)
     unit_price = price_f * mult_f
     scaled_size = size_f * mult_f
@@ -91,7 +91,7 @@ def _fill_notionals(
         if not math.isfinite(decimal_notional):
             return None
         return (float_notional, decimal_notional)
-    return (float_notional,)
+    return (float_notional, float_notional)
 
 
 def fill_amounts_are_usable(
@@ -561,7 +561,7 @@ def _base_fee_reduces_quantity(
         return False
     if fee_asset != base_asset or not math.isfinite(fee) or fee >= fill_size:
         return False
-    return math.isfinite(fill_size + fee)
+    return math.isfinite(fill_size + fee) and math.isfinite(fill_size - fee)
 
 
 def booked_signed_quantity(

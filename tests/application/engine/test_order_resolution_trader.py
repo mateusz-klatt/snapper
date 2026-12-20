@@ -42,6 +42,8 @@ from snapper.messaging.schemas.data import OrderEventData
 from tests.application.engine.live_strategy_fixtures import live_order_policy
 from tests.application.engine.live_strategy_fixtures import wire_live_order_backend
 from tests.helpers.candle_repair import BTC
+from tests.helpers.candle_repair import ETH
+from tests.helpers.candle_repair import XRP
 from tests.helpers.candle_repair import seed_instrument
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
@@ -1590,3 +1592,181 @@ async def test_unusable_fill_guard_coexists_with_existing_holds_and_handles_stor
             live, fill("E-fail").model_copy(update={"last_price": math.nan})
         )
     assert coord._recovery_certification_failed is True
+
+
+@pytest.mark.parametrize(
+    ("bad_size", "bad_price", "bad_cum"),
+    [
+        (1e200, 1e200, 1e200),
+        (math.nan, 100.0, math.inf),
+    ],
+)
+async def test_unusable_id_bearing_fill_recovers_and_certifies_after_owner_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
+    bad_size: float,
+    bad_price: float,
+    bad_cum: float,
+) -> None:
+    """Certify a shard after an audited owner reset of an unusable ID-bearing fill.
+
+    Given: a sound checkpoint followed by an ID-bearing malformed live fill in both
+        fill-gap (1e200) and no-gap (NaN/+inf) shapes,
+    When: restart 1 runs before review, the owner executes release_by_owner, restart 2
+        recovers, and later a brand-new unreviewed malformed fill arrives on restart 3,
+    Then: restart 1 parks the order and keeps the shard uncertified, restart 2 certifies
+        the shard and publishes its position without replaying the malformed fill, and
+        restart 3 still blocks certification on the new unreviewed observation.
+    """
+    original = await _seed_booked_alias_checkpoint(monkeypatch, repository)
+    shard = original["shard_key"]
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-bad",
+            "exchange_order_id": "native-bad",
+            "exec_id": "E-bad-1",
+            "trade_id": "T-bad-1",
+            "sequence_id": 2,
+            "fill_size": bad_size,
+            "cum_fill_size": bad_cum,
+            "fill_price": bad_price,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": NOW,
+        },
+    )
+
+    first_restart = _restart_coordinator(monkeypatch, repository)
+    await first_restart._recover_engine_state()
+    assert shard not in first_restart._trusted_recovery_shards
+    assert guard_of(first_restart).has_unbookable_fill((WALLET, "kraken", "BTC-USD"))
+    store = OrderResolutionStore(repository)
+    open_guards = await store.list_open()
+    assert [row.key.client_order_id for row in open_guards] == ["cid-bad"]
+
+    async with repository.session() as session:
+        await release_by_owner(session, open_guards, ("owner", "reconciled"), NOW)
+        await session.commit()
+
+    second_restart = _restart_coordinator(monkeypatch, repository)
+    await second_restart._recover_engine_state()
+    assert not second_restart._recovery_certification_failed
+    assert shard in second_restart._trusted_recovery_shards
+    assert not guard_of(second_restart).has_unbookable_fill((WALLET, "kraken", "BTC-USD"))
+    recovered = next(item for item in second_restart.engines.values() if item._shard_key == shard)
+    assert recovered.position_qty == 1.0
+    assert "E-bad-1" not in recovered.seen_exec_ids
+    identity = second_restart._projection_identities[shard]
+    assert second_restart._certified_projection_components(identity) == [shard]
+    async with repository.session() as session:
+        position = (
+            await session.execute(select(Position.quantity, Position.source_venue_event_id))
+        ).one()
+    assert position == (1.0, original["last_venue_event_id"])
+
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "client_order_id": "cid-bad",
+            "exchange_order_id": "native-bad-2",
+            "exec_id": "E-bad-2",
+            "trade_id": "T-bad-2",
+            "sequence_id": 3,
+            "fill_size": bad_size,
+            "cum_fill_size": bad_cum,
+            "fill_price": bad_price,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": NOW,
+        },
+    )
+    third_restart = _restart_coordinator(monkeypatch, repository)
+    await third_restart._recover_engine_state()
+    assert shard not in third_restart._trusted_recovery_shards
+    assert guard_of(third_restart).has_unbookable_fill((WALLET, "kraken", "BTC-USD"))
+
+
+async def test_startup_recovery_isolates_cross_instrument_guard_conflict_from_healthy_shards(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Quarantine only the conflicted shard while healthy shards recover and certify.
+
+    Given: an existing guard on BTC-USD for cid-conflict, a malformed fill reusing
+        cid-conflict on ETH-USD, and a healthy checkpointed XRP-USD shard,
+    When: a restarted coordinator runs _recover_engine_state,
+    Then: recovery completes without raising, ETH-USD is quarantined, and XRP-USD
+        recovers and certifies its position cleanly.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    await seed_instrument(repository, ETH, "ETH-USD", None)
+    await seed_instrument(repository, XRP, "XRP-USD", None)
+    store = OrderResolutionStore(repository)
+    await store.open_guard(guard_row("cid-conflict"))
+
+    previous = coordinator(monkeypatch, repository)
+    xrp_socket = MagicMock()
+    xrp_socket.tracker = SequenceTracker()
+    xrp_engine = TradingEngineService(
+        "XRP-USD",
+        xrp_socket,
+        cfg=EngineConfigModel(initial_cash=10000.0),
+        exchange="kraken",
+        wallet_public_id=WALLET,
+    )
+    previous.engines["xrp"] = xrp_engine
+    await _record_recovery_fill(
+        repository,
+        xrp_engine._shard_key,
+        {
+            "instrument": "XRP-USD",
+            "client_order_id": "cid-xrp-1",
+            "exchange_order_id": "native-xrp-1",
+            "exec_id": "E-xrp-1",
+            "trade_id": "T-xrp-1",
+            "sequence_id": 1,
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    xrp_fill = fill("E-xrp-1").model_copy(
+        update={
+            "instrument": "XRP-USD",
+            "client_order_id": "cid-xrp-1",
+            "exchange_order_id": "native-xrp-1",
+        }
+    )
+    await previous._handle_execution_fill("orders.events.kraken.XRP-USD.executed", xrp_fill)
+
+    eth_shard = f"kraken.ETH-USD.live.w{WALLET[-12:]}"
+    await _record_recovery_fill(
+        repository,
+        eth_shard,
+        {
+            "instrument": "ETH-USD",
+            "client_order_id": "cid-conflict",
+            "exchange_order_id": "native-eth-bad",
+            "exec_id": "E-eth-bad",
+            "trade_id": "T-eth-bad",
+            "sequence_id": 2,
+            "fill_size": 0.0,
+            "cum_fill_size": 0.0,
+            "fill_price": 100.0,
+            "fee": 0.5,
+            "fee_asset": "USD",
+            "venue_timestamp": NOW,
+        },
+    )
+
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+
+    assert not restarted._recovery_certification_failed
+    assert guard_of(restarted).has_unbookable_fill((WALLET, "kraken", "ETH-USD"))
+    assert eth_shard not in restarted._trusted_recovery_shards
+    assert xrp_engine._shard_key in restarted._trusted_recovery_shards
+    xrp_identity = restarted._projection_identities[xrp_engine._shard_key]
+    assert restarted._certified_projection_components(xrp_identity) == [xrp_engine._shard_key]

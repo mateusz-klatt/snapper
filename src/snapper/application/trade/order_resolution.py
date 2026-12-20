@@ -18,17 +18,23 @@ fifteen, once per order and level, and :meth:`health` feeds the same levels
 into the reconciler heartbeat.
 """
 
+import math
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Final
 
 from loguru import logger
+from sqlalchemy import ColumnElement
 from sqlalchemy import String
+from sqlalchemy import and_
+from sqlalchemy import or_
 from sqlalchemy import select
 
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
@@ -37,17 +43,20 @@ from snapper.application.portfolio.fill_booking import optional_cumulative_fill_
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.strategy_order_cap import parse_positive_decimal
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import HealthStatusEnum
 from snapper.data.models import VenueEvent
 from snapper.data.order_resolution_store import FILL_WITHOUT_EXEC_ID
 from snapper.data.order_resolution_store import UNBOOKABLE_FILL_HOLD_KINDS
 from snapper.data.order_resolution_store import UNUSABLE_FILL_AMOUNTS
+from snapper.data.order_resolution_store import FuturesMultiplierWindow
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
-from snapper.data.order_resolution_store import futures_fill_multiplier
+from snapper.data.order_resolution_store import load_futures_fill_multipliers
+from snapper.data.order_resolution_store import resolve_cached_futures_multiplier
 from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import unbookable_live_fill_hold_kind
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
@@ -57,6 +66,11 @@ WARNING_AFTER: Final = timedelta(minutes=2)
 ERROR_AFTER: Final = timedelta(minutes=15)
 SWEEP_SECONDS: Final = 15.0
 _MAX_HEALTH_IDS: Final = 10
+_RECOVERY_SCAN_BATCH_SIZE: Final = 500
+_SPOT_SAFE_AMOUNT_BOUND: Final = 1e150
+_CUMULATIVE_SIZE_SCAN_BOUND: Final = 1e308
+_MAX_SCALED_MULTIPLIER_BOUND: Final = 1e290
+_SCALED_PRODUCT_CAP: Final = 1e300
 
 GuardScope = tuple[str, str, str]
 """Wallet public id, exchange and instrument of a guard."""
@@ -123,11 +137,71 @@ def _sanitized_recovery_quantity(event: VenueEvent) -> float:
     return 0.0
 
 
+@dataclass(slots=True)
+class _RecoveredUnbookableScope:
+    """Aggregated startup recovery parking payload for one unbookable order scope."""
+
+    row: OrderResolutionGuardInsertRow
+    hold_kind: str
+    observation_ids: set[str]
+    shard_keys: set[str]
+
+
 def _merge_unbookable_hold_kind(existing: str | None, incoming: str) -> str:
     """Prefer ``FILL_WITHOUT_EXEC_ID`` when an order has both unbookable fill kinds."""
     if existing == FILL_WITHOUT_EXEC_ID or incoming == FILL_WITHOUT_EXEC_ID:
         return FILL_WITHOUT_EXEC_ID
     return incoming
+
+
+def _futures_scan_bounds(
+    multipliers: dict[str, list[FuturesMultiplierWindow]],
+) -> tuple[float, bool]:
+    """Derive a safe SQL magnitude bound from cached Kraken Futures contract multipliers."""
+    max_multiplier: Decimal | None = None
+    for windows in multipliers.values():
+        for window in windows:
+            if window.multiplier is not None and (
+                max_multiplier is None or window.multiplier > max_multiplier
+            ):
+                max_multiplier = window.multiplier
+    if max_multiplier is None or max_multiplier <= 1:
+        return _SPOT_SAFE_AMOUNT_BOUND, False
+    max_float = float(max_multiplier)
+    if not math.isfinite(max_float) or max_float > _MAX_SCALED_MULTIPLIER_BOUND:
+        return _SPOT_SAFE_AMOUNT_BOUND, True
+    safe_bound = min(
+        _SPOT_SAFE_AMOUNT_BOUND,
+        math.sqrt(_SCALED_PRODUCT_CAP / max_float),
+        _SCALED_PRODUCT_CAP / max_float,
+    )
+    return safe_bound, False
+
+
+def _unbookable_fill_candidate_filter(
+    safe_bound: float, *, include_all_futures: bool
+) -> ColumnElement[bool]:
+    """Build a SQL pre-filter matching every potentially unbookable live fill."""
+    unidentified = and_(
+        or_(VenueEvent.exec_id.is_(None), VenueEvent.exec_id == ""),
+        or_(VenueEvent.trade_id.is_(None), VenueEvent.trade_id == ""),
+    )
+    predicates: list[ColumnElement[bool]] = [
+        unidentified,
+        VenueEvent.fill_size.is_(None),
+        VenueEvent.fill_size <= 0.0,
+        VenueEvent.fill_size >= safe_bound,
+        VenueEvent.fill_price.is_(None),
+        VenueEvent.fill_price <= 0.0,
+        VenueEvent.fill_price >= safe_bound,
+        VenueEvent.fee <= -safe_bound,
+        VenueEvent.fee >= safe_bound,
+        VenueEvent.cum_fill_size < 0.0,
+        VenueEvent.cum_fill_size >= _CUMULATIVE_SIZE_SCAN_BOUND,
+    ]
+    if include_all_futures:
+        predicates.append(VenueEvent.exchange == ExchangeEnum.KRAKEN_FUTURES)
+    return or_(*predicates)
 
 
 class OrderResolutionGuard:
@@ -148,6 +222,8 @@ class OrderResolutionGuard:
         self._clock = clock
         self._orders: dict[GuardKey, _Tracked] = {}
         self._unbookable_scopes: set[GuardScope] = set()
+        self._conflict_unbookable_scopes: set[GuardScope] = set()
+        self._reviewed_unbookable_fills: dict[tuple[GuardKey, str], set[str]] = {}
         self._refresh_started = 0
         self._refresh_applied = 0
 
@@ -155,6 +231,8 @@ class OrderResolutionGuard:
         """Forget the mirror, for a discarded recovery pass. Durable rows stay."""
         self._orders.clear()
         self._unbookable_scopes.clear()
+        self._conflict_unbookable_scopes.clear()
+        self._reviewed_unbookable_fills.clear()
         self._refresh_applied = self._refresh_started
 
     def _lookup(self, client_order_id: str | GuardKey) -> _Tracked | None:
@@ -345,75 +423,160 @@ class OrderResolutionGuard:
         )
         await self.refresh()
 
+    def _collect_unbookable_batch(
+        self,
+        batch: Sequence[VenueEvent],
+        owns: Callable[[str], bool],
+        multipliers: dict[str, list[FuturesMultiplierWindow]],
+        recovered: dict[tuple[GuardKey, str], _RecoveredUnbookableScope],
+    ) -> None:
+        """Classify one bounded startup scan batch into pending review scopes."""
+        for event in batch:
+            if not owns(event.shard_key):
+                continue
+            multiplier = resolve_cached_futures_multiplier(multipliers, event)
+            hold_kind = unbookable_live_fill_hold_kind(event, multiplier=multiplier)
+            if hold_kind is None:
+                continue
+            key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id or "")
+            scope = (key, event.instrument)
+            if event.public_id in self._reviewed_unbookable_fills.get(scope, set()):
+                continue
+            row: OrderResolutionGuardInsertRow = {
+                "wallet_public_id": key.wallet_public_id,
+                "exchange": key.exchange,
+                "client_order_id": key.client_order_id,
+                "instrument": event.instrument,
+                "side": event.side or "",
+                "quantity": _sanitized_recovery_quantity(event),
+                "opened_at": event.received_at,
+            }
+            existing = recovered.get(scope)
+            if existing is None:
+                recovered[scope] = _RecoveredUnbookableScope(
+                    row=row,
+                    hold_kind=hold_kind,
+                    observation_ids={event.public_id},
+                    shard_keys={event.shard_key},
+                )
+            else:
+                existing.row = row
+                existing.hold_kind = _merge_unbookable_hold_kind(existing.hold_kind, hold_kind)
+                existing.observation_ids.add(event.public_id)
+                existing.shard_keys.add(event.shard_key)
+
+    async def _scan_unbookable_fills(
+        self,
+        repository: GuardRepository,
+        owns: Callable[[str], bool],
+    ) -> dict[tuple[GuardKey, str], _RecoveredUnbookableScope]:
+        """Page candidate unbookable live fills with batched futures multiplier lookup."""
+        recovered: dict[tuple[GuardKey, str], _RecoveredUnbookableScope] = {}
+        async with repository.session() as session:
+            multipliers = await load_futures_fill_multipliers(session)
+            self._reviewed_unbookable_fills = await reviewed_unidentified_fills(session)
+            safe_bound, include_all_futures = _futures_scan_bounds(multipliers)
+            base_query = (
+                select(VenueEvent)
+                .where(
+                    VenueEvent.mode == "live",
+                    VenueEvent.event_type == "fill_observed",
+                    VenueEvent.wallet_public_id.cast(String) != "",
+                    VenueEvent.client_order_id != "",
+                    VenueEvent.side.in_(("buy", "sell")),
+                    _unbookable_fill_candidate_filter(
+                        safe_bound, include_all_futures=include_all_futures
+                    ),
+                )
+                .order_by(VenueEvent.id)
+                .limit(_RECOVERY_SCAN_BATCH_SIZE)
+            )
+            last_id = 0
+            while True:
+                batch = (await session.scalars(base_query.where(VenueEvent.id > last_id))).all()
+                if not batch:
+                    break
+                last_id = batch[-1].id
+                self._collect_unbookable_batch(batch, owns, multipliers, recovered)
+                if len(batch) < _RECOVERY_SCAN_BATCH_SIZE:
+                    break
+        return recovered
+
     async def restore_unbookable_fills(
         self, repository: GuardRepository, owns: Callable[[str], bool]
-    ) -> None:
+    ) -> list[tuple[str, str]]:
         """Park live fills persisted before a crash or a lost publication.
 
         Covers both unidentified fills (missing ``exec_id`` and ``trade_id``)
         and identified fills carrying unusable amounts or invalid cumulative
         quantities. A terminal order may be absent from active orders or
         already released by proof. Only an audited reset covering the
-        observation ends review.
+        observation ends review. Cross-instrument or cross-side guard scope
+        conflicts are contained to their affected shards rather than aborting
+        unrelated recovery.
 
         Args:
             repository: Source of execution observations and owner resets.
             owns: Whether this coordinator recovers the observation's shard.
+
+        Returns:
+            ``(shard_key, wallet_public_id)`` pairs whose review scope
+            conflicted with an existing order-resolution guard.
         """
-        query = (
-            select(VenueEvent)
-            .where(
-                VenueEvent.mode == "live",
-                VenueEvent.event_type == "fill_observed",
-                VenueEvent.wallet_public_id.cast(String) != "",
-                VenueEvent.client_order_id != "",
-                VenueEvent.side.in_(("buy", "sell")),
-            )
-            .order_by(VenueEvent.id)
-        )
-        rows: dict[tuple[GuardKey, str], OrderResolutionGuardInsertRow] = {}
-        pending: dict[tuple[GuardKey, str], set[str]] = {}
-        kinds: dict[tuple[GuardKey, str], str] = {}
-        async with repository.session() as session:
-            events = (await session.scalars(query)).all()
-            reviewed = await reviewed_unidentified_fills(session)
-            for event in events:
-                if not owns(event.shard_key):
-                    continue
-                multiplier = await futures_fill_multiplier(session, event)
-                hold_kind = unbookable_live_fill_hold_kind(event, multiplier=multiplier)
-                if hold_kind is None:
-                    continue
-                key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id or "")
-                scope = (key, event.instrument)
-                if event.public_id in reviewed.get(scope, set()):
-                    continue
-                pending.setdefault(scope, set()).add(event.public_id)
-                kinds[scope] = _merge_unbookable_hold_kind(kinds.get(scope), hold_kind)
-                rows[scope] = {
-                    "wallet_public_id": key.wallet_public_id,
-                    "exchange": key.exchange,
-                    "client_order_id": key.client_order_id,
-                    "instrument": event.instrument,
-                    "side": event.side or "",
-                    "quantity": _sanitized_recovery_quantity(event),
-                    "opened_at": event.received_at,
-                }
-        for scope, row in rows.items():
-            hold_kind = kinds[scope]
+        recovered = await self._scan_unbookable_fills(repository, owns)
+        conflicts: list[tuple[str, str]] = []
+        conflict_scopes: set[GuardScope] = set()
+        for (key, instrument), entry in recovered.items():
             reason = (
                 "unidentified fill during recovery"
-                if hold_kind == FILL_WITHOUT_EXEC_ID
+                if entry.hold_kind == FILL_WITHOUT_EXEC_ID
                 else "unusable fill amounts during recovery"
             )
-            await self._store.park_for_review(
-                row,
-                reason,
-                self._clock(),
-                (hold_kind, "engine"),
-                observation_ids=pending[scope],
-            )
+            try:
+                await self._store.park_for_review(
+                    entry.row,
+                    reason,
+                    self._clock(),
+                    (entry.hold_kind, "engine"),
+                    observation_ids=entry.observation_ids,
+                )
+            except ValueError as exc:
+                conflict_scopes.add((key.wallet_public_id, key.exchange, instrument))
+                for shard_key in sorted(entry.shard_keys):
+                    conflicts.append((shard_key, key.wallet_public_id))
+                logger.error(
+                    "Order resolution guard scope conflict for {} on {} ({}): {}",
+                    key.client_order_id,
+                    instrument,
+                    key.exchange,
+                    exc,
+                )
+        self._conflict_unbookable_scopes = conflict_scopes
         await self.refresh()
+        return conflicts
+
+    def is_owner_reviewed(self, event: VenueEventRow) -> bool:
+        """Return whether an audited owner reset explicitly covered this fill observation.
+
+        Args:
+            event: Durable venue observation or execution replay row.
+
+        Returns:
+            True when ``event`` is a live ``fill_observed`` row whose exact
+            ``public_id`` was snapshotted in an audited ``OWNER_RESET`` release
+            for its wallet, exchange, client order id and instrument.
+        """
+        if event.get("event_type") != "fill_observed" or event.get("mode") != "live":
+            return False
+        public_id = event.get("public_id")
+        wallet_public_id = event.get("wallet_public_id")
+        exchange = event.get("exchange")
+        client_order_id = event.get("client_order_id")
+        instrument = event.get("instrument")
+        if not (public_id and wallet_public_id and exchange and client_order_id and instrument):
+            return False
+        key = GuardKey(wallet_public_id, exchange, client_order_id)
+        return public_id in self._reviewed_unbookable_fills.get((key, instrument), set())
 
     @staticmethod
     def blocks_replay(event: VenueEventRow) -> bool:
@@ -451,9 +614,10 @@ class OrderResolutionGuard:
             scope: Wallet, exchange and instrument of the projection.
 
         Returns:
-            True while an unreleased guard holds an unbookable live fill.
+            True while an unreleased guard or conflicted recovery observation
+            holds an unbookable live fill.
         """
-        return scope in self._unbookable_scopes
+        return scope in self._unbookable_scopes or scope in self._conflict_unbookable_scopes
 
     async def hold(self, client_order_id: str | GuardKey, kind: str, reason: str) -> bool:
         """Keep an order's guard until an owner reset, whatever the venue reports.

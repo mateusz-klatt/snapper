@@ -4,11 +4,15 @@ This module provides portfolio and position tracking for the trading system.
 It maintains cash balances, position states, and calculates realized PnL.
 """
 
+import math
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Final
 
+from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
+from snapper.application.portfolio.average_cost import weighted_average_price
 from snapper.application.portfolio.fill_booking import FillBooking
+from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.core.types import TradeSideEnum
 
@@ -218,6 +222,77 @@ class PortfolioTracker:
             self.cash += size * unit_price - charged_fee
         self._clamp_cash()
 
+    def can_apply_fill(
+        self,
+        fill: FillBookingInput,
+        booking: FillBooking,
+        *,
+        multiplier: float | None = None,
+        reset_position: bool = False,
+    ) -> bool:
+        """Return True when applying a fill keeps every portfolio scalar finite.
+
+        Args:
+            fill: Normalized fill inputs (instrument, side, size, price, fee).
+            booking: Resolved fill booking carrying signed delta and fees.
+            multiplier: Optional contract multiplier override for this fill.
+            reset_position: Whether superseded spot dust resets the position to flat first.
+
+        Returns:
+            True when proposed quantity, average price, realized P&L, cash,
+            turnover, and unpriced fee accumulators remain finite.
+        """
+        mult = multiplier if multiplier is not None else self._contract_multiplier(fill.instrument)
+        unit_price = fill.fill_price * mult
+        new_turnover = self.turnover + fill.fill_size * unit_price
+        new_cash = (
+            self.cash - (fill.fill_size * unit_price + booking.cash_fee)
+            if fill.side == TradeSideEnum.BUY
+            else self.cash + (fill.fill_size * unit_price - booking.cash_fee)
+        )
+        probe = self._clone_position_for_preview(fill.instrument, reset_position=reset_position)
+        signed_delta = booking.signed_quantity
+        is_increasing = (probe.quantity >= 0 and signed_delta > 0) or (
+            probe.quantity <= 0 and signed_delta < 0
+        )
+        if is_increasing:
+            self._increase_position(probe, abs(signed_delta), fill.fill_price)
+        else:
+            self._decrease_position(probe, abs(signed_delta), fill.fill_price, mult)
+        probe.realized_pnl -= booking.realized_fee
+        probe.quantity += signed_delta
+        if booking.fee_unpriced:
+            asset_key = booking.unpriced_fee_asset or "UNKNOWN"
+            if not math.isfinite(
+                probe.unpriced_fees.get(asset_key, 0.0) + booking.unpriced_fee_amount
+            ):
+                return False
+        return all(
+            math.isfinite(value)
+            for value in (
+                signed_delta,
+                probe.quantity,
+                probe.average_price,
+                probe.realized_pnl,
+                new_cash,
+                new_turnover,
+            )
+        )
+
+    def _clone_position_for_preview(
+        self, instrument: str, *, reset_position: bool
+    ) -> PositionStateModel:
+        """Return a non-mutating copy of one instrument's position state."""
+        existing = self.positions.get(instrument)
+        if existing is None:
+            return PositionStateModel()
+        return PositionStateModel(
+            quantity=0.0 if reset_position else existing.quantity,
+            average_price=0.0 if reset_position else existing.average_price,
+            realized_pnl=existing.realized_pnl,
+            unpriced_fees=dict(existing.unpriced_fees),
+        )
+
     @staticmethod
     def _increase_position(pos: PositionStateModel, fill_size: float, fill_price: float) -> None:
         """Recalculate VWAP entry price for a position-increasing fill.
@@ -230,7 +305,9 @@ class PortfolioTracker:
         old_qty = abs(pos.quantity)
         new_qty = old_qty + fill_size
         if pos.average_price > 0 and old_qty > 0 and new_qty > 0:
-            pos.average_price = (old_qty * pos.average_price + fill_size * fill_price) / new_qty
+            pos.average_price = weighted_average_price(
+                old_qty, pos.average_price, fill_size, fill_price
+            )
         else:
             pos.average_price = fill_price
 
@@ -251,11 +328,12 @@ class PortfolioTracker:
         """
         close_qty = min(fill_size, abs(pos.quantity))
         overshoot = fill_size - close_qty
-        if pos.average_price > 0 and close_qty > 0:
-            pnl_per_unit = fill_price - pos.average_price
-            if pos.quantity < 0:
-                pnl_per_unit = pos.average_price - fill_price
-            if pnl_per_unit != 0.0:
-                pos.realized_pnl += close_qty * (pnl_per_unit * multiplier)
+        pos.realized_pnl += scaled_realized_close_pnl(
+            pos.quantity,
+            pos.average_price if pos.average_price > 0 else None,
+            close_qty,
+            fill_price,
+            multiplier,
+        )
         if overshoot > EPSILON_PICO:
             pos.average_price = fill_price

@@ -884,9 +884,15 @@ class TraderCoordinator(RegisterableProcess):
         """
         now = datetime.now(UTC)
         if self.order_resolution is not None and isinstance(self.repository, SQLAlchemyRepository):
-            await self.order_resolution.restore_unbookable_fills(
+            conflicts = await self.order_resolution.restore_unbookable_fills(
                 self.repository, self._venue_gap_shard_is_local
             )
+            for shard_key, wallet_public_id in conflicts:
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_public_id or None,
+                    anchor=now,
+                )
         recovered_shards = await self._recover_from_checkpoints(now)
         await self._recover_from_executions(now, recovered_shards)
         await self._recover_venue_event_gaps(now)
@@ -1553,7 +1559,7 @@ class TraderCoordinator(RegisterableProcess):
         delta_fills = [
             event for event in delta_events if event.get("event_type") == "fill_observed"
         ]
-        if not self._fill_events_sound(delta_fills):
+        if not self._fill_events_sound(self._unreviewed_fill_events(delta_fills)):
             logger.warning(
                 f"ZMQTrader: checkpoint {context.shard_key} delta replay carries malformed or "
                 f"identity-conflicting fill payloads — leaving the identity UNCERTIFIED "
@@ -1572,6 +1578,8 @@ class TraderCoordinator(RegisterableProcess):
         try:
             for event in events:
                 if event["event_type"] != "fill_observed":
+                    continue
+                if self.order_resolution.is_owner_reviewed(event):
                     continue
                 aliases = {
                     alias for alias in (event.get("exec_id"), event.get("trade_id")) if alias
@@ -1953,7 +1961,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
-        if not self._fill_events_sound(gap_fills):
+        if not self._fill_events_sound(self._unreviewed_fill_events(gap_fills)):
             logger.warning(
                 f"ZMQTrader: {context.shard_key} full-history gap replay carries malformed "
                 f"or identity-conflicting fill payloads — leaving the identity "
@@ -2133,7 +2141,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
-        if not self._fill_events_sound(fill_events):
+        if not self._fill_events_sound(self._unreviewed_fill_events(fill_events)):
             logger.warning(
                 f"ZMQTrader: checkpoint {shard_key} durable fill payloads are "
                 f"malformed or disagree under a shared venue identity — leaving the "
@@ -2643,7 +2651,7 @@ class TraderCoordinator(RegisterableProcess):
             self._trusted_recovery_shards.discard(shard_key)
             return None
         rebuild_fills = [event for event in events if event.get("event_type") == "fill_observed"]
-        if not self._fill_events_sound(rebuild_fills):
+        if not self._fill_events_sound(self._unreviewed_fill_events(rebuild_fills)):
             logger.warning(
                 f"ZMQTrader: {shard_key} venue-only rebuild carries malformed or "
                 f"identity-conflicting fill payloads — leaving the identity "
@@ -3515,7 +3523,7 @@ class TraderCoordinator(RegisterableProcess):
             self._build_replay_venue_event(engine, fill_row, synthetic_id=start_id + offset)
             for offset, fill_row in enumerate(fills)
         ]
-        if self._fill_events_sound(replay_events):
+        if self._fill_events_sound(self._unreviewed_fill_events(replay_events)):
             replay_events = self._bookable_recovery_events(replay_events)
             await self._resolve_contract_fill_units(replay_events)
             await self._resolve_spot_fill_financing(replay_events)
@@ -5141,12 +5149,23 @@ class TraderCoordinator(RegisterableProcess):
             return None
         return OrderResolutionGuard(OrderResolutionStore(self.repository))
 
+    def _unreviewed_fill_events(self, events: list[VenueEventRow]) -> list[VenueEventRow]:
+        """Omit live fill observations explicitly covered by an audited owner reset."""
+        guard = getattr(self, "order_resolution", None)
+        if guard is None:
+            return events
+        return [event for event in events if not guard.is_owner_reviewed(event)]
+
     def _bookable_recovery_events(self, events: list[VenueEventRow]) -> list[VenueEventRow]:
         """Validate full evidence first, then omit held fills from the position fold."""
         guard = getattr(self, "order_resolution", None)
         if guard is None:
             return events
-        return [event for event in events if not guard.blocks_replay(event)]
+        return [
+            event
+            for event in events
+            if not guard.blocks_replay(event) and not guard.is_owner_reviewed(event)
+        ]
 
     async def _rebuild_order_resolution(self) -> None:
         """Rebuild the guards from durable state after recovery; a restart clears none.
@@ -5213,7 +5232,7 @@ class TraderCoordinator(RegisterableProcess):
 
     def _confirmed_booking_fills(self, events: list[VenueEventRow]) -> list[VenueEventRow] | None:
         """Only collapse redeliveries that agree on their complete durable fill witness."""
-        if not self._fill_events_sound(events):
+        if not self._fill_events_sound(self._unreviewed_fill_events(events)):
             return None
         fills = self._bookable_recovery_events(events)
         unique = self.trade_service.dedup_fill_events(fills)
@@ -5590,7 +5609,10 @@ class TraderCoordinator(RegisterableProcess):
             await self._handle_execution_status(engine, fill)
             return
         if not fill_amounts_are_usable(
-            fill.last_size, fill.last_price, fill.fee
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+            multiplier=engine._preliminary_fill_multiplier(),
         ) or not cumulative_fill_size_is_usable(fill.size):
             await self._hold_unusable_fill(engine, fill)
             return

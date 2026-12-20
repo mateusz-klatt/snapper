@@ -20,7 +20,9 @@ The flat threshold is ``1e-12`` to match the zero-snap the legacy call sites
 used, so quantities below it are indistinguishable from flat.
 """
 
+import math
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Final
 from typing import Literal
 
@@ -108,6 +110,74 @@ def classify_transition(old_qty: float, new_qty: float) -> CycleTransition | Non
     return None
 
 
+def weighted_average_price(
+    old_qty: float,
+    old_price: float,
+    added_qty: float,
+    fill_price: float,
+) -> float:
+    """Compute an overflow-safe volume-weighted average entry price.
+
+    Uses ``old_price + (fill_price - old_price) * (added_qty / (old_qty + added_qty))``
+    so the numerator never forms ``old_qty * old_price`` or ``added_qty * fill_price``
+    and stays finite when contract multipliers are smaller than one.
+
+    Args:
+        old_qty: Existing unsigned inventory quantity.
+        old_price: Existing average entry price.
+        added_qty: Additional unsigned quantity in the same direction.
+        fill_price: Execution price of the added fill.
+
+    Returns:
+        Volume-weighted average entry price.
+    """
+    new_qty = old_qty + added_qty
+    if new_qty <= 0.0:
+        return fill_price
+    if not math.isfinite(new_qty):
+        return new_qty
+    return old_price + (fill_price - old_price) * (added_qty / new_qty)
+
+
+def scaled_realized_close_pnl(
+    position_qty: float,
+    entry_price: float | None,
+    close_qty: float,
+    fill_price: float,
+    multiplier: Decimal | float | None = None,
+) -> float:
+    """Compute realized price P&L for a closing fill without pre-multiplier overflow.
+
+    Guards exact-zero unit P&L (preventing ``inf * 0.0`` NaN) and applies any
+    contract multiplier without first forming an overflowing unscaled product.
+
+    Args:
+        position_qty: Signed pre-fill position quantity.
+        entry_price: Pre-fill average entry price, or None when flat.
+        close_qty: Unsigned quantity closed by the fill.
+        fill_price: Execution price of the closing fill.
+        multiplier: Optional linear contract multiplier (Decimal or float).
+
+    Returns:
+        Realized price P&L in quote currency.
+    """
+    if entry_price is None or close_qty <= 0.0:
+        return 0.0
+    pnl_per_unit = entry_price - fill_price if position_qty < 0.0 else fill_price - entry_price
+    if math.isclose(pnl_per_unit, 0.0, abs_tol=0.0):
+        return 0.0
+    if multiplier is None:
+        return close_qty * pnl_per_unit
+    if isinstance(multiplier, Decimal):
+        unit_diff = (
+            Decimal(str(entry_price)) - Decimal(str(fill_price))
+            if position_qty < 0.0
+            else Decimal(str(fill_price)) - Decimal(str(entry_price))
+        )
+        return float(Decimal(str(close_qty)) * unit_diff * multiplier)
+    return close_qty * (pnl_per_unit * multiplier)
+
+
 def _increasing_fill(
     position_qty: float,
     entry_price: float | None,
@@ -118,7 +188,7 @@ def _increasing_fill(
     old_qty = abs(position_qty)
     new_abs = old_qty + fill_size
     if entry_price is not None and old_qty > 0.0 and new_abs > 0.0:
-        new_entry = (old_qty * entry_price + fill_size * fill_price) / new_abs
+        new_entry = weighted_average_price(old_qty, entry_price, fill_size, fill_price)
         opened_new_side = False
     else:
         new_entry = fill_price
@@ -135,13 +205,8 @@ def _decreasing_fill(
     """Resolve accounting for a reducing, closing, or flipping fill."""
     close_qty = min(fill_size, abs(position_qty))
     overshoot = fill_size - close_qty
-    realized_delta = 0.0
+    realized_delta = scaled_realized_close_pnl(position_qty, entry_price, close_qty, fill_price)
     new_entry: float | None
-    if entry_price is not None and close_qty > 0.0:
-        pnl_per_unit = fill_price - entry_price
-        if position_qty < 0.0:
-            pnl_per_unit = entry_price - fill_price
-        realized_delta = close_qty * pnl_per_unit
     if overshoot > FLAT_EPSILON:
         new_entry = fill_price
         opened_new_side = True

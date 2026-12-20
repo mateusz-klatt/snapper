@@ -7,11 +7,16 @@ edges, so the kernel that backs both the live TradeService projection and the
 P&L timeline reconstruction is fully pinned.
 """
 
+import math
+from decimal import Decimal
+
 import pytest
 
 from snapper.application.portfolio.average_cost import PoolFillOutcome
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
+from snapper.application.portfolio.average_cost import weighted_average_price
 
 
 class TestClassifyTransition:
@@ -207,3 +212,29 @@ class TestApplyFillDecreasing:
         assert outcome.closed_qty == 0.0
         assert outcome.transition is None
         assert outcome.opened_new_side is False
+
+
+class TestOverflowSafePrimitives:
+    """Cover overflow-safe weighted average price and scaled realized close P&L."""
+
+    def test_weighted_average_price_avoids_intermediate_overflow(self) -> None:
+        """Adding large-notional legs keeps the weighted average finite."""
+        assert weighted_average_price(1e150, 1e158, 1e150, 1e158) == pytest.approx(1e158)
+        assert weighted_average_price(0.0, 100.0, 2.0, 110.0) == 110.0
+        assert weighted_average_price(0.0, 100.0, 0.0, 110.0) == 110.0
+        assert not math.isfinite(weighted_average_price(1e308, 100.0, 1e308, 110.0))
+
+    def test_scaled_realized_close_pnl_avoids_unscaled_overflow(self) -> None:
+        """Scaling by a sub-unit multiplier keeps large close P&L finite."""
+        long_pnl = scaled_realized_close_pnl(1e150, 1e159, 1e150, 1e158, multiplier=Decimal("0.1"))
+        assert math.isfinite(long_pnl)
+        assert long_pnl == pytest.approx(-9e307)
+
+        short_pnl = scaled_realized_close_pnl(-1e150, 1e158, 1e150, 1e159, multiplier=0.1)
+        assert math.isfinite(short_pnl)
+        assert short_pnl == pytest.approx(-9e307)
+
+        assert scaled_realized_close_pnl(1e308, 0.1, 1e308, 0.1, multiplier=2.0) == 0.0
+        assert scaled_realized_close_pnl(1.0, 100.0, 0.0, 110.0, multiplier=2.0) == 0.0
+        assert scaled_realized_close_pnl(2.0, 100.0, 1.0, 115.0) == pytest.approx(15.0)
+        assert not math.isfinite(scaled_realized_close_pnl(1e150, 1e159, 1e150, 1e158))
