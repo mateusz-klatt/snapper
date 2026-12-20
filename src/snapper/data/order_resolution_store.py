@@ -1480,6 +1480,23 @@ async def _protected_replay_aliases(
     return booked
 
 
+def _expand_protected_aliases(
+    rows: Sequence[VenueEvent],
+    seed: set[str],
+) -> frozenset[str]:
+    """Transitively protect every alias connected through reviewed rows to a booked/sound alias."""
+    protected = set(seed)
+    changed = True
+    while changed:
+        changed = False
+        for row in rows:
+            aliases = {alias for alias in (row.exec_id, row.trade_id) if alias}
+            if aliases and not aliases.isdisjoint(protected) and not aliases.issubset(protected):
+                protected.update(aliases)
+                changed = True
+    return frozenset(protected)
+
+
 async def reviewed_fill_witnesses(
     session: AsyncSession,
     reviewed: dict[tuple[GuardKey, str], set[str]],
@@ -1488,7 +1505,8 @@ async def reviewed_fill_witnesses(
     """Load audited venue witnesses for matching synthetic execution-replay rows.
 
     Excludes aliases already backed by an :class:`OrderBookedFill` row or an
-    unreviewed sound venue observation so a raw-invalid redelivery can never
+    unreviewed sound venue observation, and propagates protection transitively
+    across reviewed rows sharing any alias so a colliding redelivery can never
     suppress a booked or sound execution during no-checkpoint replay.
 
     Args:
@@ -1508,35 +1526,37 @@ async def reviewed_fill_witnesses(
     all_ids = sorted(scope_by_id)
     if not all_ids:
         return {}
-    protected = {
+    protected_seeds = {
         scope: await _protected_replay_aliases(session, scope[0], scope[1], public_ids, multipliers)
         for scope, public_ids in reviewed.items()
     }
-    collected: dict[tuple[GuardKey, str], list[ReviewedFillWitness]] = {}
+    rows_by_scope: dict[tuple[GuardKey, str], list[VenueEvent]] = {}
     batch_size = 500
     for offset in range(0, len(all_ids), batch_size):
         chunk = all_ids[offset : offset + batch_size]
         rows = await session.scalars(select(VenueEvent).where(VenueEvent.public_id.in_(chunk)))
         for row in rows:
-            raw_aliases = frozenset(alias for alias in (row.exec_id, row.trade_id) if alias)
-            if not raw_aliases:
-                continue
             for scope in scope_by_id[row.public_id]:
-                protected_scope = protected[scope]
-                if not raw_aliases.isdisjoint(protected_scope):
-                    continue
-                collected.setdefault(scope, []).append(
-                    ReviewedFillWitness(
-                        aliases=raw_aliases,
-                        side=row.side,
-                        fill_size=row.fill_size,
-                        fill_price=row.fill_price,
-                        fee=row.fee,
-                        fee_asset=row.fee_asset,
-                        exchange_order_id=row.exchange_order_id,
-                        protected_aliases=frozenset(protected_scope),
-                    )
+                rows_by_scope.setdefault(scope, []).append(row)
+    collected: dict[tuple[GuardKey, str], list[ReviewedFillWitness]] = {}
+    for scope, scope_rows in rows_by_scope.items():
+        protected_scope = _expand_protected_aliases(scope_rows, protected_seeds[scope])
+        for row in scope_rows:
+            raw_aliases = frozenset(alias for alias in (row.exec_id, row.trade_id) if alias)
+            if not raw_aliases or not raw_aliases.isdisjoint(protected_scope):
+                continue
+            collected.setdefault(scope, []).append(
+                ReviewedFillWitness(
+                    aliases=raw_aliases,
+                    side=row.side,
+                    fill_size=row.fill_size,
+                    fill_price=row.fill_price,
+                    fee=row.fee,
+                    fee_asset=row.fee_asset,
+                    exchange_order_id=row.exchange_order_id,
+                    protected_aliases=protected_scope,
                 )
+            )
     return {scope: tuple(items) for scope, items in collected.items()}
 
 

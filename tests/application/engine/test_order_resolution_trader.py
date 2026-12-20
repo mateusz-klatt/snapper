@@ -3892,3 +3892,207 @@ async def test_gap_recovery_keeps_lineage_anchor_when_reviewed_row_precedes_post
     assert not coord._recovery_certification_failed
     assert (ETH, "live", WALLET) in coord._failed_recovery_identities
     assert shard not in coord._trusted_recovery_shards
+
+
+async def test_gap_recovery_resolves_inverse_pre_catalog_anchor(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Gap recovery isolates a retired symbol when only a later sibling resolves.
+
+    Given: a retired futures symbol active starting 2026-11-01 00:00 UTC with a reviewed
+        pre-catalog observation at 2026-10-31 23:50 UTC and a bookable fill at 2026-11-01 00:01,
+    When: _recover_venue_event_gap hits missing linear contract terms,
+    Then: failure attribution checks candidate anchors, finds the single canonical ETH
+        identity, and leaves global certification clear.
+    """
+    pre_catalog = datetime(2026, 10, 31, 23, 50, tzinfo=UTC)
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    in_window = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+    t1 = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
+    fut_symbol_pid = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=fut_symbol_pid,
+                native_symbol="PF_INV-USD",
+                base="ETH",
+                quote="USD",
+                created_at=t0,
+                timestamp=t0,
+                known_to=t1,
+                session_id=SESSION,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=ETH,
+                symbol_public_id=fut_symbol_pid,
+                exchange=ExchangeEnum.KRAKEN_FUTURES,
+                timestamp=t0,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=2,
+            )
+        )
+        await session.commit()
+    shard = f"kraken_futures.PF_INV-USD.live.w{WALLET[-12:]}"
+    for seq, eid, ts in ((1, "E-inv-pre", pre_catalog), (2, "E-inv-ok", in_window)):
+        await _record_recovery_fill(
+            repository,
+            shard,
+            {
+                "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                "instrument": "PF_INV-USD",
+                "client_order_id": f"cid-{eid}",
+                "exchange_order_id": f"native-{eid}",
+                "exec_id": eid,
+                "trade_id": f"T-{eid}",
+                "sequence_id": seq,
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "fill_price": 100.0,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "venue_timestamp": ts,
+                "received_at": ts,
+                "timestamp": ts,
+            },
+        )
+    coord = _restart_coordinator(monkeypatch, repository)
+    coord._wallet_short_to_id[WALLET[-12:]] = WALLET
+    monkeypatch.setattr(repository, "shard_has_fill_gap", AsyncMock(return_value=True))
+    fake_eng = engine()
+    fake_eng.exchange = ExchangeEnum.KRAKEN_FUTURES
+    fake_eng.instrument = "PF_INV-USD"
+    fake_eng._shard_key = shard
+    monkeypatch.setattr(
+        coord, "_resolve_gap_recovery_engine", AsyncMock(return_value=(fake_eng, False))
+    )
+    monkeypatch.setattr(
+        coord,
+        "_bookable_recovery_events",
+        lambda events: [ev for ev in events if ev.get("exec_id") == "E-inv-ok"],
+    )
+    await coord._recover_venue_event_gap(shard, t1 + timedelta(days=5))
+    assert not coord._recovery_certification_failed
+    assert (ETH, "live", WALLET) in coord._failed_recovery_identities
+    assert shard not in coord._trusted_recovery_shards
+
+
+async def test_resolve_failure_instrument_rejects_contradictory_or_db_error(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Ambiguous candidate anchors and lookup errors fail closed to None.
+
+    Given: two timestamps resolving to different canonical instrument IDs and a lookup error,
+    When: _resolve_failure_instrument_public_id evaluates candidate anchors,
+    Then: both contradictory resolution and DB exceptions return None.
+    """
+    coord = coordinator(monkeypatch, repository)
+    t_a = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    t_b = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        repository,
+        "get_instrument_public_id_by_symbol",
+        AsyncMock(side_effect=[ETH, BTC]),
+    )
+    assert (
+        await coord._resolve_failure_instrument_public_id(
+            "PF_REUSED-USD", ExchangeEnum.KRAKEN_FUTURES, (t_a, t_b)
+        )
+        is None
+    )
+    monkeypatch.setattr(
+        repository,
+        "get_instrument_public_id_by_symbol",
+        AsyncMock(side_effect=RuntimeError("db down")),
+    )
+    assert (
+        await coord._resolve_failure_instrument_public_id(
+            "PF_REUSED-USD", ExchangeEnum.KRAKEN_FUTURES, (t_a,)
+        )
+        is None
+    )
+
+
+async def test_reviewed_fill_witnesses_transitively_protect_chained_aliases(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Transitive alias closure preserves booked legacy exposure across chained redeliveries.
+
+    Given: OrderBookedFill on E-booked plus reviewed observations [E-booked, T-alt],
+        [E-other, T-alt], [E-other, T-alt2], and an unrelated [E-unrel, T-unrel],
+    When: reviewed_fill_witnesses builds synthetic replay witnesses,
+    Then: every chained observation is suppressed while only E-unrel/T-unrel remains,
+        leaving a legacy execution carrying only T-alt unmasked during full replay.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    shard = engine()._shard_key
+    cid = "cid-chain-booked"
+    for seq, eid, tid in (
+        (1, "E-booked", "T-alt"),
+        (2, "E-other", "T-alt"),
+        (3, "E-other", "T-alt2"),
+        (4, "E-unrel", "T-unrel"),
+    ):
+        await _record_recovery_fill(
+            repository,
+            shard,
+            {
+                "client_order_id": cid,
+                "exchange_order_id": "native-chain",
+                "exec_id": eid,
+                "trade_id": tid,
+                "sequence_id": seq,
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "fill_price": 100.0,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "venue_timestamp": NOW,
+            },
+        )
+    async with repository.session() as session:
+        rows = list(
+            await session.scalars(
+                select(VenueEvent)
+                .where(VenueEvent.client_order_id == cid)
+                .order_by(VenueEvent.sequence_id)
+            )
+        )
+        session.add(
+            OrderBookedFill(
+                wallet_public_id=WALLET,
+                exchange="kraken",
+                client_order_id=cid,
+                exec_key="E-booked",
+                quantity=1.0,
+                shard_key=shard,
+                booked_at=NOW,
+            )
+        )
+        await session.commit()
+        key = GuardKey(WALLET, "kraken", cid)
+        witnesses = await reviewed_fill_witnesses(
+            session, {(key, "BTC-USD"): {row.public_id for row in rows}}, {}
+        )
+    assert list(witnesses) == [(key, "BTC-USD")]
+    only = witnesses[(key, "BTC-USD")]
+    assert len(only) == 1
+    assert only[0].aliases == frozenset({"E-unrel", "T-unrel"})
+    assert {"E-booked", "T-alt", "E-other", "T-alt2"} <= only[0].protected_aliases
+    legacy_t_alt = cast(
+        VenueEventRow,
+        {
+            "exec_id": None,
+            "trade_id": "T-alt",
+            "exchange_order_id": "native-chain",
+            "side": "buy",
+            "fill_size": 1.0,
+            "fill_price": 100.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    assert not any(w.matches_synthetic_execution(legacy_t_alt) for w in only)

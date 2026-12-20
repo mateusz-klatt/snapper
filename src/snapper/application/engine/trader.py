@@ -1297,12 +1297,35 @@ class TraderCoordinator(RegisterableProcess):
                 recovered.add(engine_key)
         return recovered
 
+    async def _resolve_failure_instrument_public_id(
+        self,
+        instrument: str,
+        exchange_str: str,
+        anchors: Sequence[datetime],
+    ) -> str | None:
+        """Resolve one unambiguous canonical instrument ID across candidate timestamps."""
+        repository = cast(SQLAlchemyRepository, self.repository)
+        resolved: set[str] = set()
+        for candidate in anchors:
+            try:
+                instrument_public_id = await repository.get_instrument_public_id_by_symbol(
+                    native_symbol=instrument,
+                    exchange=exchange_str,
+                    as_of=candidate,
+                )
+            except Exception:
+                return None
+            if instrument_public_id is not None:
+                resolved.add(instrument_public_id)
+        return next(iter(resolved)) if len(resolved) == 1 else None
+
     async def _record_recovery_shard_failure(
         self,
         shard_key: str,
         *,
         durable_wallet_public_id: str | None = None,
         anchor: datetime | None = None,
+        candidate_anchors: Sequence[datetime] = (),
     ) -> None:
         """Attribute a failed recovery candidate to its aggregate group.
 
@@ -1313,8 +1336,9 @@ class TraderCoordinator(RegisterableProcess):
         rename-proof and wallet-cache-proof — with the shard-key prefix
         kept as a secondary net for same-boot spellings. When canonical
         attribution is itself unavailable (unparsable key, unresolved
-        wallet or instrument), the WHOLE certification fails instead:
-        an unattributable failure must block everything.
+        wallet, missing or contradictory instrument across anchors), the
+        WHOLE certification fails instead: an unattributable failure must
+        block everything.
 
         Args:
             shard_key: The failed recovery candidate.
@@ -1322,8 +1346,11 @@ class TraderCoordinator(RegisterableProcess):
                 (e.g. from its checkpoint row) — preferred over the
                 boot-time wallet-short cache, which renames and
                 collisions can poison.
-            anchor: Temporal anchor for the instrument resolution
+            anchor: Primary temporal anchor for the instrument resolution
                 (e.g. the checkpoint's own timestamp); defaults to now.
+            candidate_anchors: Additional observation timestamps to check so
+                a single unambiguous catalog identity survives pre-catalog
+                or post-retirement sibling rows.
         """
         parsed = self._parse_shard_key(shard_key)
         if parsed is None:
@@ -1340,14 +1367,12 @@ class TraderCoordinator(RegisterableProcess):
         )
         instrument_public_id = None
         if isinstance(self.repository, SQLAlchemyRepository):
-            try:
-                instrument_public_id = await self.repository.get_instrument_public_id_by_symbol(
-                    native_symbol=instrument,
-                    exchange=exchange_str,
-                    as_of=anchor or datetime.now(UTC),
-                )
-            except Exception:
-                instrument_public_id = None
+            anchors = tuple(
+                dict.fromkeys((*((anchor,) if anchor is not None else ()), *candidate_anchors))
+            ) or (datetime.now(UTC),)
+            instrument_public_id = await self._resolve_failure_instrument_public_id(
+                instrument, exchange_str, anchors
+            )
         if not wallet_public_id or instrument_public_id is None:
             logger.warning(
                 f"ZMQTrader: failed recovery candidate {shard_key} cannot be "
@@ -2510,22 +2535,24 @@ class TraderCoordinator(RegisterableProcess):
             if shard_key in self._projection_identities:
                 self._trusted_recovery_shards.add(shard_key)
             else:
-                wallet_id, anchor = scopes.get(shard_key, (None, now))
+                wallet_id, anchor, candidates = scopes.get(shard_key, (None, now, ()))
                 await self._record_recovery_shard_failure(
                     shard_key,
                     durable_wallet_public_id=wallet_id,
                     anchor=anchor,
+                    candidate_anchors=candidates,
                 )
         except Exception as e:
             logger.error(
                 f"ZMQTrader: venue-event gap rebuild failed for {shard_key}: {e}; skipping"
             )
             self._trusted_recovery_shards.discard(shard_key)
-            wallet_id, anchor = scopes.get(shard_key, (None, now))
+            wallet_id, anchor, candidates = scopes.get(shard_key, (None, now, ()))
             await self._record_recovery_shard_failure(
                 shard_key,
                 durable_wallet_public_id=wallet_id,
                 anchor=anchor,
+                candidate_anchors=candidates,
             )
         finally:
             scopes.pop(shard_key, None)
@@ -2590,10 +2617,15 @@ class TraderCoordinator(RegisterableProcess):
         context = await self._load_gap_recovery_context(shard_key, now)
         if context is None:
             return False
-        recovery_anchor = self._event_recovery_anchor(context.events, now)
+        recovery_anchors = self._event_recovery_anchors(context.events, now)
+        recovery_anchor = recovery_anchors[0]
         scopes = getattr(self, "_gap_recovery_scopes", None)
         if scopes is not None:
-            scopes[shard_key] = (context.effective_wallet or None, recovery_anchor)
+            scopes[shard_key] = (
+                context.effective_wallet or None,
+                recovery_anchor,
+                recovery_anchors,
+            )
         try:
             resolved_engine = await self._resolve_gap_recovery_engine(context, recovery_anchor)
             if resolved_engine is None:
@@ -2608,6 +2640,7 @@ class TraderCoordinator(RegisterableProcess):
                     context.events,
                     wallet_public_id=context.effective_wallet or None,
                     anchor=recovery_anchor,
+                    candidate_anchors=recovery_anchors,
                 )
                 is None
             ):
@@ -2623,6 +2656,7 @@ class TraderCoordinator(RegisterableProcess):
                 shard_key,
                 durable_wallet_public_id=context.effective_wallet or None,
                 anchor=recovery_anchor,
+                candidate_anchors=recovery_anchors,
             )
             return False
         return True
@@ -2653,7 +2687,8 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             self._trusted_recovery_shards.discard(shard_key)
             return None
-        recovery_anchor = self._event_recovery_anchor(events, now)
+        recovery_anchors = self._event_recovery_anchors(events, now)
+        recovery_anchor = recovery_anchors[0]
         effective_wallet = await self._validated_gap_recovery_wallet(
             shard_key,
             wallet_short,
@@ -2678,6 +2713,7 @@ class TraderCoordinator(RegisterableProcess):
                 shard_key,
                 durable_wallet_public_id=effective_wallet,
                 anchor=recovery_anchor,
+                candidate_anchors=recovery_anchors,
             )
             return None
         if has_accruals:
@@ -2690,6 +2726,7 @@ class TraderCoordinator(RegisterableProcess):
                 shard_key,
                 durable_wallet_public_id=effective_wallet,
                 anchor=recovery_anchor,
+                candidate_anchors=recovery_anchors,
             )
             return None
         return GapRecoveryContext(
@@ -2741,7 +2778,10 @@ class TraderCoordinator(RegisterableProcess):
                 next(iter(event_wallets)) if len(event_wallets) == 1 else ""
             )
             await self._record_recovery_shard_failure(
-                shard_key, durable_wallet_public_id=fallback_wallet or None, anchor=now
+                shard_key,
+                durable_wallet_public_id=fallback_wallet or None,
+                anchor=now,
+                candidate_anchors=self._event_recovery_anchors(events, now),
             )
             return None
         attributed_fill_wallets = {
@@ -2764,7 +2804,10 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._trusted_recovery_shards.discard(shard_key)
             await self._record_recovery_shard_failure(
-                shard_key, durable_wallet_public_id=effective_wallet or None, anchor=now
+                shard_key,
+                durable_wallet_public_id=effective_wallet or None,
+                anchor=now,
+                candidate_anchors=self._event_recovery_anchors(events, now),
             )
             return None
         return effective_wallet
@@ -2817,6 +2860,7 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 durable_wallet_public_id=context.effective_wallet,
                 anchor=now,
+                candidate_anchors=self._event_recovery_anchors(context.events, now),
             )
             return None
         return engine, created
@@ -5544,16 +5588,25 @@ class TraderCoordinator(RegisterableProcess):
         }
 
     @staticmethod
-    def _event_recovery_anchor(events: Sequence[VenueEventRow], fallback: datetime) -> datetime:
+    def _event_recovery_anchors(
+        events: Sequence[VenueEventRow], fallback: datetime
+    ) -> tuple[datetime, ...]:
+        """Return sorted unique fill observation timestamps for historical symbol lookup."""
+        fill_times = sorted(
+            {
+                event.get("venue_timestamp") or event["received_at"]
+                for event in events
+                if event.get("event_type") == "fill_observed"
+            }
+        )
+        return tuple(fill_times) if fill_times else (fallback,)
+
+    @classmethod
+    def _event_recovery_anchor(
+        cls, events: Sequence[VenueEventRow], fallback: datetime
+    ) -> datetime:
         """Resolve the earliest fill observation timestamp for historical symbol lookup."""
-        fill_times = [
-            event.get("venue_timestamp") or event["received_at"]
-            for event in events
-            if event.get("event_type") == "fill_observed"
-        ]
-        if fill_times:
-            return min(fill_times)
-        return fallback
+        return cls._event_recovery_anchors(events, fallback)[0]
 
     async def _refuse_fill_without_exec_id(
         self,
@@ -6465,6 +6518,7 @@ class TraderCoordinator(RegisterableProcess):
         *,
         wallet_public_id: str | None,
         anchor: datetime | None,
+        candidate_anchors: Sequence[datetime] = (),
     ) -> FillProjection | None:
         """Project fill events or hold the shard when financing or amounts are unusable."""
         try:
@@ -6474,6 +6528,7 @@ class TraderCoordinator(RegisterableProcess):
                 shard_key,
                 durable_wallet_public_id=wallet_public_id,
                 anchor=anchor,
+                candidate_anchors=candidate_anchors,
             )
             logger.warning(
                 f"ZMQTrader: {shard_key} fill projection refused ({exc}) — "
