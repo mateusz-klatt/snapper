@@ -58,6 +58,9 @@ from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Execution
+from snapper.data.models import Instrument
 from snapper.data.models import Order
 from snapper.data.models import Symbol
 from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
@@ -21747,5 +21750,246 @@ async def test_recovery_watermarks_ignore_foreign_scope_fills_sharing_cid(
         assert matched_seeds is not None
         assert [row["exec_id"] for row in matched_seeds.fill_rows] == ["e-same-blank"]
         assert matched_seeds.last_recorded_cum_qty == pytest.approx(0.25)
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_preserves_published_fill_across_symbol_rename_and_rejects_reused_symbol(
+    tmp_path: Path,
+) -> None:
+    """Executor recovery proves pre-rename fills by stable instrument lineage.
+
+    Given: an active partially-filled order whose instrument symbol renamed from
+        ``XBT-USD`` to ``BTC-USD`` after publishing a ``0.4`` fill under
+        ``XBT-USD``, while a competing distinct instrument later reused
+        ``XBT-USD`` and recorded a pre-ACK fill sharing the same CID alongside
+        an unrelated ``ETH-USD`` pre-ACK fill,
+    When: startup recovery loads the active order under ``BTC-USD`` and seeds
+        watermarks (and delta-only cumulative persistence reads durable fills),
+    Then: the pre-rename ``XBT-USD`` fill proves the published ``0.4`` prefix
+        without blocking recovery, while both the competing post-rename
+        ``XBT-USD`` fill and the ``ETH-USD`` fill are rejected.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'recovery_rename.db'}")
+    await repo.create_all()
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=UTC)
+    t_rename = t0 + timedelta(hours=1)
+    wallet = "00000000-0000-7000-8000-0000000000aa"
+    sym_a = "00000000-0000-7000-8000-000000000a01"
+    sym_b = "00000000-0000-7000-8000-000000000a02"
+    inst_a = "00000000-0000-7000-8000-000000000b01"
+    inst_b = "00000000-0000-7000-8000-000000000b02"
+    ord_a = "00000000-0000-7000-8000-000000000c01"
+    session_id = "00000000-0000-7000-8000-000000000901"
+
+    try:
+        async with repo.session() as s:
+            s.add_all(
+                [
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="XBT-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t0,
+                        known_to=t_rename,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="BTC-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Symbol(
+                        public_id=sym_b,
+                        native_symbol="XBT-USD",
+                        base="XBT",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t_rename,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                    Instrument(
+                        public_id=inst_a,
+                        symbol_public_id=sym_a,
+                        exchange="kraken",
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id=inst_b,
+                        symbol_public_id=sym_b,
+                        exchange="kraken",
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Order(
+                        public_id=ord_a,
+                        instrument_public_id=inst_a,
+                        wallet_public_id=wallet,
+                        mode="live",
+                        client_order_id="cid-rename",
+                        exchange_order_id="OID-A",
+                        created_at=t0,
+                        timestamp=t0,
+                        side="buy",
+                        order_type="limit",
+                        price=100.0,
+                        size=1.0,
+                        filled_size=0.4,
+                        status="partially_filled",
+                        session_id=session_id,
+                        sequence_id=1,
+                        known_to=KNOWN_TO_MAX,
+                    ),
+                    Execution(
+                        order_public_id=ord_a,
+                        wallet_public_id=wallet,
+                        operator_public_id=None,
+                        exchange="kraken",
+                        mode="live",
+                        scope_sequence=1,
+                        exec_id="e-pre-rename",
+                        trade_id="t-pre-rename",
+                        side="buy",
+                        status="partial",
+                        price=100.0,
+                        size=0.4,
+                        fee=0.02,
+                        fee_asset="USD",
+                        executed_at=t0 + timedelta(minutes=5),
+                        liquidity_role="maker",
+                        timestamp=t0 + timedelta(minutes=5),
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                ]
+            )
+            await s.commit()
+
+        pre_rename_at = t0 + timedelta(minutes=5)
+        post_rename_at = t_rename + timedelta(minutes=5)
+        for seq, symbol, at, exec_id, oid, fill_sz, cum_sz in (
+            (1, "XBT-USD", pre_rename_at, "e-pre-rename", "OID-A", 0.4, 0.4),
+            (2, "XBT-USD", post_rename_at, "e-competing-reused", "   ", 0.6, 1.0),
+            (3, "ETH-USD", pre_rename_at, "e-unrelated", "   ", 0.5, 0.5),
+        ):
+            row: VenueEventInsertRow = {
+                "event_type": "fill_observed",
+                "shard_key": f"kraken.{symbol}.live",
+                "exchange": "kraken",
+                "instrument": symbol,
+                "mode": "live",
+                "client_order_id": "cid-rename",
+                "side": "buy",
+                "status": "partially_filled",
+                "fill_price": 100.0,
+                "fill_size": fill_sz,
+                "cum_fill_size": cum_sz,
+                "fee": 0.02,
+                "fee_asset": "USD",
+                "exec_id": exec_id,
+                "trade_id": f"t-{seq}",
+                "exchange_order_id": oid,
+                "wallet_public_id": wallet,
+                "received_at": at,
+                "venue_timestamp": at,
+                "session_id": session_id,
+                "sequence_id": seq,
+                "timestamp": at,
+            }
+            await repo.insert_venue_event(row)
+
+        recovery_rows = await repo.get_active_orders_for_recovery(
+            as_of=None, exchange="kraken", wallet_public_id=wallet
+        )
+        assert len(recovery_rows) == 1
+        db_order = recovery_rows[0]
+        assert db_order["instrument"] == "BTC-USD"
+        assert db_order.get("instrument_public_id") == inst_a
+
+        ex = MergedDummyExecutor(wallet_public_id=wallet)
+        ex.repository = repo
+        ex.exchange_client = MagicMock(spec=ExchangeClientBase)
+        ex.msg_publisher = SimpleNamespace(send=AsyncMock())
+        venue_snap = ExchangeOrderSnapshot(
+            id="OID-A",
+            client_order_id="cid-rename",
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            status=ExchangeOrderStatusEnum.OPEN,
+            amount=1.0,
+            filled=0.4,
+            remaining=0.6,
+            price=100.0,
+            timestamp=post_rename_at.timestamp(),
+        )
+
+        recovered = await ex._recover_single_order(db_order, {"OID-A": venue_snap}, "kraken")
+        assert recovered is True
+        pending = ex.pending_orders["cid-rename"]
+        assert pending.instrument_public_id == inst_a
+        assert pending.recovery_blocked is None
+        assert pending.last_seen_cum_qty == pytest.approx(0.4)
+        assert pending.last_recorded_cum_qty == pytest.approx(0.4)
+        assert pending.published_exec_ids == {"e-pre-rename"}
+        assert pending.recorded_exec_ids == {"e-pre-rename"}
+
+        delta_frame = ExecutionUpdate(
+            order_id="OID-A",
+            symbol="BTC-USD",
+            side=OrderSideEnum.BUY,
+            order_type=ExchangeOrderTypeEnum.LIMIT,
+            exec_type="trade",
+            order_status=ExchangeOrderStatusEnum.PARTIALLY_FILLED,
+            last_qty=0.1,
+            last_price=100.0,
+            cum_qty=None,
+            timestamp=post_rename_at,
+        )
+        synth_fill = ExecutionData(
+            session_id=session_id,
+            sequence_id=1,
+            public_id="00000000-0000-7000-8000-000000000d01",
+            timestamp=post_rename_at,
+            trade_id="t-delta",
+            exchange_order_id="OID-A",
+            client_order_id="cid-rename",
+            instrument="BTC-USD",
+            exchange="kraken",
+            side="buy",
+            size=0.3,
+            price=100.0,
+            last_size=0.1,
+            last_price=100.0,
+            fee=0.0,
+            fee_asset="USD",
+            status=FillStatusEnum.PARTIAL,
+            executed_at=post_rename_at,
+        )
+        persisted_cum = await ex._resolve_persisted_cumulative(
+            delta_frame, synth_fill, "cid-rename", pending
+        )
+        assert persisted_cum == pytest.approx(0.4)
     finally:
         await repo.engine.dispose()

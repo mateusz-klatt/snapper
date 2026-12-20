@@ -1953,6 +1953,9 @@ def _scope_value(value: str | None) -> str | None:
     return canonical_wallet(value) if value else value
 
 
+type _SymbolValidityInterval = tuple[str, datetime, datetime]
+
+
 @dataclass(frozen=True, slots=True)
 class OrderIdentityScope:
     """Scoped identity for matching an existing active Order row or its fills."""
@@ -1962,6 +1965,8 @@ class OrderIdentityScope:
     mode: str
     wallet_public_id: str
     exchange_order_id: str | None = None
+    instrument_public_id: str | None = None
+    order_public_id: str | None = None
 
 
 def _order_identity_scope_filters(
@@ -5488,18 +5493,20 @@ class Repository(ABC):
         wallet_public_id: str,
         mode: str,
         exchange: str,
-        exchange_order_id: str | None,
+        exchange_order_id: str | OrderIdentityScope | None = None,
     ) -> list[VenueEventRow]:
         """Read an order's durable fill rows scoped by STABLE identity.
 
         Scope = (client_order_id, wallet_public_id, mode, exchange),
         plus ``exchange_order_id`` when known (rows carrying a
         DIFFERENT venue order id are excluded; rows without one — the
-        pre-ACK writes — still count). The native symbol spelling is
-        deliberately NOT part of the identity: it is temporally
-        unstable (symbol renames would hide historical fills). Rows
-        come back id-ordered so callers can apply the canonical replay
-        dedup (``TradeService.dedup_fill_events``) and sum
+        pre-ACK writes — still count). When an :class:`OrderIdentityScope`
+        is passed, historical ``VenueEvent.instrument`` spellings are
+        verified against the order's stable ``Instrument`` lineage within
+        each ``Symbol`` revision's temporal validity interval so symbol
+        renames remain continuous while unrelated or reused symbol aliases
+        are rejected. Rows come back id-ordered so callers can apply the
+        canonical replay dedup (``TradeService.dedup_fill_events``) and sum
         ``fill_size`` additively.
 
         Returns:
@@ -13652,13 +13659,127 @@ class SQLAlchemyRepository(Repository):
                 "source_instrument_public_id": source_instrument_public_id,
             }
 
+    async def _resolve_fill_scope_instrument_id(
+        self,
+        session: AsyncSession,
+        scope: OrderIdentityScope,
+    ) -> tuple[str | None, bool]:
+        """Resolve the stable instrument ID for a fill-recovery scope.
+
+        Args:
+            session: Active database session.
+            scope: Order identity scope carrying optional lineage handles.
+
+        Returns:
+            ``(instrument_public_id, authoritative)`` where ``authoritative``
+            is ``True`` when an explicit or catalog-backed instrument identity
+            governs temporal symbol matching, and ``False`` when no catalog
+            lineage exists and raw symbol text fallback applies.
+        """
+        if scope.instrument_public_id:
+            return scope.instrument_public_id, True
+        if scope.order_public_id:
+            order_inst_id = await session.scalar(
+                select(Order.instrument_public_id)
+                .where(
+                    Order.public_id == scope.order_public_id,
+                    Order.mode == scope.mode,
+                    _scope_identity(Order.wallet_public_id.expression, self.dialect_name)
+                    == _scope_value(scope.wallet_public_id),
+                )
+                .order_by(Order.id.desc())
+                .limit(1)
+            )
+            if order_inst_id:
+                return str(order_inst_id), True
+        catalog_inst_id = await session.scalar(
+            select(Instrument.public_id)
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                Instrument.exchange == scope.exchange,
+                Symbol.native_symbol == scope.instrument,
+                where_current_revision(Instrument.known_to),
+                where_current_revision(Symbol.known_to),
+            )
+            .limit(1)
+        )
+        if catalog_inst_id:
+            return str(catalog_inst_id), True
+        return None, False
+
+    @staticmethod
+    async def _read_instrument_symbol_intervals(
+        session: AsyncSession,
+        instrument_public_id: str,
+        exchange: str,
+    ) -> list[_SymbolValidityInterval]:
+        """Read temporal ``(native_symbol, valid_from, valid_to)`` intervals.
+
+        Args:
+            session: Active database session.
+            instrument_public_id: Stable logical instrument identifier.
+            exchange: Exchange discriminator for the instrument lineage.
+
+        Returns:
+            Non-empty intersection spans across ``Instrument`` and ``Symbol``
+            revisions belonging to ``instrument_public_id`` on ``exchange``.
+        """
+        result = await session.execute(
+            select(
+                Symbol.native_symbol,
+                Instrument.timestamp,
+                Instrument.known_to,
+                Symbol.timestamp,
+                Symbol.known_to,
+            )
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                Instrument.public_id == instrument_public_id,
+                Instrument.exchange == exchange,
+            )
+        )
+        intervals: list[_SymbolValidityInterval] = []
+        for native_symbol, inst_from, inst_to, sym_from, sym_to in result.all():
+            valid_from = max(inst_from, sym_from)
+            valid_to = min(inst_to, sym_to)
+            if valid_from < valid_to:
+                intervals.append((str(native_symbol), valid_from, valid_to))
+        return intervals
+
+    @staticmethod
+    def _matches_fill_instrument_scope(
+        event: VenueEvent,
+        scope: OrderIdentityScope,
+        *,
+        authoritative: bool,
+        intervals: Sequence[_SymbolValidityInterval],
+    ) -> bool:
+        """Verify that a fill observation belongs to the scoped instrument lineage.
+
+        Args:
+            event: Candidate ``fill_observed`` ORM row.
+            scope: Requested order identity scope.
+            authoritative: Whether catalog-backed temporal intervals govern.
+            intervals: Temporal symbol validity intervals for the instrument.
+
+        Returns:
+            True when ``event`` belongs to the order's instrument lineage.
+        """
+        if not authoritative:
+            return not event.instrument or event.instrument == scope.instrument
+        observed_at = event.venue_timestamp or event.timestamp
+        return any(
+            event.instrument == native_symbol and valid_from <= observed_at < valid_to
+            for native_symbol, valid_from, valid_to in intervals
+        )
+
     async def get_fill_venue_events_for_order_identity(
         self,
         client_order_id: str,
         wallet_public_id: str,
         mode: str,
         exchange: str,
-        exchange_order_id: str | None,
+        exchange_order_id: str | OrderIdentityScope | None = None,
     ) -> list[VenueEventRow]:
         """Read an order's durable fill rows scoped by STABLE identity.
 
@@ -13667,12 +13788,20 @@ class SQLAlchemyRepository(Repository):
             wallet_public_id: Owning wallet (identity scope).
             mode: Execution mode (identity scope).
             exchange: Venue discriminator (identity scope).
-            exchange_order_id: Venue order id when known — rows with a
-                DIFFERENT id are excluded, id-less rows still count.
+            exchange_order_id: Venue order id when known, or an
+                :class:`OrderIdentityScope` carrying both the optional venue
+                order id and stable instrument lineage. Rows with a different
+                usable id are excluded; id-less rows still count.
 
         Returns:
             Id-ordered ``fill_observed`` rows; empty when none exist.
         """
+        if isinstance(exchange_order_id, OrderIdentityScope):
+            scope: OrderIdentityScope | None = exchange_order_id
+            venue_order_id: str | None = exchange_order_id.exchange_order_id
+        else:
+            scope = None
+            venue_order_id = exchange_order_id
         wallet_filter = (
             _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
             == _scope_value(wallet_public_id)
@@ -13690,13 +13819,31 @@ class SQLAlchemyRepository(Repository):
             result = await s.execute(
                 select(VenueEvent).where(*filters).order_by(VenueEvent.id.asc())
             )
-            rows = [self._venue_event_to_row(ve) for ve in result.scalars().all()]
-        if is_usable_venue_order_id(exchange_order_id):
+            events = list(result.scalars().all())
+            if scope is not None and events:
+                inst_id, authoritative = await self._resolve_fill_scope_instrument_id(s, scope)
+                intervals = (
+                    await self._read_instrument_symbol_intervals(s, inst_id, exchange)
+                    if inst_id is not None
+                    else []
+                )
+                events = [
+                    event
+                    for event in events
+                    if self._matches_fill_instrument_scope(
+                        event,
+                        scope,
+                        authoritative=authoritative,
+                        intervals=intervals,
+                    )
+                ]
+            rows = [self._venue_event_to_row(ve) for ve in events]
+        if is_usable_venue_order_id(venue_order_id):
             return [
                 row
                 for row in rows
                 if not is_usable_venue_order_id(row["exchange_order_id"])
-                or row["exchange_order_id"] == exchange_order_id
+                or row["exchange_order_id"] == venue_order_id
             ]
         return rows
 
@@ -18481,6 +18628,7 @@ class SQLAlchemyRepository(Repository):
             return [
                 {
                     "id": order.id,
+                    "instrument_public_id": order.instrument_public_id,
                     "public_id": order.public_id,
                     "timestamp": order.timestamp,
                     "session_id": order.session_id,
