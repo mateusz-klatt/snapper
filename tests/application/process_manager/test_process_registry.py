@@ -12,6 +12,7 @@ import snapper.strategies.rsi as rsi_module
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.base import StrategyConfig
+from snapper.strategies.factory import StrategyNotFoundError
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
 from snapper.strategies.process_wrapper import create_strategy_process
 
@@ -237,8 +238,8 @@ async def test_strategy_process_releases_strategy_on_crash_cancel_and_cleanup_er
     Given: A wrapped strategy whose wait loop crashes or whose start task is
         cancelled (including a case where stop_strategy itself raises),
     When: start() exits abnormally,
-    Then: factory stop_strategy runs, strategy is cleared, and the original
-        error or cancellation propagates.
+    Then: factory stop_strategy runs and the original error or cancellation
+        propagates. The wrapper clears the strategy only if cleanup succeeds.
     """
     strategy_process_cls = create_strategy_process(
         process_name="test_strategy_cleanup",
@@ -269,6 +270,11 @@ async def test_strategy_process_releases_strategy_on_crash_cancel_and_cleanup_er
         with pytest.raises(RuntimeError, match="listen loop exited unexpectedly"):
             await process.start()
         mock_stop.assert_called_once_with("my_strategy")
+        assert process.strategy is mock_strategy
+
+    with patch.object(process.factory, "stop_strategy", new_callable=AsyncMock) as mock_retry:
+        await process.stop()
+        mock_retry.assert_awaited_once_with("my_strategy")
         assert process.strategy is None
 
     waiting = asyncio.Event()
@@ -289,6 +295,60 @@ async def test_strategy_process_releases_strategy_on_crash_cancel_and_cleanup_er
             await task
         mock_stop_cancel.assert_called_once_with("my_strategy")
         assert process.strategy is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_error", [RuntimeError, asyncio.CancelledError])
+async def test_strategy_process_stop_retries_factory_cleanup(
+    stop_error: type[BaseException],
+) -> None:
+    """Keep the registered strategy until one teardown attempt succeeds.
+
+    Given: A real factory registration whose strategy stop fails or is cancelled,
+    When: Two callers retry the stop while the first retry is waiting,
+    Then: The registration survives the first failure, and the retries stop it
+        once and release its name and output topics.
+    """
+    process_cls = create_strategy_process(
+        process_name="test_strategy_stop_retry",
+        strategy_class="MACDCrossover",
+        default_config={"name": "macd_test"},
+    )
+    process = process_cls(
+        name="my_strategy", inputs=["market.kraken.BTC-USD.candles.1m"], outputs=["BTC-USD"]
+    )
+    strategy = process.factory.create_strategy(process.config)
+    process.strategy = strategy
+    stop_entered = asyncio.Event()
+    finish_stop = asyncio.Event()
+
+    async def wait_for_finish() -> None:
+        stop_entered.set()
+        await finish_stop.wait()
+
+    with (
+        patch.object(strategy, "stop", side_effect=stop_error("stop interrupted")),
+        pytest.raises(stop_error, match="stop interrupted"),
+    ):
+        await process.stop()
+
+    assert process.strategy is strategy
+    assert process.factory.get_strategy(process.config.name) is strategy
+
+    with patch.object(strategy, "stop", side_effect=wait_for_finish) as stop:
+        first = asyncio.create_task(process.stop())
+        await stop_entered.wait()
+        second = asyncio.create_task(process.stop())
+        await asyncio.sleep(0)
+        finish_stop.set()
+        await asyncio.gather(first, second)
+        stop.assert_awaited_once()
+
+    assert process.strategy is None
+    with pytest.raises(StrategyNotFoundError):
+        process.factory.get_strategy(process.config.name)
+    process.factory.create_strategy(process.config)
+    await process.factory.stop_strategy(process.config.name)
 
 
 @pytest.mark.asyncio

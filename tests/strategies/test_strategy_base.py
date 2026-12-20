@@ -2156,10 +2156,11 @@ class TestLifecycle:
             unwrapped socket still open on that context.
         When: start() raises the setup failure.
         Then: The original error propagates, running is reset to False, the
-            listen task is cancelled, and the real ZMQ context is closed.
+            listen task is cancelled, and the real ZMQ context and socket are closed.
         """
         strategy = SimpleTestStrategy(strategy_config)
         created_contexts: list[zmq.asyncio.Context] = []
+        unwrapped_sockets: list[zmq.asyncio.Socket] = []
         real_context_cls = zmq.asyncio.Context
 
         def _capture_context() -> zmq.asyncio.Context:
@@ -2169,7 +2170,7 @@ class TestLifecycle:
 
         async def _fail_setup_publisher() -> None:
             assert strategy.zmq_context is not None
-            strategy.zmq_context.socket(zmq.PUB)
+            unwrapped_sockets.append(strategy.zmq_context.socket(zmq.PUB))
             raise RuntimeError("broker unreachable")
 
         with (
@@ -2182,6 +2183,8 @@ class TestLifecycle:
 
         assert len(created_contexts) == 1
         assert created_contexts[0].closed is True
+        assert len(unwrapped_sockets) == 1
+        assert unwrapped_sockets[0].closed is True
         assert strategy.is_running is False
         assert strategy.zmq_context is None
         assert strategy.subscriber is None
@@ -2236,14 +2239,15 @@ class TestLifecycle:
 
         Given: A strategy holding a real ZMQ context with an open untracked socket.
         When: stop() runs.
-        Then: stop() returns promptly and the context is closed.
+        Then: stop() returns promptly and the context and socket are closed.
         """
         strategy = SimpleTestStrategy(strategy_config)
         real_context = zmq.asyncio.Context()
-        real_context.socket(zmq.PUB)
+        raw_socket = real_context.socket(zmq.PUB)
         strategy.zmq_context = real_context
         await asyncio.wait_for(strategy.stop(), timeout=2.0)
         assert real_context.closed is True
+        assert raw_socket.closed is True
         assert strategy.zmq_context is None
 
     def test_del_cleans_up_resources(self, strategy_config: StrategyConfig) -> None:

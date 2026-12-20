@@ -86,32 +86,6 @@ def _dead_strategy_task(
         raise error from exc
 
 
-async def _release_wrapped_strategy(
-    factory: StrategyFactory,
-    strategy_name: str,
-    *,
-    has_strategy: bool,
-) -> None:
-    """Stop and unregister a wrapped strategy after a failed or crashed run.
-
-    The process launcher does not call :meth:`stop` when a process's
-    :meth:`start` raises or is cancelled. Releasing the strategy here prevents
-    leaked tasks, sockets, ZMQ contexts, and stale factory registrations across
-    restart loops.
-
-    Args:
-        factory: Strategy factory owning the registered strategy instance.
-        strategy_name: Name of the strategy to stop and unregister.
-        has_strategy: Whether the wrapper holds an active strategy instance.
-    """
-    if not has_strategy:
-        return
-    try:
-        await factory.stop_strategy(strategy_name)
-    except Exception as cleanup_error:
-        logger.warning(f"Failed to stop strategy '{strategy_name}' during cleanup: {cleanup_error}")
-
-
 def create_strategy_process(
     process_name: str,
     strategy_class: str,
@@ -184,6 +158,7 @@ def create_strategy_process(
             self.strategy: BaseStrategy | None = None
             self.factory = StrategyFactory()
             self._stop_event: asyncio.Event | None = None
+            self._stop_lock = asyncio.Lock()
             logger.info(
                 f"Strategy process '{process_name}' initialized with config: "
                 f"name={name}, inputs={inputs}, outputs={outputs}, exchange={exchange}"
@@ -203,23 +178,33 @@ def create_strategy_process(
                 await self._wait_stop_or_listen_death()
             except asyncio.CancelledError:
                 logger.info(f"Strategy process '{self.process_name}' start task cancelled")
-                has_strategy = self.strategy is not None
-                self.strategy = None
-                await _release_wrapped_strategy(
-                    self.factory, self.config.name, has_strategy=has_strategy
-                )
+                await self._cleanup_failed_run()
                 raise
             except Exception as e:
                 logger.error(f"Failed to start strategy '{self.config.name}': {e}")
-                has_strategy = self.strategy is not None
-                self.strategy = None
-                await _release_wrapped_strategy(
-                    self.factory, self.config.name, has_strategy=has_strategy
-                )
+                await self._cleanup_failed_run()
                 raise
             finally:
                 self._stop_event = None
                 logger.debug(f"Strategy process '{self.process_name}' start coroutine exiting")
+
+        async def _cleanup_failed_run(self) -> None:
+            """Try to stop a failed run while preserving its original error."""
+            try:
+                await self._stop_owned_strategy()
+            except Exception as cleanup_error:
+                logger.warning(
+                    f"Failed to stop strategy '{self.config.name}' during cleanup: {cleanup_error}"
+                )
+
+        async def _stop_owned_strategy(self) -> None:
+            """Serialize factory teardown and keep ownership until it succeeds."""
+            async with self._stop_lock:
+                if self.strategy is None:
+                    return
+                await self.factory.stop_strategy(self.config.name)
+                self.strategy = None
+                logger.success(f"Strategy '{self.config.name}' stopped")
 
         async def _wait_stop_or_listen_death(self) -> None:
             """Block until stop is requested or the listen loop dies.
@@ -264,10 +249,7 @@ def create_strategy_process(
             logger.info(f"Stopping strategy process: {self.process_name}")
             if self._stop_event and not self._stop_event.is_set():
                 self._stop_event.set()
-            if self.strategy is not None:
-                self.strategy = None
-                await self.factory.stop_strategy(self.config.name)
-                logger.success(f"Strategy '{self.config.name}' stopped")
+            await self._stop_owned_strategy()
 
         def get_status(self) -> dict[str, Any]:
             is_running = self.strategy is not None and self.strategy.is_running
