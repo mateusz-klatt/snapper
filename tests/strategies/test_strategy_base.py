@@ -2232,6 +2232,69 @@ class TestLifecycle:
         assert strategy.zmq_context is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancelled", [False, True], ids=["startup-error", "cancelled"])
+    async def test_start_preserves_original_failure_when_stop_fails(
+        self, strategy_config: StrategyConfig, cancelled: bool
+    ) -> None:
+        """Keep the initiating failure when normal teardown also reports an error.
+
+        Given: A start task in warmup with a real ZMQ context and unwrapped socket.
+        When: Warmup raises or its task is cancelled, and stop fails during unsubscribe.
+        Then: The initiating failure propagates, the cleanup failure is logged, and the
+            original ZMQ context and socket are closed.
+        """
+        strategy = SimpleTestStrategy(strategy_config)
+        startup_error = RuntimeError("warmup failed")
+        cleanup_error = RuntimeError("unsubscribe failed")
+        entered_warmup = asyncio.Event()
+        release_warmup = asyncio.Event()
+        contexts: list[zmq.asyncio.Context] = []
+        unwrapped_sockets: list[zmq.asyncio.Socket] = []
+
+        async def warmup() -> None:
+            """Open an unwrapped socket and wait for the test to fail or cancel warmup."""
+            context = strategy.zmq_context
+            assert context is not None
+            contexts.append(context)
+            unwrapped_sockets.append(context.socket(zmq.PUB))
+            entered_warmup.set()
+            await release_warmup.wait()
+            raise startup_error
+
+        with (
+            patch.object(strategy, "_warmup_candle_buffer", side_effect=warmup),
+            patch.object(strategy, "_unsubscribe_inputs", side_effect=cleanup_error) as unsubscribe,
+            patch("snapper.strategies.base.logger.warning") as warn,
+        ):
+            task = asyncio.create_task(strategy.start())
+            try:
+                await asyncio.wait_for(entered_warmup.wait(), timeout=2.0)
+                if cancelled:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert task.cancelled()
+                else:
+                    release_warmup.set()
+                    with pytest.raises(RuntimeError) as caught:
+                        await task
+                    assert caught.value is startup_error
+                unsubscribe.assert_awaited_once()
+                warn.assert_called_once()
+                assert "unsubscribe failed" in str(warn.call_args)
+                [context] = contexts
+                [raw_socket] = unwrapped_sockets
+                assert context.closed and raw_socket.closed
+                assert not strategy.is_running and strategy.zmq_context is None
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                for context in contexts:
+                    if not context.closed:
+                        context.destroy(linger=0)
+
+    @pytest.mark.asyncio
     async def test_stop_destroys_context_with_untracked_socket(
         self, strategy_config: StrategyConfig
     ) -> None:

@@ -600,6 +600,8 @@ class BaseStrategy(ABC):
         A start that fails or is cancelled before returning releases any
         allocated ZMQ context, sockets, and background tasks via :meth:`stop`
         so restart loops cannot leak contexts or leave tasks running.
+        An ordinary cleanup error is logged without replacing the failure or
+        cancellation that interrupted startup.
         """
         self._health_monitor.reset_observations()
         self._running = True
@@ -612,7 +614,10 @@ class BaseStrategy(ABC):
             await self._setup_publisher()
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         except BaseException:
-            await self.stop()
+            try:
+                await self.stop()
+            except Exception as cleanup_error:
+                logger.warning("Strategy {}: startup cleanup failed: {}", self.name, cleanup_error)
             raise
 
     async def _handle_settings_update(self, envelope: SettingChangedData) -> None:
