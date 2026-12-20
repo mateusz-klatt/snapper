@@ -4096,3 +4096,333 @@ async def test_reviewed_fill_witnesses_transitively_protect_chained_aliases(
         },
     )
     assert not any(w.matches_synthetic_execution(legacy_t_alt) for w in only)
+
+
+@pytest.mark.parametrize(
+    ("sound_original", "extra_legacy", "expected_qty"),
+    [(False, False, 1.0), (True, False, 1.0), (True, True, 2.0)],
+)
+async def test_full_startup_preserves_booked_position_with_reviewed_venue_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
+    sound_original: bool,
+    extra_legacy: bool,
+    expected_qty: float,
+) -> None:
+    """Full startup never erases recovered exposure when gap rows are all reviewed.
+
+    Given: A booked T-alt execution and two owner-reviewed malformed venue rows
+        [E-booked, T-alt] and [E-other, T-alt], optionally with a sound original
+        venue row and an extra legacy execution,
+    When: _recover_engine_state executes full startup recovery,
+    Then: The shard recovers expected_qty cleanly with trust granted and no holds.
+    """
+    await seed_instrument(repository, BTC, "BTC-USD", None)
+    shard = engine()._shard_key
+    cid = "cid-alternate-r10"
+    obs = {
+        "shard_key": shard,
+        "exchange_order_id": "native-r10",
+        "side": "buy",
+        "status": "filled",
+        "fill_size": 1.0,
+        "fill_price": 100.0,
+        "fee": 0.0,
+        "fee_asset": "USD",
+        "venue_timestamp": NOW,
+    }
+    if sound_original:
+        await add_event(
+            repository,
+            "fill_observed",
+            cid,
+            **obs,
+            exec_id="E-booked",
+            cum_fill_size=1.0,
+        )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid,
+        **obs,
+        exec_id="E-booked",
+        trade_id="T-alt",
+        cum_fill_size=math.inf,
+        sequence_id=2,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid,
+        **obs,
+        exec_id="E-other",
+        trade_id="T-alt",
+        cum_fill_size=math.inf,
+        sequence_id=3,
+    )
+    order_pid = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Order(
+                public_id=order_pid,
+                instrument_public_id=BTC,
+                mode="live",
+                wallet_public_id=WALLET,
+                client_order_id=cid,
+                exchange_order_id="native-r10",
+                created_at=NOW,
+                side="buy",
+                order_type="market",
+                size=expected_qty,
+                status="filled",
+                timestamp=NOW,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=10,
+            )
+        )
+        booking = booked_row(cid, "E-booked", 1.0)
+        session.add(
+            OrderBookedFill(
+                wallet_public_id=booking["wallet_public_id"],
+                exchange=booking["exchange"],
+                client_order_id=booking["client_order_id"],
+                exec_key=booking["exec_key"],
+                quantity=booking["quantity"],
+                shard_key=booking["shard_key"],
+                booked_at=booking["booked_at"],
+            )
+        )
+        await session.commit()
+    await repository.insert_execution(
+        order_public_id=order_pid,
+        timestamp=NOW,
+        executed_at=NOW,
+        side="buy",
+        status="filled",
+        price=100.0,
+        size=1.0,
+        fee=0.0,
+        fee_asset="USD",
+        session_id=SESSION,
+        sequence_id=11,
+        wallet_public_id=WALLET,
+        trade_id="T-alt",
+    )
+    if extra_legacy:
+        await repository.insert_execution(
+            order_public_id=order_pid,
+            timestamp=NOW,
+            executed_at=NOW,
+            side="buy",
+            status="filled",
+            price=100.0,
+            size=1.0,
+            fee=0.0,
+            fee_asset="USD",
+            session_id=SESSION,
+            sequence_id=12,
+            wallet_public_id=WALLET,
+            exec_id="E-extra-legacy",
+            trade_id="T-extra-legacy",
+        )
+    store = OrderResolutionStore(repository)
+    parked = await store.park_for_review(
+        guard_row(cid),
+        "unusable cumulative fill size",
+        NOW,
+        ("unusable_fill_amounts", "engine"),
+    )
+    assert parked is not None
+    open_guards = await store.list_open()
+    async with repository.session() as session:
+        await release_by_owner(session, open_guards, ("owner", "reconciled"), NOW)
+        await session.commit()
+
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+    assert not restarted._recovery_certification_failed
+    assert shard in restarted._trusted_recovery_shards
+    assert await store.list_open() == []
+    recovered = [eng.position_qty for eng in restarted.engines.values() if eng._shard_key == shard]
+    assert recovered == [expected_qty]
+
+
+async def test_execution_replay_isolates_inverse_pre_catalog_anchor(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Execution replay isolates a shard when only a later execution resolves its symbol.
+
+    Given: Two sound futures executions where the first predates catalog creation
+        by one minute and the second resolves the canonical ETH instrument,
+    When: _sound_execution_replay_events fails missing contract-term resolution,
+    Then: Only (ETH, live, WALLET) is quarantined and global certification stays clear.
+    """
+    pre_catalog = datetime(2026, 10, 31, 23, 59, tzinfo=UTC)
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    in_window = datetime(2026, 11, 1, 0, 1, tzinfo=UTC)
+    fut_symbol_pid = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=fut_symbol_pid,
+                native_symbol="PF_EXINV-USD",
+                base="ETH",
+                quote="USD",
+                created_at=t0,
+                timestamp=t0,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=ETH,
+                symbol_public_id=fut_symbol_pid,
+                exchange=ExchangeEnum.KRAKEN_FUTURES,
+                timestamp=t0,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=2,
+            )
+        )
+        await session.commit()
+    coord = coordinator(monkeypatch, repository)
+    eng = engine()
+    eng.exchange = ExchangeEnum.KRAKEN_FUTURES
+    eng.instrument = "PF_EXINV-USD"
+    eng._shard_key = f"kraken_futures.PF_EXINV-USD.live.w{WALLET[-12:]}"
+    fills = [
+        cast(
+            ExecutionRow,
+            {
+                "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                "instrument": "PF_EXINV-USD",
+                "exchange_order_id": f"native-{idx}",
+                "client_order_id": f"cid-{idx}",
+                "side": "buy",
+                "status": "filled",
+                "price": 100.0,
+                "size": 1.0,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "exec_id": f"E-exinv-{idx}",
+                "trade_id": f"T-exinv-{idx}",
+                "executed_at": ts,
+                "timestamp": ts,
+            },
+        )
+        for idx, ts in ((1, pre_catalog), (2, in_window))
+    ]
+    assert await coord._sound_execution_replay_events(eng, fills, WALLET) is None
+    assert not coord._recovery_certification_failed
+    assert (ETH, "live", WALLET) in coord._failed_recovery_identities
+
+
+async def test_gap_recovery_refuses_reused_symbol_spanning_two_instruments(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Venue-gap rebuild refuses to combine sound fills across reused symbol identities.
+
+    Given: Two successive catalog entries reusing PF_REUSE-USD for ETH then BTC,
+        with one sound fill observed in each window,
+    When: _recover_venue_event_gap validates symbol lineage before applying the rebuild,
+    Then: Global certification fails, trust is denied, and DB lookup errors return False.
+    """
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 11, 10, 0, 0, tzinfo=UTC)
+    sym_eth, sym_btc = str(uuid7()), str(uuid7())
+    async with repository.session() as session:
+        session.add_all(
+            [
+                Symbol(
+                    public_id=sym_eth,
+                    native_symbol="PF_REUSE-USD",
+                    base="ETH",
+                    quote="USD",
+                    created_at=t0,
+                    timestamp=t0,
+                    known_to=t1,
+                    session_id=SESSION,
+                    sequence_id=1,
+                ),
+                Instrument(
+                    public_id=ETH,
+                    symbol_public_id=sym_eth,
+                    exchange=ExchangeEnum.KRAKEN_FUTURES,
+                    timestamp=t0,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=SESSION,
+                    sequence_id=2,
+                ),
+                Symbol(
+                    public_id=sym_btc,
+                    native_symbol="PF_REUSE-USD",
+                    base="BTC",
+                    quote="USD",
+                    created_at=t1,
+                    timestamp=t1,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=SESSION,
+                    sequence_id=3,
+                ),
+                Instrument(
+                    public_id=BTC,
+                    symbol_public_id=sym_btc,
+                    exchange=ExchangeEnum.KRAKEN_FUTURES,
+                    timestamp=t1,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=SESSION,
+                    sequence_id=4,
+                ),
+            ]
+        )
+        await session.commit()
+    shard = f"kraken_futures.PF_REUSE-USD.live.w{WALLET[-12:]}"
+    for seq, ts in ((1, t0 + timedelta(minutes=5)), (2, t1 + timedelta(minutes=5))):
+        await _record_recovery_fill(
+            repository,
+            shard,
+            {
+                "exchange": ExchangeEnum.KRAKEN_FUTURES,
+                "instrument": "PF_REUSE-USD",
+                "client_order_id": f"cid-reuse-{seq}",
+                "exchange_order_id": f"native-reuse-{seq}",
+                "exec_id": f"E-reuse-{seq}",
+                "trade_id": f"T-reuse-{seq}",
+                "sequence_id": seq,
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "fill_price": 100.0,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "venue_timestamp": ts,
+                "received_at": ts,
+                "timestamp": ts,
+            },
+        )
+    coord = _restart_coordinator(monkeypatch, repository)
+    coord._wallet_short_to_id[WALLET[-12:]] = WALLET
+    monkeypatch.setattr(repository, "shard_has_fill_gap", AsyncMock(return_value=True))
+    fake_eng = engine()
+    fake_eng.exchange = ExchangeEnum.KRAKEN_FUTURES
+    fake_eng.instrument = "PF_REUSE-USD"
+    fake_eng._shard_key = shard
+    monkeypatch.setattr(
+        coord, "_resolve_gap_recovery_engine", AsyncMock(return_value=(fake_eng, False))
+    )
+    assert not await coord._has_conflicting_symbol_lineage(
+        "PF_REUSE-USD", ExchangeEnum.KRAKEN_FUTURES, (t0,)
+    )
+    await coord._recover_venue_event_gap(shard, t1 + timedelta(days=2))
+    assert coord._recovery_certification_failed
+    assert shard not in coord._trusted_recovery_shards
+    monkeypatch.setattr(
+        repository,
+        "get_instrument_public_id_by_symbol",
+        AsyncMock(side_effect=RuntimeError("db error")),
+    )
+    assert not await coord._has_conflicting_symbol_lineage(
+        "PF_REUSE-USD", ExchangeEnum.KRAKEN_FUTURES, (t0, t1)
+    )

@@ -1297,6 +1297,32 @@ class TraderCoordinator(RegisterableProcess):
                 recovered.add(engine_key)
         return recovered
 
+    async def _has_conflicting_symbol_lineage(
+        self,
+        instrument: str,
+        exchange_str: str,
+        anchors: Sequence[datetime],
+    ) -> bool:
+        """Return True when candidate timestamps resolve to multiple distinct instruments."""
+        if len(anchors) < 2:
+            return False
+        repository = cast(SQLAlchemyRepository, self.repository)
+        resolved: set[str] = set()
+        for candidate in anchors:
+            try:
+                instrument_public_id = await repository.get_instrument_public_id_by_symbol(
+                    native_symbol=instrument,
+                    exchange=exchange_str,
+                    as_of=candidate,
+                )
+            except Exception:
+                return False
+            if isinstance(instrument_public_id, str):
+                resolved.add(instrument_public_id)
+                if len(resolved) > 1:
+                    return True
+        return False
+
     async def _resolve_failure_instrument_public_id(
         self,
         instrument: str,
@@ -2631,7 +2657,19 @@ class TraderCoordinator(RegisterableProcess):
             if resolved_engine is None:
                 return False
             engine, created = resolved_engine
-            context = replace(context, events=self._bookable_recovery_events(context.events))
+            raw_has_fills = any(e["event_type"] == "fill_observed" for e in context.events)
+            bookable_events = self._bookable_recovery_events(context.events)
+            if raw_has_fills and not any(
+                e["event_type"] == "fill_observed" for e in bookable_events
+            ):
+                return False
+            if await self._has_conflicting_symbol_lineage(
+                context.instrument, context.exchange, recovery_anchors
+            ):
+                self._recovery_certification_failed = True
+                self._trusted_recovery_shards.discard(shard_key)
+                return False
+            context = replace(context, events=bookable_events)
             await self._resolve_contract_fill_units(context.events)
             await self._resolve_spot_fill_financing(context.events)
             if (
@@ -3607,14 +3645,24 @@ class TraderCoordinator(RegisterableProcess):
         )
 
     @staticmethod
-    def _execution_recovery_anchor(fills: Sequence[ExecutionRow]) -> datetime | None:
+    def _execution_recovery_anchors(fills: Sequence[ExecutionRow]) -> tuple[datetime, ...]:
+        """Return sorted unique execution timestamps (falling back to receipt time)."""
+        return tuple(
+            sorted(
+                {
+                    anchor
+                    for fill_row in fills
+                    if (anchor := fill_row.get("executed_at") or fill_row.get("timestamp"))
+                    is not None
+                }
+            )
+        )
+
+    @classmethod
+    def _execution_recovery_anchor(cls, fills: Sequence[ExecutionRow]) -> datetime | None:
         """Return the earliest execution timestamp (falling back to receipt time)."""
-        anchors = [
-            anchor
-            for fill_row in fills
-            if (anchor := fill_row.get("executed_at") or fill_row.get("timestamp")) is not None
-        ]
-        return min(anchors) if anchors else None
+        anchors = cls._execution_recovery_anchors(fills)
+        return anchors[0] if anchors else None
 
     async def _execution_recovery_shard_matches(
         self,
@@ -3666,7 +3714,8 @@ class TraderCoordinator(RegisterableProcess):
             self._build_replay_venue_event(engine, fill_row, synthetic_id=start_id + offset)
             for offset, fill_row in enumerate(fills)
         ]
-        replay_anchor = self._execution_recovery_anchor(fills)
+        replay_anchors = self._execution_recovery_anchors(fills)
+        replay_anchor = replay_anchors[0] if replay_anchors else None
         await self._enrich_futures_multipliers(self._unreviewed_fill_events(replay_events))
         if self._fill_events_sound(self._unreviewed_fill_events(replay_events)):
             replay_events = self._bookable_recovery_events(replay_events)
@@ -3683,6 +3732,7 @@ class TraderCoordinator(RegisterableProcess):
                     shard_key,
                     durable_wallet_public_id=wallet_public_id or None,
                     anchor=replay_anchor,
+                    candidate_anchors=replay_anchors,
                 )
                 return None
             await self._resolve_spot_fill_financing(replay_events)
@@ -3692,6 +3742,7 @@ class TraderCoordinator(RegisterableProcess):
                     replay_events,
                     wallet_public_id=wallet_public_id or None,
                     anchor=replay_anchor,
+                    candidate_anchors=replay_anchors,
                 )
                 is None
             ):
@@ -3708,6 +3759,7 @@ class TraderCoordinator(RegisterableProcess):
             shard_key,
             durable_wallet_public_id=wallet_public_id or None,
             anchor=replay_anchor,
+            candidate_anchors=replay_anchors,
         )
         return None
 
