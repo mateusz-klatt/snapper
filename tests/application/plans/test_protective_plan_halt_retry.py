@@ -89,6 +89,8 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.schemas.data import ExecutionData
+from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import TickData
@@ -691,6 +693,107 @@ async def test_fired_protection_recovers_outbox_expiry(fired_exit: _FiredExit) -
     assert expired == TradeCommandStatusEnum.EXPIRED
     await fired_exit.restart_plans()
     await _assert_single_replacement(fired_exit)
+
+
+async def _expire_and_replace(fired_exit: _FiredExit) -> OrderRequestData:
+    """Let the outbox retire the unsent child, and return the frame of its replacement."""
+    await fired_exit.wallet.refresh()
+    dispatcher = OutboxDispatcher(fired_exit.repo, publish_fn=AsyncMock(), dispatch_ttl_s=30.0)
+    await dispatcher._dispatch_batch()
+    await fired_exit.recover_at_market_price()
+    latest = max(await fired_exit.children(), key=lambda child: child.created_at)
+    command = await fired_exit.repo.get_active_create_command_by_client_order_id(
+        latest.client_order_id, "kraken"
+    )
+    assert command is not None
+    return order_request_from_command(command)
+
+
+def _record_heartbeats(service: PlanExecutorService) -> list[HealthStatusEnum]:
+    """Collect the health that the plan service publishes, one entry per frame."""
+    seen: list[HealthStatusEnum] = []
+
+    async def capture(*, topic: str, payload: bytes) -> None:
+        """Keep the status of one heartbeat frame."""
+        if topic.startswith("system.heartbeats."):
+            seen.append(HeartbeatData.model_validate_json(payload).status)
+
+    service._publisher = MagicMock(send_multipart=AsyncMock(side_effect=capture))
+    return seen
+
+
+async def _end_unsent_exit(fired_exit: _FiredExit, frame: OrderRequestData, outcome: str) -> None:
+    """End the wait of a fired exit by acceptance, a fill or the end of its plan."""
+    if outcome == "accepted":
+        assert await fired_exit.executor._publish_order_status(frame, OrderEventEnum.ACCEPTED)
+    elif outcome == "filled":
+        now = _ExitClock.now(UTC)
+        await fired_exit.service._handle_execution(
+            ExecutionData(
+                public_id=str(uuid7()),
+                timestamp=now,
+                session_id="venue-s1",
+                sequence_id=1,
+                client_order_id=frame.client_order_id,
+                instrument=HALT_MARKET,
+                exchange="kraken",
+                side="buy",
+                size=1.0,
+                price=106.0,
+                last_size=1.0,
+                last_price=106.0,
+                fee=0.0,
+                fee_asset="USD",
+                status="filled",
+                executed_at=now,
+            )
+        )
+    else:
+        fired_exit.service._unregister_plan(fired_exit.plan_id)
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["outbox"], indirect=True)
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("outcome", ["accepted", "filled", "plan_ended"])
+async def test_unsent_exit_alerts_from_the_fired_stop_until_it_ends(
+    fired_exit: _FiredExit, restarted: bool, outcome: str
+) -> None:
+    """Report a fired stop whose closes expire unsent, however often they are replaced.
+
+    Given: A fired stop whose close expires in the outbox without being sent.
+    When: Each replacement expires too, also across a restart, until one ends the wait.
+    Then: Operators are alerted once, counted from the fired stop, and then told it is over.
+    """
+    await _settle_sibling(fired_exit)
+    plan = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+    assert plan is not None and plan["started_at"] is not None
+    health = _record_heartbeats(fired_exit.service)
+
+    first = await _expire_and_replace(fired_exit)
+    if restarted:
+        _ExitClock.elapsed += timedelta(seconds=35)
+        await fired_exit.restart_plans()
+        health = _record_heartbeats(fired_exit.service)
+        await fired_exit.recover_at_market_price()
+        first = await _expire_and_replace(fired_exit)
+    service = fired_exit.service
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert service._halt_retry_state[fired_exit.plan_id].first_blocked_at == plan["started_at"]
+    assert health == [HealthStatusEnum.WARNING] * 3
+
+    _ExitClock.elapsed += timedelta(seconds=35)
+    second = await _expire_and_replace(fired_exit)
+    assert second.client_order_id != first.client_order_id
+    assert await fired_exit.executor._publish_order_status(second, OrderEventEnum.SUBMITTED)
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert service._halt_retry_state[fired_exit.plan_id].first_blocked_at == plan["started_at"]
+    assert health == [HealthStatusEnum.WARNING] * 3
+
+    await _end_unsent_exit(fired_exit, second, outcome)
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert service._halt_retry_state == {}
+    assert health == [HealthStatusEnum.WARNING] * 3 + [HealthStatusEnum.HEALTHY]
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
