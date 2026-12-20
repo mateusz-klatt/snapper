@@ -1,5 +1,6 @@
 """Tests for optional cumulative fill quantity on terminal order events."""
 
+import json
 from datetime import UTC
 from datetime import datetime
 
@@ -31,15 +32,18 @@ def test_order_event_omits_unset_cumulative_filled_quantity() -> None:
     """Unset cumulative fill quantity is omitted from serialized order events.
 
     Given: An OrderEventData constructed without a cumulative fill quantity.
-    When: The payload is dumped to JSON and parsed back through the generic registry.
-    Then: The serialized frame omits the field and decodes back to None.
+    When: The payload is dumped to Python and JSON wire formats and parsed back.
+    Then: Both serialized representations omit the key and decode back to None.
     """
     event = _order_event()
 
     dumped = event.model_dump()
-    parsed = parse_message(event.to_json())
+    raw_json = event.to_json()
+    wire_payload = json.loads(raw_json)
+    parsed = parse_message(raw_json)
 
     assert "cumulative_filled_quantity" not in dumped
+    assert "cumulative_filled_quantity" not in wire_payload
     assert isinstance(parsed, OrderEventData)
     assert parsed.cumulative_filled_quantity is None
 
@@ -49,14 +53,17 @@ def test_order_event_round_trips_reported_cumulative_filled_quantity() -> None:
 
     Given: An OrderEventData carrying a non-negative cumulative fill quantity.
     When: The payload is serialized to JSON and decoded through parse_message.
-    Then: The serialized frame retains the exact reported fill quantity.
+    Then: The serialized JSON frame retains the exact reported fill quantity.
     """
     event = _order_event(cumulative_filled_quantity=1.25)
 
     dumped = event.model_dump()
-    parsed = parse_message(event.to_json())
+    raw_json = event.to_json()
+    wire_payload = json.loads(raw_json)
+    parsed = parse_message(raw_json)
 
     assert dumped["cumulative_filled_quantity"] == pytest.approx(1.25)
+    assert wire_payload["cumulative_filled_quantity"] == pytest.approx(1.25)
     assert isinstance(parsed, OrderEventData)
     assert parsed.cumulative_filled_quantity == pytest.approx(1.25)
 
