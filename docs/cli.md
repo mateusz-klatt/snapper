@@ -2404,6 +2404,7 @@ snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
   contiguous, gap-free execution range proof, so restoring executions is
   refused. An anchor-aware offline replay is required before executions
   can be restored; that path does not yet exist.
+- **User exception (restore refused):** `snapper restore --table users` fails closed with `UserRestoreUnsupportedError` because `user_trading_caps` is not archived, so restoring `users` alone would reintroduce accounts without their trading limits until a paired `users+caps` archive protocol exists.
 
 ## Encryption Management
 
