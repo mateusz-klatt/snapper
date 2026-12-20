@@ -182,6 +182,8 @@ from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.execution_chain import ExecutionChainRecord
 from snapper.application.portfolio.execution_chain import execution_row_digest
 from snapper.application.portfolio.execution_chain import extend_execution_chain
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.never_submitted_commands import NEVER_SUBMITTED_COMMAND_DIGESTS
 from snapper.application.portfolio.pnl_anchor_identity import normalize_portfolio_pnl_valuation_ccy
 from snapper.application.portfolio.pnl_anchor_identity import (
@@ -30995,6 +30997,10 @@ class SQLAlchemyRepository(Repository):
         backdated before its predecessor. In the normal case
         (``bus_time >= existing.timestamp``) the clamp is a no-op.
         """
+        if isinstance(filled_signed_qty, bool) or not math.isfinite(filled_signed_qty):
+            raise UnusableFillAmountError(
+                f"unusable paired-execution filled_signed_qty for {client_order_id}"
+            )
         result = await self._project_original_fill_fast(
             client_order_id,
             filled_signed_qty,
@@ -31511,6 +31517,10 @@ class SQLAlchemyRepository(Repository):
             if cum_fill <= 0.0:
                 continue
             compensated += direction * cum_fill
+        if not math.isfinite(compensated):
+            raise UnusableFillAmountError(
+                f"unusable paired-execution compensated quantity for leg {leg.public_id}"
+            )
         current_flatten_terminal = await self._current_flatten_is_terminal(
             s, current_flatten, trigger_client_order_id, trigger_terminal
         )
@@ -31636,19 +31646,21 @@ class SQLAlchemyRepository(Repository):
         cumulative than was actually filled.
         """
         result = await s.execute(
-            select(VenueEvent.cum_fill_size)
-            .where(
+            select(VenueEvent.cum_fill_size).where(
                 VenueEvent.client_order_id == client_order_id,
                 VenueEvent.event_type == "fill_observed",
                 VenueEvent.cum_fill_size.isnot(None),
             )
-            .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-            .limit(1)
         )
-        row = result.first()
-        if row is None:
-            return 0.0
-        return float(cast(float, row[0]))
+        values = result.scalars().all()
+        maximum = 0.0
+        for raw in values:
+            if not cumulative_fill_size_is_usable(raw):
+                raise UnusableFillAmountError(
+                    f"unusable cumulative fill size {raw!r} for {client_order_id}"
+                )
+            maximum = max(maximum, float(raw))
+        return maximum
 
     async def project_paired_execution_leg_terminal(
         self,
@@ -32744,12 +32756,14 @@ class SQLAlchemyRepository(Repository):
                     VenueEvent.cum_fill_size.isnot(None),
                 )
                 .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-                .limit(1)
             )
-            ve = result.scalars().first()
-            if ve is None:
+            events = result.scalars().all()
+            if not events:
                 return None
-            return self._venue_event_to_row(ve)
+            for ve in events:
+                if not cumulative_fill_size_is_usable(ve.cum_fill_size):
+                    return self._venue_event_to_row(ve)
+            return self._venue_event_to_row(events[0])
 
     async def get_fill_venue_events_for_order(self, client_order_id: str) -> list[VenueEventRow]:
         """Return all cumulative ``fill_observed`` venue events for an order.

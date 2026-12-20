@@ -1,11 +1,14 @@
 """Coordinator-side order-resolution guard: admission, proof-only release and alerts."""
 
+import math
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
+from uuid import uuid7
 
 import pytest
 from loguru import logger
@@ -14,7 +17,13 @@ from snapper.application.trade import order_resolution
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import HealthStatusEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
+from snapper.data.models import Symbol
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
+from snapper.data.order_resolution_store import FILL_WITHOUT_EXEC_ID
+from snapper.data.order_resolution_store import UNUSABLE_FILL_AMOUNTS
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -583,3 +592,202 @@ async def test_order_parked_for_review_blocks_exposure(
     await guard.refresh()
     assert guard.unresolved(SCOPE) == ["cid-r"]
     assert (await guard.resolve("cid-r")) == ResolutionProof("held")
+
+
+async def test_restart_parks_id_bearing_unusable_fill_and_honors_owner_review(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """Recover durable holds for identified fills with unusable amounts or cumulative sizes.
+
+    Given: an identified live fill with NaN fee and +inf cumulative size and no guard,
+        alongside a zero-quantity status row and a sound identified fill on another order,
+    When: startup recovery runs, an owner resets the guard, recovery runs again,
+        and a second malformed fill arrives,
+    Then: only the malformed fill parks with a finite quantity and UNUSABLE_FILL_AMOUNTS,
+        owner review prevents re-parking it, and a new malformed fill reopens gen 1.
+    """
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-zero",
+        exec_id="e-zero",
+        side="buy",
+        fill_size=0.0,
+        cum_fill_size=0.0,
+        fill_price=0.0,
+        fee=0.0,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-good",
+        exec_id="e-good",
+        side="buy",
+        fill_size=0.5,
+        cum_fill_size=0.5,
+        fill_price=100.0,
+        fee=0.01,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-bad",
+        exec_id="e-bad-1",
+        side="buy",
+        fill_size=0.5,
+        cum_fill_size=math.inf,
+        fill_price=100.0,
+        fee=math.nan,
+    )
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    open_rows = await guard._store.list_open()
+    assert [(row.key.client_order_id, row.hold_kind, row.quantity) for row in open_rows] == [
+        ("cid-bad", UNUSABLE_FILL_AMOUNTS, 0.5)
+    ]
+    assert guard.has_unbookable_fill(SCOPE)
+    with pytest.raises(OrderResolutionRefusalError):
+        await repository.insert_trade_command(command_row("cid-next", "created"))
+
+    async with repository.session() as session:
+        await release_by_owner(session, open_rows, ("owner", "verified"), NOW)
+        await session.commit()
+    guard.reset()
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    assert guard.unresolved_orders() == []
+
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-bad",
+        exec_id="e-bad-2",
+        side="buy",
+        fill_size=math.nan,
+        cum_fill_size=math.inf,
+        fill_price=100.0,
+    )
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    assert guard.key_of("cid-bad") == GuardKey(WALLET, "kraken", "cid-bad", 1)
+    assert guard.has_unbookable_fill(SCOPE)
+
+
+async def test_restart_merges_mixed_unbookable_hold_kinds_and_futures_multiplier_overflow(
+    guard: OrderResolutionGuard, repository: SQLAlchemyRepository
+) -> None:
+    """Keep FILL_WITHOUT_EXEC_ID precedence and detect futures multiplier overflows.
+
+    Given: one spot order with both an unusable identified fill and an unidentified fill,
+        a Kraken Futures order without catalog spec, and a Kraken Futures order whose
+        active linear contract_size overflows quote notional,
+    When: startup recovery runs and the owner releases the futures hold,
+    Then: the mixed order keeps FILL_WITHOUT_EXEC_ID, the catalog-less sound futures fill
+        is skipped, and the overflowing futures fill parks and clears after owner review.
+    """
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-mix",
+        exec_id="e-mix-bad",
+        side="buy",
+        fill_size=math.nan,
+        cum_fill_size=math.inf,
+        fill_price=100.0,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-mix",
+        side="buy",
+        fill_size=1.0,
+        fill_price=100.0,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-mix",
+        exec_id="e-mix-bad-after",
+        side="buy",
+        fill_size=0.5,
+        fill_price=100.0,
+        fee=math.nan,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-fut-nospec",
+        exchange="kraken_futures",
+        instrument="ETH-USD-PERP",
+        shard_key="kraken_futures.ETH-USD-PERP.live",
+        exec_id="e-fut-ok",
+        side="buy",
+        fill_size=1.0,
+        fill_price=100.0,
+    )
+    symbol_pid = str(uuid7())
+    inst_pid = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=symbol_pid,
+                native_symbol="BTC-USD-PERP",
+                base="BTC",
+                quote="USD",
+                created_at=NOW - timedelta(hours=1),
+                timestamp=NOW - timedelta(hours=1),
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=inst_pid,
+                symbol_public_id=symbol_pid,
+                exchange="kraken_futures",
+                timestamp=NOW - timedelta(hours=1),
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=2,
+            )
+        )
+        session.add(
+            InstrumentSpec(
+                public_id=str(uuid7()),
+                instrument_public_id=inst_pid,
+                timestamp=NOW - timedelta(hours=1),
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=3,
+                quantity_unit="contract_count",
+                contract_payoff_model="linear",
+                contract_value_currency="USD",
+                settlement_currency="USD",
+                contract_size=Decimal("1e20"),
+            )
+        )
+        await session.commit()
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-fut-ovf",
+        exchange="kraken_futures",
+        instrument="BTC-USD-PERP",
+        shard_key="kraken_futures.BTC-USD-PERP.live",
+        exec_id="e-fut-ovf",
+        side="buy",
+        fill_size=1e200,
+        fill_price=1e100,
+        fee=0.0,
+    )
+
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    open_by_cid = {row.key.client_order_id: row for row in await guard._store.list_open()}
+    assert set(open_by_cid) == {"cid-mix", "cid-fut-ovf"}
+    assert open_by_cid["cid-mix"].hold_kind == FILL_WITHOUT_EXEC_ID
+    assert open_by_cid["cid-fut-ovf"].hold_kind == UNUSABLE_FILL_AMOUNTS
+
+    async with repository.session() as session:
+        await release_by_owner(session, [open_by_cid["cid-fut-ovf"]], ("owner", "verified"), NOW)
+        await session.commit()
+    guard.reset()
+    await guard.restore_unbookable_fills(repository, lambda _shard: True)
+    assert set(guard.unresolved_orders()) == {"cid-mix"}

@@ -16,6 +16,8 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
+from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.types import ExchangeEnum
@@ -82,6 +84,10 @@ def _execution(size: float, price: float, fee: float) -> ExecutionData:
         (0.1, 100.0, False, False),
         (1e300, 1e8, 1e308, False),
         (1e300, 1e8, -1e308, False),
+        (10**400, 1.0, 0.0, False),
+        (1.0, 10**400, 0.0, False),
+        (1.0, 1.0, 10**400, False),
+        (10**200, 10**200, 0.0, False),
         (None, 100.0, 0.0, False),
         (0.1, "100", 0.0, False),
         (0.1, 100.0, "0", False),
@@ -108,6 +114,11 @@ def test_amount_rule(size: object, price: object, fee: object, usable: bool) -> 
         (1e200, 1e100, 0.0, Decimal("1e20"), False),
         (1.0, 1e300, 0.0, 1e20, False),
         (1e200, 1e100, 0.0, 1e20, False),
+        (1.0, 1.0, 0.0, Decimal("1e400"), False),
+        (1.4856968056713353e308, 1.1, 0.0, Decimal("1.1"), False),
+        (1.7976931348623157e308, 1.0, 0.0, Decimal("1.0000000000000001"), False),
+        (1e308, 0.1, 0.0, Decimal("2"), False),
+        (1e308, 0.1, 0.0, 2.0, False),
     ],
 )
 def test_amount_rule_with_multiplier(
@@ -124,6 +135,26 @@ def test_amount_rule_with_multiplier(
     Then: finite multiplied notionals pass and overflowing products are rejected.
     """
     assert fill_amounts_are_usable(size, price, fee, multiplier=multiplier) is usable
+
+
+def test_portfolio_close_flat_price_with_large_scaled_quantity_stays_finite() -> None:
+    """Avoid inf * 0.0 NaN poisoning when closing a futures position at entry price.
+
+    Given: a PortfolioTracker holding a position with contract multiplier 2.0,
+    When: a fill closes the position at the exact entry price and another closes with P&L,
+    Then: realized_pnl remains finite instead of becoming NaN.
+    """
+    tracker = PortfolioTracker(cash=1e308)
+    tracker.set_contract_multiplier("BTC-USD-PERP", 2.0)
+    tracker.update_fill("BTC-USD-PERP", "buy", 1e308, 0.1, fee=0.0)
+    tracker.update_fill("BTC-USD-PERP", "sell", 1e308, 0.1, fee=0.0)
+    pos = tracker.positions["BTC-USD-PERP"]
+    assert pos.quantity == 0.0
+    assert math.isfinite(pos.realized_pnl) and pos.realized_pnl == 0.0
+
+    tracker.update_fill("BTC-USD-PERP", "buy", 10.0, 100.0, fee=0.0)
+    tracker.update_fill("BTC-USD-PERP", "sell", 10.0, 105.0, fee=0.0)
+    assert tracker.positions["BTC-USD-PERP"].realized_pnl == pytest.approx(100.0)
 
 
 @pytest.mark.parametrize(
@@ -150,6 +181,20 @@ def test_cumulative_fill_size_rule(size: object, usable: bool) -> None:
     Then: only non-negative finite non-boolean numbers pass.
     """
     assert cumulative_fill_size_is_usable(size) is usable
+
+
+@pytest.mark.parametrize(
+    ("size", "usable"),
+    [(None, True), (0.0, True), (2.5, True), (-0.1, False), (math.nan, False), (math.inf, False)],
+)
+def test_optional_cumulative_fill_size_rule(size: object, usable: bool) -> None:
+    """Allow explicit None while rejecting invalid persisted cumulative fill sizes.
+
+    Given: optional persisted cumulative fill values,
+    When: optional_cumulative_fill_size_is_usable checks them,
+    Then: None and non-negative finite numbers pass; negative and non-finite fail.
+    """
+    assert optional_cumulative_fill_size_is_usable(size) is usable
 
 
 @pytest.mark.parametrize(("size", "price", "fee"), _UNUSABLE)
@@ -229,6 +274,18 @@ def test_recovery_refuses_a_non_finite_fee() -> None:
     )
     assert not TraderCoordinator._fill_events_sound([futures_event])
     assert OrderResolutionGuard.blocks_replay(futures_event)
+    bad_cum_event = cast(
+        VenueEventRow,
+        dict(_fill(3)) | {"fill_size": 0.5, "fill_price": 100.0, "cum_fill_size": math.inf},
+    )
+    assert not TraderCoordinator._fill_events_sound([bad_cum_event])
+    assert OrderResolutionGuard.blocks_replay(bad_cum_event)
+    none_cum_event = cast(
+        VenueEventRow,
+        dict(_fill(4)) | {"fill_size": 0.5, "fill_price": 100.0, "cum_fill_size": None},
+    )
+    assert TraderCoordinator._fill_events_sound([none_cum_event])
+    assert not OrderResolutionGuard.blocks_replay(none_cum_event)
 
 
 def test_trade_service_refuses_unusable_fills_without_mutation() -> None:

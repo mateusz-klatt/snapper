@@ -255,6 +255,7 @@ class PortfolioTracker:
             pnl_per_unit = fill_price - pos.average_price
             if pos.quantity < 0:
                 pnl_per_unit = pos.average_price - fill_price
-            pos.realized_pnl += close_qty * multiplier * pnl_per_unit
+            if pnl_per_unit != 0.0:
+                pos.realized_pnl += close_qty * (pnl_per_unit * multiplier)
         if overshoot > EPSILON_PICO:
             pos.average_price = fill_price

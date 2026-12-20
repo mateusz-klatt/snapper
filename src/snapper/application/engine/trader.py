@@ -69,6 +69,7 @@ from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
+from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.process_manager.models import RegisterableProcess
@@ -1082,7 +1083,16 @@ class TraderCoordinator(RegisterableProcess):
         """
         event = await repository.get_max_cumulative_fill_venue_event(client_order_id)
         if event is not None:
-            cum_fill_size = event["cum_fill_size"] or 0.0
+            raw_cum = event.get("cum_fill_size")
+            if not optional_cumulative_fill_size_is_usable(raw_cum):
+                logger.error(
+                    "ZMQTrader: refusing paired-leg recovery for {}: unusable cum_fill_size={!r}",
+                    client_order_id,
+                    raw_cum,
+                )
+                self._recovery_certification_failed = True
+                return
+            cum_fill_size = float(raw_cum) if raw_cum is not None else 0.0
             signed_qty = cum_fill_size if leg["side"] == TradeSideEnum.BUY else -cum_fill_size
             new_status = (
                 PairedExecutionLegStatusEnum.FILLED.value
@@ -1100,12 +1110,20 @@ class TraderCoordinator(RegisterableProcess):
                 last_venue_event_id=event["id"],
             )
         if _bootstrap_settings.paired_execution_guard_enabled:
-            await repository.reproject_paired_execution_leg_compensation(
-                leg["public_id"],
-                now,
-                self._tracker.session_id,
-                self._tracker.next_sequence(f"paired.comp.recover.{leg['public_id']}"),
-            )
+            try:
+                await repository.reproject_paired_execution_leg_compensation(
+                    leg["public_id"],
+                    now,
+                    self._tracker.session_id,
+                    self._tracker.next_sequence(f"paired.comp.recover.{leg['public_id']}"),
+                )
+            except UnusableFillAmountError as exc:
+                logger.error(
+                    "ZMQTrader: refusing paired-leg compensation recovery for {}: {}",
+                    leg["public_id"],
+                    exc,
+                )
+                self._recovery_certification_failed = True
 
     async def _recover_paired_execution_guard_state(self) -> None:
         """Rebuild paired-execution guard in-memory state from the DB on startup.
@@ -2384,6 +2402,7 @@ class TraderCoordinator(RegisterableProcess):
                     event.get("fee"),
                     multiplier=parse_positive_decimal(event.get("linear_contract_size")),
                 )
+                or not optional_cumulative_fill_size_is_usable(event.get("cum_fill_size"))
                 or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
             ):
                 return False

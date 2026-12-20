@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from math import isclose
 from math import isfinite
 from typing import Final
@@ -37,15 +38,22 @@ from sqlalchemy import exists
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import linear_contract_size
+from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
 from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import OrderResolutionFact
 from snapper.data.models import OrderResolutionGuard
+from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
@@ -1106,24 +1114,104 @@ def guard_row_for_order(order: OrderRow) -> OrderResolutionGuardInsertRow | None
     }
 
 
+def _is_zero_quantity_fill_observation(event: VenueEvent) -> bool:
+    """Return True for a zero-quantity, zero-fee fill_observed status row."""
+    size_zero = event.fill_size is None or (
+        cumulative_fill_size_is_usable(event.fill_size) and event.fill_size == 0
+    )
+    cum_zero = event.cum_fill_size is None or (
+        cumulative_fill_size_is_usable(event.cum_fill_size) and event.cum_fill_size == 0
+    )
+    fee_zero = event.fee is None or (
+        isinstance(event.fee, int | float) and not isinstance(event.fee, bool) and event.fee == 0
+    )
+    return (
+        size_zero
+        and cum_zero
+        and fee_zero
+        and (event.fill_size is not None or event.cum_fill_size is not None)
+    )
+
+
+async def futures_fill_multiplier(session: AsyncSession, event: VenueEvent) -> Decimal | None:
+    """Resolve the active linear contract multiplier for a Kraken Futures fill.
+
+    Args:
+        session: Open database session.
+        event: Durable ``fill_observed`` row.
+
+    Returns:
+        Positive linear contract multiplier when an active Kraken Futures spec
+        exists at the fill's observation time, otherwise None.
+    """
+    if event.exchange != ExchangeEnum.KRAKEN_FUTURES:
+        return None
+    as_of = event.venue_timestamp or event.received_at
+    spec = await session.scalar(
+        select(InstrumentSpec)
+        .join(Instrument, Instrument.public_id == InstrumentSpec.instrument_public_id)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .where(
+            Symbol.native_symbol == event.instrument,
+            Symbol.timestamp <= as_of,
+            Symbol.known_to > as_of,
+            Instrument.exchange == ExchangeEnum.KRAKEN_FUTURES,
+            Instrument.timestamp <= as_of,
+            Instrument.known_to > as_of,
+            InstrumentSpec.timestamp <= as_of,
+            InstrumentSpec.known_to > as_of,
+        )
+        .limit(1)
+    )
+    if spec is None:
+        return None
+    return linear_contract_size(spec.quantity_unit, spec.contract_payoff_model, spec.contract_size)
+
+
+def unbookable_live_fill_hold_kind(
+    event: VenueEvent, *, multiplier: Decimal | None = None
+) -> str | None:
+    """Return the unbookable hold kind for a live fill_observed row, or None when sound.
+
+    Args:
+        event: Durable ``fill_observed`` row from ``venue_events``.
+        multiplier: Linear contract multiplier for Kraken Futures fills, when known.
+
+    Returns:
+        ``FILL_WITHOUT_EXEC_ID`` for an unidentified fill, ``UNUSABLE_FILL_AMOUNTS``
+        for an identified fill whose amounts or optional cumulative size are unusable,
+        or None when the observation is bookable or a zero-quantity status row.
+    """
+    if _is_zero_quantity_fill_observation(event):
+        return None
+    if not (event.exec_id or event.trade_id):
+        return FILL_WITHOUT_EXEC_ID
+    unusable = not fill_amounts_are_usable(
+        event.fill_size, event.fill_price, event.fee, multiplier=multiplier
+    ) or not optional_cumulative_fill_size_is_usable(event.cum_fill_size)
+    return UNUSABLE_FILL_AMOUNTS if unusable else None
+
+
 async def _review_detail(session: AsyncSession, guard: OpenGuard) -> JsonObject | None:
-    """Snapshot the exact unidentified observations covered by an owner review.
+    """Snapshot the exact unbookable observations covered by an owner review.
 
     An insert may commit after the reset with an older timestamp or a lower
     sequence number. Only the public IDs visible in this transaction qualify.
     """
     if guard.hold_kind not in UNBOOKABLE_FILL_HOLD_KINDS:
         return None
-    ids: JsonArray = [
-        event.public_id
-        for event in await scoped_events(session, guard.key)
-        if event.wallet_public_id
-        and event.instrument == guard.instrument
-        and event.side == guard.side
-        and event.event_type == "fill_observed"
-        and not event.exec_id
-        and not event.trade_id
-    ]
+    ids: JsonArray = []
+    for event in await scoped_events(session, guard.key):
+        if not (
+            event.wallet_public_id
+            and event.instrument == guard.instrument
+            and event.side == guard.side
+            and event.event_type == "fill_observed"
+        ):
+            continue
+        multiplier = await futures_fill_multiplier(session, event)
+        if unbookable_live_fill_hold_kind(event, multiplier=multiplier) is not None:
+            ids.append(event.public_id)
     return {"reviewed_fill_ids": ids}
 
 

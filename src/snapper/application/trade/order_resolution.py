@@ -29,10 +29,11 @@ from typing import Final
 
 from loguru import logger
 from sqlalchemy import String
-from sqlalchemy import func
 from sqlalchemy import select
 
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.strategy_order_cap import parse_positive_decimal
@@ -46,7 +47,9 @@ from snapper.data.order_resolution_store import GuardRepository
 from snapper.data.order_resolution_store import OpenGuard
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import ResolutionProof
+from snapper.data.order_resolution_store import futures_fill_multiplier
 from snapper.data.order_resolution_store import reviewed_unidentified_fills
+from snapper.data.order_resolution_store import unbookable_live_fill_hold_kind
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import VenueEventRow
 
@@ -109,6 +112,22 @@ def _from_open(guard: OpenGuard) -> _Tracked:
         guard.booked,
         unbookable=guard.hold_kind in UNBOOKABLE_FILL_HOLD_KINDS,
     )
+
+
+def _sanitized_recovery_quantity(event: VenueEvent) -> float:
+    """Return a finite non-negative guard quantity for a recovered unbookable fill."""
+    if cumulative_fill_size_is_usable(event.cum_fill_size):
+        return float(event.cum_fill_size)
+    if cumulative_fill_size_is_usable(event.fill_size):
+        return float(event.fill_size)
+    return 0.0
+
+
+def _merge_unbookable_hold_kind(existing: str | None, incoming: str) -> str:
+    """Prefer ``FILL_WITHOUT_EXEC_ID`` when an order has both unbookable fill kinds."""
+    if existing == FILL_WITHOUT_EXEC_ID or incoming == FILL_WITHOUT_EXEC_ID:
+        return FILL_WITHOUT_EXEC_ID
+    return incoming
 
 
 class OrderResolutionGuard:
@@ -331,9 +350,11 @@ class OrderResolutionGuard:
     ) -> None:
         """Park live fills persisted before a crash or a lost publication.
 
-        A terminal order may be absent from active orders or already released
-        by proof. Only an audited reset covering the observation ends review.
-        Replay still requires a durable execution or trade ID on the fill.
+        Covers both unidentified fills (missing ``exec_id`` and ``trade_id``)
+        and identified fills carrying unusable amounts or invalid cumulative
+        quantities. A terminal order may be absent from active orders or
+        already released by proof. Only an audited reset covering the
+        observation ends review.
 
         Args:
             repository: Source of execution observations and owner resets.
@@ -344,43 +365,52 @@ class OrderResolutionGuard:
             .where(
                 VenueEvent.mode == "live",
                 VenueEvent.event_type == "fill_observed",
-                func.coalesce(VenueEvent.exec_id, "") == "",
-                func.coalesce(VenueEvent.trade_id, "") == "",
                 VenueEvent.wallet_public_id.cast(String) != "",
                 VenueEvent.client_order_id != "",
                 VenueEvent.side.in_(("buy", "sell")),
-                (VenueEvent.fill_size > 0) | (VenueEvent.cum_fill_size > 0),
             )
             .order_by(VenueEvent.id)
         )
+        rows: dict[tuple[GuardKey, str], OrderResolutionGuardInsertRow] = {}
+        pending: dict[tuple[GuardKey, str], set[str]] = {}
+        kinds: dict[tuple[GuardKey, str], str] = {}
         async with repository.session() as session:
             events = (await session.scalars(query)).all()
             reviewed = await reviewed_unidentified_fills(session)
-        rows: dict[tuple[GuardKey, str], OrderResolutionGuardInsertRow] = {}
-        pending: dict[tuple[GuardKey, str], set[str]] = {}
-        for event in events:
-            if not owns(event.shard_key):
-                continue
-            key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id or "")
-            scope = (key, event.instrument)
-            if event.public_id in reviewed.get(scope, set()):
-                continue
-            pending.setdefault(scope, set()).add(event.public_id)
-            rows[scope] = {
-                "wallet_public_id": key.wallet_public_id,
-                "exchange": key.exchange,
-                "client_order_id": key.client_order_id,
-                "instrument": event.instrument,
-                "side": event.side or "",
-                "quantity": event.cum_fill_size or event.fill_size or 0.0,
-                "opened_at": event.received_at,
-            }
+            for event in events:
+                if not owns(event.shard_key):
+                    continue
+                multiplier = await futures_fill_multiplier(session, event)
+                hold_kind = unbookable_live_fill_hold_kind(event, multiplier=multiplier)
+                if hold_kind is None:
+                    continue
+                key = GuardKey(event.wallet_public_id, event.exchange, event.client_order_id or "")
+                scope = (key, event.instrument)
+                if event.public_id in reviewed.get(scope, set()):
+                    continue
+                pending.setdefault(scope, set()).add(event.public_id)
+                kinds[scope] = _merge_unbookable_hold_kind(kinds.get(scope), hold_kind)
+                rows[scope] = {
+                    "wallet_public_id": key.wallet_public_id,
+                    "exchange": key.exchange,
+                    "client_order_id": key.client_order_id,
+                    "instrument": event.instrument,
+                    "side": event.side or "",
+                    "quantity": _sanitized_recovery_quantity(event),
+                    "opened_at": event.received_at,
+                }
         for scope, row in rows.items():
+            hold_kind = kinds[scope]
+            reason = (
+                "unidentified fill during recovery"
+                if hold_kind == FILL_WITHOUT_EXEC_ID
+                else "unusable fill amounts during recovery"
+            )
             await self._store.park_for_review(
                 row,
-                "unidentified fill during recovery",
+                reason,
                 self._clock(),
-                (FILL_WITHOUT_EXEC_ID, "engine"),
+                (hold_kind, "engine"),
                 observation_ids=pending[scope],
             )
         await self.refresh()
@@ -391,19 +421,21 @@ class OrderResolutionGuard:
 
         An owner reset permits new entries after reconciliation. It supplies
         no execution identity for an earlier observation and does not repair
-        unusable amounts. Replaying such a row could double-count or corrupt
-        position state.
+        unusable amounts or cumulative sizes. Replaying such a row could
+        double-count or corrupt position state.
 
         Args:
             event: Durable venue observation or execution replay row.
 
         Returns:
             True for a live fill lacking both native identifiers or carrying
-            unusable fill amounts.
+            unusable fill amounts or an invalid cumulative quantity.
         """
         if event["event_type"] != "fill_observed" or event["mode"] != "live":
             return False
         if not (event.get("exec_id") or event.get("trade_id")):
+            return True
+        if not optional_cumulative_fill_size_is_usable(event.get("cum_fill_size")):
             return True
         return not fill_amounts_are_usable(
             event.get("fill_size"),

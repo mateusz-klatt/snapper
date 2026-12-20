@@ -33,11 +33,16 @@ class UnusableFillAmountError(ValueError):
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    """Return True for a finite int or float, excluding booleans."""
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    """Return True for a finite int or float representable as float, excluding booleans."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
-def cumulative_fill_size_is_usable(size: object) -> bool:
+def cumulative_fill_size_is_usable(size: object) -> TypeGuard[int | float]:
     """Check that a fill's cumulative quantity can safely project to guards and paired legs.
 
     Args:
@@ -49,22 +54,44 @@ def cumulative_fill_size_is_usable(size: object) -> bool:
     return _is_finite_number(size) and size >= 0
 
 
-def _fill_notional(
+def optional_cumulative_fill_size_is_usable(size: object) -> bool:
+    """Check an optional persisted cumulative fill quantity, preserving explicit None.
+
+    Args:
+        size: Persisted cumulative filled quantity, or None for legacy observations.
+
+    Returns:
+        True when absent (None) or a finite, non-negative, non-boolean number.
+    """
+    return size is None or cumulative_fill_size_is_usable(size)
+
+
+def _fill_notionals(
     size: int | float, price: int | float, multiplier: Decimal | float | None
-) -> float | None:
-    """Return the finite quote notional for a fill, or None on overflow."""
+) -> tuple[float, ...] | None:
+    """Return finite quote notionals for every live and replay booking path, or None on overflow."""
+    size_f = float(size)
+    price_f = float(price)
     if multiplier is None:
-        notional = float(size * price)
-        return notional if math.isfinite(notional) else None
-    if isinstance(multiplier, Decimal):
-        unit_price = float(price) * float(multiplier)
-        notional = float(Decimal(str(size)) * multiplier * Decimal(str(price)))
-    else:
-        unit_price = float(price * multiplier)
-        notional = float(size * unit_price)
-    if not (math.isfinite(unit_price) and math.isfinite(notional)):
+        notional = size_f * price_f
+        return (notional,) if math.isfinite(notional) else None
+    mult_f = float(multiplier)
+    unit_price = price_f * mult_f
+    scaled_size = size_f * mult_f
+    float_notional = size_f * unit_price
+    if not (
+        math.isfinite(mult_f)
+        and math.isfinite(unit_price)
+        and math.isfinite(scaled_size)
+        and math.isfinite(float_notional)
+    ):
         return None
-    return notional
+    if isinstance(multiplier, Decimal):
+        decimal_notional = float(Decimal(str(size)) * multiplier * Decimal(str(price)))
+        if not math.isfinite(decimal_notional):
+            return None
+        return (float_notional, decimal_notional)
+    return (float_notional,)
 
 
 def fill_amounts_are_usable(
@@ -84,8 +111,8 @@ def fill_amounts_are_usable(
 
     Returns:
         True when size and price are positive, non-boolean finite numbers and
-        their multiplier-adjusted notional and fee-adjusted cash deltas stay
-        finite.
+        their multiplier-adjusted live/replay notionals, scaled quantities, and
+        fee-adjusted cash deltas stay finite.
     """
     if not _is_finite_number(size) or not _is_finite_number(price):
         return False
@@ -93,12 +120,16 @@ def fill_amounts_are_usable(
         return False
     if fee is not None and not _is_finite_number(fee):
         return False
-    notional = _fill_notional(size, price, multiplier)
-    if notional is None:
+    notionals = _fill_notionals(size, price, multiplier)
+    if notionals is None:
         return False
     if fee is None:
         return True
-    return math.isfinite(notional + fee) and math.isfinite(notional - fee)
+    fee_f = float(fee)
+    return all(
+        math.isfinite(notional + fee_f) and math.isfinite(notional - fee_f)
+        for notional in notionals
+    )
 
 
 class AmbiguousSpotFinancingError(ValueError):

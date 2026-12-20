@@ -6,6 +6,7 @@ compare-and-swap transitions, and halt clearing against an in-memory
 aiosqlite database.
 """
 
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC
@@ -21,6 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
@@ -4702,3 +4704,101 @@ class TestGetFillVenueEventsForOrder:
         """No rows for the id returns an empty list; foreign ids never leak."""
         await _insert_fill_event(_repo, client_order_id="cid-hist-other", cum_fill_size=2.0)
         assert await _repo.get_fill_venue_events_for_order("cid-hist-3") == []
+
+
+@pytest.mark.asyncio
+async def test_paired_leg_fill_and_compensation_reject_unusable_cumulatives(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Reject nonfinite, negative or overflowing paired-leg cumulative fills without mutation.
+
+    Given: armed paired legs and flatten commands with persisted +inf, negative,
+        and float-overflowing cumulative fill sizes,
+    When: project_paired_execution_leg_fill, get_max_cumulative_fill_venue_event,
+        and reproject_paired_execution_leg_compensation run,
+    Then: UnusableFillAmountError is raised or the unusable row is surfaced,
+        and the leg's filled and compensated quantities stay unchanged.
+    """
+    leg_id = _pid(390)
+    orig_cmd_id = _pid(790)
+    await _insert_created_command(_repo, public_id=orig_cmd_id, correlation_id=_pid(100))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_id,
+            side="buy",
+            command_public_id=orig_cmd_id,
+            client_order_id="cid-orig-unusable",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=0.0,
+        )
+    )
+    for bad_qty in (math.inf, math.nan, True):
+        with pytest.raises(UnusableFillAmountError):
+            await _repo.project_paired_execution_leg_fill(
+                "cid-orig-unusable",
+                bad_qty,
+                PairedExecutionLegStatusEnum.FILLED.value,
+                _T1,
+                _NEXT_SESSION_ID,
+                1,
+            )
+
+    await _insert_fill_event(_repo, client_order_id="cid-mixed-bad", cum_fill_size=1.0)
+    await _insert_fill_event(_repo, client_order_id="cid-mixed-bad", cum_fill_size=-0.5)
+    flagged = await _repo.get_max_cumulative_fill_venue_event("cid-mixed-bad")
+    assert flagged is not None and flagged["cum_fill_size"] == -0.5
+
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(890),
+        supersedes_command_id=orig_cmd_id,
+        client_order_id="flat-inf",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-inf", cum_fill_size=math.inf, side="sell")
+    with pytest.raises(UnusableFillAmountError):
+        await _repo.reproject_paired_execution_leg_compensation(leg_id, _T1, _NEXT_SESSION_ID, 2)
+    active = await _active_leg_versions(_repo, leg_id, _T2)
+    assert active[0].filled_signed_qty == 0.0
+    assert active[0].compensated_signed_qty == 0.0
+
+    leg_overflow = _pid(391)
+    orig_cmd_overflow = _pid(791)
+    await _insert_created_command(_repo, public_id=orig_cmd_overflow, correlation_id=_pid(101))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_overflow,
+            side="buy",
+            command_public_id=orig_cmd_overflow,
+            client_order_id="cid-orig-ovf",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=1.0,
+            group_public_id=_pid(101),
+            leg_index=0,
+        )
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(891),
+        supersedes_command_id=orig_cmd_overflow,
+        client_order_id="flat-ovf-1",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(892),
+        supersedes_command_id=orig_cmd_overflow,
+        client_order_id="flat-ovf-2",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-ovf-1", cum_fill_size=1e308, side="sell")
+    await _insert_fill_event(_repo, client_order_id="flat-ovf-2", cum_fill_size=1e308, side="sell")
+    with pytest.raises(UnusableFillAmountError):
+        await _repo.reproject_paired_execution_leg_compensation(
+            leg_overflow, _T1, _NEXT_SESSION_ID, 3
+        )
+    overflow_active = await _active_leg_versions(_repo, leg_overflow, _T2)
+    assert overflow_active[0].compensated_signed_qty == 0.0
