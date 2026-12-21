@@ -22,6 +22,7 @@ from tests.application.engine.test_seen_execution_aliases import _SHARD
 from tests.application.engine.test_seen_execution_aliases import _WALLET
 from tests.application.engine.test_seen_execution_aliases import _coord_with_events
 from tests.application.engine.test_seen_execution_aliases import _fill
+from tests.helpers.order_resolution import WALLET as UUID_WALLET
 
 
 def _live_event(durable: VenueEventRow) -> VenueEventRow:
@@ -283,6 +284,57 @@ def test_live_alias_binding_preserves_cumulative_publish_absorption() -> None:
     assert resolved is durable
     assert fill_aliases(resolved) == ("E-2", "T-2")
     assert live == original
+
+
+def test_fill_alias_binding_matches_equivalent_wallet_uuid_spellings() -> None:
+    """Treat equivalent wallet UUID spellings as one witness without changing it.
+
+    Given: The oldest durable row stores the wallet with a compact uppercase UUID.
+    When: A redelivery and its publication supply the same UUID in canonical form.
+    Then: The replay agrees with the checkpoint and the oldest witness binds the publication.
+    """
+    durable = _fill(1)
+    compact_wallet = UUID_WALLET.replace("-", "").upper()
+    durable["wallet_public_id"] = compact_wallet
+    redelivery = durable.copy()
+    redelivery["wallet_public_id"] = UUID_WALLET
+    live = _live_event(redelivery)
+    events = [durable, redelivery]
+
+    assert resolve_live_fill_event(live, events) is durable
+    assert aliases_cover_same_fills(["E-1"], ["T-1"], events)
+    assert durable["wallet_public_id"] == compact_wallet
+
+
+@pytest.mark.parametrize(
+    ("wallet", "other_wallet"),
+    [
+        (UUID_WALLET, "00000000-0000-7000-8000-000000000002"),
+        ("legacy-wallet", "LEGACY-WALLET"),
+        (None, ""),
+    ],
+)
+def test_fill_alias_binding_preserves_distinct_wallet_ids(
+    wallet: str | None, other_wallet: str
+) -> None:
+    """Keep distinct UUIDs, opaque IDs and missing wallets separate.
+
+    Given: Two fill observations differ only in wallet identity.
+    When: They claim the same native alias or one is compared with the other's publication.
+    Then: The resolver rejects incompatible durable witnesses and opposing publications.
+    """
+    durable = _fill(1)
+    if wallet is None:
+        del durable["wallet_public_id"]
+    else:
+        durable["wallet_public_id"] = wallet
+    other = durable.copy()
+    other["wallet_public_id"] = other_wallet
+
+    with pytest.raises(ValueError, match="ambiguous execution alias"):
+        resolve_live_fill_event(_live_event(durable), [durable, other])
+    with pytest.raises(ValueError, match="live execution contradicts its durable fill witness"):
+        resolve_live_fill_event(_live_event(other), [durable])
 
 
 def test_idless_publication_requires_one_exact_durable_fill() -> None:

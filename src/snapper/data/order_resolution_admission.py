@@ -24,6 +24,7 @@ from typing import Final
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.types import ExchangeEnum
@@ -38,13 +39,17 @@ from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 
 REFUSAL_CODE: Final = "order-resolution-pending"
-EXIT_RETRYABLE_CODES: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {REFUSAL_CODE}
+EXIT_RETRYABLE_CODES: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {
+    REFUSAL_CODE,
+    LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+}
 """Refusals that a protective or one-shot exit retries, as later evidence can clear them.
 
 An unresolved order on the scope closes on its own, and a fresh wallet snapshot
-can prove the exit before that. Giving up on the first refusal would leave the
-position without its exit. The plan service alerts while a protective close
-waits, and a one-shot sell stops retrying at its exit deadline.
+can prove the exit before that. Wallet evidence that is missing, stale or
+unreadable comes back with the next good account read. Giving up on the first
+refusal would leave the position without its exit. The plan service alerts while
+a protective close waits, and a one-shot sell stops retrying at its exit deadline.
 """
 LIVE_CREATE_TYPES: Final = frozenset({"create", "submit"})
 

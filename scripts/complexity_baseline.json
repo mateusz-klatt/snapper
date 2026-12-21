@@ -197,11 +197,6 @@
         "PLR0913": 6
       }
     },
-    "src/snapper/application/notify/apns_client.py": {
-      "ApnsClientPool.send": {
-        "PLR0913": 7
-      }
-    },
     "src/snapper/application/notify/portfolio_drift_paging.py": {
       "build_open_portfolio_drift_alert_rows": {
         "PLR0913": 8

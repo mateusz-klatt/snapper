@@ -1464,10 +1464,11 @@ async def _refuse_admitted_leg(
     """End the round trip on a refusal, or release the exit claim for another poll.
 
     The sell only closes the proven long. An unreadable halt latch, a
-    reduction that is not provable yet, or an unresolved order on the scope
-    returns the journal to ``buy_filled``, so the next poll claims the exit
-    again with fresh evidence until the exit deadline. Every other refusal,
-    and any refusal of the buy, is an incident.
+    reduction that is not provable yet, an unresolved order on the scope, or
+    wallet evidence that is stale or unreadable returns the journal to
+    ``buy_filled``, so the next poll claims the exit again with fresh evidence
+    until the exit deadline. Every other refusal, and any refusal of the buy,
+    is an incident.
 
     Args:
         session: Reserved write transaction.

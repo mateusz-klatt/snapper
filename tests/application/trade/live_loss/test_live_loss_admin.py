@@ -1133,10 +1133,10 @@ async def _blocked_by(session: AsyncSession, holder: int, lock: str) -> int:
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
 async def test_pg_send_sampler_and_real_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Order a real credential update between two readers that share the halt.
+    """Order a real credential rotation behind a guarded send during sampling.
 
     Given the sampler holds the halt and a send is waiting with a pinned credential,
-    When a real rotation queues behind that send before the sampler pins its key,
+    When the rotation queues on the send's wallet advisory fence,
     Then the stop wins, no task deadlocks and the old executor stops writing.
     """
     async with _postgresql_case(monkeypatch) as case:
@@ -1161,7 +1161,7 @@ async def test_pg_send_sampler_and_real_rotation(monkeypatch: pytest.MonkeyPatch
                     revision.public_id, "rotated", "test", str(uuid7()), 1, datetime.now(UTC)
                 )
             )
-            await _blocked_by(session, claimant, "transactionid")
+            await _blocked_by(session, claimant, "advisory")
             assert (
                 await store_observation(
                     LiveLossStore(session, revision.wallet_public_id),

@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC
 from datetime import datetime
 from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import pytest
 
@@ -229,13 +230,13 @@ async def test_shadow_divergence_and_post_await_failure_isolate_one_shard(
             "id": coord.trade_service.next_synthetic_event_id(shard_key),
         }
     )
-    await coord._sync_fill_to_trade_service(publication, live, live_event)
+    await coord._sync_fill_to_trade_service(publication, live, live_event, 0.0)
     assert await coord._commit_checkpoint(shard_key) is None
     assert await coord._commit_checkpoint(sibling_shard) is not None
     coord._unbooked_fills.pop(shard_key, None)
     coord._failed_recovery_shard_prefixes.clear()
     coord._failed_recovery_identities.clear()
-    await coord._sync_fill_to_trade_service(publication, live, live_event)
+    await coord._sync_fill_to_trade_service(publication, live, live_event, 0.0)
     assert shard_key not in coord._unbooked_fills
     assert await coord._commit_checkpoint(shard_key) is None
 
@@ -277,7 +278,10 @@ async def test_post_await_quarantine_refuses_checkpoint_and_watermark(
         "exec_id": "E-paper",
         "trade_id": "T-paper",
     }
-    await coord._sync_fill_to_trade_service(publication, non_live_eng, paper_event)
+    non_live_eng.position_qty = publication.last_size
+    await coord._sync_fill_to_trade_service(publication, non_live_eng, paper_event, 0.0)
+    assert coord._refuse_failed_recovery_shard(non_live_eng._shard_key)
+    assert not coord._fill_scope_diverged(non_live_eng._shard_key)
     persist_paper.assert_not_awaited()
     coord._failed_recovery_shard_prefixes.clear()
     coord._failed_recovery_identities.clear()
@@ -312,11 +316,11 @@ async def test_post_await_quarantine_refuses_checkpoint_and_watermark(
     monkeypatch.setattr(alias_repo, "get_consumed_fill_venue_event_id", fail_during_watermark)
     assert await coord._commit_checkpoint(shard_key, consumed_fill=publication) is None
     assert coord._consumed_venue_event_watermarks.get(shard_key, 0) == 0
-    await coord._record_applied_fill(publication, live, live_event, None, "kraken")
+    await coord._record_applied_fill(publication, live, live_event, None, 0.0)
     resolve_guard.assert_not_awaited()
 
 
-@pytest.mark.parametrize("case", ["E1", "E2", "control", "mismatch", "financing"])
+@pytest.mark.parametrize("case", ["E1", "E2", "control", "mismatch", "financing", "raised"])
 async def test_quarantine_isolates_diverged_raised_and_redelivered_fills(
     monkeypatch: pytest.MonkeyPatch,
     alias_repo: SQLAlchemyRepository,
@@ -349,7 +353,11 @@ async def test_quarantine_isolates_diverged_raised_and_redelivered_fills(
         coord.trade_service.apply_venue_event(
             {**event, "id": coord.trade_service.next_synthetic_event_id(shard_key)}
         )
-        await coord._sync_fill_to_trade_service(publication, live, event)
+        await coord._sync_fill_to_trade_service(publication, live, event, 0.0)
+    if case == "raised":
+        monkeypatch.setattr(
+            coord.trade_service, "apply_venue_event", Mock(side_effect=ValueError("invalid fold"))
+        )
     if case in {"mismatch", "financing"}:
         shadow = coord.trade_service._get_or_create_shard(shard_key)
         shadow.position.position_qty = 0.25
@@ -420,5 +428,148 @@ async def test_quarantine_cleanup_preserves_foreign_scoped_pending_bookings(
     coord.trade_service.apply_venue_event(
         {**event, "id": coord.trade_service.next_synthetic_event_id(shard_key)}
     )
-    await coord._sync_fill_to_trade_service(publication, live, event)
+    await coord._sync_fill_to_trade_service(publication, live, event, 0.0)
     assert coord._unbooked_fills.get(shard_key, []) == [other]
+
+
+@pytest.mark.parametrize(("side", "drift"), [("buy", 5e-10), ("sell", 0.25), ("sell", 0.0)])
+async def test_live_fill_requires_exact_starting_quantity(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository, side: str, drift: float
+) -> None:
+    """Reject drift even when a spot sale would flatten both positions.
+
+    Given: a live engine at zero and a shadow inventory with a possible discrepancy.
+    When: a spot execution arrives.
+    Then: only an aligned position produces a booking and a restartable checkpoint.
+    """
+    await seed_instrument(alias_repo, BTC, "BTC-USD", None)
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    key = live._shard_key
+    await fixtures._record_native_fill(alias_repo, live, 1, {"side": side})
+    (event,) = await alias_repo.get_venue_events_after(key, 0)
+    monkeypatch.setattr(
+        alias_repo, "get_fill_financing", AsyncMock(return_value={event["id"]: "spot"})
+    )
+    if drift:
+        shadow = coord.trade_service._get_or_create_shard(key)
+        shadow.position.position_qty = drift
+        shadow.position.entry_price = 80.0
+        shadow.pool_spot_financing = "spot"
+    fill = fixtures.trader_fixtures.fill("E1").model_copy(update={"side": side})
+    await coord._handle_execution_fill(fixtures._TOPIC, fill)
+    checkpoint = await alias_repo.get_checkpoint(key, datetime.now(UTC))
+    booked = await fixtures.trader_fixtures.guard_of(coord).booked_exec_keys(fixtures._KEY)
+    assert coord._refuse_failed_recovery_shard(key) is bool(drift)
+    if drift:
+        assert not booked and checkpoint is None
+    else:
+        assert booked == {"E1"} and checkpoint is not None
+        restored, _ = fixtures._wire_live_handler(monkeypatch, alias_repo)
+        restored._restore_trade_service_from_checkpoint(checkpoint, key, [])
+        assert await restored._checkpoint_fill_evidence_certain(key, fixtures.WALLET, checkpoint)
+
+
+@pytest.mark.parametrize("stage", ["dedupe", "witness", "financing"])
+async def test_divergence_during_fill_admission(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository, stage: str
+) -> None:
+    """Hold concurrent fills and sibling strategies without blocking unrelated shards.
+
+    Given: two strategies sharing a live recovery scope.
+    When: the scope diverges while the first fill awaits storage.
+    Then: neither strategy books a fill and the coordinator can still certify other scopes.
+    """
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    await fixtures._record_native_fill(alias_repo, live, 1)
+    shard = live._shard_key
+    publication = fixtures.trader_fixtures.fill("E1")
+    parsed = parse_shard_key(shard)
+    assert parsed is not None
+
+    async def diverge(*args: object) -> bool:
+        """Simulate another callback failing while admission waits on storage."""
+        coord._diverged_live_fill_shards.add(shard)
+        coord._failed_recovery_shard_prefixes.add(parsed[:4])
+        return False
+
+    method = {
+        "dedupe": "_fill_durably_booked",
+        "witness": "_find_live_fill_witness",
+        "financing": "_resolve_spot_fill_financing",
+    }[stage]
+    monkeypatch.setattr(coord, method, diverge)
+    await coord._handle_execution_fill(fixtures._TOPIC, publication)
+    assert live.position_qty == 0.0
+    assert not coord._unbooked_fills
+    sibling = f"{shard}.second"
+    assert coord._fill_scope_diverged(sibling)
+    monkeypatch.setattr(live, "_shard_key", sibling)
+    await coord._handle_execution_fill(fixtures._TOPIC, publication)
+    assert live.position_qty == 0.0
+    assert not coord._recovery_certification_failed
+    coord._discard_partial_recovery_state()
+    assert not coord._fill_scope_diverged(sibling)
+
+
+async def test_paper_alias_lookup_precedes_engine_mutation(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository
+) -> None:
+    """A failed paper alias lookup must leave both engine and shadow untouched.
+
+    Given: a paper engine with an empty position and no shadow state.
+    When: the alias store fails while resolving a published fill.
+    Then: both positions remain unchanged.
+    """
+    coord, engine = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    engine.exchange = ExchangeEnum.PAPER
+    lookup = AsyncMock(side_effect=OSError("lookup failed"))
+    monkeypatch.setattr(coord, "_resolve_live_fill_aliases", lookup)
+    with pytest.raises(OSError, match="lookup failed"):
+        await coord._process_owned_fill("paper", fixtures.trader_fixtures.fill("E1"), engine)
+    lookup.assert_awaited_once()
+    assert engine.position_qty == 0.0
+    assert not coord.trade_service.known_shard_keys()
+
+
+async def test_quarantine_preserves_paired_exposure(
+    monkeypatch: pytest.MonkeyPatch, alias_repo: SQLAlchemyRepository
+) -> None:
+    """Expose confirmed paired fills without booking a diverged position.
+
+    Given: a live position whose shadow already contains unrelated inventory.
+    When: the first fold fails and a second execution and a terminal arrive.
+    Then: both durable event IDs and the terminal reach the paired guard only.
+    """
+    await seed_instrument(alias_repo, BTC, "BTC-USD", None)
+    coord, live = fixtures._wire_live_handler(monkeypatch, alias_repo)
+    monkeypatch.setattr(coord, "msg_publisher", AsyncMock())
+    key = live._shard_key
+    project = AsyncMock()
+    terminal = AsyncMock()
+    monkeypatch.setattr(coord, "_project_paired_execution_leg_fill", project)
+    monkeypatch.setattr(coord, "_project_paired_execution_leg_terminal", terminal)
+    shadow = coord.trade_service._get_or_create_shard(key)
+    shadow.position.position_qty = 0.25
+    shadow.position.entry_price = 80.0
+    for sequence in (1, 2):
+        await fixtures._record_native_fill(alias_repo, live, sequence)
+        fill = fixtures.trader_fixtures.fill(f"E{sequence}").model_copy(
+            update={"size": float(sequence), "sequence_id": sequence}
+        )
+        await coord._handle_execution_fill(fixtures._TOPIC, fill)
+    events = await alias_repo.get_venue_events_after(key, 0)
+    assert [call.args[1]["id"] for call in project.await_args_list] == [e["id"] for e in events]
+    assert project.await_count == 2
+    await coord._handle_execution_fill(fixtures._TOPIC, fixtures.trader_fixtures.fill("unknown"))
+    for status in ("partial", "filled"):
+        status_only = fixtures.trader_fixtures.fill(None, status).model_copy(
+            update={"last_size": 0.0}
+        )
+        await coord._handle_execution_fill(fixtures._TOPIC, status_only)
+    terminal.assert_awaited_once_with("cid-1", "filled", None)
+    await coord._project_held_fill(status_only, coord._live_fill_event(status_only, live))
+    assert project.await_count == 2
+    assert live.position_qty == 1.0
+    assert not coord._unbooked_fills
+    assert await alias_repo.get_checkpoint(key, datetime.now(UTC)) is None
