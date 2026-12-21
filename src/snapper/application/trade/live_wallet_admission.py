@@ -32,6 +32,7 @@ from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.spot_financing_admission import SpotFinancingContext
 from snapper.application.trade.spot_financing_admission import require_spot_financing_admission
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
@@ -399,11 +400,26 @@ def _require_covered_exit(
     latched: bool,
     contested_only: bool = False,
 ) -> None:
-    """Defer a fully held latched exit when competing orders claim its inventory."""
+    """Refuse an exit the wallet can't cover, and tell a passing cause from a lasting one.
+
+    An exit that the wallet holds in full, while other orders claim part of it,
+    is refused with a retryable code, because those claims end. An exit larger
+    than the holding is refused for good.
+
+    Args:
+        terms: Exact terms of the order.
+        evidence: Holdings the exit is checked against.
+        claims: What every other reservation of the wallet claims.
+        latched: Whether a stop holds the order. Its refusal then counts as
+            evidence of the stop.
+        contested_only: Leave an exit larger than the holding to a later check.
+    """
     if not _closes_only(terms) or not uncovered_quantity(evidence, terms, claims.exits(evidence)):
         return
-    if latched and not uncovered_quantity(evidence, terms, []):
-        raise LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN)
+    if not uncovered_quantity(evidence, terms, []):
+        raise LiveSubmitRefusalError(
+            LIVE_HALT_REDUCTION_UNPROVEN if latched else LIVE_WALLET_EXIT_CONTESTED
+        )
     if not contested_only:
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
 

@@ -21,7 +21,7 @@ from sqlalchemy.exc import OperationalError
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.json_types import JsonValue
-from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.data.live_halt_store import contradicted_orders
 from snapper.data.live_halt_store import wallet_reservation_claims
@@ -234,7 +234,7 @@ async def test_corrupt_observation_breaks_pair_keeps_exit_claim_and_recovers_aft
     await wallet_case.command(prequeued_small_eur_sell, repository=wallet_case.rival)
     wallet_case.venue.balances["XXBT"] = "0.28"
     prior_sends = wallet_case.venue.create_order.await_count
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate(wallet_case.rival).submit(prequeued_small_eur_sell)
     assert wallet_case.venue.create_order.await_count == prior_sends
 

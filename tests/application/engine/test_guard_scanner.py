@@ -36,6 +36,7 @@ from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -2510,8 +2511,9 @@ async def test_live_halt_stopping_one_leg_never_flattens_the_other(
     assert group is not None and group["status"] == "manual_intervention"
 
 
+@pytest.mark.parametrize("code", [LIVE_CAP_REDUCTION_UNPROVEN, LIVE_WALLET_EXIT_CONTESTED])
 async def test_unproven_cap_exemption_is_no_evidence_of_a_stop(
-    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     """Flatten a broken pair whose second leg ended on an unreadable cap proof.
 
@@ -2542,14 +2544,15 @@ async def test_unproven_cap_exemption_is_no_evidence_of_a_stop(
         datetime.now(UTC),
         _SESSION,
         9,
-        last_error=LIVE_CAP_REDUCTION_UNPROVEN,
+        last_error=code,
     )
     await _scanner(_repo)._scan_cycle(_T0)
     assert len(await _flatten_commands(_repo, "grp-1")) == 1
 
 
+@pytest.mark.parametrize("code", [LIVE_CAP_REDUCTION_UNPROVEN, LIVE_WALLET_EXIT_CONTESTED])
 async def test_unproven_cap_exemption_delays_the_compensation_for_a_while(
-    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    _repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
     """Wait for a cap proof as long as for a halt proof, then ask an operator.
 
@@ -2562,7 +2565,7 @@ async def test_unproven_cap_exemption_delays_the_compensation_for_a_while(
     monkeypatch.setattr(
         guard_scanner,
         "require_live_notional_or_reduction",
-        AsyncMock(side_effect=LiveSubmitRefusalError(LIVE_CAP_REDUCTION_UNPROVEN)),
+        AsyncMock(side_effect=LiveSubmitRefusalError(code)),
     )
     await _seed_flatten_leg(_repo, filled_signed_qty=1.0)
     await _scanner(_repo)._scan_cycle(_T0)

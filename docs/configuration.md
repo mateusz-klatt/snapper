@@ -190,7 +190,7 @@ execution safety.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `TRADE_COMMAND_DISPATCH_TTL_S` | `30.0` | Max age, in seconds, for trade commands. Stale `CREATED` submits expire in the outbox before publishing; executor stale-frame handling verifies venue state before any order placement; the executor's reconciliation sweep auto-rejects an unresolved `DISPATCHED` command on verified venue absence only after `max(120 s, 2 × TTL)`. Values `<= 0` disable the cap and the absence auto-reject. Keep this below the engine's 60 s in-flight valve. |
+| `TRADE_COMMAND_DISPATCH_TTL_S` | `30.0` | Max age, in seconds, for trade commands. Stale `CREATED` submits expire only without submit evidence, including a Kraken wallet send claim; executor stale-frame handling verifies venue state before any order placement; the executor's reconciliation sweep auto-rejects an unresolved `DISPATCHED` command on verified venue absence only after `max(120 s, 2 × TTL)`. Values `<= 0` disable the cap and the absence auto-reject. Keep this below the engine's 60 s in-flight valve. |
 | `PAIRED_EXECUTION_GUARD_ENABLED` | `false` | Fail-closed live multi-leg strategy gate. With the default, live exchanges refuse multi-leg groups while paper multi-leg remains allowed. Enable only after the paired-execution guard is deployed. |
 | `PAIRED_EXECUTION_ASSEMBLY_TIMEOUT_S` | `5.0` | Seconds a paired-execution group waits for all sibling legs to register durable commands before the guard can break the group. |
 | `PAIRED_EXECUTION_FILL_TIMEOUT_S` | `30.0` | Seconds an armed paired-execution group waits for fills before the guard treats a lagging leg as breakage and compensates. |
@@ -797,6 +797,10 @@ ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
+Snapper values Kraken Earn balances using the underlying asset price.
+An unresolved balance prevents approval of new exposure. A reduction
+still needs verified coverage in the asset being sold.
+
 For exit coverage, Snapper subtracts a sibling's full sent quantity from the
 held quantity until its reservation closes. Claims apply to the same side
 across pairs of the same base asset. Partial fills, a terminal report and
@@ -815,8 +819,10 @@ receive the page.
 Cash and margin do not cover each other. A margin order without
 `reduce_only` could open the opposite side, so it counts in full. A market buy
 of `EUR-USD` has no price to measure, so it counts in full too. A cash sell or
-reduce-only order that exceeds available coverage is refused with
-`live_wallet_exit_not_covered` at the send boundary. Under the live halt latch,
+reduce-only order that exceeds the holding is refused with
+`live_wallet_exit_not_covered` at the send boundary. If it fits the holding but
+exceeds the holding minus sibling claims, it is refused with
+`live_wallet_exit_contested` and can retry. Under the live halt latch,
 an exit that fits the holding but exceeds the holding minus sibling claims
 defers as `live_halt_reduction_unproven` and can retry. The observed settlement
 wait is 60–300 seconds under normal operation. See
