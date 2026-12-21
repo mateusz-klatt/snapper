@@ -319,16 +319,20 @@ async def test_live_fill_closes_the_dust_cycle_before_opening_the_next() -> None
     coordinator.repository = MagicMock(spec=SQLAlchemyRepository)
     engine = _engine()
     for index, fill in enumerate(_CASH_DUST_THEN_MARGIN[:2]):
+        assert engine.apply_fill(_execution(index, fill), spot_financing=fill[3])
         coordinator.trade_service.apply_venue_event(_event(index, fill))
     dust = coordinator.trade_service.get_position(_shard_key()).position_qty
     buy = _CASH_DUST_THEN_MARGIN[2]
+    assert engine.apply_fill(_execution(2, buy), spot_financing=buy[3])
     with (
         patch.object(coordinator, "_resolve_live_fill_aliases", AsyncMock()),
         patch.object(coordinator, "_project_paired_execution_leg_fill", AsyncMock()),
         patch.object(coordinator, "_persist_checkpoint", AsyncMock()),
         patch.object(coordinator, "_sync_position_cycle_on_fill", AsyncMock()) as sync,
     ):
-        await coordinator._sync_fill_to_trade_service(_execution(2, buy), engine, _event(2, buy))
+        await coordinator._sync_fill_to_trade_service(
+            _execution(2, buy), engine, _event(2, buy), 0.0
+        )
     assert [call.args[1:3] for call in sync.await_args_list] == [(dust, 0.0), (0.0, 3.0)]
 
 

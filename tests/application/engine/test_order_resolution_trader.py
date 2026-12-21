@@ -800,7 +800,9 @@ def _wire_fill_path(
     monkeypatch.setattr(coord, "_find_engine_for_fill", lambda _fill: live)
     monkeypatch.setattr(coord, "_resolve_contract_fill_units", AsyncMock())
 
-    async def sync(_fill: ExecutionData, eng: TradingEngineService, _event: object) -> None:
+    async def sync(
+        _fill: ExecutionData, eng: TradingEngineService, _event: object, _before: float
+    ) -> None:
         """Commit the shard checkpoint."""
         await coord._commit_checkpoint(eng._shard_key)
 
