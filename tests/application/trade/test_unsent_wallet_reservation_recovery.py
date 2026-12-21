@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid7
 
@@ -357,7 +358,13 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
     observe = KrakenWalletAdmission._observe
     staged: asyncio.Future[int | None] = asyncio.get_running_loop().create_future()
     proceed, rival_observed = asyncio.Event(), asyncio.Event()
+    refresh_finished = asyncio.Event()
     entered = _fence_entry(case.rival, monkeypatch, proceed)
+
+    async def accept_after_refresh(_request: ExchangeOrderRequest) -> SimpleNamespace:
+        """Let the rival observe the claim before the venue acknowledges it."""
+        await refresh_finished.wait()
+        return SimpleNamespace(id="OACCEPTED")
 
     async def pause_before_commit(
         gate: KrakenWalletAdmission,
@@ -388,6 +395,7 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(KrakenWalletAdmission, "_claim_observed", pause_before_commit)
     monkeypatch.setattr(KrakenWalletAdmission, "_observe", observe_terminal_proof)
+    case.venue.create_order.side_effect = accept_after_refresh
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         tasks.create_task(claimant.submit(request))
         winner_pid = await staged
@@ -397,6 +405,8 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
         assert not rival_observed.is_set()
         case.venue.create_order.assert_not_awaited()
         proceed.set()
+        await close
+        refresh_finished.set()
     with pytest.raises(LiveWalletSubmitAlreadyStartedError):
         await rival.submit(request)
     assert rival_observed.is_set()
