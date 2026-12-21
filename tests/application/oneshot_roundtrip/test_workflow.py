@@ -19,11 +19,11 @@ from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.workflow import _commit_session
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
-from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
@@ -131,14 +131,14 @@ async def test_oneshot_rolls_back_flushed_reservation_on_admission_timeout(
     async def timeout_after_flush(
         repository: Repository,
         store: LiveWalletStore,
-        client_id: str,
-        terms: WalletOrderTerms,
+        send: WalletSendRequest,
         snapshot: WalletSnapshot,
+        owner: str | None,
     ) -> None:
         """Prove the rollback discards even already-flushed reservation material."""
-        await reserve_wallet_order(repository, store, client_id, terms, snapshot)
+        await reserve_wallet_order(repository, store, send, snapshot, owner)
         await store.session.flush()
-        assert await store.session.get(LiveWalletReservation, (WALLET, client_id))
+        assert await store.session.get(LiveWalletReservation, (WALLET, send.client_id))
         raise TimeoutError("reservation staged")
 
     monkeypatch.setattr(

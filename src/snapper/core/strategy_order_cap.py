@@ -124,3 +124,5 @@ class LiveStrategyOrderPolicy:
     max_order_base_qty: Decimal
     registry_name: str = ""
     order_base_qty: Decimal | None = None
+    close_inventory_name: str | None = None
+    """Verified signal owner whose booked fills must still cover this capped close."""

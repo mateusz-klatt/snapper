@@ -290,13 +290,7 @@ class KrakenWalletAdmission:
                 try:
                     async with session.begin_nested():
                         if probe:
-                            await reserve_wallet_order(
-                                self.repository,
-                                store,
-                                send.client_id,
-                                send.terms,
-                                snapshot,
-                            )
+                            await reserve_wallet_order(self.repository, store, send, snapshot)
                             await session.flush()
                         deadline = await self._claim_observed(store, send, snapshot)
                 finally:
