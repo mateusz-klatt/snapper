@@ -910,6 +910,7 @@ class PendingOrderState:
         request: Original order request data.
         db_order_id: Database row ID from _log_order_to_db (for status updates).
         order_public_id: Logical order identity (for execution inserts).
+        instrument_public_id: Stable logical instrument identity across symbol renames.
         exchange_order_id: Exchange-assigned order ID (set after ACK).
         last_seen_cum_qty: COMMITTED cumulative — what has actually been
             published to the engine; advanced only on publish success.
@@ -1039,6 +1040,7 @@ class PendingOrderState:
     request: OrderRequestData
     db_order_id: int | None = field(default=None)
     order_public_id: str | None = field(default=None)
+    instrument_public_id: str | None = field(default=None)
     exchange_order_id: str | None = field(default=None)
     last_seen_cum_qty: float = field(default=0.0)
     last_recorded_cum_qty: float = field(default=0.0)
@@ -1977,6 +1979,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 mode=order.get("mode") or ExecutionModeEnum.LIVE,
                 wallet_public_id=wallet,
                 exchange_order_id=venue_id,
+                instrument_public_id=order.get("instrument_public_id"),
+                order_public_id=order["public_id"],
             ),
             order.get("filled_size"),
         )
@@ -2115,6 +2119,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 mode=db_order.get("mode") or ExecutionModeEnum.LIVE,
                 wallet_public_id=db_order.get("wallet_public_id") or self.wallet_public_id,
                 exchange_order_id=exchange_order_id,
+                instrument_public_id=db_order.get("instrument_public_id"),
+                order_public_id=db_order["public_id"],
             ),
             db_order.get("filled_size"),
         )
@@ -2182,6 +2188,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             request=self._build_recovered_request(db_order, client_order_id, exchange_name),
             db_order_id=db_order.get("id"),
             order_public_id=db_order["public_id"],
+            instrument_public_id=db_order.get("instrument_public_id"),
             exchange_order_id=exchange_order_id,
             recovered=True,
             published_total_record=db_order.get("filled_size"),
@@ -2576,16 +2583,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return totals
 
     @staticmethod
-    def _cumulative_recovery_fills(
-        rows: list[VenueEventRow], instrument: str
-    ) -> list[VenueEventRow]:
-        """Filter scoped fill rows to cumulative fills on the order instrument."""
-        matched = [
-            row
-            for row in rows
-            if row["cum_fill_size"] is not None
-            and (not row.get("instrument") or row["instrument"] == instrument)
-        ]
+    def _cumulative_recovery_fills(rows: list[VenueEventRow]) -> list[VenueEventRow]:
+        """Filter scoped fill rows to cumulative fills in cumulative-then-id order."""
+        matched = [row for row in rows if row["cum_fill_size"] is not None]
         return sorted(matched, key=lambda row: (row["cum_fill_size"] or 0.0, row.get("id", 0)))
 
     async def _read_recovery_watermarks(
@@ -2626,20 +2626,24 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 exec_fees = {}
                 published_exec_ids = set()
             return _RecoveryWatermarks(exec_sum, exec_sum, [], exec_fees, published_exec_ids)
+        scoped_identity = replace(
+            scope,
+            order_public_id=scope.order_public_id or order_public_id or None,
+        )
         try:
             raw_fill_rows = await repository.get_fill_venue_events_for_order_identity(
                 client_order_id,
-                scope.wallet_public_id,
-                scope.mode,
-                scope.exchange,
-                scope.exchange_order_id,
+                scoped_identity.wallet_public_id,
+                scoped_identity.mode,
+                scoped_identity.exchange,
+                scoped_identity,
             )
         except Exception as e:
             logger.error(
                 f"[{exchange_name}] Recovery: venue_events unreadable for {client_order_id}: {e}"
             )
             return None
-        fill_rows = self._cumulative_recovery_fills(raw_fill_rows, scope.instrument)
+        fill_rows = self._cumulative_recovery_fills(raw_fill_rows)
         durable_max = self._durable_fill_max(fill_rows)
         try:
             execs = await repository.get_executions_for_order(order_public_id, now, clock_free=True)
@@ -9363,6 +9367,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 mode=pending.request.mode,
                 wallet_public_id=pending.request.wallet_public_id or self.wallet_public_id,
                 exchange_order_id=exchange_order_id or pending.exchange_order_id,
+                instrument_public_id=pending.instrument_public_id,
+                order_public_id=pending.order_public_id,
             ),
             pending.published_total_record,
         )
@@ -10114,6 +10120,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         mode=pending.request.mode,
                         wallet_public_id=pending.request.wallet_public_id or self.wallet_public_id,
                         exchange_order_id=pending.exchange_order_id,
+                        instrument_public_id=pending.instrument_public_id,
+                        order_public_id=pending.order_public_id,
                     ),
                     pending.published_total_record,
                 )
@@ -12486,12 +12494,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if self.repository is None:
             return fill.size
         try:
+            exchange_name = self._get_exchange_name()
             rows = await self.repository.get_fill_venue_events_for_order_identity(
                 client_order_id,
                 self.wallet_public_id,
                 pending.request.mode,
-                self._get_exchange_name(),
-                pending.exchange_order_id,
+                exchange_name,
+                OrderIdentityScope(
+                    exchange=exchange_name,
+                    instrument=pending.request.instrument,
+                    mode=pending.request.mode,
+                    wallet_public_id=pending.request.wallet_public_id or self.wallet_public_id,
+                    exchange_order_id=pending.exchange_order_id,
+                    instrument_public_id=pending.instrument_public_id,
+                    order_public_id=pending.order_public_id,
+                ),
             )
         except Exception as e:
             logger.warning(

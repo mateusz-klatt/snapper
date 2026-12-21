@@ -50,6 +50,7 @@ from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOP
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_notional
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -77,6 +78,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
@@ -91,6 +93,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
+from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -319,9 +322,16 @@ def wallet_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(module, "datetime", _Clock)
 
 
+def _untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
+    """Keep wallet-policy assertions independent of CI SQLite scheduling delays."""
+    return asyncio.timeout(None)
+
+
 @pytest.fixture
 async def wallet_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WalletCase]:
     """Seed one live wallet and its pricing catalog in an isolated file-backed SQLite DB."""
+    for module in (live_wallet_admission, live_notional):
+        monkeypatch.setattr(module, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout))
     url = f"sqlite+aiosqlite:///{(tmp_path / 'wallet.db').as_posix()}"
     primary, rival = SQLAlchemyRepository(url), SQLAlchemyRepository(url)
     try:
@@ -1580,7 +1590,7 @@ async def test_second_exit_cannot_sell_more_than_is_held(
     oversell = _margin(wallet_case.request(0.1, OrderSideEnum.SELL), leverage)
     if first == "foreign":
         command_id = await wallet_case.command(oversell)
-        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
             await wallet_case.gate().submit(oversell)
         await wallet_case.primary.update_trade_command_status(
             public_id=command_id,
@@ -1628,7 +1638,7 @@ async def test_partly_filled_exit_claims_the_full_sent_quantity(
     await wallet_case.command(stop_exit)
     wallet_case.venue.open[txid]["vol_exec"] = "0.3"
     await wallet_case.observation("0" if leverage else "0.7", long="0.7" if leverage else "0")
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(stop_exit)
     wallet_case.venue.create_order.assert_awaited_once()
 
@@ -1720,7 +1730,7 @@ async def test_ended_exit_keeps_its_claim_until_its_reservation_closes(
     await wallet_case.refresh_after(120)
     assert "closed" not in await wallet_case.facts(sibling.client_order_id)
     wallet_case.venue.balances["XXBT"] = "0.71"
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(stop_exit)
     await wallet_case.refresh_after(120)
     facts = await wallet_case.facts(sibling.client_order_id)
@@ -1730,7 +1740,7 @@ async def test_ended_exit_keeps_its_claim_until_its_reservation_closes(
         assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
     else:
         assert "settled" not in facts
-        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
             await wallet_case.gate().submit(stop_exit)
 
 
@@ -1767,7 +1777,7 @@ async def test_id_less_fill_contradicting_a_zero_total_keeps_the_claim(
     rest = wallet_case.request(0.5, OrderSideEnum.SELL)
     await wallet_case.command(rest)
     wallet_case.venue.balances["XXBT"] = "1"
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(rest)
 
 
@@ -1841,7 +1851,7 @@ async def test_delayed_fill_blocks_wallet_send_after_automatic_close(
     assert "closed" in await wallet_case.facts(sibling.client_order_id)
     if not during_close:
         await add_rows(wallet_case.primary, late_fill)
-    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
         await wallet_case.gate().submit(exit_order)
     assert await wallet_case.facts(exit_order.client_order_id) == set()
     wallet_case.venue.create_order.assert_awaited_once()
@@ -3355,7 +3365,9 @@ async def test_native_kraken_wallet_evidence(wallet_case: WalletCase) -> None:
     limit_order, market_order = await client.read_wallet_open_orders()
     assert limit_order.filled == Decimal("0.1") and limit_order.terms.price == 100
     assert market_order.terms.price is None and market_order.terms.leverage == 2
-    assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
+    assert await client.read_wallet_spot_totals() == WalletSpotTotals(
+        {"BTC": Decimal("0.123456789012345678")}
+    )
     size = (await client.read_wallet_margin_sizes())[_PAIR]
     assert (size.long, size.short) == (Decimal("0.25"), Decimal("0.3"))
 

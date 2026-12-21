@@ -1410,12 +1410,14 @@ async def test_outbox_expires_retried_blocker_before_fresh_shard_command(
     read_evidence = _repo.has_order_submit_evidence
     fail_read = True
 
-    async def _read_evidence(client_order_id: str | GuardKey) -> bool:
+    async def _read_evidence(
+        client_order_id: str | GuardKey, *, include_started: bool = False
+    ) -> bool:
         nonlocal fail_read
         if fail_read:
             fail_read = False
             raise RuntimeError("initial evidence lookup failed")
-        return await read_evidence(client_order_id)
+        return await read_evidence(client_order_id, include_started=include_started)
 
     monkeypatch.setattr(_repo, "has_order_submit_evidence", _read_evidence)
     publish = AsyncMock()
