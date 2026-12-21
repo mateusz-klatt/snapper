@@ -13,6 +13,7 @@ from datetime import datetime
 from datetime import timedelta
 
 from sqlalchemy import ColumnElement
+from sqlalchemy import String
 from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import select
@@ -306,7 +307,8 @@ class LiveWalletStore(WalletInventory):
 
         This backs up the ``accepted`` fact with the executor's own records and
         authenticated reservation facts, matching canonical wallet UUIDs across
-        SQLite spelling aliases.
+        SQLite spelling aliases. The PostgreSQL command and order wallet IDs
+        are UUIDs, so project them as text to union with the fact's string ID.
 
         Args:
             client_id: Client order ID.
@@ -316,7 +318,7 @@ class LiveWalletStore(WalletInventory):
         """
         canonical_id = canonical_wallet(self.wallet_id)
         rows = await self.session.scalars(
-            select(Order.wallet_public_id)
+            select(Order.wallet_public_id.cast(String))
             .where(
                 Order.client_order_id == client_id,
                 Order.mode == "live",
@@ -324,7 +326,7 @@ class LiveWalletStore(WalletInventory):
                 Order.exchange_order_id != "",
             )
             .union_all(
-                select(TradeCommand.wallet_public_id).where(
+                select(TradeCommand.wallet_public_id.cast(String)).where(
                     TradeCommand.client_order_id == client_id,
                     TradeCommand.exchange == _VENUE,
                     TradeCommand.mode == "live",
