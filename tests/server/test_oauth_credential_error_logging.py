@@ -13,6 +13,7 @@ import logging
 import re
 from collections.abc import Generator
 from typing import Final
+from urllib.parse import unquote
 from uuid import uuid4
 
 import pytest
@@ -56,10 +57,8 @@ async def _raise_sentinel() -> None:
 def _credential_app() -> OAuthNoStoreFastAPI:
     """Build an ``OAuthNoStoreFastAPI`` whose credential routes all raise the sentinel.
 
-    The ``/{rest:path}`` catch-all is registered last. Starlette's ``$`` anchor
-    matches before a single trailing newline, so ``/api/mcp/token%0A`` reaches
-    the token route itself, while ``%0D%0A`` and ``%09`` match no specific route
-    and reach the catch-all, so every control-character path raises as well.
+    Register the decoded control-character paths explicitly. A path converter
+    can miss a trailing newline and return a 404 before the sentinel runs.
 
     Returns:
         Application raising ``RuntimeError`` on every credential request.
@@ -67,7 +66,8 @@ def _credential_app() -> OAuthNoStoreFastAPI:
     app = OAuthNoStoreFastAPI()
     for prefix in OAUTH_CREDENTIAL_PREFIXES:
         app.add_api_route(prefix, _raise_sentinel, methods=["POST"])
-    app.add_api_route("/{rest:path}", _raise_sentinel, methods=["POST"])
+    for path in _CONTROL_CHARACTER_PATHS:
+        app.add_api_route(unquote(path), _raise_sentinel, methods=["POST"])
     return app
 
 
@@ -150,8 +150,8 @@ def test_credential_exception_is_contained_and_logged_without_message(
 ) -> None:
     """An unhandled credential exception yields a header-safe 500 and a message-free log line.
 
-    Given: A real ``OAuthNoStoreFastAPI`` whose credential routes, and a catch-all
-        reached by encoded line-break and tab suffixes, raise ``RuntimeError(SENTINEL)``,
+    Given: A real ``OAuthNoStoreFastAPI`` whose credential routes, including
+        line-break and tab suffixes, raise ``RuntimeError(SENTINEL)``,
     When: A POST carrying the sentinel in its body is sent with
         ``raise_server_exceptions=True``,
     Then: No exception escapes the app, so uvicorn would have nothing to log; the
