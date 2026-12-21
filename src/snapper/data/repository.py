@@ -391,6 +391,7 @@ from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
 from snapper.data.order_resolution_store import scoped_events
+from snapper.data.order_resolution_store import send_started
 from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
 from snapper.data.pnl_correction_state import IdAggregate
@@ -29541,18 +29542,20 @@ class SQLAlchemyRepository(Repository):
         )
 
     async def _lock_lifecycle_command(
-        self, session: AsyncSession, public_id: str, resurrecting: bool
+        self, session: AsyncSession, public_id: str, resurrecting: bool, *, expiring: bool
     ) -> TradeCommand | None:
-        """Lock a current revision, taking the wallet and order locks first on resurrection.
+        """Lock a current revision, fencing resurrection and expiry against wallet sends.
 
         A scalar projection identifies the locks without caching a stale ORM row.
         If another transaction replaces the revision while we wait, the caller
         loses the compare-and-swap and retries from the new evidence.
+        Expiry must recheck the scoped venue events and irreversible wallet
+        claim here because the outbox's earlier probe can predate either write.
         """
         query = select(TradeCommand).where(
             TradeCommand.public_id == public_id, TradeCommand.known_to == KNOWN_TO_MAX
         )
-        if resurrecting:
+        if resurrecting or expiring:
             await begin_serialised(session, self.dialect_name)
             identity = (
                 await session.execute(
@@ -29567,7 +29570,20 @@ class SQLAlchemyRepository(Repository):
             await lock_wallet_fence(session, self.dialect_name, wallet or "")
             await lock_orders(session, self.dialect_name, wallet or "", [client_order_id])
             query = query.where(TradeCommand.id == revision)
-        return await session.scalar(query.with_for_update())
+        command = await session.scalar(query.with_for_update())
+        if (
+            expiring
+            and command is not None
+            and command.status == TradeCommandStatusEnum.CREATED
+            and command.mode == ExecutionModeEnum.LIVE
+            and command.command_type in {"create", "submit"}
+        ):
+            key = GuardKey(
+                command.wallet_public_id or "", command.exchange, command.client_order_id
+            )
+            if await self._scoped_submit_evidence(session, key, include_started=True):
+                return None
+        return command
 
     async def advance_trade_command_lifecycle(
         self,
@@ -29611,7 +29627,9 @@ class SQLAlchemyRepository(Repository):
             and new_status == TradeCommandStatusEnum.ACCEPTED
         )
         async with self.session() as s:
-            existing = await self._lock_lifecycle_command(s, public_id, resurrecting)
+            existing = await self._lock_lifecycle_command(
+                s, public_id, resurrecting, expiring=new_status == TradeCommandStatusEnum.EXPIRED
+            )
             if existing is None:
                 return False
             if existing.status != expected_status:
@@ -33650,7 +33668,25 @@ class SQLAlchemyRepository(Repository):
             await session.commit()
             return closed
 
-    async def has_order_submit_evidence(self, client_order_id: str | GuardKey) -> bool:
+    @staticmethod
+    async def _scoped_submit_evidence(
+        session: AsyncSession, key: GuardKey, *, include_started: bool
+    ) -> bool:
+        """Protect Kraken starts from expiry without treating them as executor dispositions."""
+        if (
+            include_started
+            and key.exchange == ExchangeEnum.KRAKEN
+            and await send_started(session, key)
+        ):
+            return True
+        return any(
+            event.event_type in _ORDER_SUBMIT_EVIDENCE_EVENT_TYPES
+            for event in await scoped_events(session, key)
+        )
+
+    async def has_order_submit_evidence(
+        self, client_order_id: str | GuardKey, *, include_started: bool = False
+    ) -> bool:
         """Return True when durable evidence shows the submit may have reached the venue.
 
         Probes the append-only ``venue_events`` for any
@@ -33661,22 +33697,23 @@ class SQLAlchemyRepository(Repository):
         ``ix_venue_events_cid_event_type``; no ``known_to`` filter is
         needed because venue events are never closed.
 
-        Residual gap, documented deliberately: a crash after the venue
-        accepted the order but before the ``order_accepted`` row
-        committed (and before recon healed it) leaves no durable trace
-        — only a venue lookup by client id could close that window.
+        A Kraken wallet send can be claimed before any venue event exists.
+        The outbox includes that claim in this optimistic probe and rechecks
+        under the wallet and order locks in the expiry transaction. A claim
+        alone cannot prove venue acceptance.
 
         Args:
             client_order_id: Scoped key for live dispatch or a legacy client ID.
+            include_started: Include a durable Kraken wallet claim for outbox expiry.
+                Executor replay handles claims separately to retain refusal precedence.
 
         Returns:
-            True when at least one evidence event exists.
+            True when an evidence event or requested send marker exists.
         """
         async with self.session() as s:
             if isinstance(client_order_id, GuardKey):
-                return any(
-                    event.event_type in _ORDER_SUBMIT_EVIDENCE_EVENT_TYPES
-                    for event in await scoped_events(s, client_order_id)
+                return await self._scoped_submit_evidence(
+                    s, client_order_id, include_started=include_started
                 )
             result = await s.execute(
                 select(VenueEvent.id)
