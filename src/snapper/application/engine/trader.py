@@ -47,6 +47,7 @@ from snapper.application.engine.coordinator_lifecycle import cancel_and_join
 from snapper.application.engine.coordinator_lifecycle import join_cleanup
 from snapper.application.engine.coordinator_lifecycle import retain_failure
 from snapper.application.engine.coordinator_lifecycle import supervise_workers
+from snapper.application.engine.gap_coverage import replay_covers_executions
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
 from snapper.application.engine.rollover_certification import project_legacy_spot_rollovers
 from snapper.application.engine.service import InstrumentSpec
@@ -60,6 +61,7 @@ from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLO
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
@@ -1899,6 +1901,40 @@ class TraderCoordinator(RegisterableProcess):
         events = await repository.get_venue_events_after(context.shard_key, 0)
         return await self._overlay_checkpoint_fill_gap(context, events)
 
+    async def _gap_replay_safe(
+        self,
+        shard_key: str,
+        wallet: str,
+        events: list[VenueEventRow],
+        checkpoint: TradeProjectionCheckpointRow | None = None,
+    ) -> bool:
+        """Quarantine incomplete venue histories before replacing any existing exposure."""
+        try:
+            aliases = set(json.loads(checkpoint["seen_exec_ids"] or "[]")) if checkpoint else set()
+            if shard_key in self.trade_service.known_shard_keys():
+                aliases.update(self.trade_service._shards[shard_key].seen_exec_ids)
+            if await replay_covers_executions(
+                cast(SQLAlchemyRepository, self.repository), shard_key, wallet, events, aliases
+            ):
+                return True
+        except Exception as exc:
+            if isinstance(exc, ExecutionChainError):
+                self._recovery_certification_failed = True
+            logger.error("ZMQTrader: execution coverage lookup failed on {}: {}", shard_key, exc)
+        logger.error(
+            "ZMQTrader: incomplete venue replay on {}; holding for reconciliation", shard_key
+        )
+        self._trusted_recovery_shards.discard(shard_key)
+        self._consumed_venue_event_watermarks[shard_key] = (
+            (checkpoint["last_venue_event_id"] or 0) if checkpoint else 0
+        )
+        await self._record_recovery_shard_failure(
+            shard_key,
+            durable_wallet_public_id=wallet,
+            anchor=checkpoint["checkpoint_at"] if checkpoint else None,
+        )
+        return False
+
     async def _overlay_checkpoint_fill_gap(
         self,
         context: CheckpointGapContext,
@@ -1971,6 +2007,10 @@ class TraderCoordinator(RegisterableProcess):
             )
             return False
         events = self._bookable_recovery_events(events)
+        if not await self._gap_replay_safe(
+            context.shard_key, context.wallet_public_id, events, context.checkpoint
+        ):
+            return False
         await self._resolve_contract_fill_units(events)
         await self._resolve_spot_fill_financing(events)
         anchor = (
@@ -2512,11 +2552,13 @@ class TraderCoordinator(RegisterableProcess):
         context = await self._load_gap_recovery_context(shard_key, now)
         if context is None:
             return False
+        context = replace(context, events=self._bookable_recovery_events(context.events))
+        if not await self._gap_replay_safe(shard_key, context.effective_wallet, context.events):
+            return False
         resolved_engine = await self._resolve_gap_recovery_engine(context, now)
         if resolved_engine is None:
             return False
         engine, created = resolved_engine
-        context = replace(context, events=self._bookable_recovery_events(context.events))
         await self._resolve_contract_fill_units(context.events)
         await self._resolve_spot_fill_financing(context.events)
         if (
