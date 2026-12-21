@@ -1916,7 +1916,8 @@ class TestOutboxRetryBackoff:
             created_at=datetime.now(UTC) - timedelta(seconds=5),
         )
 
-        async def _evidence(identity: GuardKey) -> bool:
+        async def _evidence(identity: GuardKey, *, include_started: bool) -> bool:
+            assert include_started
             client_order_id = identity.client_order_id
             return client_order_id == stale_with_evidence["client_order_id"]
 
@@ -2174,7 +2175,8 @@ class TestOutboxRetryBackoff:
             events.append("bulk_dispatch")
             return len(updates)
 
-        async def _evidence(identity: GuardKey) -> bool:
+        async def _evidence(identity: GuardKey, *, include_started: bool) -> bool:
+            assert include_started
             client_order_id = identity.client_order_id
             events.append(f"evidence:{client_order_id}")
             return False
@@ -2347,13 +2349,13 @@ class TestOutboxRetryBackoff:
         queue[0] = [head, stale, fresh]
         await dispatcher._dispatch_batch()
         publish_fn.assert_awaited_once_with(head)
-        repo.has_order_submit_evidence.assert_awaited_once_with(identity)
+        repo.has_order_submit_evidence.assert_awaited_once_with(identity, include_started=True)
         expire_fn.assert_not_awaited()
 
         clock.advance(0.20)
         await dispatcher._dispatch_batch()
         assert [attempt.args[0] for attempt in publish_fn.await_args_list] == [head, head]
-        repo.has_order_submit_evidence.assert_awaited_once_with(identity)
+        repo.has_order_submit_evidence.assert_awaited_once_with(identity, include_started=True)
         expire_fn.assert_not_awaited()
 
         clock.advance(0.01)
@@ -2364,7 +2366,10 @@ class TestOutboxRetryBackoff:
         effects.attach_mock(expire_fn, "expire")
         await dispatcher._dispatch_batch()
 
-        assert repo.has_order_submit_evidence.await_args_list == [call(identity)] * 2
+        assert (
+            repo.has_order_submit_evidence.await_args_list
+            == [call(identity, include_started=True)] * 2
+        )
         if evidence_remains:
             assert effects.mock_calls == [call.publish(stale), call.publish(fresh)]
             repo.cas_trade_command_status.assert_not_awaited()
@@ -2515,7 +2520,10 @@ class TestOutboxRetryBackoff:
         identity = GuardKey(
             stale["wallet_public_id"] or "", stale["exchange"], stale["client_order_id"]
         )
-        assert repo.has_order_submit_evidence.await_args_list == [call(identity)] * 3
+        assert (
+            repo.has_order_submit_evidence.await_args_list
+            == [call(identity, include_started=True)] * 3
+        )
         probe = dispatcher._retry[stale["public_id"]]
         assert probe.kind is outbox_module._RetryKind.EXPIRY_PROBE
         assert probe.failures == 1

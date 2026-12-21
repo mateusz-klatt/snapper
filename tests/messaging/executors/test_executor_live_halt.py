@@ -25,7 +25,9 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.types import OrderEventEnum
@@ -1368,6 +1370,32 @@ async def test_unproven_cap_exemption_only_delays_a_reduction(
     await _drain(executor)
     venue.create_order.assert_awaited_once()
     assert check.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("code", "sent"), [(LIVE_WALLET_EXIT_CONTESTED, 2), (LIVE_WALLET_EXIT_NOT_COVERED, 1)]
+)
+async def test_contested_exit_is_sent_again_without_a_halt(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    code: str,
+    sent: int,
+) -> None:
+    """Retry a close that another order still contests, but not one the wallet can't cover.
+
+    Given: No halt, a cash long and a send claim that refuses a closing sell once.
+    When: The executor processes the sell and its retries end.
+    Then: A contested sell reaches the venue adapter again. An uncovered one is final.
+    """
+    await seed_position(halt_repo, 1)
+    order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
+    accepted = venue.create_order.return_value
+    venue.create_order.side_effect = [LiveSubmitRefusalError(code), accepted]
+    await executor._process_order(order)
+    assert ("order" in executor.pending_orders) is (sent == 2)
+    await _drain(executor)
+    assert venue.create_order.await_count == sent
 
 
 @pytest.mark.parametrize("recovers", [True, False], ids=["restored", "exhausted"])

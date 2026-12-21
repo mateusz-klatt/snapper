@@ -31,6 +31,7 @@ from snapper.application.plans.settlement import verify_plan_child_settlement_ca
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import TradeCommand
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
@@ -915,10 +916,11 @@ async def _seed_fired_bracket(repo: SQLAlchemyRepository, refusal: str | None) -
     [
         LIVE_HALT_REDUCTION_UNPROVEN,
         LIVE_CAP_REDUCTION_UNPROVEN,
+        LIVE_WALLET_EXIT_CONTESTED,
         PROTECTIVE_DISPATCH_EXPIRED,
         None,
     ],
-    ids=["reduction_unproven", "cap_unproven", "executor_expiry", "outbox_expiry"],
+    ids=["reduction_unproven", "cap_unproven", "contested", "executor_expiry", "outbox_expiry"],
 )
 async def test_settlement_preview_and_locked_apply_preserve_fired_protection(
     sqlite_repo: SQLAlchemyRepository, refusal: str | None

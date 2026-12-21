@@ -861,10 +861,15 @@ Two executor/outbox gates close the remaining order-flow loss windows:
   (above) so a crash mid-disposition cannot leave engine intent held.
   A failed evidence check drops FAIL-CLOSED.
 - **Dispatch max-age TTL** (`TRADE_COMMAND_DISPATCH_TTL_S`, default
-  30s, `<= 0` disables). Stale CREATED create/submit commands expire
-  at the outbox to the terminal EXPIRED status (never published; engine
-  intent released through the regular expired pipeline), and stale
-  frames buffered through an outage (the order-flow socket has no
+  30s, `<= 0` disables). The outbox expires stale CREATED create/submit
+  commands only when it finds no submit evidence. For live Kraken orders
+  it takes the wallet and order locks and rechecks the current revision,
+  venue events and recorded send claim before marking the command EXPIRED.
+  Only a successful expiry releases engine intent. If the executor has
+  already claimed the send, reconciliation remains responsible even
+  when no venue event has arrived yet. If expiry wins, the executor
+  cannot claim the command for a new send.
+  Stale frames buffered through an outage (the order-flow socket has no
   high-water mark) are resolved at the executor against venue truth: a
   frame whose order EXISTS under the client id is adopted as accepted
   (a crash-window replay that actually placed), an unverifiable frame
@@ -2449,6 +2454,16 @@ downgrade can simply be rerun. If a stop is set between the two checks, the
 downgrade is refused with the latch intact and only the two indexes gone.
 
 ### Exits waiting for settlement
+
+Outside a halt the same wait is reported as `live_wallet_exit_contested`.
+It does not count as evidence of a stop. The send claim raises it, so the
+order is stored already and the executor holds it for its dispatch TTL. What
+follows when the TTL ends depends on the order:
+
+- A bracket or trailing stop gets a fresh child.
+- A paired compensation reopens its leg, and a later scan stores a new order.
+- A one-shot exit ends the round trip as an incident. The position stays open.
+- Any other closing order fails.
 
 1. Check the order and remaining position at Kraken. A sibling can hold back
     a larger exit even after Kraken reports it terminal. A smaller exit can

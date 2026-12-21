@@ -44,13 +44,18 @@ class LiveOrderTerms:
     side: str | None = None
 
 
+class LiveMarkUnavailableError(ValueError):
+    """Market or FX candle evidence cannot prove a current EUR upper bound."""
+
+
 class LiveSubmitRefusalError(Exception):
     """Stable reason for a live submit with failed or insufficient admission proof."""
 
-    def __init__(self, reason: str) -> None:
-        """Retain the reason for durable and client-facing failure reporting."""
+    def __init__(self, reason: str, detail: str = "") -> None:
+        """Retain the reason and optional human detail for failure reporting."""
         self.refusal_reason = reason
-        super().__init__(reason)
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
 
 
 def require_live_submit_caps(caps: UserTradingCapsRow | None) -> None:
@@ -233,7 +238,7 @@ async def _mark(
     candle = await repository.get_active_latest_1m_candle_price(instrument_id)
     now = datetime.now(UTC)
     if candle is None:
-        raise ValueError("Market order lacks a mark")
+        raise LiveMarkUnavailableError("Market order lacks a mark")
     return _validated_close(candle["close"], candle["open_at"], now, allow_stale=allow_stale)
 
 
@@ -243,7 +248,7 @@ def _validated_close(
     """Require a positive close with a non-future timestamp and enforce freshness by default."""
     mark = candle_mark(close, open_at, now)
     if mark is None or (not allow_stale and mark_is_stale(mark[1], now)):
-        raise ValueError("Candle evidence is absent, invalid or stale")
+        raise LiveMarkUnavailableError("Candle evidence is absent, invalid or stale")
     return Decimal(str(mark[0]))
 
 
@@ -260,5 +265,5 @@ def _usd_to_eur(amount: Decimal, rows: list[UsdFxCandleCandidateRow], now: datet
             continue
         converted.append(amount * close if pair == ("USD", "EUR") else amount / close)
     if not converted:
-        raise ValueError("No current USD/EUR FX evidence")
+        raise LiveMarkUnavailableError("No current USD/EUR FX evidence")
     return max(converted)

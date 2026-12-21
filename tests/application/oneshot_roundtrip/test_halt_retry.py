@@ -33,6 +33,7 @@ from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -514,7 +515,10 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN])
+@pytest.mark.parametrize(
+    "code",
+    [LIVE_HALT_REDUCTION_UNPROVEN, LIVE_CAP_REDUCTION_UNPROVEN, LIVE_WALLET_EXIT_CONTESTED],
+)
 async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:

@@ -911,9 +911,9 @@ class OutboxDispatcher:
           with a WARN so the executor's duplicate-submit guard absorbs the
           replay; when called on the expire-only path, callers schedule a
           probe cooldown instead of publishing behind a shard head.
-        - Stale without evidence → CAS CREATED→EXPIRED (race-safe
-          against concurrent dispatchers and the guard scanner's
-          CREATED→CANCELLED), clearing any retry state; only the CAS
+        - Stale without evidence → CAS CREATED→EXPIRED. For live commands
+          the CAS rechecks venue events and wallet send claims under lock.
+          Concurrent status changes also lose the CAS. Only the CAS
           winner invokes ``expire_fn`` so the engine releases its
           in-flight intent exactly once.
         - Probe/CAS failure → schedule per-command backoff and defer
@@ -947,7 +947,7 @@ class OutboxDispatcher:
                     cmd["wallet_public_id"] or "", cmd["exchange"], cmd["client_order_id"]
                 )
             )
-            if await self._repo.has_order_submit_evidence(identity):
+            if await self._repo.has_order_submit_evidence(identity, include_started=True):
                 if publish_on_evidence:
                     logger.warning(
                         f"OutboxDispatcher: command {cmd['public_id']} is stale "
@@ -981,7 +981,7 @@ class OutboxDispatcher:
         if not won:
             logger.info(
                 f"OutboxDispatcher: lost the expiry race for {cmd['public_id']} "
-                f"(status moved concurrently); skipping this cycle"
+                f"(status or submit evidence changed); skipping this cycle"
             )
             return _ExpiryOutcome.HANDLED
         self._retire_sweep_blockers({cmd["shard_key"]: frozenset({_command_order(cmd)})})
