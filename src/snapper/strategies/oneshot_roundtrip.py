@@ -38,6 +38,8 @@ from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import MarketDataTypeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSideEnum
+from snapper.data.database_outage import DatabaseUnavailableError
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.models import oneshot_journal_amounts
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -51,6 +53,8 @@ from snapper.strategies.decorators import create_strategy_process
 from snapper.strategies.decorators import register_strategy
 
 _DEFAULT_QUANTITY = 0.00006
+_OUTAGE_RETRY_S = 5.0
+_OUTAGE_ALERT_POLLS = 12
 
 
 def configured_quantity(value: object) -> Decimal:
@@ -235,7 +239,8 @@ class OneShotRoundtrip(BaseStrategy):
         """
         if not self.config.wallet_public_id or not self.config.operator_public_id:
             raise ValueError("one-shot round trip requires a wallet and an operator")
-        await self._require_spec()
+        with database_outage_boundary():
+            await self._require_spec()
         await super().start()
         self._poll_task = asyncio.create_task(self._poll_loop())
 
@@ -249,17 +254,49 @@ class OneShotRoundtrip(BaseStrategy):
         await super().stop()
 
     async def _poll_loop(self) -> None:
-        """Advance the journal until the process stops.
+        """Advance the journal until the process stops, waiting out a database outage.
+
+        An unreachable database is not a strategy failure. The next poll that
+        reaches it reads the journal row again, as a restarted process would,
+        so a claim that did commit is observed and never made twice.
 
         Raises:
-            RoundtripStoreError: The journal transaction failed. The process
-                supervisor restarts the strategy, which then observes the
-                committed row instead of claiming again.
+            RoundtripStoreError: The journal transaction failed for another
+                reason. The process supervisor restarts the strategy, which
+                then observes the committed row instead of claiming again.
         """
+        failures = 0
         while self._running:
-            async with self._lock:
-                await self._poll_once()
+            try:
+                with database_outage_boundary():
+                    async with self._lock:
+                        await self._poll_once()
+            except DatabaseUnavailableError as error:
+                failures += 1
+                self._log_outage(failures, error)
+                await asyncio.sleep(max(self._poll_interval, _OUTAGE_RETRY_S))
+                continue
+            if failures:
+                logger.info("One-shot round trip {} reached the database again", self.name)
+                failures = 0
             await asyncio.sleep(self._poll_interval)
+
+    def _log_outage(self, failures: int, error: DatabaseUnavailableError) -> None:
+        """Warn about the first failed poll, then report an error at intervals.
+
+        Args:
+            failures: Consecutive polls that could not reach the database.
+            error: The outage reported by the latest poll.
+        """
+        if failures == 1:
+            logger.warning("One-shot round trip {} waits for the database: {}", self.name, error)
+        elif failures % _OUTAGE_ALERT_POLLS == 0:
+            logger.error(
+                "One-shot round trip {} still waits for the database after {} polls: {}",
+                self.name,
+                failures,
+                error,
+            )
 
     async def _poll_once(self) -> None:
         """Advance one journal step and publish only a committed envelope."""

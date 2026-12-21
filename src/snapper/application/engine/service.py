@@ -15,6 +15,7 @@ from dataclasses import replace
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
+from functools import cached_property
 from math import isfinite
 from typing import Final
 from typing import TypedDict
@@ -66,11 +67,15 @@ from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
+from snapper.core.numeric import covers_fill_quantity
+from snapper.core.numeric import is_positive_finite
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.strategy_order_cap import parse_positive_decimal
+from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
+from snapper.core.types import TERMINAL_REVIEW_SECONDS
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatusEnum
@@ -100,6 +105,16 @@ __all__ = [
     "TradingEngineService",
     "compute_shard_key",
 ]
+
+
+@dataclass
+class _PendingIntent:
+    """One working order or confirmed terminal still awaiting booked fills."""
+
+    since: float
+    unknown: bool = False
+    terminal_quantity: float | None = None
+    review_until: float | None = None
 
 
 @dataclass(frozen=True)
@@ -345,6 +360,7 @@ class TradingEngineService:
     """
 
     IN_FLIGHT_TIMEOUT: float = 60.0
+    TERMINAL_FILL_TIMEOUT: float = TERMINAL_FILL_TIMEOUT_SECONDS
 
     instrument: str
     execution_socket: MessagePublisher
@@ -358,6 +374,7 @@ class TradingEngineService:
     instrument_specs: dict[str, InstrumentSpec]
     order_in_flight: bool
     last_sizing_refusal_reason: str | None = None
+    terminal_fill_release_listener: Callable[[str, float], None] | None = None
     seen_exec_ids: OrderedDict[str, None]
 
     def __init__(
@@ -427,10 +444,8 @@ class TradingEngineService:
         self.instrument_specs = instrument_specs or {}
         self.order_in_flight = False
         self.last_sizing_refusal_reason = None
-        self._pending_client_order_id: str | None = None
+        self.booked_by_order: OrderedDict[str, Decimal] = OrderedDict()
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
-        self._in_flight_since: float | None = None
-        self._pending_unknown = False
         self._order_resolution: OrderResolutionGuard | None = None
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
         self._repository = repository
@@ -448,44 +463,94 @@ class TradingEngineService:
             strategy_tag=strategy_tag,
         )
 
-    @property
-    def pending_client_order_id(self) -> str | None:
-        """Return the client_order_id of the currently in-flight submission.
+    @cached_property
+    def _released_terminal_starts(self) -> OrderedDict[str, float]:
+        """Retain the original time budget across release and stronger reports.
 
         Returns:
-            The in-flight client_order_id, or ``None`` when no submission
-            is awaiting a fill (and also when the engine was built via
-            ``__new__`` without running ``__init__``).
+            First guard start times for the most recent ten thousand terminal orders.
         """
-        return getattr(self, "_pending_client_order_id", None)
+        return OrderedDict()
+
+    @cached_property
+    def pending_intents(self) -> dict[str, _PendingIntent]:
+        """Keep independent guards when restart finds several orders on one engine.
+
+        Returns:
+            Working orders and terminal fills awaiting booking, keyed by client id.
+        """
+        return {}
+
+    @property
+    def pending_client_order_id(self) -> str | None:
+        """Identify the latest outstanding order for diagnostics and dispatch checks.
+
+        Returns:
+            The last registered client id still guarded, or None when idle.
+        """
+        return next(reversed(self.pending_intents), None)
 
     @pending_client_order_id.setter
     def pending_client_order_id(self, value: str | None) -> None:
-        """Set the in-flight client_order_id and notify any registered listener.
-
-        ``TraderCoordinator`` registers a listener on each engine after
-        construction so the per-frame fill dispatch can resolve
-        coid -> engine via an O(1) index instead of scanning every
-        engine. The listener is invoked only on actual change (set,
-        clear, replace) to keep the index consistent without redundant
-        callbacks during ``order_in_flight`` recovery paths.
-
-        Tolerates engines constructed via ``__new__`` without running
-        ``__init__`` (unit-test fixtures): a missing backing slot or
-        missing listener attribute is treated as "no previous value"
-        / "no listener" rather than raising.
+        """Replace the current submission and update the coordinator's routing index.
 
         Args:
-            value: The new in-flight client_order_id, or ``None`` to
-                clear the pending submission.
+            value: New client order id, or None to clear the current submission.
         """
-        previous = getattr(self, "_pending_client_order_id", None)
+        previous = self.pending_client_order_id
         if previous == value:
             return
-        self._pending_client_order_id = value
+        if previous is not None:
+            self.clear_pending_intent(previous)
+        if value is not None:
+            self.track_pending_intent(value)
+
+    @property
+    def _in_flight_since(self) -> float | None:
+        """Return the start timestamp of the latest guarded order, when present.
+
+        Returns:
+            Monotonic start timestamp of the latest guarded order, or ``None``.
+        """
+        cid = self.pending_client_order_id
+        return None if cid is None else self.pending_intents[cid].since
+
+    @_in_flight_since.setter
+    def _in_flight_since(self, value: float | None) -> None:
+        """Adjust the latest guarded order's start timestamp for timeout checks.
+
+        Args:
+            value: Monotonic timestamp to assign, or ``None`` for a no-op.
+        """
+        cid = self.pending_client_order_id
+        if cid is not None and value is not None:
+            self.pending_intents[cid].since = value
+
+    @property
+    def _pending_unknown(self) -> bool:
+        """Return whether any guarded order has an unresolved UNKNOWN submit state.
+
+        Returns:
+            ``True`` if at least one pending intent is marked unknown.
+        """
+        return any(intent.unknown for intent in self.pending_intents.values())
+
+    def _notify_pending_change(self, previous: str | None, value: str | None) -> None:
+        """Update the coordinator's exact client-id route for a single order."""
         listener = getattr(self, "pending_coid_listener", None)
         if listener is not None:
             listener(previous, value)
+
+    def track_pending_intent(self, client_order_id: str) -> None:
+        """Track an order without displacing other guards on this engine.
+
+        Args:
+            client_order_id: Submitted or recovered order's client id.
+        """
+        if client_order_id not in self.pending_intents:
+            self.pending_intents[client_order_id] = _PendingIntent(time.monotonic())
+            self._notify_pending_change(None, client_order_id)
+        self.order_in_flight = True
 
     def _build_strategy_insert_row(
         self, intent: _OrderIntent, identity: _OrderIdentity
@@ -526,39 +591,40 @@ class TradingEngineService:
         }
 
     def _check_in_flight_timeout(self) -> None:
-        """Clear in-flight guard if timeout has elapsed.
-
-        Called before processing new signals. If the configured timeout
-        has passed since the order was sent, logs a warning and clears
-        the guard so new signals can be processed.
-
-        EXCEPTION: when the pending order's submit outcome
-        is UNKNOWN (``_pending_unknown``), the guard is NEVER cleared on
-        timeout — the order may be live on the venue, and clearing
-        would let a replacement order through, doubling exposure. The
-        guard holds until venue verification resolves the order to
-        accepted (flag clears, normal lifecycle resumes) or rejected
-        (``clear_pending_intent`` releases the guard).
-        """
-        if not self.order_in_flight or self._in_flight_since is None:
-            return
-        elapsed = time.monotonic() - self._in_flight_since
-        if elapsed > self.IN_FLIGHT_TIMEOUT:
-            if self._pending_unknown:
+        """Expire each guard independently, preserving unknown submissions."""
+        now = time.monotonic()
+        for client_id, intent in tuple(self.pending_intents.items()):
+            if intent.review_until is not None and now >= intent.review_until:
+                self.clear_pending_intent(client_id)
+                continue
+            elapsed = now - intent.since
+            quantity = intent.terminal_quantity
+            timeout = self.IN_FLIGHT_TIMEOUT if quantity is None else self.TERMINAL_FILL_TIMEOUT
+            if elapsed < timeout:
+                continue
+            if quantity is not None:
                 logger.error(
-                    f"Order {self.pending_client_order_id} in-flight timeout "
-                    f"after {elapsed:.1f}s for {self.instrument} but submit state "
-                    f"is UNKNOWN — holding guard (no re-emission until venue "
-                    f"verification resolves)"
+                    "Terminal fill booking timed out for {} on {} after {:.1f}s "
+                    "(booked {}, venue reported {}), releasing this guard with a potentially stale position",
+                    client_id,
+                    self.instrument,
+                    elapsed,
+                    self.booked_by_order.get(client_id, Decimal(0)),
+                    quantity,
                 )
-                return
-            logger.warning(
-                f"Order {self.pending_client_order_id} in-flight timeout "
-                f"after {elapsed:.1f}s for {self.instrument}, clearing guard"
-            )
-            self.order_in_flight = False
-            self.pending_client_order_id = None
-            self._in_flight_since = None
+            elif intent.unknown:
+                logger.error(
+                    f"Order {client_id} in-flight timeout after {elapsed:.1f}s for "
+                    f"{self.instrument} but submit state is UNKNOWN — holding guard "
+                    f"(no re-emission until venue verification resolves)"
+                )
+                continue
+            else:
+                logger.warning(
+                    f"Order {client_id} in-flight timeout after {elapsed:.1f}s "
+                    f"for {self.instrument}, clearing guard"
+                )
+            self.clear_pending_intent(client_id)
 
     def mark_pending_unknown(self, client_order_id: str) -> bool:
         """Flag the current pending order as having an UNKNOWN submit outcome.
@@ -573,9 +639,10 @@ class TradingEngineService:
         Returns:
             True if the flag was set, False if ID did not match.
         """
-        if client_order_id != self.pending_client_order_id:
+        intent = self.pending_intents.get(client_order_id)
+        if intent is None:
             return False
-        self._pending_unknown = True
+        intent.unknown = True
         return True
 
     def clear_pending_unknown(self, client_order_id: str) -> bool:
@@ -593,11 +660,10 @@ class TradingEngineService:
             UNKNOWN (so callers can log the resolution without firing
             on every ordinary acceptance).
         """
-        if client_order_id != self.pending_client_order_id:
+        intent = self.pending_intents.get(client_order_id)
+        if intent is None or not intent.unknown:
             return False
-        if not self._pending_unknown:
-            return False
-        self._pending_unknown = False
+        intent.unknown = False
         return True
 
     def _close_superseded_spot_dust(self, spot_financing: SpotFillFinancing | None) -> None:
@@ -635,8 +701,8 @@ class TradingEngineService:
 
         Uses delta fields (last_size/last_price) for booking. Duplicate
         fills are detected by exec_id/trade_id and silently dropped.
-        Clears order_in_flight only when the fill matches the current
-        pending order and status is 'filled' (complete).
+        Clears the matching order's guard on a complete fill or when
+        booked deltas cover the venue's reported terminal quantity.
 
         Args:
             fill: Execution event with delta fill data.
@@ -722,14 +788,89 @@ class TradingEngineService:
             self.pool_spot_financing,
             spot_financing,
         )
-        if (
-            fill.client_order_id == self.pending_client_order_id
-            and fill.status == FillStatusEnum.FILLED
-        ):
-            self.order_in_flight = False
-            self.pending_client_order_id = None
-            self._in_flight_since = None
-            self._pending_unknown = False
+        self._count_booked_quantity(fill)
+        if intent := self.pending_intents.get(fill.client_order_id):
+            self._settle_pending_fill(fill, intent)
+        return True
+
+    def _count_booked_quantity(self, fill: ExecutionData) -> None:
+        """Remember the gross quantity booked for each live order.
+
+        The count outlives the in-flight guard: an order can be released
+        and adopted again, and its terminal then still reports the fills
+        booked before. The oldest orders are dropped beyond 10,000.
+        """
+        if self.exchange == ExchangeEnum.PAPER or not is_positive_finite(fill.last_size):
+            return
+        booked = self.booked_by_order.pop(fill.client_order_id, Decimal(0))
+        self.booked_by_order[fill.client_order_id] = booked + Decimal(str(fill.last_size))
+        if len(self.booked_by_order) > 10_000:
+            self.booked_by_order.popitem(last=False)
+
+    def _settle_pending_fill(self, fill: ExecutionData, intent: _PendingIntent) -> None:
+        """Review a booked terminal before allowing sizing against the new position."""
+        if intent.terminal_quantity is None:
+            if fill.status == FillStatusEnum.FILLED:
+                self.clear_pending_intent(fill.client_order_id)
+            return
+        self._review_terminal_fill(fill.client_order_id, intent)
+
+    def _review_terminal_fill(self, client_id: str, intent: _PendingIntent) -> None:
+        """Review each covered target once, within the original recovery budget."""
+        booked = float(self.booked_by_order.get(client_id, Decimal(0)))
+        if not covers_fill_quantity(booked, intent.terminal_quantity or 0.0):
+            intent.review_until = None
+        elif intent.review_until is None:
+            intent.review_until = min(
+                time.monotonic() + TERMINAL_REVIEW_SECONDS,
+                intent.since + self.TERMINAL_FILL_TIMEOUT,
+            )
+
+    def hold_terminal_fill(self, client_order_id: str, reported_quantity: float | None) -> bool:
+        """Hold positive terminal reports through booking and a bounded review.
+
+        A resting order can outlive its submission guard. The coordinator
+        verifies ownership before handing us a terminal. The wire carries
+        no source count, so even a covered positive report gets one review
+        interval. A stronger target can use only the remaining time.
+
+        Args:
+            client_order_id: Terminal order's client id.
+            reported_quantity: Gross terminal quantity in venue units, when known.
+
+        Returns:
+            Whether the guard still protects an unbooked or provisional quantity.
+        """
+        intent = self.pending_intents.get(client_order_id)
+        previous = intent.terminal_quantity if intent is not None else None
+        quantity = max(previous or 0.0, reported_quantity or 0.0)
+        if not is_positive_finite(quantity):
+            return False
+        now = time.monotonic()
+        since = (
+            intent.since
+            if intent is not None and previous is not None
+            else self._released_terminal_starts.get(client_order_id, now)
+        )
+        if now - since >= self.TERMINAL_FILL_TIMEOUT:
+            self.clear_pending_intent(client_order_id)
+            return False
+        if intent is None:
+            self.track_pending_intent(client_order_id)
+            intent = self.pending_intents[client_order_id]
+        if previous is None:
+            intent.since = since
+            logger.warning(
+                "Holding signal admission for terminal order {} on {} through fill review "
+                "(booked {}, venue reported {})",
+                client_order_id,
+                self.instrument,
+                self.booked_by_order.get(client_order_id, Decimal(0)),
+                quantity,
+            )
+        intent.terminal_quantity = quantity
+        intent.unknown = False
+        self._review_terminal_fill(client_order_id, intent)
         return True
 
     def clear_pending_intent(self, client_order_id: str) -> bool:
@@ -744,55 +885,35 @@ class TradingEngineService:
         Returns:
             True if intent was cleared, False if ID did not match.
         """
-        if client_order_id != self.pending_client_order_id:
+        intent = self.pending_intents.pop(client_order_id, None)
+        if intent is None:
             return False
-        self.order_in_flight = False
-        self.pending_client_order_id = None
-        self._in_flight_since = None
-        self._pending_unknown = False
+        self.order_in_flight = bool(self.pending_intents)
+        self._notify_pending_change(client_order_id, None)
+        if intent.terminal_quantity is not None:
+            self._released_terminal_starts[client_order_id] = intent.since
+            if len(self._released_terminal_starts) > 10_000:
+                self._released_terminal_starts.popitem(last=False)
+            if self.terminal_fill_release_listener is not None:
+                self.terminal_fill_release_listener(client_order_id, intent.terminal_quantity)
         return True
 
     def rearm_pending_intent(self, client_order_id: str) -> bool:
-        """Re-arm the in-flight guard for a venue-live adopted order (#155).
-
-        A released engine (it consumed a false REJECTED, or the lazy
-        timeout valve cleared the guard) never learns the order is live
-        again — the next signal would emit a NEW order while the adopted
-        one still works the book. Called by the coordinator on an
-        adoption-shaped ACCEPTED (``reason="adopted"``). Deliberately NOT
-        the restart-only ``_mark_order_in_flight`` semantics: that helper
-        overwrites ``pending_client_order_id`` unconditionally, which on
-        a running engine would clobber a newer live intent.
-
-        Dispositions:
-            - in flight for a DIFFERENT order: no-op, returns False
-              (clobber guard — the newer intent wins; the residual is
-              the coordinator's WARN).
-            - in flight for the SAME order: refresh ``_in_flight_since``
-              (a live venue observation must not let a near-expired
-              valve clear right after adoption), returns True.
-            - released: arm with a FRESH timeout window — parity with
-              restart recovery, NOT the never-released timeline; after
-              the fresh window lapses with the order still live the
-              valve clears again (accepted residual, see task #155).
-              ``_pending_unknown`` resets: a venue-confirmed-live order
-              is by definition no longer ambiguous.
+        """Refresh an adopted working order without replacing another order's guard.
 
         Args:
             client_order_id: The adopted order's client id.
 
         Returns:
-            True when the guard was re-armed or refreshed.
+            Whether the guard was armed or refreshed.
         """
         if self.order_in_flight:
-            if self.pending_client_order_id != client_order_id:
+            intent = self.pending_intents.get(client_order_id)
+            if intent is None or intent.terminal_quantity is not None:
                 return False
-            self._in_flight_since = time.monotonic()
+            intent.since = time.monotonic()
             return True
-        self.order_in_flight = True
-        self.pending_client_order_id = client_order_id
-        self._in_flight_since = time.monotonic()
-        self._pending_unknown = False
+        self.track_pending_intent(client_order_id)
         return True
 
     @property
@@ -2051,9 +2172,7 @@ class TradingEngineService:
 
     def _record_order_dispatch(self, dispatch: _OrderDispatch) -> None:
         """Track accepted intent only after the send succeeds."""
-        self.order_in_flight = True
-        self.pending_client_order_id = dispatch.client_order_id
-        self._in_flight_since = time.monotonic()
+        self.track_pending_intent(dispatch.client_order_id)
 
 
 async def prepare_configured_strategy_order(

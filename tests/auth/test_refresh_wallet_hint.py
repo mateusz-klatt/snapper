@@ -291,7 +291,7 @@ async def _assert_minted_wallet_scope(
         assert verified.active_wallet_public_id == expected_wallet
     access_claims = manager.verify_token(payload.access_token)
     assert access_claims is not None
-    ticket = WsTokenService.get_instance().verify(
+    ticket = WsTokenService.get_instance().verify_and_consume(
         payload.ws_token,
         expected_sub="refresh-viewer-user",
         expected_sid_hash=compute_sid_hash(access_claims.sid),
@@ -446,7 +446,7 @@ class TestRefreshGraceWinnerWalletHTTP:
         assert response.status_code == 200
         assert response.cookies["access_token"] == "winner-access"
         assert response.json()["payload"]["user"]["active_wallet_public_id"] == _OWN_WALLET
-        ticket = WsTokenService.get_instance().verify(
+        ticket = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=claims.username,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -525,7 +525,7 @@ class TestRefreshPermissionScopeHTTP:
         assert manager.create_tokens.call_args.kwargs["permissions"] == {Permission.READ_BACKTESTS}
         principal = manager.create_tokens.call_args.args[0]
         assert principal.active_wallet_public_id is None
-        ticket = WsTokenService.get_instance().verify(
+        ticket = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=claims.username,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -568,7 +568,7 @@ class TestRefreshPermissionScopeHTTP:
         assert principal.permissions == claims.permissions
         assert principal.permission_scope_version == scope_version
         assert principal.active_wallet_public_id is None
-        ticket = WsTokenService.get_instance().verify(
+        ticket = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=claims.username,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -600,7 +600,7 @@ class TestRefreshPermissionScopeHTTP:
             expected |= {Permission.READ_SCOPE_GRANTS.value, Permission.MANAGE_SELF_ACCOUNT.value}
         assert manager.create_tokens.call_args.kwargs["permissions"] == expected
         assert set(response.json()["payload"]["user"]["effective_permissions"]) == expected
-        ticket = WsTokenService.get_instance().verify(
+        ticket = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=claims.username,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -635,7 +635,7 @@ class TestRefreshWalletHintHTTP:
         assert response.json()["payload"]["user"]["active_wallet_public_id"] is None
         principal = manager.create_tokens.call_args.args[0]
         assert principal.active_wallet_public_id is None
-        ticket = WsTokenService.get_instance().verify(
+        ticket = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=claims.username,
             expected_sid_hash=compute_sid_hash(claims.sid),
@@ -678,7 +678,7 @@ class TestRefreshWalletHintHTTP:
         assert response.json()["payload"]["user"]["active_wallet_public_id"] == _OWN_WALLET
         principal = manager.create_tokens.call_args.args[0]
         assert principal.active_wallet_public_id == _OWN_WALLET
-        ticket = WsTokenService.get_instance().verify(
+        ticket = WsTokenService.get_instance().verify_and_consume(
             response.json()["payload"]["ws_token"],
             expected_sub=claims.username,
             expected_sid_hash=compute_sid_hash(claims.sid),

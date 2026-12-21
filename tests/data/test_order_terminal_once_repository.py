@@ -113,6 +113,170 @@ async def test_second_call_finds_the_recorded_terminal(repository: SQLAlchemyRep
 
 
 @pytest.mark.asyncio
+async def test_terminal_quantity_increases_without_repeating_terminal(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Retain the highest cumulative across REST, stream and retry.
+
+    Given: REST recorded a terminal without fill information,
+    When: The stream reports successively higher quantities and retries,
+    Then: Recovery sees each distinct quantity once, also a lower one that must hold the
+        order guard, and the original terminal remains unique.
+    """
+    assert await repository.insert_order_terminal_once(_event())
+    for sequence, amount in enumerate((0.25, 0.5, 0.5, 0.3, None), start=2):
+        observation = _event(sequence_id=sequence)
+        observation["cum_fill_size"] = amount
+        assert not await repository.insert_order_terminal_once(observation)
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [(row["event_type"], row["cum_fill_size"]) for row in events] == [
+        ("order_terminal", None),
+        ("order_terminal_quantity", 0.25),
+        ("order_terminal_quantity", 0.5),
+        ("order_terminal_quantity", 0.3),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_id", "later_id"), [("", "ex-1"), ("ex-1", ""), (None, "ex-1"), ("ex-1", None)]
+)
+async def test_terminal_quantity_preserves_known_exchange_order_id(
+    repository: SQLAlchemyRepository, first_id: str | None, later_id: str | None
+) -> None:
+    """Keep the higher quantity visible to recovery in either arrival order.
+
+    Given: Only the stream knows the venue order ID,
+    When: REST and the stream report increasing fills for one client order,
+    Then: The higher quantity carries the known ID and raises no warning.
+    """
+    first = _event()
+    first["exchange_order_id"] = first_id
+    first["cum_fill_size"] = 0.25
+    later = _event(sequence_id=2)
+    later["exchange_order_id"] = later_id
+    later["cum_fill_size"] = 0.5
+    assert await repository.insert_order_terminal_once(first)
+    with patch("snapper.data.repository.logger.warning") as warning:
+        assert not await repository.insert_order_terminal_once(later)
+    warning.assert_not_called()
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [
+        (row["event_type"], row["exchange_order_id"], row["cum_fill_size"]) for row in events
+    ] == [
+        ("order_terminal", first_id, 0.25),
+        ("order_terminal_quantity", "ex-1", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["exchange_order_id", "shard_key", "instrument"])
+async def test_terminal_quantity_warns_for_conflicting_reports(
+    repository: SQLAlchemyRepository, conflict: str
+) -> None:
+    """Refuse conflicting venue or ownership evidence.
+
+    Given: A terminal with a known venue ID and cumulative fill,
+    When: A conflicting source reports a lower and then a higher fill,
+    Then: Neither is stored and each refusal emits a warning.
+    """
+    first = _event()
+    first["cum_fill_size"] = 0.25
+    assert await repository.insert_order_terminal_once(first)
+    foreign = _event(sequence_id=2)
+    foreign["exchange_order_id"] = "other" if conflict == "exchange_order_id" else ""
+    if conflict == "shard_key":
+        foreign["shard_key"] = "other"
+    if conflict == "instrument":
+        foreign["instrument"] = "ETH-USD"
+    with patch("snapper.data.repository.logger.warning") as warning:
+        foreign["cum_fill_size"] = 0.1
+        assert not await repository.insert_order_terminal_once(foreign)
+        warning.assert_called_once()
+        foreign["cum_fill_size"] = 0.5
+        assert not await repository.insert_order_terminal_once(foreign)
+    assert warning.call_count == 2
+    assert "cid-1" in warning.call_args.args
+    assert conflict in warning.call_args.args
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [row["cum_fill_size"] for row in events] == [0.25]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", [-0.1, float("inf"), float("nan")])
+async def test_terminal_quantity_refuses_an_impossible_amount(
+    repository: SQLAlchemyRepository, amount: float
+) -> None:
+    """Keep an amount no order can have out of the evidence.
+
+    Given: A terminal with a cumulative fill,
+    When: A later report carries a negative or non-finite cumulative,
+    Then: It is not stored and the refusal emits one warning.
+    """
+    first = _event()
+    first["cum_fill_size"] = 0.25
+    assert await repository.insert_order_terminal_once(first)
+    later = _event(sequence_id=2)
+    later["cum_fill_size"] = amount
+    with patch("snapper.data.repository.logger.warning") as warning:
+        assert not await repository.insert_order_terminal_once(later)
+    warning.assert_called_once()
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [row["cum_fill_size"] for row in events] == [0.25]
+
+
+@pytest.mark.asyncio
+async def test_paper_terminal_quantity_is_stored_without_touching_guards(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Order guards belong to live orders only.
+
+    Given: A paper order with a recorded terminal,
+    When: A later report raises its cumulative fill,
+    Then: The quantity is stored and no guard is looked up or reopened.
+    """
+    first = _event()
+    first["mode"] = "paper"
+    first["cum_fill_size"] = 0.25
+    later = _event(sequence_id=2)
+    later["mode"] = "paper"
+    later["cum_fill_size"] = 0.5
+    with patch("snapper.data.repository.reopen_released_guard", AsyncMock()) as reopen:
+        assert await repository.insert_order_terminal_once(first)
+        assert not await repository.insert_order_terminal_once(later)
+    reopen.assert_not_called()
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [(row["event_type"], row["cum_fill_size"]) for row in events] == [
+        ("order_terminal", 0.25),
+        ("order_terminal_quantity", 0.5),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_another_wallet_keeps_its_own_terminal(repository: SQLAlchemyRepository) -> None:
+    """Scope terminal evidence to the wallet that owns the order.
+
+    Given: A terminal with a cumulative fill for one wallet,
+    When: Another wallet reports a higher fill under the same client order id,
+    Then: It gets its own terminal and the first wallet's quantity is unchanged.
+    """
+    first = _event()
+    first["cum_fill_size"] = 0.25
+    foreign = _event(sequence_id=2)
+    foreign["wallet_public_id"] = _SESSION
+    foreign["cum_fill_size"] = 0.5
+    assert await repository.insert_order_terminal_once(first)
+    assert await repository.insert_order_terminal_once(foreign)
+    events = await repository.get_order_lifecycle_events(["cid-1"])
+    assert [
+        (row["event_type"], row["wallet_public_id"], row["cum_fill_size"]) for row in events
+    ] == [
+        ("order_terminal", first["wallet_public_id"], 0.25),
+        ("order_terminal", _SESSION, 0.5),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_independent_engines_race_on_one_file(
     repository: SQLAlchemyRepository, tmp_path: Path
 ) -> None:
@@ -228,7 +392,7 @@ async def test_postgresql_forces_read_committed_then_locks_the_order() -> None:
         ("fill_observed", "kraken", "live", True),
         ("order_terminal", "kraken", "live", True),
         ("order_terminal", "kraken", "paper", False),
-        ("order_terminal", "kraken-futures", "live", False),
+        ("order_terminal", "kraken-futures", "live", True),
         ("order_accepted", "kraken", "live", False),
         ("fill_observed", "kraken_futures", "live", True),
         ("fill_observed", "kraken", "paper", False),
@@ -241,6 +405,7 @@ async def test_kraken_execution_evidence_serializes_with_the_wallet_send_claim(
     repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
     session = AsyncMock(spec=AsyncSession, add=MagicMock())
     session.execute.return_value.first = MagicMock(return_value=None)
+    session.scalars.return_value.all = MagicMock(return_value=[])
     session.scalar.return_value = None
 
     @asynccontextmanager
