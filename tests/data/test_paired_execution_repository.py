@@ -6,6 +6,7 @@ compare-and-swap transitions, and halt clearing against an in-memory
 aiosqlite database.
 """
 
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC
@@ -16,11 +17,13 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionGroupStatusEnum
@@ -35,7 +38,10 @@ from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import TradeCommand
+from snapper.data.order_resolution_store import UNUSABLE_FILL_AMOUNTS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import release_by_owner
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
@@ -4704,3 +4710,293 @@ class TestGetFillVenueEventsForOrder:
         """No rows for the id returns an empty list; foreign ids never leak."""
         await _insert_fill_event(_repo, client_order_id="cid-hist-other", cum_fill_size=2.0)
         assert await _repo.get_fill_venue_events_for_order("cid-hist-3") == []
+
+
+@pytest.mark.asyncio
+async def test_paired_leg_fill_and_compensation_reject_unusable_cumulatives(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Reject nonfinite, negative or overflowing paired-leg cumulative fills without mutation.
+
+    Given: armed paired legs and flatten commands with persisted +inf, negative,
+        and float-overflowing cumulative fill sizes,
+    When: project_paired_execution_leg_fill, get_max_cumulative_fill_venue_event,
+        and reproject_paired_execution_leg_compensation run,
+    Then: UnusableFillAmountError is raised or the unusable row is surfaced,
+        and the leg's filled and compensated quantities stay unchanged.
+    """
+    leg_id = _pid(390)
+    orig_cmd_id = _pid(790)
+    await _insert_created_command(_repo, public_id=orig_cmd_id, correlation_id=_pid(100))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_id,
+            side="buy",
+            command_public_id=orig_cmd_id,
+            client_order_id="cid-orig-unusable",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=0.0,
+        )
+    )
+    for bad_qty in (math.inf, math.nan, True):
+        with pytest.raises(UnusableFillAmountError):
+            await _repo.project_paired_execution_leg_fill(
+                "cid-orig-unusable",
+                bad_qty,
+                PairedExecutionLegStatusEnum.FILLED.value,
+                _T1,
+                _NEXT_SESSION_ID,
+                1,
+            )
+
+    await _insert_fill_event(_repo, client_order_id="cid-mixed-bad", cum_fill_size=1.0)
+    await _insert_fill_event(_repo, client_order_id="cid-mixed-bad", cum_fill_size=-0.5)
+    flagged = await _repo.get_max_cumulative_fill_venue_event("cid-mixed-bad")
+    assert flagged is not None and flagged["cum_fill_size"] == -0.5
+
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(890),
+        supersedes_command_id=orig_cmd_id,
+        client_order_id="flat-inf",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-inf", cum_fill_size=math.inf, side="sell")
+    with pytest.raises(UnusableFillAmountError):
+        await _repo.reproject_paired_execution_leg_compensation(leg_id, _T1, _NEXT_SESSION_ID, 2)
+    active = await _active_leg_versions(_repo, leg_id, _T2)
+    assert active[0].filled_signed_qty == 0.0
+    assert active[0].compensated_signed_qty == 0.0
+
+    leg_overflow = _pid(391)
+    orig_cmd_overflow = _pid(791)
+    await _insert_created_command(_repo, public_id=orig_cmd_overflow, correlation_id=_pid(101))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_overflow,
+            side="buy",
+            command_public_id=orig_cmd_overflow,
+            client_order_id="cid-orig-ovf",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=1.0,
+            group_public_id=_pid(101),
+            leg_index=0,
+        )
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(891),
+        supersedes_command_id=orig_cmd_overflow,
+        client_order_id="flat-ovf-1",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(892),
+        supersedes_command_id=orig_cmd_overflow,
+        client_order_id="flat-ovf-2",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-ovf-1", cum_fill_size=1e308, side="sell")
+    await _insert_fill_event(_repo, client_order_id="flat-ovf-2", cum_fill_size=1e308, side="sell")
+    with pytest.raises(UnusableFillAmountError):
+        await _repo.reproject_paired_execution_leg_compensation(
+            leg_overflow, _T1, _NEXT_SESSION_ID, 3
+        )
+    overflow_active = await _active_leg_versions(_repo, leg_overflow, _T2)
+    assert overflow_active[0].compensated_signed_qty == 0.0
+
+
+@pytest.mark.asyncio
+async def test_max_cumulative_fill_queries_are_bounded_limit_one(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Read cumulative fill maxima and invalid witnesses via at most two LIMIT 1 queries.
+
+    Given: orders with 20 valid cumulative fills, a negative witness masked by larger
+        valid fills, and a +inf witness alongside valid fills,
+    When: get_max_cumulative_fill_venue_event and reproject_paired_execution_leg_compensation run,
+    Then: each lookup executes at most two LIMIT 1 queries on venue_events and surfaces
+        the true max or invalid witness without loading full fill history.
+    """
+    for idx in range(1, 21):
+        await _insert_fill_event(
+            _repo,
+            client_order_id="cid-bounded-ok",
+            cum_fill_size=idx * 0.1,
+        )
+    for idx in range(1, 11):
+        await _insert_fill_event(
+            _repo,
+            client_order_id="cid-bounded-neg",
+            cum_fill_size=idx * 0.1,
+        )
+    await _insert_fill_event(_repo, client_order_id="cid-bounded-neg", cum_fill_size=-0.25)
+    for idx in range(1, 11):
+        await _insert_fill_event(
+            _repo,
+            client_order_id="cid-bounded-inf",
+            cum_fill_size=idx * 0.1,
+        )
+    await _insert_fill_event(_repo, client_order_id="cid-bounded-inf", cum_fill_size=math.inf)
+
+    sql_log: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        """Record SELECT queries against venue_events."""
+        if "FROM venue_events" in statement:
+            sql_log.append(statement)
+
+    sqlalchemy_event.listen(_repo.engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        sql_log.clear()
+        best = await _repo.get_max_cumulative_fill_venue_event("cid-bounded-ok")
+        assert best is not None and best["cum_fill_size"] == pytest.approx(2.0)
+        assert len(sql_log) == 2
+        assert all("LIMIT" in stmt for stmt in sql_log)
+
+        sql_log.clear()
+        neg = await _repo.get_max_cumulative_fill_venue_event("cid-bounded-neg")
+        assert neg is not None and neg["cum_fill_size"] == -0.25
+        assert len(sql_log) == 2
+        assert all("LIMIT" in stmt for stmt in sql_log)
+
+        sql_log.clear()
+        pos_inf = await _repo.get_max_cumulative_fill_venue_event("cid-bounded-inf")
+        assert pos_inf is not None and pos_inf["cum_fill_size"] == math.inf
+        assert len(sql_log) == 1
+        assert "LIMIT" in sql_log[0]
+    finally:
+        sqlalchemy_event.remove(_repo.engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+
+@pytest.mark.asyncio
+async def test_compensation_skips_owner_reviewed_invalid_witness_and_recovers_valid_max(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Exclude audited owner-reset fill IDs while recovering the highest valid cumulative fill.
+
+    Given: a compensating live leg whose flatten order has cum=2.0 plus an
+        owner-reviewed cum=+inf observation, and a paper leg whose flatten
+        order has only valid cum=1.0,
+    When: reproject_paired_execution_leg_compensation runs for both legs,
+    Then: the live leg skips the reviewed +inf witness and recovers 2.0, and
+        the paper leg recovers 1.0 cleanly.
+    """
+    leg_live = _pid(490)
+    orig_live = _pid(790)
+    await _insert_created_command(_repo, public_id=orig_live, correlation_id=_pid(102))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_live,
+            side="buy",
+            command_public_id=orig_live,
+            client_order_id="cid-orig-rev",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=2.0,
+            group_public_id=_pid(102),
+            leg_index=0,
+        )
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(895),
+        supersedes_command_id=orig_live,
+        client_order_id="flat-rev",
+        side="sell",
+        quantity=2.0,
+    )
+    await _repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": "kraken.BTC-USD.live",
+            "wallet_public_id": _WALLET_ID,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "flat-rev",
+            "exchange_order_id": "exch-flat-rev",
+            "exec_id": "E-flat-ok",
+            "trade_id": "T-flat-ok",
+            "side": "sell",
+            "status": "filled",
+            "fill_size": 2.0,
+            "fill_price": 100.0,
+            "cum_fill_size": 2.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "received_at": _T0,
+            "session_id": _SESSION_ID,
+            "sequence_id": 1,
+            "timestamp": _T0,
+        }
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-rev", cum_fill_size=math.inf, side="sell")
+    store = OrderResolutionStore(_repo)
+    await store.park_for_review(
+        {
+            "wallet_public_id": _WALLET_ID,
+            "exchange": "kraken",
+            "client_order_id": "flat-rev",
+            "instrument": "BTC-USD",
+            "side": "sell",
+            "quantity": 2.0,
+            "opened_at": _T0,
+        },
+        "reviewed inf witness",
+        _T0,
+        (UNUSABLE_FILL_AMOUNTS, "engine"),
+    )
+    open_guards = await store.list_open()
+    async with _repo.session() as session:
+        await release_by_owner(session, open_guards, ("owner", "reconciled"), _T1)
+        await session.commit()
+    result = await _repo.reproject_paired_execution_leg_compensation(
+        leg_live, _T1, _NEXT_SESSION_ID, 2
+    )
+    assert result == PairedFillProjection.COMPENSATION_APPLIED
+    active = await _active_leg_versions(_repo, leg_live, _T2)
+    assert active[0].compensated_signed_qty == pytest.approx(2.0)
+    assert active[0].status == PairedExecutionLegStatusEnum.FLATTENED.value
+
+    leg_paper = _pid(491)
+    orig_paper = _pid(792)
+    await _insert_created_command(_repo, public_id=orig_paper, correlation_id=_pid(103))
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_paper,
+            mode="paper",
+            side="buy",
+            command_public_id=orig_paper,
+            client_order_id="cid-orig-paper",
+            status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+            filled_signed_qty=1.0,
+            group_public_id=_pid(103),
+            leg_index=0,
+        )
+    )
+    await _insert_flatten_command(
+        _repo,
+        public_id=_pid(896),
+        supersedes_command_id=orig_paper,
+        client_order_id="flat-paper",
+        side="sell",
+        quantity=1.0,
+    )
+    await _insert_fill_event(_repo, client_order_id="flat-paper", cum_fill_size=1.0, side="sell")
+    paper_res = await _repo.reproject_paired_execution_leg_compensation(
+        leg_paper, _T1, _NEXT_SESSION_ID, 3
+    )
+    assert paper_res == PairedFillProjection.COMPENSATION_APPLIED
+    paper_active = await _active_leg_versions(_repo, leg_paper, _T2)
+    assert paper_active[0].compensated_signed_qty == pytest.approx(1.0)

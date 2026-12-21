@@ -16,6 +16,7 @@ from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
 from functools import cached_property
+from math import isclose
 from math import isfinite
 from typing import Final
 from typing import TypedDict
@@ -35,9 +36,13 @@ from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
+from snapper.application.portfolio.average_cost import weighted_average_price
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -666,21 +671,8 @@ class TradingEngineService:
         intent.unknown = False
         return True
 
-    def _close_superseded_spot_dust(self, spot_financing: SpotFillFinancing | None) -> None:
-        """Flatten a one-step remainder that a differently financed fill supersedes.
-
-        Both the engine and its portfolio restart from flat, because the
-        remainder belongs to the other venue inventory. Nothing after this can
-        refuse the fill: superseding requires proven financing.
-        """
-        quantity, _ = spot_pool_before_fill(
-            self.exchange,
-            self.position_qty,
-            self.pool_spot_financing,
-            spot_financing,
-        )
-        if quantity == self.position_qty:
-            return
+    def _close_superseded_spot_dust(self) -> None:
+        """Reset the engine and portfolio after fill validation proves a pool change."""
         self.position_qty = 0.0
         self.entry_price = None
         self.pool_spot_financing = None
@@ -688,6 +680,28 @@ class TradingEngineService:
         if held is not None:
             held.quantity = 0.0
             held.average_price = 0.0
+
+    @staticmethod
+    def _preview_engine_position(
+        old_qty: float,
+        old_entry: float | None,
+        position_delta: float,
+        fill_price: float,
+    ) -> tuple[float, float | None]:
+        """Compute proposed engine position quantity and entry price without mutating."""
+        new_qty = old_qty + position_delta
+        if abs(new_qty) < 1e-12:
+            return 0.0, None
+        if old_qty <= 0 < new_qty or old_qty >= 0 > new_qty:
+            return new_qty, fill_price
+        same_side = (old_qty > 0.0 and position_delta > 0.0) or (
+            old_qty < 0.0 and position_delta < 0.0
+        )
+        if old_entry is not None and same_side:
+            return new_qty, weighted_average_price(
+                abs(old_qty), old_entry, abs(position_delta), fill_price
+            )
+        return new_qty, old_entry
 
     def apply_fill(
         self,
@@ -714,43 +728,63 @@ class TradingEngineService:
 
         Returns:
             True if fill was applied, False if duplicate.
+
+        Raises:
+            UnusableFillAmountError: The size, price, fee or proposed post-fill
+                state cannot be booked cleanly. Nothing has changed.
         """
+        if not fill_amounts_are_usable(
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+            context=FillUsabilityContext(
+                instrument=self.instrument,
+                exchange=self.exchange,
+                side=fill.side,
+                fee_asset=fill.fee_asset,
+                multiplier=self._preliminary_fill_multiplier(contract_size),
+            ),
+        ):
+            raise UnusableFillAmountError(f"unusable fill amounts for {fill.client_order_id}")
         guard_key = (
             fill.trade_id or f"fallback-{fill.client_order_id}-{fill.last_size}-{fill.last_price}"
         )
         if guard_key in self.seen_exec_ids:
             logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
             return False
-        self._sync_portfolio_multiplier(contract_size)
-        booking = resolve_fill_booking(
-            FillBookingInput(
-                instrument=self.instrument,
-                exchange=self.exchange,
-                side=fill.side,
-                fill_size=fill.last_size,
-                fill_price=fill.last_price,
-                fee=fill.fee,
-                fee_asset=fill.fee_asset,
-            )
+        multiplier = self._resolve_fill_multiplier(contract_size)
+        fill_input = FillBookingInput(
+            instrument=self.instrument,
+            exchange=self.exchange,
+            side=fill.side,
+            fill_size=fill.last_size,
+            fill_price=fill.last_price,
+            fee=fill.fee,
+            fee_asset=fill.fee_asset,
         )
+        booking = resolve_fill_booking(fill_input)
         raw_delta = booking.signed_quantity
-        self._close_superseded_spot_dust(spot_financing)
+        start_qty, start_financing = spot_pool_before_fill(
+            self.exchange, self.position_qty, self.pool_spot_financing, spot_financing
+        )
+        reset_dust = not isclose(start_qty, self.position_qty, rel_tol=0.0, abs_tol=0.0)
         validate_spot_pool_financing(
             self.exchange,
-            self.position_qty,
-            self.pool_spot_financing,
+            0.0 if reset_dust else self.position_qty,
+            None if reset_dust else start_financing,
             spot_financing,
         )
         position_delta = resolve_effective_signed_quantity(
             self.exchange,
-            self.position_qty,
+            0.0 if reset_dust else self.position_qty,
             raw_delta,
             spot_financing=spot_financing,
             leverage=leverage,
         )
-        position_size = abs(position_delta)
         portfolio_pos = self.portfolio.positions.get(self.instrument)
-        portfolio_qty = portfolio_pos.quantity if portfolio_pos is not None else 0.0
+        portfolio_qty = (
+            0.0 if reset_dust else (portfolio_pos.quantity if portfolio_pos is not None else 0.0)
+        )
         portfolio_delta = resolve_effective_signed_quantity(
             self.exchange,
             portfolio_qty,
@@ -758,6 +792,29 @@ class TradingEngineService:
             spot_financing=spot_financing,
             leverage=leverage,
         )
+        new_qty, new_entry = self._preview_engine_position(
+            0.0 if reset_dust else self.position_qty,
+            None if reset_dust else self.entry_price,
+            position_delta,
+            fill.last_price,
+        )
+        portfolio_booking = replace(booking, signed_quantity=portfolio_delta)
+        if not (
+            isfinite(position_delta)
+            and isfinite(new_qty)
+            and (new_entry is None or isfinite(new_entry))
+            and self.portfolio.can_apply_fill(
+                fill_input,
+                portfolio_booking,
+                multiplier=multiplier,
+                reset_position=reset_dust,
+            )
+        ):
+            raise UnusableFillAmountError(f"unusable post-fill state for {fill.client_order_id}")
+        if multiplier is not None:
+            self.portfolio.set_contract_multiplier(self.instrument, multiplier)
+        if reset_dust:
+            self._close_superseded_spot_dust()
         self.seen_exec_ids[guard_key] = None
         if len(self.seen_exec_ids) > 10_000:
             self.seen_exec_ids.popitem(last=False)
@@ -767,21 +824,10 @@ class TradingEngineService:
             fill.last_size,
             fill.last_price,
             fill.fee,
-            booking=replace(booking, signed_quantity=portfolio_delta),
+            booking=portfolio_booking,
         )
-        old_qty = self.position_qty
-        self.position_qty += position_delta
-        if abs(self.position_qty) < 1e-12:
-            self.position_qty = 0.0
-            self.entry_price = None
-        elif old_qty <= 0 < self.position_qty or old_qty >= 0 > self.position_qty:
-            self.entry_price = fill.last_price
-        elif self.entry_price is not None and abs(self.position_qty) > abs(old_qty):
-            old_abs = abs(old_qty)
-            new_abs = abs(self.position_qty)
-            self.entry_price = (
-                old_abs * self.entry_price + position_size * fill.last_price
-            ) / new_abs
+        self.position_qty = new_qty
+        self.entry_price = new_entry
         self.pool_spot_financing = next_spot_pool_financing(
             self.exchange,
             self.position_qty,
@@ -929,22 +975,33 @@ class TradingEngineService:
             else ExecutionModeEnum.LIVE
         )
 
-    def _sync_portfolio_multiplier(self, contract_size: Decimal | None = None) -> float:
-        """Synchronize and return the contract multiplier for monetary calculations."""
+    def _preliminary_fill_multiplier(self, contract_size: Decimal | None = None) -> Decimal | None:
+        """Return the known linear contract multiplier without failing on a missing spec."""
         if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
-            return 1.0
+            return None
+        if contract_size is not None:
+            return contract_size
         spec = self.instrument_specs.get(self.instrument, InstrumentSpec())
-        multiplier = (
-            contract_size
-            if contract_size is not None
-            else linear_contract_size(
-                spec.get("quantity_unit"),
-                spec.get("contract_payoff_model"),
-                spec.get("contract_size"),
-            )
+        return linear_contract_size(
+            spec.get("quantity_unit"),
+            spec.get("contract_payoff_model"),
+            spec.get("contract_size"),
         )
+
+    def _resolve_fill_multiplier(self, contract_size: Decimal | None = None) -> Decimal | None:
+        """Resolve the positive linear contract multiplier for futures instruments."""
+        if self.exchange != ExchangeEnum.KRAKEN_FUTURES:
+            return None
+        multiplier = self._preliminary_fill_multiplier(contract_size)
         if multiplier is None:
             raise InstrumentSpecMissingError(f"Missing linear contract terms for {self.instrument}")
+        return multiplier
+
+    def _sync_portfolio_multiplier(self, contract_size: Decimal | None = None) -> float:
+        """Synchronize and return the contract multiplier for monetary calculations."""
+        multiplier = self._resolve_fill_multiplier(contract_size)
+        if multiplier is None:
+            return 1.0
         resolved = float(multiplier)
         self.portfolio.set_contract_multiplier(self.instrument, resolved)
         return resolved

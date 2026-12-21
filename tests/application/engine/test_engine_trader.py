@@ -33,6 +33,7 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.engine.trader import _compute_pending_boundaries
 from snapper.application.engine.trader import run_zmq_trader
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
@@ -7027,7 +7028,8 @@ def test_terminal_fill_hold_compares_futures_contracts() -> None:
         status="partial",
     )
     acknowledgement = fill.model_copy(update={"trade_id": "ack", "last_size": 0.0})
-    assert engine.apply_fill(acknowledgement, contract_size=Decimal("0.001"))
+    with pytest.raises(UnusableFillAmountError):
+        engine.apply_fill(acknowledgement, contract_size=Decimal("0.001"))
     assert engine.order_in_flight
     assert engine.apply_fill(fill, contract_size=Decimal("0.001"))
     assert engine.order_in_flight

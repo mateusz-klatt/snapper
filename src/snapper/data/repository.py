@@ -182,6 +182,8 @@ from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.execution_chain import ExecutionChainRecord
 from snapper.application.portfolio.execution_chain import execution_row_digest
 from snapper.application.portfolio.execution_chain import extend_execution_chain
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.never_submitted_commands import NEVER_SUBMITTED_COMMAND_DIGESTS
 from snapper.application.portfolio.pnl_anchor_identity import normalize_portfolio_pnl_valuation_ccy
 from snapper.application.portfolio.pnl_anchor_identity import (
@@ -390,6 +392,7 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
+from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import scoped_events
 from snapper.data.order_resolution_store import send_started
 from snapper.data.order_resolution_store import unresolved_send
@@ -31253,6 +31256,10 @@ class SQLAlchemyRepository(Repository):
         backdated before its predecessor. In the normal case
         (``bus_time >= existing.timestamp``) the clamp is a no-op.
         """
+        if isinstance(filled_signed_qty, bool) or not math.isfinite(filled_signed_qty):
+            raise UnusableFillAmountError(
+                f"unusable paired-execution filled_signed_qty for {client_order_id}"
+            )
         result = await self._project_original_fill_fast(
             client_order_id,
             filled_signed_qty,
@@ -31763,12 +31770,20 @@ class SQLAlchemyRepository(Repository):
                     "paired-execution data integrity: flatten command "
                     f"{client_order_id} has unexpected side {side!r}"
                 )
-            cum_fill = await self._max_cumulative_fill(s, client_order_id)
+            cum_fill = await self._max_cumulative_fill(
+                s,
+                client_order_id,
+                exclude_public_ids=await self._reviewed_leg_fill_ids(s, leg, client_order_id),
+            )
             if idempotency_key == current_seq_key:
                 current_flatten = (client_order_id, quantity, cum_fill)
             if cum_fill <= 0.0:
                 continue
             compensated += direction * cum_fill
+        if not math.isfinite(compensated):
+            raise UnusableFillAmountError(
+                f"unusable paired-execution compensated quantity for leg {leg.public_id}"
+            )
         current_flatten_terminal = await self._current_flatten_is_terminal(
             s, current_flatten, trigger_client_order_id, trigger_terminal
         )
@@ -31884,8 +31899,66 @@ class SQLAlchemyRepository(Repository):
         return terminal_event.first() is not None
 
     @staticmethod
-    async def _max_cumulative_fill(s: AsyncSession, client_order_id: str) -> float:
-        """Return the MAX cumulative ``fill_observed`` size for an order, or 0.0.
+    async def _reviewed_leg_fill_ids(
+        s: AsyncSession, leg: PairedExecutionLeg, client_order_id: str
+    ) -> set[str]:
+        """Return audited owner-reset fill IDs excluded from a live paired leg order."""
+        if leg.mode != ExecutionModeEnum.LIVE or not leg.wallet_public_id:
+            return set()
+        key = GuardKey(leg.wallet_public_id, leg.exchange, client_order_id)
+        reviewed = await reviewed_unidentified_fills(s, key)
+        return reviewed.get((key, leg.instrument), set())
+
+    @staticmethod
+    async def _max_cumulative_fill_event(
+        s: AsyncSession,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
+    ) -> VenueEvent | None:
+        """Return an unreviewed unusable cumulative fill witness, else the max valid row.
+
+        Uses at most two bounded ``LIMIT 1`` queries instead of reading an
+        order's full fill history: the descending top row catches ``NaN``,
+        ``+inf`` or the greatest finite cumulative fill, and a bounded
+        negative witness check catches any negative or ``-inf`` row masked by
+        a larger finite fill. Audited owner-reset observation IDs in
+        ``exclude_public_ids`` are omitted so a valid earlier cumulative
+        witness is still recovered.
+        """
+        base = select(VenueEvent).where(
+            VenueEvent.client_order_id == client_order_id,
+            VenueEvent.event_type == "fill_observed",
+            VenueEvent.cum_fill_size.isnot(None),
+        )
+        if exclude_public_ids:
+            base = base.where(VenueEvent.public_id.notin_(sorted(exclude_public_ids)))
+        top = (
+            await s.execute(
+                base.order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc()).limit(1)
+            )
+        ).scalar_one_or_none()
+        if top is None:
+            return None
+        if not cumulative_fill_size_is_usable(top.cum_fill_size):
+            return top
+        negative = (
+            await s.execute(
+                base.where(VenueEvent.cum_fill_size < 0.0)
+                .order_by(VenueEvent.cum_fill_size.asc(), VenueEvent.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return negative if negative is not None else top
+
+    @staticmethod
+    async def _max_cumulative_fill(
+        s: AsyncSession,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
+    ) -> float:
+        """Return the MAX valid cumulative ``fill_observed`` size for an order, or 0.0.
 
         Session-bound twin of :meth:`get_max_cumulative_fill_venue_event` used
         inside the compensation recompute so the leg lock and the venue-event read
@@ -31893,20 +31966,16 @@ class SQLAlchemyRepository(Repository):
         an out-of-order executor write can never make the recompute read a smaller
         cumulative than was actually filled.
         """
-        result = await s.execute(
-            select(VenueEvent.cum_fill_size)
-            .where(
-                VenueEvent.client_order_id == client_order_id,
-                VenueEvent.event_type == "fill_observed",
-                VenueEvent.cum_fill_size.isnot(None),
-            )
-            .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-            .limit(1)
+        event = await SQLAlchemyRepository._max_cumulative_fill_event(
+            s, client_order_id, exclude_public_ids=exclude_public_ids
         )
-        row = result.first()
-        if row is None:
+        if event is None:
             return 0.0
-        return float(cast(float, row[0]))
+        if not cumulative_fill_size_is_usable(event.cum_fill_size):
+            raise UnusableFillAmountError(
+                f"unusable cumulative fill size {event.cum_fill_size!r} for {client_order_id}"
+            )
+        return float(event.cum_fill_size)
 
     async def project_paired_execution_leg_terminal(
         self,
@@ -33086,7 +33155,10 @@ class SQLAlchemyRepository(Repository):
             return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
 
     async def get_max_cumulative_fill_venue_event(
-        self, client_order_id: str
+        self,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
     ) -> VenueEventRow | None:
         """Return the ``fill_observed`` venue event with the MAX cumulative fill for an order.
 
@@ -33097,24 +33169,18 @@ class SQLAlchemyRepository(Repository):
         ``cum_fill_size`` BEFORE publishing — so a leg whose order filled while the
         coordinator was down is re-projected on restart. Selecting by MAX cumulative
         (NOT latest ``id``) ensures an out-of-order executor write can never make
-        recovery read a smaller cumulative than was actually filled. Returns ``None``
-        when no cumulative fill event exists for the order.
+        recovery read a smaller cumulative than was actually filled. Audited
+        owner-reset observation IDs in ``exclude_public_ids`` are ignored so a
+        valid earlier witness is still recovered. Returns ``None`` when no
+        cumulative fill event exists for the order.
         """
         async with self.session() as s:
-            result = await s.execute(
-                select(VenueEvent)
-                .where(
-                    VenueEvent.client_order_id == client_order_id,
-                    VenueEvent.event_type == "fill_observed",
-                    VenueEvent.cum_fill_size.isnot(None),
-                )
-                .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-                .limit(1)
+            event = await self._max_cumulative_fill_event(
+                s, client_order_id, exclude_public_ids=exclude_public_ids
             )
-            ve = result.scalars().first()
-            if ve is None:
+            if event is None:
                 return None
-            return self._venue_event_to_row(ve)
+            return self._venue_event_to_row(event)
 
     async def get_fill_venue_events_for_order(self, client_order_id: str) -> list[VenueEventRow]:
         """Return all cumulative ``fill_observed`` venue events for an order.
@@ -38382,7 +38448,12 @@ class SQLAlchemyRepository(Repository):
         from the partial unique index only rolls back the savepoint —
         the outer transaction stays usable and the caller can swallow
         the duplicate as a "boundary already applied" no-op without
-        losing earlier writes from the same outer transaction.
+        losing earlier writes from the same outer transaction. On
+        SQLite, Python's sqlite3 driver does not emit ``BEGIN`` before
+        ``SAVEPOINT``, so start an outer transaction first when the
+        driver is not already in one so releasing the savepoint cannot
+        autocommit and rolling back the savepoint keeps the caller
+        session usable.
         """
         row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
         if session is None:
@@ -38393,6 +38464,11 @@ class SQLAlchemyRepository(Repository):
                 await s.refresh(obj)
                 return int(obj.id)
         obj = AccrualLedger(**row_with_defaults)
+        if session.get_bind().dialect.name == "sqlite":
+            conn = await session.connection()
+            driver = (await conn.get_raw_connection()).driver_connection
+            if not getattr(driver, "in_transaction", True):
+                await session.execute(text("BEGIN"))
         async with session.begin_nested():
             session.add(obj)
             await session.flush()
@@ -41030,6 +41106,54 @@ class SQLAlchemyRepository(Repository):
             for instrument_ids in expanded.values():
                 covered.update(instrument_ids)
             return covered
+
+    async def get_recovery_symbol_owners(
+        self,
+        native_symbol: str,
+        exchange: str,
+        anchors: Sequence[datetime],
+        checkpoint_shard: str | None = None,
+    ) -> set[str]:
+        """Resolve all historical owners of a recovery symbol in one catalog read.
+
+        Args:
+            native_symbol: Native spelling carried by the recovery shard.
+            exchange: Venue on which the instrument was traded.
+            anchors: Execution or observation times to attribute.
+            checkpoint_shard: Exact shard whose prior venue fills must also be attributed.
+
+        Returns:
+            Stable instrument identifiers active at one or more recovery timestamps.
+        """
+        times = set(anchors)
+        async with self.session() as session:
+            if checkpoint_shard:
+                receipts = await session.execute(
+                    select(VenueEvent.venue_timestamp, VenueEvent.received_at).where(
+                        VenueEvent.shard_key == checkpoint_shard,
+                        VenueEvent.event_type == "fill_observed",
+                    )
+                )
+                times.update(venue_time or received for venue_time, received in receipts)
+            revisions = await session.execute(
+                select(
+                    Instrument.public_id,
+                    Instrument.timestamp,
+                    Instrument.known_to,
+                    Symbol.timestamp,
+                    Symbol.known_to,
+                )
+                .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+                .where(Instrument.exchange == exchange, Symbol.native_symbol == native_symbol)
+                .distinct()
+            )
+            return {
+                str(owner)
+                for owner, inst_start, inst_end, sym_start, sym_end in revisions
+                if any(
+                    max(inst_start, sym_start) <= when < min(inst_end, sym_end) for when in times
+                )
+            }
 
     async def get_instrument_public_id_by_symbol(
         self,
