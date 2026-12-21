@@ -1460,5 +1460,8 @@ async def test_execution_replay_missing_futures_terms_quarantines_only_affected_
     )
     assert result is None
     failure.assert_awaited_once_with(
-        fut_shard, durable_wallet_public_id=_WALLET, anchor=replay_row["timestamp"]
+        fut_shard,
+        durable_wallet_public_id=_WALLET,
+        anchor=replay_row["timestamp"],
+        candidate_anchors=(replay_row["timestamp"],),
     )

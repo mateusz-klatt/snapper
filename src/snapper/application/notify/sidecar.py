@@ -19,6 +19,10 @@ Flow per received ``alerts.`` message:
    non-terminal response (``throttled`` / ``server_error``) leaves
    the row ``queued`` and schedules a retry via ``next_attempt_at``.
 
+Within one sidecar, live fan-out and queued retries skip a delivery while
+its admission, send or outcome write is in progress. Other sidecars have
+independent clients and can still attempt the same delivery.
+
 Retry semantics (attempt-number-before-attempt rule): every live
 fan-out attempt bumps ``attempt_count`` *before* the APNs call via
 ``begin_delivery_attempt``, and every queued APNs retry/drain attempt
@@ -41,6 +45,10 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from itertools import count
+from typing import Final
+from uuid import NAMESPACE_URL
+from uuid import UUID
+from uuid import uuid5
 from uuid import uuid7
 
 from loguru import logger
@@ -48,6 +56,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 
 from snapper.application.notify.apns_client import ApnsClientPool
+from snapper.application.notify.apns_client import ApnsDeliveryOptions
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
@@ -89,6 +98,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.schemas.data import AlertEventData
 
+_APNS_ID_NAMESPACE: Final[UUID] = uuid5(NAMESPACE_URL, "snapper:apns-delivery:v1")
 _RETRY_LOOP_INTERVAL_S = 30.0
 _RETRY_GIVE_UP_AFTER_ATTEMPTS = 3
 _BACKOFF_BASE_S = 30.0
@@ -327,6 +337,7 @@ class NotifySidecar(RegisterableProcess):
         self._repo = repo
         self._android: FcmDeliveryService | None = None
         self._apns = apns
+        self._apns_in_flight: set[str] = set()
         self._apns_topic = apns_topic
         self._tracker = tracker
         self._publisher = publisher
@@ -811,7 +822,26 @@ class NotifySidecar(RegisterableProcess):
     async def _attempt_delivery(
         self, target: _DeliveryTarget | _QueuedDeliveryTarget, now: datetime
     ) -> None:
-        """Run exactly one APNs send attempt on a queued delivery row.
+        """Skip overlapping attempts for the same delivery in this sidecar.
+
+        Check and claim the delivery before the first await so the live and
+        retry loops cannot both charge it or share an active APNs identifier.
+        A later tick can retry any row still due after completion or cancellation.
+        """
+        _ = now
+        delivery_id = target.delivery_public_id
+        if delivery_id in self._apns_in_flight:
+            return
+        self._apns_in_flight.add(delivery_id)
+        try:
+            await self._admit_and_send_delivery(target)
+        finally:
+            self._apns_in_flight.remove(delivery_id)
+
+    async def _admit_and_send_delivery(
+        self, target: _DeliveryTarget | _QueuedDeliveryTarget
+    ) -> None:
+        """Check admission, send an eligible APNs delivery and persist its outcome.
 
         Before reserving an attempt, ``ScopeRevalidator.should_skip_send``
         decides whether the event's scope is still active and a fresh UTC check
@@ -833,10 +863,8 @@ class NotifySidecar(RegisterableProcess):
         latency), a device or preference change committed after the
         ``REPEATABLE READ`` snapshot starts but before commit (``REPEATABLE
         READ`` does not lock those tables), and the commit-to-send gap before
-        ``ApnsClientPool.send``. The device/preference window is bounded by the
-        length of one admission transaction, and the very next attempt reads the
-        committed change, so an opt-out or deactivation can let through at most
-        one extra push, never a stream.
+        ``ApnsClientPool.send``. A later queued attempt reads a fresh snapshot.
+        Other workers may already have admitted attempts against older snapshots.
         Live fan-out targets keep the ``_bump_attempt`` path (reusing the
         pre-charge clock sample for the pre-bump deadline check) followed by
         fresh scope and deadline checks. Deliveries past their deadline
@@ -847,10 +875,9 @@ class NotifySidecar(RegisterableProcess):
         Note:
             If ``ApnsClientPool.send`` hits the 30s timeout after APNs already
             accepted the push before the HTTP/2 response returned, the row
-            stays ``queued`` and a subsequent retry can duplicate the push
+            can stay ``queued`` and a subsequent retry can duplicate the push
             (collapsed per ``thread_key`` via ``apns-collapse-id`` when set).
         """
-        _ = now
         apns = self._apns
         if apns is None:
             return
@@ -923,9 +950,12 @@ class NotifySidecar(RegisterableProcess):
                     device_token=target.device["device_token"],
                     payload=payload,
                     apns_topic=self._apns_topic,
-                    priority=_priority_to_apns(target.event["priority"]),
-                    push_type="alert",
-                    collapse_id=target.event.get("thread_key"),
+                    options=ApnsDeliveryOptions(
+                        priority=_priority_to_apns(target.event["priority"]),
+                        push_type="alert",
+                        collapse_id=target.event.get("thread_key"),
+                        notification_id=_apns_notification_id(target.delivery_public_id),
+                    ),
                 ),
                 timeout=_APNS_SEND_TIMEOUT_S,
             )
@@ -1278,9 +1308,9 @@ class NotifySidecar(RegisterableProcess):
 
         Bulk-prefetches events and languages for queued APNs rows in the
         eligible batch (skipping ``provider='fcm'`` rows). Each queued APNs
-        row uses a fresh UTC timestamp and evaluates scope, deadline, active
-        device registration, routing policy, and attempt allocation atomically
-        inside one guarded repository transaction immediately before sending.
+        row uses a fresh UTC timestamp for scope and deadline checks. The
+        repository checks device registration and routing policy in the same
+        transaction that allocates the attempt.
         """
         _ = now
         queued = await self._repo.list_queued_deliveries_all()
@@ -1443,10 +1473,8 @@ class NotifySidecar(RegisterableProcess):
         schedule intact for the next retry tick without entering outage backoff;
         remaining windows are unpropagated scope revocations, device/preference
         updates committed between snapshot start and commit, and the
-        commit-to-send gap. The device/preference window is bounded by the
-        length of one admission transaction, and the very next attempt reads the
-        committed change, so an opt-out or deactivation can let through at most
-        one extra push, never a stream.
+        commit-to-send gap. Each queued attempt checks current preferences in
+        its own snapshot. Concurrent workers may see the same earlier state.
         """
         request = ApnsAdmissionRequest(
             delivery_public_id=target.delivery_public_id,
@@ -1502,10 +1530,10 @@ class NotifySidecar(RegisterableProcess):
         Enforces the resolved delivery TTL before checking APNs sender
         availability so expired APNs rows transition to ``failed`` even when
         APNs is disabled or routing data is malformed. Hands a
-        :class:`_QueuedDeliveryTarget` to ``_attempt_delivery`` so scope
-        revalidation, deadline checks, active device and routing admission, and
-        attempt allocation execute in one guarded admission-and-charge
-        transaction ahead of the final deadline check and ``ApnsClientPool.send``.
+        :class:`_QueuedDeliveryTarget` to ``_attempt_delivery`` for scope and
+        deadline checks. The repository checks the active device and routing
+        policy while allocating the attempt in one transaction. A final deadline
+        check precedes ``ApnsClientPool.send``.
         The admission predicate MUST be pure and synchronous (no I/O, no awaits)
         because it runs while the delivery row is locked (PostgreSQL) or while
         SQLite holds its writer lock; quiet-hours evaluation may load timezone
@@ -1514,10 +1542,7 @@ class NotifySidecar(RegisterableProcess):
         uncancelled scope revocation (bounded by the revocation path's latency),
         a device or preference update committed after the ``REPEATABLE READ``
         snapshot starts but before commit (``REPEATABLE READ`` does not lock
-        those tables), and the commit-to-send gap. The device/preference window
-        is bounded by the length of one admission transaction, and the very next
-        attempt reads the committed change, so an opt-out or deactivation can
-        let through at most one extra push, never a stream. Missing events,
+        those tables), and the commit-to-send gap. Missing events,
         inactive devices, and rows suppressed by the routing cascade transition
         to terminal ``failed``, ``unregistered``, or ``cancelled_scope`` instead
         of remaining ``queued``, while PostgreSQL serialization conflicts (INFO)
@@ -1638,11 +1663,10 @@ class NotifySidecar(RegisterableProcess):
         ``stop()`` sets the stop event. Each tick selects ready rows at tick
         entry and prefetches events and languages for queued APNs rows only
         (skipping ``provider='fcm'`` rows). Each queued APNs row receives a
-        fresh UTC timestamp and verifies scope, deadline, active device
-        registration, routing policy, and attempt allocation atomically inside
-        one guarded repository transaction immediately before sending so slow
-        sends do not leave stale expiry, retry timestamps or routing data for
-        later rows.
+        fresh UTC timestamp for scope and deadline checks. The repository
+        checks device registration and routing policy in the same transaction
+        that allocates the attempt, so later rows use fresh admission data
+        even when earlier sends are slow.
 
         Why every send is bounded: both retry selections
         (``list_deliveries_ready_for_retry`` and ``list_queued_deliveries_all``)
@@ -1765,3 +1789,19 @@ def _resolve_localized_title_body(
         user_language=user_language,
         log_context=f"alert_event={event['public_id']}",
     )
+
+
+def _apns_notification_id(delivery_public_id: str) -> str:
+    """Derive a deterministic APNs ``apns-id`` UUID for one delivery row.
+
+    Using a fixed namespace ensures every retry of the same delivery carries
+    an identical ``apns-id`` across ticks, workers, and process restarts.
+
+    Args:
+        delivery_public_id: Stable ``AlertDelivery.public_id`` business key.
+
+    Returns:
+        Canonical lowercase UUIDv5 string suitable for the HTTP/2 ``apns-id``
+        header.
+    """
+    return str(uuid5(_APNS_ID_NAMESPACE, delivery_public_id))

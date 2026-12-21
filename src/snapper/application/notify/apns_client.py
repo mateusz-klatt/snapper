@@ -19,6 +19,7 @@ import ssl
 from dataclasses import dataclass
 from typing import Final
 from typing import NoReturn
+from weakref import WeakValueDictionary
 
 import httpx
 from aioapns import APNs as _AioApns
@@ -175,6 +176,31 @@ class ApnsSendResult:
     description: str
 
 
+@dataclass(frozen=True, slots=True)
+class ApnsDeliveryOptions:
+    """Optional APNs HTTP/2 header fields for one push send.
+
+    Attributes:
+        priority: APNs priority (5 = throttleable, 10 = immediate).
+            Defaults to 10 per safety-critical delivery contract.
+        push_type: APNs push type (``alert`` | ``background`` | ``voip`` |
+            ...). Defaults to ``alert``.
+        collapse_id: Optional APNs collapse-id grouping notifications so
+            iOS shows only the latest. Maps 1:1 onto
+            ``AlertEventData.thread_key`` at the sidecar mapping layer.
+        notification_id: Optional canonical UUID string forwarded as the
+            HTTP/2 ``apns-id`` header so retries of the same delivery
+            carry a stable identity across attempts and restarts. When
+            omitted, ``aioapns`` generates a fresh random UUID per
+            request.
+    """
+
+    priority: int = 10
+    push_type: str = "alert"
+    collapse_id: str | None = None
+    notification_id: str | None = None
+
+
 class ApnsClientPool:
     """Two-client pool (sandbox + production) sharing one PEM key.
 
@@ -245,9 +271,7 @@ class ApnsClientPool:
         device_token: str,
         payload: JsonObject,
         apns_topic: str,
-        priority: int = 10,
-        push_type: str = "alert",
-        collapse_id: str | None = None,
+        options: ApnsDeliveryOptions | None = None,
     ) -> ApnsSendResult:
         """Send one push notification through the env-matched client.
 
@@ -260,28 +284,24 @@ class ApnsClientPool:
             apns_topic: Usually identical to the app bundle id
                 (``ApnsConfig.topic``). Forwarded as the
                 ``apns-topic`` HTTP/2 header.
-            priority: APNs priority (5 = throttleable, 10 =
-                immediate). Defaults to 10 per safety-critical
-                delivery contract; non-critical senders may lower.
-            push_type: APNs push type (``alert`` | ``background`` |
-                ``voip`` | ...). Defaults to ``alert``.
-            collapse_id: Optional APNs collapse-id — groups
-                notifications with the same id so iOS shows only the
-                latest. Maps 1:1 onto ``AlertEventData.thread_key``
-                at the sidecar mapping layer.
+            options: Optional APNs header controls (``priority``,
+                ``push_type``, ``collapse_id``, ``notification_id``).
+                Defaults to immediate alert delivery without collapse
+                or explicit ``apns-id``.
 
         Returns:
             ``ApnsSendResult`` mapping the aioapns response into the
             coarse-grained shape the outbox persists.
         """
+        resolved = options or ApnsDeliveryOptions()
         request = NotificationRequest(
             device_token=device_token,
             message=payload,
-            notification_id=None,
+            notification_id=resolved.notification_id,
             time_to_live=None,
-            push_type=PushType(push_type),
-            priority=priority,
-            collapse_key=collapse_id,
+            push_type=PushType(resolved.push_type),
+            priority=resolved.priority,
+            collapse_key=resolved.collapse_id,
             apns_topic=apns_topic,
         )
         client = self._select_client(env)
@@ -407,6 +427,12 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
     slot and recording ``stream_id`` in ``request_streams``.
     """
 
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Create a separate set of in-flight notification IDs for each connection."""
+        self._delivery_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._disconnected = False
+        super().connection_made(transport)
+
     def _prune_done_requests(self) -> None:
         """Drop already-completed or cancelled request futures before aioapns touches them."""
         done_ids = [nid for nid, fut in self.requests.items() if fut.done()]
@@ -423,6 +449,22 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
         return None
 
     async def send_notification(self, request: NotificationRequest) -> NotificationResult:
+        """Serialize attempts sharing aioapns' response key without blocking unrelated IDs.
+
+        Senders and waiters retain the lock while the weak map drops idle IDs.
+        A waiter cancelled before acquiring the lock must leave the active
+        stream untouched. A successful response can precede its END_STREAM,
+        so retire the old mapping before another attempt reuses the ID.
+        """
+        lock = self._delivery_locks.setdefault(request.notification_id, asyncio.Lock())
+        async with lock:
+            if self._disconnected:
+                raise ApnsConnectionClosed("APNs connection closed while waiting to send")
+            result = await self._send_on_stream(request)
+            self._drop_stream_mapping(request.notification_id)
+            return result
+
+    async def _send_on_stream(self, request: NotificationRequest) -> NotificationResult:
         """Release the acquired stream slot once if cancelled before ``StreamEnded``."""
         try:
             return await super().send_notification(request)
@@ -450,7 +492,7 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
         """Ignore late error payloads for cancelled requests without losing ``stream_id``."""
         self._prune_done_requests()
         notification_id = self.request_streams.get(stream_id)
-        if notification_id is not None and notification_id not in self.requests:
+        if notification_id is None or notification_id not in self.requests:
             return
         super().on_data_received(raw_data, stream_id)
 
@@ -481,6 +523,7 @@ class _TimeoutSafeProtocolMixin(APNsTLSClientProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Clear done futures and stream maps so disconnect never skips channel destroy."""
+        self._disconnected = True
         self._prune_done_requests()
         self.request_streams.clear()
         self.request_statuses.clear()

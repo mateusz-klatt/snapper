@@ -595,16 +595,30 @@ class BaseStrategy(ABC):
         await asyncio.sleep(0)
 
     async def start(self) -> None:
-        """Start the strategy and begin processing market data."""
+        """Start the strategy and begin processing market data.
+
+        A start that fails or is cancelled before returning releases any
+        allocated ZMQ context, sockets, and background tasks via :meth:`stop`
+        so restart loops cannot leak contexts or leave tasks running.
+        An ordinary cleanup error is logged without replacing the failure or
+        cancellation that interrupted startup.
+        """
         self._health_monitor.reset_observations()
         self._running = True
         if not self.zmq_context:
             self.zmq_context = zmq.asyncio.Context()
             logger.info(f"Strategy {self.name}: ZMQ context created")
-        await self._warmup_candle_buffer()
-        await self._subscribe_inputs()
-        await self._setup_publisher()
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        try:
+            await self._warmup_candle_buffer()
+            await self._subscribe_inputs()
+            await self._setup_publisher()
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception as cleanup_error:
+                logger.warning("Strategy {}: startup cleanup failed: {}", self.name, cleanup_error)
+            raise
 
     async def _handle_settings_update(self, envelope: SettingChangedData) -> None:
         """Handle dynamic settings update from ZMQ.
@@ -613,6 +627,20 @@ class BaseStrategy(ABC):
             envelope: Names the setting that changed.
         """
         await self._system_router.handle_settings_update(envelope)
+
+    def _release_zmq_context(self) -> None:
+        """Destroy the strategy's ZMQ context with linger 0 and clear references.
+
+        ``destroy(linger=0)`` also closes any unwrapped socket created during a
+        failed start, avoiding the permanent hang that ``term()`` or GC
+        finalization would cause on the event loop.
+        """
+        if self.zmq_context is not None:
+            self.zmq_context.destroy(linger=0)
+            self.zmq_context = None
+        self.subscriber = None
+        self.publisher = None
+        self.msg_publisher = None
 
     async def stop(self) -> None:
         """Stop the strategy and clean up resources.
@@ -623,25 +651,29 @@ class BaseStrategy(ABC):
         ``recv_multipart`` could wake it with a non-cancel error that
         would make an intentional stop look like a crash. Any exception
         the dying task raises during an intentional stop is suppressed.
+
+        The ZMQ context is always destroyed with ``linger=0`` in a ``finally``
+        block so an unwrapped socket or cancellation during shutdown cannot
+        leak the context or block the event loop.
         """
         self._running = False
         self._missing_candles = None
-        if self._listen_task and not self._listen_task.done():
-            self._listen_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._listen_task
-        await self._unsubscribe_inputs()
-        if self._heartbeat_task and not self._heartbeat_task.done():
-            self._heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._heartbeat_task
-        if self.publisher:
-            self.publisher.setsockopt(zmq.LINGER, 0)
-            await _close_resource_async(self.publisher)
-            self.publisher = None
-        if self.zmq_context:
-            self.zmq_context.term()
-            self.zmq_context = None
+        try:
+            if self._listen_task and not self._listen_task.done():
+                self._listen_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._listen_task
+            await self._unsubscribe_inputs()
+            if self._heartbeat_task and not self._heartbeat_task.done():
+                self._heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._heartbeat_task
+            if self.publisher:
+                self.publisher.setsockopt(zmq.LINGER, 0)
+                await _close_resource_async(self.publisher)
+                self.publisher = None
+        finally:
+            self._release_zmq_context()
 
     def __del__(self) -> None:
         """Attempt to release ZMQ resources during garbage collection."""
@@ -663,6 +695,7 @@ class BaseStrategy(ABC):
             with contextlib.suppress(Exception):
                 _close_resource_sync(publisher)
             self.publisher = None
+        self.msg_publisher = None
         zmq_context = getattr(self, "zmq_context", None)
         if zmq_context is not None:
             destroy = getattr(zmq_context, "destroy", None)

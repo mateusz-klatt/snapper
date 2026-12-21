@@ -671,21 +671,8 @@ class TradingEngineService:
         intent.unknown = False
         return True
 
-    def _close_superseded_spot_dust(self, spot_financing: SpotFillFinancing | None) -> None:
-        """Flatten a one-step remainder that a differently financed fill supersedes.
-
-        Both the engine and its portfolio restart from flat, because the
-        remainder belongs to the other venue inventory. Nothing after this can
-        refuse the fill: superseding requires proven financing.
-        """
-        quantity, _ = spot_pool_before_fill(
-            self.exchange,
-            self.position_qty,
-            self.pool_spot_financing,
-            spot_financing,
-        )
-        if quantity == self.position_qty:
-            return
+    def _close_superseded_spot_dust(self) -> None:
+        """Reset the engine and portfolio after fill validation proves a pool change."""
         self.position_qty = 0.0
         self.entry_price = None
         self.pool_spot_financing = None
@@ -827,7 +814,7 @@ class TradingEngineService:
         if multiplier is not None:
             self.portfolio.set_contract_multiplier(self.instrument, multiplier)
         if reset_dust:
-            self._close_superseded_spot_dust(spot_financing)
+            self._close_superseded_spot_dust()
         self.seen_exec_ids[guard_key] = None
         if len(self.seen_exec_ids) > 10_000:
             self.seen_exec_ids.popitem(last=False)

@@ -1958,12 +1958,13 @@ def _scope_value(value: str | None) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class OrderIdentityScope:
-    """Scoped identity for matching an existing active Order row on adoption."""
+    """Scoped identity for matching an existing active Order row or its fills."""
 
     exchange: str
     instrument: str
     mode: str
     wallet_public_id: str
+    exchange_order_id: str | None = None
 
 
 def _order_identity_scope_filters(
@@ -13675,25 +13676,32 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Id-ordered ``fill_observed`` rows; empty when none exist.
         """
+        wallet_filter = (
+            _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
+            == _scope_value(wallet_public_id)
+            if wallet_public_id
+            else VenueEvent.wallet_public_id == wallet_public_id
+        )
         filters = [
             VenueEvent.event_type == "fill_observed",
             VenueEvent.client_order_id == client_order_id,
-            VenueEvent.wallet_public_id == wallet_public_id,
+            wallet_filter,
             VenueEvent.mode == mode,
             VenueEvent.exchange == exchange,
         ]
-        if exchange_order_id is not None:
-            filters.append(
-                or_(
-                    VenueEvent.exchange_order_id.is_(None),
-                    VenueEvent.exchange_order_id == exchange_order_id,
-                )
-            )
         async with self.session() as s:
             result = await s.execute(
                 select(VenueEvent).where(*filters).order_by(VenueEvent.id.asc())
             )
-            return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
+            rows = [self._venue_event_to_row(ve) for ve in result.scalars().all()]
+        if is_usable_venue_order_id(exchange_order_id):
+            return [
+                row
+                for row in rows
+                if not is_usable_venue_order_id(row["exchange_order_id"])
+                or row["exchange_order_id"] == exchange_order_id
+            ]
+        return rows
 
     async def get_active_instrument_public_ids_by_symbols(
         self, native_symbols: list[str], exchange: str
@@ -30413,19 +30421,20 @@ class SQLAlchemyRepository(Repository):
         as_of: datetime,
         *,
         scope: OrderIdentityScope | None = None,
-    ) -> tuple[int, str, str | None, float, str] | None:
-        """Return the active orders row's identity, filled size and status for a client id.
+    ) -> tuple[int, str, str | None, float, str, str | None] | None:
+        """Return the active orders row's identity, filled size, status and error.
 
-        ``(id, public_id, exchange_order_id, filled_size, status)`` of the newest
-        active row matching the requested scope — the executor adoption sweeps
-        need the logical order identity to run dual-plane (executions vs
-        venue_events) watermark seeding and to persist status updates without
-        modifying an order in another scope or overwriting terminal status.
-        Only a successful publish writes ``filled_size``, so adoption checks it
-        against the executions plane. Clock-free like
-        :meth:`get_active_orders_for_recovery`: an active row stamped by a
-        venue clock ahead of local time must still be found so adoption
-        preserves ``filled_size`` instead of colliding on insert.
+        ``(id, public_id, exchange_order_id, filled_size, status, error)`` of
+        the newest active row matching the requested scope — the executor
+        adoption sweeps need the logical order identity to run dual-plane
+        (executions vs venue_events) watermark seeding and to persist status
+        updates without modifying an order in another scope or dropping
+        lifecycle metadata such as status or error. Only a successful publish
+        writes ``filled_size``, so adoption checks it against the executions
+        plane. Clock-free like :meth:`get_active_orders_for_recovery`: an
+        active row stamped by a venue clock ahead of local time must still be
+        found so adoption preserves ``filled_size`` instead of colliding on
+        insert.
 
         Args:
             client_order_id: Client-side order id.
@@ -30434,7 +30443,7 @@ class SQLAlchemyRepository(Repository):
             scope: Optional wallet, exchange, instrument and mode scope.
 
         Returns:
-            The identity, filled size and status, or None when no active row matches.
+            The identity, filled size, status and error, or None when no active row matches.
         """
         del as_of
         async with self.session() as s:
@@ -30445,6 +30454,7 @@ class SQLAlchemyRepository(Repository):
                     Order.exchange_order_id,
                     Order.filled_size,
                     Order.status,
+                    Order.error,
                 )
                 .where(
                     Order.client_order_id == client_order_id,
@@ -30457,7 +30467,7 @@ class SQLAlchemyRepository(Repository):
             row = result.first()
             if row is None:
                 return None
-            return cast(tuple[int, str, str | None, float, str], tuple(row))
+            return cast(tuple[int, str, str | None, float, str, str | None], tuple(row))
 
     async def insert_venue_event(self, row: VenueEventInsertRow) -> int:
         """Insert a venue event and return its local_seq.
@@ -40722,6 +40732,54 @@ class SQLAlchemyRepository(Repository):
             for instrument_ids in expanded.values():
                 covered.update(instrument_ids)
             return covered
+
+    async def get_recovery_symbol_owners(
+        self,
+        native_symbol: str,
+        exchange: str,
+        anchors: Sequence[datetime],
+        checkpoint_shard: str | None = None,
+    ) -> set[str]:
+        """Resolve all historical owners of a recovery symbol in one catalog read.
+
+        Args:
+            native_symbol: Native spelling carried by the recovery shard.
+            exchange: Venue on which the instrument was traded.
+            anchors: Execution or observation times to attribute.
+            checkpoint_shard: Exact shard whose prior venue fills must also be attributed.
+
+        Returns:
+            Stable instrument identifiers active at one or more recovery timestamps.
+        """
+        times = set(anchors)
+        async with self.session() as session:
+            if checkpoint_shard:
+                receipts = await session.execute(
+                    select(VenueEvent.venue_timestamp, VenueEvent.received_at).where(
+                        VenueEvent.shard_key == checkpoint_shard,
+                        VenueEvent.event_type == "fill_observed",
+                    )
+                )
+                times.update(venue_time or received for venue_time, received in receipts)
+            revisions = await session.execute(
+                select(
+                    Instrument.public_id,
+                    Instrument.timestamp,
+                    Instrument.known_to,
+                    Symbol.timestamp,
+                    Symbol.known_to,
+                )
+                .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+                .where(Instrument.exchange == exchange, Symbol.native_symbol == native_symbol)
+                .distinct()
+            )
+            return {
+                str(owner)
+                for owner, inst_start, inst_end, sym_start, sym_end in revisions
+                if any(
+                    max(inst_start, sym_start) <= when < min(inst_end, sym_end) for when in times
+                )
+            }
 
     async def get_instrument_public_id_by_symbol(
         self,

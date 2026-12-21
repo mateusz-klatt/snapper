@@ -2088,7 +2088,7 @@ class TestOpeningDerivation:
             )
 
     def test_rejects_non_finite_pool_arithmetic(self) -> None:
-        """Quantity overflow and VWAP overflow cannot become an opening seed."""
+        """Reject invalid pool outputs while retaining a finite high-notional VWAP."""
         quantity_overflow = (
             _exec("I1", 1, 0, "buy", 1e308, 1.0),
             _exec("I1", 2, 0, "buy", 1e308, 1.0),
@@ -2099,8 +2099,16 @@ class TestOpeningDerivation:
             _exec("I1", 1, 0, "buy", 1e308, 2.0),
             _exec("I1", 2, 0, "buy", 1.0, 1.0),
         )
-        with pytest.raises(ValueError, match="cost basis arithmetic"):
-            derive_timeline_opening(basis_overflow, {}, _T0)
+        result = derive_timeline_opening(basis_overflow, {"I1": 2.0}, _T0)
+        assert result.per_pool[0].historical_entry_price == 2.0
+        with (
+            patch(
+                "snapper.application.portfolio.average_cost.weighted_average_price",
+                return_value=math.inf,
+            ),
+            pytest.raises(ValueError, match="cost basis arithmetic"),
+        ):
+            derive_timeline_opening(basis_overflow, {"I1": 2.0}, _T0)
 
     @pytest.mark.parametrize(
         "mark",

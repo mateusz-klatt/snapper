@@ -700,6 +700,15 @@ async def test_restart_merges_mixed_unbookable_hold_kinds_and_futures_multiplier
         repository,
         "fill_observed",
         cid="cid-mix",
+        exec_id="e-mix-second",
+        side="buy",
+        fill_size=1.0,
+        fill_price=math.inf,
+    )
+    await add_event(
+        repository,
+        "fill_observed",
+        cid="cid-mix",
         side="buy",
         fill_size=1.0,
         fill_price=100.0,

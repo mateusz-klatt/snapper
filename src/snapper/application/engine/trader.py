@@ -372,6 +372,7 @@ class CheckpointRecoveryContext:
     mode: str
     strategy_tag: str | None
     wallet_public_id: str
+    now: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -1287,10 +1288,8 @@ class TraderCoordinator(RegisterableProcess):
                 logger.exception(
                     f"ZMQTrader: checkpoint recovery failed for {checkpoint['shard_key']}"
                 )
-                await self._record_recovery_shard_failure(
-                    checkpoint["shard_key"],
-                    durable_wallet_public_id=checkpoint.get("wallet_public_id") or None,
-                    anchor=checkpoint.get("checkpoint_at"),
+                await self._record_checkpoint_failure(
+                    checkpoint["shard_key"], checkpoint.get("wallet_public_id"), checkpoint, now=now
                 )
                 continue
             if engine_key is not None:
@@ -1299,38 +1298,59 @@ class TraderCoordinator(RegisterableProcess):
 
     async def _has_conflicting_symbol_lineage(
         self,
-        instrument: str,
-        exchange_str: str,
+        engine: TradingEngineService,
         anchors: Sequence[datetime],
+        *,
+        checkpoint_shard: str | None = None,
     ) -> bool:
-        """Return True when candidate timestamps resolve to multiple distinct instruments."""
-        if len(anchors) < 2:
+        """Reject a historical owner that differs from the selected engine's catalog identity."""
+        if not isinstance(self.repository, SQLAlchemyRepository):
             return False
-        repository = cast(SQLAlchemyRepository, self.repository)
-        resolved: set[str] = set()
-        for candidate in anchors:
-            try:
-                instrument_public_id = await repository.get_instrument_public_id_by_symbol(
-                    native_symbol=instrument,
-                    exchange=exchange_str,
-                    as_of=candidate,
+        expected = engine.instrument_specs.get(engine.instrument, {}).get("public_id")
+        try:
+            resolved = set(
+                await self.repository.get_recovery_symbol_owners(
+                    engine.instrument, engine.exchange, anchors, checkpoint_shard
                 )
-            except Exception:
+            )
+        except Exception:
+            logger.exception(
+                "ZMQTrader: cannot verify recovery symbol history on {}", engine._shard_key
+            )
+        else:
+            if expected:
+                resolved.add(expected)
+            if len(resolved) <= 1:
                 return False
-            if isinstance(instrument_public_id, str):
-                resolved.add(instrument_public_id)
-                if len(resolved) > 1:
-                    return True
-        return False
+            logger.error(
+                "ZMQTrader: refusing mixed instrument identities {} on {}",
+                resolved,
+                engine._shard_key,
+            )
+        self._recovery_certification_failed = True
+        self._trusted_recovery_shards.discard(engine._shard_key)
+        return True
 
     async def _resolve_failure_instrument_public_id(
         self,
         instrument: str,
         exchange_str: str,
         anchors: Sequence[datetime],
+        checkpoint_shard: str | None = None,
     ) -> str | None:
         """Resolve one unambiguous canonical instrument ID across candidate timestamps."""
         repository = cast(SQLAlchemyRepository, self.repository)
+        if checkpoint_shard is not None:
+            try:
+                owners = await repository.get_recovery_symbol_owners(
+                    instrument, exchange_str, anchors, checkpoint_shard
+                )
+            except Exception:
+                logger.exception(
+                    "ZMQTrader: checkpoint owner lookup failed on {}", checkpoint_shard
+                )
+                return None
+            return next(iter(owners)) if len(owners) == 1 else None
         resolved: set[str] = set()
         for candidate in anchors:
             try:
@@ -1352,6 +1372,7 @@ class TraderCoordinator(RegisterableProcess):
         durable_wallet_public_id: str | None = None,
         anchor: datetime | None = None,
         candidate_anchors: Sequence[datetime] = (),
+        include_checkpoint_history: bool = False,
     ) -> None:
         """Attribute a failed recovery candidate to its aggregate group.
 
@@ -1377,6 +1398,8 @@ class TraderCoordinator(RegisterableProcess):
             candidate_anchors: Additional observation timestamps to check so
                 a single unambiguous catalog identity survives pre-catalog
                 or post-retirement sibling rows.
+            include_checkpoint_history: Include observations already covered by
+                the checkpoint when attributing a rejected delta.
         """
         parsed = self._parse_shard_key(shard_key)
         if parsed is None:
@@ -1397,7 +1420,7 @@ class TraderCoordinator(RegisterableProcess):
                 dict.fromkeys((*((anchor,) if anchor is not None else ()), *candidate_anchors))
             ) or (datetime.now(UTC),)
             instrument_public_id = await self._resolve_failure_instrument_public_id(
-                instrument, exchange_str, anchors
+                instrument, exchange_str, anchors, shard_key if include_checkpoint_history else None
             )
         if not wallet_public_id or instrument_public_id is None:
             logger.warning(
@@ -1411,6 +1434,47 @@ class TraderCoordinator(RegisterableProcess):
             identities = set()
             self._failed_recovery_identities = identities
         identities.add((instrument_public_id, mode_str, wallet_public_id))
+
+    @staticmethod
+    def _checkpoint_fill_anchor(checkpoint: TradeProjectionCheckpointRow | None) -> datetime | None:
+        """Use fill evidence even when a checkpoint's net quantity and totals are zero."""
+        if checkpoint is None:
+            return None
+        try:
+            aliases = json.loads(checkpoint.get("seen_exec_ids") or "[]")
+        except json.JSONDecodeError:
+            return checkpoint["checkpoint_at"]
+        if (
+            checkpoint.get("position_qty")
+            or checkpoint.get("turnover")
+            or checkpoint.get("realized_pnl")
+            or checkpoint.get("entry_price") is not None
+            or checkpoint.get("position_opened_at") is not None
+            or aliases != []
+        ):
+            return checkpoint["checkpoint_at"]
+        return None
+
+    async def _record_checkpoint_failure(
+        self,
+        shard_key: str,
+        wallet_public_id: str | None,
+        checkpoint: TradeProjectionCheckpointRow | None,
+        *,
+        now: datetime | None = None,
+        events: Sequence[VenueEventRow] = (),
+    ) -> None:
+        """Attribute a rejection against the restart catalog and all durable fills."""
+        restart = now or datetime.now(UTC)
+        await self._record_recovery_shard_failure(
+            shard_key,
+            durable_wallet_public_id=wallet_public_id or None,
+            anchor=self._checkpoint_fill_anchor(checkpoint),
+            candidate_anchors=(
+                (restart, *self._event_recovery_anchors(events, restart)) if events else (restart,)
+            ),
+            include_checkpoint_history=True,
+        )
 
     async def _recover_checkpoint_row(
         self,
@@ -1441,11 +1505,12 @@ class TraderCoordinator(RegisterableProcess):
         ) or not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
             self._checkpoint_recovered_shard_keys.add(shard_key)
             self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, context.wallet_public_id, checkpoint, now=now, events=delta_events
             )
+            return None
+        engine = await self._checkpoint_recovery_engine(context, checkpoint)
+        if engine is None:
             return None
         delta_events = self._bookable_recovery_events(delta_events)
         await self._resolve_contract_fill_units(delta_events)
@@ -1477,8 +1542,8 @@ class TraderCoordinator(RegisterableProcess):
         return await self._complete_checkpoint_recovery(
             context,
             checkpoint,
-            fill_state_certain=fill_state_certain,
-            accruals_certain=accruals_certain,
+            engine,
+            certain=fill_state_certain and accruals_certain,
         )
 
     async def _checkpoint_version_allows_restore(
@@ -1516,7 +1581,13 @@ class TraderCoordinator(RegisterableProcess):
         await self._record_recovery_shard_failure(
             context.shard_key,
             durable_wallet_public_id=context.wallet_public_id or None,
-            anchor=checkpoint.get("checkpoint_at"),
+            anchor=(
+                checkpoint["checkpoint_at"]
+                if known_older
+                else self._checkpoint_fill_anchor(checkpoint)
+            ),
+            candidate_anchors=(context.now or datetime.now(UTC),),
+            include_checkpoint_history=True,
         )
         return False
 
@@ -1565,10 +1636,8 @@ class TraderCoordinator(RegisterableProcess):
         exchange, instrument, mode, wallet_short, strategy_tag = parsed_shard
         if exchange not in get_args(OrderExchange):
             logger.warning(f"ZMQTrader: Checkpoint exchange {exchange} not valid, skipping")
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=checkpoint.get("wallet_public_id") or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, checkpoint.get("wallet_public_id"), checkpoint, now=now
             )
             return None
         wallet_public_id = checkpoint.get(
@@ -1579,6 +1648,7 @@ class TraderCoordinator(RegisterableProcess):
             checkpoint["checkpoint_at"] or now,
         )
         return CheckpointRecoveryContext(
+            now=now,
             shard_key=shard_key,
             exchange=exchange,
             instrument=instrument,
@@ -1713,15 +1783,12 @@ class TraderCoordinator(RegisterableProcess):
         )
         return False
 
-    async def _complete_checkpoint_recovery(
+    async def _checkpoint_recovery_engine(
         self,
         context: CheckpointRecoveryContext,
         checkpoint: TradeProjectionCheckpointRow,
-        *,
-        fill_state_certain: bool,
-        accruals_certain: bool,
-    ) -> str | None:
-        """Restore, register, and certify the engine for one checkpoint."""
+    ) -> TradingEngineService | None:
+        """Bind the entire durable fill history before restoring a checkpoint or its delta."""
         engine = await self._create_engine_for_recovery(
             context.instrument,
             context.exchange,
@@ -1730,12 +1797,29 @@ class TraderCoordinator(RegisterableProcess):
             operator_public_id=checkpoint.get("operator_public_id") or "",
         )
         if engine is None:
-            await self._record_recovery_shard_failure(
-                context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                context.shard_key, context.wallet_public_id, checkpoint, now=context.now
             )
             return None
+        anchor = self._checkpoint_fill_anchor(checkpoint)
+        anchors = (anchor,) if anchor is not None else ()
+        if await self._has_conflicting_symbol_lineage(
+            engine, anchors, checkpoint_shard=context.shard_key
+        ):
+            self._checkpoint_recovered_shard_keys.add(context.shard_key)
+            self._checkpoint_recovered_shard_wallets[context.shard_key] = context.wallet_public_id
+            return None
+        return engine
+
+    async def _complete_checkpoint_recovery(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+        engine: TradingEngineService,
+        *,
+        certain: bool,
+    ) -> str:
+        """Restore, register, and certify the engine for one checkpoint."""
         self._restore_engine_from_shard(engine, context.shard_key, context.instrument)
         engine_key = self._build_engine_key(
             context.instrument,
@@ -1745,12 +1829,10 @@ class TraderCoordinator(RegisterableProcess):
         )
         self._register_recovered_engine(engine_key, engine)
         if context.shard_key not in self._projection_identities:
-            await self._record_recovery_shard_failure(
-                context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                context.shard_key, context.wallet_public_id, checkpoint, now=context.now
             )
-        elif fill_state_certain and accruals_certain:
+        elif certain:
             self._trusted_recovery_shards.add(context.shard_key)
         logger.info(
             f"ZMQTrader: Recovered {engine_key} from checkpoint: "
@@ -1983,6 +2065,7 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 context.wallet_public_id,
                 context.checkpoint,
+                now=context.now,
             )
         if await repository.shard_has_accruals(
             context.wallet_public_id,
@@ -2043,15 +2126,12 @@ class TraderCoordinator(RegisterableProcess):
                 f"UNCERTIFIED (an attributable malformed row quarantines only its "
                 f"own identity, not the whole node)"
             )
-            anchor = (
-                context.checkpoint.get("checkpoint_at")
-                if context.checkpoint is not None
-                else context.now
-            )
-            await self._record_recovery_shard_failure(
+            await self._record_checkpoint_failure(
                 context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=anchor,
+                context.wallet_public_id,
+                context.checkpoint,
+                now=context.now,
+                events=events,
             )
             return False
         attributed = {
@@ -2075,16 +2155,11 @@ class TraderCoordinator(RegisterableProcess):
         events = self._bookable_recovery_events(events)
         await self._resolve_contract_fill_units(events)
         await self._resolve_spot_fill_financing(events)
-        anchor = (
-            context.checkpoint.get("checkpoint_at")
-            if context.checkpoint is not None
-            else context.now
-        )
         projection = await self._project_fills_or_quarantine(
             context.shard_key,
             events,
             wallet_public_id=context.wallet_public_id or None,
-            anchor=anchor,
+            anchor=context,
         )
         if projection is None:
             return False
@@ -2104,6 +2179,8 @@ class TraderCoordinator(RegisterableProcess):
         shard_key: str,
         wallet_public_id: str,
         checkpoint: TradeProjectionCheckpointRow | None,
+        *,
+        now: datetime | None = None,
     ) -> bool:
         """Validate durable fill evidence behind a no-gap checkpoint.
 
@@ -2136,6 +2213,7 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id: The checkpoint's resolved full wallet.
             checkpoint: The recovered checkpoint row; ``None`` (legacy
                 direct calls) is treated as not fill-bearing.
+            now: Catalog snapshot time for recovery failure attribution.
 
         Returns:
             True when the checkpoint is certification-eligible on the
@@ -2169,7 +2247,7 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id,
             checkpoint,
             events,
-            fill_events,
+            now,
         ):
             return False
         if not self._checkpoint_fill_wallet_certain(shard_key, wallet_public_id, fill_events):
@@ -2179,6 +2257,7 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id,
             checkpoint,
             self._bookable_recovery_events(events),
+            now,
         )
 
     @staticmethod
@@ -2202,9 +2281,10 @@ class TraderCoordinator(RegisterableProcess):
         wallet_public_id: str,
         checkpoint: TradeProjectionCheckpointRow,
         events: list[VenueEventRow],
-        fill_events: list[VenueEventRow],
+        now: datetime | None,
     ) -> bool:
         """Validate shard identity and fill payloads for checkpoint evidence."""
+        fill_events = [event for event in events if event.get("event_type") == "fill_observed"]
         parsed = self._parse_shard_key(shard_key)
         if parsed is not None and not self._venue_events_match_shard(
             events, parsed[0], parsed[1], parsed[2]
@@ -2224,10 +2304,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"identity UNCERTIFIED (an attributable malformed row quarantines "
                 f"only its own identity, not the whole node)"
             )
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, wallet_public_id, checkpoint, now=now, events=events
             )
             return False
         return True
@@ -2266,6 +2344,7 @@ class TraderCoordinator(RegisterableProcess):
         wallet_public_id: str,
         checkpoint: TradeProjectionCheckpointRow,
         events: list[VenueEventRow],
+        now: datetime | None = None,
     ) -> bool:
         """Require restored fill state to equal the durable full-history fold."""
         try:
@@ -2273,10 +2352,8 @@ class TraderCoordinator(RegisterableProcess):
                 shard_key, wallet_public_id, checkpoint, events
             )
         except AmbiguousSpotFinancingError:
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, wallet_public_id, checkpoint, now=now, events=events
             )
             return False
         shard = self.trade_service._get_or_create_shard(shard_key)
@@ -2657,17 +2734,13 @@ class TraderCoordinator(RegisterableProcess):
             if resolved_engine is None:
                 return False
             engine, created = resolved_engine
+            if await self._has_conflicting_symbol_lineage(engine, recovery_anchors):
+                return False
             raw_has_fills = any(e["event_type"] == "fill_observed" for e in context.events)
             bookable_events = self._bookable_recovery_events(context.events)
             if raw_has_fills and not any(
                 e["event_type"] == "fill_observed" for e in bookable_events
             ):
-                return False
-            if await self._has_conflicting_symbol_lineage(
-                context.instrument, context.exchange, recovery_anchors
-            ):
-                self._recovery_certification_failed = True
-                self._trusted_recovery_shards.discard(shard_key)
                 return False
             context = replace(context, events=bookable_events)
             await self._resolve_contract_fill_units(context.events)
@@ -3597,7 +3670,9 @@ class TraderCoordinator(RegisterableProcess):
             fills,
             wallet_public_id,
         )
-        if replay_events is None:
+        if replay_events is None or await self._has_conflicting_symbol_lineage(
+            engine, self._execution_recovery_anchors(fills)
+        ):
             return
         for event in replay_events:
             self.trade_service.apply_venue_event(event)
@@ -6551,10 +6626,12 @@ class TraderCoordinator(RegisterableProcess):
         except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
             self.trade_service.reset_shard(context.shard_key)
             self._trusted_recovery_shards.discard(context.shard_key)
-            await self._record_recovery_shard_failure(
+            await self._record_checkpoint_failure(
                 context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+                context.wallet_public_id,
+                checkpoint,
+                now=context.now,
+                events=delta_events,
             )
             logger.warning(
                 f"ZMQTrader: checkpoint {context.shard_key} delta refused ({exc}) — "
@@ -6569,19 +6646,24 @@ class TraderCoordinator(RegisterableProcess):
         events: list[VenueEventRow],
         *,
         wallet_public_id: str | None,
-        anchor: datetime | None,
+        anchor: datetime | CheckpointGapContext | None,
         candidate_anchors: Sequence[datetime] = (),
     ) -> FillProjection | None:
         """Project fill events or hold the shard when financing or amounts are unusable."""
         try:
             return self.trade_service.project_fill_state_from_events(events)
         except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=wallet_public_id,
-                anchor=anchor,
-                candidate_anchors=candidate_anchors,
-            )
+            if isinstance(anchor, CheckpointGapContext):
+                await self._record_checkpoint_failure(
+                    shard_key, wallet_public_id, anchor.checkpoint, now=anchor.now, events=events
+                )
+            else:
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_public_id,
+                    anchor=anchor,
+                    candidate_anchors=candidate_anchors,
+                )
             logger.warning(
                 f"ZMQTrader: {shard_key} fill projection refused ({exc}) — "
                 f"holding shard for reconciliation"

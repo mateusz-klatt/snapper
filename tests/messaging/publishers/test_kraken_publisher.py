@@ -1577,6 +1577,7 @@ class TestSpotCompletionOverrides:
         with (
             patch.object(kraken_module, "monotonic", return_value=100.0),
             patch.object(kraken_module, "list_running_strategy_inputs", read),
+            patch.object(kraken_module, "list_valuation_symbols", AsyncMock(return_value=())),
             patch.object(kraken_module.KrakenCandleCatchup, "run", new=AsyncMock()),
         ):
             await asyncio.gather(*await publisher._start_extra_background_tasks(roster))

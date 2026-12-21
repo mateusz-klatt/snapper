@@ -86,6 +86,7 @@ from snapper.infrastructure.exchanges.contracts import PrivateExecutionObservati
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
@@ -2389,8 +2390,10 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
         Args:
             client_order_id: Client order id the submit was sent with.
-            symbol: Unused (the cliOrdId filter is global); kept for
-                interface compatibility.
+            symbol: Optional native symbol expected for the order. When
+                provided, a venue snapshot belonging to another symbol is
+                rejected as could-not-verify rather than returned as a
+                cross-symbol match.
 
         Returns:
             The order snapshot when found; None when authoritatively
@@ -2398,8 +2401,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
         Raises:
             RuntimeError: If API credentials are missing, or the venue
-                response is malformed/unusable for an authoritative
-                answer.
+                response is malformed, lacks a usable id, or disagrees with
+                ``client_order_id`` or ``symbol``.
             Exception: If the venue query fails — the caller must treat
                 this as could-not-verify, never as absence.
         """
@@ -2432,10 +2435,15 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             )
         snapshot = self._convert_status_entry(entry)
         echoed = entry.get("order", {}).get("cliOrdId")
-        if not snapshot.id or echoed != client_order_id:
+        if (
+            not is_usable_venue_order_id(snapshot.id)
+            or echoed != client_order_id
+            or (symbol is not None and snapshot.symbol != symbol)
+        ):
             raise RuntimeError(
                 f"Kraken Futures order-status entry for {client_order_id} is unusable "
-                f"(id={snapshot.id!r}, echoed cliOrdId={echoed!r}): refusing a false match"
+                f"(id={snapshot.id!r}, symbol={snapshot.symbol!r}, expected_symbol={symbol!r}, "
+                f"echoed cliOrdId={echoed!r}): refusing a false match"
             )
         return snapshot
 

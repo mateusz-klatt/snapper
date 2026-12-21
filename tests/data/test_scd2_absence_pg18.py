@@ -574,6 +574,22 @@ async def test_pg18_race_symbol(
     await _assert_single_active(async_repo, Symbol, Symbol.native_symbol == native)
 
 
+async def _rebuild_secondary_alias_index(repository: SQLAlchemyRepository) -> None:
+    """Give the alias indexes the order of the migrations.
+
+    The loser of the race violates both unique indexes, and PostgreSQL reports
+    the one created first. ``create_all`` creates the indexes of a table in no
+    fixed order.
+    """
+    name = "uq_alias_exchange_channel_symbol"
+    secondary = next(
+        index for index in Base.metadata.tables["symbol_aliases"].indexes if index.name == name
+    )
+    async with repository.engine.begin() as connection:
+        await connection.run_sync(secondary.drop)
+        await connection.run_sync(secondary.create)
+
+
 @pytest.mark.asyncio
 async def test_pg18_race_symbol_alias_and_secondary_unique_index(
     pg_repos: tuple[SQLAlchemyRepository, DatabaseRepository],
@@ -581,6 +597,7 @@ async def test_pg18_race_symbol_alias_and_secondary_unique_index(
 ) -> None:
     """SymbolAlias handles primary absence race and re-raises cold and update secondary collisions."""
     async_repo, _ = pg_repos
+    await _rebuild_secondary_alias_index(async_repo)
     sym_a, _ = await _seed_symbol_instrument_pg(async_repo, f"AL1-{uuid4().hex[:6]}-USD")
     sym_b, _ = await _seed_symbol_instrument_pg(async_repo, f"AL2-{uuid4().hex[:6]}-USD")
     _install_async_flush_barrier(monkeypatch, SymbolAlias)

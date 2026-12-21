@@ -124,7 +124,7 @@ def _setup_durable_futures_witness_executor() -> tuple[
 
     repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
     repo.insert_execution = AsyncMock(return_value=1)
-    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenFuturesExchangeClient)
@@ -283,7 +283,7 @@ def _setup_durable_witness_executor(
 
     repo.insert_venue_event = AsyncMock(side_effect=insert_venue_event)
     repo.insert_execution = AsyncMock(return_value=1)
-    repo.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
@@ -731,7 +731,7 @@ async def test_failed_unblock_replay_does_not_let_live_fill_absorb_retained_fees
     assert len(executor._unresolved_fill_frames["ex-1"]) == 2
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1062,7 +1062,7 @@ async def test_unblock_retires_retained_delta_duplicate_after_durable_queue_comm
     assert executor._unresolved_fill_frames == {"ex-1": [d1, f2]}
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1172,7 +1172,7 @@ async def test_quantityless_status_frame_while_blocked_does_not_wedge_order() ->
     pending.published_exec_ids.add("F0")
     pending.recorded_exec_ids.add("F0")
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [
+    repo.get_fill_venue_events_for_order_identity.return_value = [
         {
             "id": 1,
             "event_type": "fill_observed",
@@ -1389,7 +1389,9 @@ async def test_blocked_cumulative_fill_behind_retained_frame_keeps_durable_live_
     assert ledger == []
 
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = [_as_venue_event_row(inserted[0], 1)]
+    repo.get_fill_venue_events_for_order_identity.return_value = [
+        _as_venue_event_row(inserted[0], 1)
+    ]
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
     )
@@ -1485,7 +1487,7 @@ async def test_preexisting_durable_fills_and_delayed_retained_frame_keep_planes_
         ),
     ]
     repo = cast(AsyncMock, executor.repository)
-    repo.get_fill_venue_events_for_order.return_value = durable_events
+    repo.get_fill_venue_events_for_order_identity.return_value = durable_events
 
     result = await executor._reconcile_fill_gap(
         ExchangeEnum.KRAKEN, "ex-1", pending, _witness_snapshot(order, 0.8)
@@ -1814,6 +1816,18 @@ async def test_spot_held_placeholder_cancel_reconcile_keeps_terminal_total_none(
 _ABSENT = object()
 
 
+def _native_kraken_converter() -> KrakenExchangeClient:
+    """Use a local spot catalog for native fill-provenance witnesses."""
+    client = KrakenExchangeClient()
+    client._ccxt_client = MagicMock(
+        markets={
+            "BTC/EUR": {"altname": "XBTEUR", "base": "BTC", "quote": "EUR", "spot": True},
+            "SHIB/EUR": {"altname": "SHIBEUR", "base": "SHIB", "quote": "EUR", "spot": True},
+        }
+    )
+    return client
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "raw_vol_exec",
@@ -1850,11 +1864,11 @@ async def test_native_kraken_incomplete_vol_exec_leaves_terminal_total_none(
         "vol": "2",
         "price": "100.0",
         "opentm": 1700000000.0,
-        "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+        "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
     }
     if raw_vol_exec is not _ABSENT:
         payload["vol_exec"] = raw_vol_exec
-    converter_client = KrakenExchangeClient()
+    converter_client = _native_kraken_converter()
     snapshot = converter_client._convert_kraken_user_order("ex-1", payload, order.instrument)
     assert snapshot.amount == pytest.approx(2.0)
     assert snapshot.filled == 0.0
@@ -1898,7 +1912,7 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
     Then: Only explicit finite reported quantities summing to amount prove a terminal fill total.
     """
     executor, order, pending, _, _ = _setup_durable_witness_executor()
-    converter_client = KrakenExchangeClient()
+    converter_client = _native_kraken_converter()
     explicit_zero = converter_client._convert_kraken_user_order(
         "ex-1",
         {
@@ -1907,7 +1921,7 @@ async def test_native_explicit_zero_and_ccxt_missing_filled_provenance() -> None
             "vol_exec": "0",
             "price": "100.0",
             "opentm": 1700000000.0,
-            "descr": {"type": "buy", "ordertype": "limit", "price": "100.0"},
+            "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
         },
         order.instrument,
     )
@@ -4535,7 +4549,7 @@ async def test_kraken_spot_shib_eur_small_unbooked_gap_holds_while_exact_control
     executor._publish_stream_terminal_event = AsyncMock(return_value=True)
 
     if terminal_path == "rest-cancel":
-        snapshot = KrakenExchangeClient()._convert_kraken_user_order(
+        snapshot = _native_kraken_converter()._convert_kraken_user_order(
             "ex-1",
             {
                 "status": "canceled",
@@ -4543,7 +4557,12 @@ async def test_kraken_spot_shib_eur_small_unbooked_gap_holds_while_exact_control
                 "vol_exec": vol_exec,
                 "price": "0.00001",
                 "opentm": 1797440400.0,
-                "descr": {"type": "buy", "ordertype": "limit", "price": "0.00001"},
+                "descr": {
+                    "pair": "SHIBEUR",
+                    "type": "buy",
+                    "ordertype": "limit",
+                    "price": "0.00001",
+                },
             },
             "SHIB-EUR",
         )

@@ -2907,11 +2907,14 @@ async def test_funding_accrual_skips_quarantined_shard_while_healthy_sibling_acc
     coord._failed_recovery_shard_prefixes.add(
         ("kraken_futures", "BTC-USD-PERP", "live", WALLET[-12:])
     )
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW + timedelta(hours=1)
+    monkeypatch.setattr(trader_module, "datetime", clock)
     for eng in (held_entry, held_lookup, healthy):
         shard = coord.trade_service._get_or_create_shard(eng._shard_key)
         shard.position.position_qty = 1.0
         shard.position.entry_price = 100.0
-        shard.position.position_opened_at = datetime.now(UTC) - timedelta(hours=5)
+        shard.position.position_opened_at = NOW - timedelta(hours=2)
     inserted: list[str] = []
     monkeypatch.setattr(
         repository,
@@ -4328,7 +4331,7 @@ async def test_gap_recovery_refuses_reused_symbol_spanning_two_instruments(
     Given: Two successive catalog entries reusing PF_REUSE-USD for ETH then BTC,
         with one sound fill observed in each window,
     When: _recover_venue_event_gap validates symbol lineage before applying the rebuild,
-    Then: Global certification fails, trust is denied, and DB lookup errors return False.
+    Then: Global certification fails, trust is denied, and DB lookup errors also block recovery.
     """
     t0 = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
     t1 = datetime(2026, 11, 10, 0, 0, tzinfo=UTC)
@@ -4412,17 +4415,408 @@ async def test_gap_recovery_refuses_reused_symbol_spanning_two_instruments(
     monkeypatch.setattr(
         coord, "_resolve_gap_recovery_engine", AsyncMock(return_value=(fake_eng, False))
     )
-    assert not await coord._has_conflicting_symbol_lineage(
-        "PF_REUSE-USD", ExchangeEnum.KRAKEN_FUTURES, (t0,)
-    )
+    assert not await coord._has_conflicting_symbol_lineage(fake_eng, (t0,))
     await coord._recover_venue_event_gap(shard, t1 + timedelta(days=2))
     assert coord._recovery_certification_failed
     assert shard not in coord._trusted_recovery_shards
     monkeypatch.setattr(
         repository,
-        "get_instrument_public_id_by_symbol",
+        "get_recovery_symbol_owners",
         AsyncMock(side_effect=RuntimeError("db error")),
     )
-    assert not await coord._has_conflicting_symbol_lineage(
-        "PF_REUSE-USD", ExchangeEnum.KRAKEN_FUTURES, (t0, t1)
+    assert await coord._has_conflicting_symbol_lineage(fake_eng, (t0, t1))
+
+
+async def _seed_reassigned_spot_symbol(
+    repository: SQLAlchemyRepository, *, successor_start: datetime = NOW
+) -> None:
+    """Give one native symbol successive owners on the same exchange."""
+    async with repository.session() as session:
+        for index, owner, start, end in (
+            (1, ETH, NOW - timedelta(days=2), NOW),
+            (2, BTC, successor_start, KNOWN_TO_MAX),
+        ):
+            symbol = str(uuid7())
+            session.add_all(
+                [
+                    Symbol(
+                        public_id=symbol,
+                        native_symbol="BTC-USD",
+                        base="BTC",
+                        quote="USD",
+                        created_at=start,
+                        timestamp=start,
+                        known_to=end,
+                        session_id=SESSION,
+                        sequence_id=index,
+                    ),
+                    Instrument(
+                        public_id=owner,
+                        symbol_public_id=symbol,
+                        exchange="kraken",
+                        timestamp=start,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=SESSION,
+                        sequence_id=index,
+                    ),
+                ]
+            )
+        await session.commit()
+
+
+async def _seed_reassigned_order(
+    repository: SQLAlchemyRepository, when: datetime, path: str, shard: str
+) -> None:
+    """Use late receipts so only the venue or execution time identifies the old owner."""
+    order_id = str(uuid7())
+    async with repository.session() as session:
+        session.add(
+            Order(
+                public_id=order_id,
+                instrument_public_id=BTC,
+                mode="live",
+                wallet_public_id=WALLET,
+                client_order_id="cid-1",
+                exchange_order_id="native-1",
+                created_at=NOW,
+                side="buy",
+                order_type="market",
+                size=1.0,
+                status="filled",
+                timestamp=NOW,
+                known_to=KNOWN_TO_MAX,
+                session_id=SESSION,
+                sequence_id=10,
+            )
+        )
+        await session.commit()
+    if path == "execution":
+        await repository.insert_execution(
+            order_public_id=order_id,
+            timestamp=NOW,
+            executed_at=when,
+            side="buy",
+            status="filled",
+            price=100.0,
+            size=1.0,
+            fee=0.0,
+            fee_asset="USD",
+            session_id=SESSION,
+            sequence_id=11,
+            wallet_public_id=WALLET,
+            exec_id="E1",
+        )
+        return
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "exchange_order_id": "native-1",
+            "venue_timestamp": when,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
     )
+    if path == "checkpoint":
+        cp = checkpoint_row()
+        cp["shard_key"] = shard
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION
+        cp["last_venue_event_id"] = 0
+        cp["cash"] = 10000.0
+        cp["peak_equity"] = 10000.0
+        await repository.upsert_checkpoint(cp)
+
+
+@pytest.mark.parametrize("old_owner", [True, False])
+@pytest.mark.parametrize("path", ["gap", "execution", "checkpoint"])
+async def test_restart_requires_engine_to_own_single_historical_fill(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, path: str, old_owner: bool
+) -> None:
+    """Refuse a single historical owner different from the selected engine.
+
+    Given: a spot symbol transferred between instruments before a delayed receipt.
+    When: checkpoint, gap, or execution recovery selects the current instrument.
+    Then: only observations at or after the handover are certified and persisted.
+    """
+    await _seed_reassigned_spot_symbol(repository)
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    when = NOW - timedelta(seconds=int(old_owner))
+    await _seed_reassigned_order(repository, when, path, shard)
+    prior = await repository.get_checkpoint(shard, datetime.now(UTC))
+    coord = _restart_coordinator(monkeypatch, repository)
+    await coord._recover_engine_state()
+    stored = await repository.get_checkpoint(shard, datetime.now(UTC))
+    assert (shard in coord._checkpoint_recovered_shard_keys) is (path == "checkpoint")
+    assert coord._recovery_certification_failed is old_owner
+    assert (shard in coord._trusted_recovery_shards) is not old_owner
+    if old_owner:
+        assert stored == prior
+        assert coord._consumed_venue_event_watermarks.get(shard, 0) == 0
+        assert not any(e._shard_key == shard for e in coord.engines.values())
+    else:
+        assert stored and stored["position_qty"] == 1.0
+        assert coord._projection_identities[shard] == (BTC, "live", WALLET)
+
+
+async def test_symbol_history_without_sql_does_not_grant_trust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the non-SQL recovery adapter outside durable certification.
+
+    Given: a repository without temporal catalog support.
+    When: checking for a symbol conflict.
+    Then: no contradiction is asserted and no trust is granted.
+    """
+    coord = coordinator(monkeypatch, object())
+    assert not await coord._has_conflicting_symbol_lineage(engine(), (NOW,))
+    assert not coord._trusted_recovery_shards
+
+
+@pytest.mark.parametrize("case", ["invalid-delta", "realized-only", "reviewed-gap"])
+async def test_reused_symbol_cannot_skip_historical_owner_on_early_return(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, case: str
+) -> None:
+    """Refuse a stale owner even if the fill cannot be replayed.
+
+    Given: an old fill or realized-only checkpoint before a symbol changed hands.
+    When: delta validation fails, review removes every fill or only realized P&L remains.
+    Then: neither instrument is certified from the contradictory shard evidence.
+    """
+    await _seed_reassigned_spot_symbol(repository)
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    old_time = NOW - timedelta(seconds=1)
+    if case != "realized-only":
+        await _record_recovery_fill(
+            repository, shard, {"venue_timestamp": old_time, "cum_fill_size": math.inf}
+        )
+    coord = _restart_coordinator(monkeypatch, repository)
+    if case == "reviewed-gap":
+        guard = guard_of(coord)
+        monkeypatch.setattr(guard, "is_owner_reviewed", lambda event: True)
+        monkeypatch.setattr(repository, "shard_has_fill_gap", AsyncMock(return_value=True))
+        coord._trusted_recovery_shards.add(shard)
+        await coord._recover_venue_event_gap(shard, datetime.now(UTC))
+    else:
+        cp = checkpoint_row()
+        cp["shard_key"] = shard
+        cp["last_venue_event_id"] = 0
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION
+        if case == "realized-only":
+            cp["checkpoint_at"] = old_time
+            cp["realized_pnl"] = 12.0
+        await repository.upsert_checkpoint(cp)
+        checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
+        assert checkpoint is not None
+        assert await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC)) is None
+    assert coord._recovery_certification_failed
+    assert shard not in coord._trusted_recovery_shards
+    assert shard not in coord.trade_service.known_shard_keys()
+
+
+@pytest.mark.parametrize(
+    "history", ["before-handover", "split", "current", "retired", "unavailable"]
+)
+@pytest.mark.parametrize("rejection", ["delta", "future", "funding"])
+async def test_failed_delta_checks_checkpoint_history_and_restart_owner(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, history: str, rejection: str
+) -> None:
+    """Attribute a rejected restore against the whole checkpoint history and restart catalog.
+
+    Given: a prior booked fill, a checkpoint and a malformed delta on a reused symbol.
+    When: only the prior fill or only the restart catalog belongs to a different owner.
+    Then: incomplete or ambiguous evidence blocks certification, while a single
+        owner retains a scope-local hold.
+    """
+    await _seed_reassigned_spot_symbol(
+        repository, successor_start=NOW + timedelta(days=1) if history == "retired" else NOW
+    )
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    checkpoint_at = NOW + timedelta(hours=-1 if history in {"before-handover", "retired"} else 1)
+    prior_time = (
+        NOW - timedelta(hours=2) if history == "split" else checkpoint_at - timedelta(minutes=1)
+    )
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {"venue_timestamp": prior_time, "timestamp": prior_time, "received_at": prior_time},
+    )
+    (prior,) = await repository.get_venue_events_after(shard, 0)
+    cp = checkpoint_row(position=1.0)
+    cp["shard_key"] = shard
+    cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION
+    cp["checkpoint_at"] = cp["bus_time"] = checkpoint_at
+    cp["last_venue_event_id"] = prior["id"]
+    cp["last_venue_event_at"] = prior_time
+    cp["entry_price"] = 100.0
+    cp["cash"] = 9900.0
+    cp["peak_equity"] = 10000.0
+    cp["turnover"] = 100.0
+    cp["seen_exec_ids"] = '["E1"]'
+    if rejection == "future":
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION + 1
+    elif rejection == "funding":
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION - 1
+        monkeypatch.setattr(repository, "shard_has_any_accruals", AsyncMock(return_value=True))
+    await repository.upsert_checkpoint(cp)
+    delta_time = checkpoint_at + timedelta(minutes=1)
+    await _record_recovery_fill(
+        repository,
+        shard,
+        {
+            "exec_id": "E2",
+            "sequence_id": 2,
+            "client_order_id": "cid-2",
+            "venue_timestamp": delta_time,
+            "timestamp": delta_time,
+            "received_at": delta_time,
+            "cum_fill_size": math.inf,
+        },
+    )
+    checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
+    assert checkpoint is not None
+    coord = _restart_coordinator(monkeypatch, repository)
+    if history == "unavailable":
+        monkeypatch.setattr(
+            repository,
+            "get_recovery_symbol_owners",
+            AsyncMock(side_effect=OSError("lookup failed")),
+        )
+    assert await coord._recover_checkpoint_row(checkpoint, NOW + timedelta(hours=2)) is None
+    assert coord._refuse_failed_recovery_shard(shard)
+    assert coord._recovery_certification_failed is (history not in {"current", "retired"})
+    if history == "retired":
+        assert coord._failed_recovery_identities == {(ETH, "live", WALLET)}
+    elif history == "current":
+        assert coord._failed_recovery_identities == {(BTC, "live", WALLET)}
+    assert shard not in coord.trade_service.known_shard_keys()
+    assert await repository.get_checkpoint(shard, datetime.now(UTC)) == checkpoint
+
+
+@pytest.mark.parametrize("rejection", ["restore", "unexpected", "future", "projection"])
+async def test_empty_checkpoint_before_handover_does_not_own_rejected_fill(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, rejection: str
+) -> None:
+    """Keep an unambiguous post-handover failure local.
+
+    Given: an empty checkpoint before reassignment and a single new-owner fill.
+    When: checkpoint recovery refuses the shard.
+    Then: only the new instrument is held.
+    """
+    await _seed_reassigned_spot_symbol(repository)
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    cp = checkpoint_row(position=0.0)
+    cp["shard_key"] = shard
+    cp["last_venue_event_id"] = 0
+    cp["checkpoint_at"] = cp["bus_time"] = NOW - timedelta(hours=1)
+    cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION + int(
+        rejection == "future"
+    )
+    await repository.upsert_checkpoint(cp)
+    await _record_recovery_fill(repository, shard, {"venue_timestamp": NOW})
+    coord = _restart_coordinator(monkeypatch, repository)
+    failure = Mock(side_effect=trader_module.UnusableFillAmountError("unusable delta"))
+    if rejection == "projection":
+        monkeypatch.setattr(coord.trade_service, "project_fill_state_from_events", failure)
+        checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
+        assert checkpoint is not None
+        context = trader_module.CheckpointGapContext(
+            shard, WALLET, "kraken", "live", datetime.now(UTC), checkpoint
+        )
+        assert not await coord._overlay_checkpoint_fill_gap(
+            context, await repository.get_venue_events_after(shard, 0)
+        )
+    elif rejection == "restore":
+        monkeypatch.setattr(coord, "_restore_trade_service_from_checkpoint", failure)
+    elif rejection == "unexpected":
+        monkeypatch.setattr(
+            coord, "_recover_checkpoint_row", AsyncMock(side_effect=RuntimeError("unexpected"))
+        )
+    if rejection != "projection":
+        assert not await coord._recover_from_checkpoints(datetime.now(UTC))
+    if rejection in {"restore", "projection"}:
+        failure.assert_called_once()
+    assert not coord._recovery_certification_failed
+    assert coord._failed_recovery_identities == {(BTC, "live", WALLET)}
+
+
+@pytest.mark.parametrize("evidence", ["funding", "alias", "corrupt", "order-only"])
+async def test_zero_totals_checkpoint_ownership(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, evidence: str
+) -> None:
+    """Distinguish prior exposure from an order-only watermark.
+
+    Given: a zero-total checkpoint before reassignment with funding or execution metadata.
+    When: version rejection or a corrupt execution list prevents restoration.
+    Then: only a genuine order-only checkpoint can be attributed solely to the new owner.
+    """
+    await _seed_reassigned_spot_symbol(repository)
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    cp = checkpoint_row()
+    cp["shard_key"] = shard
+    cp["checkpoint_at"] = cp["bus_time"] = NOW - timedelta(hours=1)
+    cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION + 1
+    if evidence == "funding":
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION - 1
+        monkeypatch.setattr(repository, "shard_has_any_accruals", AsyncMock(return_value=True))
+    elif evidence == "alias":
+        cp["seen_exec_ids"] = '["E1"]'
+    elif evidence == "corrupt":
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION
+        cp["last_venue_event_id"] = 0
+        cp["seen_exec_ids"] = '["E1"'
+    else:
+        cp["seen_exec_ids"] = "[ ]"
+        cp["last_venue_event_id"] = 1
+        cp["open_command_ids"] = '["order-1"]'
+    await repository.upsert_checkpoint(cp)
+    coord = _restart_coordinator(monkeypatch, repository)
+    assert not await coord._recover_from_checkpoints(datetime.now(UTC))
+    assert coord._recovery_certification_failed is (evidence != "order-only")
+    if evidence == "order-only":
+        assert coord._failed_recovery_identities == {(BTC, "live", WALLET)}
+
+
+@pytest.mark.parametrize("path", ["overlay", "digest", "fresh"])
+async def test_rejected_gap_fold_keeps_hold_on_recorded_owner(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, path: str
+) -> None:
+    """A rejected projection must retain the identity of the observed fill.
+
+    Given: one unambiguous owner at recovery and a durable fill on its shard.
+    When: the overlay, the checkpoint digest or the initial fold rejects the history.
+    Then: recovery holds just the owner and never trusts the failed projection.
+    """
+    retired = path != "fresh"
+    await _seed_reassigned_spot_symbol(
+        repository, successor_start=NOW + timedelta(days=1) if retired else NOW
+    )
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    now = NOW + timedelta(hours=2)
+    observed = NOW - timedelta(hours=1) if retired else NOW
+    await _record_recovery_fill(repository, shard, {"venue_timestamp": observed})
+    events = await repository.get_venue_events_after(shard, 0)
+    coord = _restart_coordinator(monkeypatch, repository)
+    failure = trader_module.AmbiguousSpotFinancingError("uncertain financing")
+    if path == "digest":
+        cp = checkpoint_row()
+        cp["shard_key"] = shard
+        cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION
+        await repository.upsert_checkpoint(cp)
+        checkpoint = await repository.get_checkpoint(shard, datetime.now(UTC))
+        assert checkpoint is not None
+        project = AsyncMock(side_effect=failure)
+        monkeypatch.setattr(coord, "_checkpoint_fill_projection", project)
+        assert not await coord._checkpoint_fill_evidence_certain(shard, WALLET, checkpoint, now=now)
+        project.assert_awaited_once()
+    else:
+        fold = Mock(side_effect=failure)
+        monkeypatch.setattr(coord.trade_service, "project_fill_state_from_events", fold)
+        if path == "overlay":
+            context = trader_module.CheckpointGapContext(shard, WALLET, "kraken", "live", now, None)
+            assert not await coord._overlay_checkpoint_fill_gap(context, events)
+        else:
+            assert not await coord._rebuild_shard_if_gapped(shard, now)
+        fold.assert_called_once()
+    assert shard not in coord._trusted_recovery_shards
+    assert not coord._recovery_certification_failed
+    assert coord._failed_recovery_identities == {(ETH if retired else BTC, "live", WALLET)}

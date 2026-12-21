@@ -187,6 +187,7 @@ class TestCheckpointRecovery:
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         _set_sqlalchemy_repo(coord, mock_repo)
+        mock_repo.get_recovery_symbol_owners = AsyncMock(return_value={"inst-pid"})
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         mock_repo.shard_has_any_accruals = AsyncMock(return_value=False)
         checkpoint = _make_checkpoint()
@@ -3617,13 +3618,16 @@ class TestNoGapFillEvidence:
         checkpoint = _make_checkpoint(shard_key=self._SHARD)
         checkpoint["wallet_public_id"] = self._WALLET
         recorder = AsyncMock()
+        now = datetime.now(UTC)
         with patch.object(coord, "_record_recovery_shard_failure", recorder):
-            engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+            engine_key = await coord._recover_checkpoint_row(checkpoint, now)
         assert engine_key == "BTC-USD@paper-heartbeat-waabbccddeeff"
         recorder.assert_awaited_once_with(
             self._SHARD,
             durable_wallet_public_id=self._WALLET,
             anchor=checkpoint["checkpoint_at"],
+            candidate_anchors=(now,),
+            include_checkpoint_history=True,
         )
 
 
@@ -3892,6 +3896,7 @@ class TestRoundThreeFailClosed:
         coord._wallet_short_to_id = {"aabbccddeeff": self._WALLET}
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
         _set_sqlalchemy_repo(coord, mock_repo)
+        mock_repo.get_recovery_symbol_owners = AsyncMock(return_value={"inst-pid"})
         mock_repo.get_venue_events_after = AsyncMock(return_value=events)
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         return coord

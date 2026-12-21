@@ -12792,7 +12792,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         wallet_public_id="wallet-1",
     )
     identity = await r.get_order_identity_for_client_order_id("cid-ident", now)
-    assert identity == (oid, opid, "ex-ident", 0.0, "open")
+    assert identity == (oid, opid, "ex-ident", 0.0, "open", None)
     assert await r.get_order_identity_for_client_order_id("cid-none", now) is None
     ahead = now + timedelta(hours=1)
     oid_ahead, opid_ahead = await r.insert_order(
@@ -12827,6 +12827,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         "ex-ahead",
         0.4,
         "partially_filled",
+        None,
     )
 
     async with r.session() as s:
@@ -12857,13 +12858,22 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         order_type="limit",
         price=100.0,
         size=1.0,
-        status="canceled",
+        status="open",
         time_in_force=None,
         session_id="s1",
         sequence_id=8,
         timestamp=now,
         mode="live",
         wallet_public_id="wallet-1",
+    )
+    target_oid = await r.update_order(
+        order_id=target_oid,
+        status="canceled",
+        updated_at=now,
+        error="venue canceled",
+        session_id="s1",
+        sequence_id=12,
+        timestamp=now,
     )
     later = now + timedelta(minutes=5)
     await r.insert_order(
@@ -12909,6 +12919,7 @@ async def test_get_order_identity_for_client_order_id(tmp_path: Path) -> None:
         "   ",
         0.0,
         "canceled",
+        "venue canceled",
     )
     other_wallet_scope = OrderIdentityScope(
         exchange="kraken", instrument="BTC-USD", mode="live", wallet_public_id="wallet-other"
