@@ -23,6 +23,7 @@ price moves can take the positions above it.
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
@@ -51,6 +52,12 @@ LIVE_SPOT_FINANCING_CONFLICT = "live_spot_financing_conflict"
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""
 
+UNNAMED_WALLET_ASSET = "unnamed asset"
+"""Unidentifiable Kraken balance row that withholds all cash coverage and agreement."""
+
+EARN_ASSET_SUFFIXES = (".F", ".S", ".M", ".B")
+"""Documented Kraken Balance suffixes for Earn, staking, and yield-bearing holdings."""
+
 ORDER_DEADLINE = timedelta(seconds=30)
 """How long after the send claim Kraken may still accept the order.
 
@@ -78,10 +85,32 @@ def wallet_decimal(value: object) -> Decimal:
     """
     if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
         raise ValueError("Missing or invalid wallet quantity")
-    result = Decimal(str(value))
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid wallet quantity") from exc
     if not result.is_finite() or result < 0:
         raise ValueError("Negative or nonfinite wallet quantity")
     return result
+
+
+def spot_valuation_asset(asset: str) -> str:
+    """Map Kraken Earn balances to their underlying spot asset for valuation only.
+
+    Kraken ``Balance`` documents Earn and staking suffixes (``.F``, ``.S``,
+    ``.M`` and ``.B``). Only those documented suffixes share the underlying
+    spot mark; held or uncategorized codes such as ``EUR.HOLD`` or ``KFEE``
+    keep their own identity so valuation fails closed without a catalog pair.
+
+    Args:
+        asset: Canonical balance currency code.
+
+    Returns:
+        Underlying spot asset for valuation, or ``asset`` unchanged.
+    """
+    if len(asset) > 2 and asset.endswith(EARN_ASSET_SUFFIXES):
+        return asset[:-2]
+    return asset
 
 
 def is_settlement_currency_base(instrument: str) -> bool:
@@ -267,6 +296,25 @@ class WalletMarginSize:
     short: Decimal = Decimal(0)
 
 
+def _require_disjoint_unresolved(balances: dict[str, Decimal], unresolved: dict[str, str]) -> None:
+    """Forbid any asset from carrying both a usable balance and an unresolved fault."""
+    overlap = sorted(balances.keys() & unresolved.keys())
+    if overlap:
+        raise ValueError(f"Unresolved wallet asset {overlap[0]} also has a balance")
+
+
+@dataclass(frozen=True)
+class WalletSpotTotals:
+    """Usable positive non-settlement spot balances and any unresolved rows."""
+
+    held: dict[str, Decimal]
+    unresolved: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Reject overlapping usable and unresolved currency identities."""
+        _require_disjoint_unresolved(self.held, self.unresolved)
+
+
 @dataclass(frozen=True)
 class WalletEvidence:
     """Account quantities and the complete open order set from one read."""
@@ -274,18 +322,28 @@ class WalletEvidence:
     inventory: dict[str, Decimal]
     margin: dict[str, WalletMarginSize]
     orders: tuple[WalletVenueOrder, ...] = ()
+    unresolved: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Reject overlapping usable and unresolved currency identities."""
+        _require_disjoint_unresolved(self.inventory, self.unresolved)
 
     def held(self, holding: tuple[str, str]) -> Decimal:
         """Read the size of one reducible holding.
+
+        An unidentifiable balance fault makes every cash holding unproven so a
+        nameless corrupt row cannot mask a duplicate or negative spot balance.
 
         Args:
             holding: Key from :attr:`WalletOrderTerms.reduces`.
 
         Returns:
-            Held base units, zero when the venue lists none.
+            Held base units, zero when the venue lists none or cash is unproven.
         """
         name, kind = holding
         if kind == "spot":
+            if UNNAMED_WALLET_ASSET in self.unresolved:
+                return Decimal(0)
             return self.inventory.get(name, Decimal(0))
         size = self.margin.get(name, WalletMarginSize())
         return size.long if kind == "long" else size.short
@@ -293,10 +351,12 @@ class WalletEvidence:
     def agrees(self, other: WalletEvidence, terms: WalletOrderTerms) -> bool:
         """Check that two snapshots show the same position in the order's product.
 
-        Agreement is exact equality of the quantity the order moves: the spot
-        balance of the traded asset for a cash order, or both the long and the
-        short size of the pair for a margin order. Nothing else is compared, so
-        a deposit, a fee or a trade in another asset cannot prevent agreement.
+        Agreement is exact equality of the quantities the order can move: every
+        non-settlement leg of the traded pair for a cash order, or both the long
+        and the short size of the pair for a margin order. An unresolved balance
+        on either leg of a cash pair, or an unidentifiable balance row on either
+        snapshot, prevents agreement. Nothing else is compared, so an unrelated
+        identifiable asset or Earn accrual cannot prevent agreement.
 
         A snapshot that misses the fill differs from one that shows it, so one
         stale snapshot on either side keeps the floor. The quantities are not
@@ -314,8 +374,16 @@ class WalletEvidence:
             Whether both snapshots hold the same quantity.
         """
         if terms.leverage is None:
-            holding = (terms.asset, "spot")
-            return self.held(holding) == other.held(holding)
+            if UNNAMED_WALLET_ASSET in self.unresolved or UNNAMED_WALLET_ASSET in other.unresolved:
+                return False
+            legs = terms.instrument.split("-")
+            if any(leg in self.unresolved or leg in other.unresolved for leg in legs):
+                return False
+            return all(
+                self.held((leg, "spot")) == other.held((leg, "spot"))
+                for leg in legs
+                if leg != SETTLEMENT_CURRENCY
+            )
         return all(
             self.held((terms.instrument, side)) == other.held((terms.instrument, side))
             for side in ("long", "short")
@@ -324,11 +392,17 @@ class WalletEvidence:
     def document(self) -> JsonObject:
         """Serialize quantities without a binary floating-point conversion.
 
+        A null inventory value makes readers that predate unresolved assets
+        reject the snapshot instead of treating a missing balance as zero.
+
         Returns:
             Account and open order quantities as exact decimal strings.
         """
+        inventory: JsonObject = {key: str(value) for key, value in self.inventory.items()}
+        inventory.update(dict.fromkeys(self.unresolved))
         return {
-            "inventory": {key: str(value) for key, value in self.inventory.items()},
+            "inventory": inventory,
+            "unresolved": dict(self.unresolved),
             "margin": {
                 key: {"long": str(value.long), "short": str(value.short)}
                 for key, value in self.margin.items()
@@ -360,10 +434,17 @@ class WalletEvidence:
         margin = {
             key: _decimal_values(sizes) for key, sizes in _mapping(document["margin"]).items()
         }
+        reasons = _mapping(document.get("unresolved", {}))
+        unresolved = {key: str(value) for key, value in reasons.items()}
+        inventory = _mapping(document["inventory"]).copy()
+        for asset in unresolved:
+            if inventory.pop(asset, None) is not None:
+                raise ValueError(f"Unresolved wallet asset {asset} also has a balance")
         return cls(
-            _decimal_values(document["inventory"]),
+            _decimal_values(inventory),
             {key: WalletMarginSize(sizes["long"], sizes["short"]) for key, sizes in margin.items()},
             tuple(_venue_order(_mapping(order)) for order in orders),
+            unresolved,
         )
 
 
@@ -486,6 +567,8 @@ class WalletReservation:
         earliest = self.terminal.received_at + delay
         account = self.send.account_id
         if current.account_id != account or current.requested_at < earliest:
+            return None
+        if not current.evidence.agrees(current.evidence, self.terms):
             return None
         if self.terminal.filled and not self.settled:
             return "settled"

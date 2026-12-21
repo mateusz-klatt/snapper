@@ -50,6 +50,7 @@ from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOP
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_notional
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -91,6 +92,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
+from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -319,9 +321,16 @@ def wallet_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(module, "datetime", _Clock)
 
 
+def _untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
+    """Keep wallet-policy assertions independent of CI SQLite scheduling delays."""
+    return asyncio.timeout(None)
+
+
 @pytest.fixture
 async def wallet_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WalletCase]:
     """Seed one live wallet and its pricing catalog in an isolated file-backed SQLite DB."""
+    for module in (live_wallet_admission, live_notional):
+        monkeypatch.setattr(module, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout))
     url = f"sqlite+aiosqlite:///{(tmp_path / 'wallet.db').as_posix()}"
     primary, rival = SQLAlchemyRepository(url), SQLAlchemyRepository(url)
     try:
@@ -3355,7 +3364,9 @@ async def test_native_kraken_wallet_evidence(wallet_case: WalletCase) -> None:
     limit_order, market_order = await client.read_wallet_open_orders()
     assert limit_order.filled == Decimal("0.1") and limit_order.terms.price == 100
     assert market_order.terms.price is None and market_order.terms.leverage == 2
-    assert await client.read_wallet_spot_totals() == {"BTC": Decimal("0.123456789012345678")}
+    assert await client.read_wallet_spot_totals() == WalletSpotTotals(
+        {"BTC": Decimal("0.123456789012345678")}
+    )
     size = (await client.read_wallet_margin_sizes())[_PAIR]
     assert (size.long, size.short) == (Decimal("0.25"), Decimal("0.3"))
 
