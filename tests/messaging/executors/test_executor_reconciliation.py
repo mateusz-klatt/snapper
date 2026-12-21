@@ -1,6 +1,7 @@
 """Tests for venue reconciliation in executor."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -21,6 +22,7 @@ from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.contracts import AccountBalance
@@ -1060,7 +1062,7 @@ def _make_sweep_executor() -> Any:
     ex.repository = MagicMock(spec=SQLAlchemyRepository)
     ex.repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
     ex.repository.get_unresolved_dispatched_commands = AsyncMock(return_value=[])
-    ex.repository.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     ex.repository.get_executions_for_order = AsyncMock(return_value=[])
     ex.repository.get_order_identity_for_client_order_id = AsyncMock(return_value=None)
     ex.repository.advance_trade_command_lifecycle = AsyncMock(return_value=True)
@@ -1603,7 +1605,7 @@ class TestGhostAdoptionHardening:
         ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
             return_value=_make_cmd_row()
         )
-        ex.repository.get_fill_venue_events_for_order = AsyncMock(
+        ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
             return_value=[
                 {
                     "cum_fill_size": 0.4,
@@ -1648,7 +1650,7 @@ class TestGhostAdoptionHardening:
         ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
             return_value=_make_cmd_row()
         )
-        ex.repository.get_fill_venue_events_for_order = AsyncMock(
+        ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
             side_effect=RuntimeError("db down")
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())
@@ -1665,7 +1667,7 @@ class TestGhostAdoptionHardening:
         """
         ex = _make_sweep_executor()
         ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=_make_order_snapshot())
-        ex.repository.get_fill_venue_events_for_order = AsyncMock(
+        ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
             side_effect=RuntimeError("db down")
         )
         ex._dispatched_absence_counts["cid-1"] = 1
@@ -1689,7 +1691,7 @@ class TestGhostAdoptionHardening:
         cmd = _submit_command()
         _given_command_material(ex.repository, cmd)
         ex._dispatched_absence_counts["cid-1"] = 1
-        ex.repository.get_fill_venue_events_for_order = AsyncMock(
+        ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
             side_effect=RuntimeError("db down")
         )
         ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=_make_order_snapshot())
@@ -1786,6 +1788,74 @@ class TestGhostAdoptionHardening:
         assert len(ex._ghost_foreign_warned) == 512
         assert "cid-0" not in ex._ghost_foreign_warned
         assert "cid-599" in ex._ghost_foreign_warned
+
+
+class TestUnaddressableSnapshotRefusal:
+    """#103: the recon adoption paths refuse an id that cannot address the order.
+
+    Both sweeps mint acceptance from a venue snapshot, so both are
+    doors the submit gate alone would have left open — and the
+    dispatched sweep is the worst of them, because adopting a blank id
+    there silences the very backstop that found the order. A venue
+    whose serializer loses the id in one answer loses it in the next:
+    the answers are correlated, not independent.
+
+    The gate runs BEFORE ``_repair_adopted_order_row`` on purpose. That
+    repair writes the venue id into a durable ``orders`` row, so a late
+    gate would still have let an unaddressable identifier reach the
+    database. ``_log_order_to_db`` is asserted un-awaited here to pin
+    that ordering, not merely the refusal.
+    """
+
+    @pytest.mark.asyncio
+    async def test_ghost_sweep_refuses_blank_snapshot_id(self) -> None:
+        """A ghost order with a blank venue id is left for the operator.
+
+        Given: an open venue order whose own-wallet command row is
+            adoptable, but whose venue id is whitespace only,
+        When: the ghost sweep runs,
+        Then: nothing adopts, no pending entry appears, the cid is not
+            counted as adopted this cycle, and no durable orders row is
+            written with the unusable id.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        adopted: set[str] = set()
+        await ex._adopt_ghost_orders([_make_order_snapshot(order_id="   ")], adopted, set())
+        ex._adopt_found_order.assert_not_awaited()
+        assert adopted == set()
+        assert "cid-1" not in ex.pending_orders
+        ex.exchange_client._log_order_to_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatched_sweep_refuses_blank_snapshot_id(self) -> None:
+        """A dispatched command found under a blank id stays unresolved.
+
+        Given: an unresolved dispatched command with one absence
+            already counted, whose venue lookup answers with an OPEN
+            order carrying a whitespace-only id,
+        When: the per-command verification runs,
+        Then: nothing adopts and no durable orders row is written, but
+            the absence counter still CLEARS — the venue answered, so
+            the command is not absent — and nothing publishes, because
+            an unreadable answer is not grounds to reject a live order.
+            The command keeps no resolving venue event, so the next
+            sweep asks again.
+        """
+        ex = _make_sweep_executor()
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            return_value=_make_order_snapshot(order_id=" \t ")
+        )
+        ex._dispatched_absence_counts["cid-1"] = 1
+        await ex._verify_one_dispatched_command(_make_cmd_row())
+        ex._adopt_found_order.assert_not_awaited()
+        assert "cid-1" not in ex.pending_orders
+        assert "cid-1" not in ex._dispatched_absence_counts
+        ex.exchange_client._log_order_to_db.assert_not_awaited()
+        ex._publish_order_status.assert_not_awaited()
+        ex._record_venue_event.assert_not_awaited()
 
 
 class TestSweepTtlGating:
@@ -1918,7 +1988,7 @@ class TestAdoptedOrderRowRepair:
             return_value=_make_cmd_row()
         )
         ex.repository.get_order_identity_for_client_order_id = AsyncMock(
-            return_value=(5, "ord-pub-9", "ex-1", 0.0)
+            return_value=(5, "ord-pub-9", "ex-1", 0.0, "open", None)
         )
         await ex._adopt_ghost_orders([_make_order_snapshot()], set(), set())
         ex.exchange_client._log_order_to_db.assert_not_awaited()
@@ -1926,6 +1996,220 @@ class TestAdoptedOrderRowRepair:
         assert pending.db_order_id == 5
         assert pending.order_public_id == "ord-pub-9"
         ex._adopt_found_order.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_existing_row_with_blank_venue_id_is_repaired_on_adoption(self) -> None:
+        """Adoption repairs an existing active row carrying an unusable venue id.
+
+        Given: an existing active orders row whose exchange_order_id is whitespace,
+            with open status on ghost adoption and terminal statuses on terminal
+            dispatched-snapshot adoption carrying an existing error message,
+        When: adoption repairs the row against a matching venue snapshot,
+        Then: scoped lookup is used, status and error metadata are preserved,
+            and a failed repair defers adoption.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-9", "   ", 0.25, "open", "transient note")
+        )
+        ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=12)
+        await ex._adopt_ghost_orders([_make_order_snapshot(order_id="OREAL-1")], set(), set())
+        call_kwargs = ex.repository.get_order_identity_for_client_order_id.await_args.kwargs
+        assert call_kwargs["scope"] == OrderIdentityScope(
+            exchange="kraken",
+            instrument="BTC-USD",
+            mode="live",
+            wallet_public_id=ex.wallet_public_id,
+        )
+        ex.exchange_client._log_order_update_to_db.assert_awaited_once_with(
+            db_order_id=5,
+            status=ExchangeOrderStatusEnum.OPEN,
+            exchange_order_id="OREAL-1",
+            error="transient note",
+        )
+        ex.exchange_client._log_order_to_db.assert_not_awaited()
+        pending = ex.pending_orders["cid-1"]
+        assert pending.db_order_id == 12
+        assert pending.order_public_id == "ord-pub-9"
+        assert pending.published_total_record == 0.25
+
+        ex_cancelled = _make_sweep_executor()
+        cmd_term = _make_cmd_row()
+        order_term = order_request_from_command(cmd_term)
+        term_snap = _make_order_snapshot(
+            order_id="OREAL-CAN", status=ExchangeOrderStatusEnum.CANCELED
+        )
+        ex_cancelled.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(6, "ord-pub-can", "   ", 0.25, "cancelled", "user canceled")
+        )
+        ex_cancelled.exchange_client._log_order_update_to_db = AsyncMock(return_value=16)
+        await ex_cancelled._adopt_dispatched_snapshot(
+            cmd_term, order_term, term_snap, "cid-1", "kraken"
+        )
+        ex_cancelled.exchange_client._log_order_update_to_db.assert_awaited_once_with(
+            db_order_id=6,
+            status=ExchangeOrderStatusEnum.CANCELED,
+            exchange_order_id="OREAL-CAN",
+            error="user canceled",
+        )
+        assert ex_cancelled.pending_orders["cid-1"].db_order_id == 16
+
+        ex_rejected = _make_sweep_executor()
+        ex_rejected.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(8, "ord-pub-rej", "   ", 0.0, "rejected", "insufficient funds")
+        )
+        ex_rejected.repository.update_order = AsyncMock(return_value=19)
+        rej_snap = _make_order_snapshot(
+            order_id="OREAL-REJ", status=ExchangeOrderStatusEnum.CANCELED
+        )
+        await ex_rejected._adopt_dispatched_snapshot(
+            cmd_term, order_term, rej_snap, "cid-1", "kraken"
+        )
+        ex_rejected.exchange_client._log_order_update_to_db.assert_not_awaited()
+        ex_rejected.repository.update_order.assert_awaited_once()
+        assert ex_rejected.repository.update_order.await_args.kwargs["status"] == "rejected"
+        assert (
+            ex_rejected.repository.update_order.await_args.kwargs["error"] == "insufficient funds"
+        )
+        assert (
+            ex_rejected.repository.update_order.await_args.kwargs["exchange_order_id"]
+            == "OREAL-REJ"
+        )
+        assert ex_rejected.pending_orders["cid-1"].db_order_id == 19
+
+    @pytest.mark.asyncio
+    async def test_adoption_refuses_scope_mismatch_conflicting_id_and_terminal_open_disagreement(
+        self,
+    ) -> None:
+        """Fail closed when venue snapshot conflicts with order scope, id, or terminal row.
+
+        Given: a cross-symbol snapshot, a mismatched echoed client_order_id, an
+            existing row with a conflicting usable venue ID, an existing terminal
+            row contradicting an open snapshot, and repair failure paths,
+        When: ghost adoption and _repair_order_row_venue_id run,
+        Then: none of the conflicting snapshots repair rows or arm pending_orders.
+        """
+        ex_sym = _make_sweep_executor()
+        ex_sym.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        await ex_sym._adopt_ghost_orders(
+            [replace(_make_order_snapshot(order_id="OREAL-ETH"), symbol="ETH-USD")], set(), set()
+        )
+        assert "cid-1" not in ex_sym.pending_orders
+        ex_sym.repository.get_order_identity_for_client_order_id.assert_not_awaited()
+
+        ex_cid = _make_sweep_executor()
+        assert (
+            ex_cid._can_address_snapshot(
+                replace(_make_order_snapshot(order_id="OREAL-CID"), client_order_id="other-cid"),
+                "cid-1",
+                instrument="BTC-USD",
+            )
+            is False
+        )
+
+        ex_conflict = _make_sweep_executor()
+        ex_conflict.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex_conflict.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-9", "OID-EXISTING", 0.0, "open", None)
+        )
+        await ex_conflict._adopt_ghost_orders(
+            [_make_order_snapshot(order_id="OID-OTHER")], set(), set()
+        )
+        assert "cid-1" not in ex_conflict.pending_orders
+        ex_conflict._adopt_found_order.assert_not_awaited()
+
+        ex_term = _make_sweep_executor()
+        ex_term.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex_term.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-term", "   ", 0.5, "cancelled", "already canceled")
+        )
+        ex_term.exchange_client._log_order_update_to_db = AsyncMock(return_value=12)
+        await ex_term._adopt_ghost_orders(
+            [_make_order_snapshot(order_id="OREAL-OPEN")], set(), set()
+        )
+        assert "cid-1" not in ex_term.pending_orders
+        ex_term.exchange_client._log_order_update_to_db.assert_not_awaited()
+        ex_term._adopt_found_order.assert_not_awaited()
+
+        ex_rej_err = _make_sweep_executor()
+        ex_rej_err.repository.update_order = AsyncMock(side_effect=RuntimeError("db write failed"))
+        assert await ex_rej_err._repair_order_row_venue_id(8, "rejected", "OREAL-REJ") is None
+        ex_rej_err.repository = None
+        assert await ex_rej_err._repair_order_row_venue_id(8, "rejected", "OREAL-REJ") is None
+        ex_rej_err.exchange_client = None
+        assert await ex_rej_err._repair_order_row_venue_id(8, "pending", "OREAL-REJ") is None
+
+        ex_fail = _make_sweep_executor()
+        ex_fail.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex_fail.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-9", "   ", 0.0, "pending", None)
+        )
+        ex_fail.exchange_client._log_order_update_to_db = AsyncMock(return_value=None)
+        await ex_fail._adopt_ghost_orders([_make_order_snapshot(order_id="OREAL-1")], set(), set())
+        ex_fail._adopt_found_order.assert_not_awaited()
+        assert "cid-1" not in ex_fail.pending_orders
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_venue_id", ["OREAL-OPEN", "   "])
+    async def test_ghost_adoption_refuses_persisted_closed_row(self, stored_venue_id: str) -> None:
+        """Keep a persisted closed order disarmed when the venue reports it open.
+
+        Given: A scoped closed order with a matching or unusable venue id,
+        When: The ghost sweep sees an open snapshot for its client id,
+        Then: The stored row is neither repaired nor adopted into pending orders.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
+            return_value=_make_cmd_row()
+        )
+        ex.repository.get_order_identity_for_client_order_id = AsyncMock(
+            return_value=(5, "ord-pub-term", stored_venue_id, 0.5, "closed", None)
+        )
+        ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=12)
+
+        await ex._adopt_ghost_orders([_make_order_snapshot(order_id="OREAL-OPEN")], set(), set())
+
+        assert "cid-1" not in ex.pending_orders
+        ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+        ex._adopt_found_order.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("symbol", ["ETH-USD", "BTC-USD"])
+    async def test_ambiguous_adoption_requires_matching_instrument(self, symbol: str) -> None:
+        """Bind ambiguous-submit recovery to the order's instrument.
+
+        Given: An ambiguous BTC-USD request and a venue snapshot echoing its client id,
+        When: The executor sees the snapshot for a different or matching instrument,
+        Then: Only the matching snapshot resolves ambiguity and records acceptance.
+        """
+        ex = _make_executor()
+        ex._finalize_accepted_submit = AsyncMock()
+        order = order_request_from_command(_make_cmd_row())
+        pending = PendingOrderState(request=order)
+        pending.submit_ambiguous = True
+        snapshot = replace(_make_order_snapshot(), symbol=symbol)
+
+        matched = symbol == order.instrument
+        assert await ex._adopt_found_order(order, pending, snapshot) is matched
+        assert pending.submit_ambiguous is not matched
+        assert pending.exchange_order_id == (snapshot.id if matched else None)
+        if matched:
+            ex._finalize_accepted_submit.assert_awaited_once_with(
+                order, snapshot.id, flush_orphans=True, adopted=True
+            )
+        else:
+            ex._finalize_accepted_submit.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_repair_failure_defers_adoption(self) -> None:
@@ -1967,7 +2251,7 @@ class TestReconstructionFailureIsolation:
         ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
             return_value=_make_cmd_row(public_id="cmd-stop")
         )
-        ex.repository.get_fill_venue_events_for_order = AsyncMock(return_value=[])
+        ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
         bad = _make_cmd_row(public_id="cmd-stop")
         bad["order_type"] = "stop-loss"
         ex.repository.get_active_create_command_by_client_order_id = AsyncMock(return_value=bad)
@@ -2679,7 +2963,7 @@ class TestBreakerOpenEdges:
         ex.repository.get_active_create_command_by_client_order_id = AsyncMock(
             return_value=_make_cmd_row()
         )
-        ex.repository.get_fill_venue_events_for_order = AsyncMock(
+        ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
             return_value=[
                 {"cum_fill_size": 0.6, "fee": 0.02, "exec_id": "e-1", "fee_asset": "EUR"},
                 {"cum_fill_size": None, "fee": None, "exec_id": None, "fee_asset": None},

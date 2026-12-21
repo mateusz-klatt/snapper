@@ -30,7 +30,7 @@ sqlalchemy = {extras = ["asyncio"], version = "^2.1.10"}
 aiosqlite = "^0.22.1"
 pandas = "^3.1.2"
 numpy = "^2.5.5"
-typer = {extras = ["all"], version = "^0.29.4"}
+typer = {extras = ["all"], version = "^0.29.5"}
 python-dotenv = "^1.2.4"
 loguru = "^0.8.0"
 alembic = "^1.20.1"
@@ -93,7 +93,7 @@ scikit-learn = "^1.10.0"
 tqdm = "^4.70.2"
 types-markdown = "^3.11.4.20261217"
 httpx2 = "^2.18.1"
-playwright = "~1.66.0"
+playwright = "~1.66.1"
 
 [tool.poetry.scripts]
 snapper = "snapper.__main__:main"
@@ -214,7 +214,6 @@ max-statements = 50
 "src/snapper/application/engine/service.py" = ["PLR0913"]
 "src/snapper/application/engine/trader.py" = ["PLR0913"]
 "src/snapper/application/market_data_watchdog/watchdog.py" = ["PLR0913"]
-"src/snapper/application/notify/apns_client.py" = ["PLR0913"]
 "src/snapper/application/notify/portfolio_drift_paging.py" = ["PLR0913"]
 "src/snapper/application/notify/rules/critical_system_error.py" = ["C901"]
 "src/snapper/application/notify/sidecar.py" = ["PLR0913"]

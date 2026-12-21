@@ -50,6 +50,7 @@ from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOP
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_notional
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -328,9 +329,8 @@ def _untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
 @pytest.fixture
 async def wallet_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WalletCase]:
     """Seed one live wallet and its pricing catalog in an isolated file-backed SQLite DB."""
-    monkeypatch.setattr(
-        live_wallet_admission, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout)
-    )
+    for module in (live_wallet_admission, live_notional):
+        monkeypatch.setattr(module, "asyncio", SimpleNamespace(timeout=_untimed_admission_timeout))
     url = f"sqlite+aiosqlite:///{(tmp_path / 'wallet.db').as_posix()}"
     primary, rival = SQLAlchemyRepository(url), SQLAlchemyRepository(url)
     try:
@@ -3692,7 +3692,7 @@ async def _buy_exemptions(case: WalletCase) -> list[str]:
 
 @pytest.mark.parametrize("at_claim", [False, True], ids=["insert", "claim"])
 async def test_booked_short_cover_exceeds_order_cap(
-    wallet_case: WalletCase, at_claim: bool
+    wallet_case: WalletCase, at_claim: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Use the booked short for the whole order at each wallet fence.
 
@@ -3700,6 +3700,14 @@ async def test_booked_short_cover_exceeds_order_cap(
     When: The EUR 25 cap applies from insertion or first applies at the send claim.
     Then: The entire EUR 120 cover is sent once and each applicable gate audits the proof.
     """
+
+    def untimed_admission_timeout(_seconds: float) -> asyncio.Timeout:
+        """Keep the booked-short policy assertions independent of SQLite scheduling delays."""
+        return asyncio.timeout(None)
+
+    monkeypatch.setattr(
+        live_wallet_admission, "asyncio", SimpleNamespace(timeout=untimed_admission_timeout)
+    )
     await wallet_case.observation("0", short="1.2")
     await _store_booked_short(wallet_case)
     await seed_cap_reduction_exemption(wallet_case.primary, "true")
