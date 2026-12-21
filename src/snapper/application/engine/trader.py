@@ -2401,7 +2401,7 @@ class TraderCoordinator(RegisterableProcess):
             projection, rollovers = await self._checkpoint_fill_projection(
                 shard_key, wallet_public_id, checkpoint, events
             )
-        except AmbiguousSpotFinancingError:
+        except AmbiguousSpotFinancingError, UnusableFillAmountError:
             await self._record_checkpoint_failure(
                 shard_key, wallet_public_id, checkpoint, now=now, events=events
             )

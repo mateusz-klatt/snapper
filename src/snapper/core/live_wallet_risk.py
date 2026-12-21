@@ -37,6 +37,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import on_step
 from snapper.core.live_halt_risk import remaining_claim
+from snapper.core.strategy_order_cap import CloseInventoryOwner
 
 LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
 LIVE_WALLET_SETTLEMENT_DELAY_SECONDS = "live_wallet_settlement_delay_seconds"
@@ -516,8 +517,8 @@ class WalletReservation:
     """Whether Kraken ever named this order, so its absence proves nothing."""
     unusable_report_at: datetime | None = None
     """When Kraken first reported a finished order without a usable executed quantity."""
-    close_inventory_name: str | None = None
-    """Verified signal owner whose inventory must cover the reserved sale at dispatch."""
+    close_inventory_owner: CloseInventoryOwner | None = None
+    """Verified inventory owner whose inventory must cover the reserved sale at dispatch."""
 
     @property
     def counted(self) -> Decimal:

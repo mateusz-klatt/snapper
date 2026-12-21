@@ -25,6 +25,7 @@ from snapper.application.process_manager.strategy_scope import (
 )
 from snapper.application.process_manager.strategy_scope import strategy_registry_name
 from snapper.core.json_types import JsonObject
+from snapper.core.strategy_order_cap import CloseInventoryOwner
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.strategy_order_cap import resolve_configured_order_base_qty
 from snapper.core.strategy_order_cap import validate_strategy_order_cap
@@ -390,9 +391,12 @@ async def resolve_live_signal_policy(
         raise StrategyScopeError("max_order_base_qty must be configured for a live strategy")
     await _require_stored_live_opening_signal(repository, signal, parameters, registry_name)
     order_qty = resolve_configured_order_base_qty(parameters.order_base_qty, parameters.params, cap)
-    close_inventory_name = None
-    if signal.max_close_base_qty is not None:
-        _, close_inventory_name = _strategy_inventory_identity(parameters.model_dump())
+    close_inventory_owner = None
+    if signal.max_close_base_qty is not None and signal.exchange == ExchangeEnum.KRAKEN:
+        strategy_id, signal_owner = _strategy_inventory_identity(parameters.model_dump())
+        if strategy_id is None and "ai_review_strategy_public_id" in (parameters.params or {}):
+            raise StrategyScopeError("Missing reviewed inventory owner")
+        close_inventory_owner = CloseInventoryOwner(strategy_id, signal_owner)
     return LiveStrategyOrderPolicy(
         parameters.name,
         parameters.wallet_public_id,
@@ -400,5 +404,5 @@ async def resolve_live_signal_policy(
         Decimal(str(cap)),
         registry_name,
         order_qty,
-        close_inventory_name=close_inventory_name,
+        close_inventory_owner=close_inventory_owner,
     )

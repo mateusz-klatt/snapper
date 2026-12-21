@@ -4830,3 +4830,46 @@ async def test_rejected_gap_fold_keeps_hold_on_recorded_owner(
     assert shard not in coord._trusted_recovery_shards
     assert not coord._recovery_certification_failed
     assert coord._failed_recovery_identities == {(ETH if retired else BTC, "live", WALLET)}
+
+
+async def test_checkpoint_digest_holds_owner_on_aggregate_overflow(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository
+) -> None:
+    """Keep the live shard closed when only the combined position overflows.
+
+    Given: Two distinct finite fills are already covered by the checkpoint watermark.
+    When: Replaying them to verify the checkpoint overflows the position.
+    Then: The affected wallet cannot trade or checkpoint the unverified projection.
+    """
+    await _seed_reassigned_spot_symbol(repository)
+    shard = f"kraken.BTC-USD.live.w{WALLET[-12:]}"
+    for sequence in (1, 2):
+        await _record_recovery_fill(
+            repository,
+            shard,
+            {
+                "client_order_id": f"cid-{sequence}",
+                "exec_id": f"E{sequence}",
+                "sequence_id": sequence,
+                "fill_size": 1e308,
+                "cum_fill_size": 1e308,
+                "fill_price": 0.1,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "venue_timestamp": NOW,
+            },
+        )
+    events = await repository.get_venue_events_after(shard, 0)
+    assert len(events) == 2
+    cp = checkpoint_row()
+    cp["shard_key"] = shard
+    cp["last_venue_event_id"] = events[-1]["id"]
+    cp["projection_calc_version"] = trader_module.PROJECTION_CALC_VERSION
+    await repository.upsert_checkpoint(cp)
+    monkeypatch.setattr(repository, "shard_has_fill_gap", AsyncMock(return_value=False))
+    coord = _restart_coordinator(monkeypatch, repository)
+    assert await coord._recover_from_checkpoints(NOW + timedelta(hours=2))
+    assert shard not in coord._trusted_recovery_shards
+    assert coord._refuse_failed_recovery_shard(shard)
+    assert coord._failed_recovery_identities == {(BTC, "live", WALLET)}
+    assert not coord._recovery_certification_failed

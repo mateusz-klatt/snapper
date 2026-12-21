@@ -77,6 +77,7 @@ from snapper.core.numeric import is_positive_finite
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
+from snapper.core.strategy_order_cap import CloseInventoryOwner
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
@@ -1031,7 +1032,7 @@ class TradingEngineService:
         *,
         ai_review_public_id: str | None,
         ai_review_dispatch_version: int | None,
-        close_inventory_name: str | None = None,
+        close_inventory_owner: CloseInventoryOwner | None = None,
     ) -> str:
         """Route the strategy emit through the appropriate caps gate.
 
@@ -1064,7 +1065,7 @@ class TradingEngineService:
                 :meth:`execute_desired_units` → :meth:`_send_order`.
             ai_review_dispatch_version: Companion to the citation
                 (transport-only).
-            close_inventory_name: Signal owner resolved for a capped strategy close.
+            close_inventory_owner: Inventory owner resolved for a capped strategy close.
         """
         repository = self._repository
         if repository is None:
@@ -1078,14 +1079,14 @@ class TradingEngineService:
                 insert_row["user_public_id"] = guard.submission.user_public_id
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
                 command_public_id = await self._insert_owned_wallet_command(
-                    repository, insert_row, close_inventory_name
+                    repository, insert_row, close_inventory_owner
                 )
             return command_public_id
         if self._caps_enforcer is not None:
             async with self._caps_enforcer.guard_service_principal(submission) as guard:
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
                 command_public_id = await self._insert_owned_wallet_command(
-                    repository, insert_row, close_inventory_name
+                    repository, insert_row, close_inventory_owner
                 )
             return command_public_id
         if self.exchange != ExchangeEnum.PAPER:
@@ -1101,7 +1102,7 @@ class TradingEngineService:
         self,
         repository: SQLAlchemyRepository,
         row: TradeCommandInsertRow,
-        close_inventory_name: str | None = None,
+        close_inventory_owner: CloseInventoryOwner | None = None,
     ) -> str:
         """Insert a strategy command with its ownership and wallet admission.
 
@@ -1110,7 +1111,7 @@ class TradingEngineService:
         once the insert returns, so no live command exists unguarded.
         """
         admission = wallet_command_admission(
-            repository, row, close_inventory_name=close_inventory_name
+            repository, row, close_inventory_owner=close_inventory_owner
         )
         try:
             _, public_id = await repository.insert_trade_command(
@@ -1758,7 +1759,7 @@ class TradingEngineService:
             self._build_strategy_insert_row(intent, identity),
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
-            close_inventory_name=policy.close_inventory_name if policy else None,
+            close_inventory_owner=policy.close_inventory_owner if policy else None,
         )
 
     async def _publish_paper_order(

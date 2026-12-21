@@ -51,6 +51,7 @@ from snapper.core.live_wallet_risk import pending_quantities
 from snapper.core.live_wallet_risk import spot_valuation_asset
 from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_exposure_eur
+from snapper.core.strategy_order_cap import CloseInventoryOwner
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeSideEnum
@@ -156,14 +157,17 @@ async def insert_wallet_admitted_command(
 
 
 def wallet_command_admission(
-    repository: Repository, row: TradeCommandInsertRow, *, close_inventory_name: str | None = None
+    repository: Repository,
+    row: TradeCommandInsertRow,
+    *,
+    close_inventory_owner: CloseInventoryOwner | None = None,
 ) -> Callable[[AsyncSession], Awaitable[None]] | None:
     """Create the reservation write for a live Kraken command's own transaction.
 
     Args:
         repository: Current settings, instrument catalog and market evidence.
         row: Executable command that will commit in the same transaction.
-        close_inventory_name: Verified signal owner for a capped strategy sale.
+        close_inventory_owner: Verified inventory owner for a capped strategy sale.
 
     Returns:
         A staged admission write for Kraken submits, otherwise None.
@@ -180,7 +184,7 @@ def wallet_command_admission(
                 snapshot = await store.fresh_snapshot()
                 request = WalletSendRequest(row["client_order_id"], terms)
                 await reserve_wallet_order(
-                    repository, store, request, snapshot, close_inventory_name
+                    repository, store, request, snapshot, close_inventory_owner
                 )
         except LiveSubmitRefusalError:
             raise
@@ -194,22 +198,23 @@ def wallet_command_admission(
 async def _require_owned_close(
     store: LiveWalletStore,
     terms: WalletOrderTerms,
-    strategy_name: str,
+    owner: CloseInventoryOwner,
     claims: list[WalletOrderTerms],
 ) -> None:
     """Check a capped cash sale against unclaimed ownership at reservation and send.
 
     Outflows and pending exits can consume the strategy's lot while the wallet
     still covers the sale. Apply the same asset claims to its booked share.
-    Only the entries need stored signal evidence, so the closing signal can
-    still be in transit to its writer.
+    Ownership follows the entry reviews or stored entry signals. A rule-based
+    close needs neither a new review nor an already persisted exit signal.
     """
     scope = StrategyInventoryScope(
-        strategy_public_id=None,
+        strategy_public_id=owner.strategy_public_id,
         wallet_public_id=store.wallet_id,
         exchange=ExchangeEnum.KRAKEN,
         instrument=terms.instrument,
-        strategy_name=strategy_name,
+        strategy_name=owner.strategy_name,
+        require_reviewed_entry=owner.strategy_public_id is not None,
     )
     owned = await load_open_owned_quantity(store.session, scope, datetime.now(UTC))
     if uncovered_quantity(WalletEvidence({terms.asset: owned}, {}), terms, claims):
@@ -221,7 +226,7 @@ async def reserve_wallet_order(
     store: LiveWalletStore,
     request: WalletSendRequest,
     snapshot: WalletSnapshot,
-    close_inventory_name: str | None = None,
+    close_inventory_owner: CloseInventoryOwner | None = None,
 ) -> None:
     """Check and reserve an order without leaving the caller's wallet transaction.
 
@@ -241,7 +246,7 @@ async def reserve_wallet_order(
         store: Fenced wallet transaction.
         request: Client order ID and exact material to reserve.
         snapshot: Account quantities to check against, with their account.
-        close_inventory_name: Signal owner resolved from the enabled strategy policy.
+        close_inventory_owner: Inventory owner resolved from the enabled strategy policy.
     """
     reservations = await store.reservations()
     client_id, terms = request.client_id, request.terms
@@ -261,13 +266,16 @@ async def reserve_wallet_order(
     ):
         _require_covered_exit(terms, evidence, claims, latched=True, contested_only=True)
     if (
-        close_inventory_name is not None
+        close_inventory_owner is not None
         and terms.side == TradeSideEnum.SELL
         and terms.leverage is None
         and terms.reduces is not None
     ):
-        await _require_owned_close(store, terms, close_inventory_name, claims.exits(evidence))
-        intent["close_inventory_name"] = close_inventory_name
+        await _require_owned_close(store, terms, close_inventory_owner, claims.exits(evidence))
+        if close_inventory_owner.strategy_public_id is not None:
+            intent["close_inventory_strategy_public_id"] = close_inventory_owner.strategy_public_id
+        else:
+            intent["close_inventory_name"] = close_inventory_owner.strategy_name
     upper_eur = await _require_exposure(repository, store, request, evidence, claims)
     store.session.add(
         LiveWalletReservation(
@@ -327,9 +335,9 @@ async def claim_wallet_send(
         store, halt_order, snapshot, terms, claims
     )
     _require_covered_exit(terms, snapshot.evidence, claims, latched=stopped)
-    if reservation.close_inventory_name is not None:
+    if reservation.close_inventory_owner is not None:
         await _require_owned_close(
-            store, terms, reservation.close_inventory_name, claims.exits(snapshot.evidence)
+            store, terms, reservation.close_inventory_owner, claims.exits(snapshot.evidence)
         )
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
     key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)

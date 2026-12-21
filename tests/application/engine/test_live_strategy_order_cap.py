@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import UUID
 from uuid import uuid4
+from uuid import uuid7
 
 import pytest
 from loguru import logger
@@ -62,6 +63,7 @@ from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import AiReview
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
@@ -1096,9 +1098,12 @@ async def test_capped_exit_rechecks_ownership_after_sizing(
         assert await session.scalar(select(func.count()).select_from(LiveWalletReservation)) == 0
 
 
-async def _two_owner_close(config: _Config) -> TraderCoordinator:
+async def _two_owner_close(config: _Config, *, reviewed_id: str | None = None) -> TraderCoordinator:
     """Route a capped strategy sale from a wallet shared by two equal owners."""
-    await _create(config, "process_btc", enabled=True)
+    params = _params()
+    if reviewed_id is not None:
+        params["params"] = {"ai_review_strategy_public_id": reviewed_id}
+    await _create(config, "process_btc", enabled=True, parameters=params)
     await _seed_owned_fill(config.repo)
     await _seed_owned_fill(config.repo, strategy_name="other", scope_sequence=2)
     trader = _trader(config)
@@ -1164,8 +1169,9 @@ async def test_capped_exit_deducts_competing_claims_before_reserving(
 @pytest.mark.parametrize(
     "event", ["sold", "reserved", "open", "spend", "unrelated", "partial", "none"]
 )
+@pytest.mark.parametrize("reviewed", [False, True])
 async def test_capped_exit_rechecks_the_reserved_owner_at_send(
-    live_db: _Config, event: str
+    live_db: _Config, event: str, reviewed: bool
 ) -> None:
     """Keep the original owner's ceiling across the reservation and send transactions.
 
@@ -1173,12 +1179,22 @@ async def test_capped_exit_rechecks_the_reserved_owner_at_send(
     When: The executor sees a later fill, a competing claim or unchanged inventory.
     Then: Only wire quantities still covered by unclaimed strategy inventory can start.
     """
-    trader = await _two_owner_close(live_db)
+    strategy_id = str(uuid7()) if reviewed else None
+    trader = await _two_owner_close(live_db, reviewed_id=strategy_id)
+    if strategy_id is not None:
+        await _review_entry(live_db.repo, strategy_id, "approved")
     lot = Decimal(str(_QUANTITY))
     await _observe_competing_exit(live_db.repo, "none")
     await trader._route_signal(_signal(strength=0, max_close_base_qty=lot))
     async with live_db.repo.session() as session:
-        client_id = (await session.scalars(select(LiveWalletReservation.client_id))).one()
+        row = (await session.scalars(select(LiveWalletReservation))).one()
+        client_id = row.client_id
+        if reviewed:
+            assert row.intent["close_inventory_strategy_public_id"] == strategy_id
+            assert "close_inventory_name" not in row.intent
+        else:
+            assert row.intent["close_inventory_name"] == "process_btc"
+            assert "close_inventory_strategy_public_id" not in row.intent
     await _observe_competing_exit(live_db.repo, event)
     quantity = lot / 2 if event == "partial" else lot
     request = WalletSendRequest(
@@ -1198,9 +1214,85 @@ async def test_capped_exit_rechecks_the_reserved_owner_at_send(
         assert await LiveWalletStore(session, _WALLET).has_send_claim(client_id) is covered
 
 
-@pytest.mark.parametrize("owner", [None, " ", 7])
+async def _review_entry(repo: SQLAlchemyRepository, strategy_id: str, scenario: str) -> None:
+    """Link the first entry to a durable review without giving its exit a citation."""
+    now = datetime.now(UTC)
+    async with repo.session() as session:
+        command = (
+            await session.scalars(
+                select(TradeCommand).where(TradeCommand.client_order_id == "cid-1")
+            )
+        ).one()
+        review_id = str(uuid7())
+        command.ai_review_public_id = review_id
+        if scenario == "manual":
+            command.source_surface = "rest"
+        if scenario == "missing_signal":
+            command.signal_public_id = None
+        session.add(
+            AiReview(
+                public_id=review_id,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                user_public_id=str(uuid7()),
+                operator_public_id=_OPERATOR,
+                wallet_public_id=_WALLET,
+                instrument_public_id=_INSTRUMENT_ID,
+                strategy_public_id=str(uuid7()) if scenario == "other" else strategy_id,
+                selected_delegate_public_id=str(uuid7()),
+                responding_delegate_public_id=str(uuid7()),
+                resolution_mode="pick_one_primary",
+                status="resolved_rejected" if scenario == "rejected" else "resolved_approved",
+                signal_envelope={},
+                signal_snapshot_hash="a" * 64,
+                instrument_metadata={},
+                deadline=now + timedelta(minutes=2),
+                fanout_after=now + timedelta(minutes=1),
+                decision="reject" if scenario == "rejected" else "approve",
+                dispatch_version=1,
+                created_at=now,
+                updated_at=now,
+                resolved_at=now,
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize("scenario", ["other", "manual", "missing_signal", "rejected", "reserved"])
+async def test_reviewed_close_requires_unclaimed_approved_entry(
+    live_db: _Config, scenario: str
+) -> None:
+    """Reject alternate proofs for a configured reviewed owner.
+
+    Given: A stored entry signal matches the strategy name and the wallet holds two lots.
+    When: The review belongs elsewhere, is rejected, is cited manually or the lot is claimed.
+    Then: The capped close acquires no reservation or command.
+    """
+    strategy_id = str(uuid7())
+    trader = await _two_owner_close(live_db, reviewed_id=strategy_id)
+    await _review_entry(live_db.repo, strategy_id, scenario)
+    await _observe_competing_exit(live_db.repo, "open" if scenario == "reserved" else "none")
+    with pytest.raises(CapsViolationError) as refusal:
+        await trader._route_signal(_signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY))))
+    assert refusal.value.cap_type == LIVE_WALLET_EXIT_NOT_COVERED
+    async with live_db.repo.session() as session:
+        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 2
+        assert await session.scalar(select(func.count()).select_from(LiveWalletReservation)) == 0
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        {"close_inventory_name": None},
+        {"close_inventory_name": " "},
+        {"close_inventory_name": 7},
+        {"close_inventory_strategy_public_id": None},
+        {"close_inventory_strategy_public_id": "bad-id"},
+        {"close_inventory_name": "process_btc", "close_inventory_strategy_public_id": str(uuid7())},
+    ],
+)
 async def test_malformed_reserved_owner_cannot_drop_the_sale_ceiling(
-    live_db: _Config, owner: str | int | None
+    live_db: _Config, owner: JsonObject
 ) -> None:
     """Keep corrupted ownership evidence from turning into an ordinary wallet sale.
 
@@ -1215,7 +1307,7 @@ async def test_malformed_reserved_owner_cannot_drop_the_sale_ceiling(
             LiveWalletReservation(
                 wallet_id=_WALLET,
                 client_id="corrupt",
-                intent=terms.document() | {"close_inventory_name": owner},
+                intent=terms.document() | owner,
                 upper_eur="1",
             )
         )
@@ -1224,19 +1316,38 @@ async def test_malformed_reserved_owner_cannot_drop_the_sale_ceiling(
             await store.reservations()
 
 
+@pytest.mark.parametrize("invalid", [" ", "bad-id", None])
+async def test_capped_close_cannot_fall_back_to_name_for_invalid_review_identity(
+    live_db: _Config, invalid: str | None
+) -> None:
+    """Reject invalid configured review identities before a reservation is made.
+
+    Given: The strategy declares a review identity that cannot identify a review.
+    When: A capped flat signal resolves its policy.
+    Then: The stored signal name cannot stand in for the missing review identity.
+    """
+    params = _params()
+    params["params"] = {"ai_review_strategy_public_id": invalid}
+    await _create(live_db, "process_btc", enabled=True, parameters=params)
+    with pytest.raises(ValueError, match="inventory owner"):
+        await resolve_live_signal_policy(
+            live_db.repo, _signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY)))
+        )
+
+
 @pytest.mark.parametrize("basis", ["uncapped", "reviewed", "signal"])
-async def test_only_signal_owned_closes_depend_on_the_signal_inventory(
+async def test_only_capped_closes_depend_on_the_configured_inventory(
     live_db: _Config, monkeypatch: pytest.MonkeyPatch, basis: str
 ) -> None:
     """Keep exits independent of unrelated attribution requirements.
 
-    Given: The signal inventory read fails and the flat signal has no stored row.
+    Given: The inventory read fails and the flat signal has no stored row.
     When: A live strategy reduces a long position.
-    Then: Only a capped exit backed by stored entry signals needs that read.
+    Then: Both kinds of capped exit refuse and an uncapped exit still proceeds.
     """
     params = _params()
     if basis == "reviewed":
-        params["params"] = {"ai_review_strategy_public_id": str(uuid4())}
+        params["params"] = {"ai_review_strategy_public_id": str(uuid7())}
     await _create(live_db, "process_btc", enabled=True, parameters=params)
     trader = _trader(live_db)
     engine = await trader._create_engine_for_recovery(
@@ -1253,7 +1364,7 @@ async def test_only_signal_owned_closes_depend_on_the_signal_inventory(
         "snapper.application.trade.live_wallet_admission.load_open_owned_quantity", inventory
     )
 
-    if basis == "signal":
+    if basis != "uncapped":
         with pytest.raises(CapsViolationError) as refusal:
             await trader._route_signal(signal)
         assert refusal.value.cap_type == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
