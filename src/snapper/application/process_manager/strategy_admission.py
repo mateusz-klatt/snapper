@@ -390,6 +390,9 @@ async def resolve_live_signal_policy(
         raise StrategyScopeError("max_order_base_qty must be configured for a live strategy")
     await _require_stored_live_opening_signal(repository, signal, parameters, registry_name)
     order_qty = resolve_configured_order_base_qty(parameters.order_base_qty, parameters.params, cap)
+    close_inventory_name = None
+    if signal.max_close_base_qty is not None:
+        _, close_inventory_name = _strategy_inventory_identity(parameters.model_dump())
     return LiveStrategyOrderPolicy(
         parameters.name,
         parameters.wallet_public_id,
@@ -397,4 +400,5 @@ async def resolve_live_signal_policy(
         Decimal(str(cap)),
         registry_name,
         order_qty,
+        close_inventory_name=close_inventory_name,
     )

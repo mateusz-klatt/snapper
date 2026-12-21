@@ -808,6 +808,13 @@ cumulative execution reports leave the claim in place, even after the exposure
 charge has settled. Orders placed outside Snapper count by their working
 remainder.
 
+When a live strategy signal caps a Kraken cash sale with `max_close_base_qty`,
+Snapper also checks how much of the asset the strategy still owns. It checks
+at reservation and again before sending the rounded order. A booked outflow
+or an outstanding sale on another pair can reduce the available quantity.
+If the strategy's remaining share cannot cover the sale, Snapper refuses it
+with `live_wallet_exit_not_covered` even if the wallet holds enough in total.
+
 Wallet reconciliation compares Kraken's reported execution with durable fill
 events. Only fills with an execution or trade ID account for the reported
 quantity. A redelivery counts once. Totals are compared on the instrument's

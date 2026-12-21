@@ -516,6 +516,8 @@ class WalletReservation:
     """Whether Kraken ever named this order, so its absence proves nothing."""
     unusable_report_at: datetime | None = None
     """When Kraken first reported a finished order without a usable executed quantity."""
+    close_inventory_name: str | None = None
+    """Verified signal owner whose inventory must cover the reserved sale at dispatch."""
 
     @property
     def counted(self) -> Decimal:

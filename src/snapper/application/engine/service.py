@@ -1031,6 +1031,7 @@ class TradingEngineService:
         *,
         ai_review_public_id: str | None,
         ai_review_dispatch_version: int | None,
+        close_inventory_name: str | None = None,
     ) -> str:
         """Route the strategy emit through the appropriate caps gate.
 
@@ -1063,6 +1064,7 @@ class TradingEngineService:
                 :meth:`execute_desired_units` → :meth:`_send_order`.
             ai_review_dispatch_version: Companion to the citation
                 (transport-only).
+            close_inventory_name: Signal owner resolved for a capped strategy close.
         """
         repository = self._repository
         if repository is None:
@@ -1075,12 +1077,16 @@ class TradingEngineService:
             ) as guard:
                 insert_row["user_public_id"] = guard.submission.user_public_id
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
-                command_public_id = await self._insert_owned_wallet_command(repository, insert_row)
+                command_public_id = await self._insert_owned_wallet_command(
+                    repository, insert_row, close_inventory_name
+                )
             return command_public_id
         if self._caps_enforcer is not None:
             async with self._caps_enforcer.guard_service_principal(submission) as guard:
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
-                command_public_id = await self._insert_owned_wallet_command(repository, insert_row)
+                command_public_id = await self._insert_owned_wallet_command(
+                    repository, insert_row, close_inventory_name
+                )
             return command_public_id
         if self.exchange != ExchangeEnum.PAPER:
             raise CapsViolationError(
@@ -1092,7 +1098,10 @@ class TradingEngineService:
         return command_public_id
 
     async def _insert_owned_wallet_command(
-        self, repository: SQLAlchemyRepository, row: TradeCommandInsertRow
+        self,
+        repository: SQLAlchemyRepository,
+        row: TradeCommandInsertRow,
+        close_inventory_name: str | None = None,
     ) -> str:
         """Insert a strategy command with its ownership and wallet admission.
 
@@ -1100,7 +1109,9 @@ class TradingEngineService:
         the command's transaction, or refuses the order; the guard is mirrored
         once the insert returns, so no live command exists unguarded.
         """
-        admission = wallet_command_admission(repository, row)
+        admission = wallet_command_admission(
+            repository, row, close_inventory_name=close_inventory_name
+        )
         try:
             _, public_id = await repository.insert_trade_command(
                 row, ownership=self._ownership, **_command_insert_options(admission)
@@ -1723,6 +1734,7 @@ class TradingEngineService:
         """Insert one admitted order through its existing attribution guard."""
         ai_review_public_id = intent.options.get("ai_review_public_id")
         ai_review_dispatch_version = intent.options.get("ai_review_dispatch_version")
+        policy = intent.options.get("policy")
         submission = TradeCommandSubmission(
             user_public_id=None,
             operator_public_id=intent.operator_public_id,
@@ -1746,6 +1758,7 @@ class TradingEngineService:
             self._build_strategy_insert_row(intent, identity),
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
+            close_inventory_name=policy.close_inventory_name if policy else None,
         )
 
     async def _publish_paper_order(

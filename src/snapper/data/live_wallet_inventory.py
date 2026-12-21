@@ -92,7 +92,14 @@ class WalletInventory:
     async def reservations_by_client(
         self, client_ids: Sequence[str]
     ) -> dict[str, WalletReservation]:
-        """Load the selected reservations, including those with a close fact."""
+        """Load the selected reservations, including those with a close fact.
+
+        Args:
+            client_ids: Client order identities within this wallet.
+
+        Returns:
+            Reservations keyed by client ID with any verified sale owner restored.
+        """
         if not client_ids:
             return {}
         rows = await self.session.scalars(
@@ -150,6 +157,16 @@ class WalletInventory:
         return snapshot
 
 
+def _close_inventory_name(row: LiveWalletReservation) -> str | None:
+    """Keep earlier and unattributed reservations distinct from corrupt ownership evidence."""
+    if "close_inventory_name" not in row.intent:
+        return None
+    name = row.intent["close_inventory_name"]
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Invalid reserved inventory owner")
+    return name
+
+
 def _reservation(
     row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
 ) -> WalletReservation:
@@ -181,6 +198,7 @@ def _reservation(
         "settled" in facts,
         "accepted" in facts or terminal is not None or unusable is not None,
         None if unusable is None else unusable.recorded_at,
+        close_inventory_name=_close_inventory_name(row),
     )
 
 
