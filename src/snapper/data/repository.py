@@ -13832,45 +13832,17 @@ class SQLAlchemyRepository(Repository):
             return True
         if event.instrument != scope.instrument or not intervals:
             return False
-        earliest_valid_from = min(valid_from for _sym, valid_from, _to in intervals)
+        if not any(start <= observed_at < end for _, start, end in intervals):
+            return False
         recorded_at = event.received_at or event.timestamp
-        return observed_at >= earliest_valid_from and any(
-            native_symbol == scope.instrument and valid_from <= recorded_at < valid_to
-            for native_symbol, valid_from, valid_to in intervals
-        )
-
-    @classmethod
-    def _order_identity_event_in_scope(
-        cls,
-        event: VenueEvent,
-        scope: OrderIdentityScope,
-        *,
-        authoritative: bool,
-        intervals: Sequence[_SymbolValidityInterval],
-    ) -> bool:
-        """Preserve exact destination receipts while lineage-checking other rows.
-
-        Args:
-            event: Candidate ``fill_observed`` ORM row.
-            scope: Requested order identity scope.
-            authoritative: Whether catalog-backed temporal intervals govern.
-            intervals: Temporal symbol validity intervals for the instrument.
-
-        Returns:
-            True when ``event`` is an exact destination-shard receipt or passes
-            temporal instrument lineage verification.
-        """
         if (
             scope.destination_shard_key is not None
             and event.shard_key == scope.destination_shard_key
-            and event.instrument == scope.instrument
         ):
-            return True
-        return cls._matches_fill_instrument_scope(
-            event,
-            scope,
-            authoritative=authoritative,
-            intervals=intervals,
+            recorded_at = max(recorded_at, event.timestamp)
+        return any(
+            native_symbol == scope.instrument and observed_at < valid_from <= recorded_at < valid_to
+            for native_symbol, valid_from, valid_to in intervals
         )
 
     async def get_fill_venue_events_for_order_identity(
@@ -13931,7 +13903,7 @@ class SQLAlchemyRepository(Repository):
                 events = [
                     event
                     for event in events
-                    if self._order_identity_event_in_scope(
+                    if self._matches_fill_instrument_scope(
                         event,
                         scope,
                         authoritative=authoritative,
@@ -33003,7 +32975,9 @@ class SQLAlchemyRepository(Repository):
             observation on a historical shard of the same instrument lineage.
         """
         if row.shard_key == shard_key:
-            return True
+            return row.instrument != scope.instrument or cls._matches_fill_instrument_scope(
+                row, scope, authoritative=True, intervals=intervals
+            )
         expected_shard = _historical_shard_key_for_symbol(
             shard_key,
             scope.instrument,
@@ -33017,7 +32991,7 @@ class SQLAlchemyRepository(Repository):
         )
 
     async def get_live_fill_venue_events_touching_aliases(
-        self, shard_key: str, aliases: set[str]
+        self, shard_key: str, aliases: set[str], wallet_public_id: str
     ) -> list[VenueEventRow]:
         """Read all alias witnesses in the live fill's shard, oldest first.
 
@@ -33029,6 +33003,7 @@ class SQLAlchemyRepository(Repository):
         Args:
             shard_key: Shard of the live fill under review.
             aliases: Native identifiers to match against both venue ID columns.
+            wallet_public_id: Full wallet identity for historical observations.
 
         Returns:
             The complete bounded witness set, or no evidence if the bound is exceeded.
@@ -33045,6 +33020,8 @@ class SQLAlchemyRepository(Repository):
                     VenueEvent.shard_key == shard_key,
                     and_(
                         VenueEvent.shard_key.in_(sorted(historical_shards)),
+                        _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
+                        == _scope_value(wallet_public_id),
                         VenueEvent.exchange == scope.exchange,
                         VenueEvent.mode == scope.mode,
                     ),

@@ -5336,10 +5336,10 @@ class TraderCoordinator(RegisterableProcess):
             The earliest immutable witness, or None for absent or conflicting evidence.
         """
         repository = cast(SQLAlchemyRepository, self.repository)
-        events = await repository.get_live_fill_venue_events_touching_aliases(
-            event["shard_key"], aliases
-        )
         wallet = canonical_wallet(event["wallet_public_id"] or "")
+        events = await repository.get_live_fill_venue_events_touching_aliases(
+            event["shard_key"], aliases, wallet
+        )
         scope = (wallet, event["exchange"], event["instrument"], event["mode"])
         witnesses: list[VenueEventRow] = []
         for candidate in events:

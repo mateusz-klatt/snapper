@@ -1259,7 +1259,7 @@ async def test_failed_alias_recovery_refuses_later_bookings(
             )
         await restarted._recover_engine_state()
     if unavailable:
-        lookup.assert_awaited_once_with(shard, {"E2", "T2"})
+        lookup.assert_awaited_once_with(shard, {"E2", "T2"}, WALLET)
 
     assert shard in restarted._checkpoint_recovered_shard_keys
     assert shard not in restarted._trusted_recovery_shards
@@ -1317,11 +1317,11 @@ async def test_restart_retries_transient_delta_alias_lookup(
     durable_lookup = repository.get_live_fill_venue_events_touching_aliases
     ready = AsyncMock()
 
-    async def lookup(shard_key: str, aliases: set[str]) -> list[VenueEventRow]:
+    async def lookup(shard_key: str, aliases: set[str], wallet: str) -> list[VenueEventRow]:
         """Return the real evidence once the temporary outage has cleared."""
         if not ready.await_count:
             raise ConnectionRefusedError("temporary alias lookup outage")
-        return await durable_lookup(shard_key, aliases)
+        return await durable_lookup(shard_key, aliases, wallet)
 
     read = AsyncMock(side_effect=lookup)
     monkeypatch.setattr(repository, "get_live_fill_venue_events_touching_aliases", read)

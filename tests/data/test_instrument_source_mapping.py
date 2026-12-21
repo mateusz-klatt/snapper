@@ -23,6 +23,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
 from snapper.data.models import Order
 from snapper.data.models import Symbol
+from snapper.data.models import VenueEvent
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _historical_shard_key_for_symbol
@@ -940,6 +941,18 @@ async def test_historical_shard_witness_projection_and_consumed_watermark_across
         )
         assert competing_old_rows == []
 
+        await _insert(
+            9,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "BTC-USD",
+                "client_order_id": "cid-now",
+                "exec_id": "E-PRIOR",
+                "venue_timestamp": t0 - timedelta(minutes=1),
+                "received_at": post_at,
+                "timestamp": post_at,
+            },
+        )
         projected_rows = await repo.get_fill_venue_events_for_order_identity(
             "cid-now",
             wallet,
@@ -953,8 +966,7 @@ async def test_historical_shard_witness_projection_and_consumed_watermark_across
                 destination_shard_key="kraken.BTC-USD.live",
             ),
         )
-        assert len(projected_rows) == 1
-        assert projected_rows[0]["id"] == direct_id
+        assert [row["id"] for row in projected_rows] == [direct_id]
         assert (
             _project_fill_witness_to_destination_shard(
                 projected_rows[0],
@@ -964,17 +976,25 @@ async def test_historical_shard_witness_projection_and_consumed_watermark_across
             is projected_rows[0]
         )
 
+        await _insert(8, {"exec_id": "E-OTHER", "wallet_public_id": inst_a})
         witnesses = await repo.get_live_fill_venue_events_touching_aliases(
-            "kraken.BTC-USD.live", {"E-PRE", "E-DELAY", "E-REUSED", "E-ANOM", "E-BADH"}
+            "kraken.BTC-USD.live",
+            {"E-PRE", "E-DELAY", "E-REUSED", "E-ANOM", "E-BADH", "E-OTHER", "E-PRIOR"},
+            wallet,
         )
         assert [(w["exec_id"], w["instrument"], w["shard_key"]) for w in witnesses] == [
             ("E-PRE", "BTC-USD", "kraken.BTC-USD.live"),
             ("E-DELAY", "BTC-USD", "kraken.BTC-USD.live"),
             ("E-ANOM", "ETH-USD", "kraken.BTC-USD.live"),
         ]
-        assert await repo.get_live_fill_venue_events_touching_aliases("malformed", {"E-PRE"}) == []
         assert (
-            await repo.get_live_fill_venue_events_touching_aliases("kraken.SOL-USD.live", {"E-PRE"})
+            await repo.get_live_fill_venue_events_touching_aliases("malformed", {"E-PRE"}, wallet)
+            == []
+        )
+        assert (
+            await repo.get_live_fill_venue_events_touching_aliases(
+                "kraken.SOL-USD.live", {"E-PRE"}, wallet
+            )
             == []
         )
 
@@ -999,3 +1019,34 @@ async def test_historical_shard_witness_projection_and_consumed_watermark_across
         assert valid_id > 0
     finally:
         await repo.engine.dispose()
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_destination_shard_requires_venue_time_in_family(offset: int) -> None:
+    """Reject observations before the family existed or during a gap in its lineage."""
+    start = datetime.now(UTC)
+    hour = timedelta(hours=1)
+    shard = "kraken.BTC-USD.live"
+    scope = OrderIdentityScope(
+        exchange="kraken",
+        instrument="BTC-USD",
+        mode="live",
+        wallet_public_id="w",
+        destination_shard_key=shard,
+    )
+    event = VenueEvent(
+        instrument="BTC-USD",
+        shard_key=shard,
+        venue_timestamp=start + offset * hour,
+        timestamp=start + 3 * hour,
+        received_at=start + 3 * hour,
+    )
+    assert not SQLAlchemyRepository._matches_fill_instrument_scope(
+        event,
+        scope,
+        authoritative=True,
+        intervals=[
+            ("XBT-USD", start, start + hour),
+            ("BTC-USD", start + 2 * hour, start + 4 * hour),
+        ],
+    )

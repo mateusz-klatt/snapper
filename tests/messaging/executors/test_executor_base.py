@@ -20342,9 +20342,8 @@ async def test_restart_inside_review_window_still_books_the_late_fill(tmp_path: 
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'terminal-restart.db'}")
     await repo.create_all()
     try:
-        await _seed_open_order_and_commands(
-            repo, _REQUESTED_CANCEL_WALLET, datetime.now(UTC) - timedelta(minutes=5), "kraken"
-        )
+        opened_at = datetime.now(UTC) - timedelta(minutes=5)
+        await _seed_open_order_and_commands(repo, _REQUESTED_CANCEL_WALLET, opened_at, "kraken")
         trader, engine = await _restart_terminal_trader(repo)
         assert engine.order_in_flight
         ex = await _restart_terminal_executor(repo, trader)
@@ -20358,12 +20357,17 @@ async def test_restart_inside_review_window_still_books_the_late_fill(tmp_path: 
         trader, engine = await _restart_terminal_trader(repo)
         ex = await _restart_terminal_executor(repo, trader)
         assert ex.pending_orders[_CANCEL_CID].awaiting_terminal_review()
-        await ex._process_execution(_review_trade(0.25))
+        first = _review_trade(0.25)
+        first.timestamp = opened_at + timedelta(minutes=1)
+        second = _review_trade(0.5)
+        second.timestamp = opened_at + timedelta(minutes=2)
+        await ex._process_execution(first)
         terminal = _stream_execution_update()
+        terminal.timestamp = opened_at + timedelta(minutes=3)
         terminal.cum_qty = 0.5
         await ex._process_execution(terminal)
         assert _CANCEL_CID in ex.pending_orders
-        await ex._process_execution(_review_trade(0.5))
+        await ex._process_execution(second)
         _terminal_poll_client(cast(MagicMock, ex.exchange_client), 0.5, 100.0)
         await ex._reconcile_tracked_orders("kraken", {})
         assert not ex.pending_orders and not ex.orphaned_executions
