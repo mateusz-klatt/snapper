@@ -27,6 +27,7 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import TradeCommand
+from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -1066,17 +1067,21 @@ async def test_guard_recovery_per_halt_leg_error_does_not_skip_other_halts(
 async def test_project_leg_fill_sets_signed_cumulative_on_owned_buy_leg(
     _coord: TraderCoordinator,
 ) -> None:
-    """A buy-leg fill sets the leg's positive signed cumulative and FILLED status.
+    """A buy-leg fill sets positive signed cumulative and resolves only durable event IDs.
 
-    Given: an armed buy leg bound to a client_order_id,
-    When: _project_paired_execution_leg_fill runs for a 'filled' fill on that
-        client_order_id,
-    Then: the leg records filled_signed_qty=+size and status FILLED, so the guard
-        scanner sees real exposure on the pair.
+    Given: An armed buy leg bound to a client_order_id and an unverified in-memory
+        event ID before any durable venue_events witness exists, followed by the
+        durable fill_observed row.
+    When: _project_paired_execution_leg_fill runs first without durable evidence and
+        then replays after the durable venue_events row commits.
+    Then: The first run records filled_signed_qty=+size and status FILLED while
+        withholding last_venue_event_id (None), and the replay heals
+        last_venue_event_id to the verified durable venue_events primary key.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-f", status="armed")
+    repo = _sql_repo(_coord)
+    await _insert_guard_group(repo, public_id="grp-f", status="armed")
     await _insert_guard_leg(
-        _sql_repo(_coord),
+        repo,
         public_id="leg-f",
         group_public_id="grp-f",
         leg_index=0,
@@ -1085,14 +1090,111 @@ async def test_project_leg_fill_sets_signed_cumulative_on_owned_buy_leg(
         client_order_id="cid-1",
         status="armed",
     )
+    live_fill = _fill(client_order_id="cid-1", side="buy", size=5.0, status="filled")
     await _coord._project_paired_execution_leg_fill(
-        _fill(client_order_id="cid-1", side="buy", size=5.0, status="filled"),
-        cast(VenueEventRow, {"id": 99}),
+        live_fill,
+        cast(VenueEventRow, {"id": 9_999_999_999_999}),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-f")
+    legs = await repo.get_current_paired_execution_legs("grp-f")
     assert legs[0]["filled_signed_qty"] == 5.0
     assert legs[0]["status"] == "filled"
-    assert legs[0]["last_venue_event_id"] == 99
+    assert legs[0]["last_venue_event_id"] is None
+
+    durable_id = await repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": _BTC_SHARD,
+            "wallet_public_id": "",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-1",
+            "exchange_order_id": live_fill.exchange_order_id,
+            "side": "buy",
+            "status": "filled",
+            "exec_id": live_fill.trade_id,
+            "trade_id": live_fill.trade_id,
+            "fill_price": live_fill.last_price,
+            "fill_size": live_fill.last_size,
+            "cum_fill_size": live_fill.size,
+            "fee": live_fill.fee,
+            "fee_asset": live_fill.fee_asset,
+            "venue_timestamp": live_fill.executed_at,
+            "received_at": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 2,
+            "timestamp": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+        }
+    )
+    await _coord._project_paired_execution_leg_fill(
+        live_fill,
+        cast(VenueEventRow, {"id": 9_999_999_999_999}),
+    )
+    healed = await repo.get_current_paired_execution_legs("grp-f")
+    assert healed[0]["filled_signed_qty"] == 5.0
+    assert healed[0]["last_venue_event_id"] == durable_id
+
+
+@pytest.mark.asyncio
+async def test_project_leg_fill_withholds_watermark_when_durable_witness_contradicts(
+    _coord: TraderCoordinator,
+) -> None:
+    """Withhold the leg watermark when durable fill evidence contradicts the live fill.
+
+    Given: An armed buy leg and a durable fill_observed row with contradicting side.
+    When: _project_paired_execution_leg_fill runs for a buy fill sharing the alias.
+    Then: Exposure is still recorded for safety while last_venue_event_id remains None.
+    """
+    repo = _sql_repo(_coord)
+    await _insert_guard_group(repo, public_id="grp-contra", status="armed")
+    await _insert_guard_leg(
+        repo,
+        public_id="leg-contra",
+        group_public_id="grp-contra",
+        leg_index=0,
+        shard_key=_BTC_SHARD,
+        side="buy",
+        client_order_id="cid-contra",
+        status="armed",
+    )
+    live_fill = _fill(client_order_id="cid-contra", side="buy", size=2.0, status="filled")
+    await repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": _BTC_SHARD,
+            "wallet_public_id": "",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-contra",
+            "exchange_order_id": live_fill.exchange_order_id,
+            "side": "sell",
+            "status": "filled",
+            "exec_id": live_fill.trade_id,
+            "trade_id": live_fill.trade_id,
+            "fill_price": live_fill.last_price,
+            "fill_size": live_fill.last_size,
+            "cum_fill_size": live_fill.size,
+            "received_at": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 2,
+            "timestamp": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+        }
+    )
+    await _coord._project_paired_execution_leg_fill(
+        live_fill,
+        cast(
+            VenueEventRow,
+            {
+                "id": 9_999_999_999_999,
+                "exchange_order_id": live_fill.exchange_order_id,
+                "trade_id": live_fill.trade_id,
+            },
+        ),
+    )
+    legs = await repo.get_current_paired_execution_legs("grp-contra")
+    assert legs[0]["filled_signed_qty"] == 2.0
+    assert legs[0]["last_venue_event_id"] is None
 
 
 @pytest.mark.asyncio
@@ -1870,14 +1972,25 @@ async def test_recover_leg_fills_per_leg_failure_is_isolated(_coord: TraderCoord
         instrument="ETH-USD",
     )
     real = _sql_repo(_coord).get_max_cumulative_fill_venue_event
+    raised_cids: list[str] = []
 
-    async def _maybe_raise(client_order_id: str) -> object:
-        if client_order_id == "cid-bad":
+    async def _maybe_raise(
+        client_order_id: str | PairedLegOrderScope,
+    ) -> VenueEventRow | None:
+        """Raise on cid-bad across both raw string and scoped leg recovery calls."""
+        cid = (
+            client_order_id.client_order_id
+            if isinstance(client_order_id, PairedLegOrderScope)
+            else client_order_id
+        )
+        if cid == "cid-bad":
+            raised_cids.append(cid)
             raise RuntimeError("db down")
         return await real(client_order_id)
 
     _sql_repo(_coord).get_max_cumulative_fill_venue_event = AsyncMock(side_effect=_maybe_raise)
     await _coord._recover_paired_execution_leg_fills()
+    assert raised_cids == ["cid-bad"]
     legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-a")
     by_index = {leg["leg_index"]: leg for leg in legs}
     assert by_index[0]["filled_signed_qty"] == 0.0

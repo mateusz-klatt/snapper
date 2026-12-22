@@ -42,6 +42,7 @@ from snapper.data.order_resolution_store import UNUSABLE_FILL_AMOUNTS
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import release_by_owner
+from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_active
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
@@ -5000,3 +5001,188 @@ async def test_compensation_skips_owner_reviewed_invalid_witness_and_recovers_va
     assert paper_res == PairedFillProjection.COMPENSATION_APPLIED
     paper_active = await _active_leg_versions(_repo, leg_paper, _T2)
     assert paper_active[0].compensated_signed_qty == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_event_id", [True, 0, -5, 2_147_483_648, 17_000_000_000_000])
+async def test_project_leg_fill_rejects_non_int32_or_boolean_event_ids(
+    _repo: SQLAlchemyRepository,
+    bad_event_id: int,
+) -> None:
+    """Reject synthetic nanosecond, non-positive, or boolean leg event IDs without wrapping.
+
+    Given: An active armed paired leg.
+    When: project_paired_execution_leg_fill is called with an invalid last_venue_event_id.
+    Then: ValueError is raised and the leg remains untouched.
+    """
+    leg_id = _pid(492)
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_id,
+            client_order_id="cid-bad-id",
+            status=PairedExecutionLegStatusEnum.ARMED.value,
+        )
+    )
+    with pytest.raises(ValueError, match="unusable paired-execution last_venue_event_id"):
+        await _repo.project_paired_execution_leg_fill(
+            "cid-bad-id",
+            1.5,
+            PairedExecutionLegStatusEnum.FILLED.value,
+            _T1,
+            _NEXT_SESSION_ID,
+            2,
+            last_venue_event_id=bad_event_id,
+        )
+    active = await _active_leg_versions(_repo, leg_id, _T2)
+    assert active[0].filled_signed_qty == 0.0
+    assert active[0].last_venue_event_id is None
+
+
+@pytest.mark.asyncio
+async def test_scoped_paired_leg_and_witness_verification_isolate_colliding_client_ids(
+    _repo: SQLAlchemyRepository,
+) -> None:
+    """Verify order identity scope and durable venue_events proof on leg fill and reopen.
+
+    Given: A completed group whose BTC-USD leg on _WALLET_ID lacks a durable watermark,
+        plus foreign-wallet and foreign-instrument rows sharing client_order_id.
+    When: Scoped fill, compensation, max-cumulative lookup, and unverified event IDs run.
+    Then: Foreign scopes return NO_MATCH, unverified event IDs raise ValueError, and the
+        matching durable event ID heals the watermark across the grouped path once.
+    """
+    group_id = _pid(493)
+    leg_id = _pid(494)
+    other_wallet = _pid(495)
+    await _repo.insert_paired_execution_group(
+        _group_insert_row(
+            public_id=group_id,
+            wallet_public_id=_WALLET_ID,
+            status=PairedExecutionGroupStatusEnum.COMPLETED.value,
+        )
+    )
+    await _repo.insert_paired_execution_leg(
+        _leg_insert_row(
+            public_id=leg_id,
+            group_public_id=group_id,
+            wallet_public_id=_WALLET_ID,
+            exchange="kraken",
+            mode="live",
+            instrument="BTC-USD",
+            client_order_id="cid-shared",
+            status=PairedExecutionLegStatusEnum.FILLED.value,
+            filled_signed_qty=1.5,
+            last_venue_event_id=None,
+        )
+    )
+    foreign_scope = PairedLegOrderScope(
+        client_order_id="cid-shared",
+        wallet_public_id=other_wallet,
+        exchange="kraken",
+        mode="live",
+        instrument="BTC-USD",
+    )
+    assert (
+        await _repo.project_paired_execution_leg_fill(
+            foreign_scope,
+            2.0,
+            PairedExecutionLegStatusEnum.FILLED.value,
+            _T1,
+            _NEXT_SESSION_ID,
+            2,
+        )
+        == PairedFillProjection.NO_MATCH
+    )
+    assert (
+        await _repo.project_paired_execution_compensation_fill(
+            foreign_scope,
+            _T1,
+            _NEXT_SESSION_ID,
+            3,
+        )
+        == PairedFillProjection.NO_MATCH
+    )
+
+    own_scope = PairedLegOrderScope(
+        client_order_id="cid-shared",
+        wallet_public_id=_WALLET_ID,
+        exchange="kraken",
+        mode="live",
+        instrument="BTC-USD",
+    )
+    with pytest.raises(ValueError, match="unverified paired-execution venue_event"):
+        await _repo.project_paired_execution_leg_fill(
+            own_scope,
+            1.5,
+            PairedExecutionLegStatusEnum.FILLED.value,
+            _T1,
+            _NEXT_SESSION_ID,
+            4,
+            last_venue_event_id=777,
+        )
+
+    await _repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": "kraken:BTC-USD:live",
+            "wallet_public_id": other_wallet,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-shared",
+            "side": "buy",
+            "status": "filled",
+            "fill_size": 9.0,
+            "cum_fill_size": 9.0,
+            "received_at": _T1,
+            "session_id": _SESSION_ID,
+            "sequence_id": 10,
+            "timestamp": _T1,
+        }
+    )
+    assert await _repo.get_max_cumulative_fill_venue_event(own_scope) is None
+
+    own_event_id = await _repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": "kraken:BTC-USD:live",
+            "wallet_public_id": _WALLET_ID,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-shared",
+            "side": "buy",
+            "status": "filled",
+            "fill_size": 1.5,
+            "cum_fill_size": 1.5,
+            "received_at": _T1,
+            "session_id": _SESSION_ID,
+            "sequence_id": 11,
+            "timestamp": _T1,
+        }
+    )
+    resolved = await _repo.get_max_cumulative_fill_venue_event(own_scope)
+    assert resolved is not None and resolved["id"] == own_event_id
+
+    healed = await _repo.project_paired_execution_leg_fill(
+        own_scope,
+        1.5,
+        PairedExecutionLegStatusEnum.FILLED.value,
+        _T1,
+        _NEXT_SESSION_ID,
+        5,
+        last_venue_event_id=own_event_id,
+    )
+    assert healed == PairedFillProjection.ORIGINAL_APPLIED
+    active = await _active_leg_versions(_repo, leg_id, _T2)
+    assert active[0].last_venue_event_id == own_event_id
+
+    dup = await _repo.project_paired_execution_leg_fill(
+        own_scope,
+        1.5,
+        PairedExecutionLegStatusEnum.FILLED.value,
+        _T2,
+        _NEXT_SESSION_ID,
+        6,
+        last_venue_event_id=own_event_id,
+    )
+    assert dup == PairedFillProjection.ORIGINAL_NOOP

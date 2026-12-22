@@ -1974,6 +1974,68 @@ class OrderIdentityScope:
     destination_shard_key: str | None = None
 
 
+_PAIRED_LEG_EVENT_ID_MAX: Final[int] = 2_147_483_647
+
+
+@dataclass(frozen=True, slots=True)
+class PairedLegOrderScope:
+    """Exact order identity scope for paired-execution leg and witness matching."""
+
+    client_order_id: str
+    wallet_public_id: str
+    exchange: str
+    mode: str
+    instrument: str
+    verify_venue_event: bool = True
+
+
+def _unpack_paired_leg_order(
+    order: str | PairedLegOrderScope,
+) -> tuple[str, PairedLegOrderScope | None]:
+    """Extract ``(client_order_id, optional_scope)`` from a raw ID or scoped target."""
+    if isinstance(order, PairedLegOrderScope):
+        return order.client_order_id, order
+    return order, None
+
+
+def _paired_wallet_filter(
+    column: ColumnElement[str], wallet_public_id: str, dialect: str
+) -> ColumnElement[bool]:
+    """Build a dialect-safe wallet identity predicate for paired-execution rows."""
+    if wallet_public_id:
+        return _scope_identity(column, dialect) == _scope_value(wallet_public_id)
+    return column == wallet_public_id
+
+
+def _validate_paired_leg_event_id(client_order_id: str, last_venue_event_id: int | None) -> None:
+    """Reject synthetic or out-of-int32 venue event watermarks without wrapping."""
+    if last_venue_event_id is not None and (
+        isinstance(last_venue_event_id, bool)
+        or not 1 <= last_venue_event_id <= _PAIRED_LEG_EVENT_ID_MAX
+    ):
+        raise ValueError(
+            f"unusable paired-execution last_venue_event_id "
+            f"{last_venue_event_id!r} for {client_order_id}"
+        )
+
+
+def _paired_leg_fill_advances(
+    existing: PairedExecutionLeg,
+    filled_signed_qty: float,
+    last_venue_event_id: int | None,
+) -> tuple[bool, float]:
+    """Return whether cumulative exposure or a missing durable watermark advances."""
+    if abs(filled_signed_qty) > abs(existing.filled_signed_qty):
+        return True, filled_signed_qty
+    if (
+        abs(filled_signed_qty) == abs(existing.filled_signed_qty)
+        and existing.last_venue_event_id is None
+        and last_venue_event_id is not None
+    ):
+        return True, existing.filled_signed_qty
+    return False, existing.filled_signed_qty
+
+
 def _historical_shard_key_for_symbol(
     destination_shard_key: str,
     current_instrument: str,
@@ -31190,7 +31252,7 @@ class SQLAlchemyRepository(Repository):
 
     async def project_paired_execution_leg_fill(
         self,
-        client_order_id: str,
+        client_order_id: str | PairedLegOrderScope,
         filled_signed_qty: float,
         new_status: str,
         bus_time: datetime,
@@ -31256,10 +31318,10 @@ class SQLAlchemyRepository(Repository):
         backdated before its predecessor. In the normal case
         (``bus_time >= existing.timestamp``) the clamp is a no-op.
         """
+        cid, _ = _unpack_paired_leg_order(client_order_id)
         if isinstance(filled_signed_qty, bool) or not math.isfinite(filled_signed_qty):
-            raise UnusableFillAmountError(
-                f"unusable paired-execution filled_signed_qty for {client_order_id}"
-            )
+            raise UnusableFillAmountError(f"unusable paired-execution filled_signed_qty for {cid}")
+        _validate_paired_leg_event_id(cid, last_venue_event_id)
         result = await self._project_original_fill_fast(
             client_order_id,
             filled_signed_qty,
@@ -31285,7 +31347,7 @@ class SQLAlchemyRepository(Repository):
 
     async def _project_original_fill_fast(
         self,
-        client_order_id: str,
+        client_order_id: str | PairedLegOrderScope,
         filled_signed_qty: float,
         new_status: str,
         bus_time: datetime,
@@ -31307,13 +31369,17 @@ class SQLAlchemyRepository(Repository):
         discards the close) and the caller retries through
         :meth:`_project_original_fill_grouped`. Every other outcome is final.
         """
+        cid, scope = _unpack_paired_leg_order(client_order_id)
         async with self.session() as s:
-            existing = await self._lock_leg_by_client_order_id(s, client_order_id)
+            existing = await self._lock_leg_by_client_order_id(s, cid, scope=scope)
             if existing is None:
                 return PairedFillProjection.NO_MATCH
-            if abs(filled_signed_qty) <= abs(existing.filled_signed_qty):
+            advances, effective_qty = _paired_leg_fill_advances(
+                existing, filled_signed_qty, last_venue_event_id
+            )
+            if not advances:
                 return PairedFillProjection.ORIGINAL_NOOP
-            open_qty = filled_signed_qty - existing.compensated_signed_qty
+            open_qty = effective_qty - existing.compensated_signed_qty
             if abs(open_qty) >= self._PEC_QTY_EPSILON:
                 group_status = (
                     await s.execute(
@@ -31325,10 +31391,12 @@ class SQLAlchemyRepository(Repository):
                 ).scalar_one_or_none()
                 if group_status == PairedExecutionGroupStatusEnum.COMPLETED.value:
                     return None
+            if last_venue_event_id is not None and scope is not None and scope.verify_venue_event:
+                await self._verify_paired_leg_venue_event(s, existing, last_venue_event_id)
             await self._write_original_fill_successor(
                 s,
                 existing,
-                filled_signed_qty,
+                effective_qty,
                 new_status,
                 bus_time,
                 session_id,
@@ -31341,7 +31409,7 @@ class SQLAlchemyRepository(Repository):
 
     async def _project_original_fill_grouped(
         self,
-        client_order_id: str,
+        client_order_id: str | PairedLegOrderScope,
         filled_signed_qty: float,
         new_status: str,
         bus_time: datetime,
@@ -31364,8 +31432,9 @@ class SQLAlchemyRepository(Repository):
         under the lock needs no successor (the scanner already sees it); the
         leg write proceeds either way.
         """
+        cid, scope = _unpack_paired_leg_order(client_order_id)
         async with self.session() as s:
-            peek = await self._lock_leg_by_client_order_id(s, client_order_id, lock=False)
+            peek = await self._lock_leg_by_client_order_id(s, cid, lock=False, scope=scope)
             if peek is None:
                 return PairedFillProjection.NO_MATCH
             group = (
@@ -31382,15 +31451,20 @@ class SQLAlchemyRepository(Repository):
                 .scalars()
                 .first()
             )
-            existing = await self._lock_leg_by_client_order_id(s, client_order_id)
+            existing = await self._lock_leg_by_client_order_id(s, cid, scope=scope)
             if existing is None:
                 return PairedFillProjection.NO_MATCH
-            if abs(filled_signed_qty) <= abs(existing.filled_signed_qty):
+            advances, effective_qty = _paired_leg_fill_advances(
+                existing, filled_signed_qty, last_venue_event_id
+            )
+            if not advances:
                 return PairedFillProjection.ORIGINAL_NOOP
+            if last_venue_event_id is not None and scope is not None and scope.verify_venue_event:
+                await self._verify_paired_leg_venue_event(s, existing, last_venue_event_id)
             await self._write_original_fill_successor(
                 s,
                 existing,
-                filled_signed_qty,
+                effective_qty,
                 new_status,
                 bus_time,
                 session_id,
@@ -31398,7 +31472,7 @@ class SQLAlchemyRepository(Repository):
                 exchange_order_id,
                 last_venue_event_id,
             )
-            open_qty = filled_signed_qty - existing.compensated_signed_qty
+            open_qty = effective_qty - existing.compensated_signed_qty
             if (
                 group is not None
                 and group.status == PairedExecutionGroupStatusEnum.COMPLETED.value
@@ -31433,24 +31507,64 @@ class SQLAlchemyRepository(Repository):
             await s.commit()
             return PairedFillProjection.ORIGINAL_APPLIED
 
+    def _paired_leg_scope_filters(
+        self, scope: PairedLegOrderScope | None
+    ) -> list[ColumnElement[bool]]:
+        """Build active-leg identity filters when an order scope is provided."""
+        if scope is None:
+            return []
+        return [
+            _paired_wallet_filter(
+                PairedExecutionLeg.wallet_public_id.expression,
+                scope.wallet_public_id,
+                self.dialect_name,
+            ),
+            PairedExecutionLeg.exchange == scope.exchange,
+            PairedExecutionLeg.mode == scope.mode,
+            PairedExecutionLeg.instrument == scope.instrument,
+        ]
+
     @staticmethod
+    def _paired_venue_event_scope_filters(
+        scope: PairedLegOrderScope | None, dialect: str
+    ) -> list[ColumnElement[bool]]:
+        """Build venue-event identity filters when an order scope is provided."""
+        if scope is None:
+            return []
+        return [
+            _paired_wallet_filter(
+                VenueEvent.wallet_public_id.expression,
+                scope.wallet_public_id,
+                dialect,
+            ),
+            VenueEvent.exchange == scope.exchange,
+            VenueEvent.mode == scope.mode,
+            VenueEvent.instrument == scope.instrument,
+        ]
+
     async def _lock_leg_by_client_order_id(
-        s: AsyncSession, client_order_id: str, lock: bool = True
+        self,
+        s: AsyncSession,
+        client_order_id: str,
+        lock: bool = True,
+        *,
+        scope: PairedLegOrderScope | None = None,
     ) -> PairedExecutionLeg | None:
         """Resolve the CURRENT active leg for an original order id, optionally locked.
 
         Shared by the fast and group-first fill paths. Raises the
         data-integrity ``ValueError`` when two active legs share the
-        ``client_order_id`` (the active-unique invariant the fill projection
-        has guarded since 5a); returns ``None`` when no leg owns the order.
-        ``lock=False`` is the group-first path's unlocked peek (it only needs
-        the immutable ``group_public_id`` before taking the group lock).
+        ``client_order_id`` within the queried scope; returns ``None`` when no
+        leg owns the order. ``lock=False`` is the group-first path's unlocked
+        peek (it only needs the immutable ``group_public_id`` before taking the
+        group lock).
         """
         stmt = (
             select(PairedExecutionLeg)
             .where(
                 PairedExecutionLeg.client_order_id == client_order_id,
                 PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                *self._paired_leg_scope_filters(scope),
             )
             .limit(2)
         )
@@ -31463,6 +31577,36 @@ class SQLAlchemyRepository(Repository):
                 f"{len(matches)} active legs share client_order_id {client_order_id}"
             )
         return matches[0] if matches else None
+
+    async def _verify_paired_leg_venue_event(
+        self,
+        s: AsyncSession,
+        existing: PairedExecutionLeg,
+        last_venue_event_id: int,
+    ) -> None:
+        """Verify that ``last_venue_event_id`` names a durable fill for ``existing``."""
+        verified = (
+            await s.execute(
+                select(VenueEvent.id).where(
+                    VenueEvent.id == last_venue_event_id,
+                    VenueEvent.event_type == "fill_observed",
+                    VenueEvent.client_order_id == existing.client_order_id,
+                    _paired_wallet_filter(
+                        VenueEvent.wallet_public_id.expression,
+                        existing.wallet_public_id,
+                        self.dialect_name,
+                    ),
+                    VenueEvent.exchange == existing.exchange,
+                    VenueEvent.mode == existing.mode,
+                    VenueEvent.instrument == existing.instrument,
+                )
+            )
+        ).scalar_one_or_none()
+        if verified is None:
+            raise ValueError(
+                f"unverified paired-execution venue_event {last_venue_event_id} "
+                f"for {existing.client_order_id}"
+            )
 
     async def _write_original_fill_successor(
         self,
@@ -31554,7 +31698,7 @@ class SQLAlchemyRepository(Repository):
 
     async def project_paired_execution_compensation_fill(
         self,
-        flatten_client_order_id: str,
+        flatten_client_order_id: str | PairedLegOrderScope,
         bus_time: datetime,
         session_id: str,
         sequence_id: int,
@@ -31589,17 +31733,33 @@ class SQLAlchemyRepository(Repository):
         :attr:`~PairedFillProjection.COMPENSATION_NOOP` /
         :attr:`~PairedFillProjection.NO_MATCH`.
         """
+        flatten_cid, scope = _unpack_paired_leg_order(flatten_client_order_id)
+        command_scope_filters: list[ColumnElement[bool]] = (
+            []
+            if scope is None
+            else [
+                _paired_wallet_filter(
+                    TradeCommand.wallet_public_id.expression,
+                    scope.wallet_public_id,
+                    self.dialect_name,
+                ),
+                TradeCommand.exchange == scope.exchange,
+                TradeCommand.mode == scope.mode,
+                TradeCommand.instrument == scope.instrument,
+            ]
+        )
         async with self.session() as s:
             commands = (
                 (
                     await s.execute(
                         select(TradeCommand)
                         .where(
-                            TradeCommand.client_order_id == flatten_client_order_id,
+                            TradeCommand.client_order_id == flatten_cid,
                             TradeCommand.known_to == KNOWN_TO_MAX,
                             TradeCommand.command_type == "submit",
                             TradeCommand.reduce_only.is_(True),
                             TradeCommand.supersedes_command_id.isnot(None),
+                            *command_scope_filters,
                         )
                         .limit(2)
                     )
@@ -31611,7 +31771,7 @@ class SQLAlchemyRepository(Repository):
                 raise ValueError(
                     "paired-execution data integrity: "
                     f"{len(commands)} active flatten commands share "
-                    f"client_order_id {flatten_client_order_id}"
+                    f"client_order_id {flatten_cid}"
                 )
             command = commands[0] if commands else None
             if command is None:
@@ -31638,7 +31798,7 @@ class SQLAlchemyRepository(Repository):
                 bus_time,
                 session_id,
                 sequence_id,
-                trigger_client_order_id=flatten_client_order_id,
+                trigger_client_order_id=flatten_cid,
                 trigger_terminal=flatten_terminal,
             )
 
@@ -31915,6 +32075,8 @@ class SQLAlchemyRepository(Repository):
         client_order_id: str,
         *,
         exclude_public_ids: Collection[str] = (),
+        scope: PairedLegOrderScope | None = None,
+        dialect: str = "sqlite",
     ) -> VenueEvent | None:
         """Return an unreviewed unusable cumulative fill witness, else the max valid row.
 
@@ -31930,6 +32092,7 @@ class SQLAlchemyRepository(Repository):
             VenueEvent.client_order_id == client_order_id,
             VenueEvent.event_type == "fill_observed",
             VenueEvent.cum_fill_size.isnot(None),
+            *SQLAlchemyRepository._paired_venue_event_scope_filters(scope, dialect),
         )
         if exclude_public_ids:
             base = base.where(VenueEvent.public_id.notin_(sorted(exclude_public_ids)))
@@ -33156,7 +33319,7 @@ class SQLAlchemyRepository(Repository):
 
     async def get_max_cumulative_fill_venue_event(
         self,
-        client_order_id: str,
+        client_order_id: str | PairedLegOrderScope,
         *,
         exclude_public_ids: Collection[str] = (),
     ) -> VenueEventRow | None:
@@ -33174,9 +33337,14 @@ class SQLAlchemyRepository(Repository):
         valid earlier witness is still recovered. Returns ``None`` when no
         cumulative fill event exists for the order.
         """
+        cid, scope = _unpack_paired_leg_order(client_order_id)
         async with self.session() as s:
             event = await self._max_cumulative_fill_event(
-                s, client_order_id, exclude_public_ids=exclude_public_ids
+                s,
+                cid,
+                exclude_public_ids=exclude_public_ids,
+                scope=scope,
+                dialect=self.dialect_name,
             )
             if event is None:
                 return None

@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import UTC
@@ -17,9 +18,12 @@ from uuid import uuid7
 
 import pytest
 from loguru import logger
+from sqlalchemy import event as sa_event
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateSchema
+from sqlalchemy.schema import DropSchema
 
 from snapper.application.engine import trader as trader_module
 from snapper.application.engine.config import EngineConfigModel
@@ -32,11 +36,13 @@ from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
+from snapper.data.models import Base
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import Order
 from snapper.data.models import OrderBookedFill
 from snapper.data.models import OrderResolutionFact
+from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import VenueEvent
@@ -4873,3 +4879,336 @@ async def test_checkpoint_digest_holds_owner_on_aggregate_overflow(
     assert coord._refuse_failed_recovery_shard(shard)
     assert coord._failed_recovery_identities == {(BTC, "live", WALLET)}
     assert not coord._recovery_certification_failed
+
+
+async def _run_paired_leg_synthetic_id_and_scope_suite(
+    monkeypatch: pytest.MonkeyPatch,
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Exercise synthetic live IDs, missing evidence, scope, replay, and restart."""
+    coord = coordinator(monkeypatch, repo)
+    coord._tracker = SequenceTracker()
+    eng = engine()
+    coord.engines[eng._shard_key] = eng
+    live_fill = fill(trade_id="T-paired-850", status="filled")
+    synthetic_event = coord._live_fill_event(live_fill, eng)
+    assert synthetic_event["id"] > 2_147_483_647
+
+    await coord._project_paired_execution_leg_fill(live_fill, synthetic_event)
+
+    foreign_wallet = str(uuid7())
+    foreign_group_id = str(uuid7())
+    foreign_leg_id = str(uuid7())
+    await repo.insert_paired_execution_group(
+        {
+            "public_id": foreign_group_id,
+            "wallet_public_id": foreign_wallet,
+            "operator_public_id": None,
+            "strategy_id": "pairs-alpha",
+            "policy": "simultaneous",
+            "expected_leg_count": 2,
+            "group_key": "kraken:BTC-USD:live|kraken:ETH-USD:live",
+            "status": "armed",
+            "assembly_deadline": NOW + timedelta(seconds=10),
+            "fill_deadline": NOW + timedelta(seconds=20),
+            "failure_reason": None,
+            "halted_at": None,
+            "created_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 1,
+            "timestamp": NOW,
+        }
+    )
+    await repo.insert_paired_execution_leg(
+        {
+            "public_id": foreign_leg_id,
+            "group_public_id": foreign_group_id,
+            "leg_index": 0,
+            "exchange": "kraken",
+            "mode": "live",
+            "instrument": "BTC-USD",
+            "shard_key": f"kraken.BTC-USD.live.w{foreign_wallet[-12:]}",
+            "side": "buy",
+            "target_qty": 1.0,
+            "signal_public_id": str(uuid7()),
+            "command_public_id": None,
+            "client_order_id": live_fill.client_order_id,
+            "status": "armed",
+            "filled_signed_qty": 0.0,
+            "compensated_signed_qty": 0.0,
+            "compensation_seq": 0,
+            "last_venue_event_id": None,
+            "wallet_public_id": foreign_wallet,
+            "operator_public_id": None,
+            "created_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 2,
+            "timestamp": NOW,
+        }
+    )
+    await coord._project_paired_execution_leg_fill(live_fill, synthetic_event)
+    foreign_legs = await repo.get_current_paired_execution_legs(foreign_group_id)
+    assert foreign_legs[0]["filled_signed_qty"] == 0.0
+    assert foreign_legs[0]["last_venue_event_id"] is None
+
+    own_group_id = str(uuid7())
+    own_leg_id = str(uuid7())
+    await repo.insert_paired_execution_group(
+        {
+            "public_id": own_group_id,
+            "wallet_public_id": WALLET,
+            "operator_public_id": None,
+            "strategy_id": "pairs-alpha",
+            "policy": "simultaneous",
+            "expected_leg_count": 2,
+            "group_key": "kraken:BTC-USD:live|kraken:ETH-USD:live",
+            "status": "armed",
+            "assembly_deadline": NOW + timedelta(seconds=10),
+            "fill_deadline": NOW + timedelta(seconds=20),
+            "failure_reason": None,
+            "halted_at": None,
+            "created_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 3,
+            "timestamp": NOW,
+        }
+    )
+    await repo.insert_paired_execution_leg(
+        {
+            "public_id": own_leg_id,
+            "group_public_id": own_group_id,
+            "leg_index": 0,
+            "exchange": "kraken",
+            "mode": "live",
+            "instrument": "BTC-USD",
+            "shard_key": eng._shard_key,
+            "side": "buy",
+            "target_qty": 1.0,
+            "signal_public_id": str(uuid7()),
+            "command_public_id": None,
+            "client_order_id": live_fill.client_order_id,
+            "status": "armed",
+            "filled_signed_qty": 0.0,
+            "compensated_signed_qty": 0.0,
+            "compensation_seq": 0,
+            "last_venue_event_id": None,
+            "wallet_public_id": WALLET,
+            "operator_public_id": None,
+            "created_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 4,
+            "timestamp": NOW,
+        }
+    )
+
+    await coord._project_paired_execution_leg_fill(live_fill, synthetic_event)
+    after_missing = await repo.get_current_paired_execution_legs(own_group_id)
+    assert after_missing[0]["filled_signed_qty"] == live_fill.size
+    assert after_missing[0]["status"] == "filled"
+    assert after_missing[0]["last_venue_event_id"] is None
+
+    durable_id = await repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": eng._shard_key,
+            "wallet_public_id": WALLET,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": live_fill.client_order_id,
+            "exchange_order_id": live_fill.exchange_order_id,
+            "side": "buy",
+            "status": "filled",
+            "exec_id": live_fill.trade_id,
+            "trade_id": live_fill.trade_id,
+            "fill_price": live_fill.last_price,
+            "fill_size": live_fill.last_size,
+            "cum_fill_size": live_fill.size,
+            "fee": live_fill.fee,
+            "fee_asset": live_fill.fee_asset,
+            "venue_timestamp": NOW,
+            "received_at": NOW,
+            "session_id": SESSION,
+            "sequence_id": 5,
+            "timestamp": NOW,
+        }
+    )
+
+    restarted = coordinator(monkeypatch, repo)
+    restarted._tracker = SequenceTracker()
+    await restarted._reproject_leg_fill(
+        repo,
+        after_missing[0],
+        live_fill.client_order_id,
+        NOW + timedelta(seconds=5),
+    )
+    after_restart = await repo.get_current_paired_execution_legs(own_group_id)
+    assert after_restart[0]["filled_signed_qty"] == live_fill.size
+    assert after_restart[0]["last_venue_event_id"] == durable_id
+
+    async with repo.session() as session:
+        version_count_before = await session.scalar(
+            select(func.count())
+            .select_from(PairedExecutionLeg)
+            .where(PairedExecutionLeg.public_id == own_leg_id)
+        )
+    await coord._project_paired_execution_leg_fill(live_fill, synthetic_event)
+    async with repo.session() as session:
+        version_count_after = await session.scalar(
+            select(func.count())
+            .select_from(PairedExecutionLeg)
+            .where(PairedExecutionLeg.public_id == own_leg_id)
+        )
+    assert version_count_after == version_count_before
+    assert (await repo.get_current_paired_execution_legs(own_group_id))[0][
+        "last_venue_event_id"
+    ] == durable_id
+
+
+async def test_paired_leg_projection_resolves_durable_id_and_isolates_synthetic_id(
+    monkeypatch: pytest.MonkeyPatch,
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Keep synthetic nanosecond IDs local and persist only verified durable watermarks.
+
+    Given: A live coordinator, BTC-USD engine, synthetic nanosecond _live_fill_event,
+        foreign-wallet and own-wallet paired legs, and late/replayed durable witnesses.
+    When: _project_paired_execution_leg_fill and _reproject_leg_fill run.
+    Then: Foreign legs stay untouched, missing evidence leaves last_venue_event_id None,
+        restart heals the durable venue_events.id, and duplicate replay is a no-op.
+    """
+    await _run_paired_leg_synthetic_id_and_scope_suite(monkeypatch, repository)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("PNL_TEST_POSTGRES_URL", "").strip(),
+    reason="opt in with PNL_TEST_POSTGRES_URL pointing to a scratch PostgreSQL database",
+)
+async def test_postgresql_paired_leg_projection_rejects_synthetic_id_and_verifies_durable_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify paired-leg synthetic ID isolation and durable watermark proof on PostgreSQL.
+
+    Given: An isolated private PostgreSQL schema with VenueEvent, Symbol, Instrument,
+        PairedExecutionGroup, and PairedExecutionLeg tables.
+    When: The full synthetic-nanosecond live fill, missing evidence, scope isolation,
+        restart healing, direct durable projection, and duplicate replay suite runs.
+    Then: No asyncpg int32 DataError occurs and only verified durable venue_events IDs
+        are persisted on matching legs.
+    """
+    pg_url = os.environ["PNL_TEST_POSTGRES_URL"].strip()
+    control = SQLAlchemyRepository(pg_url)
+    pg_repo = SQLAlchemyRepository(pg_url)
+    schema = f"paired_850_{uuid7().hex}"
+
+    def configure(dbapi_connection: object, _record: object) -> None:
+        cursor = getattr(dbapi_connection, "cursor")()
+        try:
+            cursor.execute(f'SET search_path TO "{schema}"')
+        finally:
+            cursor.close()
+
+    sa_event.listen(pg_repo.engine.sync_engine, "connect", configure)
+    try:
+        async with control.engine.begin() as connection:
+            await connection.execute(CreateSchema(schema))
+        async with pg_repo.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        await _run_paired_leg_synthetic_id_and_scope_suite(monkeypatch, pg_repo)
+
+        direct_group = str(uuid7())
+        direct_leg = str(uuid7())
+        direct_cid = "cid-direct-pg"
+        coord = coordinator(monkeypatch, pg_repo)
+        coord._tracker = SequenceTracker()
+        eng = engine()
+        coord.engines[eng._shard_key] = eng
+        direct_fill = fill(trade_id="T-direct-pg", status="filled").model_copy(
+            update={"client_order_id": direct_cid}
+        )
+        direct_durable_id = await pg_repo.insert_venue_event(
+            {
+                "event_type": "fill_observed",
+                "shard_key": eng._shard_key,
+                "wallet_public_id": WALLET,
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "mode": "live",
+                "client_order_id": direct_cid,
+                "exchange_order_id": direct_fill.exchange_order_id,
+                "side": "buy",
+                "status": "filled",
+                "exec_id": "T-direct-pg",
+                "trade_id": "T-direct-pg",
+                "fill_price": direct_fill.last_price,
+                "fill_size": direct_fill.last_size,
+                "cum_fill_size": direct_fill.size,
+                "fee": direct_fill.fee,
+                "fee_asset": direct_fill.fee_asset,
+                "venue_timestamp": NOW,
+                "received_at": NOW,
+                "session_id": SESSION,
+                "sequence_id": 9,
+                "timestamp": NOW,
+            }
+        )
+        await pg_repo.insert_paired_execution_group(
+            {
+                "public_id": direct_group,
+                "wallet_public_id": WALLET,
+                "operator_public_id": None,
+                "strategy_id": "pairs-alpha",
+                "policy": "simultaneous",
+                "expected_leg_count": 2,
+                "group_key": "kraken:BTC-USD:live|kraken:ETH-USD:live",
+                "status": "armed",
+                "assembly_deadline": NOW + timedelta(seconds=10),
+                "fill_deadline": NOW + timedelta(seconds=20),
+                "failure_reason": None,
+                "halted_at": None,
+                "created_at": NOW,
+                "session_id": SESSION,
+                "sequence_id": 10,
+                "timestamp": NOW,
+            }
+        )
+        await pg_repo.insert_paired_execution_leg(
+            {
+                "public_id": direct_leg,
+                "group_public_id": direct_group,
+                "leg_index": 0,
+                "exchange": "kraken",
+                "mode": "live",
+                "instrument": "BTC-USD",
+                "shard_key": eng._shard_key,
+                "side": "buy",
+                "target_qty": 1.0,
+                "signal_public_id": str(uuid7()),
+                "command_public_id": None,
+                "client_order_id": direct_cid,
+                "status": "armed",
+                "filled_signed_qty": 0.0,
+                "compensated_signed_qty": 0.0,
+                "compensation_seq": 0,
+                "last_venue_event_id": None,
+                "wallet_public_id": WALLET,
+                "operator_public_id": None,
+                "created_at": NOW,
+                "session_id": SESSION,
+                "sequence_id": 11,
+                "timestamp": NOW,
+            }
+        )
+        await coord._project_paired_execution_leg_fill(
+            direct_fill, coord._live_fill_event(direct_fill, eng)
+        )
+        direct_rows = await pg_repo.get_current_paired_execution_legs(direct_group)
+        assert direct_rows[0]["filled_signed_qty"] == direct_fill.size
+        assert direct_rows[0]["last_venue_event_id"] == direct_durable_id
+    finally:
+        await pg_repo.engine.dispose()
+        try:
+            async with control.engine.begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
+        finally:
+            await control.engine.dispose()
