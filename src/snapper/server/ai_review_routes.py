@@ -567,6 +567,26 @@ async def get_ai_review_aftermath_route(
                 "details": {"review_public_id": review_public_id},
             },
         )
+    return await _read_terminal_aftermath(repo, review_public_id, review, as_of)
+
+
+async def _read_terminal_aftermath(
+    repo: Repository, review_public_id: str, review: AiReviewRow, as_of: datetime
+) -> AiReviewAftermathResponse:
+    """Read the aftermath once the route has established access to the review.
+
+    Args:
+        repo: Repository providing the scoped activity projection.
+        review_public_id: Requested review identifier.
+        review: Review already checked against the caller's access.
+        as_of: Upper time bound captured before the review lookup.
+
+    Returns:
+        Validated activity for the terminal review.
+
+    Raises:
+        HTTPException: If the review is still pending or the projection is missing.
+    """
     if review["status"] not in _TERMINAL_AI_REVIEW_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -673,31 +693,7 @@ async def get_ai_review_detail_route(
                 "details": {"review_public_id": review_public_id},
             },
         )
-    if review["status"] not in _TERMINAL_AI_REVIEW_STATUSES:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "success": False,
-                "error_code": "review_not_terminal",
-                "message": "AI review aftermath is available only after terminal resolution.",
-                "details": {
-                    "review_public_id": review_public_id,
-                    "status": review["status"],
-                },
-            },
-        )
-    aftermath = await repo.get_ai_review_aftermath(review_public_id, as_of=as_of)
-    if aftermath is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "success": False,
-                "error_code": ERROR_REVIEW_NOT_FOUND,
-                "message": _REVIEW_AFTERMATH_NOT_FOUND_MESSAGE,
-                "details": {"review_public_id": review_public_id},
-            },
-        )
-    return AiReviewAftermathResponse.model_validate(aftermath)
+    return await _read_terminal_aftermath(repo, review_public_id, review, as_of)
 
 
 @router.get(
