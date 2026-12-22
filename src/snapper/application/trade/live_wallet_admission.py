@@ -22,6 +22,7 @@ from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_loss_gate import live_loss_refusal
 from snapper.application.trade.live_loss_gate import require_live_loss_admission
+from snapper.application.trade.live_notional import LiveMarkUnavailableError
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import current_live_notional_eur
@@ -31,6 +32,7 @@ from snapper.application.trade.live_notional import require_live_order_notional
 from snapper.application.trade.spot_financing_admission import SpotFinancingContext
 from snapper.application.trade.spot_financing_admission import require_spot_financing_admission
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
@@ -46,10 +48,13 @@ from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import exit_claims
 from snapper.core.live_wallet_risk import pending_quantities
+from snapper.core.live_wallet_risk import spot_valuation_asset
 from snapper.core.live_wallet_risk import uncovered_quantity
 from snapper.core.live_wallet_risk import wallet_exposure_eur
+from snapper.core.strategy_order_cap import CloseInventoryOwner
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import TradeSideEnum
 from snapper.data.live_halt_store import ORDER_COMMAND_TYPES
 from snapper.data.live_halt_store import wallet_reservation_claims
 from snapper.data.live_wallet_inventory import command_wallet_terms
@@ -68,6 +73,8 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import where_open_version
 from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.data.strategy_inventory import StrategyInventoryScope
+from snapper.data.strategy_inventory import load_open_owned_quantity
 
 _VALUATION_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
 
@@ -83,7 +90,7 @@ class LiveWalletSubmitAlreadyStartedError(Exception):
 
 @dataclass(frozen=True)
 class WalletSendRequest:
-    """One order at the send boundary, after precision rounding."""
+    """One order at reservation or after wire precision rounding at the send boundary."""
 
     client_id: str
     terms: WalletOrderTerms
@@ -144,19 +151,23 @@ async def insert_wallet_admitted_command(
             row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
-        raise CapsViolationError(exc.refusal_reason) from exc
+        raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
     except OrderResolutionRefusalError as exc:
         raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
 
 
 def wallet_command_admission(
-    repository: Repository, row: TradeCommandInsertRow
+    repository: Repository,
+    row: TradeCommandInsertRow,
+    *,
+    close_inventory_owner: CloseInventoryOwner | None = None,
 ) -> Callable[[AsyncSession], Awaitable[None]] | None:
     """Create the reservation write for a live Kraken command's own transaction.
 
     Args:
         repository: Current settings, instrument catalog and market evidence.
         row: Executable command that will commit in the same transaction.
+        close_inventory_owner: Verified inventory owner for a capped strategy sale.
 
     Returns:
         A staged admission write for Kraken submits, otherwise None.
@@ -171,8 +182,9 @@ def wallet_command_admission(
             async with asyncio.timeout(5):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
+                request = WalletSendRequest(row["client_order_id"], terms)
                 await reserve_wallet_order(
-                    repository, store, row["client_order_id"], terms, snapshot
+                    repository, store, request, snapshot, close_inventory_owner
                 )
         except LiveSubmitRefusalError:
             raise
@@ -183,12 +195,38 @@ def wallet_command_admission(
     return admit
 
 
+async def _require_owned_close(
+    store: LiveWalletStore,
+    terms: WalletOrderTerms,
+    owner: CloseInventoryOwner,
+    claims: list[WalletOrderTerms],
+) -> None:
+    """Check a capped cash sale against unclaimed ownership at reservation and send.
+
+    Outflows and pending exits can consume the strategy's lot while the wallet
+    still covers the sale. Apply the same asset claims to its booked share.
+    Ownership follows the entry reviews or stored entry signals. A rule-based
+    close needs neither a new review nor an already persisted exit signal.
+    """
+    scope = StrategyInventoryScope(
+        strategy_public_id=owner.strategy_public_id,
+        wallet_public_id=store.wallet_id,
+        exchange=ExchangeEnum.KRAKEN,
+        instrument=terms.instrument,
+        strategy_name=owner.strategy_name,
+        require_reviewed_entry=owner.strategy_public_id is not None,
+    )
+    owned = await load_open_owned_quantity(store.session, scope, datetime.now(UTC))
+    if uncovered_quantity(WalletEvidence({terms.asset: owned}, {}), terms, claims):
+        raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
+
+
 async def reserve_wallet_order(
     repository: Repository,
     store: LiveWalletStore,
-    client_id: str,
-    terms: WalletOrderTerms,
+    request: WalletSendRequest,
     snapshot: WalletSnapshot,
+    close_inventory_owner: CloseInventoryOwner | None = None,
 ) -> None:
     """Check and reserve an order without leaving the caller's wallet transaction.
 
@@ -206,12 +244,12 @@ async def reserve_wallet_order(
     Args:
         repository: Market and instrument evidence for EUR valuation.
         store: Fenced wallet transaction.
-        client_id: Client order ID that identifies the reservation.
-        terms: Exact material to reserve.
+        request: Client order ID and exact material to reserve.
         snapshot: Account quantities to check against, with their account.
+        close_inventory_owner: Inventory owner resolved from the enabled strategy policy.
     """
     reservations = await store.reservations()
-    request = WalletSendRequest(client_id, terms)
+    client_id, terms = request.client_id, request.terms
     halt_order = _halt_order(store, request)
     episode = await require_fenced_live_halt_admission(store.session, halt_order)
     await require_live_loss_admission(store.session, halt_order, snapshot.account_id)
@@ -227,6 +265,17 @@ async def reserve_wallet_order(
         store, halt_order, snapshot, terms, claims
     ):
         _require_covered_exit(terms, evidence, claims, latched=True, contested_only=True)
+    if (
+        close_inventory_owner is not None
+        and terms.side == TradeSideEnum.SELL
+        and terms.leverage is None
+        and terms.reduces is not None
+    ):
+        await _require_owned_close(store, terms, close_inventory_owner, claims.exits(evidence))
+        if close_inventory_owner.strategy_public_id is not None:
+            intent["close_inventory_strategy_public_id"] = close_inventory_owner.strategy_public_id
+        else:
+            intent["close_inventory_name"] = close_inventory_owner.strategy_name
     upper_eur = await _require_exposure(repository, store, request, evidence, claims)
     store.session.add(
         LiveWalletReservation(
@@ -286,6 +335,10 @@ async def claim_wallet_send(
         store, halt_order, snapshot, terms, claims
     )
     _require_covered_exit(terms, snapshot.evidence, claims, latched=stopped)
+    if reservation.close_inventory_owner is not None:
+        await _require_owned_close(
+            store, terms, reservation.close_inventory_owner, claims.exits(snapshot.evidence)
+        )
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
     key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)
     await require_wallet_dispatch_guard(
@@ -397,11 +450,26 @@ def _require_covered_exit(
     latched: bool,
     contested_only: bool = False,
 ) -> None:
-    """Defer a fully held latched exit when competing orders claim its inventory."""
+    """Refuse an exit the wallet can't cover, and tell a passing cause from a lasting one.
+
+    An exit that the wallet holds in full, while other orders claim part of it,
+    is refused with a retryable code, because those claims end. An exit larger
+    than the holding is refused for good.
+
+    Args:
+        terms: Exact terms of the order.
+        evidence: Holdings the exit is checked against.
+        claims: What every other reservation of the wallet claims.
+        latched: Whether a stop holds the order. Its refusal then counts as
+            evidence of the stop.
+        contested_only: Leave an exit larger than the holding to a later check.
+    """
     if not _closes_only(terms) or not uncovered_quantity(evidence, terms, claims.exits(evidence)):
         return
-    if latched and not uncovered_quantity(evidence, terms, []):
-        raise LiveSubmitRefusalError(LIVE_HALT_REDUCTION_UNPROVEN)
+    if not uncovered_quantity(evidence, terms, []):
+        raise LiveSubmitRefusalError(
+            LIVE_HALT_REDUCTION_UNPROVEN if latched else LIVE_WALLET_EXIT_CONTESTED
+        )
     if not contested_only:
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
 
@@ -528,23 +596,51 @@ async def _position_mark(
 def _cash_mark_id(asset: str, catalog: _Catalog) -> str:
     """Select the instrument that values a spot balance, in EUR when it trades there."""
     marks = {(base, quote): instrument_id for instrument_id, base, quote in catalog.values()}
-    return marks.get((asset, SETTLEMENT_CURRENCY)) or marks[(asset, _CASH_QUOTE)]
+    mark_id = marks.get((asset, SETTLEMENT_CURRENCY)) or marks.get((asset, _CASH_QUOTE))
+    if mark_id is None:
+        raise LiveMarkUnavailableError(f"{asset} has no EUR or USD pair on Kraken")
+    return mark_id
+
+
+def _refusal(reason: str, detail: str) -> LiveSubmitRefusalError:
+    """Build a named wallet refusal and log the affected asset."""
+    logger.warning("Live wallet refuses an order with {}: {}", reason, detail)
+    return LiveSubmitRefusalError(reason, detail)
+
+
+def _unresolved_detail(evidence: WalletEvidence) -> str:
+    """Format unresolved balance rows for operator diagnostics."""
+    return ", ".join(f"{name}: {reason}" for name, reason in evidence.unresolved.items())
+
+
+async def _cash_value(
+    repository: Repository, asset: str, quantity: Decimal, catalog: _Catalog
+) -> Decimal:
+    """Value one spot or Earn balance, refusing by name what has no current value."""
+    underlying = spot_valuation_asset(asset)
+    if underlying == SETTLEMENT_CURRENCY:
+        return Decimal(0)
+    try:
+        if underlying == _CASH_QUOTE:
+            return await marked_usd_cash_eur(repository, quantity)
+        return await marked_kraken_notional(
+            repository, _cash_mark_id(underlying, catalog), quantity
+        )
+    except LiveMarkUnavailableError as exc:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, f"{asset}: {exc}") from exc
 
 
 async def _gross_positions(
     repository: Repository, evidence: WalletEvidence, catalog: _Catalog
 ) -> Decimal:
-    """Mark spot assets and gross margin quantities using current EUR valuation."""
+    """Mark spot assets, Earn balances and gross margin quantities using current EUR valuation."""
+    if evidence.unresolved:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, _unresolved_detail(evidence))
     with localcontext(_VALUATION_CONTEXT):
         gross = Decimal(0)
         for asset, quantity in evidence.inventory.items():
-            if not quantity:
-                continue
-            if asset == _CASH_QUOTE:
-                gross += await marked_usd_cash_eur(repository, quantity)
-                continue
-            mark_id = _cash_mark_id(asset, catalog)
-            gross += await marked_kraken_notional(repository, mark_id, quantity)
+            if quantity:
+                gross += await _cash_value(repository, asset, quantity, catalog)
         for native, position in evidence.margin.items():
             quantity = position.long + position.short
             if quantity:

@@ -49,6 +49,8 @@ class StrategyInventoryScope:
         exchange: Venue of the traded instrument.
         instrument: Native symbol of the traded instrument.
         strategy_name: Name stored on the signals of a strategy without reviews.
+        require_reviewed_entry: For a reviewed wallet close, count only approved
+            entries dispatched by the strategy on the same wallet and instrument.
     """
 
     strategy_public_id: str | None
@@ -56,6 +58,7 @@ class StrategyInventoryScope:
     exchange: str
     instrument: str
     strategy_name: str | None = None
+    require_reviewed_entry: bool = False
 
     def __post_init__(self) -> None:
         """Require exactly one proof of ownership.
@@ -155,9 +158,22 @@ def _ownership_proof(scope: StrategyInventoryScope) -> ColumnElement[bool]:
         signal must name the instrument of the order itself.
     """
     if scope.strategy_name is None:
-        return and_(
+        review = and_(
             AiReview.public_id == TradeCommand.ai_review_public_id,
             AiReview.strategy_public_id == scope.strategy_public_id,
+        )
+        if not scope.require_reviewed_entry:
+            return review
+        return and_(
+            review,
+            TradeCommand.source_surface == "strategy",
+            TradeCommand.signal_public_id.is_not(None),
+            TradeCommand.exchange == scope.exchange,
+            TradeCommand.instrument == scope.instrument,
+            AiReview.wallet_public_id == scope.wallet_public_id,
+            AiReview.instrument_public_id == Order.instrument_public_id,
+            AiReview.status == "resolved_approved",
+            AiReview.decision == "approve",
         )
     return and_(
         TradeCommand.source_surface == "strategy",

@@ -47,6 +47,7 @@ from snapper.application.engine.coordinator_lifecycle import cancel_and_join
 from snapper.application.engine.coordinator_lifecycle import join_cleanup
 from snapper.application.engine.coordinator_lifecycle import retain_failure
 from snapper.application.engine.coordinator_lifecycle import supervise_workers
+from snapper.application.engine.gap_coverage import replay_covers_executions
 from snapper.application.engine.guard_scanner import PairedExecutionGuardScanner
 from snapper.application.engine.rollover_certification import project_legacy_spot_rollovers
 from snapper.application.engine.service import InstrumentSpec
@@ -60,12 +61,20 @@ from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLO
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
+from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import fill_scalars_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
+from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
+from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.process_manager.models import RegisterableProcess
@@ -112,6 +121,7 @@ from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import ExchangeEnum
@@ -133,7 +143,9 @@ from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import RefusedFillEvidence
 from snapper.data.order_resolution_store import guard_row_for_order
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import AccrualLedgerInsertRow
@@ -142,6 +154,7 @@ from snapper.data.repository_types import BookedFillInsertRow
 from snapper.data.repository_types import CheckpointUpsertRow
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import InstrumentSpecRow
+from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PairedExecutionGroupInsertRow
 from snapper.data.repository_types import PairedExecutionGroupRow
@@ -363,6 +376,7 @@ class CheckpointRecoveryContext:
     mode: str
     strategy_tag: str | None
     wallet_public_id: str
+    now: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -550,6 +564,7 @@ class TraderCoordinator(RegisterableProcess):
         self._projection_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._trusted_recovery_shards: set[str] = set()
         self._recovery_baseline_shards: set[str] = set()
+        self._diverged_live_fill_shards: set[str] = set()
         self._failed_recovery_shard_prefixes: set[tuple[str, str, str, str]] = set()
         self._failed_recovery_identities: set[tuple[str, str, str]] = set()
         self._recovery_certification_failed = False
@@ -878,9 +893,15 @@ class TraderCoordinator(RegisterableProcess):
         """
         now = datetime.now(UTC)
         if self.order_resolution is not None and isinstance(self.repository, SQLAlchemyRepository):
-            await self.order_resolution.restore_unbookable_fills(
+            conflicts = await self.order_resolution.restore_unbookable_fills(
                 self.repository, self._venue_gap_shard_is_local
             )
+            for shard_key, wallet_public_id, anchor in conflicts:
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_public_id or None,
+                    anchor=anchor,
+                )
         recovered_shards = await self._recover_from_checkpoints(now)
         await self._recover_from_executions(now, recovered_shards)
         await self._recover_venue_event_gaps(now)
@@ -956,6 +977,7 @@ class TraderCoordinator(RegisterableProcess):
         self._projection_locks.clear()
         self._trusted_recovery_shards.clear()
         self._recovery_baseline_shards.clear()
+        self._diverged_live_fill_shards.clear()
         self._failed_recovery_shard_prefixes.clear()
         self._failed_recovery_identities.clear()
         self._checkpoint_recovered_shard_keys.clear()
@@ -1075,9 +1097,26 @@ class TraderCoordinator(RegisterableProcess):
         authoritative ``venue_events`` and are idempotent no-ops when the live
         path already applied them.
         """
-        event = await repository.get_max_cumulative_fill_venue_event(client_order_id)
+        reviewed_ids = (
+            self.order_resolution.reviewed_fill_ids_for(
+                leg["wallet_public_id"], leg["exchange"], client_order_id, leg["instrument"]
+            )
+            if self.order_resolution is not None and leg["wallet_public_id"]
+            else frozenset()
+        )
+        event = (
+            await repository.get_max_cumulative_fill_venue_event(
+                client_order_id, exclude_public_ids=reviewed_ids
+            )
+            if reviewed_ids
+            else await repository.get_max_cumulative_fill_venue_event(client_order_id)
+        )
         if event is not None:
-            cum_fill_size = event["cum_fill_size"] or 0.0
+            raw_cum = event.get("cum_fill_size")
+            if not optional_cumulative_fill_size_is_usable(raw_cum):
+                self._handle_unusable_paired_leg_witness(client_order_id, event)
+                return
+            cum_fill_size = float(raw_cum) if raw_cum is not None else 0.0
             signed_qty = cum_fill_size if leg["side"] == TradeSideEnum.BUY else -cum_fill_size
             new_status = (
                 PairedExecutionLegStatusEnum.FILLED.value
@@ -1095,12 +1134,31 @@ class TraderCoordinator(RegisterableProcess):
                 last_venue_event_id=event["id"],
             )
         if _bootstrap_settings.paired_execution_guard_enabled:
-            await repository.reproject_paired_execution_leg_compensation(
-                leg["public_id"],
-                now,
-                self._tracker.session_id,
-                self._tracker.next_sequence(f"paired.comp.recover.{leg['public_id']}"),
-            )
+            try:
+                await repository.reproject_paired_execution_leg_compensation(
+                    leg["public_id"],
+                    now,
+                    self._tracker.session_id,
+                    self._tracker.next_sequence(f"paired.comp.recover.{leg['public_id']}"),
+                )
+            except UnusableFillAmountError as exc:
+                logger.error(
+                    "ZMQTrader: refusing paired-leg compensation recovery for {}: {}",
+                    leg["public_id"],
+                    exc,
+                )
+                self._recovery_certification_failed = True
+
+    def _handle_unusable_paired_leg_witness(
+        self, client_order_id: str, event: VenueEventRow
+    ) -> None:
+        """Fail certification when an unreviewed unusable paired-leg witness appears."""
+        logger.error(
+            "ZMQTrader: refusing paired-leg recovery for {}: unusable cum_fill_size={!r}",
+            client_order_id,
+            event.get("cum_fill_size"),
+        )
+        self._recovery_certification_failed = True
 
     async def _recover_paired_execution_guard_state(self) -> None:
         """Rebuild paired-execution guard in-memory state from the DB on startup.
@@ -1236,15 +1294,82 @@ class TraderCoordinator(RegisterableProcess):
                 logger.exception(
                     f"ZMQTrader: checkpoint recovery failed for {checkpoint['shard_key']}"
                 )
-                await self._record_recovery_shard_failure(
-                    checkpoint["shard_key"],
-                    durable_wallet_public_id=checkpoint.get("wallet_public_id") or None,
-                    anchor=checkpoint.get("checkpoint_at"),
+                await self._record_checkpoint_failure(
+                    checkpoint["shard_key"], checkpoint.get("wallet_public_id"), checkpoint, now=now
                 )
                 continue
             if engine_key is not None:
                 recovered.add(engine_key)
         return recovered
+
+    async def _has_conflicting_symbol_lineage(
+        self,
+        engine: TradingEngineService,
+        anchors: Sequence[datetime],
+        *,
+        checkpoint_shard: str | None = None,
+    ) -> bool:
+        """Reject a historical owner that differs from the selected engine's catalog identity."""
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return False
+        expected = engine.instrument_specs.get(engine.instrument, {}).get("public_id")
+        try:
+            resolved = set(
+                await self.repository.get_recovery_symbol_owners(
+                    engine.instrument, engine.exchange, anchors, checkpoint_shard
+                )
+            )
+        except Exception:
+            logger.exception(
+                "ZMQTrader: cannot verify recovery symbol history on {}", engine._shard_key
+            )
+        else:
+            if expected:
+                resolved.add(expected)
+            if len(resolved) <= 1:
+                return False
+            logger.error(
+                "ZMQTrader: refusing mixed instrument identities {} on {}",
+                resolved,
+                engine._shard_key,
+            )
+        self._recovery_certification_failed = True
+        self._trusted_recovery_shards.discard(engine._shard_key)
+        return True
+
+    async def _resolve_failure_instrument_public_id(
+        self,
+        instrument: str,
+        exchange_str: str,
+        anchors: Sequence[datetime],
+        checkpoint_shard: str | None = None,
+    ) -> str | None:
+        """Resolve one unambiguous canonical instrument ID across candidate timestamps."""
+        repository = cast(SQLAlchemyRepository, self.repository)
+        if checkpoint_shard is not None:
+            try:
+                owners = await repository.get_recovery_symbol_owners(
+                    instrument, exchange_str, anchors, checkpoint_shard
+                )
+            except Exception:
+                logger.exception(
+                    "ZMQTrader: checkpoint owner lookup failed on {}", checkpoint_shard
+                )
+                return None
+            return next(iter(owners)) if len(owners) == 1 else None
+        resolved: set[str] = set()
+        for candidate in anchors:
+            try:
+                instrument_public_id = await repository.get_instrument_public_id_by_symbol(
+                    native_symbol=instrument,
+                    exchange=exchange_str,
+                    as_of=candidate,
+                )
+            except Exception:
+                return None
+            if instrument_public_id is not None:
+                resolved.add(instrument_public_id)
+        return next(iter(resolved)) if len(resolved) == 1 else None
 
     async def _record_recovery_shard_failure(
         self,
@@ -1252,6 +1377,8 @@ class TraderCoordinator(RegisterableProcess):
         *,
         durable_wallet_public_id: str | None = None,
         anchor: datetime | None = None,
+        candidate_anchors: Sequence[datetime] = (),
+        include_checkpoint_history: bool = False,
     ) -> None:
         """Attribute a failed recovery candidate to its aggregate group.
 
@@ -1262,8 +1389,9 @@ class TraderCoordinator(RegisterableProcess):
         rename-proof and wallet-cache-proof — with the shard-key prefix
         kept as a secondary net for same-boot spellings. When canonical
         attribution is itself unavailable (unparsable key, unresolved
-        wallet or instrument), the WHOLE certification fails instead:
-        an unattributable failure must block everything.
+        wallet, missing or contradictory instrument across anchors), the
+        WHOLE certification fails instead: an unattributable failure must
+        block everything.
 
         Args:
             shard_key: The failed recovery candidate.
@@ -1271,8 +1399,13 @@ class TraderCoordinator(RegisterableProcess):
                 (e.g. from its checkpoint row) — preferred over the
                 boot-time wallet-short cache, which renames and
                 collisions can poison.
-            anchor: Temporal anchor for the instrument resolution
+            anchor: Primary temporal anchor for the instrument resolution
                 (e.g. the checkpoint's own timestamp); defaults to now.
+            candidate_anchors: Additional observation timestamps to check so
+                a single unambiguous catalog identity survives pre-catalog
+                or post-retirement sibling rows.
+            include_checkpoint_history: Include observations already covered by
+                the checkpoint when attributing a rejected delta.
         """
         parsed = self._parse_shard_key(shard_key)
         if parsed is None:
@@ -1289,14 +1422,12 @@ class TraderCoordinator(RegisterableProcess):
         )
         instrument_public_id = None
         if isinstance(self.repository, SQLAlchemyRepository):
-            try:
-                instrument_public_id = await self.repository.get_instrument_public_id_by_symbol(
-                    native_symbol=instrument,
-                    exchange=exchange_str,
-                    as_of=anchor or datetime.now(UTC),
-                )
-            except Exception:
-                instrument_public_id = None
+            anchors = tuple(
+                dict.fromkeys((*((anchor,) if anchor is not None else ()), *candidate_anchors))
+            ) or (datetime.now(UTC),)
+            instrument_public_id = await self._resolve_failure_instrument_public_id(
+                instrument, exchange_str, anchors, shard_key if include_checkpoint_history else None
+            )
         if not wallet_public_id or instrument_public_id is None:
             logger.warning(
                 f"ZMQTrader: failed recovery candidate {shard_key} cannot be "
@@ -1309,6 +1440,47 @@ class TraderCoordinator(RegisterableProcess):
             identities = set()
             self._failed_recovery_identities = identities
         identities.add((instrument_public_id, mode_str, wallet_public_id))
+
+    @staticmethod
+    def _checkpoint_fill_anchor(checkpoint: TradeProjectionCheckpointRow | None) -> datetime | None:
+        """Use fill evidence even when a checkpoint's net quantity and totals are zero."""
+        if checkpoint is None:
+            return None
+        try:
+            aliases = json.loads(checkpoint.get("seen_exec_ids") or "[]")
+        except json.JSONDecodeError:
+            return checkpoint["checkpoint_at"]
+        if (
+            checkpoint.get("position_qty")
+            or checkpoint.get("turnover")
+            or checkpoint.get("realized_pnl")
+            or checkpoint.get("entry_price") is not None
+            or checkpoint.get("position_opened_at") is not None
+            or aliases != []
+        ):
+            return checkpoint["checkpoint_at"]
+        return None
+
+    async def _record_checkpoint_failure(
+        self,
+        shard_key: str,
+        wallet_public_id: str | None,
+        checkpoint: TradeProjectionCheckpointRow | None,
+        *,
+        now: datetime | None = None,
+        events: Sequence[VenueEventRow] = (),
+    ) -> None:
+        """Attribute a rejection against the restart catalog and all durable fills."""
+        restart = now or datetime.now(UTC)
+        await self._record_recovery_shard_failure(
+            shard_key,
+            durable_wallet_public_id=wallet_public_id or None,
+            anchor=self._checkpoint_fill_anchor(checkpoint),
+            candidate_anchors=(
+                (restart, *self._event_recovery_anchors(events, restart)) if events else (restart,)
+            ),
+            include_checkpoint_history=True,
+        )
 
     async def _recover_checkpoint_row(
         self,
@@ -1333,15 +1505,18 @@ class TraderCoordinator(RegisterableProcess):
         delta_events = await self._load_checkpoint_delta_events(checkpoint, shard_key)
         if delta_events is None:
             return None
-        await self._validate_checkpoint_delta(context, checkpoint, delta_events)
-        if not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(delta_events))
+        if not self._validate_checkpoint_delta(
+            context, delta_events
+        ) or not await self._live_checkpoint_delta_has_unique_fills(context, delta_events):
             self._checkpoint_recovered_shard_keys.add(shard_key)
             self._checkpoint_recovered_shard_wallets[shard_key] = context.wallet_public_id
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=context.wallet_public_id,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, context.wallet_public_id, checkpoint, now=now, events=delta_events
             )
+            return None
+        engine = await self._checkpoint_recovery_engine(context, checkpoint)
+        if engine is None:
             return None
         delta_events = self._bookable_recovery_events(delta_events)
         await self._resolve_contract_fill_units(delta_events)
@@ -1373,8 +1548,8 @@ class TraderCoordinator(RegisterableProcess):
         return await self._complete_checkpoint_recovery(
             context,
             checkpoint,
-            fill_state_certain=fill_state_certain,
-            accruals_certain=accruals_certain,
+            engine,
+            certain=fill_state_certain and accruals_certain,
         )
 
     async def _checkpoint_version_allows_restore(
@@ -1412,7 +1587,13 @@ class TraderCoordinator(RegisterableProcess):
         await self._record_recovery_shard_failure(
             context.shard_key,
             durable_wallet_public_id=context.wallet_public_id or None,
-            anchor=checkpoint.get("checkpoint_at"),
+            anchor=(
+                checkpoint["checkpoint_at"]
+                if known_older
+                else self._checkpoint_fill_anchor(checkpoint)
+            ),
+            candidate_anchors=(context.now or datetime.now(UTC),),
+            include_checkpoint_history=True,
         )
         return False
 
@@ -1461,10 +1642,8 @@ class TraderCoordinator(RegisterableProcess):
         exchange, instrument, mode, wallet_short, strategy_tag = parsed_shard
         if exchange not in get_args(OrderExchange):
             logger.warning(f"ZMQTrader: Checkpoint exchange {exchange} not valid, skipping")
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=checkpoint.get("wallet_public_id") or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, checkpoint.get("wallet_public_id"), checkpoint, now=now
             )
             return None
         wallet_public_id = checkpoint.get(
@@ -1475,6 +1654,7 @@ class TraderCoordinator(RegisterableProcess):
             checkpoint["checkpoint_at"] or now,
         )
         return CheckpointRecoveryContext(
+            now=now,
             shard_key=shard_key,
             exchange=exchange,
             instrument=instrument,
@@ -1483,12 +1663,11 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id=wallet_public_id,
         )
 
-    async def _validate_checkpoint_delta(
+    def _validate_checkpoint_delta(
         self,
         context: CheckpointRecoveryContext,
-        checkpoint: TradeProjectionCheckpointRow,
         delta_events: list[VenueEventRow],
-    ) -> None:
+    ) -> bool:
         """Apply fail-closed identity and payload checks to checkpoint delta events."""
         parsed_shard = self._parse_shard_key(context.shard_key)
         wallet_short = parsed_shard[3] if parsed_shard is not None else ""
@@ -1530,18 +1709,15 @@ class TraderCoordinator(RegisterableProcess):
         delta_fills = [
             event for event in delta_events if event.get("event_type") == "fill_observed"
         ]
-        if not self._fill_events_sound(delta_fills):
+        if not self._fill_events_sound(self._unreviewed_fill_events(delta_fills)):
             logger.warning(
                 f"ZMQTrader: checkpoint {context.shard_key} delta replay carries malformed or "
                 f"identity-conflicting fill payloads — leaving the identity UNCERTIFIED "
                 f"(an attributable malformed row quarantines only its own identity, not "
                 f"the whole node)"
             )
-            await self._record_recovery_shard_failure(
-                context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
-            )
+            return False
+        return True
 
     async def _live_checkpoint_delta_has_unique_fills(
         self, context: CheckpointRecoveryContext, events: list[VenueEventRow]
@@ -1552,6 +1728,8 @@ class TraderCoordinator(RegisterableProcess):
         try:
             for event in events:
                 if event["event_type"] != "fill_observed":
+                    continue
+                if self.order_resolution.is_owner_reviewed(event):
                     continue
                 aliases = {
                     alias for alias in (event.get("exec_id"), event.get("trade_id")) if alias
@@ -1611,15 +1789,12 @@ class TraderCoordinator(RegisterableProcess):
         )
         return False
 
-    async def _complete_checkpoint_recovery(
+    async def _checkpoint_recovery_engine(
         self,
         context: CheckpointRecoveryContext,
         checkpoint: TradeProjectionCheckpointRow,
-        *,
-        fill_state_certain: bool,
-        accruals_certain: bool,
-    ) -> str | None:
-        """Restore, register, and certify the engine for one checkpoint."""
+    ) -> TradingEngineService | None:
+        """Bind the entire durable fill history before restoring a checkpoint or its delta."""
         engine = await self._create_engine_for_recovery(
             context.instrument,
             context.exchange,
@@ -1628,12 +1803,29 @@ class TraderCoordinator(RegisterableProcess):
             operator_public_id=checkpoint.get("operator_public_id") or "",
         )
         if engine is None:
-            await self._record_recovery_shard_failure(
-                context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                context.shard_key, context.wallet_public_id, checkpoint, now=context.now
             )
             return None
+        anchor = self._checkpoint_fill_anchor(checkpoint)
+        anchors = (anchor,) if anchor is not None else ()
+        if await self._has_conflicting_symbol_lineage(
+            engine, anchors, checkpoint_shard=context.shard_key
+        ):
+            self._checkpoint_recovered_shard_keys.add(context.shard_key)
+            self._checkpoint_recovered_shard_wallets[context.shard_key] = context.wallet_public_id
+            return None
+        return engine
+
+    async def _complete_checkpoint_recovery(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+        engine: TradingEngineService,
+        *,
+        certain: bool,
+    ) -> str:
+        """Restore, register, and certify the engine for one checkpoint."""
         self._restore_engine_from_shard(engine, context.shard_key, context.instrument)
         engine_key = self._build_engine_key(
             context.instrument,
@@ -1643,12 +1835,10 @@ class TraderCoordinator(RegisterableProcess):
         )
         self._register_recovered_engine(engine_key, engine)
         if context.shard_key not in self._projection_identities:
-            await self._record_recovery_shard_failure(
-                context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                context.shard_key, context.wallet_public_id, checkpoint, now=context.now
             )
-        elif fill_state_certain and accruals_certain:
+        elif certain:
             self._trusted_recovery_shards.add(context.shard_key)
         logger.info(
             f"ZMQTrader: Recovered {engine_key} from checkpoint: "
@@ -1881,6 +2071,7 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 context.wallet_public_id,
                 context.checkpoint,
+                now=context.now,
             )
         if await repository.shard_has_accruals(
             context.wallet_public_id,
@@ -1897,6 +2088,46 @@ class TraderCoordinator(RegisterableProcess):
             return False
         events = await repository.get_venue_events_after(context.shard_key, 0)
         return await self._overlay_checkpoint_fill_gap(context, events)
+
+    async def _gap_replay_safe(
+        self,
+        shard_key: str,
+        wallet: str,
+        events: list[VenueEventRow],
+        context: CheckpointGapContext | None = None,
+        *,
+        candidate_anchors: Sequence[datetime] = (),
+    ) -> bool:
+        """Quarantine incomplete venue histories before replacing any existing exposure."""
+        checkpoint = context.checkpoint if context is not None else None
+        try:
+            aliases = set(json.loads(checkpoint["seen_exec_ids"] or "[]")) if checkpoint else set()
+            if shard_key in self.trade_service.known_shard_keys():
+                aliases.update(self.trade_service._shards[shard_key].seen_exec_ids)
+            if await replay_covers_executions(
+                cast(SQLAlchemyRepository, self.repository), shard_key, wallet, events, aliases
+            ):
+                return True
+        except Exception as exc:
+            if isinstance(exc, ExecutionChainError):
+                self._recovery_certification_failed = True
+            logger.error("ZMQTrader: execution coverage lookup failed on {}: {}", shard_key, exc)
+        logger.error(
+            "ZMQTrader: incomplete venue replay on {}; holding for reconciliation", shard_key
+        )
+        self._trusted_recovery_shards.discard(shard_key)
+        self._consumed_venue_event_watermarks[shard_key] = (
+            (checkpoint["last_venue_event_id"] or 0) if checkpoint else 0
+        )
+        if context is not None:
+            await self._record_checkpoint_failure(
+                shard_key, wallet, checkpoint, now=context.now, events=events
+            )
+        else:
+            await self._record_recovery_shard_failure(
+                shard_key, durable_wallet_public_id=wallet, candidate_anchors=candidate_anchors
+            )
+        return False
 
     async def _overlay_checkpoint_fill_gap(
         self,
@@ -1933,22 +2164,20 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
-        if not self._fill_events_sound(gap_fills):
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(gap_fills))
+        if not self._fill_events_sound(self._unreviewed_fill_events(gap_fills)):
             logger.warning(
                 f"ZMQTrader: {context.shard_key} full-history gap replay carries malformed "
                 f"or identity-conflicting fill payloads — leaving the identity "
                 f"UNCERTIFIED (an attributable malformed row quarantines only its "
                 f"own identity, not the whole node)"
             )
-            anchor = (
-                context.checkpoint.get("checkpoint_at")
-                if context.checkpoint is not None
-                else context.now
-            )
-            await self._record_recovery_shard_failure(
+            await self._record_checkpoint_failure(
                 context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=anchor,
+                context.wallet_public_id,
+                context.checkpoint,
+                now=context.now,
+                events=events,
             )
             return False
         attributed = {
@@ -1970,18 +2199,17 @@ class TraderCoordinator(RegisterableProcess):
             )
             return False
         events = self._bookable_recovery_events(events)
+        if not await self._gap_replay_safe(
+            context.shard_key, context.wallet_public_id, events, context
+        ):
+            return False
         await self._resolve_contract_fill_units(events)
         await self._resolve_spot_fill_financing(events)
-        anchor = (
-            context.checkpoint.get("checkpoint_at")
-            if context.checkpoint is not None
-            else context.now
-        )
         projection = await self._project_fills_or_quarantine(
             context.shard_key,
             events,
             wallet_public_id=context.wallet_public_id or None,
-            anchor=anchor,
+            anchor=context,
         )
         if projection is None:
             return False
@@ -2001,6 +2229,8 @@ class TraderCoordinator(RegisterableProcess):
         shard_key: str,
         wallet_public_id: str,
         checkpoint: TradeProjectionCheckpointRow | None,
+        *,
+        now: datetime | None = None,
     ) -> bool:
         """Validate durable fill evidence behind a no-gap checkpoint.
 
@@ -2033,6 +2263,7 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id: The checkpoint's resolved full wallet.
             checkpoint: The recovered checkpoint row; ``None`` (legacy
                 direct calls) is treated as not fill-bearing.
+            now: Catalog snapshot time for recovery failure attribution.
 
         Returns:
             True when the checkpoint is certification-eligible on the
@@ -2066,7 +2297,7 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id,
             checkpoint,
             events,
-            fill_events,
+            now,
         ):
             return False
         if not self._checkpoint_fill_wallet_certain(shard_key, wallet_public_id, fill_events):
@@ -2076,6 +2307,7 @@ class TraderCoordinator(RegisterableProcess):
             wallet_public_id,
             checkpoint,
             self._bookable_recovery_events(events),
+            now,
         )
 
     @staticmethod
@@ -2099,9 +2331,10 @@ class TraderCoordinator(RegisterableProcess):
         wallet_public_id: str,
         checkpoint: TradeProjectionCheckpointRow,
         events: list[VenueEventRow],
-        fill_events: list[VenueEventRow],
+        now: datetime | None,
     ) -> bool:
         """Validate shard identity and fill payloads for checkpoint evidence."""
+        fill_events = [event for event in events if event.get("event_type") == "fill_observed"]
         parsed = self._parse_shard_key(shard_key)
         if parsed is not None and not self._venue_events_match_shard(
             events, parsed[0], parsed[1], parsed[2]
@@ -2113,17 +2346,16 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._recovery_certification_failed = True
             return False
-        if not self._fill_events_sound(fill_events):
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(fill_events))
+        if not self._fill_events_sound(self._unreviewed_fill_events(fill_events)):
             logger.warning(
                 f"ZMQTrader: checkpoint {shard_key} durable fill payloads are "
                 f"malformed or disagree under a shared venue identity — leaving the "
                 f"identity UNCERTIFIED (an attributable malformed row quarantines "
                 f"only its own identity, not the whole node)"
             )
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+            await self._record_checkpoint_failure(
+                shard_key, wallet_public_id, checkpoint, now=now, events=events
             )
             return False
         return True
@@ -2162,17 +2394,16 @@ class TraderCoordinator(RegisterableProcess):
         wallet_public_id: str,
         checkpoint: TradeProjectionCheckpointRow,
         events: list[VenueEventRow],
+        now: datetime | None = None,
     ) -> bool:
         """Require restored fill state to equal the durable full-history fold."""
         try:
             projection, rollovers = await self._checkpoint_fill_projection(
                 shard_key, wallet_public_id, checkpoint, events
             )
-        except AmbiguousSpotFinancingError:
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+        except AmbiguousSpotFinancingError, UnusableFillAmountError:
+            await self._record_checkpoint_failure(
+                shard_key, wallet_public_id, checkpoint, now=now, events=events
             )
             return False
         shard = self.trade_service._get_or_create_shard(shard_key)
@@ -2352,7 +2583,8 @@ class TraderCoordinator(RegisterableProcess):
         """Validate durable fill payloads before any replay consumes them.
 
         Three guarantees: every fill carries finite, positive economics
-        (a zero/negative/non-finite size or price is a corrupted row —
+        (a zero/negative/non-finite size or price, or a non-finite fee, is
+        a corrupted row —
         folding it would fabricate position state); every fill carries a
         canonical ``buy``/``sell`` side (``venue_events.side`` is nullable
         and — unlike every other side-bearing table — carries no CHECK
@@ -2373,12 +2605,21 @@ class TraderCoordinator(RegisterableProcess):
             fill_price = event.get("fill_price")
             side = str(event.get("side") or "").lower()
             if (
-                not isinstance(fill_size, int | float)
-                or not isinstance(fill_price, int | float)
-                or not math.isfinite(fill_size)
-                or not math.isfinite(fill_price)
-                or fill_size <= 0
-                or fill_price <= 0
+                fill_size is None
+                or fill_price is None
+                or not fill_amounts_are_usable(
+                    fill_size,
+                    fill_price,
+                    event.get("fee"),
+                    context=FillUsabilityContext(
+                        instrument=event["instrument"],
+                        exchange=event["exchange"],
+                        side=side,
+                        fee_asset=event.get("fee_asset"),
+                        multiplier=parse_positive_decimal(event.get("linear_contract_size")),
+                    ),
+                )
+                or not optional_cumulative_fill_size_is_usable(event.get("cum_fill_size"))
                 or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
             ):
                 return False
@@ -2436,6 +2677,10 @@ class TraderCoordinator(RegisterableProcess):
 
     async def _recover_venue_event_gap(self, shard_key: str, now: datetime) -> None:
         """Recover one venue-only gap without blocking the remaining shards."""
+        scopes = getattr(self, "_gap_recovery_scopes", None)
+        if scopes is None:
+            scopes = {}
+            self._gap_recovery_scopes = scopes
         try:
             rebuilt = await self._rebuild_shard_if_gapped(shard_key, now)
             if not rebuilt:
@@ -2443,13 +2688,27 @@ class TraderCoordinator(RegisterableProcess):
             if shard_key in self._projection_identities:
                 self._trusted_recovery_shards.add(shard_key)
             else:
-                await self._record_recovery_shard_failure(shard_key, anchor=now)
+                wallet_id, anchor, candidates = scopes.get(shard_key, (None, now, ()))
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_id,
+                    anchor=anchor,
+                    candidate_anchors=candidates,
+                )
         except Exception as e:
             logger.error(
                 f"ZMQTrader: venue-event gap rebuild failed for {shard_key}: {e}; skipping"
             )
             self._trusted_recovery_shards.discard(shard_key)
-            await self._record_recovery_shard_failure(shard_key, anchor=now)
+            wallet_id, anchor, candidates = scopes.get(shard_key, (None, now, ()))
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=wallet_id,
+                anchor=anchor,
+                candidate_anchors=candidates,
+            )
+        finally:
+            scopes.pop(shard_key, None)
 
     def _venue_events_match_shard(
         self,
@@ -2511,25 +2770,63 @@ class TraderCoordinator(RegisterableProcess):
         context = await self._load_gap_recovery_context(shard_key, now)
         if context is None:
             return False
-        resolved_engine = await self._resolve_gap_recovery_engine(context, now)
-        if resolved_engine is None:
-            return False
-        engine, created = resolved_engine
-        context = replace(context, events=self._bookable_recovery_events(context.events))
-        await self._resolve_contract_fill_units(context.events)
-        await self._resolve_spot_fill_financing(context.events)
-        if (
-            await self._project_fills_or_quarantine(
-                shard_key,
-                context.events,
-                wallet_public_id=context.effective_wallet or None,
-                anchor=now,
+        recovery_anchors = self._event_recovery_anchors(context.events, now)
+        recovery_anchor = recovery_anchors[0]
+        scopes = getattr(self, "_gap_recovery_scopes", None)
+        if scopes is not None:
+            scopes[shard_key] = (
+                context.effective_wallet or None,
+                recovery_anchor,
+                recovery_anchors,
             )
-            is None
-        ):
+        try:
+            resolved_engine = await self._resolve_gap_recovery_engine(context, recovery_anchor)
+            if resolved_engine is None:
+                return False
+            engine, created = resolved_engine
+            if await self._has_conflicting_symbol_lineage(engine, recovery_anchors):
+                return False
+            raw_has_fills = any(e["event_type"] == "fill_observed" for e in context.events)
+            bookable_events = self._bookable_recovery_events(context.events)
+            if raw_has_fills and not any(
+                e["event_type"] == "fill_observed" for e in bookable_events
+            ):
+                return False
+            context = replace(context, events=bookable_events)
+            if not await self._gap_replay_safe(
+                shard_key,
+                context.effective_wallet,
+                context.events,
+                candidate_anchors=recovery_anchors,
+            ):
+                return False
+            await self._resolve_contract_fill_units(context.events)
+            await self._resolve_spot_fill_financing(context.events)
+            if (
+                await self._project_fills_or_quarantine(
+                    shard_key,
+                    context.events,
+                    wallet_public_id=context.effective_wallet or None,
+                    anchor=recovery_anchor,
+                    candidate_anchors=recovery_anchors,
+                )
+                is None
+            ):
+                self._trusted_recovery_shards.discard(shard_key)
+                return False
+            self._apply_gap_recovery(context, engine, created=created)
+        except Exception as e:
+            logger.error(
+                f"ZMQTrader: venue-event gap rebuild failed for {shard_key}: {e}; skipping"
+            )
             self._trusted_recovery_shards.discard(shard_key)
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=context.effective_wallet or None,
+                anchor=recovery_anchor,
+                candidate_anchors=recovery_anchors,
+            )
             return False
-        self._apply_gap_recovery(context, engine, created=created)
         return True
 
     async def _load_gap_recovery_context(
@@ -2558,20 +2855,36 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             self._trusted_recovery_shards.discard(shard_key)
             return None
+        recovery_anchors = self._event_recovery_anchors(events, now)
+        recovery_anchor = recovery_anchors[0]
         effective_wallet = await self._validated_gap_recovery_wallet(
             shard_key,
             wallet_short,
             events,
-            now,
+            recovery_anchor,
         )
         if effective_wallet is None:
             return None
-        if await repository.shard_has_accruals(
-            effective_wallet,
-            exchange_str,
-            mode_str,
-            now,
-        ):
+        try:
+            has_accruals = await repository.shard_has_accruals(
+                effective_wallet,
+                exchange_str,
+                mode_str,
+                now,
+            )
+        except Exception as e:
+            logger.error(
+                f"ZMQTrader: venue-event gap accrual check failed for {shard_key}: {e}; skipping"
+            )
+            self._trusted_recovery_shards.discard(shard_key)
+            await self._record_recovery_shard_failure(
+                shard_key,
+                durable_wallet_public_id=effective_wallet,
+                anchor=recovery_anchor,
+                candidate_anchors=recovery_anchors,
+            )
+            return None
+        if has_accruals:
             logger.warning(
                 f"ZMQTrader: {shard_key} has a venue-event fill gap but carries funding "
                 f"accruals; leaving to status-quo recovery (R9 rebuild is spot-scoped)"
@@ -2580,7 +2893,8 @@ class TraderCoordinator(RegisterableProcess):
             await self._record_recovery_shard_failure(
                 shard_key,
                 durable_wallet_public_id=effective_wallet,
-                anchor=now,
+                anchor=recovery_anchor,
+                candidate_anchors=recovery_anchors,
             )
             return None
         return GapRecoveryContext(
@@ -2619,7 +2933,8 @@ class TraderCoordinator(RegisterableProcess):
             self._trusted_recovery_shards.discard(shard_key)
             return None
         rebuild_fills = [event for event in events if event.get("event_type") == "fill_observed"]
-        if not self._fill_events_sound(rebuild_fills):
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(rebuild_fills))
+        if not self._fill_events_sound(self._unreviewed_fill_events(rebuild_fills)):
             logger.warning(
                 f"ZMQTrader: {shard_key} venue-only rebuild carries malformed or "
                 f"identity-conflicting fill payloads — leaving the identity "
@@ -2627,8 +2942,14 @@ class TraderCoordinator(RegisterableProcess):
                 f"identity, not the whole node)"
             )
             self._trusted_recovery_shards.discard(shard_key)
+            fallback_wallet = wallet_public_id or (
+                next(iter(event_wallets)) if len(event_wallets) == 1 else ""
+            )
             await self._record_recovery_shard_failure(
-                shard_key, durable_wallet_public_id=wallet_public_id or None, anchor=now
+                shard_key,
+                durable_wallet_public_id=fallback_wallet or None,
+                anchor=now,
+                candidate_anchors=self._event_recovery_anchors(events, now),
             )
             return None
         attributed_fill_wallets = {
@@ -2651,7 +2972,10 @@ class TraderCoordinator(RegisterableProcess):
             )
             self._trusted_recovery_shards.discard(shard_key)
             await self._record_recovery_shard_failure(
-                shard_key, durable_wallet_public_id=effective_wallet or None, anchor=now
+                shard_key,
+                durable_wallet_public_id=effective_wallet or None,
+                anchor=now,
+                candidate_anchors=self._event_recovery_anchors(events, now),
             )
             return None
         return effective_wallet
@@ -2704,6 +3028,7 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 durable_wallet_public_id=context.effective_wallet,
                 anchor=now,
+                candidate_anchors=self._event_recovery_anchors(context.events, now),
             )
             return None
         return engine, created
@@ -3388,11 +3713,13 @@ class TraderCoordinator(RegisterableProcess):
         if engine is None:
             return
         shard_key = engine._shard_key
+        replay_anchor = self._execution_recovery_anchor(fills)
         if not await self._execution_recovery_shard_matches(
             engine,
             expected_shard_key,
             wallet_public_id,
             fills[0],
+            anchor=replay_anchor,
         ):
             return
         replay_events = await self._sound_execution_replay_events(
@@ -3400,7 +3727,9 @@ class TraderCoordinator(RegisterableProcess):
             fills,
             wallet_public_id,
         )
-        if replay_events is None:
+        if replay_events is None or await self._has_conflicting_symbol_lineage(
+            engine, self._execution_recovery_anchors(fills)
+        ):
             return
         for event in replay_events:
             self.trade_service.apply_venue_event(event)
@@ -3422,7 +3751,7 @@ class TraderCoordinator(RegisterableProcess):
             engine,
             shard_key,
             wallet_public_id,
-            fills[0].get("timestamp"),
+            replay_anchor,
         )
         logger.info(
             f"ZMQTrader: Recovered {engine_key} via full-replay shadow: "
@@ -3447,12 +3776,34 @@ class TraderCoordinator(RegisterableProcess):
             operator_public_id=operator_public_id,
         )
 
+    @staticmethod
+    def _execution_recovery_anchors(fills: Sequence[ExecutionRow]) -> tuple[datetime, ...]:
+        """Return sorted unique execution timestamps (falling back to receipt time)."""
+        return tuple(
+            sorted(
+                {
+                    anchor
+                    for fill_row in fills
+                    if (anchor := fill_row.get("executed_at") or fill_row.get("timestamp"))
+                    is not None
+                }
+            )
+        )
+
+    @classmethod
+    def _execution_recovery_anchor(cls, fills: Sequence[ExecutionRow]) -> datetime | None:
+        """Return the earliest execution timestamp (falling back to receipt time)."""
+        anchors = cls._execution_recovery_anchors(fills)
+        return anchors[0] if anchors else None
+
     async def _execution_recovery_shard_matches(
         self,
         engine: TradingEngineService,
         expected_shard_key: str | None,
         wallet_public_id: str,
         first_fill: ExecutionRow,
+        *,
+        anchor: datetime | None = None,
     ) -> bool:
         """Reject a recreated engine that diverges from durable bucket lineage."""
         shard_key = engine._shard_key
@@ -3464,16 +3815,20 @@ class TraderCoordinator(RegisterableProcess):
             f"failed and skipping the replay (a divergent shard must never "
             f"certify as truth)"
         )
-        anchor = first_fill.get("timestamp")
+        failure_anchor = (
+            anchor
+            if anchor is not None
+            else first_fill.get("executed_at") or first_fill.get("timestamp")
+        )
         await self._record_recovery_shard_failure(
             expected_shard_key,
             durable_wallet_public_id=wallet_public_id or None,
-            anchor=anchor,
+            anchor=failure_anchor,
         )
         await self._record_recovery_shard_failure(
             shard_key,
             durable_wallet_public_id=wallet_public_id or None,
-            anchor=anchor,
+            anchor=failure_anchor,
         )
         return False
 
@@ -3491,16 +3846,35 @@ class TraderCoordinator(RegisterableProcess):
             self._build_replay_venue_event(engine, fill_row, synthetic_id=start_id + offset)
             for offset, fill_row in enumerate(fills)
         ]
-        if self._fill_events_sound(replay_events):
+        replay_anchors = self._execution_recovery_anchors(fills)
+        replay_anchor = replay_anchors[0] if replay_anchors else None
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(replay_events))
+        if self._fill_events_sound(self._unreviewed_fill_events(replay_events)):
             replay_events = self._bookable_recovery_events(replay_events)
-            await self._resolve_contract_fill_units(replay_events)
+            try:
+                await self._resolve_contract_fill_units(replay_events)
+            except ValueError as exc:
+                logger.warning(
+                    "ZMQTrader: {} execution-replay missing historical contract terms ({}) — "
+                    "holding shard for reconciliation",
+                    shard_key,
+                    exc,
+                )
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_public_id or None,
+                    anchor=replay_anchor,
+                    candidate_anchors=replay_anchors,
+                )
+                return None
             await self._resolve_spot_fill_financing(replay_events)
             if (
                 await self._project_fills_or_quarantine(
                     shard_key,
                     replay_events,
                     wallet_public_id=wallet_public_id or None,
-                    anchor=fills[0].get("timestamp"),
+                    anchor=replay_anchor,
+                    candidate_anchors=replay_anchors,
                 )
                 is None
             ):
@@ -3516,7 +3890,8 @@ class TraderCoordinator(RegisterableProcess):
         await self._record_recovery_shard_failure(
             shard_key,
             durable_wallet_public_id=wallet_public_id or None,
-            anchor=fills[0].get("timestamp"),
+            anchor=replay_anchor,
+            candidate_anchors=replay_anchors,
         )
         return None
 
@@ -5117,12 +5492,23 @@ class TraderCoordinator(RegisterableProcess):
             return None
         return OrderResolutionGuard(OrderResolutionStore(self.repository))
 
+    def _unreviewed_fill_events(self, events: list[VenueEventRow]) -> list[VenueEventRow]:
+        """Omit live fill observations explicitly covered by an audited owner reset."""
+        guard = getattr(self, "order_resolution", None)
+        if guard is None:
+            return events
+        return [event for event in events if not guard.is_owner_reviewed(event)]
+
     def _bookable_recovery_events(self, events: list[VenueEventRow]) -> list[VenueEventRow]:
         """Validate full evidence first, then omit held fills from the position fold."""
         guard = getattr(self, "order_resolution", None)
         if guard is None:
             return events
-        return [event for event in events if not guard.blocks_replay(event)]
+        return [
+            event
+            for event in events
+            if not guard.blocks_replay(event) and not guard.is_owner_reviewed(event)
+        ]
 
     async def _rebuild_order_resolution(self) -> None:
         """Rebuild the guards from durable state after recovery; a restart clears none.
@@ -5159,6 +5545,7 @@ class TraderCoordinator(RegisterableProcess):
         shard_key = await self._recovered_booking_shard(key, scope, events)
         if shard_key is None:
             return
+        await self._enrich_futures_multipliers(self._unreviewed_fill_events(events))
         confirmed = self._confirmed_booking_fills(events)
         if confirmed is None:
             logger.error("Refusing conflicting recovered fill evidence for {}", client_order_id)
@@ -5189,7 +5576,7 @@ class TraderCoordinator(RegisterableProcess):
 
     def _confirmed_booking_fills(self, events: list[VenueEventRow]) -> list[VenueEventRow] | None:
         """Only collapse redeliveries that agree on their complete durable fill witness."""
-        if not self._fill_events_sound(events):
+        if not self._fill_events_sound(self._unreviewed_fill_events(events)):
             return None
         fills = self._bookable_recovery_events(events)
         unique = self.trade_service.dedup_fill_events(fills)
@@ -5292,9 +5679,11 @@ class TraderCoordinator(RegisterableProcess):
             )
             return False, None
         try:
-            if self._refuse_failed_recovery_shard(row["shard_key"]):
-                raise ValueError(f"unverified live fill checkpoint for order {key.client_order_id}")
+            if not self._live_booking_scope_available(row):
+                return False, None
             witness = await self._find_live_fill_witness(venue_event, aliases)
+            if self._fill_scope_diverged(row["shard_key"]):
+                return False, None
             if witness is None or self._pending_fill_alias_conflicts(row, aliases):
                 raise ValueError(f"live fill aliases conflict for order {key.client_order_id}")
             cached_alias = not aliases.isdisjoint(
@@ -5310,6 +5699,14 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             raise
         return True, row
+
+    def _live_booking_scope_available(self, row: BookedFillInsertRow) -> bool:
+        """Hold local divergence separately from a failed boot recovery."""
+        if self._fill_scope_diverged(row["shard_key"]):
+            return False
+        if self._refuse_failed_recovery_shard(row["shard_key"]):
+            raise ValueError(f"unverified live fill checkpoint for order {row['client_order_id']}")
+        return True
 
     def _pending_fill_alias_conflicts(self, row: BookedFillInsertRow, aliases: set[str]) -> bool:
         """Check for a pending alias belonging to another order in the same scope."""
@@ -5335,10 +5732,10 @@ class TraderCoordinator(RegisterableProcess):
             The earliest immutable witness, or None for absent or conflicting evidence.
         """
         repository = cast(SQLAlchemyRepository, self.repository)
-        events = await repository.get_live_fill_venue_events_touching_aliases(
-            event["shard_key"], aliases
-        )
         wallet = canonical_wallet(event["wallet_public_id"] or "")
+        events = await repository.get_live_fill_venue_events_touching_aliases(
+            event["shard_key"], aliases, wallet
+        )
         scope = (wallet, event["exchange"], event["instrument"], event["mode"])
         witnesses: list[VenueEventRow] = []
         for candidate in events:
@@ -5370,8 +5767,48 @@ class TraderCoordinator(RegisterableProcess):
             and not aliases.isdisjoint(seen)
         )
 
+    @staticmethod
+    def _unbookable_guard_row(key: GuardKey, fill: ExecutionData) -> OrderResolutionGuardInsertRow:
+        """Build a guard row whose quantity stays finite even for corrupt fill payloads."""
+        quantity = float(fill.size) if cumulative_fill_size_is_usable(fill.size) else 0.0
+        return {
+            "wallet_public_id": key.wallet_public_id,
+            "exchange": key.exchange,
+            "client_order_id": key.client_order_id,
+            "instrument": fill.instrument,
+            "side": fill.side,
+            "quantity": quantity,
+            "opened_at": datetime.now(UTC),
+        }
+
+    @staticmethod
+    def _event_recovery_anchors(
+        events: Sequence[VenueEventRow], fallback: datetime
+    ) -> tuple[datetime, ...]:
+        """Return sorted unique fill observation timestamps for historical symbol lookup."""
+        fill_times = sorted(
+            {
+                event.get("venue_timestamp") or event["received_at"]
+                for event in events
+                if event.get("event_type") == "fill_observed"
+            }
+        )
+        return tuple(fill_times) if fill_times else (fallback,)
+
+    @classmethod
+    def _event_recovery_anchor(
+        cls, events: Sequence[VenueEventRow], fallback: datetime
+    ) -> datetime:
+        """Resolve the earliest fill observation timestamp for historical symbol lookup."""
+        return cls._event_recovery_anchors(events, fallback)[0]
+
     async def _refuse_fill_without_exec_id(
-        self, guard: OrderResolutionGuard, key: GuardKey, fill: ExecutionData
+        self,
+        guard: OrderResolutionGuard,
+        key: GuardKey,
+        fill: ExecutionData,
+        *,
+        refused_fill: RefusedFillEvidence | None = None,
     ) -> None:
         """Refuse a live fill without a venue execution id, hold its guard and alert."""
         logger.error(
@@ -5388,15 +5825,24 @@ class TraderCoordinator(RegisterableProcess):
         )
         try:
             await guard.park_unbookable_fill(
-                {
-                    "wallet_public_id": key.wallet_public_id,
-                    "exchange": key.exchange,
-                    "client_order_id": key.client_order_id,
-                    "instrument": fill.instrument,
-                    "side": fill.side,
-                    "quantity": fill.size,
-                    "opened_at": datetime.now(UTC),
-                }
+                self._unbookable_guard_row(key, fill), refused_fill=refused_fill
+            )
+        except Exception:
+            self._recovery_certification_failed = True
+            raise
+
+    async def _park_unusable_fill_guard(
+        self,
+        guard: OrderResolutionGuard,
+        key: GuardKey,
+        fill: ExecutionData,
+        *,
+        refused_fill: RefusedFillEvidence | None = None,
+    ) -> None:
+        """Persist a review hold for a live fill carrying unusable amounts."""
+        try:
+            await guard.park_unusable_fill(
+                self._unbookable_guard_row(key, fill), refused_fill=refused_fill
             )
         except Exception:
             self._recovery_certification_failed = True
@@ -5516,6 +5962,7 @@ class TraderCoordinator(RegisterableProcess):
                 or (cleared and command.client_order_id is None)
             ):
                 terminal = self._live_fill_event(fill, engine)
+                terminal["id"] = self.trade_service.next_synthetic_event_id(shard_key)
                 terminal["event_type"] = "order_terminal"
                 self.trade_service.apply_venue_event(terminal)
                 await self._commit_checkpoint(shard_key)
@@ -5548,37 +5995,111 @@ class TraderCoordinator(RegisterableProcess):
         if engine is None:
             self._quarantine_unowned_fill(fill)
             return
-        if fill.last_size == 0 and fill.fee == 0 and 0 <= fill.size < math.inf:
+        if fill.last_size == 0 and fill.fee == 0 and cumulative_fill_size_is_usable(fill.size):
+            if self._fill_scope_diverged(engine._shard_key):
+                if fill.status == FillStatusEnum.FILLED:
+                    await self._project_paired_execution_leg_terminal(
+                        fill.client_order_id,
+                        PairedExecutionLegStatusEnum.FILLED.value,
+                        fill.exchange_order_id,
+                    )
+                return
             await self._handle_execution_status(engine, fill)
             return
-        venue_event = self._live_fill_event(fill, engine)
+        await self._process_owned_fill(parsed.exchange, fill, engine)
+
+    def _fill_scope_diverged(self, shard_key: str) -> bool:
+        """Hold every strategy sharing a diverged recovery scope until recovery resets."""
+        diverged = getattr(self, "_diverged_live_fill_shards", ())
+        if shard_key in diverged:
+            return True
+        parsed = parse_shard_key(shard_key)
+        return parsed is not None and any(
+            other is not None and other[:4] == parsed[:4]
+            for other in map(parse_shard_key, diverged)
+        )
+
+    async def _process_owned_fill(
+        self, exchange: str, fill: ExecutionData, engine: TradingEngineService
+    ) -> None:
+        """Resolve, admit, apply, and shadow-fold one live fill on an owned healthy shard."""
+        venue_event = await self._prepare_live_fill_event(fill, engine)
+        if venue_event is None:
+            return
+        if self._fill_scope_diverged(engine._shard_key):
+            await self._project_quarantined_delivery(fill, venue_event)
+            return
         engine_fill = await self._engine_fill_with_durable_alias(fill, engine, venue_event)
         admitted, booked_fill = await self._admit_live_booking(engine, engine_fill, venue_event)
         if fill.status == FillStatusEnum.FILLED:
             self._retire_rearmable_cid(fill.client_order_id)
+        if admitted:
+            await self._resolve_contract_fill_units([venue_event])
+            await self._resolve_spot_fill_financing([venue_event])
+        if self._fill_scope_diverged(engine._shard_key):
+            await self._project_held_fill(fill, venue_event)
+            return
         if not admitted:
             return
-        await self._resolve_contract_fill_units([venue_event])
-        await self._resolve_spot_fill_financing([venue_event])
+        before, _ = spot_pool_before_fill(
+            engine.exchange,
+            engine.position_qty,
+            engine.pool_spot_financing,
+            venue_event.get("spot_financing"),
+        )
         applied = await self._apply_live_fill(fill, engine_fill, engine, venue_event)
         if applied is None:
             return
         if applied:
-            if booked_fill is not None:
-                self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
-            logger.info(
-                f"ZMQTrader: Fill applied - {fill.client_order_id} "
-                f"{fill.side} {fill.last_size}@{fill.last_price} "
-                f"{fill.instrument} on {parsed.exchange} "
-                f"(pos={engine.position_qty:.6f}, status={fill.status})"
-            )
-            await self._sync_fill_to_trade_service(fill, engine, venue_event)
-            await self._resolve_order_guard(fill.client_order_id)
+            await self._record_applied_fill(fill, engine, venue_event, booked_fill, before)
         else:
             logger.info(
                 f"ZMQTrader: Duplicate fill ignored - {fill.client_order_id} "
-                f"trade_id={fill.trade_id} {fill.instrument} on {parsed.exchange}"
+                f"trade_id={fill.trade_id} {fill.instrument} on {exchange}"
             )
+
+    async def _project_quarantined_delivery(
+        self, fill: ExecutionData, event: VenueEventRow
+    ) -> None:
+        """Project only a matching durable delivery, even if a sibling strategy is held."""
+        try:
+            durable = await self._durable_order_fill(event)
+        except ValueError as exc:
+            logger.error("Unproven paired fill on held shard {}: {}", event["shard_key"], exc)
+            return
+        if durable is not None:
+            await self._project_paired_execution_leg_fill(fill, durable)
+
+    async def _project_held_fill(self, fill: ExecutionData, event: VenueEventRow) -> None:
+        """Keep paired exposure visible during quarantine without advancing the checkpoint.
+
+        A publication with no durable native alias cannot establish leg progress.
+        For proven aliases the leg projection guards its own cumulative quantity
+        against duplicate and out-of-order delivery.
+        """
+        if event["exec_id"] or event["trade_id"]:
+            await self._project_paired_execution_leg_fill(fill, event)
+
+    async def _record_applied_fill(
+        self,
+        fill: ExecutionData,
+        engine: TradingEngineService,
+        venue_event: VenueEventRow,
+        booked_fill: BookedFillInsertRow | None,
+        before: float,
+    ) -> None:
+        """Record an engine-applied fill, fold it synchronously, and resolve its guard if healthy."""
+        if booked_fill is not None:
+            self._unbooked_fills.setdefault(engine._shard_key, []).append(booked_fill)
+        logger.info(
+            f"ZMQTrader: Fill applied - {fill.client_order_id} "
+            f"{fill.side} {fill.last_size}@{fill.last_price} "
+            f"{fill.instrument} on {engine.exchange} "
+            f"(pos={engine.position_qty:.6f}, status={fill.status})"
+        )
+        await self._sync_fill_to_trade_service(fill, engine, venue_event, before)
+        if not self._refuse_failed_recovery_shard(engine._shard_key):
+            await self._resolve_order_guard(fill.client_order_id)
 
     def _parse_valid_order_status_topic(
         self, topic: str, order_status: OrderData
@@ -5926,38 +6447,174 @@ class TraderCoordinator(RegisterableProcess):
             )
         return False
 
-    async def _sync_fill_to_trade_service(
-        self, fill: ExecutionData, engine: TradingEngineService, venue_event: VenueEventRow
-    ) -> None:
-        """Shadow-write fill to TradeService and persist checkpoint.
+    def _fold_live_fill_to_shadow(
+        self, engine: TradingEngineService, venue_event: VenueEventRow, before: float
+    ) -> tuple[float, float, bool] | None:
+        """Fold one engine-applied fill into TradeService synchronously and verify agreement."""
+        shard_key = engine._shard_key
+        old_qty = self.trade_service.get_position(shard_key).position_qty
+        shadow_event = cast(
+            VenueEventRow,
+            {**venue_event, "id": self.trade_service.next_synthetic_event_id(shard_key)},
+        )
+        was_seen = self.trade_service.has_seen_fill_alias(shadow_event)
+        try:
+            dust_closed = self.trade_service.close_superseded_spot_dust(shadow_event)
+            if not math.isfinite(before) or before != (0.0 if dust_closed else old_qty):
+                return None
+            self.trade_service.apply_venue_event(shadow_event)
+        except Exception as exc:
+            logger.warning(
+                "ZMQTrader: shadow fold raised for {} on {}: {}",
+                venue_event.get("client_order_id"),
+                shard_key,
+                exc,
+            )
+            return None
+        new_qty = self.trade_service.get_position(shard_key).position_qty
+        applied = (
+            not was_seen
+            and self.trade_service.has_seen_fill_alias(shadow_event)
+            and self.trade_service.last_venue_event_id(shard_key) >= shadow_event["id"]
+            and math.isfinite(new_qty)
+            and new_qty == engine.position_qty
+        )
+        if not applied:
+            return None
+        return old_qty, new_qty, dust_closed
 
-        Applies the enriched venue event to TradeService, syncs the
-        position cycle lifecycle to DB, and writes a checkpoint for
-        durable recovery. ``old_qty`` is sampled BEFORE
-        :meth:`TradeService.apply_venue_event` and ``new_qty`` AFTER so
-        that :meth:`_sync_position_cycle_on_fill` can classify the
-        transition via :meth:`TradeService._detect_cycle_transition`. A fill
-        that supersedes a dust remainder first closes that remainder's cycle,
-        so the new financing opens its own.
+    async def _quarantine_diverged_live_fill(
+        self,
+        engine: TradingEngineService,
+        fill: ExecutionData,
+        venue_event: VenueEventRow,
+    ) -> None:
+        """Fail closed on one shard when shadow folding skips or diverges after engine mutation."""
+        shard_key = engine._shard_key
+        aliases = set(fill_aliases(venue_event))
+        wallet = canonical_wallet(engine.wallet_public_id)
+        remaining = [
+            row
+            for row in self._unbooked_fills.get(shard_key, ())
+            if not (
+                canonical_wallet(row["wallet_public_id"]) == wallet
+                and row["exchange"] == engine.exchange
+                and row["client_order_id"] == fill.client_order_id
+                and row["exec_key"] in aliases
+            )
+        ]
+        if remaining:
+            self._unbooked_fills[shard_key] = remaining
+        else:
+            self._unbooked_fills.pop(shard_key, None)
+        self._trusted_recovery_shards.discard(shard_key)
+        self._diverged_live_fill_shards.add(shard_key)
+        await self._record_recovery_shard_failure(
+            shard_key,
+            durable_wallet_public_id=engine.wallet_public_id or None,
+            anchor=fill.executed_at or fill.timestamp,
+        )
+        logger.critical(
+            "ZMQTrader: shadow projection skipped or diverged after engine fill {} "
+            "on {} — withholding booking, checkpoint and watermark",
+            fill.client_order_id,
+            shard_key,
+        )
+
+    async def _sync_fill_to_trade_service(
+        self,
+        fill: ExecutionData,
+        engine: TradingEngineService,
+        venue_event: VenueEventRow,
+        before: float,
+    ) -> None:
+        """Shadow-write fill to TradeService synchronously and persist checkpoint.
+
+        Uses previously resolved aliases when assigning a private monotonic shadow
+        sequence, then folds superseded-dust closure and the fill with no
+        ``await`` in between so concurrent expiry/status events cannot outpace
+        the shadow watermark. Keeps ``venue_event["id"]`` intact as the durable
+        DB witness id for downstream financing and paired-leg projections.
 
         Args:
             fill: Execution fill data from ZMQ.
             engine: Engine that processed the fill (for shard_key).
             venue_event: Fill economics with contract terms resolved where required.
+            before: Engine quantity before application, excluding superseded dust.
         """
         shard_key = engine._shard_key
-        old_qty = self.trade_service.get_position(shard_key).position_qty
-        if engine.mode != ExecutionModeEnum.LIVE:
-            await self._resolve_live_fill_aliases(venue_event)
-        if self.trade_service.close_superseded_spot_dust(venue_event):
+        folded = self._fold_live_fill_to_shadow(engine, venue_event, before)
+        if folded is None:
+            await self._quarantine_diverged_live_fill(engine, fill, venue_event)
+            await self._project_held_fill(fill, venue_event)
+            return
+        old_qty, new_qty, dust_closed = folded
+        if dust_closed:
             await self._sync_position_cycle_on_fill(engine, old_qty, 0.0, fill)
             old_qty = 0.0
-        self.trade_service.apply_venue_event(venue_event)
         await self._project_paired_execution_leg_fill(fill, venue_event)
-        pos = self.trade_service.get_position(shard_key)
-        new_qty = pos.position_qty
         await self._sync_position_cycle_on_fill(engine, old_qty, new_qty, fill)
-        await self._persist_checkpoint(shard_key, consumed_fill=fill)
+        if not self._refuse_failed_recovery_shard(shard_key):
+            await self._persist_checkpoint(shard_key, consumed_fill=fill)
+
+    async def _prepare_live_fill_event(
+        self, fill: ExecutionData, engine: TradingEngineService
+    ) -> VenueEventRow | None:
+        """Validate live fill amounts against event-time contract terms before booking."""
+        if not fill_scalars_are_usable(
+            fill.last_size, fill.last_price, fill.fee
+        ) or not cumulative_fill_size_is_usable(fill.size):
+            await self._hold_unusable_fill(engine, fill)
+            return None
+        venue_event = self._live_fill_event(fill, engine)
+        if engine.exchange == ExchangeEnum.KRAKEN_FUTURES:
+            await self._enrich_futures_multipliers([venue_event])
+            if venue_event.get("linear_contract_size") is None:
+                await self._hold_unusable_fill(engine, fill, venue_event=venue_event)
+                return None
+        if not fill_amounts_are_usable(
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+            context=FillUsabilityContext(
+                instrument=fill.instrument,
+                exchange=fill.exchange,
+                side=fill.side,
+                fee_asset=fill.fee_asset,
+                multiplier=venue_event.get("linear_contract_size"),
+            ),
+        ):
+            await self._hold_unusable_fill(engine, fill, venue_event=venue_event)
+            return None
+        return venue_event
+
+    async def _lookup_contract_multiplier(self, instrument: str, as_of: datetime) -> Decimal | None:
+        """Resolve one Kraken Futures linear contract multiplier at ``as_of``."""
+        public_id = await self.repository.get_instrument_public_id_by_symbol(
+            native_symbol=instrument, exchange=ExchangeEnum.KRAKEN_FUTURES, as_of=as_of
+        )
+        spec = (
+            await self.repository.get_instrument_spec(public_id, as_of=as_of) if public_id else None
+        )
+        if not isinstance(spec, dict):
+            return None
+        return linear_contract_size(
+            spec["quantity_unit"], spec.get("contract_payoff_model"), spec["contract_size"]
+        )
+
+    async def _enrich_futures_multipliers(self, events: list[VenueEventRow]) -> None:
+        """Attach available historical linear contract multipliers before fill validation."""
+        for event in events:
+            if (
+                event.get("exchange") != ExchangeEnum.KRAKEN_FUTURES
+                or event.get("event_type") != "fill_observed"
+                or event.get("linear_contract_size") is not None
+            ):
+                continue
+            as_of = event.get("venue_timestamp") or event["received_at"]
+            multiplier = await self._lookup_contract_multiplier(event["instrument"], as_of)
+            if multiplier is not None:
+                event["linear_contract_size"] = multiplier
 
     async def _resolve_contract_fill_units(self, events: list[VenueEventRow]) -> None:
         """Attach linear contract terms effective at each futures fill's venue time."""
@@ -5965,28 +6622,81 @@ class TraderCoordinator(RegisterableProcess):
             if (
                 event["exchange"] != ExchangeEnum.KRAKEN_FUTURES
                 or event["event_type"] != "fill_observed"
+                or event.get("linear_contract_size") is not None
             ):
                 continue
             as_of = event["venue_timestamp"] or event["received_at"]
             instrument = event["instrument"]
-            public_id = await self.repository.get_instrument_public_id_by_symbol(
-                native_symbol=instrument, exchange=ExchangeEnum.KRAKEN_FUTURES, as_of=as_of
-            )
-            spec = (
-                await self.repository.get_instrument_spec(public_id, as_of=as_of)
-                if public_id
-                else None
-            )
-            multiplier = (
-                linear_contract_size(
-                    spec["quantity_unit"], spec.get("contract_payoff_model"), spec["contract_size"]
-                )
-                if spec is not None
-                else None
-            )
+            multiplier = await self._lookup_contract_multiplier(instrument, as_of)
             if multiplier is None:
                 raise ValueError(f"Missing linear contract terms for {instrument} at {as_of}")
             event["linear_contract_size"] = multiplier
+
+    async def _hold_fill_shard(self, engine: TradingEngineService, fill: ExecutionData) -> None:
+        """Withhold a shard's projection because one of its fills was not booked."""
+        self._trusted_recovery_shards.discard(engine._shard_key)
+        await self._record_recovery_shard_failure(
+            engine._shard_key,
+            durable_wallet_public_id=engine.wallet_public_id or None,
+            anchor=fill.executed_at or fill.timestamp,
+        )
+
+    @staticmethod
+    def _refused_fill_evidence(
+        fill: ExecutionData, venue_event: VenueEventRow | None
+    ) -> RefusedFillEvidence:
+        """Capture exact refused live fill identity and scalars for reset receipts."""
+        return RefusedFillEvidence(
+            public_id=(venue_event.get("public_id") or None) if venue_event is not None else None,
+            exec_id=venue_event.get("exec_id") if venue_event is not None else fill.trade_id,
+            trade_id=venue_event.get("trade_id") if venue_event is not None else fill.trade_id,
+            exchange_order_id=fill.exchange_order_id,
+            fill_size=fill.last_size,
+            fill_price=fill.last_price,
+            fee=fill.fee,
+            fee_asset=fill.fee_asset,
+            cum_fill_size=fill.size,
+        )
+
+    async def _hold_unusable_fill(
+        self,
+        engine: TradingEngineService,
+        fill: ExecutionData,
+        *,
+        venue_event: VenueEventRow | None = None,
+    ) -> None:
+        """Refuse a fill whose amounts would corrupt the position, hold its shard and alert.
+
+        The order's resolution guard stays open, because the fill is not booked.
+        A live fill without an execution id also gets its durable review hold,
+        because recovery does not replay such a row.
+
+        Args:
+            engine: Engine that owns the fill.
+            fill: Published fill with an unusable size, price or fee.
+            venue_event: Enriched live venue event carrying resolved native aliases.
+        """
+        await self._hold_fill_shard(engine, fill)
+        logger.error(
+            "ZMQTrader: holding {} for reconciliation: fill {} of order {} has unusable "
+            "amounts (size {}, price {}, fee {}) and was not booked",
+            engine._shard_key,
+            fill.trade_id,
+            fill.client_order_id,
+            fill.last_size,
+            fill.last_price,
+            fill.fee,
+        )
+        guard = self.order_resolution
+        row = self._booked_fill_row(engine, fill)
+        if guard is None or row is None:
+            return
+        key = GuardKey(row["wallet_public_id"], row["exchange"], row["client_order_id"])
+        refused = self._refused_fill_evidence(fill, venue_event)
+        if not row["exec_key"]:
+            await self._refuse_fill_without_exec_id(guard, key, fill, refused_fill=refused)
+        else:
+            await self._park_unusable_fill_guard(guard, key, fill, refused_fill=refused)
 
     async def _apply_live_fill(
         self,
@@ -5995,20 +6705,26 @@ class TraderCoordinator(RegisterableProcess):
         engine: TradingEngineService,
         venue_event: VenueEventRow,
     ) -> bool | None:
-        """Apply a live fill or hold the shard when spot financing is unproven."""
+        """Apply a live fill or hold the shard when financing or amounts are unusable."""
         try:
+            shadow_event: VenueEventRow = {
+                **venue_event,
+                "id": self.trade_service.next_synthetic_event_id(engine._shard_key),
+            }
+            if not self.trade_service.can_apply_venue_event(shadow_event):
+                raise UnusableFillAmountError(
+                    f"unusable shadow fill state for {fill.client_order_id}"
+                )
             return engine.apply_fill(
                 engine_fill,
                 contract_size=venue_event.get("linear_contract_size"),
                 spot_financing=venue_event.get("spot_financing"),
             )
+        except UnusableFillAmountError:
+            await self._hold_unusable_fill(engine, fill, venue_event=venue_event)
+            return None
         except AmbiguousSpotFinancingError:
-            self._trusted_recovery_shards.discard(engine._shard_key)
-            await self._record_recovery_shard_failure(
-                engine._shard_key,
-                durable_wallet_public_id=engine.wallet_public_id or None,
-                anchor=fill.executed_at or fill.timestamp,
-            )
+            await self._hold_fill_shard(engine, fill)
             logger.error(
                 f"ZMQTrader: holding {engine._shard_key} for reconciliation — "
                 f"spot fill {fill.client_order_id} lacks proven cash/margin financing"
@@ -6058,17 +6774,19 @@ class TraderCoordinator(RegisterableProcess):
                 delta_events,
                 pool_spot_financing=pool_spot_financing,
             )
-        except AmbiguousSpotFinancingError:
+        except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
             self.trade_service.reset_shard(context.shard_key)
             self._trusted_recovery_shards.discard(context.shard_key)
-            await self._record_recovery_shard_failure(
+            await self._record_checkpoint_failure(
                 context.shard_key,
-                durable_wallet_public_id=context.wallet_public_id or None,
-                anchor=checkpoint.get("checkpoint_at"),
+                context.wallet_public_id,
+                checkpoint,
+                now=context.now,
+                events=delta_events,
             )
             logger.warning(
-                f"ZMQTrader: checkpoint {context.shard_key} delta carries a Kraken Spot "
-                f"sell with unproven financing — holding shard for reconciliation"
+                f"ZMQTrader: checkpoint {context.shard_key} delta refused ({exc}) — "
+                f"holding shard for reconciliation"
             )
             return False
         return True
@@ -6079,20 +6797,27 @@ class TraderCoordinator(RegisterableProcess):
         events: list[VenueEventRow],
         *,
         wallet_public_id: str | None,
-        anchor: datetime | None,
+        anchor: datetime | CheckpointGapContext | None,
+        candidate_anchors: Sequence[datetime] = (),
     ) -> FillProjection | None:
-        """Project fill events or hold the shard when Kraken Spot financing is ambiguous."""
+        """Project fill events or hold the shard when financing or amounts are unusable."""
         try:
             return self.trade_service.project_fill_state_from_events(events)
-        except AmbiguousSpotFinancingError:
-            await self._record_recovery_shard_failure(
-                shard_key,
-                durable_wallet_public_id=wallet_public_id,
-                anchor=anchor,
-            )
+        except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
+            if isinstance(anchor, CheckpointGapContext):
+                await self._record_checkpoint_failure(
+                    shard_key, wallet_public_id, anchor.checkpoint, now=anchor.now, events=events
+                )
+            else:
+                await self._record_recovery_shard_failure(
+                    shard_key,
+                    durable_wallet_public_id=wallet_public_id,
+                    anchor=anchor,
+                    candidate_anchors=candidate_anchors,
+                )
             logger.warning(
-                f"ZMQTrader: {shard_key} carries a Kraken Spot sell with unproven "
-                f"financing — refusing fold and holding shard for reconciliation"
+                f"ZMQTrader: {shard_key} fill projection refused ({exc}) — "
+                f"holding shard for reconciliation"
             )
             return None
 
@@ -6132,6 +6857,7 @@ class TraderCoordinator(RegisterableProcess):
             An engine-only copy with a proven native alias, or the original fill.
         """
         if fill.trade_id and engine.mode != ExecutionModeEnum.LIVE:
+            await self._resolve_live_fill_aliases(venue_event)
             return fill
         native_alias = await self._resolve_live_fill_aliases(
             venue_event, park_if_missing=not fill.trade_id and engine.order_resolution is not None
@@ -6181,6 +6907,25 @@ class TraderCoordinator(RegisterableProcess):
             "wallet_public_id": fill.wallet_public_id or engine.wallet_public_id,
         }
 
+    async def _durable_order_fill(self, event: VenueEventRow) -> VenueEventRow | None:
+        """Find the immutable observation matching an execution within its order scope."""
+        repository = cast(SQLAlchemyRepository, self.repository)
+        scope = OrderIdentityScope(
+            exchange=event["exchange"],
+            instrument=event["instrument"],
+            mode=event["mode"],
+            wallet_public_id=event.get("wallet_public_id") or "",
+            destination_shard_key=event["shard_key"],
+        )
+        events = await repository.get_fill_venue_events_for_order_identity(
+            client_order_id=event["client_order_id"] or "",
+            wallet_public_id=event.get("wallet_public_id") or "",
+            mode=event["mode"],
+            exchange=event["exchange"],
+            exchange_order_id=scope,
+        )
+        return resolve_live_fill_event(event, events)
+
     async def _resolve_live_fill_aliases(
         self, event: VenueEventRow, *, park_if_missing: bool = False
     ) -> str | None:
@@ -6200,20 +6945,15 @@ class TraderCoordinator(RegisterableProcess):
         if not isinstance(self.repository, SQLAlchemyRepository):
             return None
         try:
-            events = await self.repository.get_fill_venue_events_for_order_identity(
-                client_order_id=event["client_order_id"] or "",
-                wallet_public_id=event.get("wallet_public_id") or "",
-                mode=event["mode"],
-                exchange=event["exchange"],
-                exchange_order_id=None,
-            )
-            durable = resolve_live_fill_event(event, events)
+            durable = await self._durable_order_fill(event)
             if durable is None and not park_if_missing and (event["fill_size"] or 0.0) > 0.0:
                 raise ValueError("live execution has no durable fill witness")
         except Exception:
             self._recovery_certification_failed = True
             raise
         if durable is not None:
+            event["id"] = durable["id"]
+            event["public_id"] = durable.get("public_id") or ""
             event["exec_id"] = durable["exec_id"]
             event["trade_id"] = durable["trade_id"]
         return event["exec_id"] or event["trade_id"]
@@ -6240,6 +6980,10 @@ class TraderCoordinator(RegisterableProcess):
         ``compensated_signed_qty`` instead. The compensation lookup is gated on
         the feature flag so a non-paired deployment never pays the second query.
         """
+        if not cumulative_fill_size_is_usable(fill.size):
+            raise UnusableFillAmountError(
+                f"unusable cumulative fill size for {fill.client_order_id}"
+            )
         if not isinstance(self.repository, SQLAlchemyRepository):
             return
         signed_qty = fill.size if fill.side == TradeSideEnum.BUY else -fill.size
@@ -6669,7 +7413,7 @@ class TraderCoordinator(RegisterableProcess):
             )
             return
         venue_event: VenueEventRow = {
-            "id": int(time.monotonic_ns()),
+            "id": self.trade_service.next_synthetic_event_id(shard_key),
             "public_id": "",
             "timestamp": datetime.now(UTC),
             "session_id": order_status.session_id,
@@ -6727,7 +7471,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         shard_key = self._order_shard_keys.get(order_event.client_order_id, flat_key)
         venue_event: VenueEventRow = {
-            "id": int(time.monotonic_ns()),
+            "id": self.trade_service.next_synthetic_event_id(shard_key),
             "public_id": "",
             "timestamp": datetime.now(UTC),
             "session_id": order_event.session_id,
@@ -6808,6 +7552,8 @@ class TraderCoordinator(RegisterableProcess):
             exec_id=consumed_fill.trade_id,
             cum_fill_size=consumed_fill.size,
         )
+        if self._refuse_failed_recovery_shard(shard_key):
+            return
         if resolved_id is None:
             logger.warning(
                 f"TraderCoordinator: could not resolve durable venue event id for "
@@ -6994,6 +7740,8 @@ class TraderCoordinator(RegisterableProcess):
         repository = self.repository
         if not isinstance(repository, SQLAlchemyRepository):
             return None
+        if self._refuse_failed_recovery_shard(shard_key):
+            return None
         snap = self.trade_service.snapshot_for_checkpoint(shard_key)
         now = datetime.now(UTC)
         try:
@@ -7003,6 +7751,8 @@ class TraderCoordinator(RegisterableProcess):
                 f"TraderCoordinator: durable watermark resolution failed for "
                 f"{shard_key}; keeping the prior conservative watermark"
             )
+        if self._refuse_failed_recovery_shard(shard_key):
+            return None
         watermark = self._consumed_venue_event_watermarks.get(shard_key, 0)
         wallet_public_id = self._resolve_checkpoint_wallet(shard_key)
         operator_public_id = self._checkpoint_operator_public_id(shard_key)
@@ -7821,6 +8571,8 @@ class TraderCoordinator(RegisterableProcess):
         """Scan all engines and apply any missed accrual boundaries."""
         now = datetime.now(UTC)
         for engine_key, engine in tuple(self.engines.items()):
+            if self._refuse_failed_recovery_shard(engine._shard_key):
+                continue
             try:
                 await self._accrue_engine(engine_key, engine, now)
             except asyncio.CancelledError:
@@ -7953,7 +8705,7 @@ class TraderCoordinator(RegisterableProcess):
             as_of=rate_as_of,
             range_end=boundary,
         )
-        if not rate_rows:
+        if not rate_rows or self._refuse_failed_recovery_shard(engine._shard_key):
             return
         rate_row = rate_rows[-1]
         charge = _funding_charge(engine.exchange, spec, position, rate_row["rate"])
@@ -7978,9 +8730,7 @@ class TraderCoordinator(RegisterableProcess):
             "wallet_public_id": engine.wallet_public_id,
             "operator_public_id": engine.operator_public_id or None,
         }
-        try:
-            await self.repository.insert_accrual(row)
-        except IntegrityError:
+        if not await self._persist_funding_accrual(engine._shard_key, row):
             return
         self.trade_service.add_funding_accrual(engine._shard_key, signed_charge)
         engine.portfolio.accrue_funding(engine.instrument, signed_charge)
@@ -8004,6 +8754,36 @@ class TraderCoordinator(RegisterableProcess):
                 position_quantity=position.position_qty,
             )
             await self.msg_publisher.send(topic, envelope)
+
+    async def _persist_funding_accrual(
+        self,
+        shard_key: str,
+        row: AccrualLedgerInsertRow,
+    ) -> bool:
+        """Insert a model funding accrual without committing against a quarantined scope.
+
+        Uses an explicit session and SAVEPOINT on SQLAlchemy repositories so a
+        hold recorded while the flush awaits rolls back before commit.
+        """
+        if self._refuse_failed_recovery_shard(shard_key):
+            return False
+        if isinstance(self.repository, SQLAlchemyRepository):
+            async with self.repository.session() as session:
+                try:
+                    await self.repository.insert_accrual(row, session=session)
+                except IntegrityError:
+                    await session.rollback()
+                    return False
+                if self._refuse_failed_recovery_shard(shard_key):
+                    await session.rollback()
+                    return False
+                await session.commit()
+            return not self._refuse_failed_recovery_shard(shard_key)
+        try:
+            await self.repository.insert_accrual(row)
+        except IntegrityError:
+            return False
+        return not self._refuse_failed_recovery_shard(shard_key)
 
     async def _run_trading_loop(self) -> None:
         """Supervise required intake and join every incrementally acquired child."""

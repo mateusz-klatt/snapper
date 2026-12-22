@@ -56,6 +56,7 @@ from snapper.core.live_loss_risk import is_funding
 from snapper.core.live_loss_risk import ledger_cut
 from snapper.core.live_loss_risk import move_reconciled
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
+from snapper.core.live_wallet_risk import spot_valuation_asset
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
@@ -283,7 +284,7 @@ def _matching_move(debit: KrakenLedgerEntry, credit: KrakenLedgerEntry) -> bool:
 
 def _spot_asset(asset: str) -> str:
     """Map Kraken Earn balances to their spot price without merging postings."""
-    return asset[:-2] if asset.endswith((".F", ".S", ".M", ".B")) else asset
+    return spot_valuation_asset(asset)
 
 
 class SplitReadingError(RuntimeError):

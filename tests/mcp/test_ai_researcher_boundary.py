@@ -50,6 +50,7 @@ _ENVELOPE_DENIED_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("get_position_cycle", {"cycle_public_id": "cycle-1"}),
     ("get_ai_review_aftermath", {"review_public_id": "review-1"}),
     ("list_recent_signals", {"since": "2026-07-21T00:00:00Z"}),
+    ("market_data_health", {}),
 )
 
 

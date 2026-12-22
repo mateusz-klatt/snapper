@@ -18,7 +18,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
 from snapper.application.trade.outbox import OutboxDispatcher
-from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderTerms
@@ -333,7 +333,7 @@ async def test_reopened_guard_allows_only_the_freshly_covered_wire_exit(
                 session, repository.dialect_name, key(), request.terms
             )
         short = WalletEvidence({"BTC": Decimal("1.29")}, {}, (working,))
-        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_CONTESTED):
             await claim_wallet_send(
                 repository, store, request, WalletSnapshot(NOW, "account", short)
             )

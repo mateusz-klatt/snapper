@@ -1716,7 +1716,7 @@ async def test_sync_fill_to_trade_service() -> None:
         executed_at=datetime.now(UTC),
     )
     assert engine.apply_fill(fill) is True
-    await coord._sync_fill_to_trade_service(fill, engine, coord._live_fill_event(fill, engine))
+    await coord._sync_fill_to_trade_service(fill, engine, coord._live_fill_event(fill, engine), 0.0)
     pos = coord.trade_service.get_position(engine._shard_key)
     assert engine.position_qty == pytest.approx(20.0)
     assert engine.portfolio.position_qty("EUR-PLN") == pytest.approx(20.0)
@@ -2424,6 +2424,7 @@ async def test_run_trading_loop_includes_guard_scanner_task() -> None:
     coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
     coord.trade_service = TradeService()
     coord._create_reconciliation_tasks = MagicMock(return_value=[])
+    coord._create_live_halt_sweeper_task = MagicMock(return_value=None)
     mock_sub = AsyncMock()
     mock_sub.recv_multipart = AsyncMock(side_effect=asyncio.CancelledError)
     coord.signal_subscriber = mock_sub

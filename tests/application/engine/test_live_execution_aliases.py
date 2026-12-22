@@ -15,6 +15,7 @@ from snapper.application.trade.fill_aliases import fill_aliases
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.schemas.data import ExecutionData
 from tests.application.engine.test_engine_config import _make_engine
@@ -127,7 +128,13 @@ async def test_live_checkpoint_aliases_equal_durable_replay(
         wallet_public_id=_WALLET,
         mode=engine.mode,
         exchange="kraken",
-        exchange_order_id=None,
+        exchange_order_id=OrderIdentityScope(
+            exchange="kraken",
+            instrument="BTC-USD",
+            mode=engine.mode,
+            wallet_public_id=_WALLET,
+            destination_shard_key=_SHARD,
+        ),
     )
     repository.get_consumed_fill_venue_event_id.assert_awaited_once_with(
         shard_key=_SHARD,

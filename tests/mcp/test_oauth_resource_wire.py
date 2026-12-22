@@ -207,6 +207,7 @@ def test_oauth_catalog_projects_read_scope_over_the_wire(wire_case: HttpCase, ve
         if TOOL_OAUTH_SCOPES[name] <= {SNAPPER_READ} and is_mcp_tool_visible(name, claims)
     }
     assert expected and catalog.keys() == expected
+    assert "market_data_health" in catalog
     for item in catalog.values():
         schemes = [{"type": "oauth2", "scopes": [SNAPPER_READ]}]
         meta = item["_meta"]
@@ -253,6 +254,8 @@ async def test_oauth_never_widens_narrow_signed_permissions(
     assert "list_instruments" in narrowed
     assert narrowed.keys() < wider_catalog.keys()
     assert "list_recent_signals" in wider_catalog
+    assert "market_data_health" in wider_catalog
+    assert "market_data_health" not in narrowed
     refused = _result(
         _rpc(
             wire_case.client,
@@ -262,6 +265,15 @@ async def test_oauth_never_widens_narrow_signed_permissions(
         )
     )
     assert refused["isError"] is True
+    health_refused = _result(
+        _rpc(
+            wire_case.client,
+            "tools/call",
+            {"name": "market_data_health", "arguments": {"exchange": "kraken"}},
+            token=narrower.access_token,
+        )
+    )
+    assert health_refused["isError"] is True
     read_handler.assert_not_awaited()
 
 
@@ -291,6 +303,27 @@ def test_oauth_resource_calls_read_and_refuses_direct_write(
     payload = content[0]["text"]
     assert isinstance(payload, str)
     assert json.loads(payload) == {"exchange": "kraken", "instruments": []}
+    health = _result(
+        _rpc(
+            wire_case.client,
+            "tools/call",
+            {"name": "market_data_health", "arguments": {"exchange": "kraken"}},
+            token=token,
+        )
+    )
+    assert health.get("isError") is not True
+    health_content = health["content"]
+    assert (
+        isinstance(health_content, list)
+        and len(health_content) == 1
+        and isinstance(health_content[0], dict)
+    )
+    health_text = health_content[0]["text"]
+    assert isinstance(health_text, str)
+    health_envelope = json.loads(health_text)
+    assert health_envelope["success"] is True
+    assert health_envelope["details"]["feeds"][0]["status"] == "unknown"
+    assert health_envelope["details"]["feeds"][0]["reason"] == "no_matching_feed"
     rejected = _result(
         _rpc(
             wire_case.client,

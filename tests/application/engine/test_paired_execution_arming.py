@@ -6,6 +6,7 @@ Exercises ``TraderCoordinator._ensure_paired_execution_group`` and
 arms the group once its full leg set is durably registered.
 """
 
+import math
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
@@ -2136,3 +2137,95 @@ async def test_recover_leg_fills_skips_group_completed_outside_window(
     )
     assert group is not None
     assert group["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_recover_leg_fills_refuses_nonfinite_original_and_compensation_cumulatives(
+    _coord: TraderCoordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse paired-leg startup projection when durable cum_fill_size is nonfinite.
+
+    Given: an armed paired group whose original leg has a persisted +inf
+        cum_fill_size, and a second leg whose flatten order has a persisted +inf
+        cum_fill_size while the paired guard is enabled,
+    When: _recover_paired_execution_leg_fills runs,
+    Then: neither leg mutates from its stored quantities and
+        _recovery_certification_failed becomes True.
+    """
+    _coord._ownership = ShardOwnership(instance_id=0, instance_count=1)
+    repo = _sql_repo(_coord)
+    await _insert_guard_group(repo, public_id="grp-inf", status="armed")
+    await _insert_guard_leg(
+        repo,
+        public_id="leg-inf-orig",
+        group_public_id="grp-inf",
+        leg_index=0,
+        shard_key=_BTC_SHARD,
+        side="buy",
+        client_order_id="cid-inf-orig",
+        command_public_id="cmd-inf-orig",
+        status="armed",
+    )
+    await _insert_fill_event(repo, client_order_id="cid-inf-orig", cum_fill_size=math.inf)
+
+    await _coord._recover_paired_execution_leg_fills()
+    legs = await repo.get_current_paired_execution_legs("grp-inf")
+    assert legs[0]["filled_signed_qty"] == 0.0
+    assert _coord._recovery_certification_failed is True
+
+    _coord._recovery_certification_failed = False
+    monkeypatch.setattr(trader_module._bootstrap_settings, "paired_execution_guard_enabled", True)
+    await _insert_guard_group(repo, public_id="grp-inf-comp", status="compensating")
+    await _insert_guard_leg(
+        repo,
+        public_id="leg-inf-comp",
+        group_public_id="grp-inf-comp",
+        leg_index=0,
+        shard_key=_ETH_SHARD,
+        instrument="ETH-USD",
+        side="buy",
+        client_order_id="cid-ok-orig",
+        command_public_id="cmd-ok-orig",
+        filled_signed_qty=1.0,
+        status=PairedExecutionLegStatusEnum.COMPENSATING.value,
+    )
+    async with repo.session() as session:
+        now = datetime.now(UTC)
+        session.add(
+            TradeCommand(
+                public_id="cmd-flat-inf",
+                session_id="s-flat",
+                sequence_id=1,
+                timestamp=now,
+                created_at=now,
+                command_type="submit",
+                shard_key=_ETH_SHARD,
+                wallet_public_id="wallet-1",
+                exchange="kraken",
+                instrument="ETH-USD",
+                mode="live",
+                strategy_id="strat-1",
+                client_order_id="cid-flat-inf",
+                venue_client_id="cid-flat-inf",
+                idempotency_key="paired:grp-inf-comp:leg-inf-comp:flatten:0",
+                supersedes_command_id="cmd-ok-orig",
+                side="sell",
+                order_type="market",
+                quantity=1.0,
+                reduce_only=True,
+                status=TradeCommandStatusEnum.DISPATCHED,
+            )
+        )
+        await session.commit()
+    await _insert_fill_event(
+        repo,
+        client_order_id="cid-flat-inf",
+        cum_fill_size=math.inf,
+        shard_key=_ETH_SHARD,
+        instrument="ETH-USD",
+    )
+
+    await _coord._recover_paired_execution_leg_fills()
+    comp_legs = await repo.get_current_paired_execution_legs("grp-inf-comp")
+    assert comp_legs[0]["compensated_signed_qty"] == 0.0
+    assert _coord._recovery_certification_failed is True

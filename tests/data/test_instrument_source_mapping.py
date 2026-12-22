@@ -8,6 +8,7 @@ Pins ``ensure_instrument``'s ``source_exchange`` authoring semantics
 
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -20,8 +21,14 @@ from sqlalchemy.exc import IntegrityError
 
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
+from snapper.data.models import Order
 from snapper.data.models import Symbol
+from snapper.data.models import VenueEvent
+from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import _historical_shard_key_for_symbol
+from snapper.data.repository import _project_fill_witness_to_destination_shard
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 
 
@@ -444,3 +451,602 @@ async def test_ensure_instrument_race_reconciles_requested_mapping(tmp_path: Pat
     revised = session.add.call_args_list[-1].args[0]
     assert revised.source_exchange == "kraken"
     assert revised.public_id == "winner-pid"
+
+
+@pytest.mark.asyncio
+async def test_fill_events_for_order_identity_resolves_symbol_rename_intervals(
+    tmp_path: Path,
+) -> None:
+    """Stable instrument lineage keeps historical symbol fills and rejects reused aliases.
+
+    Given: an instrument whose symbol renamed from ``XBT-USD`` to ``BTC-USD``
+        across two SCD2 revisions while a competing distinct instrument later
+        reused ``XBT-USD``, alongside fills recorded before and after the rename,
+    When: ``get_fill_venue_events_for_order_identity`` queries by explicit
+        ``instrument_public_id``, durable ``order_public_id``, or active catalog
+        symbol scope,
+    Then: the renamed instrument recovers its pre-rename ``XBT-USD`` fill and
+        post-rename ``BTC-USD`` fill while rejecting the competing instrument's
+        post-rename ``XBT-USD`` fill, unrelated instruments, and dangling IDs.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'rename_lineage.db'}")
+    await repo.create_all()
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=UTC)
+    t_inst_rev = t0 + timedelta(minutes=10)
+    t_rename = t0 + timedelta(hours=1)
+    wallet = "00000000-0000-7000-8000-0000000000aa"
+    sym_a = "00000000-0000-7000-8000-000000000a01"
+    sym_b = "00000000-0000-7000-8000-000000000a02"
+    inst_a = "00000000-0000-7000-8000-000000000b01"
+    inst_b = "00000000-0000-7000-8000-000000000b02"
+    ord_a = "00000000-0000-7000-8000-000000000c01"
+    ord_b = "00000000-0000-7000-8000-000000000c02"
+    session_id = "00000000-0000-7000-8000-000000000901"
+
+    try:
+        async with repo.session() as s:
+            s.add_all(
+                [
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="XBT-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t0,
+                        known_to=t_rename,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="BTC-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Symbol(
+                        public_id=sym_b,
+                        native_symbol="XBT-USD",
+                        base="XBT",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t_rename,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                    Instrument(
+                        public_id=inst_a,
+                        symbol_public_id=sym_a,
+                        exchange="kraken",
+                        timestamp=t0,
+                        known_to=t_inst_rev,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id=inst_a,
+                        symbol_public_id=sym_a,
+                        exchange="kraken",
+                        timestamp=t_inst_rev,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Instrument(
+                        public_id=inst_b,
+                        symbol_public_id=sym_b,
+                        exchange="kraken",
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                    Order(
+                        public_id=ord_a,
+                        instrument_public_id=inst_a,
+                        wallet_public_id=wallet,
+                        mode="live",
+                        client_order_id="cid-shared",
+                        exchange_order_id="OID-A",
+                        created_at=t0,
+                        timestamp=t0,
+                        side="buy",
+                        order_type="limit",
+                        price=100.0,
+                        size=1.0,
+                        filled_size=0.4,
+                        status="partially_filled",
+                        session_id=session_id,
+                        sequence_id=1,
+                        known_to=KNOWN_TO_MAX,
+                    ),
+                    Order(
+                        public_id=ord_b,
+                        instrument_public_id=inst_b,
+                        wallet_public_id=wallet,
+                        mode="live",
+                        client_order_id="cid-shared",
+                        exchange_order_id="OID-B",
+                        created_at=t_rename,
+                        timestamp=t_rename,
+                        side="buy",
+                        order_type="limit",
+                        price=100.0,
+                        size=1.0,
+                        filled_size=0.0,
+                        status="open",
+                        session_id=session_id,
+                        sequence_id=2,
+                        known_to=KNOWN_TO_MAX,
+                    ),
+                ]
+            )
+            await s.commit()
+
+        active_orders = await repo.get_active_orders_for_recovery(
+            as_of=None, exchange="kraken", wallet_public_id=wallet
+        )
+        by_order_id = {row["public_id"]: row for row in active_orders}
+        assert by_order_id[ord_a]["instrument"] == "BTC-USD"
+        assert by_order_id[ord_a].get("instrument_public_id") == inst_a
+        assert by_order_id[ord_b]["instrument"] == "XBT-USD"
+        assert by_order_id[ord_b].get("instrument_public_id") == inst_b
+
+        async def _add_fill(
+            seq: int,
+            symbol: str,
+            at: datetime,
+            exec_id: str,
+            venue_oid: str | None = None,
+        ) -> None:
+            row: VenueEventInsertRow = {
+                "event_type": "fill_observed",
+                "shard_key": f"kraken.{symbol}.live",
+                "exchange": "kraken",
+                "instrument": symbol,
+                "mode": "live",
+                "client_order_id": "cid-shared",
+                "fill_price": 100.0,
+                "fill_size": 0.2,
+                "cum_fill_size": 0.2 * seq,
+                "exec_id": exec_id,
+                "exchange_order_id": venue_oid,
+                "wallet_public_id": wallet,
+                "received_at": at,
+                "venue_timestamp": at if venue_oid is not None else None,
+                "session_id": session_id,
+                "sequence_id": seq,
+                "timestamp": at,
+            }
+            await repo.insert_venue_event(row)
+
+        await _add_fill(1, "XBT-USD", t0 + timedelta(minutes=5), "e-old-valid", "OID-A")
+        await _add_fill(2, "BTC-USD", t_rename + timedelta(minutes=5), "e-new-valid", None)
+        await _add_fill(3, "XBT-USD", t_rename + timedelta(minutes=10), "e-reused-competing", None)
+        await _add_fill(4, "ETH-USD", t0 + timedelta(minutes=5), "e-unrelated", None)
+        await _add_fill(5, "BTC-USD", t_rename + timedelta(minutes=6), "e-other-oid", "OID-OTHER")
+
+        for scope in (
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                exchange_order_id="OID-A",
+                instrument_public_id=inst_a,
+            ),
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                exchange_order_id="OID-A",
+                order_public_id=ord_a,
+            ),
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                exchange_order_id="OID-A",
+            ),
+        ):
+            rows_a = await repo.get_fill_venue_events_for_order_identity(
+                "cid-shared", wallet, "live", "kraken", scope
+            )
+            assert [r["exec_id"] for r in rows_a] == ["e-old-valid", "e-new-valid"]
+
+        competing_scope = OrderIdentityScope(
+            exchange="kraken",
+            instrument="XBT-USD",
+            mode="live",
+            wallet_public_id=wallet,
+            exchange_order_id="OID-B",
+            instrument_public_id=inst_b,
+        )
+        rows_b = await repo.get_fill_venue_events_for_order_identity(
+            "cid-shared", wallet, "live", "kraken", competing_scope
+        )
+        assert [r["exec_id"] for r in rows_b] == ["e-reused-competing"]
+
+        dangling_scope = OrderIdentityScope(
+            exchange="kraken",
+            instrument="BTC-USD",
+            mode="live",
+            wallet_public_id=wallet,
+            exchange_order_id="OID-A",
+            instrument_public_id="00000000-0000-7000-8000-00000000dead",
+        )
+        assert (
+            await repo.get_fill_venue_events_for_order_identity(
+                "cid-shared", wallet, "live", "kraken", dangling_scope
+            )
+            == []
+        )
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_historical_shard_witness_projection_and_consumed_watermark_across_rename(
+    tmp_path: Path,
+) -> None:
+    """Verify historical shard projection, alias witnesses, and consumed watermarks across rename.
+
+    Given: An instrument renamed from ``XBT-USD`` to ``BTC-USD`` at ``t_rename``, a
+        competing instrument reusing ``XBT-USD`` from ``t_rename``, and a separate
+        unrenamed ``SOL-USD`` instrument,
+    When: Querying historical shard helpers, ``get_live_fill_venue_events_touching_aliases``,
+        and ``get_consumed_fill_venue_event_id`` across valid pre-rename, post-rename
+        competing, malformed-shard, and same-shard anomaly rows,
+    Then: Valid pre-rename rows project to the destination shard and advance consumed
+        watermarks across ``exec_id``, ``trade_id``, and ``cum_fill_size``, while
+        competing reused-symbol, wrong-shard, and malformed-shard cases fail closed.
+    """
+    assert _historical_shard_key_for_symbol("invalid", "BTC-USD", "XBT-USD") is None
+    assert _historical_shard_key_for_symbol("kraken.ETH-USD.live", "BTC-USD", "XBT-USD") is None
+    assert (
+        _historical_shard_key_for_symbol(
+            "kraken.BTC-USD.paper.w00000001.sma50", "BTC-USD", "XBT-USD"
+        )
+        == "kraken.XBT-USD.paper.w00000001.sma50"
+    )
+
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'hist_shard_witness.db'}")
+    await repo.create_all()
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=UTC)
+    t_rename = t0 + timedelta(hours=1)
+    wallet = "00000000-0000-7000-8000-0000000000bb"
+    sym_a = "00000000-0000-7000-8000-000000000a11"
+    sym_b = "00000000-0000-7000-8000-000000000a12"
+    sym_sol = "00000000-0000-7000-8000-000000000a13"
+    inst_a = "00000000-0000-7000-8000-000000000b11"
+    inst_b = "00000000-0000-7000-8000-000000000b12"
+    inst_sol = "00000000-0000-7000-8000-000000000b13"
+    session_id = "00000000-0000-7000-8000-000000000911"
+
+    try:
+        async with repo.session() as s:
+            s.add_all(
+                [
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="XBT-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t0,
+                        known_to=t_rename,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Symbol(
+                        public_id=sym_a,
+                        native_symbol="BTC-USD",
+                        base="BTC",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Symbol(
+                        public_id=sym_b,
+                        native_symbol="XBT-USD",
+                        base="XBT",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t_rename,
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                    Symbol(
+                        public_id=sym_sol,
+                        native_symbol="SOL-USD",
+                        base="SOL",
+                        quote="USD",
+                        asset_type="crypto",
+                        created_at=t0,
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=4,
+                    ),
+                    Instrument(
+                        public_id=inst_a,
+                        symbol_public_id=sym_a,
+                        exchange="kraken",
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id=inst_b,
+                        symbol_public_id=sym_b,
+                        exchange="kraken",
+                        timestamp=t_rename,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=2,
+                    ),
+                    Instrument(
+                        public_id=inst_sol,
+                        symbol_public_id=sym_sol,
+                        exchange="kraken",
+                        timestamp=t0,
+                        known_to=KNOWN_TO_MAX,
+                        session_id=session_id,
+                        sequence_id=3,
+                    ),
+                ]
+            )
+            await s.commit()
+
+        pre_at = t0 + timedelta(minutes=10)
+        post_at = t_rename + timedelta(minutes=10)
+
+        async def _insert(seq: int, overrides: VenueEventInsertRow) -> int:
+            payload: VenueEventInsertRow = {
+                "event_type": "fill_observed",
+                "shard_key": "kraken.XBT-USD.live",
+                "exchange": "kraken",
+                "instrument": "XBT-USD",
+                "mode": "live",
+                "client_order_id": "cid-1",
+                "side": "buy",
+                "status": "filled",
+                "fill_price": 100.0,
+                "fill_size": 0.5,
+                "cum_fill_size": 0.5,
+                "fee": 0.0,
+                "fee_asset": "USD",
+                "exec_id": None,
+                "trade_id": None,
+                "exchange_order_id": "OID-1",
+                "wallet_public_id": wallet,
+                "received_at": pre_at,
+                "venue_timestamp": pre_at,
+                "session_id": session_id,
+                "sequence_id": seq,
+                "timestamp": pre_at,
+            }
+            payload.update(overrides)
+            return await repo.insert_venue_event(payload)
+
+        valid_id = await _insert(1, {"exec_id": "E-PRE", "trade_id": "T-PRE"})
+        delayed_id = await _insert(
+            2,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "BTC-USD",
+                "client_order_id": "cid-delayed",
+                "exec_id": "E-DELAY",
+                "trade_id": "T-DELAY",
+                "received_at": post_at,
+                "venue_timestamp": pre_at,
+                "timestamp": post_at,
+            },
+        )
+        await _insert(
+            4,
+            {
+                "client_order_id": "cid-reused",
+                "exec_id": "E-REUSED",
+                "trade_id": "T-REUSED",
+                "received_at": post_at,
+                "venue_timestamp": post_at,
+                "timestamp": post_at,
+            },
+        )
+        await _insert(
+            5,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "ETH-USD",
+                "client_order_id": "cid-anom",
+                "exec_id": "E-ANOM",
+                "trade_id": "T-ANOM",
+                "received_at": post_at,
+                "venue_timestamp": post_at,
+                "timestamp": post_at,
+            },
+        )
+        await _insert(
+            6,
+            {
+                "instrument": "ETH-USD",
+                "client_order_id": "cid-bad-hist",
+                "exec_id": "E-BADH",
+                "trade_id": "T-BADH",
+            },
+        )
+        direct_id = await _insert(
+            7,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "BTC-USD",
+                "client_order_id": "cid-now",
+                "exec_id": "E-NOW",
+                "trade_id": "T-NOW",
+                "fill_size": 1.0,
+                "cum_fill_size": 1.0,
+                "received_at": post_at,
+                "venue_timestamp": post_at,
+                "timestamp": post_at,
+            },
+        )
+
+        delayed_exec_rows = await repo.get_fill_venue_events_for_order_identity(
+            "cid-delayed",
+            wallet,
+            "live",
+            "kraken",
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                instrument_public_id=inst_a,
+            ),
+        )
+        assert [row["id"] for row in delayed_exec_rows] == [delayed_id]
+
+        competing_old_rows = await repo.get_fill_venue_events_for_order_identity(
+            "cid-1",
+            wallet,
+            "live",
+            "kraken",
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="XBT-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                instrument_public_id=inst_b,
+            ),
+        )
+        assert competing_old_rows == []
+
+        await _insert(
+            9,
+            {
+                "shard_key": "kraken.BTC-USD.live",
+                "instrument": "BTC-USD",
+                "client_order_id": "cid-now",
+                "exec_id": "E-PRIOR",
+                "venue_timestamp": t0 - timedelta(minutes=1),
+                "received_at": post_at,
+                "timestamp": post_at,
+            },
+        )
+        projected_rows = await repo.get_fill_venue_events_for_order_identity(
+            "cid-now",
+            wallet,
+            "live",
+            "kraken",
+            OrderIdentityScope(
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                wallet_public_id=wallet,
+                destination_shard_key="kraken.BTC-USD.live",
+            ),
+        )
+        assert [row["id"] for row in projected_rows] == [direct_id]
+        assert (
+            _project_fill_witness_to_destination_shard(
+                projected_rows[0],
+                destination_shard_key="kraken.BTC-USD.live",
+                destination_instrument="BTC-USD",
+            )
+            is projected_rows[0]
+        )
+
+        await _insert(8, {"exec_id": "E-OTHER", "wallet_public_id": inst_a})
+        witnesses = await repo.get_live_fill_venue_events_touching_aliases(
+            "kraken.BTC-USD.live",
+            {"E-PRE", "E-DELAY", "E-REUSED", "E-ANOM", "E-BADH", "E-OTHER", "E-PRIOR"},
+            wallet,
+        )
+        assert [(w["exec_id"], w["instrument"], w["shard_key"]) for w in witnesses] == [
+            ("E-PRE", "BTC-USD", "kraken.BTC-USD.live"),
+            ("E-DELAY", "BTC-USD", "kraken.BTC-USD.live"),
+            ("E-ANOM", "ETH-USD", "kraken.BTC-USD.live"),
+        ]
+        assert (
+            await repo.get_live_fill_venue_events_touching_aliases("malformed", {"E-PRE"}, wallet)
+            == []
+        )
+        assert (
+            await repo.get_live_fill_venue_events_touching_aliases(
+                "kraken.SOL-USD.live", {"E-PRE"}, wallet
+            )
+            == []
+        )
+
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-now",
+                exec_id="E-NOW",
+                cum_fill_size=1.0,
+            )
+            == direct_id
+        )
+        assert (
+            await repo.get_consumed_fill_venue_event_id(
+                shard_key="kraken.BTC-USD.live",
+                client_order_id="cid-1",
+                exec_id="E-PRE",
+                cum_fill_size=0.5,
+            )
+            is None
+        )
+        assert valid_id > 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_destination_shard_requires_venue_time_in_family(offset: int) -> None:
+    """Reject observations before the family existed or during a gap in its lineage."""
+    start = datetime.now(UTC)
+    hour = timedelta(hours=1)
+    shard = "kraken.BTC-USD.live"
+    scope = OrderIdentityScope(
+        exchange="kraken",
+        instrument="BTC-USD",
+        mode="live",
+        wallet_public_id="w",
+        destination_shard_key=shard,
+    )
+    event = VenueEvent(
+        instrument="BTC-USD",
+        shard_key=shard,
+        venue_timestamp=start + offset * hour,
+        timestamp=start + 3 * hour,
+        received_at=start + 3 * hour,
+    )
+    assert not SQLAlchemyRepository._matches_fill_instrument_scope(
+        event,
+        scope,
+        authoritative=True,
+        intervals=[
+            ("XBT-USD", start, start + hour),
+            ("BTC-USD", start + 2 * hour, start + 4 * hour),
+        ],
+    )

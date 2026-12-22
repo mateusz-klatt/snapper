@@ -95,6 +95,7 @@ def _rollover_case(
     _set_sqlalchemy_repo(coord, repository)
     repository.get_venue_events_after = AsyncMock(return_value=[event])
     repository.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
+    repository.get_recovery_symbol_owners = AsyncMock(return_value={"inst-pid"})
     repository.get_shard_fill_financing = AsyncMock(return_value="spot")
     repository.get_all_shard_accruals = AsyncMock(return_value=[row])
     repository.get_accruals = AsyncMock(return_value=[])

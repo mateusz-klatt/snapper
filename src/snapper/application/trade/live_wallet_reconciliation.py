@@ -290,13 +290,7 @@ class KrakenWalletAdmission:
                 try:
                     async with session.begin_nested():
                         if probe:
-                            await reserve_wallet_order(
-                                self.repository,
-                                store,
-                                send.client_id,
-                                send.terms,
-                                snapshot,
-                            )
+                            await reserve_wallet_order(self.repository, store, send, snapshot)
                             await session.flush()
                         deadline = await self._claim_observed(store, send, snapshot)
                 finally:
@@ -379,9 +373,22 @@ class KrakenWalletAdmission:
         for order in orders:
             if order.client_id is not None:
                 await store.record_venue_order(order.client_id, order.exchange_id)
-        inventory = await self.client.read_wallet_spot_totals()
+        spot = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
-        return WalletSnapshot(requested_at, account_id, WalletEvidence(inventory, margin, orders))
+        evidence = WalletEvidence(spot.held, margin, orders, spot.unresolved)
+        return WalletSnapshot(requested_at, account_id, evidence)
+
+    @staticmethod
+    async def _previous_unspent_snapshot(store: LiveWalletStore) -> WalletSnapshot | None:
+        """Read the previous observation, breaking the pair fail-closed if undecodable or spent."""
+        try:
+            previous = await store.last_snapshot()
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Ignoring undecodable prior wallet snapshot for {}: {}", store.wallet_id, exc
+            )
+            return None
+        return None if previous is None or previous.spent else previous
 
     @staticmethod
     async def _settle(store: LiveWalletStore, snapshot: WalletSnapshot) -> bool:
@@ -397,9 +404,7 @@ class KrakenWalletAdmission:
             Whether the snapshot closed a filled reservation and is spent.
         """
         delay = await store.settlement_delay()
-        previous = await store.last_snapshot()
-        if previous is not None and previous.spent:
-            previous = None
+        previous = await KrakenWalletAdmission._previous_unspent_snapshot(store)
         spent = False
         open_orders = {
             order.client_id for order in snapshot.evidence.orders if order.client_id is not None

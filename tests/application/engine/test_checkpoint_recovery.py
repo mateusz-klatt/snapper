@@ -187,6 +187,7 @@ class TestCheckpointRecovery:
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         _set_sqlalchemy_repo(coord, mock_repo)
+        mock_repo.get_recovery_symbol_owners = AsyncMock(return_value={"inst-pid"})
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         mock_repo.shard_has_any_accruals = AsyncMock(return_value=False)
         checkpoint = _make_checkpoint()
@@ -1315,7 +1316,9 @@ class TestR9GapRecovery:
         coord = _make_coord(monkeypatch)
         coord._wallet_short_to_id = {"aabbccddeeff": wallet}
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
-        checkpoint = _make_checkpoint(shard_key=shard_key, position_qty=0.5, peak_equity=10000.0)
+        checkpoint = _make_checkpoint(
+            shard_key=shard_key, position_qty=0.5, peak_equity=10000.0, seen_exec_ids='["a"]'
+        )
         checkpoint["wallet_public_id"] = wallet
         mock_repo.get_all_checkpoints = AsyncMock(return_value=[checkpoint])
 
@@ -1625,6 +1628,7 @@ class TestR9GapRecovery:
         coord = _make_coord(monkeypatch)
         coord._wallet_short_to_id = {"aabbccddeeff": wallet}
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+        mock_repo.get_executions_for_recovery = AsyncMock(return_value=[])
         skipped_fill = dict(
             _make_venue_event(event_id=5, shard_key=shard, fill_size=0.5, exec_id="a", trade_id="a")
         )
@@ -1654,6 +1658,7 @@ class TestR9GapRecovery:
         coord = _make_coord(monkeypatch)
         coord._wallet_short_to_id = {"aabbccddeeff": "00000000-0000-7000-8000-aabbccddeeff"}
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+        mock_repo.get_executions_for_recovery = AsyncMock(return_value=[])
         reuse_fill = dict(
             _make_venue_event(
                 event_id=5,
@@ -1738,6 +1743,7 @@ class TestR9GapRecovery:
         coord = _make_coord(monkeypatch)
         coord._wallet_short_to_id = {"aabbccddeeff": "00000000-0000-7000-8000-aabbccddeeff"}
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+        mock_repo.get_executions_for_recovery = AsyncMock(return_value=[])
         flat_events = []
         for event_id, side, price, exec_id in ((5, "buy", 100.0, "a"), (6, "sell", 110.0, "b")):
             flat_event = dict(
@@ -3617,13 +3623,16 @@ class TestNoGapFillEvidence:
         checkpoint = _make_checkpoint(shard_key=self._SHARD)
         checkpoint["wallet_public_id"] = self._WALLET
         recorder = AsyncMock()
+        now = datetime.now(UTC)
         with patch.object(coord, "_record_recovery_shard_failure", recorder):
-            engine_key = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
+            engine_key = await coord._recover_checkpoint_row(checkpoint, now)
         assert engine_key == "BTC-USD@paper-heartbeat-waabbccddeeff"
         recorder.assert_awaited_once_with(
             self._SHARD,
             durable_wallet_public_id=self._WALLET,
             anchor=checkpoint["checkpoint_at"],
+            candidate_anchors=(now,),
+            include_checkpoint_history=True,
         )
 
 
@@ -3640,6 +3649,7 @@ class TestRebuildWalletAgreement:
         """Build a coordinator with a gapped shard and given durable events."""
         coord = _make_coord(monkeypatch)
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+        mock_repo.get_executions_for_recovery = AsyncMock(return_value=[])
         mock_repo.get_venue_events_after = AsyncMock(return_value=events)
         _set_sqlalchemy_repo(coord, mock_repo)
         mock_repo.shard_has_fill_gap = AsyncMock(return_value=True)
@@ -3892,6 +3902,7 @@ class TestRoundThreeFailClosed:
         coord._wallet_short_to_id = {"aabbccddeeff": self._WALLET}
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
         _set_sqlalchemy_repo(coord, mock_repo)
+        mock_repo.get_recovery_symbol_owners = AsyncMock(return_value={"inst-pid"})
         mock_repo.get_venue_events_after = AsyncMock(return_value=events)
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         return coord

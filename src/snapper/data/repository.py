@@ -182,6 +182,8 @@ from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.execution_chain import ExecutionChainRecord
 from snapper.application.portfolio.execution_chain import execution_row_digest
 from snapper.application.portfolio.execution_chain import extend_execution_chain
+from snapper.application.portfolio.fill_booking import UnusableFillAmountError
+from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.never_submitted_commands import NEVER_SUBMITTED_COMMAND_DIGESTS
 from snapper.application.portfolio.pnl_anchor_identity import normalize_portfolio_pnl_valuation_ccy
 from snapper.application.portfolio.pnl_anchor_identity import (
@@ -390,7 +392,9 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
+from snapper.data.order_resolution_store import reviewed_unidentified_fills
 from snapper.data.order_resolution_store import scoped_events
+from snapper.data.order_resolution_store import send_started
 from snapper.data.order_resolution_store import unresolved_send
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
 from snapper.data.pnl_correction_state import IdAggregate
@@ -1953,6 +1957,9 @@ def _scope_value(value: str | None) -> str | None:
     return canonical_wallet(value) if value else value
 
 
+type _SymbolValidityInterval = tuple[str, datetime, datetime]
+
+
 @dataclass(frozen=True, slots=True)
 class OrderIdentityScope:
     """Scoped identity for matching an existing active Order row or its fills."""
@@ -1962,6 +1969,65 @@ class OrderIdentityScope:
     mode: str
     wallet_public_id: str
     exchange_order_id: str | None = None
+    instrument_public_id: str | None = None
+    order_public_id: str | None = None
+    destination_shard_key: str | None = None
+
+
+def _historical_shard_key_for_symbol(
+    destination_shard_key: str,
+    current_instrument: str,
+    historical_instrument: str,
+) -> str | None:
+    """Derive a historical shard key preserving exchange, mode, wallet, and strategy.
+
+    Args:
+        destination_shard_key: Canonical shard key under the current symbol.
+        current_instrument: Active instrument symbol encoded in ``destination_shard_key``.
+        historical_instrument: Historical native symbol from a prior catalog revision.
+
+    Returns:
+        Historical shard key with only the symbol segment replaced, or ``None``
+        when ``destination_shard_key`` is malformed or does not match ``current_instrument``.
+    """
+    parsed = parse_shard_key(destination_shard_key)
+    if parsed is None or parsed[1] != current_instrument:
+        return None
+    parts = destination_shard_key.split(".")
+    return ".".join([parts[0], historical_instrument, *parts[2:]])
+
+
+def _project_fill_witness_to_destination_shard(
+    row: VenueEventRow,
+    *,
+    destination_shard_key: str,
+    destination_instrument: str,
+) -> VenueEventRow:
+    """Project a lineage-proven historical fill witness onto its destination shard view.
+
+    Args:
+        row: Durable fill observation already verified against temporal symbol intervals.
+        destination_shard_key: Active destination shard key consuming the fill.
+        destination_instrument: Active native symbol of the destination shard.
+
+    Returns:
+        Projected shallow copy when ``row`` carries a prior symbol on the matching
+        historical shard; otherwise ``row`` unchanged so shard mismatches fail closed.
+    """
+    if row["instrument"] == destination_instrument:
+        return row
+    expected_shard = _historical_shard_key_for_symbol(
+        destination_shard_key,
+        destination_instrument,
+        row["instrument"],
+    )
+    if expected_shard != row["shard_key"]:
+        return row
+    return {
+        **row,
+        "instrument": destination_instrument,
+        "shard_key": destination_shard_key,
+    }
 
 
 def _order_identity_scope_filters(
@@ -5488,18 +5554,20 @@ class Repository(ABC):
         wallet_public_id: str,
         mode: str,
         exchange: str,
-        exchange_order_id: str | None,
+        exchange_order_id: str | OrderIdentityScope | None = None,
     ) -> list[VenueEventRow]:
         """Read an order's durable fill rows scoped by STABLE identity.
 
         Scope = (client_order_id, wallet_public_id, mode, exchange),
         plus ``exchange_order_id`` when known (rows carrying a
         DIFFERENT venue order id are excluded; rows without one — the
-        pre-ACK writes — still count). The native symbol spelling is
-        deliberately NOT part of the identity: it is temporally
-        unstable (symbol renames would hide historical fills). Rows
-        come back id-ordered so callers can apply the canonical replay
-        dedup (``TradeService.dedup_fill_events``) and sum
+        pre-ACK writes — still count). When an :class:`OrderIdentityScope`
+        is passed, historical ``VenueEvent.instrument`` spellings are
+        verified against the order's stable ``Instrument`` lineage within
+        each ``Symbol`` revision's temporal validity interval so symbol
+        renames remain continuous while unrelated or reused symbol aliases
+        are rejected. Rows come back id-ordered so callers can apply the
+        canonical replay dedup (``TradeService.dedup_fill_events``) and sum
         ``fill_size`` additively.
 
         Returns:
@@ -13652,13 +13720,142 @@ class SQLAlchemyRepository(Repository):
                 "source_instrument_public_id": source_instrument_public_id,
             }
 
+    async def _resolve_fill_scope_instrument_id(
+        self,
+        session: AsyncSession,
+        scope: OrderIdentityScope,
+    ) -> tuple[str | None, bool]:
+        """Resolve the stable instrument ID for a fill-recovery scope.
+
+        Args:
+            session: Active database session.
+            scope: Order identity scope carrying optional lineage handles.
+
+        Returns:
+            ``(instrument_public_id, authoritative)`` where ``authoritative``
+            is ``True`` when an explicit or catalog-backed instrument identity
+            governs temporal symbol matching, and ``False`` when no catalog
+            lineage exists and raw symbol text fallback applies.
+        """
+        if scope.instrument_public_id:
+            return scope.instrument_public_id, True
+        if scope.order_public_id:
+            order_inst_id = await session.scalar(
+                select(Order.instrument_public_id)
+                .where(
+                    Order.public_id == scope.order_public_id,
+                    Order.mode == scope.mode,
+                    _scope_identity(Order.wallet_public_id.expression, self.dialect_name)
+                    == _scope_value(scope.wallet_public_id),
+                )
+                .order_by(Order.id.desc())
+                .limit(1)
+            )
+            if order_inst_id:
+                return str(order_inst_id), True
+        catalog_inst_id = await session.scalar(
+            select(Instrument.public_id)
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                Instrument.exchange == scope.exchange,
+                Symbol.native_symbol == scope.instrument,
+                where_current_revision(Instrument.known_to),
+                where_current_revision(Symbol.known_to),
+            )
+            .limit(1)
+        )
+        if catalog_inst_id:
+            return str(catalog_inst_id), True
+        return None, False
+
+    @staticmethod
+    async def _read_instrument_symbol_intervals(
+        session: AsyncSession,
+        instrument_public_id: str,
+        exchange: str,
+    ) -> list[_SymbolValidityInterval]:
+        """Read temporal ``(native_symbol, valid_from, valid_to)`` intervals.
+
+        Args:
+            session: Active database session.
+            instrument_public_id: Stable logical instrument identifier.
+            exchange: Exchange discriminator for the instrument lineage.
+
+        Returns:
+            Non-empty intersection spans across ``Instrument`` and ``Symbol``
+            revisions belonging to ``instrument_public_id`` on ``exchange``.
+        """
+        result = await session.execute(
+            select(
+                Symbol.native_symbol,
+                Instrument.timestamp,
+                Instrument.known_to,
+                Symbol.timestamp,
+                Symbol.known_to,
+            )
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                Instrument.public_id == instrument_public_id,
+                Instrument.exchange == exchange,
+            )
+        )
+        intervals: list[_SymbolValidityInterval] = []
+        for native_symbol, inst_from, inst_to, sym_from, sym_to in result.all():
+            valid_from = max(inst_from, sym_from)
+            valid_to = min(inst_to, sym_to)
+            if valid_from < valid_to:
+                intervals.append((str(native_symbol), valid_from, valid_to))
+        return intervals
+
+    @staticmethod
+    def _matches_fill_instrument_scope(
+        event: VenueEvent,
+        scope: OrderIdentityScope,
+        *,
+        authoritative: bool,
+        intervals: Sequence[_SymbolValidityInterval],
+    ) -> bool:
+        """Verify that a fill observation belongs to the scoped instrument lineage.
+
+        Args:
+            event: Candidate ``fill_observed`` ORM row.
+            scope: Requested order identity scope.
+            authoritative: Whether catalog-backed temporal intervals govern.
+            intervals: Temporal symbol validity intervals for the instrument.
+
+        Returns:
+            True when ``event`` belongs to the order's instrument lineage.
+        """
+        if not authoritative:
+            return not event.instrument or event.instrument == scope.instrument
+        observed_at = event.venue_timestamp or event.timestamp
+        if any(
+            event.instrument == native_symbol and valid_from <= observed_at < valid_to
+            for native_symbol, valid_from, valid_to in intervals
+        ):
+            return True
+        if event.instrument != scope.instrument or not intervals:
+            return False
+        if not any(start <= observed_at < end for _, start, end in intervals):
+            return False
+        recorded_at = event.received_at or event.timestamp
+        if (
+            scope.destination_shard_key is not None
+            and event.shard_key == scope.destination_shard_key
+        ):
+            recorded_at = max(recorded_at, event.timestamp)
+        return any(
+            native_symbol == scope.instrument and observed_at < valid_from <= recorded_at < valid_to
+            for native_symbol, valid_from, valid_to in intervals
+        )
+
     async def get_fill_venue_events_for_order_identity(
         self,
         client_order_id: str,
         wallet_public_id: str,
         mode: str,
         exchange: str,
-        exchange_order_id: str | None,
+        exchange_order_id: str | OrderIdentityScope | None = None,
     ) -> list[VenueEventRow]:
         """Read an order's durable fill rows scoped by STABLE identity.
 
@@ -13667,12 +13864,20 @@ class SQLAlchemyRepository(Repository):
             wallet_public_id: Owning wallet (identity scope).
             mode: Execution mode (identity scope).
             exchange: Venue discriminator (identity scope).
-            exchange_order_id: Venue order id when known — rows with a
-                DIFFERENT id are excluded, id-less rows still count.
+            exchange_order_id: Venue order id when known, or an
+                :class:`OrderIdentityScope` carrying both the optional venue
+                order id and stable instrument lineage. Rows with a different
+                usable id are excluded; id-less rows still count.
 
         Returns:
             Id-ordered ``fill_observed`` rows; empty when none exist.
         """
+        if isinstance(exchange_order_id, OrderIdentityScope):
+            scope: OrderIdentityScope | None = exchange_order_id
+            venue_order_id: str | None = exchange_order_id.exchange_order_id
+        else:
+            scope = None
+            venue_order_id = exchange_order_id
         wallet_filter = (
             _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
             == _scope_value(wallet_public_id)
@@ -13690,13 +13895,41 @@ class SQLAlchemyRepository(Repository):
             result = await s.execute(
                 select(VenueEvent).where(*filters).order_by(VenueEvent.id.asc())
             )
-            rows = [self._venue_event_to_row(ve) for ve in result.scalars().all()]
-        if is_usable_venue_order_id(exchange_order_id):
+            events = list(result.scalars().all())
+            authoritative = False
+            if scope is not None and events:
+                inst_id, authoritative = await self._resolve_fill_scope_instrument_id(s, scope)
+                intervals = (
+                    await self._read_instrument_symbol_intervals(s, inst_id, exchange)
+                    if inst_id is not None
+                    else []
+                )
+                events = [
+                    event
+                    for event in events
+                    if self._matches_fill_instrument_scope(
+                        event,
+                        scope,
+                        authoritative=authoritative,
+                        intervals=intervals,
+                    )
+                ]
+            rows = [self._venue_event_to_row(ve) for ve in events]
+        if scope is not None and scope.destination_shard_key is not None and authoritative:
+            rows = [
+                _project_fill_witness_to_destination_shard(
+                    row,
+                    destination_shard_key=scope.destination_shard_key,
+                    destination_instrument=scope.instrument,
+                )
+                for row in rows
+            ]
+        if is_usable_venue_order_id(venue_order_id):
             return [
                 row
                 for row in rows
                 if not is_usable_venue_order_id(row["exchange_order_id"])
-                or row["exchange_order_id"] == exchange_order_id
+                or row["exchange_order_id"] == venue_order_id
             ]
         return rows
 
@@ -18481,6 +18714,7 @@ class SQLAlchemyRepository(Repository):
             return [
                 {
                     "id": order.id,
+                    "instrument_public_id": order.instrument_public_id,
                     "public_id": order.public_id,
                     "timestamp": order.timestamp,
                     "session_id": order.session_id,
@@ -22916,7 +23150,7 @@ class SQLAlchemyRepository(Repository):
                 await self._apply_pnl_correction_edit(s, canonical, edit, current.as_of)
             await s.flush()
             peak = await self._read_pnl_correction_peak(
-                s, canonical, chunk.end + timedelta(minutes=1)
+                s, canonical, self._pnl_correction_peak_upper_bound(chunk.end)
             )
             if peak != chunk.prior_peak:
                 raise PortfolioPnlCorrectionConflictError(
@@ -23083,6 +23317,37 @@ class SQLAlchemyRepository(Repository):
         )
         return result.scalar()
 
+    @staticmethod
+    def _pnl_correction_minute_upper_bound(end: datetime) -> ColumnElement[bool]:
+        """Build the half-open upper bound covering the entire final admitted minute.
+
+        Args:
+            end: Inclusive last admitted exact minute.
+
+        Returns:
+            Predicate matching every timestamp inside ``end``'s minute without
+            overflowing ``datetime.max`` at ``9999-12-31T23:59:00Z``.
+        """
+        max_minute = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+        if end < max_minute:
+            return PortfolioPnlPoint.point_time < end + timedelta(minutes=1)
+        return PortfolioPnlPoint.point_time <= datetime.max.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _pnl_correction_peak_upper_bound(end: datetime) -> datetime:
+        """Return the exclusive point-time upper bound for causal peak reads after ``end``.
+
+        Args:
+            end: Inclusive last admitted exact minute.
+
+        Returns:
+            Next exact minute, or ``datetime.max`` in UTC at the maximum minute.
+        """
+        max_minute = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+        if end < max_minute:
+            return end + timedelta(minutes=1)
+        return datetime.max.replace(tzinfo=UTC)
+
     async def _read_pnl_correction_evidence(
         self, s: AsyncSession, scope: PortfolioPnlSampleScope, start: datetime, end: datetime
     ) -> PnlCorrectionEvidence:
@@ -23102,7 +23367,7 @@ class SQLAlchemyRepository(Repository):
             .where(
                 *self._portfolio_pnl_sample_scope_filters(scope),
                 PortfolioPnlPoint.point_time >= start,
-                PortfolioPnlPoint.point_time <= end,
+                self._pnl_correction_minute_upper_bound(end),
             )
             .order_by(PortfolioPnlPoint.point_time)
             .limit(MAX_CORRECTION_CHUNK_MINUTES + 1)
@@ -23142,7 +23407,7 @@ class SQLAlchemyRepository(Repository):
         canonical = self._normalize_portfolio_pnl_sample_scope(scope)
         validate_correction_minute(start)
         validate_correction_minute(end)
-        if start <= canonical.anchor_point_time or not start <= end < start + timedelta(days=1):
+        if start <= canonical.anchor_point_time or end < start or end - start >= timedelta(days=1):
             raise ValueError("P&L correction evidence requires a bounded post-anchor window")
         async with self.session() as s:
             if self.dialect_name == "postgresql":
@@ -29541,18 +29806,20 @@ class SQLAlchemyRepository(Repository):
         )
 
     async def _lock_lifecycle_command(
-        self, session: AsyncSession, public_id: str, resurrecting: bool
+        self, session: AsyncSession, public_id: str, resurrecting: bool, *, expiring: bool
     ) -> TradeCommand | None:
-        """Lock a current revision, taking the wallet and order locks first on resurrection.
+        """Lock a current revision, fencing resurrection and expiry against wallet sends.
 
         A scalar projection identifies the locks without caching a stale ORM row.
         If another transaction replaces the revision while we wait, the caller
         loses the compare-and-swap and retries from the new evidence.
+        Expiry must recheck the scoped venue events and irreversible wallet
+        claim here because the outbox's earlier probe can predate either write.
         """
         query = select(TradeCommand).where(
             TradeCommand.public_id == public_id, TradeCommand.known_to == KNOWN_TO_MAX
         )
-        if resurrecting:
+        if resurrecting or expiring:
             await begin_serialised(session, self.dialect_name)
             identity = (
                 await session.execute(
@@ -29567,7 +29834,20 @@ class SQLAlchemyRepository(Repository):
             await lock_wallet_fence(session, self.dialect_name, wallet or "")
             await lock_orders(session, self.dialect_name, wallet or "", [client_order_id])
             query = query.where(TradeCommand.id == revision)
-        return await session.scalar(query.with_for_update())
+        command = await session.scalar(query.with_for_update())
+        if (
+            expiring
+            and command is not None
+            and command.status == TradeCommandStatusEnum.CREATED
+            and command.mode == ExecutionModeEnum.LIVE
+            and command.command_type in {"create", "submit"}
+        ):
+            key = GuardKey(
+                command.wallet_public_id or "", command.exchange, command.client_order_id
+            )
+            if await self._scoped_submit_evidence(session, key, include_started=True):
+                return None
+        return command
 
     async def advance_trade_command_lifecycle(
         self,
@@ -29611,7 +29891,9 @@ class SQLAlchemyRepository(Repository):
             and new_status == TradeCommandStatusEnum.ACCEPTED
         )
         async with self.session() as s:
-            existing = await self._lock_lifecycle_command(s, public_id, resurrecting)
+            existing = await self._lock_lifecycle_command(
+                s, public_id, resurrecting, expiring=new_status == TradeCommandStatusEnum.EXPIRED
+            )
             if existing is None:
                 return False
             if existing.status != expected_status:
@@ -31005,6 +31287,10 @@ class SQLAlchemyRepository(Repository):
         backdated before its predecessor. In the normal case
         (``bus_time >= existing.timestamp``) the clamp is a no-op.
         """
+        if isinstance(filled_signed_qty, bool) or not math.isfinite(filled_signed_qty):
+            raise UnusableFillAmountError(
+                f"unusable paired-execution filled_signed_qty for {client_order_id}"
+            )
         result = await self._project_original_fill_fast(
             client_order_id,
             filled_signed_qty,
@@ -31515,12 +31801,20 @@ class SQLAlchemyRepository(Repository):
                     "paired-execution data integrity: flatten command "
                     f"{client_order_id} has unexpected side {side!r}"
                 )
-            cum_fill = await self._max_cumulative_fill(s, client_order_id)
+            cum_fill = await self._max_cumulative_fill(
+                s,
+                client_order_id,
+                exclude_public_ids=await self._reviewed_leg_fill_ids(s, leg, client_order_id),
+            )
             if idempotency_key == current_seq_key:
                 current_flatten = (client_order_id, quantity, cum_fill)
             if cum_fill <= 0.0:
                 continue
             compensated += direction * cum_fill
+        if not math.isfinite(compensated):
+            raise UnusableFillAmountError(
+                f"unusable paired-execution compensated quantity for leg {leg.public_id}"
+            )
         current_flatten_terminal = await self._current_flatten_is_terminal(
             s, current_flatten, trigger_client_order_id, trigger_terminal
         )
@@ -31636,8 +31930,66 @@ class SQLAlchemyRepository(Repository):
         return terminal_event.first() is not None
 
     @staticmethod
-    async def _max_cumulative_fill(s: AsyncSession, client_order_id: str) -> float:
-        """Return the MAX cumulative ``fill_observed`` size for an order, or 0.0.
+    async def _reviewed_leg_fill_ids(
+        s: AsyncSession, leg: PairedExecutionLeg, client_order_id: str
+    ) -> set[str]:
+        """Return audited owner-reset fill IDs excluded from a live paired leg order."""
+        if leg.mode != ExecutionModeEnum.LIVE or not leg.wallet_public_id:
+            return set()
+        key = GuardKey(leg.wallet_public_id, leg.exchange, client_order_id)
+        reviewed = await reviewed_unidentified_fills(s, key)
+        return reviewed.get((key, leg.instrument), set())
+
+    @staticmethod
+    async def _max_cumulative_fill_event(
+        s: AsyncSession,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
+    ) -> VenueEvent | None:
+        """Return an unreviewed unusable cumulative fill witness, else the max valid row.
+
+        Uses at most two bounded ``LIMIT 1`` queries instead of reading an
+        order's full fill history: the descending top row catches ``NaN``,
+        ``+inf`` or the greatest finite cumulative fill, and a bounded
+        negative witness check catches any negative or ``-inf`` row masked by
+        a larger finite fill. Audited owner-reset observation IDs in
+        ``exclude_public_ids`` are omitted so a valid earlier cumulative
+        witness is still recovered.
+        """
+        base = select(VenueEvent).where(
+            VenueEvent.client_order_id == client_order_id,
+            VenueEvent.event_type == "fill_observed",
+            VenueEvent.cum_fill_size.isnot(None),
+        )
+        if exclude_public_ids:
+            base = base.where(VenueEvent.public_id.notin_(sorted(exclude_public_ids)))
+        top = (
+            await s.execute(
+                base.order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc()).limit(1)
+            )
+        ).scalar_one_or_none()
+        if top is None:
+            return None
+        if not cumulative_fill_size_is_usable(top.cum_fill_size):
+            return top
+        negative = (
+            await s.execute(
+                base.where(VenueEvent.cum_fill_size < 0.0)
+                .order_by(VenueEvent.cum_fill_size.asc(), VenueEvent.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return negative if negative is not None else top
+
+    @staticmethod
+    async def _max_cumulative_fill(
+        s: AsyncSession,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
+    ) -> float:
+        """Return the MAX valid cumulative ``fill_observed`` size for an order, or 0.0.
 
         Session-bound twin of :meth:`get_max_cumulative_fill_venue_event` used
         inside the compensation recompute so the leg lock and the venue-event read
@@ -31645,20 +31997,16 @@ class SQLAlchemyRepository(Repository):
         an out-of-order executor write can never make the recompute read a smaller
         cumulative than was actually filled.
         """
-        result = await s.execute(
-            select(VenueEvent.cum_fill_size)
-            .where(
-                VenueEvent.client_order_id == client_order_id,
-                VenueEvent.event_type == "fill_observed",
-                VenueEvent.cum_fill_size.isnot(None),
-            )
-            .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-            .limit(1)
+        event = await SQLAlchemyRepository._max_cumulative_fill_event(
+            s, client_order_id, exclude_public_ids=exclude_public_ids
         )
-        row = result.first()
-        if row is None:
+        if event is None:
             return 0.0
-        return float(cast(float, row[0]))
+        if not cumulative_fill_size_is_usable(event.cum_fill_size):
+            raise UnusableFillAmountError(
+                f"unusable cumulative fill size {event.cum_fill_size!r} for {client_order_id}"
+            )
+        return float(event.cum_fill_size)
 
     async def project_paired_execution_leg_terminal(
         self,
@@ -32686,8 +33034,82 @@ class SQLAlchemyRepository(Repository):
             "paired_group_id": ve.paired_group_id,
         }
 
+    async def _resolve_shard_symbol_intervals(
+        self,
+        session: AsyncSession,
+        shard_key: str,
+    ) -> tuple[OrderIdentityScope | None, list[_SymbolValidityInterval], set[str]]:
+        """Resolve authoritative symbol validity intervals and historical shard keys.
+
+        Args:
+            session: Active database session.
+            shard_key: Destination shard key under the current active symbol.
+
+        Returns:
+            ``(scope, intervals, historical_shards)`` when ``shard_key`` parses and
+            resolves to an active catalog instrument; ``(None, [], set())`` otherwise.
+        """
+        parsed = parse_shard_key(shard_key)
+        if parsed is None:
+            return None, [], set()
+        exchange, current_instrument, mode, _wallet_short, _strategy = parsed
+        scope = OrderIdentityScope(
+            exchange=exchange,
+            instrument=current_instrument,
+            mode=mode,
+            wallet_public_id="",
+            destination_shard_key=shard_key,
+        )
+        inst_id, _authoritative = await self._resolve_fill_scope_instrument_id(session, scope)
+        if inst_id is None:
+            return None, [], set()
+        intervals = await self._read_instrument_symbol_intervals(session, inst_id, exchange)
+        parts = shard_key.split(".")
+        historical_shards = {
+            ".".join([parts[0], native_symbol, *parts[2:]])
+            for native_symbol, _valid_from, _valid_to in intervals
+            if native_symbol != current_instrument
+        }
+        return scope, intervals, historical_shards
+
+    @classmethod
+    def _shard_alias_witness_in_scope(
+        cls,
+        row: VenueEvent,
+        shard_key: str,
+        scope: OrderIdentityScope,
+        intervals: Sequence[_SymbolValidityInterval],
+    ) -> bool:
+        """Preserve exact destination-shard rows while lineage-scoping historical shards.
+
+        Args:
+            row: Candidate ``fill_observed`` ORM row.
+            shard_key: Destination shard key under review.
+            scope: Resolved order identity scope for ``shard_key``.
+            intervals: Temporal symbol validity intervals for the instrument.
+
+        Returns:
+            True when ``row`` sits on ``shard_key`` itself or is a temporally valid
+            observation on a historical shard of the same instrument lineage.
+        """
+        if row.shard_key == shard_key:
+            return row.instrument != scope.instrument or cls._matches_fill_instrument_scope(
+                row, scope, authoritative=True, intervals=intervals
+            )
+        expected_shard = _historical_shard_key_for_symbol(
+            shard_key,
+            scope.instrument,
+            row.instrument,
+        )
+        return expected_shard == row.shard_key and cls._matches_fill_instrument_scope(
+            row,
+            scope,
+            authoritative=True,
+            intervals=intervals,
+        )
+
     async def get_live_fill_venue_events_touching_aliases(
-        self, shard_key: str, aliases: set[str]
+        self, shard_key: str, aliases: set[str], wallet_public_id: str
     ) -> list[VenueEventRow]:
         """Read all alias witnesses in the live fill's shard, oldest first.
 
@@ -32699,26 +33121,59 @@ class SQLAlchemyRepository(Repository):
         Args:
             shard_key: Shard of the live fill under review.
             aliases: Native identifiers to match against both venue ID columns.
+            wallet_public_id: Full wallet identity for historical observations.
 
         Returns:
             The complete bounded witness set, or no evidence if the bound is exceeded.
         """
-        query = (
-            select(VenueEvent)
-            .where(
-                VenueEvent.shard_key == shard_key,
-                VenueEvent.event_type == literal("fill_observed", literal_execute=True),
-                or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
-            )
-            .order_by(VenueEvent.id)
-            .limit(_LIVE_FILL_ALIAS_WITNESS_LIMIT + 1)
-        )
         async with self.session() as session:
+            scope, intervals, historical_shards = await self._resolve_shard_symbol_intervals(
+                session,
+                shard_key,
+            )
+            shard_filter = (
+                VenueEvent.shard_key == shard_key
+                if scope is None or not historical_shards
+                else or_(
+                    VenueEvent.shard_key == shard_key,
+                    and_(
+                        VenueEvent.shard_key.in_(sorted(historical_shards)),
+                        _scope_identity(VenueEvent.wallet_public_id.expression, self.dialect_name)
+                        == _scope_value(wallet_public_id),
+                        VenueEvent.exchange == scope.exchange,
+                        VenueEvent.mode == scope.mode,
+                    ),
+                )
+            )
+            query = (
+                select(VenueEvent)
+                .where(
+                    shard_filter,
+                    VenueEvent.event_type == literal("fill_observed", literal_execute=True),
+                    or_(VenueEvent.exec_id.in_(aliases), VenueEvent.trade_id.in_(aliases)),
+                )
+                .order_by(VenueEvent.id)
+                .limit(_LIVE_FILL_ALIAS_WITNESS_LIMIT + 1)
+            )
             result = await session.execute(query)
-            rows = result.scalars().all()
+            rows = list(result.scalars().all())
             if len(rows) > _LIVE_FILL_ALIAS_WITNESS_LIMIT:
                 return []
-            return [self._venue_event_to_row(row) for row in rows]
+            if scope is None:
+                return [self._venue_event_to_row(row) for row in rows]
+            scoped_rows = [
+                self._venue_event_to_row(row)
+                for row in rows
+                if self._shard_alias_witness_in_scope(row, shard_key, scope, intervals)
+            ]
+            return [
+                _project_fill_witness_to_destination_shard(
+                    item,
+                    destination_shard_key=shard_key,
+                    destination_instrument=scope.instrument,
+                )
+                for item in scoped_rows
+            ]
 
     async def get_venue_events_after(self, shard_key: str, after_id: int) -> list[VenueEventRow]:
         """Return venue events for a shard after the given watermark (id)."""
@@ -32731,7 +33186,10 @@ class SQLAlchemyRepository(Repository):
             return [self._venue_event_to_row(ve) for ve in result.scalars().all()]
 
     async def get_max_cumulative_fill_venue_event(
-        self, client_order_id: str
+        self,
+        client_order_id: str,
+        *,
+        exclude_public_ids: Collection[str] = (),
     ) -> VenueEventRow | None:
         """Return the ``fill_observed`` venue event with the MAX cumulative fill for an order.
 
@@ -32742,24 +33200,18 @@ class SQLAlchemyRepository(Repository):
         ``cum_fill_size`` BEFORE publishing — so a leg whose order filled while the
         coordinator was down is re-projected on restart. Selecting by MAX cumulative
         (NOT latest ``id``) ensures an out-of-order executor write can never make
-        recovery read a smaller cumulative than was actually filled. Returns ``None``
-        when no cumulative fill event exists for the order.
+        recovery read a smaller cumulative than was actually filled. Audited
+        owner-reset observation IDs in ``exclude_public_ids`` are ignored so a
+        valid earlier witness is still recovered. Returns ``None`` when no
+        cumulative fill event exists for the order.
         """
         async with self.session() as s:
-            result = await s.execute(
-                select(VenueEvent)
-                .where(
-                    VenueEvent.client_order_id == client_order_id,
-                    VenueEvent.event_type == "fill_observed",
-                    VenueEvent.cum_fill_size.isnot(None),
-                )
-                .order_by(VenueEvent.cum_fill_size.desc(), VenueEvent.id.desc())
-                .limit(1)
+            event = await self._max_cumulative_fill_event(
+                s, client_order_id, exclude_public_ids=exclude_public_ids
             )
-            ve = result.scalars().first()
-            if ve is None:
+            if event is None:
                 return None
-            return self._venue_event_to_row(ve)
+            return self._venue_event_to_row(event)
 
     async def get_fill_venue_events_for_order(self, client_order_id: str) -> list[VenueEventRow]:
         """Return all cumulative ``fill_observed`` venue events for an order.
@@ -33650,7 +34102,25 @@ class SQLAlchemyRepository(Repository):
             await session.commit()
             return closed
 
-    async def has_order_submit_evidence(self, client_order_id: str | GuardKey) -> bool:
+    @staticmethod
+    async def _scoped_submit_evidence(
+        session: AsyncSession, key: GuardKey, *, include_started: bool
+    ) -> bool:
+        """Protect Kraken starts from expiry without treating them as executor dispositions."""
+        if (
+            include_started
+            and key.exchange == ExchangeEnum.KRAKEN
+            and await send_started(session, key)
+        ):
+            return True
+        return any(
+            event.event_type in _ORDER_SUBMIT_EVIDENCE_EVENT_TYPES
+            for event in await scoped_events(session, key)
+        )
+
+    async def has_order_submit_evidence(
+        self, client_order_id: str | GuardKey, *, include_started: bool = False
+    ) -> bool:
         """Return True when durable evidence shows the submit may have reached the venue.
 
         Probes the append-only ``venue_events`` for any
@@ -33661,22 +34131,23 @@ class SQLAlchemyRepository(Repository):
         ``ix_venue_events_cid_event_type``; no ``known_to`` filter is
         needed because venue events are never closed.
 
-        Residual gap, documented deliberately: a crash after the venue
-        accepted the order but before the ``order_accepted`` row
-        committed (and before recon healed it) leaves no durable trace
-        — only a venue lookup by client id could close that window.
+        A Kraken wallet send can be claimed before any venue event exists.
+        The outbox includes that claim in this optimistic probe and rechecks
+        under the wallet and order locks in the expiry transaction. A claim
+        alone cannot prove venue acceptance.
 
         Args:
             client_order_id: Scoped key for live dispatch or a legacy client ID.
+            include_started: Include a durable Kraken wallet claim for outbox expiry.
+                Executor replay handles claims separately to retain refusal precedence.
 
         Returns:
-            True when at least one evidence event exists.
+            True when an evidence event or requested send marker exists.
         """
         async with self.session() as s:
             if isinstance(client_order_id, GuardKey):
-                return any(
-                    event.event_type in _ORDER_SUBMIT_EVIDENCE_EVENT_TYPES
-                    for event in await scoped_events(s, client_order_id)
+                return await self._scoped_submit_evidence(
+                    s, client_order_id, include_started=include_started
                 )
             result = await s.execute(
                 select(VenueEvent.id)
@@ -38008,7 +38479,12 @@ class SQLAlchemyRepository(Repository):
         from the partial unique index only rolls back the savepoint —
         the outer transaction stays usable and the caller can swallow
         the duplicate as a "boundary already applied" no-op without
-        losing earlier writes from the same outer transaction.
+        losing earlier writes from the same outer transaction. On
+        SQLite, Python's sqlite3 driver does not emit ``BEGIN`` before
+        ``SAVEPOINT``, so start an outer transaction first when the
+        driver is not already in one so releasing the savepoint cannot
+        autocommit and rolling back the savepoint keeps the caller
+        session usable.
         """
         row_with_defaults: dict[str, Any] = {"wallet_public_id": "", **row}
         if session is None:
@@ -38019,6 +38495,11 @@ class SQLAlchemyRepository(Repository):
                 await s.refresh(obj)
                 return int(obj.id)
         obj = AccrualLedger(**row_with_defaults)
+        if session.get_bind().dialect.name == "sqlite":
+            conn = await session.connection()
+            driver = (await conn.get_raw_connection()).driver_connection
+            if not getattr(driver, "in_transaction", True):
+                await session.execute(text("BEGIN"))
         async with session.begin_nested():
             session.add(obj)
             await session.flush()
@@ -40656,6 +41137,54 @@ class SQLAlchemyRepository(Repository):
             for instrument_ids in expanded.values():
                 covered.update(instrument_ids)
             return covered
+
+    async def get_recovery_symbol_owners(
+        self,
+        native_symbol: str,
+        exchange: str,
+        anchors: Sequence[datetime],
+        checkpoint_shard: str | None = None,
+    ) -> set[str]:
+        """Resolve all historical owners of a recovery symbol in one catalog read.
+
+        Args:
+            native_symbol: Native spelling carried by the recovery shard.
+            exchange: Venue on which the instrument was traded.
+            anchors: Execution or observation times to attribute.
+            checkpoint_shard: Exact shard whose prior venue fills must also be attributed.
+
+        Returns:
+            Stable instrument identifiers active at one or more recovery timestamps.
+        """
+        times = set(anchors)
+        async with self.session() as session:
+            if checkpoint_shard:
+                receipts = await session.execute(
+                    select(VenueEvent.venue_timestamp, VenueEvent.received_at).where(
+                        VenueEvent.shard_key == checkpoint_shard,
+                        VenueEvent.event_type == "fill_observed",
+                    )
+                )
+                times.update(venue_time or received for venue_time, received in receipts)
+            revisions = await session.execute(
+                select(
+                    Instrument.public_id,
+                    Instrument.timestamp,
+                    Instrument.known_to,
+                    Symbol.timestamp,
+                    Symbol.known_to,
+                )
+                .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+                .where(Instrument.exchange == exchange, Symbol.native_symbol == native_symbol)
+                .distinct()
+            )
+            return {
+                str(owner)
+                for owner, inst_start, inst_end, sym_start, sym_end in revisions
+                if any(
+                    max(inst_start, sym_start) <= when < min(inst_end, sym_end) for when in times
+                )
+            }
 
     async def get_instrument_public_id_by_symbol(
         self,
