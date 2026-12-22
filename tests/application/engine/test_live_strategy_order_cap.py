@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import UUID
 from uuid import uuid4
+from uuid import uuid7
 
 import pytest
 from loguru import logger
@@ -26,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.engine.service import InstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import _LiveQuantity
+from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.process_manager.config_resolver import load_current_process_configs
 from snapper.application.process_manager.config_resolver import read_current_process_configs
@@ -41,20 +43,34 @@ from snapper.application.process_manager.strategy_admission import resolve_live_
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_wallet_admission import WalletSendRequest
+from snapper.application.trade.live_wallet_admission import claim_wallet_send
+from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletOrderTerms
+from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.models import AiReview
 from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec as InstrumentSpecModel
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Operator
 from snapper.data.models import Order
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import Setting
 from snapper.data.models import Signal
@@ -70,6 +86,7 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedSubscribe
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import SignalData
 from snapper.strategies.models import StrategyConfig
+from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.live_admission import admitting_caps_enforcer
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
 
@@ -976,9 +993,10 @@ async def test_live_close_maximum_survives_manual_buy_before_sizing(live_db: _Co
 
     Given: A capped flat signal and a manual buy booked before sizing.
     When: The trader sizes and fills the capped sale.
-    Then: The manual quantity remains and only one command is created.
+    Then: The manual quantity remains and only one sell command is created.
     """
     await _create(live_db, "process_btc", enabled=True)
+    await _seed_owned_fill(live_db.repo)
     trader = _trader(live_db)
     engine = await trader._create_engine_for_recovery(
         _INSTRUMENT, "kraken", wallet_public_id=_WALLET
@@ -1026,9 +1044,336 @@ async def test_live_close_maximum_survives_manual_buy_before_sizing(live_db: _Co
     assert engine.apply_fill(sell_fill)
     assert engine.position_qty == _QUANTITY and not engine.order_in_flight
     async with live_db.repo.session() as session:
-        command = (await session.scalars(select(TradeCommand))).one()
+        command = (
+            await session.scalars(select(TradeCommand).where(TradeCommand.side == "sell"))
+        ).one()
         assert command.side == "sell"
         assert command.quantity == _QUANTITY
+
+
+@pytest.mark.parametrize("outflow", [0.00001, _QUANTITY])
+async def test_capped_exit_rechecks_ownership_after_sizing(
+    live_db: _Config, outflow: float
+) -> None:
+    """Prevent a stale close from selling the remaining owner's coins.
+
+    Given: Two owners hold one lot each and the first prepares a capped flat signal.
+    When: Another sale consumes some or all of its lot before admission, leaving
+        enough coins in the wallet to cover the prepared order.
+    Then: Admission refuses the entire sale without writing a command, guard or reservation.
+    """
+    await _create(live_db, "process_btc", enabled=True)
+    await _seed_owned_fill(live_db.repo)
+    await _seed_owned_fill(live_db.repo, strategy_name="other", scope_sequence=2)
+    engine = await _trader(live_db)._create_engine_for_recovery(
+        _INSTRUMENT, "kraken", wallet_public_id=_WALLET
+    )
+    assert engine is not None
+    engine.position_qty = 2 * _QUANTITY
+    lot = Decimal(str(_QUANTITY))
+    signal = _signal(strength=0, max_close_base_qty=lot)
+    policy = await resolve_live_signal_policy(live_db.repo, signal)
+    prepared = await prepare_configured_strategy_order(engine, 0, 50_000, policy, lot)
+    assert prepared is not None
+    await _seed_owned_fill(
+        live_db.repo, side="sell", strategy_name="other", scope_sequence=3, quantity=outflow
+    )
+    async with live_db.repo.live_wallet_writer(_WALLET) as session:
+        store = await LiveWalletStore.open(session, _WALLET)
+        now = datetime.now(UTC)
+        evidence = WalletEvidence({"BTC": 2 * lot - Decimal(str(outflow))}, {})
+        store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
+        await session.commit()
+
+    with pytest.raises(CapsViolationError) as refusal:
+        await engine.execute_desired_units(
+            0, 50_000, policy=policy, prepared=prepared, signal_public_id=signal.public_id
+        )
+
+    assert refusal.value.cap_type == LIVE_WALLET_EXIT_NOT_COVERED
+    assert not engine.order_in_flight
+    async with live_db.repo.session() as session:
+        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 3
+        assert await session.scalar(select(func.count()).select_from(OrderResolutionGuard)) == 0
+        assert await session.scalar(select(func.count()).select_from(LiveWalletReservation)) == 0
+
+
+async def _two_owner_close(config: _Config, *, reviewed_id: str | None = None) -> TraderCoordinator:
+    """Route a capped strategy sale from a wallet shared by two equal owners."""
+    params = _params()
+    if reviewed_id is not None:
+        params["params"] = {"ai_review_strategy_public_id": reviewed_id}
+    await _create(config, "process_btc", enabled=True, parameters=params)
+    await _seed_owned_fill(config.repo)
+    await _seed_owned_fill(config.repo, strategy_name="other", scope_sequence=2)
+    trader = _trader(config)
+    engine = await trader._create_engine_for_recovery(
+        _INSTRUMENT, "kraken", wallet_public_id=_WALLET
+    )
+    assert engine is not None
+    engine.position_qty = 2 * _QUANTITY
+    key = trader._build_engine_key(_INSTRUMENT, "kraken", "live", _WALLET)
+    trader.engines[key] = engine
+    return trader
+
+
+async def _observe_competing_exit(repo: SQLAlchemyRepository, event: str) -> None:
+    """Keep enough wallet balance to cover the sale even after a competing claim."""
+    lot = Decimal(str(_QUANTITY))
+    available = 2 * lot
+    orders: tuple[WalletVenueOrder, ...] = ()
+    if event == "sold":
+        await _seed_owned_fill(repo, side="sell", strategy_name="other", scope_sequence=3)
+        available -= lot
+    if event in {"open", "spend", "unrelated", "partial"}:
+        terms = {
+            "open": WalletOrderTerms("BTC-USD", "sell", "market", lot, None, None),
+            "spend": WalletOrderTerms(
+                "ETH-BTC", "buy", "limit", Decimal("0.001"), Decimal("0.06"), None
+            ),
+            "unrelated": WalletOrderTerms("ETH-EUR", "sell", "market", lot, None, None),
+            "partial": WalletOrderTerms("BTC-USD", "sell", "market", lot / 2, None, None),
+        }[event]
+        orders = (WalletVenueOrder(None, terms, Decimal(0), "external"),)
+    async with repo.live_wallet_writer(_WALLET) as session:
+        store = await LiveWalletStore.open(session, _WALLET)
+        now = datetime.now(UTC)
+        snapshot = WalletSnapshot(now, ACCOUNT_A, WalletEvidence({"BTC": available}, {}, orders))
+        store.record_snapshot(now, snapshot)
+        if event == "reserved":
+            sibling = WalletOrderTerms(_INSTRUMENT, "sell", "market", lot, None, None)
+            await reserve_wallet_order(repo, store, WalletSendRequest("sibling", sibling), snapshot)
+        await session.commit()
+
+
+@pytest.mark.parametrize("event", ["reserved", "open", "spend"])
+async def test_capped_exit_deducts_competing_claims_before_reserving(
+    live_db: _Config, event: str
+) -> None:
+    """Do not reserve the same strategy lot twice.
+
+    Given: The wallet covers both sales, but only one lot belongs to the strategy.
+    When: A reservation or an open venue order already claims that lot.
+    Then: The capped close is refused before a second sale is inserted.
+    """
+    trader = await _two_owner_close(live_db)
+    await _observe_competing_exit(live_db.repo, event)
+    signal = _signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY)))
+    with pytest.raises(CapsViolationError) as refusal:
+        await trader._route_signal(signal)
+    assert refusal.value.cap_type == LIVE_WALLET_EXIT_NOT_COVERED
+    async with live_db.repo.session() as session:
+        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 2
+
+
+@pytest.mark.parametrize(
+    "event", ["sold", "reserved", "open", "spend", "unrelated", "partial", "none"]
+)
+@pytest.mark.parametrize("reviewed", [False, True])
+async def test_capped_exit_rechecks_the_reserved_owner_at_send(
+    live_db: _Config, event: str, reviewed: bool
+) -> None:
+    """Keep the original owner's ceiling across the reservation and send transactions.
+
+    Given: A verified strategy has reserved its lot in a shared wallet.
+    When: The executor sees a later fill, a competing claim or unchanged inventory.
+    Then: Only wire quantities still covered by unclaimed strategy inventory can start.
+    """
+    strategy_id = str(uuid7()) if reviewed else None
+    trader = await _two_owner_close(live_db, reviewed_id=strategy_id)
+    if strategy_id is not None:
+        await _review_entry(live_db.repo, strategy_id, "approved")
+    lot = Decimal(str(_QUANTITY))
+    await _observe_competing_exit(live_db.repo, "none")
+    await trader._route_signal(_signal(strength=0, max_close_base_qty=lot))
+    async with live_db.repo.session() as session:
+        row = (await session.scalars(select(LiveWalletReservation))).one()
+        client_id = row.client_id
+        if reviewed:
+            assert row.intent["close_inventory_strategy_public_id"] == strategy_id
+            assert "close_inventory_name" not in row.intent
+        else:
+            assert row.intent["close_inventory_name"] == "process_btc"
+            assert "close_inventory_strategy_public_id" not in row.intent
+    await _observe_competing_exit(live_db.repo, event)
+    quantity = lot / 2 if event == "partial" else lot
+    request = WalletSendRequest(
+        client_id, WalletOrderTerms(_INSTRUMENT, "sell", "market", quantity, None, None)
+    )
+    covered = event in {"unrelated", "partial", "none"}
+    async with live_db.repo.live_wallet_writer(_WALLET) as session:
+        store = await LiveWalletStore.open(session, _WALLET)
+        snapshot = await store.fresh_snapshot()
+        if covered:
+            await claim_wallet_send(live_db.repo, store, request, snapshot)
+        else:
+            with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+                await claim_wallet_send(live_db.repo, store, request, snapshot)
+        await session.commit()
+    async with live_db.repo.session() as session:
+        assert await LiveWalletStore(session, _WALLET).has_send_claim(client_id) is covered
+
+
+async def _review_entry(repo: SQLAlchemyRepository, strategy_id: str, scenario: str) -> None:
+    """Link the first entry to a durable review without giving its exit a citation."""
+    now = datetime.now(UTC)
+    async with repo.session() as session:
+        command = (
+            await session.scalars(
+                select(TradeCommand).where(TradeCommand.client_order_id == "cid-1")
+            )
+        ).one()
+        review_id = str(uuid7())
+        command.ai_review_public_id = review_id
+        if scenario == "manual":
+            command.source_surface = "rest"
+        if scenario == "missing_signal":
+            command.signal_public_id = None
+        session.add(
+            AiReview(
+                public_id=review_id,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                user_public_id=str(uuid7()),
+                operator_public_id=_OPERATOR,
+                wallet_public_id=_WALLET,
+                instrument_public_id=_INSTRUMENT_ID,
+                strategy_public_id=str(uuid7()) if scenario == "other" else strategy_id,
+                selected_delegate_public_id=str(uuid7()),
+                responding_delegate_public_id=str(uuid7()),
+                resolution_mode="pick_one_primary",
+                status="resolved_rejected" if scenario == "rejected" else "resolved_approved",
+                signal_envelope={},
+                signal_snapshot_hash="a" * 64,
+                instrument_metadata={},
+                deadline=now + timedelta(minutes=2),
+                fanout_after=now + timedelta(minutes=1),
+                decision="reject" if scenario == "rejected" else "approve",
+                dispatch_version=1,
+                created_at=now,
+                updated_at=now,
+                resolved_at=now,
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize("scenario", ["other", "manual", "missing_signal", "rejected", "reserved"])
+async def test_reviewed_close_requires_unclaimed_approved_entry(
+    live_db: _Config, scenario: str
+) -> None:
+    """Reject alternate proofs for a configured reviewed owner.
+
+    Given: A stored entry signal matches the strategy name and the wallet holds two lots.
+    When: The review belongs elsewhere, is rejected, is cited manually or the lot is claimed.
+    Then: The capped close acquires no reservation or command.
+    """
+    strategy_id = str(uuid7())
+    trader = await _two_owner_close(live_db, reviewed_id=strategy_id)
+    await _review_entry(live_db.repo, strategy_id, scenario)
+    await _observe_competing_exit(live_db.repo, "open" if scenario == "reserved" else "none")
+    with pytest.raises(CapsViolationError) as refusal:
+        await trader._route_signal(_signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY))))
+    assert refusal.value.cap_type == LIVE_WALLET_EXIT_NOT_COVERED
+    async with live_db.repo.session() as session:
+        assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 2
+        assert await session.scalar(select(func.count()).select_from(LiveWalletReservation)) == 0
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        {"close_inventory_name": None},
+        {"close_inventory_name": " "},
+        {"close_inventory_name": 7},
+        {"close_inventory_strategy_public_id": None},
+        {"close_inventory_strategy_public_id": "bad-id"},
+        {"close_inventory_name": "process_btc", "close_inventory_strategy_public_id": str(uuid7())},
+    ],
+)
+async def test_malformed_reserved_owner_cannot_drop_the_sale_ceiling(
+    live_db: _Config, owner: JsonObject
+) -> None:
+    """Keep corrupted ownership evidence from turning into an ordinary wallet sale.
+
+    Given: Reservation terms with a present but invalid strategy owner.
+    When: The send transaction loads its reservations.
+    Then: The reader refuses the document instead of discarding the owner.
+    """
+    terms = WalletOrderTerms(_INSTRUMENT, "sell", "market", Decimal(str(_QUANTITY)), None, None)
+    async with live_db.repo.live_wallet_writer(_WALLET) as session:
+        store = await LiveWalletStore.open(session, _WALLET)
+        session.add(
+            LiveWalletReservation(
+                wallet_id=_WALLET,
+                client_id="corrupt",
+                intent=terms.document() | owner,
+                upper_eur="1",
+            )
+        )
+        await session.flush()
+        with pytest.raises(ValueError, match="inventory owner"):
+            await store.reservations()
+
+
+@pytest.mark.parametrize("invalid", [" ", "bad-id", None])
+async def test_capped_close_cannot_fall_back_to_name_for_invalid_review_identity(
+    live_db: _Config, invalid: str | None
+) -> None:
+    """Reject invalid configured review identities before a reservation is made.
+
+    Given: The strategy declares a review identity that cannot identify a review.
+    When: A capped flat signal resolves its policy.
+    Then: The stored signal name cannot stand in for the missing review identity.
+    """
+    params = _params()
+    params["params"] = {"ai_review_strategy_public_id": invalid}
+    await _create(live_db, "process_btc", enabled=True, parameters=params)
+    with pytest.raises(ValueError, match="inventory owner"):
+        await resolve_live_signal_policy(
+            live_db.repo, _signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY)))
+        )
+
+
+@pytest.mark.parametrize("basis", ["uncapped", "reviewed", "signal"])
+async def test_only_capped_closes_depend_on_the_configured_inventory(
+    live_db: _Config, monkeypatch: pytest.MonkeyPatch, basis: str
+) -> None:
+    """Keep exits independent of unrelated attribution requirements.
+
+    Given: The inventory read fails and the flat signal has no stored row.
+    When: A live strategy reduces a long position.
+    Then: Both kinds of capped exit refuse and an uncapped exit still proceeds.
+    """
+    params = _params()
+    if basis == "reviewed":
+        params["params"] = {"ai_review_strategy_public_id": str(uuid7())}
+    await _create(live_db, "process_btc", enabled=True, parameters=params)
+    trader = _trader(live_db)
+    engine = await trader._create_engine_for_recovery(
+        _INSTRUMENT, "kraken", wallet_public_id=_WALLET
+    )
+    assert engine is not None
+    engine.position_qty = _QUANTITY
+    key = trader._build_engine_key(_INSTRUMENT, "kraken", "live", _WALLET)
+    trader.engines[key] = engine
+    maximum = None if basis == "uncapped" else Decimal(str(_QUANTITY))
+    signal = _signal(strength=0, max_close_base_qty=maximum)
+    inventory = AsyncMock(side_effect=SQLAlchemyError("inventory unavailable"))
+    monkeypatch.setattr(
+        "snapper.application.trade.live_wallet_admission.load_open_owned_quantity", inventory
+    )
+
+    if basis != "uncapped":
+        with pytest.raises(CapsViolationError) as refusal:
+            await trader._route_signal(signal)
+        assert refusal.value.cap_type == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+        inventory.assert_awaited_once()
+        assert not engine.order_in_flight
+    else:
+        await trader._route_signal(signal)
+        inventory.assert_not_awaited()
+        assert engine.order_in_flight
 
 
 @pytest.mark.parametrize(
@@ -1597,6 +1942,7 @@ async def _seed_owned_fill(
     side: str = "buy",
     strategy_name: str = "process_btc",
     scope_sequence: int = 1,
+    quantity: float = _QUANTITY,
 ) -> None:
     """Seed one attributed live strategy execution in the test database."""
     now = datetime.now(UTC)
@@ -1637,7 +1983,7 @@ async def _seed_owned_fill(
                     venue_client_id=client_id,
                     side=side,
                     order_type="market",
-                    quantity=_QUANTITY,
+                    quantity=quantity,
                     status="filled",
                     created_at=now,
                     source_surface="strategy",
@@ -1653,8 +1999,8 @@ async def _seed_owned_fill(
                     created_at=now,
                     side=side,
                     order_type="market",
-                    size=_QUANTITY,
-                    filled_size=_QUANTITY,
+                    size=quantity,
+                    filled_size=quantity,
                     status="filled",
                     **provenance,
                 ),
@@ -1669,8 +2015,8 @@ async def _seed_owned_fill(
                     side=side,
                     status="filled",
                     price=50_000.0,
-                    size=_QUANTITY,
-                    size_decimal=str(Decimal(str(_QUANTITY))),
+                    size=quantity,
+                    size_decimal=str(Decimal(str(quantity))),
                     fee=0.01,
                     fee_asset="EUR",
                     numeric_provenance="venue_raw",

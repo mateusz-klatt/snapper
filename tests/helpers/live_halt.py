@@ -140,14 +140,16 @@ def halt_event(client_id: str, **facts: Unpack[EventFacts]) -> VenueEvent:
     """
     exchange = facts.get("exchange", "kraken")
     now = datetime.now(UTC)
+    event_type = facts.get("event_type", "fill_observed")
     return VenueEvent(
-        event_type=facts.get("event_type", "fill_observed"),
+        event_type=event_type,
         shard_key=f"{exchange}.{HALT_MARKET}.live",
         exchange=exchange,
         instrument=HALT_MARKET,
         mode="live",
         side=facts.get("side", "buy"),
         client_order_id=client_id,
+        fill_price=100.0 if event_type == "fill_observed" else None,
         fill_size=facts.get("size"),
         exec_id=facts.get("exec_id", f"exec-{uuid7()}"),
         cum_fill_size=facts.get("total"),

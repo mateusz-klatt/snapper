@@ -7,11 +7,18 @@ edges, so the kernel that backs both the live TradeService projection and the
 P&L timeline reconstruction is fully pinned.
 """
 
+import math
+import sys
+from decimal import Decimal
+
 import pytest
 
 from snapper.application.portfolio.average_cost import PoolFillOutcome
 from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
+from snapper.application.portfolio.average_cost import fill_notional
+from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
+from snapper.application.portfolio.average_cost import weighted_average_price
 
 
 class TestClassifyTransition:
@@ -207,3 +214,44 @@ class TestApplyFillDecreasing:
         assert outcome.closed_qty == 0.0
         assert outcome.transition is None
         assert outcome.opened_new_side is False
+
+
+class TestOverflowSafePrimitives:
+    """Cover overflow-safe weighted average price and scaled realized close P&L."""
+
+    def test_weighted_average_price_avoids_intermediate_overflow(self) -> None:
+        """Adding large-notional and dominant-size legs stays finite without cancellation."""
+        assert weighted_average_price(1e150, 1e158, 1e150, 1e158) == pytest.approx(1e158)
+        assert weighted_average_price(1.0, 1e16, 1e17, 1.0) == pytest.approx(1.1)
+        assert weighted_average_price(0.0, 100.0, 2.0, 110.0) == 110.0
+        assert weighted_average_price(0.0, 100.0, 0.0, 110.0) == 110.0
+        assert not math.isfinite(weighted_average_price(1e308, 100.0, 1e308, 110.0))
+
+    def test_fill_notional_and_scaled_pnl_match_across_decimal_and_float_multipliers(
+        self,
+    ) -> None:
+        """Keep quote notional and realized close P&L identical for Decimal and float multipliers."""
+        assert fill_notional(2.0, 50000.0) == 100000.0
+        assert fill_notional(1e150, 1e158, Decimal("0.1")) == fill_notional(1e150, 1e158, 0.1)
+
+        long_pnl = scaled_realized_close_pnl(1e150, 1e159, 1e150, 1e158, multiplier=Decimal("0.1"))
+        assert math.isfinite(long_pnl)
+        assert long_pnl == pytest.approx(-9e307)
+
+        short_pnl = scaled_realized_close_pnl(-1e150, 1e158, 1e150, 1e159, multiplier=0.1)
+        assert math.isfinite(short_pnl)
+        assert short_pnl == pytest.approx(-9e307)
+
+        dec_boundary = scaled_realized_close_pnl(
+            -1.45e308, 1.0000000000000007, 1.45e308, 1.0, multiplier=Decimal("0.1")
+        )
+        flt_boundary = scaled_realized_close_pnl(
+            -1.45e308, 1.0000000000000007, 1.45e308, 1.0, multiplier=0.1
+        )
+        assert dec_boundary == flt_boundary == pytest.approx(1.015e292)
+        assert not math.isfinite(sys.float_info.max + dec_boundary)
+
+        assert scaled_realized_close_pnl(1e308, 0.1, 1e308, 0.1, multiplier=2.0) == 0.0
+        assert scaled_realized_close_pnl(1.0, 100.0, 0.0, 110.0, multiplier=2.0) == 0.0
+        assert scaled_realized_close_pnl(2.0, 100.0, 1.0, 115.0) == pytest.approx(15.0)
+        assert not math.isfinite(scaled_realized_close_pnl(1e150, 1e159, 1e150, 1e158))

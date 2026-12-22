@@ -1674,6 +1674,7 @@ async def _record_executions(
                     side="sell",
                     client_order_id=client_id,
                     fill_size=None if size is None else float(size),
+                    fill_price=100.0 if event_type == "fill_observed" else None,
                     cum_fill_size=None if total is None else float(total),
                     wallet_public_id=wallet_case.credential.wallet_public_id,
                     received_at=now,

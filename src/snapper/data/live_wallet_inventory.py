@@ -21,6 +21,7 @@ from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import wallet_decimal
+from snapper.core.strategy_order_cap import CloseInventoryOwner
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
@@ -92,7 +93,14 @@ class WalletInventory:
     async def reservations_by_client(
         self, client_ids: Sequence[str]
     ) -> dict[str, WalletReservation]:
-        """Load the selected reservations, including those with a close fact."""
+        """Load the selected reservations, including those with a close fact.
+
+        Args:
+            client_ids: Client order identities within this wallet.
+
+        Returns:
+            Reservations keyed by client ID with any verified sale owner restored.
+        """
         if not client_ids:
             return {}
         rows = await self.session.scalars(
@@ -150,6 +158,21 @@ class WalletInventory:
         return snapshot
 
 
+def _close_inventory_owner(row: LiveWalletReservation) -> CloseInventoryOwner | None:
+    """Keep earlier and unattributed reservations distinct from corrupt ownership evidence."""
+    if "close_inventory_strategy_public_id" in row.intent:
+        strategy_id = row.intent["close_inventory_strategy_public_id"]
+        if "close_inventory_name" in row.intent or not isinstance(strategy_id, str):
+            raise ValueError("Invalid reserved inventory owner")
+        return CloseInventoryOwner(strategy_id, None)
+    if "close_inventory_name" not in row.intent:
+        return None
+    name = row.intent["close_inventory_name"]
+    if not isinstance(name, str):
+        raise ValueError("Invalid reserved inventory owner")
+    return CloseInventoryOwner(None, name)
+
+
 def _reservation(
     row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
 ) -> WalletReservation:
@@ -181,6 +204,7 @@ def _reservation(
         "settled" in facts,
         "accepted" in facts or terminal is not None or unusable is not None,
         None if unusable is None else unusable.recorded_at,
+        close_inventory_owner=_close_inventory_owner(row),
     )
 
 

@@ -651,6 +651,7 @@ async def test_owner_reset_records_only_same_scope_unidentified_observations(
             {"event_type": "order_terminal"},
             {"trade_id": "trade"},
             {"exec_id": "execution"},
+            {"exec_id": "bad-fee", "fee": float("nan")},
         ):
             fields = {
                 "wallet_public_id": WALLET,
@@ -669,12 +670,13 @@ async def test_owner_reset_records_only_same_scope_unidentified_observations(
                 shard_key=SHARD,
                 received_at=NOW,
                 fill_size=1.0,
+                fill_price=100.0,
                 **fields,
             )
             session.add(event)
             events.append(event)
         await session.flush()
-        expected = {event.public_id for event in events[:2]}
+        expected = {events[0].public_id, events[1].public_id, events[-1].public_id}
         await release_by_owner(session, await list_open_guards(session), ("owner", "verified"), NOW)
         await session.commit()
     async with repository.session() as session:

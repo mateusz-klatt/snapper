@@ -113,24 +113,28 @@ async def add_event(
     **values: datetime | float | str | None,
 ) -> None:
     """Record one durable venue event as the executor would."""
+    defaults: dict[str, datetime | float | str | None] = {
+        "public_id": str(uuid7()),
+        "session_id": SESSION,
+        "sequence_id": 1,
+        "timestamp": NOW,
+        "event_type": event_type,
+        "shard_key": SHARD,
+        "wallet_public_id": WALLET,
+        "exchange": "kraken",
+        "instrument": "BTC-USD",
+        "mode": "live",
+        "client_order_id": cid,
+        "received_at": NOW,
+    }
+    if (
+        event_type == "fill_observed"
+        and "fill_price" not in values
+        and ("fill_size" in values or "cum_fill_size" in values)
+    ):
+        defaults["fill_price"] = 100.0
     async with repository.session() as session:
-        session.add(
-            VenueEvent(
-                public_id=str(uuid7()),
-                session_id=SESSION,
-                sequence_id=1,
-                timestamp=NOW,
-                event_type=event_type,
-                shard_key=SHARD,
-                wallet_public_id=WALLET,
-                exchange="kraken",
-                instrument="BTC-USD",
-                mode="live",
-                client_order_id=cid,
-                received_at=NOW,
-                **values,
-            )
-        )
+        session.add(VenueEvent(**(defaults | values)))
         await session.commit()
 
 

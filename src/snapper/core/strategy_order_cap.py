@@ -8,6 +8,7 @@ from typing import Annotated
 
 from pydantic import BeforeValidator
 
+from snapper.core.ids import is_uuid7
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 
@@ -114,6 +115,22 @@ def resolve_configured_order_base_qty(
     return resolved
 
 
+@dataclass(frozen=True, slots=True)
+class CloseInventoryOwner:
+    """Configured owner of capped inventory, identified by entry reviews or stored signals."""
+
+    strategy_public_id: str | None
+    strategy_name: str | None
+
+    def __post_init__(self) -> None:
+        """Reject ambiguous or malformed identities before reserving or loading a sale."""
+        if self.strategy_public_id is not None:
+            if self.strategy_name is not None or not is_uuid7(self.strategy_public_id):
+                raise ValueError("Invalid reviewed inventory owner")
+        elif not self.strategy_name or not self.strategy_name.strip():
+            raise ValueError("Invalid signal inventory owner")
+
+
 @dataclass(frozen=True)
 class LiveStrategyOrderPolicy:
     """Identity and exact quantity limits resolved from an enabled strategy."""
@@ -124,3 +141,5 @@ class LiveStrategyOrderPolicy:
     max_order_base_qty: Decimal
     registry_name: str = ""
     order_base_qty: Decimal | None = None
+    close_inventory_owner: CloseInventoryOwner | None = None
+    """Verified inventory owner whose booked fills must still cover this capped close."""

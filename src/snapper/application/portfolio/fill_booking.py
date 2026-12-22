@@ -12,9 +12,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 from typing import Literal
+from typing import TypeGuard
 
 from loguru import logger
 
+from snapper.core.numeric import is_positive_finite
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -24,6 +26,169 @@ type SpotFillFinancing = Literal["spot", "margin", "unknown", "conflict"]
 
 type SpotPoolFinancing = Literal["spot", "margin", "unknown"]
 """Active financing regime held by a non-flat Kraken Spot inventory pool."""
+
+
+class UnusableFillAmountError(ValueError):
+    """Raised when a fill's size, price or fee cannot be booked."""
+
+
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    """Return True for a finite int or float representable as float, excluding booleans."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def cumulative_fill_size_is_usable(size: object) -> TypeGuard[int | float]:
+    """Check that a fill's cumulative quantity can safely project to guards and paired legs.
+
+    Args:
+        size: Cumulative filled quantity carried on an execution event.
+
+    Returns:
+        True for a finite, non-negative, non-boolean number.
+    """
+    return _is_finite_number(size) and size >= 0
+
+
+def optional_cumulative_fill_size_is_usable(size: object) -> bool:
+    """Check an optional persisted cumulative fill quantity, preserving explicit None.
+
+    Args:
+        size: Persisted cumulative filled quantity, or None for legacy observations.
+
+    Returns:
+        True when absent (None) or a finite, non-negative, non-boolean number.
+    """
+    return size is None or cumulative_fill_size_is_usable(size)
+
+
+@dataclass(frozen=True, slots=True)
+class FillUsabilityContext:
+    """Optional venue, instrument, side, and fee-asset context for fill staging."""
+
+    instrument: str | None = None
+    exchange: str | None = None
+    side: str | None = None
+    fee_asset: str | None = None
+    multiplier: Decimal | float | None = None
+
+
+def _fill_notional_value(
+    size: int | float, price: int | float, multiplier: Decimal | float | None
+) -> float | None:
+    """Return the exact finite quote notional for a fill, or None on overflow."""
+    size_f = float(size)
+    price_f = float(price)
+    if multiplier is None:
+        notional = size_f * price_f
+        return notional if math.isfinite(notional) else None
+    mult_f = float(multiplier)
+    scaled_size = size_f * mult_f
+    if not (math.isfinite(mult_f) and math.isfinite(scaled_size)):
+        return None
+    mult_dec = multiplier if isinstance(multiplier, Decimal) else Decimal(str(multiplier))
+    notional = float(Decimal(str(size)) * mult_dec * Decimal(str(price)))
+    return notional if math.isfinite(notional) else None
+
+
+def _fee_amounts_are_usable(
+    size: float,
+    price: float,
+    fee: float,
+    notional: float,
+    context: FillUsabilityContext | None,
+) -> bool:
+    """Check that fee-adjusted cash deltas stay finite using actual fee units and side."""
+    side_lower = (context.side or "").lower() if context is not None else ""
+    if (
+        context is not None
+        and context.instrument
+        and context.exchange
+        and side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL)
+    ):
+        booking = resolve_fill_booking(
+            FillBookingInput(
+                instrument=context.instrument,
+                exchange=context.exchange,
+                side=side_lower,
+                fill_size=size,
+                fill_price=price,
+                fee=fee,
+                fee_asset=context.fee_asset,
+            )
+        )
+        cash_delta = (
+            notional + booking.cash_fee
+            if side_lower == TradeSideEnum.BUY
+            else notional - booking.cash_fee
+        )
+        return (
+            math.isfinite(cash_delta)
+            and math.isfinite(booking.signed_quantity)
+            and math.isfinite(booking.realized_fee)
+        )
+    return math.isfinite(notional + fee) and math.isfinite(notional - fee)
+
+
+def fill_scalars_are_usable(size: object, price: object, fee: object) -> bool:
+    """Check multiplier-independent fill scalar validity before term lookup.
+
+    Args:
+        size: Filled quantity of this fill alone.
+        price: Price of this fill alone.
+        fee: Signed fee, or None when the venue reported none.
+
+    Returns:
+        True when size and price are positive non-boolean finite numbers and
+        fee is absent or a finite non-boolean number.
+    """
+    if not _is_finite_number(size) or not _is_finite_number(price):
+        return False
+    if not is_positive_finite(size) or not is_positive_finite(price):
+        return False
+    return fee is None or _is_finite_number(fee)
+
+
+def fill_amounts_are_usable(
+    size: object,
+    price: object,
+    fee: object,
+    *,
+    multiplier: Decimal | float | None = None,
+    context: FillUsabilityContext | None = None,
+) -> bool:
+    """Check that a fill can change a position without corrupting it.
+
+    Args:
+        size: Filled quantity of this fill alone.
+        price: Price of this fill alone.
+        fee: Signed fee, or None when the venue reported none.
+        multiplier: Optional linear contract multiplier for futures fills.
+        context: Optional venue, instrument, side, and fee-asset context so
+            quote and base fees are checked in their actual units and side.
+
+    Returns:
+        True when size and price are positive, non-boolean finite numbers and
+        their multiplier-adjusted notional, scaled quantity, and fee-adjusted
+        cash delta stay finite.
+    """
+    if not fill_scalars_are_usable(size, price, fee):
+        return False
+    assert isinstance(size, int | float) and isinstance(price, int | float)
+    effective_multiplier = (
+        context.multiplier if context is not None and context.multiplier is not None else multiplier
+    )
+    notional = _fill_notional_value(size, price, effective_multiplier)
+    if notional is None:
+        return False
+    if fee is None:
+        return True
+    assert isinstance(fee, int | float)
+    return _fee_amounts_are_usable(float(size), float(price), float(fee), notional, context)
 
 
 class AmbiguousSpotFinancingError(ValueError):
@@ -453,9 +618,20 @@ def _base_fee_reduces_quantity(
     """
     if fill_size <= 0.0 or quantity_unit != _BASE_ASSET_QUANTITY_UNIT or not base_asset:
         return False
-    if fee_asset != base_asset or not math.isfinite(fee) or fee >= fill_size:
-        return False
-    return math.isfinite(fill_size + fee)
+    return fee_asset == base_asset and math.isfinite(fee) and fee < fill_size
+
+
+def _base_fee_applies_to_side(
+    gross_delta: float,
+    fee: float,
+    fee_asset: str | None,
+    base_asset: str,
+    quantity_unit: str,
+) -> bool:
+    """Return whether a base-asset fee folds finitely into one signed fill delta."""
+    return _base_fee_reduces_quantity(
+        abs(gross_delta), fee, fee_asset, base_asset, quantity_unit
+    ) and math.isfinite(gross_delta - fee)
 
 
 def booked_signed_quantity(
@@ -486,7 +662,7 @@ def booked_signed_quantity(
         only when the position itself is measured in the base asset.
     """
     gross_delta = fill_size if side == TradeSideEnum.BUY else -fill_size
-    if not _base_fee_reduces_quantity(fill_size, fee, fee_asset, base_asset, quantity_unit):
+    if not _base_fee_applies_to_side(gross_delta, fee, fee_asset, base_asset, quantity_unit):
         return gross_delta
     return gross_delta - fee
 
@@ -639,9 +815,8 @@ def resolve_fill_booking(fill: FillBookingInput) -> FillBooking:
         base_asset,
         quantity_unit,
     )
-    if _base_fee_reduces_quantity(
-        fill.fill_size, fill.fee, fill.fee_asset, base_asset, quantity_unit
-    ):
+    gross_delta = fill.fill_size if fill.side == TradeSideEnum.BUY else -fill.fill_size
+    if _base_fee_applies_to_side(gross_delta, fill.fee, fill.fee_asset, base_asset, quantity_unit):
         realized = _base_fee_in_quote(fill.fill_price, fill.fee)
         if _fee_requires_booking(fill.fee) and math.isclose(realized, 0.0, abs_tol=0.0):
             return FillBooking(
