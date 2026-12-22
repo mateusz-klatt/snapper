@@ -135,6 +135,7 @@ from sqlalchemy import delete
 from sqlalchemy import desc
 from sqlalchemy import event
 from sqlalchemy import exists
+from sqlalchemy import false
 from sqlalchemy import func
 from sqlalchemy import insert
 from sqlalchemy import inspect as sa_inspect
@@ -1986,7 +1987,6 @@ class PairedLegOrderScope:
     exchange: str
     mode: str
     instrument: str
-    verify_venue_event: bool = True
 
 
 def _unpack_paired_leg_order(
@@ -2002,9 +2002,12 @@ def _paired_wallet_filter(
     column: ColumnElement[str], wallet_public_id: str, dialect: str
 ) -> ColumnElement[bool]:
     """Build a dialect-safe wallet identity predicate for paired-execution rows."""
-    if wallet_public_id:
-        return _scope_identity(column, dialect) == _scope_value(wallet_public_id)
-    return column == wallet_public_id
+    normalized_wallet = wallet_public_id.strip()
+    if normalized_wallet:
+        return _scope_identity(column, dialect) == _scope_value(normalized_wallet)
+    if dialect == "postgresql":
+        return false()
+    return column == ""
 
 
 def _validate_paired_leg_event_id(client_order_id: str, last_venue_event_id: int | None) -> None:
@@ -2023,17 +2026,27 @@ def _paired_leg_fill_advances(
     existing: PairedExecutionLeg,
     filled_signed_qty: float,
     last_venue_event_id: int | None,
-) -> tuple[bool, float]:
-    """Return whether cumulative exposure or a missing durable watermark advances."""
+) -> tuple[bool, int | None]:
+    """Classify an incoming fill as ``(exposure_grew, repair_event_id)``.
+
+    Exposure growth requires a strictly larger cumulative magnitude. Same-qty
+    watermark repair returns the strictly newer durable ``last_venue_event_id``
+    for an already-filled leg so callers can heal the durable watermark without
+    treating the replay as new exposure.
+    """
     if abs(filled_signed_qty) > abs(existing.filled_signed_qty):
-        return True, filled_signed_qty
+        return True, None
     if (
-        abs(filled_signed_qty) == abs(existing.filled_signed_qty)
-        and existing.last_venue_event_id is None
+        existing.filled_signed_qty != 0.0
+        and filled_signed_qty == existing.filled_signed_qty
         and last_venue_event_id is not None
+        and (
+            existing.last_venue_event_id is None
+            or last_venue_event_id > existing.last_venue_event_id
+        )
     ):
-        return True, existing.filled_signed_qty
-    return False, existing.filled_signed_qty
+        return False, last_venue_event_id
+    return False, None
 
 
 def _historical_shard_key_for_symbol(
@@ -31361,25 +31374,32 @@ class SQLAlchemyRepository(Repository):
         This is the common path and keeps the pre-5d.3 locking exactly: the
         CURRENT active leg is locked ``FOR UPDATE`` by ``client_order_id`` and
         no group lock is ever taken, so it can never participate in a lock
-        cycle with the completion DAL (which locks group then legs). Just
-        before writing, when the resulting ``open_qty`` is non-zero, the
-        group's status is read WITHOUT a lock; a ``completed`` group means the
-        write must also reopen the group, which requires the group-first lock
-        order — so this path returns ``None`` (nothing written, the session
-        discards the close) and the caller retries through
-        :meth:`_project_original_fill_grouped`. Every other outcome is final.
+        cycle with the completion DAL (which locks group then legs). A same-qty
+        replay carrying a strictly newer durable ``last_venue_event_id`` repairs
+        only the verified watermark in a leg successor without changing group state or
+        reopening a completed pair. For strictly growing exposure, when the
+        resulting ``open_qty`` is non-zero, the group's status is read WITHOUT
+        a lock; a ``completed`` group means the write must also reopen the
+        group, which requires the group-first lock order — so this path returns
+        ``None`` (nothing written, the session discards the close) and the
+        caller retries through :meth:`_project_original_fill_grouped`. Every
+        other outcome is final.
         """
         cid, scope = _unpack_paired_leg_order(client_order_id)
         async with self.session() as s:
             existing = await self._lock_leg_by_client_order_id(s, cid, scope=scope)
             if existing is None:
                 return PairedFillProjection.NO_MATCH
-            advances, effective_qty = _paired_leg_fill_advances(
+            exposure_grew, repair_event_id = _paired_leg_fill_advances(
                 existing, filled_signed_qty, last_venue_event_id
             )
-            if not advances:
+            if repair_event_id is not None:
+                return await self._repair_original_fill_watermark(
+                    s, existing, repair_event_id, (bus_time, session_id, sequence_id)
+                )
+            if not exposure_grew:
                 return PairedFillProjection.ORIGINAL_NOOP
-            open_qty = effective_qty - existing.compensated_signed_qty
+            open_qty = filled_signed_qty - existing.compensated_signed_qty
             if abs(open_qty) >= self._PEC_QTY_EPSILON:
                 group_status = (
                     await s.execute(
@@ -31391,12 +31411,17 @@ class SQLAlchemyRepository(Repository):
                 ).scalar_one_or_none()
                 if group_status == PairedExecutionGroupStatusEnum.COMPLETED.value:
                     return None
-            if last_venue_event_id is not None and scope is not None and scope.verify_venue_event:
-                await self._verify_paired_leg_venue_event(s, existing, last_venue_event_id)
+            if last_venue_event_id is not None and scope is not None:
+                await self._verify_paired_leg_venue_event(
+                    s,
+                    existing,
+                    last_venue_event_id,
+                    expected_cum_fill_size=abs(filled_signed_qty),
+                )
             await self._write_original_fill_successor(
                 s,
                 existing,
-                effective_qty,
+                filled_signed_qty,
                 new_status,
                 bus_time,
                 session_id,
@@ -31424,13 +31449,17 @@ class SQLAlchemyRepository(Repository):
         its immutable ``group_public_id``), the GROUP is locked ``FOR UPDATE``
         FIRST (matching the completion DAL's lock order, so the two can never
         deadlock), then the leg is locked and every guard re-validated against
-        the locked rows. When the locked group is (still) ``completed`` and the
-        leg's resulting ``open_qty`` is non-zero, the group is SCD2-reopened to
-        ``compensating`` in the same transaction — stamping ``failure_reason``
-        / ``halted_at`` if unset — so the next scanner cycle re-halts the scope
-        and re-flattens the residual. A group that is no longer ``completed``
-        under the lock needs no successor (the scanner already sees it); the
-        leg write proceeds either way.
+        the locked rows. If a concurrent writer already advanced the leg to the
+        same cumulative quantity before the lock was acquired, a strictly newer
+        durable ``last_venue_event_id`` repairs only that verified watermark
+        without mutating leg status, exchange order ID, or group state. When
+        exposure genuinely grows while the locked group is (still) ``completed``
+        and the leg's resulting ``open_qty`` is non-zero, the group is
+        SCD2-reopened to ``compensating`` in the same transaction — stamping
+        ``failure_reason`` / ``halted_at`` if unset — so the next scanner cycle
+        re-halts the scope and re-flattens the residual. A group that is no
+        longer ``completed`` under the lock needs no successor (the scanner
+        already sees it); the leg write proceeds either way.
         """
         cid, scope = _unpack_paired_leg_order(client_order_id)
         async with self.session() as s:
@@ -31454,17 +31483,26 @@ class SQLAlchemyRepository(Repository):
             existing = await self._lock_leg_by_client_order_id(s, cid, scope=scope)
             if existing is None:
                 return PairedFillProjection.NO_MATCH
-            advances, effective_qty = _paired_leg_fill_advances(
+            exposure_grew, repair_event_id = _paired_leg_fill_advances(
                 existing, filled_signed_qty, last_venue_event_id
             )
-            if not advances:
+            if repair_event_id is not None:
+                return await self._repair_original_fill_watermark(
+                    s, existing, repair_event_id, (bus_time, session_id, sequence_id)
+                )
+            if not exposure_grew:
                 return PairedFillProjection.ORIGINAL_NOOP
-            if last_venue_event_id is not None and scope is not None and scope.verify_venue_event:
-                await self._verify_paired_leg_venue_event(s, existing, last_venue_event_id)
+            if last_venue_event_id is not None and scope is not None:
+                await self._verify_paired_leg_venue_event(
+                    s,
+                    existing,
+                    last_venue_event_id,
+                    expected_cum_fill_size=abs(filled_signed_qty),
+                )
             await self._write_original_fill_successor(
                 s,
                 existing,
-                effective_qty,
+                filled_signed_qty,
                 new_status,
                 bus_time,
                 session_id,
@@ -31472,7 +31510,7 @@ class SQLAlchemyRepository(Repository):
                 exchange_order_id,
                 last_venue_event_id,
             )
-            open_qty = effective_qty - existing.compensated_signed_qty
+            open_qty = filled_signed_qty - existing.compensated_signed_qty
             if (
                 group is not None
                 and group.status == PairedExecutionGroupStatusEnum.COMPLETED.value
@@ -31506,6 +31544,51 @@ class SQLAlchemyRepository(Repository):
                 )
             await s.commit()
             return PairedFillProjection.ORIGINAL_APPLIED
+
+    async def _repair_original_fill_watermark(
+        self,
+        s: AsyncSession,
+        existing: PairedExecutionLeg,
+        last_venue_event_id: int,
+        provenance: tuple[datetime, str, int],
+    ) -> PairedFillProjection:
+        """Verify and persist a newer durable watermark without changing leg or group state.
+
+        Used on same-quantity replays when a leg already recorded its cumulative
+        exposure without the newer durable ``venue_events.id`` watermark. Runs
+        under the caller's ``FOR UPDATE`` leg lock, verifies that
+        ``last_venue_event_id`` names a durable ``fill_observed`` row for
+        ``existing`` (rejecting fabricated IDs even for unscoped callers), and
+        writes an SCD2 successor preserving ``status``, ``filled_signed_qty``,
+        and ``exchange_order_id`` without touching the group row.
+        """
+        await self._verify_paired_leg_venue_event(
+            s,
+            existing,
+            last_venue_event_id,
+            expected_cum_fill_size=abs(existing.filled_signed_qty),
+        )
+        bus_time, session_id, sequence_id = provenance
+        effective_bus_time = max(bus_time, existing.timestamp)
+        await s.execute(
+            update(PairedExecutionLeg)
+            .where(PairedExecutionLeg.id == existing.id)
+            .values(known_to=effective_bus_time)
+        )
+        s.add(
+            self._leg_successor(
+                existing,
+                status=existing.status,
+                filled_signed_qty=existing.filled_signed_qty,
+                exchange_order_id=existing.exchange_order_id,
+                last_venue_event_id=last_venue_event_id,
+                session_id=session_id,
+                sequence_id=sequence_id,
+                timestamp=effective_bus_time,
+            )
+        )
+        await s.commit()
+        return PairedFillProjection.ORIGINAL_APPLIED
 
     def _paired_leg_scope_filters(
         self, scope: PairedLegOrderScope | None
@@ -31558,6 +31641,13 @@ class SQLAlchemyRepository(Repository):
         leg owns the order. ``lock=False`` is the group-first path's unlocked
         peek (it only needs the immutable ``group_public_id`` before taking the
         group lock).
+
+        Lock the selected physical IDs. A concurrent SCD2 replacement can
+        close a selected revision while PostgreSQL waits on its row lock.
+        Filtering the locked row by the active sentinel would drop that
+        predecessor without seeing the new revision in the same statement.
+        Refresh the identity map and reselect closed candidates in a new
+        READ COMMITTED statement, preserving the original order scope.
         """
         stmt = (
             select(PairedExecutionLeg)
@@ -31569,8 +31659,21 @@ class SQLAlchemyRepository(Repository):
             .limit(2)
         )
         if lock:
-            stmt = stmt.with_for_update()
-        matches = (await s.execute(stmt)).scalars().all()
+            candidate_ids = stmt.with_only_columns(PairedExecutionLeg.id)
+            stmt = (
+                select(PairedExecutionLeg)
+                .where(PairedExecutionLeg.id.in_(candidate_ids))
+                .with_for_update()
+            )
+        stmt = stmt.execution_options(populate_existing=True)
+        for _ in range(3):
+            matches = (await s.execute(stmt)).scalars().all()
+            if all(row.known_to == KNOWN_TO_MAX for row in matches):
+                break
+        else:
+            raise RuntimeError(
+                f"paired-execution leg changed repeatedly under lock for {client_order_id}"
+            )
         if len(matches) > 1:
             raise ValueError(
                 "paired-execution data integrity: "
@@ -31583,11 +31686,18 @@ class SQLAlchemyRepository(Repository):
         s: AsyncSession,
         existing: PairedExecutionLeg,
         last_venue_event_id: int,
+        *,
+        expected_cum_fill_size: float,
     ) -> None:
-        """Verify that ``last_venue_event_id`` names a durable fill for ``existing``."""
+        """Verify that ``last_venue_event_id`` names a durable fill for ``existing``.
+
+        A new fill must match the incoming cumulative magnitude. A replay
+        repairing only the watermark must match the already recorded quantity.
+        Both paths require finite, usable evidence from the same order.
+        """
         verified = (
             await s.execute(
-                select(VenueEvent.id).where(
+                select(VenueEvent.id, VenueEvent.cum_fill_size).where(
                     VenueEvent.id == last_venue_event_id,
                     VenueEvent.event_type == "fill_observed",
                     VenueEvent.client_order_id == existing.client_order_id,
@@ -31601,11 +31711,20 @@ class SQLAlchemyRepository(Repository):
                     VenueEvent.instrument == existing.instrument,
                 )
             )
-        ).scalar_one_or_none()
+        ).first()
         if verified is None:
             raise ValueError(
                 f"unverified paired-execution venue_event {last_venue_event_id} "
                 f"for {existing.client_order_id}"
+            )
+        witness_cum = verified[1]
+        if (
+            not cumulative_fill_size_is_usable(witness_cum)
+            or float(witness_cum) != expected_cum_fill_size
+        ):
+            raise ValueError(
+                f"mismatched paired-execution venue_event {last_venue_event_id} "
+                f"cum_fill_size {witness_cum!r} for {existing.client_order_id}"
             )
 
     async def _write_original_fill_successor(
@@ -31783,6 +31902,7 @@ class SQLAlchemyRepository(Repository):
                         .where(
                             PairedExecutionLeg.command_public_id == command.supersedes_command_id,
                             PairedExecutionLeg.known_to == KNOWN_TO_MAX,
+                            *self._paired_leg_scope_filters(scope),
                         )
                         .with_for_update()
                     )
@@ -31899,6 +32019,10 @@ class SQLAlchemyRepository(Repository):
                     TradeCommand.side,
                     TradeCommand.idempotency_key,
                     TradeCommand.quantity,
+                    TradeCommand.wallet_public_id,
+                    TradeCommand.exchange,
+                    TradeCommand.mode,
+                    TradeCommand.instrument,
                 ).where(
                     TradeCommand.supersedes_command_id == original_command_id,
                     TradeCommand.known_to == KNOWN_TO_MAX,
@@ -31912,8 +32036,17 @@ class SQLAlchemyRepository(Repository):
         )
         compensated = 0.0
         seen_orders: set[str] = set()
-        current_flatten: tuple[str, float, float] | None = None
-        for client_order_id, side, idempotency_key, quantity in flatten_orders:
+        current_flatten: tuple[PairedLegOrderScope, float, float] | None = None
+        for (
+            client_order_id,
+            side,
+            idempotency_key,
+            quantity,
+            order_wallet_id,
+            order_exchange,
+            order_mode,
+            order_instrument,
+        ) in flatten_orders:
             if client_order_id in seen_orders:
                 raise ValueError(
                     "paired-execution data integrity: duplicate active flatten "
@@ -31930,13 +32063,20 @@ class SQLAlchemyRepository(Repository):
                     "paired-execution data integrity: flatten command "
                     f"{client_order_id} has unexpected side {side!r}"
                 )
+            flatten_scope = PairedLegOrderScope(
+                client_order_id=client_order_id,
+                wallet_public_id=order_wallet_id or leg.wallet_public_id,
+                exchange=order_exchange,
+                mode=order_mode,
+                instrument=order_instrument,
+            )
             cum_fill = await self._max_cumulative_fill(
                 s,
-                client_order_id,
+                flatten_scope,
                 exclude_public_ids=await self._reviewed_leg_fill_ids(s, leg, client_order_id),
             )
             if idempotency_key == current_seq_key:
-                current_flatten = (client_order_id, quantity, cum_fill)
+                current_flatten = (flatten_scope, quantity, cum_fill)
             if cum_fill <= 0.0:
                 continue
             compensated += direction * cum_fill
@@ -32004,19 +32144,20 @@ class SQLAlchemyRepository(Repository):
     async def _current_flatten_is_terminal(
         self,
         s: AsyncSession,
-        current_flatten: tuple[str, float, float] | None,
+        current_flatten: tuple[PairedLegOrderScope, float, float] | None,
         trigger_client_order_id: str | None,
         trigger_terminal: bool,
     ) -> bool:
         """Return whether the leg's CURRENT-seq flatten order has terminalized.
 
         Terminal when, for the current-seq flatten order
-        (``current_flatten = (client_order_id, quantity, max_cum_fill)``): the
+        (``current_flatten = (flatten_scope, quantity, max_cum_fill)``): the
         TRIGGERING live event is itself this order's terminal (``trigger_terminal``
         for the matching ``client_order_id``) — which closes the executor's
         publish-BEFORE-record window where a reject message reaches the trader
         before its durable ``order_rejected`` row — OR the AUTHORITATIVE
-        ``venue_events`` already record it as fully filled (max cumulative fill
+        ``venue_events`` matching ``flatten_scope`` (wallet, exchange, mode,
+        instrument) already record it as fully filled (max cumulative fill
         reached its ``quantity`` within :data:`_PEC_QTY_EPSILON`) or carry a
         durable ``order_terminal`` (cancel / expire) / ``order_rejected`` event.
         The DB clause makes the determination identical live and on restart /
@@ -32036,7 +32177,8 @@ class SQLAlchemyRepository(Repository):
         """
         if current_flatten is None:
             return False
-        client_order_id, quantity, cum_fill = current_flatten
+        flatten_scope, quantity, cum_fill = current_flatten
+        client_order_id = flatten_scope.client_order_id
         if trigger_terminal and trigger_client_order_id == client_order_id:
             return True
         if cum_fill >= quantity - self._PEC_QTY_EPSILON:
@@ -32053,6 +32195,7 @@ class SQLAlchemyRepository(Repository):
                         "order_interlock_blocked",
                     )
                 ),
+                *self._paired_venue_event_scope_filters(flatten_scope, self.dialect_name),
             )
             .limit(1)
         )
@@ -32114,10 +32257,10 @@ class SQLAlchemyRepository(Repository):
         ).scalar_one_or_none()
         return negative if negative is not None else top
 
-    @staticmethod
     async def _max_cumulative_fill(
+        self,
         s: AsyncSession,
-        client_order_id: str,
+        client_order_id: str | PairedLegOrderScope,
         *,
         exclude_public_ids: Collection[str] = (),
     ) -> float:
@@ -32125,24 +32268,30 @@ class SQLAlchemyRepository(Repository):
 
         Session-bound twin of :meth:`get_max_cumulative_fill_venue_event` used
         inside the compensation recompute so the leg lock and the venue-event read
-        share one transaction. Selects the greatest non-null ``cum_fill_size`` so
-        an out-of-order executor write can never make the recompute read a smaller
-        cumulative than was actually filled.
+        share one transaction. Selects the greatest non-null ``cum_fill_size``
+        within the order's wallet, exchange, mode, and instrument scope so an
+        out-of-order executor write or another wallet's colliding order ID can
+        never corrupt the recompute.
         """
-        event = await SQLAlchemyRepository._max_cumulative_fill_event(
-            s, client_order_id, exclude_public_ids=exclude_public_ids
+        cid, scope = _unpack_paired_leg_order(client_order_id)
+        event = await self._max_cumulative_fill_event(
+            s,
+            cid,
+            exclude_public_ids=exclude_public_ids,
+            scope=scope,
+            dialect=self.dialect_name,
         )
         if event is None:
             return 0.0
         if not cumulative_fill_size_is_usable(event.cum_fill_size):
             raise UnusableFillAmountError(
-                f"unusable cumulative fill size {event.cum_fill_size!r} for {client_order_id}"
+                f"unusable cumulative fill size {event.cum_fill_size!r} for {cid}"
             )
         return float(event.cum_fill_size)
 
     async def project_paired_execution_leg_terminal(
         self,
-        client_order_id: str,
+        client_order_id: str | PairedLegOrderScope,
         new_status: str,
         bus_time: datetime,
         session_id: str,
@@ -32151,44 +32300,27 @@ class SQLAlchemyRepository(Repository):
     ) -> bool:
         """Project a venue terminal (reject / cancel / expire) onto the active leg.
 
-        Resolves the leg by its ``client_order_id`` (a non-grouped terminal
+        Resolves the leg by its ``client_order_id`` within any provided
+        :class:`PairedLegOrderScope` (a non-grouped or out-of-scope terminal
         matches no leg and is a no-op). Guards the CURRENT active row
         (``known_to == KNOWN_TO_MAX``) under ``FOR UPDATE`` and raises on >1
-        active legs sharing the id (the same data-integrity guard the fill
-        projection uses). Skips a leg already FILLED or already in a
-        fill-terminal state (``_PEL_TERMINAL_PROJECT_SKIP_STATUSES``): a fully
-        filled order needs no breakage, and a re-delivered terminal event is a
-        no-op. Otherwise it SCD2 close-and-inserts the successor carrying the new
-        terminal ``status`` while PRESERVING ``filled_signed_qty`` /
-        ``compensated_signed_qty`` (a partially-filled leg that then cancels keeps
-        its real exposure for the compensator) and every other column forward.
-        The close / successor bus time is clamped to
+        active legs sharing the id within the queried scope (the same
+        data-integrity guard the fill projection uses). Skips a leg already
+        FILLED or already in a fill-terminal state
+        (``_PEL_TERMINAL_PROJECT_SKIP_STATUSES``): a fully filled order needs no
+        breakage, and a re-delivered terminal event is a no-op. Otherwise it
+        SCD2 close-and-inserts the successor carrying the new terminal
+        ``status`` while PRESERVING ``filled_signed_qty`` /
+        ``compensated_signed_qty`` (a partially-filled leg that then cancels
+        keeps its real exposure for the compensator) and every other column
+        forward. The close / successor bus time is clamped to
         ``max(bus_time, existing.timestamp)`` for the same clock-skew SCD2
         non-inversion reason as the fill projection. Returns ``True`` iff a
         successor was written.
         """
+        cid, scope = _unpack_paired_leg_order(client_order_id)
         async with self.session() as s:
-            matches = (
-                (
-                    await s.execute(
-                        select(PairedExecutionLeg)
-                        .where(
-                            PairedExecutionLeg.client_order_id == client_order_id,
-                            PairedExecutionLeg.known_to == KNOWN_TO_MAX,
-                        )
-                        .with_for_update()
-                        .limit(2)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if len(matches) > 1:
-                raise ValueError(
-                    "paired-execution data integrity: "
-                    f"{len(matches)} active legs share client_order_id {client_order_id}"
-                )
-            existing = matches[0] if matches else None
+            existing = await self._lock_leg_by_client_order_id(s, cid, scope=scope)
             if existing is None:
                 return False
             if existing.status in self._PEL_TERMINAL_PROJECT_SKIP_STATUSES:
