@@ -11502,7 +11502,9 @@ class Repository(ABC):
 
         Newest-first (``created_at DESC``), bounded by ``limit``, with
         optional exact-match ``status`` / ``wallet_public_id`` /
-        ``strategy_public_id`` filters. Unlike
+        ``strategy_public_id`` filters. Active ``Instrument`` and
+        ``Symbol`` rows are outer-joined to populate the optional
+        ``instrument`` native symbol when available. Unlike
         :meth:`list_pending_reviews_for_delegate` this is NOT keyed by a
         delegate identity and returns terminal (decided) rows too, so an
         operator can audit what the AI actually decided. Backs the
@@ -11542,6 +11544,30 @@ class Repository(ABC):
 
         Returns:
             Pending rounds ordered by creation time.
+        """
+        ...
+
+    @abstractmethod
+    async def list_market_views(self, *, limit: int = 20) -> list[MarketViewRow]:
+        """List immutable market-view artifacts newest-first with ordered sources.
+
+        Args:
+            limit: Maximum number of market views to return.
+
+        Returns:
+            Market views ordered by descending submission timestamp and id.
+        """
+        ...
+
+    @abstractmethod
+    async def list_ai_research_rounds(self, *, limit: int = 20) -> list[AiResearchRoundRow]:
+        """List AI-research rounds across all lifecycle states newest-first.
+
+        Args:
+            limit: Maximum number of research rounds to return.
+
+        Returns:
+            Research rounds ordered by descending creation timestamp and id.
         """
         ...
 
@@ -45245,8 +45271,25 @@ class SQLAlchemyRepository(Repository):
         passes a non-admin caller's memberships so an operator cannot
         read another book's reviews; an empty list matches nothing.
         """
+        now = datetime.now(UTC)
         async with self.session() as s:
-            query = select(AiReview)
+            query = (
+                select(AiReview, Symbol.native_symbol)
+                .outerjoin(
+                    Instrument,
+                    and_(
+                        AiReview.instrument_public_id == Instrument.public_id,
+                        *where_active(Instrument, now),
+                    ),
+                )
+                .outerjoin(
+                    Symbol,
+                    and_(
+                        Instrument.symbol_public_id == Symbol.public_id,
+                        *where_active(Symbol, now),
+                    ),
+                )
+            )
             if status is not None:
                 query = query.where(AiReview.status == status)
             if wallet_public_id is not None:
@@ -45255,9 +45298,14 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(AiReview.strategy_public_id == strategy_public_id)
             if operator_public_ids is not None:
                 query = query.where(AiReview.operator_public_id.in_(operator_public_ids))
-            query = query.order_by(AiReview.created_at.desc()).limit(limit)
-            rows = (await s.execute(query)).scalars().all()
-            return [self._ai_review_row_from_orm(row) for row in rows]
+            query = query.order_by(AiReview.created_at.desc(), AiReview.id.desc()).limit(limit)
+            rows = (await s.execute(query)).all()
+            results: list[AiReviewRow] = []
+            for review_orm, native_symbol in rows:
+                projected = self._ai_review_row_from_orm(review_orm)
+                projected["instrument"] = native_symbol
+                results.append(projected)
+            return results
 
     async def list_decidable_ai_reviews(
         self, *, delegate_public_id: str, now: datetime, limit: int
@@ -45313,6 +45361,77 @@ class SQLAlchemyRepository(Repository):
             return [
                 self._ai_research_round_row_from_orm(row) for row in (await s.scalars(query)).all()
             ]
+
+    async def list_market_views(self, *, limit: int = 20) -> list[MarketViewRow]:
+        """List immutable market-view artifacts newest-first with ordered sources.
+
+        Args:
+            limit: Maximum number of market views to return.
+
+        Returns:
+            Market views ordered by descending submission timestamp and id.
+        """
+        async with self.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(MarketView)
+                        .order_by(MarketView.submitted_at.desc(), MarketView.id.desc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not rows:
+                return []
+            view_ids = [row.public_id for row in rows]
+            source_rows = (
+                (
+                    await s.execute(
+                        select(MarketViewSource)
+                        .where(MarketViewSource.market_view_public_id.in_(view_ids))
+                        .order_by(
+                            MarketViewSource.market_view_public_id.asc(),
+                            MarketViewSource.ordinal.asc(),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            sources_by_view: dict[str, list[MarketViewSourceRow]] = {}
+            for source in source_rows:
+                sources_by_view.setdefault(source.market_view_public_id, []).append(
+                    self._market_view_source_row_from_orm(source)
+                )
+            return [
+                self._market_view_row_from_orm(row, sources_by_view.get(row.public_id, []))
+                for row in rows
+            ]
+
+    async def list_ai_research_rounds(self, *, limit: int = 20) -> list[AiResearchRoundRow]:
+        """List AI-research rounds across all lifecycle states newest-first.
+
+        Args:
+            limit: Maximum number of research rounds to return.
+
+        Returns:
+            Research rounds ordered by descending creation timestamp and id.
+        """
+        async with self.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(AiResearchRound)
+                        .order_by(AiResearchRound.created_at.desc(), AiResearchRound.id.desc())
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [self._ai_research_round_row_from_orm(row) for row in rows]
 
     @staticmethod
     def _pending_research_rounds() -> Select[AiResearchRound]:

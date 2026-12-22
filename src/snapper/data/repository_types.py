@@ -4561,6 +4561,7 @@ class AiReviewRow(TypedDict):
     created_at: datetime
     updated_at: datetime
     resolved_at: datetime | None
+    instrument: NotRequired[str | None]
 
 
 class AiResearchRoundInsertRow(TypedDict):
