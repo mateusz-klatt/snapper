@@ -146,6 +146,7 @@ from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import RefusedFillEvidence
 from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.repository import OrderIdentityScope
+from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import AccrualLedgerInsertRow
@@ -1097,6 +1098,13 @@ class TraderCoordinator(RegisterableProcess):
         authoritative ``venue_events`` and are idempotent no-ops when the live
         path already applied them.
         """
+        leg_scope = PairedLegOrderScope(
+            client_order_id=client_order_id,
+            wallet_public_id=leg["wallet_public_id"],
+            exchange=leg["exchange"],
+            mode=str(leg.get("mode") or ExecutionModeEnum.LIVE),
+            instrument=leg["instrument"],
+        )
         reviewed_ids = (
             self.order_resolution.reviewed_fill_ids_for(
                 leg["wallet_public_id"], leg["exchange"], client_order_id, leg["instrument"]
@@ -1106,10 +1114,10 @@ class TraderCoordinator(RegisterableProcess):
         )
         event = (
             await repository.get_max_cumulative_fill_venue_event(
-                client_order_id, exclude_public_ids=reviewed_ids
+                leg_scope, exclude_public_ids=reviewed_ids
             )
             if reviewed_ids
-            else await repository.get_max_cumulative_fill_venue_event(client_order_id)
+            else await repository.get_max_cumulative_fill_venue_event(leg_scope)
         )
         if event is not None:
             raw_cum = event.get("cum_fill_size")
@@ -1124,7 +1132,7 @@ class TraderCoordinator(RegisterableProcess):
                 else PairedExecutionLegStatusEnum.PARTIALLY_FILLED.value
             )
             await repository.project_paired_execution_leg_fill(
-                client_order_id,
+                leg_scope,
                 signed_qty,
                 new_status,
                 now,
@@ -5967,7 +5975,9 @@ class TraderCoordinator(RegisterableProcess):
                 self.trade_service.apply_venue_event(terminal)
                 await self._commit_checkpoint(shard_key)
         await self._project_paired_execution_leg_terminal(
-            client_id, PairedExecutionLegStatusEnum.FILLED.value, fill.exchange_order_id
+            self._paired_leg_terminal_scope(fill, engine=engine),
+            PairedExecutionLegStatusEnum.FILLED.value,
+            fill.exchange_order_id,
         )
         await self._resolve_order_guard(client_id)
 
@@ -5999,7 +6009,7 @@ class TraderCoordinator(RegisterableProcess):
             if self._fill_scope_diverged(engine._shard_key):
                 if fill.status == FillStatusEnum.FILLED:
                     await self._project_paired_execution_leg_terminal(
-                        fill.client_order_id,
+                        self._paired_leg_terminal_scope(fill, engine=engine),
                         PairedExecutionLegStatusEnum.FILLED.value,
                         fill.exchange_order_id,
                     )
@@ -6337,7 +6347,7 @@ class TraderCoordinator(RegisterableProcess):
             self._sync_status_to_trade_service(order_status, parsed)
         if parsed.suffix == "rejected":
             await self._project_paired_execution_leg_terminal(
-                order_status.client_order_id,
+                self._paired_leg_terminal_scope(order_status),
                 PairedExecutionLegStatusEnum.REJECTED.value,
                 order_status.exchange_order_id,
             )
@@ -6391,15 +6401,16 @@ class TraderCoordinator(RegisterableProcess):
                 f"ZMQTrader: Order event - {order_event.client_order_id} {parsed.suffix} "
                 f"{order_event.instrument} on {parsed.exchange}"
             )
+        terminal_scope = self._paired_leg_terminal_scope(order_event) if terminal else None
         self._sync_order_event_to_trade_service(order_event, parsed, route_held=route_held)
-        if terminal:
+        if terminal_scope is not None:
             leg_status = (
                 PairedExecutionLegStatusEnum.CANCELLED.value
                 if parsed.suffix == "cancelled"
                 else PairedExecutionLegStatusEnum.EXPIRED.value
             )
             await self._project_paired_execution_leg_terminal(
-                order_event.client_order_id,
+                terminal_scope,
                 leg_status,
                 order_event.exchange_order_id,
             )
@@ -6958,6 +6969,80 @@ class TraderCoordinator(RegisterableProcess):
             event["trade_id"] = durable["trade_id"]
         return event["exec_id"] or event["trade_id"]
 
+    def _paired_leg_fill_context(
+        self, fill: ExecutionData, venue_event: VenueEventRow
+    ) -> tuple[PairedLegOrderScope, VenueEventRow]:
+        """Build the order identity scope and local lookup witness for a live fill."""
+        exchange = str(venue_event.get("exchange") or fill.exchange)
+        instrument = str(venue_event.get("instrument") or fill.instrument)
+        mode = str(venue_event.get("mode") or ExecutionModeEnum.LIVE)
+        engine = self._find_engine_for_fill(fill)
+        wallet = str(
+            venue_event.get("wallet_public_id")
+            or fill.wallet_public_id
+            or (engine.wallet_public_id if engine is not None else "")
+        )
+        shard_key = str(
+            venue_event.get("shard_key")
+            or (engine._shard_key if engine is not None else f"{exchange}.{instrument}.{mode}")
+        )
+        scope = PairedLegOrderScope(
+            client_order_id=fill.client_order_id,
+            wallet_public_id=wallet,
+            exchange=exchange,
+            mode=mode,
+            instrument=instrument,
+        )
+        now = datetime.now(UTC)
+        candidate: VenueEventRow = {
+            "id": 0,
+            "public_id": "",
+            "timestamp": now,
+            "session_id": fill.session_id,
+            "sequence_id": fill.sequence_id,
+            "event_type": "fill_observed",
+            "shard_key": shard_key,
+            "command_public_id": None,
+            "exchange": exchange,
+            "instrument": instrument,
+            "mode": mode,
+            "exchange_order_id": venue_event.get("exchange_order_id", fill.exchange_order_id),
+            "client_order_id": fill.client_order_id,
+            "venue_client_id": None,
+            "side": str(venue_event.get("side") or fill.side),
+            "status": str(venue_event.get("status") or fill.status),
+            "fill_price": fill.last_price,
+            "fill_size": fill.last_size,
+            "cum_fill_size": fill.size,
+            "fee": fill.fee,
+            "fee_asset": fill.fee_asset,
+            "exec_id": venue_event.get("exec_id"),
+            "trade_id": venue_event.get("trade_id", fill.trade_id),
+            "error": None,
+            "venue_timestamp": fill.executed_at,
+            "received_at": now,
+            "wallet_public_id": wallet,
+        }
+        return scope, candidate
+
+    async def _resolve_paired_leg_venue_event_id(
+        self, candidate_event: VenueEventRow
+    ) -> int | None:
+        """Resolve the verified durable ``venue_events.id`` for a paired-leg fill."""
+        try:
+            durable = await self._durable_order_fill(candidate_event)
+        except ValueError as exc:
+            logger.warning(
+                "ZMQTrader: withholding paired-leg watermark for {} on {}: {}",
+                candidate_event.get("client_order_id"),
+                candidate_event.get("shard_key"),
+                exc,
+            )
+            return None
+        if durable is None:
+            return None
+        return durable["id"]
+
     async def _project_paired_execution_leg_fill(
         self, fill: ExecutionData, venue_event: VenueEventRow
     ) -> None:
@@ -6966,12 +7051,10 @@ class TraderCoordinator(RegisterableProcess):
         A fill on the original order of a paired-execution leg sets the leg's
         signed cumulative ``filled_signed_qty`` so the guard scanner sees real
         exposure (activating the durable halt projection + recovery mirror). The
-        leg is resolved by ``client_order_id``; a non-grouped fill matches no
-        leg and is a no-op. Sign follows the fill side (buy +, sell −), matching
-        the leg's own side for an original order. Skipped without a SQL
-        repository (the paired-execution tables do not exist there). This is the
-        LIVE path only; startup recovery handles fills observed while the
-        coordinator was down.
+        leg is resolved by ``client_order_id`` within the fill's order scope; a
+        non-grouped fill matches no leg and is a no-op. Synthetic in-memory
+        event IDs stay strictly local: a leg watermark is persisted only when
+        the corresponding durable ``venue_events`` row is resolved and verified.
 
         When the fill matched no leg directly (``NO_MATCH``) AND the guard is
         enabled, the fill is re-routed to the compensation projection:
@@ -6986,6 +7069,8 @@ class TraderCoordinator(RegisterableProcess):
             )
         if not isinstance(self.repository, SQLAlchemyRepository):
             return
+        leg_scope, candidate_event = self._paired_leg_fill_context(fill, venue_event)
+        durable_event_id = await self._resolve_paired_leg_venue_event_id(candidate_event)
         signed_qty = fill.size if fill.side == TradeSideEnum.BUY else -fill.size
         new_status = (
             PairedExecutionLegStatusEnum.FILLED.value
@@ -6993,41 +7078,85 @@ class TraderCoordinator(RegisterableProcess):
             else PairedExecutionLegStatusEnum.PARTIALLY_FILLED.value
         )
         result = await self.repository.project_paired_execution_leg_fill(
-            fill.client_order_id,
+            leg_scope,
             signed_qty,
             new_status,
             datetime.now(UTC),
             self._tracker.session_id,
             self._tracker.next_sequence(f"paired.fill.{fill.client_order_id}"),
             exchange_order_id=fill.exchange_order_id,
-            last_venue_event_id=venue_event["id"],
+            last_venue_event_id=durable_event_id,
         )
         if (
             result == PairedFillProjection.NO_MATCH
             and _bootstrap_settings.paired_execution_guard_enabled
         ):
             await self.repository.project_paired_execution_compensation_fill(
-                fill.client_order_id,
+                leg_scope,
                 datetime.now(UTC),
                 self._tracker.session_id,
                 self._tracker.next_sequence(f"paired.comp.{fill.client_order_id}"),
             )
 
+    def _paired_leg_terminal_mode(
+        self,
+        frame: ExecutionData | OrderData | OrderEventData,
+        engine: TradingEngineService | None = None,
+    ) -> str:
+        """Derive execution mode for a live paired-leg terminal without widening scope."""
+        if engine is not None:
+            return str(engine.mode)
+        if frame.exchange == ExchangeEnum.PAPER:
+            return ExecutionModeEnum.PAPER.value
+        if isinstance(frame, OrderData):
+            return str(frame.mode)
+        mapped = self._order_shard_keys.get(frame.client_order_id)
+        parsed = parse_shard_key(mapped) if mapped is not None else None
+        if (
+            parsed is not None
+            and parsed[:2] == (str(frame.exchange), frame.instrument)
+            and canonical_wallet(self._order_wallet_map().get(frame.client_order_id, ""))
+            == canonical_wallet(frame.wallet_public_id)
+        ):
+            return parsed[2]
+        return ExecutionModeEnum.LIVE.value
+
+    def _paired_leg_terminal_scope(
+        self,
+        frame: ExecutionData | OrderData | OrderEventData,
+        *,
+        engine: TradingEngineService | None = None,
+    ) -> PairedLegOrderScope:
+        """Build the exact order identity scope for a live paired-leg terminal.
+
+        Preserves the incoming frame's ``wallet_public_id`` verbatim so an
+        unknown or empty wallet never broadens to match a real wallet's leg or
+        flatten command.
+        """
+        return PairedLegOrderScope(
+            client_order_id=frame.client_order_id,
+            wallet_public_id=frame.wallet_public_id,
+            exchange=str(frame.exchange),
+            mode=self._paired_leg_terminal_mode(frame, engine),
+            instrument=frame.instrument,
+        )
+
     async def _project_paired_execution_leg_terminal(
-        self, client_order_id: str, leg_status: str, exchange_order_id: str | None
+        self, target: PairedLegOrderScope, leg_status: str, exchange_order_id: str | None
     ) -> None:
         """Project a venue terminal (reject / cancel / expire) onto its leg, if grouped.
 
         A submit rejection, cancel or expiry of the original order of a
         paired-execution leg records the terminal ``leg_status`` so the guard
         scanner's ``_sweep_armed`` can break an armed group whose sibling went
-        terminal before fully filling. The leg is resolved by
-        ``client_order_id``; a non-grouped or already-terminal / already-FILLED
+        terminal before fully filling. Use the same wallet, exchange, mode,
+        instrument and client order ID for both the original and the flatten
+        command. An unknown wallet cannot match a named wallet.
+        A non-grouped or already-terminal / already-FILLED
         leg is a no-op. ``filled_signed_qty`` is preserved, so a partially-filled
         leg that then cancels keeps its exposure for compensation.
         Skipped without a SQL repository (the paired-execution tables do not
-        exist there). The dispatcher already drops foreign-shard venue events,
-        so this is not ownership-gated here (matching the live fill projection).
+        exist there).
 
         When the guard is enabled the terminal is ALSO routed to the compensation
         projection: a FLATTEN order's own cancel / expire / reject
@@ -7040,19 +7169,19 @@ class TraderCoordinator(RegisterableProcess):
         if not isinstance(self.repository, SQLAlchemyRepository):
             return
         await self.repository.project_paired_execution_leg_terminal(
-            client_order_id,
+            target,
             leg_status,
             datetime.now(UTC),
             self._tracker.session_id,
-            self._tracker.next_sequence(f"paired.terminal.{client_order_id}"),
+            self._tracker.next_sequence(f"paired.terminal.{target.client_order_id}"),
             exchange_order_id=exchange_order_id,
         )
         if _bootstrap_settings.paired_execution_guard_enabled:
             await self.repository.project_paired_execution_compensation_fill(
-                client_order_id,
+                target,
                 datetime.now(UTC),
                 self._tracker.session_id,
-                self._tracker.next_sequence(f"paired.comp.terminal.{client_order_id}"),
+                self._tracker.next_sequence(f"paired.comp.terminal.{target.client_order_id}"),
                 flatten_terminal=True,
             )
 

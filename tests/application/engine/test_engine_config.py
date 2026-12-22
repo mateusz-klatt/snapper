@@ -37,6 +37,7 @@ from snapper.config.settings import get_bootstrap_settings
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
+from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -3766,7 +3767,7 @@ async def test_on_command_expired_releases_engine_intent() -> None:
     coord._project_paired_execution_leg_terminal.assert_awaited_once()
     leg_call = coord._project_paired_execution_leg_terminal.await_args
     assert leg_call is not None
-    assert leg_call.args[0] == "cid-exp"
+    assert leg_call.args[0] == PairedLegOrderScope("cid-exp", "", "kraken", "live", "BTC-USD")
 
     coord.msg_publisher.send.assert_awaited_once()
     topic, event = coord.msg_publisher.send.await_args.args
