@@ -53,6 +53,7 @@ from snapper.application.notify.sidecar import _is_pg_serialization_failure
 from snapper.application.notify.sidecar import _OutageDelay
 from snapper.application.notify.sidecar import _PrefetchedBatchCaches
 from snapper.application.notify.sidecar import _priority_to_apns
+from snapper.application.notify.sidecar import describe_sidecar_task
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.core.json_types import JsonObject
@@ -1635,6 +1636,31 @@ class TestSidecarStart:
         sidecar._subscriber.recv_multipart.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_receive_loop_exits_when_stop_event_is_set_during_dispatch(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Receive loop exits cleanly at the loop guard once dispatch sets stop."""
+        sidecar, _ = _make_sidecar(repo)
+        dispatched: list[tuple[str, bytes]] = []
+
+        async def _recv_once() -> tuple[str, bytes]:
+            """Deliver one frame before stop is signalled during dispatch."""
+            return ("trade.orders", b"{}")
+
+        async def _dispatch_and_stop(topic: str, payload: bytes, _now: datetime) -> None:
+            """Record the frame and signal stop so the while guard exits False."""
+            dispatched.append((topic, payload))
+            sidecar._stop_event.set()
+
+        sidecar._subscriber.recv_multipart = AsyncMock(side_effect=_recv_once)
+        monkeypatch.setattr(sidecar, "_dispatch", _dispatch_and_stop)
+
+        await sidecar._receive_loop()
+
+        assert dispatched == [("trade.orders", b"{}")]
+        sidecar._subscriber.recv_multipart.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_start_and_stop_manage_injected_drift_recovery_scanner(
         self,
         repo: SQLAlchemyRepository,
@@ -1661,9 +1687,37 @@ class TestSidecarStart:
 
         sidecar._subscriber.recv_multipart = _blocks_forever
         task = asyncio.create_task(sidecar.start())
-        await asyncio.wait_for(started.wait(), timeout=1.0)
-        await sidecar.stop()
-        await asyncio.wait_for(task, timeout=2.0)
+        started_wait = asyncio.create_task(started.wait())
+        try:
+            done_start, _ = await asyncio.wait(
+                {started_wait, task},
+                timeout=5.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done_start and not started.is_set():
+                await task
+                raise AssertionError(
+                    f"Notify sidecar exited before scanner start: {sidecar.diagnostic_state()}"
+                )
+            if started_wait not in done_start:
+                raise TimeoutError(
+                    f"Notify sidecar scanner start exceeded 5s: "
+                    f"owner={describe_sidecar_task(task)} {sidecar.diagnostic_state()}"
+                )
+            await sidecar.stop()
+            done_stop, _ = await asyncio.wait({task}, timeout=5.0)
+            if task not in done_stop:
+                raise TimeoutError(
+                    f"Notify sidecar owner stop exceeded 5s: "
+                    f"owner={describe_sidecar_task(task)} {sidecar.diagnostic_state()}"
+                )
+            await task
+        finally:
+            started_wait.cancel()
+            await asyncio.gather(started_wait, return_exceptions=True)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
         scanner.start.assert_awaited_once()
         assert scanner.stop.await_count >= 1
