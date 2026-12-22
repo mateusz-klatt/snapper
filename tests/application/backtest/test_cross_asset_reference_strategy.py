@@ -7,15 +7,13 @@ BTC-USD) actually trades BTC-USD on the configured target venue
 TradFi feed (``kraken_equities``). This is the objective acceptance
 criterion for the cross-asset reference strategy.
 
-``snapper.strategies.models.is_tradeable`` is patched to True because
-``DirectDbEngine.run`` currently hardcodes ``StrategyConfig.outputs`` to
-every instrument from ``BacktestConfig.instruments`` (source feed +
-target feed combined) and then ``_validate_output_instruments`` rejects
-MNQU6-CME as non-tradeable on paper. Widening the output derivation to
-only the target instrument is pre-existing drift (non-goal v1 — REST
-API + engine output construction stay single-feed; cross-asset runs
-targeted via direct BacktestConfig use); this test focuses strictly on
-the cross-asset attribution invariants.
+``DirectDbEngine.run`` and ``ZmqReplayEngine.run`` now derive
+``StrategyConfig.outputs`` via ``resolve_strategy_outputs(config)`` so
+cross-asset runs with ``target_execution_exchange`` populated in
+``config.instruments`` expose only the target venue's instruments. This
+test still patches ``snapper.strategies.models.is_tradeable`` for unit
+isolation from catalog lookup while verifying both the narrowed output
+list and the cross-asset attribution invariants.
 """
 
 from datetime import UTC
@@ -29,6 +27,7 @@ import pytest
 import snapper.application.backtest.batch_processor as batch_processor_module
 from snapper.application.backtest.batch_processor import simulate_market_fill
 from snapper.application.backtest.config import BacktestConfig
+from snapper.application.backtest.config import resolve_strategy_outputs
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.data.repository_types import CandleRow
@@ -198,3 +197,25 @@ class TestCrossAssetReferenceStrategy:
             "warmup candles should prime BTC latest_closes before first "
             "signal — missing target close indicates a fixture bug"
         )
+
+    def test_resolve_strategy_outputs_scopes_target_venue(self) -> None:
+        """Verify output derivation narrows to target venue when present."""
+        with patch.dict(
+            "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
+            {"TradFiObserveCryptoExecute": TradFiObserveCryptoExecute},
+            clear=False,
+        ):
+            _mnqu6_rows, _btc_rows, config = _build_two_feed_fixture()
+        assert resolve_strategy_outputs(config) == [_TARGET_INSTRUMENT]
+
+        single_venue = config.model_copy(update={"target_execution_exchange": None})
+        assert resolve_strategy_outputs(single_venue) == [
+            _SOURCE_INSTRUMENT,
+            _TARGET_INSTRUMENT,
+        ]
+
+        missing_target = config.model_copy(update={"target_execution_exchange": "paper"})
+        assert resolve_strategy_outputs(missing_target) == [
+            _SOURCE_INSTRUMENT,
+            _TARGET_INSTRUMENT,
+        ]

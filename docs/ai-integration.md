@@ -780,7 +780,11 @@ one consult per 1h candle and, on approval, a paper signal at the
 configurable `heartbeat_signal_strength` param (default `0.0` =
 target-flat, opening no position; a value in `[0.0, 1.0]` opens an
 actionable paper long so the signal→order→fill→position plane is
-exercised — still paper-only by construction). Its process config must
+exercised — still paper-only by construction). When `flatten_on_reject`
+is `true` (default), a `RESOLVED_REJECTED` outcome emits an unattributed
+target-flat signal (`strength=0.0`, no AI-review citation) so held paper
+positions flatten instead of staying frozen; timeouts never emit. Its
+process config must
 supply UUID7 `ai_review_user_public_id` and `ai_review_strategy_public_id`
 params plus a scoped wallet/operator pair whose grant covers the output
 instrument.

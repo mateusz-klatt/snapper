@@ -15,10 +15,13 @@ class BacktestOptions(StrictBody):
         fill_delay_bars: Number of eligible target bars until an open fill.
             Zero selects legacy same-bar-close execution.
         accrue_funding: Apply historical perpetual funding when enabled.
+        allow_short: Allow SELL signals from flat to open 1x-collateralized
+            short positions instead of being dropped.
     """
 
     fill_delay_bars: int = Field(default=1, ge=0)
     accrue_funding: bool = False
+    allow_short: bool = False
 
 
 def backtest_options(params: JsonObject) -> BacktestOptions:
