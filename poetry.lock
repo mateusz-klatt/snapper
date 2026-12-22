@@ -1247,14 +1247,14 @@ files = [
 
 [[package]]
 name = "cloup"
-version = "4.1.0"
+version = "4.1.1"
 description = "Adds features to Click: option groups, constraints, subcommand sections and help themes."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "cloup-4.1.0-py3-none-any.whl", hash = "sha256:c4757c8f099ba635f196eb11b9ba329b67dcb3c0b8c864513cca4def0b631838"},
-    {file = "cloup-4.1.0.tar.gz", hash = "sha256:4c0e2d61d1934c73037063d47284acc03c9933f3711cb071619aec33e19ba9db"},
+    {file = "cloup-4.1.1-py3-none-any.whl", hash = "sha256:9a2652bd47062e4766e54c8306705f957943a7376b629c42566d360fd487022f"},
+    {file = "cloup-4.1.1.tar.gz", hash = "sha256:2e498b1b0e6fcb9bada23ee321146d5388077ecd08eab0b4e63420accb4ea905"},
 ]
 
 [package.dependencies]
@@ -2556,14 +2556,14 @@ files = [
 
 [[package]]
 name = "hyperframe"
-version = "6.1.0"
+version = "6.2.0"
 description = "Pure-Python HTTP/2 framing"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "hyperframe-6.1.0-py3-none-any.whl", hash = "sha256:b03380493a519fce58ea5af42e4a42317bf9bd425596f7a0835ffce80f1a42e5"},
-    {file = "hyperframe-6.1.0.tar.gz", hash = "sha256:f630908a00854a7adeabd6382b43923a4c4cd4b821fcb527e6ab9e15382a3b08"},
+    {file = "hyperframe-6.2.0-py3-none-any.whl", hash = "sha256:85989d88c5a03aefbd2188baabf662dd7940f8039d4d8196ebd69b36958f9046"},
+    {file = "hyperframe-6.2.0.tar.gz", hash = "sha256:80a5e52b7efc9c70297820a50cf413effc0c64be2a3c8debbb8a9d9a7c24e84f"},
 ]
 
 [[package]]
@@ -6918,14 +6918,14 @@ tests = ["cython", "littleutils", "pygments", "pytest", "typeguard"]
 
 [[package]]
 name = "starlette"
-version = "1.11.1"
+version = "1.11.2"
 description = "The little ASGI library that shines."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "starlette-1.11.1-py3-none-any.whl", hash = "sha256:46888dc77b765c260339ff1e0a60e99af9b3b7b2c99406f82659aa38d2fa289a"},
-    {file = "starlette-1.11.1.tar.gz", hash = "sha256:7a64dce8da5876dbb8d5d2e973c1c46e72afcdaa1ad69635a8162913e60c3649"},
+    {file = "starlette-1.11.2-py3-none-any.whl", hash = "sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1"},
+    {file = "starlette-1.11.2.tar.gz", hash = "sha256:1b1fea89bb142be4c71d5f5570ad4f113a418c5909c5bb351a69a041a4cd89dc"},
 ]
 
 [package.dependencies]
