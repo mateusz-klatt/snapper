@@ -23150,7 +23150,7 @@ class SQLAlchemyRepository(Repository):
                 await self._apply_pnl_correction_edit(s, canonical, edit, current.as_of)
             await s.flush()
             peak = await self._read_pnl_correction_peak(
-                s, canonical, chunk.end + timedelta(minutes=1)
+                s, canonical, self._pnl_correction_peak_upper_bound(chunk.end)
             )
             if peak != chunk.prior_peak:
                 raise PortfolioPnlCorrectionConflictError(
@@ -23317,6 +23317,37 @@ class SQLAlchemyRepository(Repository):
         )
         return result.scalar()
 
+    @staticmethod
+    def _pnl_correction_minute_upper_bound(end: datetime) -> ColumnElement[bool]:
+        """Build the half-open upper bound covering the entire final admitted minute.
+
+        Args:
+            end: Inclusive last admitted exact minute.
+
+        Returns:
+            Predicate matching every timestamp inside ``end``'s minute without
+            overflowing ``datetime.max`` at ``9999-12-31T23:59:00Z``.
+        """
+        max_minute = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+        if end < max_minute:
+            return PortfolioPnlPoint.point_time < end + timedelta(minutes=1)
+        return PortfolioPnlPoint.point_time <= datetime.max.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _pnl_correction_peak_upper_bound(end: datetime) -> datetime:
+        """Return the exclusive point-time upper bound for causal peak reads after ``end``.
+
+        Args:
+            end: Inclusive last admitted exact minute.
+
+        Returns:
+            Next exact minute, or ``datetime.max`` in UTC at the maximum minute.
+        """
+        max_minute = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+        if end < max_minute:
+            return end + timedelta(minutes=1)
+        return datetime.max.replace(tzinfo=UTC)
+
     async def _read_pnl_correction_evidence(
         self, s: AsyncSession, scope: PortfolioPnlSampleScope, start: datetime, end: datetime
     ) -> PnlCorrectionEvidence:
@@ -23336,7 +23367,7 @@ class SQLAlchemyRepository(Repository):
             .where(
                 *self._portfolio_pnl_sample_scope_filters(scope),
                 PortfolioPnlPoint.point_time >= start,
-                PortfolioPnlPoint.point_time <= end,
+                self._pnl_correction_minute_upper_bound(end),
             )
             .order_by(PortfolioPnlPoint.point_time)
             .limit(MAX_CORRECTION_CHUNK_MINUTES + 1)
@@ -23376,7 +23407,7 @@ class SQLAlchemyRepository(Repository):
         canonical = self._normalize_portfolio_pnl_sample_scope(scope)
         validate_correction_minute(start)
         validate_correction_minute(end)
-        if start <= canonical.anchor_point_time or not start <= end < start + timedelta(days=1):
+        if start <= canonical.anchor_point_time or end < start or end - start >= timedelta(days=1):
             raise ValueError("P&L correction evidence requires a bounded post-anchor window")
         async with self.session() as s:
             if self.dialect_name == "postgresql":
