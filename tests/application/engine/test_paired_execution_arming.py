@@ -21,12 +21,14 @@ from unittest.mock import Mock
 import pytest
 
 import snapper.application.engine.trader as trader_module
+from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.core.paired_execution import paired_halt_reason
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import PairedExecutionLegStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import TradeCommand
+from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -1066,17 +1068,21 @@ async def test_guard_recovery_per_halt_leg_error_does_not_skip_other_halts(
 async def test_project_leg_fill_sets_signed_cumulative_on_owned_buy_leg(
     _coord: TraderCoordinator,
 ) -> None:
-    """A buy-leg fill sets the leg's positive signed cumulative and FILLED status.
+    """A buy-leg fill sets positive signed cumulative and resolves only durable event IDs.
 
-    Given: an armed buy leg bound to a client_order_id,
-    When: _project_paired_execution_leg_fill runs for a 'filled' fill on that
-        client_order_id,
-    Then: the leg records filled_signed_qty=+size and status FILLED, so the guard
-        scanner sees real exposure on the pair.
+    Given: An armed buy leg bound to a client_order_id and an unverified in-memory
+        event ID before any durable venue_events witness exists, followed by the
+        durable fill_observed row.
+    When: _project_paired_execution_leg_fill runs first without durable evidence and
+        then replays after the durable venue_events row commits.
+    Then: The first run records filled_signed_qty=+size and status FILLED while
+        withholding last_venue_event_id (None), and the replay heals
+        last_venue_event_id to the verified durable venue_events primary key.
     """
-    await _insert_guard_group(_sql_repo(_coord), public_id="grp-f", status="armed")
+    repo = _sql_repo(_coord)
+    await _insert_guard_group(repo, public_id="grp-f", status="armed")
     await _insert_guard_leg(
-        _sql_repo(_coord),
+        repo,
         public_id="leg-f",
         group_public_id="grp-f",
         leg_index=0,
@@ -1085,14 +1091,111 @@ async def test_project_leg_fill_sets_signed_cumulative_on_owned_buy_leg(
         client_order_id="cid-1",
         status="armed",
     )
+    live_fill = _fill(client_order_id="cid-1", side="buy", size=5.0, status="filled")
     await _coord._project_paired_execution_leg_fill(
-        _fill(client_order_id="cid-1", side="buy", size=5.0, status="filled"),
-        cast(VenueEventRow, {"id": 99}),
+        live_fill,
+        cast(VenueEventRow, {"id": 9_999_999_999_999}),
     )
-    legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-f")
+    legs = await repo.get_current_paired_execution_legs("grp-f")
     assert legs[0]["filled_signed_qty"] == 5.0
     assert legs[0]["status"] == "filled"
-    assert legs[0]["last_venue_event_id"] == 99
+    assert legs[0]["last_venue_event_id"] is None
+
+    durable_id = await repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": _BTC_SHARD,
+            "wallet_public_id": "",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-1",
+            "exchange_order_id": live_fill.exchange_order_id,
+            "side": "buy",
+            "status": "filled",
+            "exec_id": live_fill.trade_id,
+            "trade_id": live_fill.trade_id,
+            "fill_price": live_fill.last_price,
+            "fill_size": live_fill.last_size,
+            "cum_fill_size": live_fill.size,
+            "fee": live_fill.fee,
+            "fee_asset": live_fill.fee_asset,
+            "venue_timestamp": live_fill.executed_at,
+            "received_at": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 2,
+            "timestamp": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+        }
+    )
+    await _coord._project_paired_execution_leg_fill(
+        live_fill,
+        cast(VenueEventRow, {"id": 9_999_999_999_999}),
+    )
+    healed = await repo.get_current_paired_execution_legs("grp-f")
+    assert healed[0]["filled_signed_qty"] == 5.0
+    assert healed[0]["last_venue_event_id"] == durable_id
+
+
+@pytest.mark.asyncio
+async def test_project_leg_fill_withholds_watermark_when_durable_witness_contradicts(
+    _coord: TraderCoordinator,
+) -> None:
+    """Withhold the leg watermark when durable fill evidence contradicts the live fill.
+
+    Given: An armed buy leg and a durable fill_observed row with contradicting side.
+    When: _project_paired_execution_leg_fill runs for a buy fill sharing the alias.
+    Then: Exposure is still recorded for safety while last_venue_event_id remains None.
+    """
+    repo = _sql_repo(_coord)
+    await _insert_guard_group(repo, public_id="grp-contra", status="armed")
+    await _insert_guard_leg(
+        repo,
+        public_id="leg-contra",
+        group_public_id="grp-contra",
+        leg_index=0,
+        shard_key=_BTC_SHARD,
+        side="buy",
+        client_order_id="cid-contra",
+        status="armed",
+    )
+    live_fill = _fill(client_order_id="cid-contra", side="buy", size=2.0, status="filled")
+    await repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": _BTC_SHARD,
+            "wallet_public_id": "",
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "client_order_id": "cid-contra",
+            "exchange_order_id": live_fill.exchange_order_id,
+            "side": "sell",
+            "status": "filled",
+            "exec_id": live_fill.trade_id,
+            "trade_id": live_fill.trade_id,
+            "fill_price": live_fill.last_price,
+            "fill_size": live_fill.last_size,
+            "cum_fill_size": live_fill.size,
+            "received_at": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 2,
+            "timestamp": datetime(2026, 6, 8, 12, 0, tzinfo=UTC),
+        }
+    )
+    await _coord._project_paired_execution_leg_fill(
+        live_fill,
+        cast(
+            VenueEventRow,
+            {
+                "id": 9_999_999_999_999,
+                "exchange_order_id": live_fill.exchange_order_id,
+                "trade_id": live_fill.trade_id,
+            },
+        ),
+    )
+    legs = await repo.get_current_paired_execution_legs("grp-contra")
+    assert legs[0]["filled_signed_qty"] == 2.0
+    assert legs[0]["last_venue_event_id"] is None
 
 
 @pytest.mark.asyncio
@@ -1292,7 +1395,9 @@ async def test_project_leg_terminal_routes_flatten_cancel_to_compensation(
         idempotency_key="paired:grp-tb:leg-tb:flatten:1",
     )
     await _insert_fill_event(_sql_repo(_coord), client_order_id="flat-tb", cum_fill_size=4.0)
-    await _coord._project_paired_execution_leg_terminal("flat-tb", "cancelled", "exch-flat-tb")
+    await _coord._project_paired_execution_leg_terminal(
+        PairedLegOrderScope("flat-tb", "", "kraken", "live", "BTC-USD"), "cancelled", "exch-flat-tb"
+    )
     legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-tb")
     assert legs[0]["compensated_signed_qty"] == 4.0
     assert legs[0]["status"] == PairedExecutionLegStatusEnum.FILLED.value
@@ -1448,7 +1553,9 @@ async def test_project_leg_terminal_marks_owned_leg_terminal(
         client_order_id="cid-t",
         status="working",
     )
-    await _coord._project_paired_execution_leg_terminal("cid-t", "cancelled", "exch-new")
+    await _coord._project_paired_execution_leg_terminal(
+        PairedLegOrderScope("cid-t", "", "kraken", "live", "BTC-USD"), "cancelled", "exch-new"
+    )
     legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-t")
     assert legs[0]["status"] == "cancelled"
     assert legs[0]["exchange_order_id"] == "exch-new"
@@ -1466,7 +1573,9 @@ async def test_project_leg_terminal_noop_without_sql_repository(
     """
     repo = AsyncMock()
     _coord.repository = repo
-    await _coord._project_paired_execution_leg_terminal("cid-t", "cancelled", "exch")
+    await _coord._project_paired_execution_leg_terminal(
+        PairedLegOrderScope("cid-t", "", "kraken", "live", "BTC-USD"), "cancelled", "exch"
+    )
     repo.project_paired_execution_leg_terminal.assert_not_called()
 
 
@@ -1870,14 +1979,25 @@ async def test_recover_leg_fills_per_leg_failure_is_isolated(_coord: TraderCoord
         instrument="ETH-USD",
     )
     real = _sql_repo(_coord).get_max_cumulative_fill_venue_event
+    raised_cids: list[str] = []
 
-    async def _maybe_raise(client_order_id: str) -> object:
-        if client_order_id == "cid-bad":
+    async def _maybe_raise(
+        client_order_id: str | PairedLegOrderScope,
+    ) -> VenueEventRow | None:
+        """Raise on cid-bad across both raw string and scoped leg recovery calls."""
+        cid = (
+            client_order_id.client_order_id
+            if isinstance(client_order_id, PairedLegOrderScope)
+            else client_order_id
+        )
+        if cid == "cid-bad":
+            raised_cids.append(cid)
             raise RuntimeError("db down")
         return await real(client_order_id)
 
     _sql_repo(_coord).get_max_cumulative_fill_venue_event = AsyncMock(side_effect=_maybe_raise)
     await _coord._recover_paired_execution_leg_fills()
+    assert raised_cids == ["cid-bad"]
     legs = await _sql_repo(_coord).get_current_paired_execution_legs("grp-a")
     by_index = {leg["leg_index"]: leg for leg in legs}
     assert by_index[0]["filled_signed_qty"] == 0.0
@@ -2200,7 +2320,7 @@ async def test_recover_leg_fills_refuses_nonfinite_original_and_compensation_cum
                 created_at=now,
                 command_type="submit",
                 shard_key=_ETH_SHARD,
-                wallet_public_id="wallet-1",
+                wallet_public_id="",
                 exchange="kraken",
                 instrument="ETH-USD",
                 mode="live",
@@ -2229,3 +2349,349 @@ async def test_recover_leg_fills_refuses_nonfinite_original_and_compensation_cum
     comp_legs = await repo.get_current_paired_execution_legs("grp-inf-comp")
     assert comp_legs[0]["compensated_signed_qty"] == 0.0
     assert _coord._recovery_certification_failed is True
+
+
+async def _seed_scoped_terminal_leg(
+    repo: SQLAlchemyRepository,
+    scope: PairedLegOrderScope,
+    *,
+    group_id: str,
+    leg_id: str,
+    status_and_fill: tuple[str, float, str | None, int] = ("working", 0.0, None, 0),
+) -> None:
+    """Insert a wallet-scoped paired group and leg for live terminal isolation tests."""
+    leg_status, filled_qty, command_id, comp_seq = status_and_fill
+    now = datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
+    await repo.ensure_paired_execution_group(
+        {
+            "public_id": group_id,
+            "wallet_public_id": scope.wallet_public_id,
+            "operator_public_id": None,
+            "strategy_id": "pairs-alpha",
+            "policy": "simultaneous",
+            "expected_leg_count": 2,
+            "group_key": _GROUP_KEY,
+            "status": "armed" if leg_status == "working" else "compensating",
+            "assembly_deadline": now,
+            "fill_deadline": now,
+            "created_at": now,
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 1,
+            "timestamp": now,
+        }
+    )
+    await repo.insert_paired_execution_leg(
+        {
+            "public_id": leg_id,
+            "group_public_id": group_id,
+            "leg_index": 0,
+            "exchange": scope.exchange,
+            "mode": scope.mode,
+            "instrument": scope.instrument,
+            "shard_key": f"{scope.exchange}.{scope.instrument}.{scope.mode}",
+            "side": "buy",
+            "target_qty": 10.0,
+            "signal_public_id": f"sig-{leg_id}",
+            "command_public_id": command_id,
+            "client_order_id": scope.client_order_id,
+            "filled_signed_qty": filled_qty,
+            "compensated_signed_qty": 0.0,
+            "compensation_seq": comp_seq,
+            "status": leg_status,
+            "wallet_public_id": scope.wallet_public_id,
+            "operator_public_id": None,
+            "created_at": now,
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 1,
+            "timestamp": now,
+        }
+    )
+
+
+async def _seed_scoped_terminal_flatten(
+    repo: SQLAlchemyRepository,
+    scope: PairedLegOrderScope,
+    *,
+    group_id: str,
+    leg_id: str,
+    supersedes_command_id: str,
+) -> None:
+    """Insert a wallet-scoped in-flight flatten command and partial fill (+4.0)."""
+    now = datetime(2026, 6, 8, 12, 0, tzinfo=UTC)
+    async with repo.session() as session:
+        session.add(
+            TradeCommand(
+                public_id=f"flatcmd-{leg_id}",
+                command_type="submit",
+                shard_key=f"{scope.exchange}.{scope.instrument}.{scope.mode}",
+                exchange=scope.exchange,
+                instrument=scope.instrument,
+                mode=scope.mode,
+                strategy_id="engine",
+                client_order_id=scope.client_order_id,
+                venue_client_id=scope.client_order_id,
+                side="sell",
+                order_type="market",
+                quantity=10.0,
+                price=None,
+                reduce_only=True,
+                status=TradeCommandStatusEnum.CREATED.value,
+                created_at=now,
+                correlation_id=group_id,
+                supersedes_command_id=supersedes_command_id,
+                idempotency_key=f"paired:{group_id}:{leg_id}:flatten:1",
+                wallet_public_id=scope.wallet_public_id,
+                session_id="00000000-0000-0000-0000-000000000003",
+                sequence_id=1,
+                timestamp=now,
+            )
+        )
+        await session.commit()
+    await repo.insert_venue_event(
+        {
+            "event_type": "fill_observed",
+            "shard_key": f"{scope.exchange}.{scope.instrument}.{scope.mode}",
+            "wallet_public_id": scope.wallet_public_id,
+            "exchange": scope.exchange,
+            "instrument": scope.instrument,
+            "mode": scope.mode,
+            "client_order_id": scope.client_order_id,
+            "exchange_order_id": f"exch-{scope.client_order_id}",
+            "side": "sell",
+            "status": "partial",
+            "fill_size": 4.0,
+            "cum_fill_size": 4.0,
+            "received_at": now,
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "sequence_id": 2,
+            "timestamp": now,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_order_terminals_isolate_foreign_and_unknown_wallets_for_legs_and_flattens(
+    _coord: TraderCoordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scope OrderData rejected and OrderEventData cancelled/expired terminals strictly.
+
+    Given: The paired guard enabled and Wallet A owning a working live leg, a
+        working paper leg, and a compensating leg with an in-flight flatten
+        order and partial fill (+4.0).
+    When: Foreign-wallet and unknown-wallet rejected OrderData and cancelled /
+        expired OrderEventData frames arrive for those client_order_ids, followed
+        by Wallet A's matching frames (including a registered shard route and a
+        paper-exchange cancel).
+    Then: Foreign and unknown-wallet terminals leave every Wallet A leg and
+        flatten untouched, while Wallet A's matching terminals mark the working
+        legs terminal and reopen the compensating flatten leg to FILLED.
+    """
+    monkeypatch.setattr(
+        trader_module._bootstrap_settings, "paired_execution_guard_enabled", True, raising=True
+    )
+    repo = _sql_repo(_coord)
+    wallet_a = "00000000-0000-0000-0000-000000000011"
+    wallet_b = "00000000-0000-0000-0000-000000000022"
+    rej_scope = PairedLegOrderScope("cid-rej-iso", wallet_a, "kraken", "live", "BTC-USD")
+    paper_scope = PairedLegOrderScope("cid-paper-iso", wallet_a, "paper", "paper", "BTC-USD")
+    comp_orig_scope = PairedLegOrderScope("orig-comp-iso", wallet_a, "kraken", "live", "BTC-USD")
+    flat_scope = PairedLegOrderScope("flat-live-iso", wallet_a, "kraken", "live", "BTC-USD")
+    await _seed_scoped_terminal_leg(repo, rej_scope, group_id="grp-rej-iso", leg_id="leg-rej-iso")
+    await _seed_scoped_terminal_leg(
+        repo, paper_scope, group_id="grp-paper-iso", leg_id="leg-paper-iso"
+    )
+    await _seed_scoped_terminal_leg(
+        repo,
+        comp_orig_scope,
+        group_id="grp-comp-iso",
+        leg_id="leg-comp-iso",
+        status_and_fill=("compensating", 10.0, "cmd-comp-iso", 1),
+    )
+    await _seed_scoped_terminal_flatten(
+        repo,
+        flat_scope,
+        group_id="grp-comp-iso",
+        leg_id="leg-comp-iso",
+        supersedes_command_id="cmd-comp-iso",
+    )
+    _coord._register_order_shard_key(
+        flat_scope.client_order_id,
+        f"kraken.BTC-USD.live.w{wallet_a[-12:]}",
+        wallet_a,
+    )
+
+    for bad_wallet in (wallet_b, ""):
+        await _coord._handle_order_status(
+            "orders.events.kraken.BTC-USD.rejected",
+            _order_status(client_order_id=rej_scope.client_order_id, status="rejected").model_copy(
+                update={"wallet_public_id": bad_wallet}
+            ),
+        )
+        await _coord._handle_order_event(
+            "orders.events.kraken.BTC-USD.cancelled",
+            _order_event(client_order_id=flat_scope.client_order_id, event="cancelled").model_copy(
+                update={"wallet_public_id": bad_wallet}
+            ),
+        )
+        await _coord._handle_order_event(
+            "orders.events.paper.BTC-USD.expired",
+            _order_event(client_order_id=paper_scope.client_order_id, event="expired").model_copy(
+                update={"exchange": "paper", "wallet_public_id": bad_wallet}
+            ),
+        )
+    assert (await repo.get_current_paired_execution_legs("grp-rej-iso"))[0]["status"] == "working"
+    assert (await repo.get_current_paired_execution_legs("grp-paper-iso"))[0]["status"] == "working"
+    assert (await repo.get_current_paired_execution_legs("grp-comp-iso"))[0][
+        "status"
+    ] == "compensating"
+
+    await _coord._handle_order_status(
+        "orders.events.kraken.BTC-USD.rejected",
+        _order_status(client_order_id=rej_scope.client_order_id, status="rejected").model_copy(
+            update={"wallet_public_id": wallet_a}
+        ),
+    )
+    await _coord._handle_order_event(
+        "orders.events.paper.BTC-USD.expired",
+        _order_event(client_order_id=paper_scope.client_order_id, event="expired").model_copy(
+            update={"exchange": "paper", "wallet_public_id": wallet_a}
+        ),
+    )
+    _coord._register_order_shard_key(
+        flat_scope.client_order_id,
+        f"kraken.BTC-USD.live.w{wallet_a[-12:]}",
+        wallet_a,
+    )
+    await _coord._handle_order_event(
+        "orders.events.kraken.BTC-USD.cancelled",
+        _order_event(client_order_id=flat_scope.client_order_id, event="cancelled").model_copy(
+            update={"wallet_public_id": wallet_a}
+        ),
+    )
+    assert (await repo.get_current_paired_execution_legs("grp-rej-iso"))[0]["status"] == "rejected"
+    assert (await repo.get_current_paired_execution_legs("grp-paper-iso"))[0]["status"] == "expired"
+    comp_after = (await repo.get_current_paired_execution_legs("grp-comp-iso"))[0]
+    assert comp_after["compensated_signed_qty"] == 4.0
+    assert comp_after["status"] == PairedExecutionLegStatusEnum.FILLED.value
+
+
+@pytest.mark.asyncio
+async def test_live_execution_status_terminals_isolate_foreign_and_unknown_wallets(
+    _coord: TraderCoordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scope status-only ExecutionData terminals across healthy and diverged shards.
+
+    Given: The paired guard enabled, Wallet A's BTC-USD engine wired on the
+        coordinator, and Wallet A owning working legs (healthy and diverged
+        paths) plus a compensating leg with an in-flight flatten and partial fill.
+    When: Status-only FILLED ExecutionData frames (last_size=0, fee=0) arrive
+        with unknown empty wallet (hitting Wallet A's sole engine) and with a
+        foreign Wallet B engine on the same coordinator across healthy and
+        diverged shards, followed by Wallet A's matching status-only frames.
+    Then: Foreign and unknown-wallet status-only executions never alter Wallet A's
+        legs or trigger Wallet A's flatten, while Wallet A's matching deliveries
+        mark its working legs FILLED on both healthy and diverged shards and
+        reopen its compensating flatten leg.
+    """
+    monkeypatch.setattr(
+        trader_module._bootstrap_settings, "paired_execution_guard_enabled", True, raising=True
+    )
+    repo = _sql_repo(_coord)
+    wallet_a = "00000000-0000-0000-0000-000000000031"
+    wallet_b = "00000000-0000-0000-0000-000000000032"
+    engine_a = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=wallet_a
+    )
+    _coord.engines["wallet-a"] = engine_a
+
+    healthy_scope = PairedLegOrderScope("cid-exec-ok", wallet_a, "kraken", "live", "BTC-USD")
+    diverged_scope = PairedLegOrderScope("cid-exec-div", wallet_a, "kraken", "live", "BTC-USD")
+    comp_orig_scope = PairedLegOrderScope("orig-exec-comp", wallet_a, "kraken", "live", "BTC-USD")
+    flat_scope = PairedLegOrderScope("flat-exec-iso", wallet_a, "kraken", "live", "BTC-USD")
+    await _seed_scoped_terminal_leg(
+        repo, healthy_scope, group_id="grp-exec-ok", leg_id="leg-exec-ok"
+    )
+    await _seed_scoped_terminal_leg(
+        repo, diverged_scope, group_id="grp-exec-div", leg_id="leg-exec-div"
+    )
+    await _seed_scoped_terminal_leg(
+        repo,
+        comp_orig_scope,
+        group_id="grp-exec-comp",
+        leg_id="leg-exec-comp",
+        status_and_fill=("compensating", 10.0, "cmd-exec-comp", 1),
+    )
+    await _seed_scoped_terminal_flatten(
+        repo,
+        flat_scope,
+        group_id="grp-exec-comp",
+        leg_id="leg-exec-comp",
+        supersedes_command_id="cmd-exec-comp",
+    )
+    topic = "orders.events.kraken.BTC-USD.executed"
+
+    for cid in (healthy_scope.client_order_id, flat_scope.client_order_id):
+        await _coord._handle_execution_fill(
+            topic,
+            _fill(client_order_id=cid, size=1.0, status="filled").model_copy(
+                update={"last_size": 0.0, "wallet_public_id": ""}
+            ),
+        )
+    _coord._diverged_live_fill_shards = {engine_a._shard_key}
+    await _coord._handle_execution_fill(
+        topic,
+        _fill(client_order_id=diverged_scope.client_order_id, size=1.0, status="filled").model_copy(
+            update={"last_size": 0.0, "wallet_public_id": ""}
+        ),
+    )
+
+    engine_b = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=wallet_b
+    )
+    _coord.engines["wallet-b"] = engine_b
+    _coord._diverged_live_fill_shards = set()
+    await _coord._handle_execution_fill(
+        topic,
+        _fill(client_order_id=healthy_scope.client_order_id, size=1.0, status="filled").model_copy(
+            update={"last_size": 0.0, "wallet_public_id": wallet_b}
+        ),
+    )
+    _coord._diverged_live_fill_shards = {engine_b._shard_key}
+    for cid in (diverged_scope.client_order_id, flat_scope.client_order_id):
+        await _coord._handle_execution_fill(
+            topic,
+            _fill(client_order_id=cid, size=1.0, status="filled").model_copy(
+                update={"last_size": 0.0, "wallet_public_id": wallet_b}
+            ),
+        )
+    assert (await repo.get_current_paired_execution_legs("grp-exec-ok"))[0]["status"] == "working"
+    assert (await repo.get_current_paired_execution_legs("grp-exec-div"))[0]["status"] == "working"
+    assert (await repo.get_current_paired_execution_legs("grp-exec-comp"))[0][
+        "status"
+    ] == "compensating"
+
+    _coord._diverged_live_fill_shards = set()
+    await _coord._handle_execution_fill(
+        topic,
+        _fill(client_order_id=healthy_scope.client_order_id, size=1.0, status="filled").model_copy(
+            update={"last_size": 0.0, "wallet_public_id": wallet_a}
+        ),
+    )
+    await _coord._handle_execution_fill(
+        topic,
+        _fill(client_order_id=flat_scope.client_order_id, size=4.0, status="filled").model_copy(
+            update={"last_size": 0.0, "wallet_public_id": wallet_a}
+        ),
+    )
+    _coord._diverged_live_fill_shards = {engine_a._shard_key}
+    await _coord._handle_execution_fill(
+        topic,
+        _fill(client_order_id=diverged_scope.client_order_id, size=1.0, status="filled").model_copy(
+            update={"last_size": 0.0, "wallet_public_id": wallet_a}
+        ),
+    )
+    assert (await repo.get_current_paired_execution_legs("grp-exec-ok"))[0]["status"] == "filled"
+    assert (await repo.get_current_paired_execution_legs("grp-exec-div"))[0]["status"] == "filled"
+    comp_after = (await repo.get_current_paired_execution_legs("grp-exec-comp"))[0]
+    assert comp_after["compensated_signed_qty"] == 4.0
+    assert comp_after["status"] == PairedExecutionLegStatusEnum.FILLED.value

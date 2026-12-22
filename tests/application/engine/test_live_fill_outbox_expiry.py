@@ -11,6 +11,7 @@ import pytest
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.core.types import ExchangeEnum
+from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.schemas.data import ExecutionData
@@ -567,7 +568,11 @@ async def test_quarantine_preserves_paired_exposure(
             update={"last_size": 0.0}
         )
         await coord._handle_execution_fill(fixtures._TOPIC, status_only)
-    terminal.assert_awaited_once_with("cid-1", "filled", None)
+    terminal.assert_awaited_once_with(
+        PairedLegOrderScope("cid-1", status_only.wallet_public_id, "kraken", "live", "BTC-USD"),
+        "filled",
+        None,
+    )
     await coord._project_held_fill(status_only, coord._live_fill_event(status_only, live))
     assert project.await_count == 2
     assert live.position_qty == 1.0
