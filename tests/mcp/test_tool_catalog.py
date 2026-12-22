@@ -147,6 +147,7 @@ async def test_ai_reviewer_sees_review_tool_without_research_or_trading_mutation
         "get_ai_review_aftermath",
         "get_ohlcv",
         "list_recent_signals",
+        "market_data_health",
     }
     assert {
         "submit_market_view",
@@ -187,4 +188,5 @@ async def test_ai_researcher_sees_research_tools_without_review_or_trading_tools
         "list_pending_ai_reviews",
         "submit_manual_order",
         "cancel_order",
+        "market_data_health",
     }.isdisjoint(visible_names)

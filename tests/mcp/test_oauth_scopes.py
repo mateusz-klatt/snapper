@@ -32,12 +32,12 @@ def _require_validator() -> _ScopeValidator:
     return validator
 
 
-def test_oauth_scope_policy_covers_catalog_with_ten_base_read_tools() -> None:
+def test_oauth_scope_policy_covers_catalog_with_eleven_base_read_tools() -> None:
     """Verify every MCP tool has one explicit OAuth scope contract.
 
     Given the authoritative internal tool visibility catalog,
     When OAuth scope mappings are compared and read-only entries counted,
-    Then every tool is covered and exactly ten require only snapper.read.
+    Then every tool is covered and exactly eleven require only snapper.read.
     """
     assert set(TOOL_OAUTH_SCOPES) == set(MCP_TOOL_VISIBILITY_POLICY)
     read_tools = {
@@ -45,7 +45,8 @@ def test_oauth_scope_policy_covers_catalog_with_ten_base_read_tools() -> None:
         for tool_name, required_scopes in TOOL_OAUTH_SCOPES.items()
         if required_scopes == {SNAPPER_READ}
     }
-    assert len(read_tools) == 10
+    assert len(read_tools) == 11
+    assert "market_data_health" in read_tools
     assert {
         "submit_manual_order",
         "cancel_order",
@@ -61,7 +62,7 @@ def test_snapper_read_projects_complete_internal_read_ceiling() -> None:
 
     Given a grant carrying snapper.read and offline_access,
     When it is projected into existing Snapper permissions,
-    Then five base read permissions and no account or write permission are present.
+    Then six base read permissions and no account or write permission are present.
     """
     permissions = permissions_for_oauth_scopes([SNAPPER_READ, OFFLINE_ACCESS])
     assert permissions == {
@@ -70,6 +71,7 @@ def test_snapper_read_projects_complete_internal_read_ceiling() -> None:
         Permission.READ_ORDERS,
         Permission.READ_POSITIONS,
         Permission.READ_SIGNALS,
+        Permission.READ_SYSTEM_STATUS,
     }
     assert Permission.READ_ACCOUNT_STATE not in permissions
 

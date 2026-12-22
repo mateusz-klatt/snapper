@@ -10,6 +10,7 @@ matches the action:
 - ``READ_ORDERS`` for ``list_orders`` and ``get_order_status``.
 - ``READ_POSITIONS`` for ``list_positions`` and ``get_position_cycle``.
 - ``READ_ACCOUNT_STATE`` for ``list_venue_account_states``.
+- ``READ_SYSTEM_STATUS`` for ``market_data_health``.
 - ``READ_SIGNALS`` for ``list_recent_signals`` and
   ``get_ai_review_aftermath``.
 - ``READ_MARKET_VIEWS`` for ``get_latest_research``.
@@ -126,6 +127,7 @@ from snapper.mcp._manual_order_arguments import preserve_manual_order_numeric_in
 from snapper.mcp.auth import ensure_operator_in_claims
 from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
+from snapper.mcp.market_data_health import register_market_data_health_tools
 from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
 from snapper.mcp.pending_work import serialize_pending_ai_review
@@ -2315,6 +2317,11 @@ def register_mcp_tools(
     """
     _tracker_getter: Callable[[], SequenceTracker | None] = tracker_getter or (lambda: None)
     register_order_instrument_tools(mcp_server, repository_getter, claims_getter)
+    register_market_data_health_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
 
     @mcp_server.tool()
     @_anticipated
