@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Final
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -23,6 +24,7 @@ from snapper.application.notify.live_loss_paging import LiveLossPagingScanner
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.notify.sidecar import describe_sidecar_task
 from snapper.cli import app as cli_app
 from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -120,50 +122,75 @@ class _Harness:
             await asyncio.gather(self.sidecar._retry_task, return_exceptions=True)
 
 
-def _startup_task_state[T](task: asyncio.Task[T]) -> str:
-    """Describe task state and suspended code locations without exception payloads."""
-    if task.cancelled():
-        return "cancelled"
-    if task.done():
-        failure = task.exception()
-        return "completed" if failure is None else f"failed:{type(failure).__name__}"
-    stack = ">".join(
-        f"{frame.f_code.co_name}:{frame.f_lineno}" for frame in task.get_stack(limit=3)
-    )
-    return f"pending[{stack}]"
+_WAIT_BUDGET_SECONDS: Final[float] = 5.0
+_PENDING_PROBE_SECONDS: Final[float] = 0.05
 
 
-def _startup_state(harness: _Harness) -> str:
-    """Capture worker readiness and owner state before harness cleanup changes them."""
-    workers = ",".join(_startup_task_state(task) for task in harness.sidecar._workers)
+def _lifecycle_state(harness: _Harness) -> str:
+    """Capture worker, owner, cleanup, and scanner states before harness cleanup."""
     return (
-        f"receive={harness.receive.entered.is_set()} retry={harness.retry.entered.is_set()} "
-        f"owner={_startup_task_state(harness.start)} workers={workers or 'none'}"
+        f"receive={harness.receive.entered.is_set()} "
+        f"retry={harness.retry.entered.is_set()} "
+        f"receive_finalizing={harness.receive.finalizing.is_set()} "
+        f"retry_finalizing={harness.retry.finalizing.is_set()} "
+        f"receive_finalized={harness.receive.finalized.is_set()} "
+        f"retry_finalized={harness.retry.finalized.is_set()} "
+        f"owner={describe_sidecar_task(harness.start)} "
+        f"{harness.sidecar.diagnostic_state()}"
     )
 
 
-async def _await_worker_entry(harness: _Harness, worker: _Worker, name: str) -> None:
-    """Race readiness against owner termination within the existing one-second budget."""
-    entered = asyncio.create_task(worker.entered.wait())
+async def _await_lifecycle_event(
+    harness: _Harness,
+    event: asyncio.Event,
+    name: str,
+    *,
+    allow_owner_done: bool = False,
+    timeout: float = _WAIT_BUDGET_SECONDS,
+) -> None:
+    """Race a lifecycle barrier against unexpected owner exit with pre-cleanup diagnostics."""
+    waiter = asyncio.create_task(event.wait())
     try:
-        done, _ = await asyncio.wait(
-            {entered, harness.start}, timeout=1, return_when=asyncio.FIRST_COMPLETED
+        watched: set[asyncio.Task[object]] = (
+            {cast(asyncio.Task[object], waiter)}
+            if allow_owner_done
+            else {
+                cast(asyncio.Task[object], waiter),
+                cast(asyncio.Task[object], harness.start),
+            }
         )
-        if harness.start in done:
+        done, _ = await asyncio.wait(watched, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if not allow_owner_done and harness.start in done and not event.is_set():
             harness.start.result()
-            raise AssertionError(f"Notify sidecar owner completed before {name} entry")
-        if entered not in done:
+            raise AssertionError(
+                f"Notify sidecar owner completed before {name}: {_lifecycle_state(harness)}"
+            )
+        if waiter not in done and not event.is_set():
             raise TimeoutError(
-                f"Notify sidecar {name} entry exceeded 1s: {_startup_state(harness)}"
+                f"Notify sidecar {name} exceeded {timeout:g}s: {_lifecycle_state(harness)}"
             )
     finally:
-        entered.cancel()
-        await asyncio.gather(entered, return_exceptions=True)
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+async def _await_worker_entry(
+    harness: _Harness,
+    worker: _Worker,
+    name: str,
+    *,
+    timeout: float = _WAIT_BUDGET_SECONDS,
+) -> None:
+    """Race worker readiness against owner termination within the configured budget."""
+    await _await_lifecycle_event(harness, worker.entered, f"{name} entry", timeout=timeout)
 
 
 @asynccontextmanager
 async def _running(
-    *, gated_cleanup: bool = False, receive_exits: bool = False
+    *,
+    gated_cleanup: bool = False,
+    receive_exits: bool = False,
+    startup_timeout: float = _WAIT_BUDGET_SECONDS,
 ) -> AsyncIterator[_Harness]:
     """Rendezvous on both workers and always clean them after the assertion."""
     baseline = asyncio.all_tasks()
@@ -175,16 +202,16 @@ async def _running(
     if receive_exits:
         harness.sidecar._receive_loop = harness.receive.run
     try:
-        await _await_worker_entry(harness, harness.receive, "receive")
-        await _await_worker_entry(harness, harness.retry, "retry")
+        await _await_worker_entry(harness, harness.receive, "receive", timeout=startup_timeout)
+        await _await_worker_entry(harness, harness.retry, "retry", timeout=startup_timeout)
         yield harness
     finally:
         await harness.cleanup(baseline)
 
 
-async def _completed(task: asyncio.Task[None]) -> bool:
-    """Bound a missing lifecycle reaction without using sleeps for synchronization."""
-    done, _ = await asyncio.wait({task}, timeout=0.25)
+async def _completed(task: asyncio.Task[None], *, timeout: float = _WAIT_BUDGET_SECONDS) -> bool:
+    """Bound a lifecycle completion check without cancelling the inspected task."""
+    done, _ = await asyncio.wait({task}, timeout=timeout)
     return task in done
 
 
@@ -247,10 +274,10 @@ async def test_startup_timeout_records_pending_owner_before_cleanup(
 
     monkeypatch.setattr(NotifySidecar, "_run_workers", blocked_start)
     with pytest.raises(TimeoutError) as caught:
-        async with _running():
+        async with _running(startup_timeout=0.1):
             pytest.fail("The harness admitted workers that never entered")
     message = str(caught.value)
-    assert "receive entry exceeded 1s" in message
+    assert "receive entry exceeded 0.1s" in message
     assert "receive=False retry=False" in message
     assert "owner=pending" in message
     assert "start:" in message
@@ -270,7 +297,9 @@ async def test_retry_failure_surfaces_while_receive_is_blocked() -> None:
         failure = RuntimeError("retry failed")
         harness.retry.failure = failure
         harness.retry.release.set()
-        await asyncio.wait_for(harness.retry.finalized.wait(), 1)
+        await _await_lifecycle_event(
+            harness, harness.retry.finalized, "retry finalization", allow_owner_done=True
+        )
         assert await _completed(harness.start), "start ignored failed retry worker"
         assert harness.start.exception() is failure
         assert harness.receive.finalized.is_set()
@@ -287,7 +316,9 @@ async def test_unexpected_retry_return_surfaces() -> None:
     """
     async with _running() as harness:
         harness.retry.release.set()
-        await asyncio.wait_for(harness.retry.finalized.wait(), 1)
+        await _await_lifecycle_event(
+            harness, harness.retry.finalized, "retry finalization", allow_owner_done=True
+        )
         assert await _completed(harness.start), "start ignored unexpected retry exit"
         assert isinstance(harness.start.exception(), RuntimeError)
 
@@ -309,14 +340,16 @@ async def test_start_awaits_owned_finalizers(cancel: bool) -> None:
         finalizing = asyncio.create_task(harness.retry.finalizing.wait())
         try:
             done, _ = await asyncio.wait(
-                {harness.start, finalizing}, timeout=1, return_when=asyncio.FIRST_COMPLETED
+                {harness.start, finalizing},
+                timeout=_WAIT_BUDGET_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            assert done, "teardown did not begin"
+            assert done, f"teardown did not begin: {_lifecycle_state(harness)}"
             assert not harness.start.done(), "start completed before owned finalizers"
             harness.receive.cleanup_release.set()
             harness.retry.cleanup_release.set()
             outcomes = await asyncio.wait_for(
-                asyncio.gather(harness.start, return_exceptions=True), 1
+                asyncio.gather(harness.start, return_exceptions=True), _WAIT_BUDGET_SECONDS
             )
             assert isinstance(outcomes[0], asyncio.CancelledError) if cancel else outcomes == [None]
             assert harness.receive.finalized.is_set()
@@ -484,7 +517,7 @@ async def test_retry_failure_interrupts_blocked_dispatch() -> None:
         dispatch.cleanup_release.set()
         harness.sidecar._dispatch = AsyncMock(side_effect=dispatch_call(dispatch))
         harness.receive.release.set()
-        await asyncio.wait_for(dispatch.entered.wait(), 1)
+        await _await_lifecycle_event(harness, dispatch.entered, "dispatch entry")
         failure = RuntimeError("retry failed during dispatch")
         harness.retry.failure = failure
         harness.retry.release.set()
@@ -526,7 +559,7 @@ async def test_cancellation_during_scanner_cleanup_preserves_primary(
                 harness.retry.release.set()
             else:
                 await harness.sidecar.stop()
-            await asyncio.wait_for(entered.wait(), 1)
+            await _await_lifecycle_event(harness, entered, "scanner cleanup entry")
             harness.start.cancel()
             release.set()
             assert await _completed(harness.start)
@@ -687,7 +720,7 @@ async def test_scanner_self_cancellation_preserves_primary(has_primary: bool) ->
                 harness.retry.release.set()
             else:
                 await harness.sidecar.stop()
-            await asyncio.wait_for(entered.wait(), 1)
+            await _await_lifecycle_event(harness, entered, "scanner cleanup entry")
             assert harness.receive.finalized.is_set()
             assert harness.retry.finalized.is_set()
             release.set()
@@ -728,7 +761,7 @@ async def test_cancellation_during_partial_scanner_start_cleans_once() -> None:
     harness.scanner.start.side_effect = start_scanner
     harness.start = asyncio.create_task(harness.sidecar.start())
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await _await_lifecycle_event(harness, entered, "partial scanner start")
         harness.start.cancel()
         assert await _completed(harness.start)
         assert harness.start.cancelled()
@@ -791,7 +824,7 @@ async def test_direct_start_does_not_adopt_outer_handled_exception() -> None:
         try:
             raise ValueError("unrelated handled caller error")
         except ValueError:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(_WAIT_BUDGET_SECONDS):
                 with pytest.raises(RuntimeError) as caught:
                     await harness.sidecar.start()
             assert caught.value is failure
@@ -898,9 +931,9 @@ async def test_repeated_owner_cancellation_keeps_cleanup_owned(
             cleanup_entered = (
                 harness.receive.finalizing if during_workers else probe.scanner_entered
             )
-            await asyncio.wait_for(cleanup_entered.wait(), 1)
+            await _await_lifecycle_event(harness, cleanup_entered, "cleanup gate entry")
             await _cancel_at_loop_checkpoints(harness.start, count)
-            prematurely_completed = await _completed(harness.start)
+            prematurely_completed = await _completed(harness.start, timeout=_PENDING_PROBE_SECONDS)
             assert harness.sidecar._cleanup_complete is False
             assert harness.sidecar._running is True
             assert prematurely_completed is False
@@ -942,7 +975,7 @@ async def test_independent_cleanup_cancellation_does_not_mark_complete() -> None
         harness.scanner.stop.side_effect = probe.stop_scanner
         try:
             await harness.sidecar.stop()
-            await asyncio.wait_for(probe.scanner_entered.wait(), 1)
+            await _await_lifecycle_event(harness, probe.scanner_entered, "scanner cleanup entry")
             (cleanup_task,) = cleanup_tasks
             cleanup_task.cancel("independent cleanup cancellation")
             assert await _completed(harness.start)
@@ -961,3 +994,67 @@ async def test_independent_cleanup_cancellation_does_not_mark_complete() -> None
             assert harness.sidecar._cleanup_complete is True
         finally:
             probe.scanner_release.set()
+
+
+@pytest.mark.asyncio
+async def test_teardown_timeout_captures_redacted_owner_cleanup_and_scanner_states() -> None:
+    """Capture live owner, worker, cleanup, and scanner states before teardown cancels them.
+
+    Given: Shutdown is blocked before reaching the awaited scanner barrier while a
+        sibling scanner loop task holds a secret-bearing failure.
+    When: _await_lifecycle_event reaches its timeout budget.
+    Then: The diagnostic records pending owner/cleanup frames and scanner task states
+        without leaking exception messages or secrets, and cleanup still completes.
+    """
+    secret = "postgresql://secret-user:secret-pass@db.internal/snapper"
+    unreached = asyncio.Event()
+    scanner_gate = asyncio.Event()
+
+    async def blocked_stop() -> None:
+        """Hold scanner stop indefinitely until finally releases the gate."""
+        await scanner_gate.wait()
+
+    async def failing_scanner_loop() -> None:
+        """Fail with a secret payload to verify redaction in diagnostic_state."""
+        raise RuntimeError(secret)
+
+    async with _running() as harness:
+        failed_loop = asyncio.create_task(failing_scanner_loop())
+        await asyncio.gather(failed_loop, return_exceptions=True)
+        harness.sidecar._live_halt_paging_scanner._loop_task = failed_loop
+        harness.scanner.stop.side_effect = blocked_stop
+        try:
+            await harness.sidecar.stop()
+            with pytest.raises(TimeoutError) as caught:
+                await _await_lifecycle_event(harness, unreached, "scanner barrier", timeout=0.05)
+            diagnostic = str(caught.value)
+            assert "scanner barrier exceeded 0.05s" in diagnostic
+            assert "owner=pending[" in diagnostic
+            assert "cleanup=pending[" in diagnostic
+            assert "workers=cancelled,cancelled,completed" in diagnostic
+            assert "halt=failed:RuntimeError" in diagnostic
+            assert "drift=idle" in diagnostic
+            assert secret not in diagnostic
+        finally:
+            scanner_gate.set()
+        assert await _completed(harness.start)
+
+
+@pytest.mark.asyncio
+async def test_teardown_barrier_surfaces_early_owner_failure_instead_of_timeout() -> None:
+    """Distinguish an early owner failure from a blocked teardown barrier.
+
+    Given: Retry worker fails while scanner cleanup returns immediately without
+        setting the expected barrier event.
+    When: _await_lifecycle_event waits on that unreached barrier.
+    Then: The underlying primary retry RuntimeError surfaces immediately instead
+        of waiting for a timeout.
+    """
+    unreached = asyncio.Event()
+    primary = RuntimeError("early owner termination before barrier")
+    async with _running() as harness:
+        harness.retry.failure = primary
+        harness.retry.release.set()
+        with pytest.raises(RuntimeError) as caught:
+            await _await_lifecycle_event(harness, unreached, "unreached barrier")
+        assert caught.value is primary

@@ -1,18 +1,24 @@
 """Real SQLite atomicity and race witnesses for dormant P&L correction control."""
 
+import os
 from collections.abc import AsyncIterator
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import Connection
 from sqlalchemy import create_engine
 from sqlalchemy import delete
+from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy import text
+from sqlalchemy.schema import CreateSchema
+from sqlalchemy.schema import DropSchema
 
 from snapper.application.portfolio.pnl_correction_planner import PnlCorrectionPlanInputs
 from snapper.application.portfolio.pnl_correction_planner import plan_correction_chunk
@@ -1359,3 +1365,226 @@ async def test_r1_retained_sum_unrepresentable_keeps_repair_from_and_gates_recon
     _assert_settled_rows_match_plan(
         settled_rows, initial_rows, (planned_g2.chunk, planned_g3.chunk, planned_g4.chunk)
     )
+
+
+async def _insert_off_grid_sample(
+    repository: SQLAlchemyRepository,
+    *,
+    point_time: datetime,
+    epoch: str = samples._EPOCH,
+    timestamp: datetime | None = None,
+) -> None:
+    """Insert a raw active sample row bypassing writer alignment checks."""
+    async with repository.session() as session:
+        point = samples._anchor_orm(epoch=epoch, point_time=point_time)
+        point.public_id = str(uuid7())
+        point.point_kind = "sample"
+        point.timestamp = timestamp if timestamp is not None else samples._M3
+        session.add(point)
+        await session.commit()
+
+
+async def test_off_grid_sample_inside_final_minute_is_rejected_and_preserves_state(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Reject a subminute sample inside the last admitted minute of a chunk.
+
+    Given: An active sample at M1, a correction frontier started across M1..M3,
+        a planned replacement/insert chunk through M3, and a malformed active
+        sample inserted at M3 + 30.000001 seconds.
+    When: Evidence is read or the pre-planned chunk attempts to commit.
+    Then: Both raise ValueError on the non-minute timestamp and preserve the
+        original rows and frontier unchanged.
+    """
+    initial = samples._complete_sample(samples._M1)
+    await repository.record_portfolio_pnl_samples([initial], samples._scope())
+    frontier = await _start(repository)
+    replacement = samples._mutate(initial, realized_pnl=44.0)
+    plan = await _plan(
+        repository,
+        frontier,
+        samples._M3,
+        (replacement, samples._complete_sample(samples._M3)),
+    )
+    off_grid = samples._M3 + timedelta(seconds=30, microseconds=1)
+    await _insert_off_grid_sample(repository, point_time=off_grid)
+
+    with pytest.raises(ValueError, match="aware exact minutes"):
+        await repository.get_portfolio_pnl_correction_evidence(
+            samples._scope(), samples._M1, samples._M3
+        )
+    with pytest.raises(ValueError, match="aware exact minutes"):
+        await repository.commit_portfolio_pnl_correction_chunk(samples._scope(), frontier, plan)
+
+    assert await repository.get_portfolio_pnl_samples(
+        samples._query(), samples._M1, samples._M3
+    ) == [initial]
+    assert await repository.get_portfolio_pnl_correction_frontier(samples._scope()) == frontier
+
+
+async def test_next_exact_minute_sample_is_excluded_from_preceding_chunk(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Exclude the next exact minute boundary from the half-open chunk read.
+
+    Given: A frontier spanning M1..M5 and an active sample already stored at M4.
+    When: Evidence is planned and committed for M1..M3.
+    Then: M4 is excluded from the M1..M3 evidence set, M1..M3 commits cleanly,
+        the frontier advances to M4, and the M4 sample remains intact.
+    """
+    m4 = samples._M3 + timedelta(minutes=1)
+    m4_row = samples._complete_sample(m4)
+    await repository.record_portfolio_pnl_samples([m4_row], samples._scope())
+    request = PnlCorrectionRequest(
+        samples._M1, samples._M5, samples._M5, {"kraken": 1}, {"kraken": 5}, None
+    )
+    frontier = await repository.invalidate_portfolio_pnl_correction(samples._scope(), request, None)
+    m1_row = samples._complete_sample(samples._M1)
+    plan = await _plan(repository, frontier, samples._M3, (m1_row,))
+    assert [v.row["point_time"] for v in plan.evidence.versions] == []
+
+    advanced = await repository.commit_portfolio_pnl_correction_chunk(
+        samples._scope(), frontier, plan
+    )
+    assert advanced.next_minute == m4
+    assert await repository.get_portfolio_pnl_samples(samples._query(), samples._M1, m4) == [
+        m1_row,
+        m4_row,
+    ]
+
+
+async def test_maximum_supported_minute_commits_and_rejects_subminute_tail(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Support the maximum exact UTC minute without overflowing datetime.max.
+
+    Given: A scope anchored at 9999-12-31T23:57:00Z with tip 9999-12-31T23:59:00Z.
+    When: A chunk ending at 9999-12-31T23:59:00Z commits a valid sample, and a
+        subsequent off-grid sample is inserted at 9999-12-31T23:59:30.000001Z.
+    Then: The exact maximum minute commits without OverflowError, and a later
+        evidence read rejects the subminute tail row inside 23:59.
+    """
+    max_minute = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+    start_minute = max_minute - timedelta(minutes=1)
+    anchor_minute = max_minute - timedelta(minutes=2)
+    max_wallet = "00000000-0000-7000-8000-000000009998"
+    max_epoch = "00000000-0000-7000-8000-000000009999"
+    max_scope = samples._scope(
+        epoch=max_epoch,
+        anchor_point_time=anchor_minute,
+        wallet=max_wallet,
+    )
+    async with repository.session() as session:
+        anchor = samples._anchor_orm(epoch=max_epoch, point_time=anchor_minute)
+        anchor.public_id = str(uuid7())
+        anchor.wallet_public_id = max_wallet
+        session.add(anchor)
+        await session.commit()
+
+    request = PnlCorrectionRequest(
+        start_minute,
+        max_minute,
+        KNOWN_TO_MAX,
+        {"kraken": 1},
+        {"kraken": 2},
+        None,
+    )
+    frontier = await repository.invalidate_portfolio_pnl_correction(max_scope, request, None)
+    evidence = await repository.get_portfolio_pnl_correction_evidence(
+        max_scope, start_minute, max_minute
+    )
+    max_sample = samples._mutate(
+        samples._complete_sample(max_minute, timestamp=max_minute),
+        wallet_public_id=max_wallet,
+        epoch_public_id=max_epoch,
+    )
+    chunk = PnlCorrectionChunk(
+        max_minute,
+        (PnlCorrectionEdit(max_minute, None, max_sample),),
+        1250.0,
+        evidence,
+    )
+    completed = await repository.commit_portfolio_pnl_correction_chunk(max_scope, frontier, chunk)
+    assert completed.next_minute is None
+    assert completed.prior_peak == 1250.0
+
+    async with repository.session() as session:
+        off_grid_point = samples._anchor_orm(
+            epoch=max_epoch,
+            point_time=max_minute + timedelta(seconds=30, microseconds=1),
+        )
+        off_grid_point.public_id = str(uuid7())
+        off_grid_point.wallet_public_id = max_wallet
+        off_grid_point.point_kind = "sample"
+        off_grid_point.timestamp = max_minute
+        session.add(off_grid_point)
+        await session.commit()
+    with pytest.raises(ValueError, match="aware exact minutes"):
+        await repository.get_portfolio_pnl_correction_evidence(max_scope, start_minute, max_minute)
+
+
+def _bind_pg_schema(repository: SQLAlchemyRepository, schema: str) -> None:
+    """Route every connection of a PostgreSQL witness repository to ``schema``."""
+
+    def configure(dbapi_connection: object, _record: object) -> None:
+        cursor = getattr(dbapi_connection, "cursor")()
+        try:
+            cursor.execute(f'SET search_path TO "{schema}"')
+        finally:
+            cursor.close()
+
+    event.listen(repository.engine.sync_engine, "connect", configure)
+
+
+def _create_correction_tables(connection: Connection) -> None:
+    """Create the three P&L correction tables in the active witness schema."""
+    PortfolioPnlPoint.__table__.create(connection)
+    PortfolioPnlCorrectionFrontier.__table__.create(connection)
+    PortfolioPnlOpeningCheckpoint.__table__.create(connection)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("PNL_TEST_POSTGRES_URL", "").strip(),
+    reason="opt in with PNL_TEST_POSTGRES_URL pointing to a scratch PostgreSQL database",
+)
+async def test_postgresql_correction_evidence_enforces_final_minute_and_max_timestamp_bounds() -> (
+    None
+):
+    """Verify off-grid rejection, next-minute exclusion, and max minute on PostgreSQL.
+
+    Given: An isolated private schema on a live PostgreSQL instance.
+    When: Off-grid final-minute samples, exact next-minute samples, and the
+        maximum supported minute 9999-12-31T23:59:00Z are exercised.
+    Then: PostgreSQL enforces the exact same half-open bounds and preservation
+        guarantees as SQLite.
+    """
+    pg_url = os.environ["PNL_TEST_POSTGRES_URL"].strip()
+    control = SQLAlchemyRepository(pg_url)
+    pg_repo = SQLAlchemyRepository(pg_url)
+    schema = f"pnl_corr_847_{uuid7().hex}"
+    try:
+        async with control.engine.begin() as connection:
+            await connection.execute(CreateSchema(schema))
+        _bind_pg_schema(pg_repo, schema)
+        async with pg_repo.engine.begin() as connection:
+            await connection.run_sync(_create_correction_tables)
+        async with pg_repo.session() as session:
+            session.add(samples._anchor_orm())
+            await session.commit()
+
+        await test_next_exact_minute_sample_is_excluded_from_preceding_chunk(pg_repo)
+        async with pg_repo.session() as session:
+            await session.execute(
+                delete(PortfolioPnlPoint).where(PortfolioPnlPoint.point_kind == "sample")
+            )
+            await session.execute(delete(PortfolioPnlCorrectionFrontier))
+            await session.commit()
+        await test_off_grid_sample_inside_final_minute_is_rejected_and_preserves_state(pg_repo)
+        await test_maximum_supported_minute_commits_and_rejects_subminute_tail(pg_repo)
+    finally:
+        await pg_repo.engine.dispose()
+        try:
+            async with control.engine.begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
+        finally:
+            await control.engine.dispose()
