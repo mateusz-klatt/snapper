@@ -37,6 +37,7 @@ TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "get_ai_review_aftermath": frozenset({SNAPPER_READ}),
     "get_ohlcv": frozenset({SNAPPER_READ}),
     "list_recent_signals": frozenset({SNAPPER_READ}),
+    "market_data_health": frozenset({SNAPPER_READ}),
     "submit_manual_order": frozenset({SNAPPER_READ, SNAPPER_TRADE}),
     "cancel_order": frozenset({SNAPPER_READ, SNAPPER_TRADE}),
     "submit_ai_review_decision": frozenset({SNAPPER_READ, SNAPPER_REVIEW_WRITE}),
@@ -53,6 +54,7 @@ _SCOPE_PERMISSIONS: dict[str, frozenset[Permission]] = {
             Permission.READ_ORDERS,
             Permission.READ_POSITIONS,
             Permission.READ_SIGNALS,
+            Permission.READ_SYSTEM_STATUS,
         }
     ),
     SNAPPER_ACCOUNT_READ: frozenset({Permission.READ_ACCOUNT_STATE}),

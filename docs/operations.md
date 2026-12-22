@@ -479,6 +479,10 @@ Use these REST endpoints during feed rollout and incident response:
 - `GET /api/market/feed-health` — current per-symbol publisher health.
   Filter with `exchange=kraken_equities` and optionally
   `fresh_within_seconds=<n>` to hide stale rows from stopped publishers.
+  MCP clients with `read:system_status` can inspect the same projection
+  via the bounded read-only `market_data_health` tool (which retains
+  stale rows and returns explicit `healthy`/`stale`/`unknown` verdicts;
+  see [ai-integration.md](ai-integration.md)).
 - `GET /api/market/coverage` — per-exchange counts for active
   instruments, fresh ticks, fresh candles, gated-off instruments, and
   dark instruments. Tune `tick_window_seconds` and

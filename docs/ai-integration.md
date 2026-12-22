@@ -503,6 +503,35 @@ to `caps_enforcer_getter` at registration.
     `READ_MARKET_DATA`; market data is public so no wallet scope
     applies.
 
+- **`market_data_health(exchange?, channel?, symbol?, limit=50)`** —
+    read-only per-feed health snapshot backed by the persisted
+    `instrument_feed_health` projection (same source as
+    `GET /api/market/feed-health`, with no external HTTP calls, no
+    trading actions, and no inferred prices or rates). Requires
+    `READ_SYSTEM_STATUS` (present in `ai_delegate`, `ai_reviewer`,
+    `viewer`, `auditor`, `operator`, and `admin`; absent from
+    `ai_researcher`). Optional filters accept Snapper's lowercase
+    venue `exchange` (normalized to lowercase), feed `channel` (for
+    example `ticker`, `trade`, `ohlc:1m`), and wire-format `symbol`
+    (for example `BTC/USD`, `PI_XBTUSD`). Output is deterministically
+    ordered by `(exchange, channel, symbol, coordinator)`, bounded by
+    `limit` (default `50`, clamped to `200`) with `truncated`,
+    `total_count`, `returned_count`, and full-match `counts`. Stale
+    rows are retained. Each feed reports the publisher snapshot time
+    (`snapshot_at`), latest receipt at Snapper (`last_seen_data_at`),
+    evaluation time (`checked_at`), and explicit `status`
+    (`healthy`, `stale`, or `unknown`), and a closed-vocabulary
+    `reason` against explicit thresholds (`snapshot_stale_after_seconds`
+    = `90`, `data_stale_after_seconds` = `300`). Missing or unmatched
+    queries remain visible as a single `observed: false` `unknown`
+    entry (`reason="no_matching_feed"`). Pending, failed, naive,
+    future, or contradictory rows never classify as `healthy`, and
+    raw `last_error` text, logs, and secrets are never relayed.
+    A receipt before the latest confirmation cannot prove liveness after
+    a reconnect (`awaiting_current_data`). The publisher does not record
+    venue event times here. A healthy subscription alone cannot establish
+    quote freshness or measure exchange delay.
+
 - **`list_recent_signals(since, instrument?, strategy?, exchange?,
     wallet_public_id?, limit=50)`** — strategy signals fired after
     a watermark, ordered by `fired_at` DESC. `since` is REQUIRED ISO
@@ -1146,6 +1175,7 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 | `list_recent_signals` | `read:signals` | Strategy signals fired after a UTC `since` timestamp |
 | `get_ai_review_aftermath` | `read:signals` | Terminal CONSULT review aftermath (requires an active scope grant for that wallet and instrument) |
 | `get_latest_research` | `read:market_views` | Latest eligible market-view artifact and citations |
+| `market_data_health` | `read:system_status` | Persisted per-feed health (`healthy`, `stale`, `unknown`) with explicit observation and data timestamps |
 
 Write and decision tools (`submit_manual_order`, `cancel_order`,
 `submit_ai_review_decision`, `submit_market_view`) are not exposed to

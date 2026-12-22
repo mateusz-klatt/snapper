@@ -53,7 +53,11 @@ log line, each publisher periodically flushes the tracker's current
 state into the `instrument_feed_health` table. A token retaining
 `read:system_status` can query it through `GET /api/market/feed-health`
 (optional `exchange` and `fresh_within_seconds` filters; same
-`Permission.READ_SYSTEM_STATUS` gate as the metrics routes). Three failed
+`Permission.READ_SYSTEM_STATUS` gate as the metrics routes) or through
+the read-only MCP tool `market_data_health` (which keeps stale rows
+visible and classifies each feed as `healthy`, `stale`, or `unknown`
+against the 90 s snapshot and 300 s data thresholds; see
+[ai-integration.md](ai-integration.md)). Three failed
 flushes in a row turn the publisher's heartbeat `WARNING` until one succeeds,
 because the table would otherwise stay frozen without any alert.
 

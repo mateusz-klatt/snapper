@@ -40,6 +40,7 @@ MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "cancel_order": Permission.CANCEL_ORDERS,
     "get_ohlcv": Permission.READ_MARKET_DATA,
     "list_recent_signals": Permission.READ_SIGNALS,
+    "market_data_health": Permission.READ_SYSTEM_STATUS,
 }
 """Authoritative visibility rule for every registered MCP tool."""
 
