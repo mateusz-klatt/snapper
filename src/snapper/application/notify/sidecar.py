@@ -258,6 +258,36 @@ def _backoff_seconds(attempt_number: int, *, cap_s: float = _BACKOFF_CAP_S) -> f
     return min(scaled, cap_s)
 
 
+def describe_sidecar_task[T](task: asyncio.Task[T] | None) -> str:
+    """Summarize one asyncio task state and frame locations without exception payloads.
+
+    Args:
+        task: Owned worker, cleanup, or scanner task, or ``None`` when absent.
+
+    Returns:
+        Redacted lifecycle summary naming status, exception class, or top frames.
+    """
+    if task is None:
+        return "none"
+    if task.cancelled():
+        return "cancelled"
+    if task.done():
+        failure = task.exception()
+        return "completed" if failure is None else f"failed:{type(failure).__name__}"
+    stack = ">".join(
+        f"{frame.f_code.co_name}:{frame.f_lineno}" for frame in task.get_stack(limit=3)
+    )
+    return f"pending[{stack}]"
+
+
+def _describe_scanner_state(scanner: object) -> str:
+    """Summarize a scanner's owned loop task without exposing internal payloads."""
+    loop_task = getattr(scanner, "_loop_task", None)
+    if isinstance(loop_task, asyncio.Task):
+        return describe_sidecar_task(loop_task)
+    return "idle"
+
+
 class NotifySidecar(RegisterableProcess):
     """ZMQ ``alerts.`` consumer + APNs fanout + outbox retry loop.
 
@@ -343,6 +373,7 @@ class NotifySidecar(RegisterableProcess):
         self._publisher = publisher
         self._stop_event = asyncio.Event()
         self._retry_task: asyncio.Task[None] | None = None
+        self._cleanup_task: asyncio.Task[BaseException | None] | None = None
         self._workers: list[asyncio.Task[None] | asyncio.Task[bool]] = []
         self._running = False
         self._cleanup_complete = False
@@ -458,6 +489,7 @@ class NotifySidecar(RegisterableProcess):
     async def _finish_run(self, primary: BaseException | None) -> BaseException | None:
         """Finish cleanup even when the owner is cancelled while awaiting it."""
         cleanup_task = asyncio.create_task(self._cleanup_workers(primary))
+        self._cleanup_task = cleanup_task
         try:
             return await self._join_cleanup(cleanup_task)
         except asyncio.CancelledError as exc:
@@ -472,6 +504,25 @@ class NotifySidecar(RegisterableProcess):
                 and not cleanup_task.cancelled()
                 and cleanup_task.exception() is None
             )
+
+    def diagnostic_state(self) -> str:
+        """Capture worker, cleanup, and scanner states without sensitive payloads.
+
+        Returns:
+            Redacted snapshot suitable for startup or teardown timeout diagnostics.
+        """
+        workers = ",".join(describe_sidecar_task(task) for task in self._workers)
+        scanners = (
+            f"drift={_describe_scanner_state(self._portfolio_drift_recovery_scanner)},"
+            f"halt={_describe_scanner_state(self._live_halt_paging_scanner)},"
+            f"loss={_describe_scanner_state(self._live_loss_paging_scanner)}"
+        )
+        return (
+            f"running={self._running} stop={self._stop_event.is_set()} "
+            f"cleanup_complete={self._cleanup_complete} "
+            f"cleanup={describe_sidecar_task(self._cleanup_task)} "
+            f"workers={workers or 'none'} scanners={scanners}"
+        )
 
     async def _cleanup_workers(self, primary: BaseException | None) -> BaseException | None:
         """Cancel and retrieve all workers, then always attempt scanner cleanup."""
