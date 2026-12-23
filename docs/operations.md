@@ -319,6 +319,13 @@ at-most-once ZMQ bus:
   in general, so an event that never reached rule evaluation can be missed.
   Portfolio-drift pages additionally have a durable database recovery scan.
 
+A normal restart records the end of every run in `process_runs` as `cancelled`.
+After a kill, the next start of a process manager sets the open runs of the dead
+one to `failed`. It recognizes a dead manager by its lock file in
+`data/process-managers/`, so all containers need the same `./data` directory.
+Don't delete files there while containers run. Otherwise their runs stay
+`running` after a kill.
+
 Android delivery is disabled by default. For a configured backend, inspect
 `snapper android-push-state` before changing the runtime JSON. Activation or global
 disable requires the current `expected_configuration_revision`; removing the file
