@@ -1443,7 +1443,8 @@ class BaseStrategy(ABC):
         resolves (PAPER legs use their ``source_exchange``), so the warmed bars
         match the live synthesized plane. ``complete=True`` restricts the read
         to final bars, so the latest-``count`` contract stays exact even on
-        deployments persisting provisional intermediate rows.
+        deployments persisting provisional intermediate rows. The read names no
+        point in time, because PostgreSQL would then read every timeframe.
 
         Args:
             repo: Repository handle.
@@ -1465,7 +1466,7 @@ class BaseStrategy(ABC):
             start=None,
             end=None,
             exchange=exchange,
-            as_of=datetime.now(UTC),
+            as_of=None,
             limit=count,
             order="desc",
             complete=True,

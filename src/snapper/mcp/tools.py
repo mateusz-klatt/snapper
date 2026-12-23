@@ -2051,7 +2051,7 @@ async def _get_ohlcv_tool(
         start=parsed_since,
         end=parsed_until,
         exchange=cast(Any, exchange),
-        as_of=datetime.now(UTC),
+        as_of=None,
         limit=min(limit, _OHLCV_LIMIT_CAP),
         order="asc" if range_mode else "desc",
     )
