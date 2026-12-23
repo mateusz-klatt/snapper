@@ -2568,8 +2568,8 @@ snapper notify
 ```
 
 Run under systemd / K8s with `Restart=always` — the sidecar exits
-only on unhandled errors or SIGINT; the outbox drain on the next
-start recovers any queued deliveries left behind. Drift recovery is
+only on unhandled errors, SIGINT or SIGTERM (`docker stop`); the outbox
+drain on the next start recovers any queued deliveries left behind. Drift recovery is
 notify-only: it reads episode/ownership/dedup evidence and writes only the
 normal alert/delivery outbox rows; it never trades, rebases, or mutates
 portfolio truth.

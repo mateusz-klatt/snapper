@@ -635,6 +635,15 @@ def feed(
     asyncio.run(run_feed())
 
 
+def _shutdown_event() -> asyncio.Event:
+    """Return an event that SIGINT and SIGTERM set from now on."""
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+    return stop_event
+
+
 async def _await_shutdown_signal() -> None:
     """Block until SIGINT/SIGTERM, then return so callers can shut down.
 
@@ -643,11 +652,7 @@ async def _await_shutdown_signal() -> None:
     ``docker stop`` (SIGTERM) unwinds its ``finally`` block and tears
     down its child publisher subprocesses cleanly.
     """
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_event.set)
-    await stop_event.wait()
+    await _shutdown_event().wait()
 
 
 async def _await_feed_shutdown_or_failure(launcher: ProcessLauncherService) -> str | None:
@@ -3279,6 +3284,21 @@ def backtest_rerun(
     )
 
 
+_NOTIFY_LINGER_MS: Final[int] = 1000
+"""How long the end of the notifier waits for the bus to take its last messages.
+
+They only refresh open web pages, the alerts themselves are in the database. Without a
+limit a broker that doesn't answer could hold the process until it is killed.
+"""
+
+
+async def _stop_sidecar_after(stop_requested: asyncio.Event, sidecar: NotifySidecar) -> None:
+    """Let the sidecar end its own work once the process is asked to stop."""
+    await stop_requested.wait()
+    typer.echo("snapper-notify: stopping")
+    await sidecar.stop()
+
+
 @app.command()
 def notify() -> None:
     """Run the notification sidecar with APNs and explicitly configured FCM FID delivery.
@@ -3293,11 +3313,15 @@ def notify() -> None:
     var.
 
     Run under systemd / K8s with ``Restart=always`` — the sidecar
-    exits only on unhandled errors or SIGINT, and the outbox drain
-    on the next start recovers any queued deliveries left behind.
+    exits only on unhandled errors, SIGINT or SIGTERM, and the outbox drain
+    on the next start recovers any queued deliveries left behind. A signal
+    during the start counts too. As process 1 of a container the command
+    would ignore SIGTERM without a handler, and every stop would take until
+    the kill.
     """
 
     async def _run() -> None:
+        stop_requested = _shutdown_event()
         bootstrap = get_bootstrap_settings()
         repo = get_repository(bootstrap.db_url)
         settings_svc = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
@@ -3334,15 +3358,13 @@ def notify() -> None:
             if android_runtime.sender is not None:
                 sidecar.configure_android(android_runtime.sender)
             typer.echo(f"snapper-notify: connected to {broker_addr}; topic={apns_topic}")
+            stopper = asyncio.create_task(_stop_sidecar_after(stop_requested, sidecar))
             try:
                 await sidecar.start()
-            except KeyboardInterrupt:
-                typer.echo("snapper-notify: stopped by user")
             finally:
+                stopper.cancel()
                 await sidecar.stop()
-                sub_sock.close()
-                pub_sock.close()
-                zmq_ctx.term()
+                zmq_ctx.destroy(linger=_NOTIFY_LINGER_MS)
 
     asyncio.run(_run())
 
