@@ -11,8 +11,11 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
+from datetime import UTC
 from datetime import datetime
+from datetime import time
 from datetime import timedelta
+from datetime import timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid7
@@ -32,6 +35,7 @@ from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
+from snapper.data.futures_target_keeper_store import load_current_rounds
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import Instrument
@@ -236,6 +240,18 @@ async def _keep(desk: _Desk, scope: KeeperScope, *orders: Sequence[KeeperRecord]
         for record in order
     ]
     assert await store_records(desk.repository, records) == len(records)
+
+
+async def _break_size(desk: _Desk) -> None:
+    """Give the answers of this wallet's orders a size that is no number."""
+    async with desk.repository.session() as session:
+        await session.execute(
+            update(FuturesKeeperRecord)
+            .where(FuturesKeeperRecord.wallet_public_id == desk.scope.wallet_public_id)
+            .where(FuturesKeeperRecord.event == ACCEPTED)
+            .values(size="a lot")
+        )
+        await session.commit()
 
 
 async def _check(
@@ -460,18 +476,61 @@ async def test_unreadable_records_are_an_error(desk: _Desk) -> None:
     Then: The result is an error without any evidence.
     """
     await _keep(desk, desk.scope, _OPENED)
-    async with desk.repository.session() as session:
-        await session.execute(
-            update(FuturesKeeperRecord)
-            .where(FuturesKeeperRecord.wallet_public_id == desk.scope.wallet_public_id)
-            .where(FuturesKeeperRecord.event == ACCEPTED)
-            .values(size="a lot")
-        )
-        await session.commit()
+    await _break_size(desk)
     result = await _check(desk, {desk.scope.instrument: "0.015"})
     assert result["evaluation_status"] == "error"
     assert result["error"]
     assert result["expected_json"] is result["difference_json"] is None
+
+
+@pytest.mark.parametrize(
+    ("days", "status"), [(0, "error"), (2, "error"), (3, "matched"), (300, "matched")]
+)
+async def test_unreadable_record_of_the_past_stops_nothing(
+    desk: _Desk, days: int, status: str
+) -> None:
+    """Don't let one old record stop the check for good.
+
+    Given: A closed round of today or of an earlier day, with a stored size that is no number.
+    When: The check runs while Kraken shows no position.
+    Then: The result is an error as long as the round could still explain a position somewhere
+        in the world. An older one is not read any more.
+    """
+    day = _NOW.date() - timedelta(days=days)
+    round_of_day = [
+        [replace(record, order=replace(record.order, trading_day=day)) for record in order]
+        for order in (_OPENED, _CLOSED)
+    ]
+    await _keep(desk, desk.scope, *round_of_day)
+    await _break_size(desk)
+    assert (await _check(desk, {}))["evaluation_status"] == status
+
+
+@pytest.mark.parametrize(("zone", "clock"), [(-12, "23:59"), (14, "00:01")])
+async def test_round_of_any_time_zone_is_read_until_it_is_overdue(
+    desk: _Desk, zone: int, clock: str
+) -> None:
+    """Read the rounds of all calendars, although the check counts days in UTC.
+
+    Given: A position in the zone that is furthest behind or ahead of UTC, which has to be
+        closed at the end or the beginning of its day.
+    When: The rounds are read in the last moment before this one is overdue, and at that
+        moment.
+    Then: The first look finds it, the second one doesn't.
+    """
+    ends_at = datetime.combine(
+        _NOW.date(), time.fromisoformat(clock), timezone(timedelta(hours=zone))
+    )
+    opened = [
+        replace(record, happened_at=ends_at - _MINUTE, ends_at=record.ends_at and ends_at)
+        for record in _OPENED
+    ]
+    await _keep(desk, desk.scope, opened)
+    overdue = (ends_at + ALARM_AFTER).astimezone(UTC)
+    async with desk.repository.session() as session:
+        for now, count in ((overdue - timedelta(microseconds=1), 1), (overdue, 0)):
+            found = await load_current_rounds(session, desk.scope.wallet_public_id, now)
+            assert len(found) == count
 
 
 @pytest.mark.parametrize(("exchange", "rounds"), [("kraken_futures", 1), ("kraken", 0)])
