@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import UTC
+from datetime import date
 from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
@@ -14,6 +15,7 @@ from sqlalchemy import BigInteger
 from sqlalchemy import Boolean
 from sqlalchemy import CheckConstraint
 from sqlalchemy import ColumnElement
+from sqlalchemy import Date
 from sqlalchemy import DateTime
 from sqlalchemy import Float
 from sqlalchemy import ForeignKeyConstraint
@@ -35,6 +37,11 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_END
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_EVENT
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_MODE
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_PURPOSE
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_SIDE
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import CK_LIVE_HALT_ACTOR_KIND
@@ -4444,6 +4451,43 @@ class OrderBookedFill(Base):
     quantity: Mapped[float] = mapped_column(Float)
     shard_key: Mapped[str] = mapped_column(String(256))
     booked_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class FuturesKeeperRecord(Base):
+    """One thing that happened to one order of the futures target keeper.
+
+    Append-only. ``snapper.core.futures_target_keeper`` explains the events and derives
+    ``client_order_id`` from the other columns that name the order. So the primary key lets
+    only one process send an order. ``happened_at`` is the keeper's clock and ``recorded_at``
+    the time of storing, which is later when the database was away.
+    """
+
+    __tablename__ = "futures_keeper_records"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_records_mode"),
+        CheckConstraint(CK_FUTURES_KEEPER_PURPOSE, name="ck_futures_keeper_records_purpose"),
+        CheckConstraint(CK_FUTURES_KEEPER_SIDE, name="ck_futures_keeper_records_side"),
+        CheckConstraint(CK_FUTURES_KEEPER_EVENT, name="ck_futures_keeper_records_event"),
+        CheckConstraint(CK_FUTURES_KEEPER_END, name="ck_futures_keeper_records_end"),
+    )
+
+    client_order_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    event: Mapped[str] = mapped_column(String(80), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    mode: Mapped[str] = mapped_column(String(8))
+    instrument: Mapped[str] = mapped_column(String(64))
+    trading_day: Mapped[date] = mapped_column(Date)
+    round_number: Mapped[int] = mapped_column(Integer)
+    purpose: Mapped[str] = mapped_column(String(8))
+    attempt: Mapped[int] = mapped_column(Integer)
+    side: Mapped[str] = mapped_column(String(4))
+    size: Mapped[str] = mapped_column(String(80))
+    price: Mapped[str | None] = mapped_column(String(80))
+    fee: Mapped[str | None] = mapped_column(String(80))
+    reason: Mapped[str] = mapped_column(Text)
+    ends_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    happened_at: Mapped[datetime] = mapped_column(TZDateTime())
+    recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
 
 
 class WalletCredential(TemporalMixin, Base):
