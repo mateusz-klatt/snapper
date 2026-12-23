@@ -80,6 +80,8 @@ class KrakenWalletAdmission:
         default_factory=dict, kw_only=True, repr=False, compare=False
     )
     """Venue IDs awaiting a successful ledger write, shared across executor refreshes."""
+    dispatch_ttl_s: float = field(default=0.0, kw_only=True)
+    """Highest age of a signaled order at its send claim. Zero sets no limit."""
 
     @property
     def _wallet_id(self) -> str:
@@ -119,7 +121,7 @@ class KrakenWalletAdmission:
         except ValueError as exc:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
         send = WalletSendRequest(request.client_order_id, terms)
-        deadline = await self._claim(send, probe=probe)
+        deadline = await self._claim(send, request.signaled_at, probe=probe)
         try:
             placed = await self.client.create_order(
                 replace(request, amount=float(quantity), venue_deadline=deadline)
@@ -299,7 +301,9 @@ class KrakenWalletAdmission:
             except Exception:
                 logger.exception("Could not schedule live wallet safety alert")
 
-    async def _claim(self, send: WalletSendRequest, *, probe: bool) -> datetime:
+    async def _claim(
+        self, send: WalletSendRequest, signaled_at: datetime | None, *, probe: bool
+    ) -> datetime:
         """Commit a fresh snapshot and, when the order fits, its once-only send claim."""
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
@@ -309,6 +313,7 @@ class KrakenWalletAdmission:
                 await self._require_open_for_claim(store, send, probe=probe)
                 snapshot = await self._observe(store)
                 try:
+                    self._require_in_time(send.client_id, signaled_at)
                     async with session.begin_nested():
                         if probe:
                             await reserve_wallet_order(self.repository, store, send, snapshot)
@@ -328,6 +333,24 @@ class KrakenWalletAdmission:
             raise LiveSubmitRefusalError(str(exc)) from exc
         except Exception as exc:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
+
+    def _require_in_time(self, client_id: str, signaled_at: datetime | None) -> None:
+        """Refuse an order whose dispatch TTL ended while it waited for the account read.
+
+        The executor checks the age before it asks for the claim. The wait for
+        the wallet fence and the read itself can outlast what is left of it.
+        """
+        if self.dispatch_ttl_s <= 0 or signaled_at is None:
+            return
+        age_s = (datetime.now(UTC) - signaled_at).total_seconds()
+        if age_s > self.dispatch_ttl_s:
+            logger.warning(
+                "Order {} is not sent: {:.1f}s old after the account read, its limit is {:.1f}s",
+                client_id,
+                age_s,
+                self.dispatch_ttl_s,
+            )
+            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
 
     @staticmethod
     async def _require_open_for_claim(

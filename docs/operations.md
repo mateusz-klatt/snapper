@@ -2506,8 +2506,10 @@ follows when the TTL ends depends on the order:
 - Any other closing order fails.
 
 An exit whose account can't be read at the send claim
-(`live_wallet_exposure_unverifiable`) waits and ends the same way. An entry gets only
-one attempt, and the executor rejects it as never sent a few minutes later.
+(`live_wallet_exposure_unverifiable`) waits and ends the same way. An entry, or a cash
+sell of euros, gets only one attempt, and the executor rejects it as never sent a few
+minutes later. The send claim checks the dispatch TTL again once it has read the
+account, so an order that got too old meanwhile is refused with the same code.
 
 1. Check the order and remaining position at Kraken. A sibling can hold back
     a larger exit even after Kraken reports it terminal. A smaller exit can

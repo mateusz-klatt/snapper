@@ -90,6 +90,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
@@ -1236,6 +1237,48 @@ async def test_absence_counts_no_sooner_than_thirty_seconds_after_the_deadline(
     await wallet_case.set_value("live_wallet_settlement_delay_seconds", "29")
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
         await wallet_case.gate().submit(wallet_case.request(0.1), probe=True)
+
+
+@pytest.mark.parametrize(
+    ("ttl_s", "read_s", "sent"), [(30.0, 20, True), (30.0, 31, False), (0.0, 31, True)]
+)
+async def test_order_that_got_too_old_during_the_account_read_is_not_claimed(
+    wallet_case: WalletCase,
+    monkeypatch: pytest.MonkeyPatch,
+    ttl_s: float,
+    read_s: int,
+    sent: bool,
+) -> None:
+    """Check an order's age again once its account is read.
+
+    Given: An order that was signaled right now, and a dispatch TTL of 30 seconds or none.
+    When: The account read before its send ends 20 or 31 seconds later.
+    Then: The order is claimed and sent unless its TTL has ended. The read counts either way.
+    """
+    await wallet_case.observation("0")
+    request = replace(wallet_case.request(0.2), signaled_at=_Clock.now(UTC))
+    await wallet_case.command(request)
+    read = wallet_case.client.read_wallet_margin_sizes
+
+    async def slow_read() -> dict[str, WalletMarginSize]:
+        """Answer after the given time."""
+        _Clock.offset += timedelta(seconds=read_s)
+        return await read()
+
+    monkeypatch.setattr(wallet_case.client, "read_wallet_margin_sizes", slow_read)
+    gate = replace(wallet_case.gate(), dispatch_ttl_s=ttl_s)
+    if sent:
+        await gate.submit(request)
+    else:
+        with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+            await gate.submit(request)
+    assert wallet_case.venue.create_order.await_count == int(sent)
+    assert await wallet_case.facts(request.client_order_id) == ({"started"} if sent else set())
+    async with wallet_case.primary.session() as session:
+        newest = await session.scalar(
+            select(LiveWalletObservation).order_by(LiveWalletObservation.id.desc()).limit(1)
+        )
+    assert newest is not None and newest.account_id is not None
 
 
 @pytest.mark.parametrize("with_halt_and_exemption", [False, True])

@@ -1405,26 +1405,28 @@ async def test_undecided_exit_is_sent_again_without_a_halt(
 
 
 @pytest.mark.parametrize(
-    ("side", "leverage"),
-    [("buy", None), ("sell", 2)],
-    ids=["cash_buy", "leveraged_sell_without_reduce_only"],
+    "terms",
+    [("buy", None, HALT_MARKET), ("sell", 2, HALT_MARKET), ("sell", None, "EUR-USD")],
+    ids=["cash_buy", "leveraged_sell_without_reduce_only", "cash_sell_of_euros"],
 )
 async def test_entry_is_not_sent_again_when_the_wallet_is_unread(
     halt_repo: SQLAlchemyRepository,
     executor: _HaltExecutor,
     venue: MagicMock,
-    side: str,
-    leverage: int | None,
+    terms: tuple[str, int | None, str],
 ) -> None:
     """Hold an order that can add exposure after a single failed account read.
 
-    Given: A buy, or a leveraged sell without reduce-only, and an account that can't be read once.
+    Given: A buy, a leveraged sell without reduce-only or a sell of euros, and an account
+        that can't be read once.
     When: The executor processes the order.
     Then: It makes one attempt and plans no other. The command keeps its state without a refusal.
     """
+    side, leverage, instrument = terms
     command = halt_order(
         "order", side=side, status="dispatched", age=timedelta(0), leverage=leverage
     )
+    command.instrument = instrument
     order = await _queued(halt_repo, command)
     accepted = venue.create_order.return_value
     venue.create_order.side_effect = [

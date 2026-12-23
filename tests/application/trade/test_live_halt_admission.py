@@ -323,6 +323,19 @@ async def test_refused_sibling_without_venue_evidence_claims_nothing(
     assert await _refusal(halt_repo, _SELL) == LIVE_HALT_REDUCTION_UNPROVEN
 
 
+@pytest.mark.parametrize(
+    ("instrument", "reduces"), [("BTC-EUR", True), (None, True), ("EUR-USD", False)]
+)
+def test_cash_sell_of_euros_adds_exposure(instrument: str | None, reduces: bool) -> None:
+    """Treat a sell that pays with the settlement currency as an entry.
+
+    Given: A cash sell at Kraken without leverage.
+    When: Its pair names euros as the base, another base, or isn't known yet.
+    Then: Only the sell of euros can't be a reduction, because it buys the other currency.
+    """
+    assert may_only_reduce(replace(_SELL, native_instrument=instrument)) is reduces
+
+
 async def test_futures_reduction_needs_a_fenced_claim(halt_repo: SQLAlchemyRepository) -> None:
     """Refuse even a flagged reduction without a fenced claim.
 

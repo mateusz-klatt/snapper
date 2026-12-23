@@ -6519,6 +6519,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             credential,
             self._schedule_wallet_safety_page,
             pending_order_ids=self._pending_kraken_order_ids,
+            dispatch_ttl_s=self._resolve_dispatch_ttl(),
         )
 
     def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
