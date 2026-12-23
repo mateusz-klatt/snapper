@@ -3688,13 +3688,13 @@ class TestDeferredGapHoldsTerminal:
 
     @pytest.mark.asyncio
     async def test_priced_snapshot_still_gets_summary_fees(self) -> None:
-        """A usable snapshot price no longer skips the fee summary.
+        """A usable snapshot price no longer skips the fills summary.
 
-        Given: a priced snapshot without commission data and a
+        Given: a limit order's snapshot without commission data and a
             coverage-complete fills summary carrying fees,
         When: the fill-gap pass runs,
-        Then: the corrective keeps the snapshot price AND carries the
-            summary's cumulative fee.
+        Then: the corrective carries the price that was paid, not the limit,
+            AND the summary's cumulative fee.
         """
         ex = _make_sweep_executor()
         ex._process_execution = AsyncMock()
@@ -3707,6 +3707,88 @@ class TestDeferredGapHoldsTerminal:
         snapshot = _make_order_snapshot(filled=0.5, price=100.0)
         await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
         corrective = ex._process_execution.await_args.args[0]
-        assert corrective.last_price == 100.0
+        assert corrective.last_price == 99.0
         assert corrective.cum_fee == pytest.approx(0.6)
         assert corrective.cum_fee_currency == "USD"
+
+
+class TestCorrectivePrice:
+    """The reconciliation books a missing fill at the price that was paid (#985)."""
+
+    async def _corrective_price(
+        self,
+        filled: float,
+        booked: list[dict[str, float]] | Exception,
+        cum_qty: float = 0.0,
+        order_public_id: str | None = "ord-pub-1",
+    ) -> float:
+        """Book the missing part of an order with a limit of 100 and an average of 99."""
+        ex = _make_sweep_executor()
+        ex._process_execution = AsyncMock()
+        ex.repository.get_executions_for_order = AsyncMock(
+            side_effect=booked if isinstance(booked, Exception) else None,
+            return_value=booked,
+        )
+        pending = _make_pending(cum_qty=cum_qty)
+        pending.order_public_id = order_public_id
+        snapshot = replace(
+            _make_order_snapshot(filled=filled, price=100.0),
+            average_price=99.0,
+            fee=0.2,
+            fee_currency="EUR",
+        )
+        await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
+        corrective = ex._process_execution.await_args.args[0]
+        assert corrective.last_qty == pytest.approx(filled - cum_qty)
+        price = corrective.last_price
+        assert isinstance(price, float)
+        return price
+
+    async def test_limit_order_is_booked_at_the_price_that_was_paid(self) -> None:
+        """Book a fill at the venue's average, not at the limit.
+
+        Given: A purchase with a limit of 100 that the venue filled at 99, and no fill of
+            it is booked.
+        When: The reconciliation books it.
+        Then: It costs exactly 99 each.
+        """
+        assert await self._corrective_price(1.0, []) == 99.0
+
+    async def test_rest_of_a_partly_booked_order_gets_its_own_price(self) -> None:
+        """Take what is booked out of the average before pricing the rest.
+
+        Given: 0.4 of the order are booked at 97.5, and the venue filled 1.0 at 99 on average.
+        When: The reconciliation books the missing 0.6.
+        Then: They cost 100 each, so both parts together cost what the venue took.
+        """
+        price = await self._corrective_price(1.0, [{"size": 0.4, "price": 97.5}], cum_qty=0.4)
+        assert price == pytest.approx(100.0)
+        assert price * 0.6 + 97.5 * 0.4 == pytest.approx(99.0)
+
+    @pytest.mark.parametrize(
+        ("filled", "booked", "order_public_id"),
+        [
+            (1.0, RuntimeError("database away"), "ord-pub-1"),
+            (1.0, [{"size": 0.1, "price": 97.5}], "ord-pub-1"),
+            (1.0, [{"size": 0.4, "price": 97.5}], None),
+            (0.4001, [{"size": 0.4, "price": 98.95}], "ord-pub-1"),
+        ],
+        ids=["unreadable", "not-the-whole-quantity", "order-without-a-row", "rounding-noise"],
+    )
+    async def test_average_is_used_when_the_rest_has_no_provable_price(
+        self,
+        filled: float,
+        booked: list[dict[str, float]] | Exception,
+        order_public_id: str | None,
+    ) -> None:
+        """Fall back to the average of the whole order, never to its limit.
+
+        Given: 0.4 of the order are booked, but their amount is unreadable or incomplete,
+            or it leaves an impossible price for a tiny rest.
+        When: The reconciliation books the rest.
+        Then: It costs 99 each, the average of the order.
+        """
+        price = await self._corrective_price(
+            filled, booked, cum_qty=0.4, order_public_id=order_public_id
+        )
+        assert price == 99.0

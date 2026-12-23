@@ -774,6 +774,13 @@ correlated again. Repeated changes are not expected; after this many the
 frame is kept as an unresolved fill with a critical alert, never dropped.
 """
 
+_CORRECTIVE_PRICE_TOLERANCE = 0.1
+"""How far the price of a missing fill may be from the order's average, as a share of it.
+
+The venue rounds its average. That error grows when the missing part is tiny, so a
+price beyond this is noise and not a fill.
+"""
+
 _RECOVERY_PROOF_READ_TIMEOUT_S = 10.0
 """Bound on one read of both durable planes when a blocked recovery retries its proof.
 
@@ -10059,6 +10066,73 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             summary,
         )
 
+    async def _corrective_price(
+        self,
+        pending: PendingOrderState,
+        exchange_order: ExchangeOrderSnapshot,
+        gap: float,
+        resolution: _FillSummaryResolution,
+    ) -> float | None:
+        """Price exactly the part of an order that a corrective still has to book.
+
+        The venue's average over the whole order counts, not its limit, because a
+        limit order often fills at a better price. Fills that are booked already
+        take their own amount out of that average, so the rest gets what was paid
+        for it. If the booked amount can't be proven, or leaves a price far from
+        the average, the average itself is the closest honest price.
+
+        Args:
+            pending: Local state of the order.
+            exchange_order: The venue's snapshot of the order.
+            gap: Quantity that the venue filled and that isn't booked.
+            resolution: Price of the snapshot and the summary of its fills, if read.
+
+        Returns:
+            The price of the missing part. The snapshot's own price when the venue
+            reports no average, and None when it has none either.
+        """
+        average = exchange_order.average_price
+        if average is None and resolution.summary is not None:
+            average = resolution.summary.vwap
+        if average is None:
+            return resolution.fill_price
+        booked = await self._booked_amount(pending, exchange_order.filled - gap)
+        if booked is None:
+            return average
+        price = (average * exchange_order.filled - booked) / gap
+        if abs(price - average) <= average * _CORRECTIVE_PRICE_TOLERANCE:
+            return price
+        return average
+
+    async def _booked_amount(self, pending: PendingOrderState, quantity: float) -> float | None:
+        """Sum what the stored fills of an order cost, in its quote currency.
+
+        Args:
+            pending: Local state of the order.
+            quantity: Quantity that counts as booked.
+
+        Returns:
+            The amount, or None when nothing is booked, the read fails, or the
+            stored fills don't add up to ``quantity``.
+        """
+        if quantity <= 0 or pending.order_public_id is None:
+            return None
+        try:
+            async with asyncio.timeout(_RECOVERY_PROOF_READ_TIMEOUT_S):
+                fills = await self._require_repository().get_executions_for_order(
+                    pending.order_public_id, datetime.now(UTC), clock_free=True
+                )
+            stored = sum(fill["size"] for fill in fills)
+            amount = sum(fill["size"] * fill["price"] for fill in fills)
+        except Exception as exc:
+            logger.warning(
+                f"[{self._get_exchange_name()}] Recon: the booked fills of "
+                f"{pending.request.client_order_id} are unreadable, using the average price of "
+                f"the whole order: {exc!r}"
+            )
+            return None
+        return amount if math.isclose(stored, quantity, rel_tol=1e-6) else None
+
     def _maybe_defer_fee_source(
         self,
         exchange_name: str,
@@ -10333,7 +10407,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_order.price,
             snapshot_has_fee,
         )
-        fill_price = resolution.fill_price
+        fill_price = await self._corrective_price(pending, exchange_order, gap, resolution)
         if fill_price is None:
             logger.error(
                 f"[{exchange_name}] Recon: fill gap for {exchange_oid} "

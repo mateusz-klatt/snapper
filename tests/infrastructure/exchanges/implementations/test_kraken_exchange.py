@@ -8391,6 +8391,24 @@ class TestKrakenLiveFixtures:
         assert snapshot.price == pytest.approx(58000.0)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("filled", "average"), [(0.0001, 58000.0), (0.0, None)])
+    async def test_ccxt_limit_fetch_keeps_the_limit_and_the_average_apart(
+        self, client: KrakenExchangeClient, filled: float, average: float | None
+    ) -> None:
+        """A limit order reports its limit and what its fills cost on average.
+
+        Given: A limit order at 58500 with an ``average`` of 58000, filled or not,
+        When: get_order is called,
+        Then: ``price`` is the limit, and ``average_price`` is set once it has fills.
+        """
+        order = {**self.CCXT_MARKET_AVG_FETCH, "type": "limit", "price": 58500.0, "filled": filled}
+        with patch.object(client, "_ccxt_client") as mock_ccxt:
+            mock_ccxt.fetch_order = AsyncMock(return_value=order)
+            snapshot = await client.get_order("OAVG01", "BTC-EUR")
+        assert snapshot.price == 58500.0
+        assert snapshot.average_price == average
+
+    @pytest.mark.asyncio
     async def test_ccxt_market_fetch_no_price_no_average_is_none(
         self, client: KrakenExchangeClient
     ) -> None:
@@ -9738,6 +9756,7 @@ class TestFindOrderByClientIdNativeFallback:
         assert snapshot is not None
         assert snapshot.type == ExchangeOrderTypeEnum.STOP_LOSS_LIMIT
         assert snapshot.price == pytest.approx(104.00)
+        assert snapshot.average_price == pytest.approx(104.50)
 
     @pytest.mark.asyncio
     async def test_found_in_native_closed_orders_market_defaults(
