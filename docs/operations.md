@@ -879,7 +879,9 @@ Two executor/outbox gates close the remaining order-flow loss windows:
   (a crash-window replay that actually placed), an unverifiable frame
   drops silently (the row stays DISPATCHED for the verification sweep
   below and the engine valve), and only a venue-verified-absent frame
-  rejects. A stale row that DOES
+  rejects. A live Kraken frame whose send was never claimed needs no
+  venue answer: the executor closes its wallet reservation under the
+  wallet fence and rejects it at once. A stale row that DOES
   carry submit evidence publishes anyway and is absorbed by the
   duplicate guard — expiring it would fabricate a terminal state for a
   possibly-live order. Cancels and replaces are exempt: expiring a
@@ -1004,7 +1006,11 @@ rejection record as well. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
-has since expired. Elapsed time alone never releases a guard.
+has since expired. Elapsed time alone never releases a guard. A dispatched
+Kraken order without that marker never left. The executor closes its
+reservation and records the rejection that releases the guard, also while
+Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
+was never sent to Kraken`.
 
 The sweep identifies each order by wallet, exchange, client order ID and
 guard generation. When wallets share a client order ID, the coordinator
