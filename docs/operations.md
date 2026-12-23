@@ -1046,7 +1046,11 @@ has since expired. Elapsed time alone never releases a guard. A dispatched
 Kraken order without that marker never left. The executor closes its
 reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
-was never sent to Kraken`.
+was never sent to Kraken`. If the executor held a closing order before, the line
+also says what held it last, for example `an earlier order for this quantity is
+not settled yet. Check whether it was filled before you try again`. The alert
+carries the same text. A restart forgets the cause, and then only the first
+sentence is left.
 
 The share of the wallet that such an order had reserved is free before that. As soon
 as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the
