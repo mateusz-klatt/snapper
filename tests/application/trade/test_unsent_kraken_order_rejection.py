@@ -588,6 +588,40 @@ async def test_failed_query_and_held_fence_are_retried(
     assert await outage.rejections(request) == [_NEVER_SENT]
 
 
+async def test_held_fence_ends_the_pass_and_not_one_order_after_the_other(
+    outage: _Outage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wallet fence that stays held costs one bound per pass, however many orders wait.
+
+    Given: Two unsent orders and a closure that waits past the bound.
+    When: One pass runs.
+    Then: It ends during the first closure and doesn't start the second.
+    """
+    older, younger = outage.case.request(0.1), await outage.case.other_buy(0.1)
+    await outage.dispatched(older, created_s=300, dispatched_s=300)
+    await outage.dispatched(younger)
+    commands = await outage.executor._aged_dispatched_commands()
+    assert [row["client_order_id"] for row in commands] == [
+        older.client_order_id,
+        younger.client_order_id,
+    ]
+    started: list[str] = []
+
+    async def wait_for_a_held_fence(gate: KrakenWalletAdmission, client_id: str) -> bool:
+        """Note the order, then wait like a closure behind a held fence."""
+        started.append(client_id)
+        return await _wait_for_a_held_fence(gate, client_id)
+
+    monkeypatch.setattr(kraken_executor, "_END_UNSENT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(
+        outage.executor, "_aged_dispatched_commands", AsyncMock(return_value=commands)
+    )
+    monkeypatch.setattr(KrakenWalletAdmission, "close_unsent", wait_for_a_held_fence)
+    await outage.executor._end_unsent_orders()
+
+    assert started == [older.client_order_id]
+
+
 async def test_one_failing_closure_does_not_keep_the_others(
     outage: _Outage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
