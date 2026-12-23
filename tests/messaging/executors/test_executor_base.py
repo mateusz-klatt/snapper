@@ -11084,7 +11084,7 @@ def _kraken_fee_executor(
 
 
 @pytest.mark.asyncio
-async def test_kraken_redelivery_keeps_recorded_fee_after_lookup_recovers() -> None:
+async def test_kraken_redelivery_with_other_fee_fields_keeps_recorded_fee() -> None:
     """A redelivery must not change the fee matching a durable fill.
 
     Given: The journal lookup fails and P1, sent without its EUR fee, is recorded in USD,
@@ -13675,6 +13675,22 @@ def test_every_kraken_spot_fill_books_the_fee_as_charged(
 
     assert fill.fee == pytest.approx(fee)
     assert fill.fee_asset == asset
+
+
+def test_spot_fill_of_an_untracked_order_keeps_the_usd_equivalent() -> None:
+    """An order the executor no longer tracks is outside the quote-fee rule.
+
+    Given: A Kraken spot fill whose order has no pending state,
+    When: The fill contains native and USD equivalent fees,
+    Then: The USD equivalent is booked.
+    """
+    executor = MergedDummyExecutor()
+    order = make_order(exchange="kraken", instrument="BTC-EUR", side="sell")
+
+    _, fill = executor._build_execution_data(_kraken_fee_stream(order), "ex-1", order, "kraken")
+
+    assert fill.fee == pytest.approx(0.44)
+    assert fill.fee_asset == "USD"
 
 
 class TestStableReconExecIds:

@@ -443,17 +443,25 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     assert run.executor._create_supervised_tasks(False) == []
 
 
+@pytest.mark.parametrize(
+    "buy_fills",
+    [(("0.00006", "0.00006"),), (("0.00002", "0.00002"), ("0.00006", "0.00004"))],
+    ids=["whole", "split"],
+)
 async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    buy_fills: tuple[tuple[str, str], ...],
 ) -> None:
-    """Both fees of a round trip reach the realized P&L in EUR.
+    """Every fee of a round trip reaches the realized P&L in EUR.
 
     Given: A BTC-EUR one-shot run where the executor receives Kraken WS v2 fills
         carrying native EUR fees and a non-zero fee_usd_equiv.
-    When: The BUY fills and the closing SELL executes at the same price.
+    When: The BUY fills in one or two parts and the closing SELL executes at the
+        same price.
     Then: The BUY does not incident as fee-asset, the closing SELL is sent, and
         the round trip succeeds. Each fill is stored with its EUR fee, and the
-        realized P&L is exactly the loss of both fees.
+        realized P&L is exactly the loss of all fees.
     """
     await _add_catalog_scope(repo)
     run = await _roundtrip(repo, monkeypatch)
@@ -461,7 +469,8 @@ async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
     await strategy._poll_once()
     await run.outbox._dispatch_batch()
     assert len(run.venue.orders) == 1
-    await run.venue.fill(0, "0.00006", "0.00006", fee_usd_equiv=0.011)
+    for cumulative, delta in buy_fills:
+        await run.venue.fill(0, cumulative, delta, fee_usd_equiv=0.011)
     await run.reconciler._reconcile_cycle()
     await strategy._poll_once()
     claimed = await journal(repo)
@@ -479,9 +488,10 @@ async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
     async with repo.session() as session:
         executions = list(await session.scalars(select(Execution)))
         checkpoint = await _shard_checkpoint(session)
-    assert [(row.fee, row.fee_asset) for row in executions] == [(0.01, "EUR")] * 2
+    fees = [(row.fee, row.fee_asset) for row in executions]
+    assert fees == [(0.01, "EUR")] * (len(buy_fills) + 1)
     assert checkpoint is not None and checkpoint.position_qty == 0
-    assert checkpoint.realized_pnl == pytest.approx(-0.02)
+    assert checkpoint.realized_pnl == pytest.approx(-0.01 * len(fees))
 
 
 async def _stop_and_refuse_buy(repo: SQLAlchemyRepository) -> None:

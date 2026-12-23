@@ -283,10 +283,14 @@ spot snapshot parsers infer the cumulative commission's currency from
 books no fee.
 
 If every trade was missed and Kraken overrode the preference or split the
-fee, a correction can book the commission in the wrong currency. If earlier
-streamed fills booked a USD equivalent, a correction in a different currency
-can count those fees again. This can happen with `fcib`. Check Kraken's trades
-and ledger entries for the amounts charged in each currency.
+fee, a correction can book the commission in the wrong currency.
+
+A correction can also count a fee twice. This happens when an earlier streamed
+fill of the order was booked in USD and the correction uses another currency.
+A fill is booked in USD when Kraken charges the traded coin (`fcib`, or an
+overridden `fciq`), splits the fee, or sends no list of fees. Fills stored by
+an older version can be in USD too. Check Kraken's trades and ledger entries
+for the amounts charged in each currency.
 
 ## Durable request consistency
 

@@ -1029,9 +1029,9 @@ class PendingOrderState:
             recovery. Only a successful publish writes it, so it is an
             independent record of the published total that the executions
             plane must explain. None when no such record was read.
-        unpublished_fees: Recorded fees by execution ID awaiting replay. A journal
-            lookup can recover between the durable write and a publish retry,
-            but both deliveries must agree with the recorded amount and asset.
+        unpublished_fees: Recorded fees by execution ID awaiting replay. Kraken can
+            send the same fill again with other fee fields than the first time,
+            but the retry must keep the recorded amount and asset.
         unpublished_fills: Live frames or recovered rows in durable
             order on every venue, including proven later rows that advance quantity once
             earlier gaps are replayed.
