@@ -198,10 +198,13 @@ feed. Invalid or conflicting Polygon classification data fails the run
 with an error identifying the symbol.
 
 The engine uses the start-year US session count, with 252 sessions for
-years outside the repository calendar. Intraday annualization counts
-whole candle slots in a standard 6.5-hour session, rounding up for the
-final partial bar. That yields seven 1h bars or two 4h bars per session.
-Holidays and data gaps do not change the length of a standard session.
+years outside the repository calendar. Intraday annualization counts the
+candles that a standard 6.5-hour session touches, a partial one as a whole
+bar. Candles start at fixed UTC times, but New York changes its clocks. A
+session therefore has seven 1h bars all year, but two 4h bars in summer
+and three in winter. A run across a change of the clocks uses the average
+over its sessions. Holidays and data gaps do not change the length of a
+standard session.
 Weekly and monthly bars follow calendar cadence. CAGR uses elapsed
 calendar time.
 

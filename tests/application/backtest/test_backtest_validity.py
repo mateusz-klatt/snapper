@@ -256,7 +256,6 @@ def test_continuous_market_periods(timeframe: str, expected: float) -> None:
         ("1d", 2026, 251.0),
         ("15m", 2026, 251.0 * 26),
         ("1h", 2026, 251.0 * 7),
-        ("4h", 2026, 251.0 * 2),
         ("1w", 2026, 365 / 7),
         ("1M", 2026, 12.0),
         ("5m", 2024, 252.0 * 78),
@@ -270,7 +269,48 @@ def test_equity_market_periods(timeframe: str, year: int, expected: float) -> No
     When: Annual periods are calculated.
     Then: Intraday and daily counts use sessions and higher periods use cadence.
     """
-    assert periods_per_year(timeframe, equity_year=year) == pytest.approx(expected)
+    run = (datetime(year, 1, 1, tzinfo=UTC), datetime(year + 1, 1, 1, tzinfo=UTC))
+    assert periods_per_year(timeframe, equity_run=run) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "bars_per_session"),
+    [
+        (datetime(2026, 1, 5, tzinfo=UTC), datetime(2026, 2, 28, tzinfo=UTC), 3.0),
+        (datetime(2026, 6, 1, tzinfo=UTC), datetime(2026, 8, 1, tzinfo=UTC), 2.0),
+        (datetime(2026, 3, 2, tzinfo=UTC), datetime(2026, 3, 14, tzinfo=UTC), 2.5),
+        (datetime(2026, 10, 26, tzinfo=UTC), datetime(2026, 11, 7, tzinfo=UTC), 2.5),
+        (datetime(2026, 3, 7, tzinfo=UTC), datetime(2026, 3, 14, tzinfo=UTC), 2.0),
+        (datetime(2026, 12, 21, tzinfo=UTC), datetime(2027, 1, 9, tzinfo=UTC), 3.0),
+        (datetime(2026, 1, 10, tzinfo=UTC), datetime(2026, 1, 11, tzinfo=UTC), 3.0),
+    ],
+)
+def test_four_hour_equity_bars_follow_the_new_york_clock(
+    start: datetime, end: datetime, bars_per_session: float
+) -> None:
+    """Count UTC-aligned 4h candles in winter, in summer and across a change of the clocks.
+
+    Given: Runs in one season, a week on each side of a change of the clocks, a run
+        that starts after the last winter session, one over the new year and a weekend.
+    When: Their annual 4h periods are calculated.
+    Then: Three candles count per winter session and two per summer session,
+        weighted by the sessions that open during the run.
+    """
+    assert periods_per_year("4h", (start, end)) == pytest.approx(251.0 * bars_per_session)
+
+
+@pytest.mark.parametrize("timeframe", ["1m", "5m", "15m", "30m", "1h", "1d", "1w", "1M"])
+def test_change_of_the_clocks_leaves_other_equity_periods_alone(timeframe: str) -> None:
+    """Keep every other stored interval at the same factor all year.
+
+    Given: A winter run, a summer run and a run across a change of the clocks.
+    When: The annual periods of an interval other than 4h are calculated.
+    Then: The three runs get exactly the same factor.
+    """
+    dates = [(1, 5), (2, 27), (3, 20), (7, 31)]
+    first, second, third, last = (datetime(2026, *day, tzinfo=UTC) for day in dates)
+    runs = [(first, second), (second, third), (third, last)]
+    assert len({periods_per_year(timeframe, run) for run in runs}) == 1
 
 
 def test_monthly_signal_matures_at_the_next_calendar_month() -> None:
@@ -432,6 +472,22 @@ async def test_equity_calendar_is_loaded_from_instrument_metadata() -> None:
     assert market.periods_per_year == pytest.approx(251.0 * 7)
     repository.get_underlying_for_instrument.assert_awaited_once_with("equity-id", SNAPSHOT)
     repository.get_funding_rates.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_equity_run_is_annualized_from_its_own_dates() -> None:
+    """Give the start and the end of the run to the annualization.
+
+    Given: A 4h equity run with one week on each side of the March change of the clocks.
+    When: Run market inputs are loaded at the candle snapshot.
+    Then: The factor averages three winter and two summer candles per session.
+    """
+    config = _config(instruments={"polygon": ["AAPL"]})
+    config.timeframe = "4h"
+    config.start_date = datetime(2026, 3, 2, tzinfo=UTC)
+    config.end_date = datetime(2026, 3, 14, tzinfo=UTC)
+    market = await load_market(config, _polygon_repository("id", "equity"), SNAPSHOT)
+    assert market.periods_per_year == pytest.approx(251.0 * 2.5)
 
 
 def test_zero_strength_can_cover_an_existing_short() -> None:
