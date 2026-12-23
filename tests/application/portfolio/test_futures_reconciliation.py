@@ -34,6 +34,7 @@ from snapper.data.models import Symbol
 from snapper.data.models import VenueAccountState
 from snapper.data.models import Wallet
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import FuturesReconciliationBundle
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 from snapper.data.repository_types import PositionRow
@@ -253,10 +254,8 @@ def _evaluate(
     resolved_mapping = {_SYMBOL: _INSTRUMENT} if mapping is None else mapping
     resolved_specs = {_INSTRUMENT: _spec()} if specs is None else specs
     return evaluate(
-        resolved_projection,
+        FuturesReconciliationBundle(resolved_projection, resolved_mapping, resolved_specs),
         account or _account(),
-        resolved_mapping,
-        resolved_specs,
         capability,
         now,
     )
@@ -485,10 +484,8 @@ def test_unavailable_projection_is_not_an_empty_projection() -> None:
     Then: The outcome is incomplete with no fabricated zero watermark.
     """
     result = evaluate(
-        None,
+        FuturesReconciliationBundle(None, {}, {}),
         _account(positions=[]),
-        {},
-        {},
         CapabilityStatus.SUPPORTED,
         _NOW,
     )
@@ -1235,10 +1232,10 @@ async def test_configured_database_numeric_and_provenance_round_trip() -> None:
         evaluator_projection = [projection[0].copy()]
         evaluator_projection[0]["source_venue_event_id"] = large_watermark
         result = evaluate(
-            evaluator_projection,
+            FuturesReconciliationBundle(
+                evaluator_projection, mapping, {instrument_public_id: specification}
+            ),
             venue_account,
-            mapping,
-            {instrument_public_id: specification},
             CapabilityStatus.SUPPORTED,
             _NOW,
         )
@@ -1252,10 +1249,10 @@ async def test_configured_database_numeric_and_provenance_round_trip() -> None:
         )
 
         exactly_stale = evaluate(
-            evaluator_projection,
+            FuturesReconciliationBundle(
+                evaluator_projection, mapping, {instrument_public_id: specification}
+            ),
             venue_account,
-            mapping,
-            {instrument_public_id: specification},
             CapabilityStatus.SUPPORTED,
             _NOW + timedelta(microseconds=1),
         )
@@ -1268,10 +1265,10 @@ async def test_configured_database_numeric_and_provenance_round_trip() -> None:
             }
         )
         future_spec = evaluate(
-            evaluator_projection,
+            FuturesReconciliationBundle(
+                evaluator_projection, mapping, {instrument_public_id: specification}
+            ),
             earlier_account,
-            mapping,
-            {instrument_public_id: specification},
             CapabilityStatus.SUPPORTED,
             future_evaluation_at,
         )

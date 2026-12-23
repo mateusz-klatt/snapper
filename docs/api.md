@@ -1710,6 +1710,15 @@ views retain their validated `expected`, `actual`, `difference`, and
 `tolerance` JSON objects and continue to surface an open drift episode; raw
 persisted JSON strings are never exposed.
 
+For Kraken Futures the expected quantity has a second source. The orders of the
+futures target keeper bypass the fill projection, so what its own records say it
+holds is added to `signed_qty`. The instrument then also names this share as
+`keeper_signed_qty`, with the bounds `keeper_lowest_qty` and
+`keeper_highest_qty`. They only differ while the answer to one of the keeper's
+orders is missing. A difference within the bounds makes the account `incomplete`
+instead of `mismatched`, unless another instrument is mismatched. From 15 minutes
+after the planned end of its position on, the keeper's share no longer counts.
+
 ## Portfolio P&L
 
 The P&L surfaces require `read:positions`; the current `viewer` set contains
