@@ -109,14 +109,13 @@ class PaperFeeTerms:
 def _merge_terms(
     rows: Iterable[tuple[str | None, str | None]], source: MarketDataExchange | None
 ) -> PaperFeeTerms:
-    """Discard blank quotes and keep a venue only when every matching instrument agrees."""
+    """Discard blank quotes and keep a venue only when every matching symbol names it."""
     quotes: set[str] = set()
-    venues: set[str] = set()
+    venues: set[str | None] = set()
     for quote, venue in rows:
         if quote and quote.strip():
             quotes.add(quote.strip().upper())
-        if venue:
-            venues.add(venue)
+        venues.add(venue)
     agreed = venues.pop() if len(venues) == 1 else None
     return PaperFeeTerms(frozenset(quotes), source or agreed)
 

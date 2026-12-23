@@ -1,4 +1,4 @@
-"""Tests for the live venue that a paper instrument takes its prices from."""
+"""Tests for the live venue that a new paper instrument takes its prices from."""
 
 from collections.abc import AsyncIterator
 from datetime import UTC
@@ -12,7 +12,7 @@ from loguru import logger
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
-from snapper.data.paper_source_venue import missing_paper_source
+from snapper.data.paper_source_venue import new_paper_source
 from snapper.data.repository import SQLAlchemyRepository
 
 _SYMBOL = "symbol-btc-perp"
@@ -44,17 +44,14 @@ async def repo() -> AsyncIterator[SQLAlchemyRepository]:
         await repository.engine.dispose()
 
 
-async def _list_on(
-    repo: SQLAlchemyRepository, *venues: str, source: str | None = None, retired: bool = False
-) -> None:
-    """List the symbol on venues, with ``source`` on paper, optionally in a closed revision."""
+async def _list_on(repo: SQLAlchemyRepository, *venues: str, retired: bool = False) -> None:
+    """List the symbol on venues, optionally in a revision that is closed by now."""
     async with repo.session() as session:
         for venue in venues:
             row = Instrument(
                 public_id=f"{venue}-btc-perp",
                 symbol_public_id=_SYMBOL,
                 exchange=venue,
-                source_exchange=source if venue == "paper" else None,
                 timestamp=_START,
                 session_id="test",
                 sequence_id=1,
@@ -69,16 +66,15 @@ async def _list_on(
     ("venues", "expected", "warnings"),
     [
         (("kraken_futures",), "kraken_futures", 0),
-        (("paper", "kraken_futures"), "kraken_futures", 0),
+        (("paper", "kraken_futures"), None, 0),
         (("polygon", "kraken"), "kraken", 0),
         (("polygon", "walutomat"), "walutomat", 0),
         (("kraken_futures", "walutomat"), None, 1),
         (("polygon",), None, 1),
-        (("paper",), None, 1),
         ((), None, 1),
     ],
 )
-async def test_missing_source_is_the_only_possible_venue(
+async def test_new_source_is_the_only_possible_venue(
     repo: SQLAlchemyRepository,
     caplog: pytest.LogCaptureFixture,
     venues: tuple[str, ...],
@@ -87,54 +83,43 @@ async def test_missing_source_is_the_only_possible_venue(
 ) -> None:
     """Name Kraken Spot or the only live venue, and never guess between others.
 
-    Given: A symbol without a recorded paper source, listed on several venues or none,
-    When: Its missing source is looked up,
-    Then: Only a clear answer is returned, and a missing one is logged.
+    Given: A symbol listed on several venues, on one or on none,
+    When: The source for its new paper instrument is looked up,
+    Then: Only a clear answer is returned, and a missing one is logged. An existing
+        paper instrument, even without a source, needs none and stays as it is.
     """
     await _list_on(repo, *venues)
     sink = logger.add(caplog.handler, format="{message}", level="WARNING")
     try:
-        assert await missing_paper_source(repo, _SYMBOL) == expected
+        assert await new_paper_source(repo, _SYMBOL) == expected
     finally:
         logger.remove(sink)
     assert sum("gets no source venue" in record.message for record in caplog.records) == warnings
-
-
-async def test_recorded_source_is_kept(repo: SQLAlchemyRepository) -> None:
-    """A source that somebody recorded wins over Kraken Spot.
-
-    Given: A paper instrument bound to Polygon, while Kraken Spot lists the symbol too,
-    When: The missing source is looked up,
-    Then: There is nothing to add.
-    """
-    await _list_on(repo, "paper", source="polygon")
-    await _list_on(repo, "kraken", "polygon")
-    assert await missing_paper_source(repo, _SYMBOL) is None
 
 
 async def test_retired_listing_is_not_a_source(repo: SQLAlchemyRepository) -> None:
     """A venue that no longer lists the symbol doesn't count.
 
     Given: Kraken Spot retired the symbol and Kraken Futures still lists it,
-    When: The missing source is looked up,
+    When: The source for a new paper instrument is looked up,
     Then: It is Kraken Futures.
     """
     await _list_on(repo, "kraken", retired=True)
     await _list_on(repo, "kraken_futures")
-    assert await missing_paper_source(repo, _SYMBOL) == "kraken_futures"
+    assert await new_paper_source(repo, _SYMBOL) == "kraken_futures"
 
 
-async def test_recorded_source_gives_a_paper_perpetual_its_marks(
+async def test_source_gives_a_new_paper_perpetual_its_marks(
     repo: SQLAlchemyRepository,
 ) -> None:
     """The P&L of a paper perpetual reads the futures candles.
 
     Given: A perpetual that only Kraken Futures lists, with a one-minute candle there,
-    When: Its paper instrument is created with the missing source,
+    When: Its paper instrument is created with the source,
     Then: The candle's close is the paper instrument's mark.
     """
     await _list_on(repo, "kraken_futures")
-    source = await missing_paper_source(repo, _SYMBOL)
+    source = await new_paper_source(repo, _SYMBOL)
     _, paper_id = await repo.ensure_instrument(_SYMBOL, "paper", "test", 1, _START, source)
     opened = _START + timedelta(hours=1)
     async with repo.session() as session:

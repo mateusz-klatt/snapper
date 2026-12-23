@@ -145,7 +145,7 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import RefusedFillEvidence
 from snapper.data.order_resolution_store import guard_row_for_order
-from snapper.data.paper_source_venue import missing_paper_source
+from snapper.data.paper_source_venue import new_paper_source
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
@@ -8323,8 +8323,7 @@ class TraderCoordinator(RegisterableProcess):
 
         Creates or updates the instrument record with base/quote currencies.
         Resolves Symbol.public_id so the Instrument carries the stable
-        symbol identity key. A paper instrument also gets its source venue,
-        unless one is already recorded.
+        symbol identity key. A new paper instrument also gets its source venue.
 
         Args:
             instrument: Symbol string (e.g., "BTC-USD" or "BTC/USD").
@@ -8339,7 +8338,7 @@ class TraderCoordinator(RegisterableProcess):
             return
         source = None
         if exchange == ExchangeEnum.PAPER and isinstance(self.repository, SQLAlchemyRepository):
-            source = await missing_paper_source(self.repository, symbol_pid)
+            source = await new_paper_source(self.repository, symbol_pid)
         await self.repository.ensure_instrument(
             symbol_public_id=symbol_pid,
             exchange=exchange,

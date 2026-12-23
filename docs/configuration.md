@@ -179,7 +179,8 @@ The venue is the `source_exchange` of the paper instrument. When the
 trader creates the instrument, it records Kraken Spot if Kraken Spot lists
 the symbol, and otherwise the only live venue that does. If several other
 venues list it, or none, it records nothing and logs a warning. Such an
-instrument pays `PAPER_FEE_BPS` and has no market value in the P&L.
+instrument pays `PAPER_FEE_BPS` and has no market value in the P&L. The
+trader never changes a paper instrument that exists already.
 
 Derivative fees follow the same paper cash model as order sizing and
 portfolio accounting. Paper trading values both linear and inverse
