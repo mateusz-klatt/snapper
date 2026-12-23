@@ -345,7 +345,7 @@ async def test_order_stays_here_if_the_records_cannot_be_read_again(
     _after_save(monkeypatch, world, lambda: world.tables.failures.update({"load", "save"}))
     await world.passes("09:03")
     assert world.events() == [("open", 1, SENT)]
-    assert world.troubles() == (loop.RECORDS_UNSAVED,)
+    assert world.troubles() == (loop.RECORDS_UNSAVED, loop.RECORDS_UNREAD)
     world.tables.failures = set()
     await world.passes("09:03:15", "09:03:30")
     assert world.events()[:3] == [("open", 1, SENT), ("open", 1, EXPIRED), ("open", 2, SENT)]
@@ -378,7 +378,12 @@ async def test_position_is_closed_without_the_database(world: _World) -> None:
     world.tables.failures = {"read_instructions", "read_wish", "load", "save"}
     await world.passes("14:50", "15:00", "15:01", "15:01:15")
     assert world.kraken.sizes[ETH] == 0
-    assert world.troubles() == (loop.RECORDS_UNSAVED,)
+    assert world.troubles() == (loop.RECORDS_UNSAVED, loop.RECORDS_UNREAD)
+    assert world.keeper.problems == (
+        "the database doesn't answer",
+        "BTC-USD-PERP (live): records_unread",
+        "ETH-USD-PERP (live): records_unsaved, records_unread",
+    )
     assert len(world.events()) == 2
     world.tables.failures = set()
     world.tables.instructions = replace(world.tables.instructions, switch="off")
@@ -389,6 +394,53 @@ async def test_position_is_closed_without_the_database(world: _World) -> None:
         ("open", 1, FINISHED),
     ]
     assert not await world.keeper.make_pass()
+
+
+async def test_loop_says_when_it_passed_and_what_is_wrong(world: _World) -> None:
+    """Tell the heartbeat how the last pass went, without any amount.
+
+    Given: A new loop with a wrong target for BTC.
+    When: It makes a pass, then one after the setting was repaired.
+    Then: It knows the time of the last pass. The problem is named and disappears again.
+    """
+    assert world.keeper.passed_at == MIDNIGHT
+    assert world.keeper.problems == ()
+    world.tables.instructions = replace(
+        world.tables.instructions, targets={ETH: TARGET, BTC: {"value_usd": "25"}}
+    )
+    await world.passes("08:00")
+    assert world.keeper.passed_at == at("08:00")
+    assert world.keeper.problems == ("BTC-USD-PERP (live): bad_settings",)
+    world.tables.instructions = replace(world.tables.instructions, targets={ETH: TARGET})
+    await world.passes("08:01")
+    assert world.keeper.problems == ()
+
+
+async def test_loop_knows_its_own_live_orders(world: _World) -> None:
+    """Tell the executor which fills belong to the loop.
+
+    Given: A round whose closing order can't be stored, and a rehearsed order in the table.
+    When: The executor asks for the orders of both, for a foreign one and for none.
+    Then: The loop knows the two live ones only, also after a restart if they are stored.
+    """
+    played = KeeperOrder(scope_of(mode="dry_run"), MIDNIGHT.date(), 0, "open", 1)
+    world.tables.records.append(KeeperRecord(played, SENT, BUY, LOT, at("08:00"), PRICE))
+    await world.passes("09:03")
+    world.tables.failures = {"save"}
+    await world.passes("15:00")
+    opening, closing = (item.order.client_order_id for item in world.kraken.sent)
+    strangers = (played.client_order_id, "somebody else's", None)
+    assert [world.keeper.knows(name) for name in (opening, closing, *strangers)] == [
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+    world.restart()
+    assert not world.keeper.knows(opening)
+    await world.keeper.make_pass()
+    assert world.keeper.knows(opening)
 
 
 async def test_fill_replaces_a_lost_answer(world: _World) -> None:

@@ -1000,6 +1000,77 @@ not listed below off as well; Snapper needs none of them.
 | `POST /0/private/QueryLedgers` | Verify exact ledger entries for one-shot fees | Data – Query ledger entries | [Query Ledgers](https://docs.kraken.com/api-reference/account-data/query-ledgers) |
 | WebSocket v2 `executions` | Subscribe to order status and fills | WebSocket interface – On for the authentication token. Snapper also needs Query open orders & trades for the REST calls above. | [Executions](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/executions) |
 
+### Futures Target Keeper
+
+The executor of a Kraken Futures wallet runs a small loop, the futures target
+keeper. It holds what a paper strategy decided, with at most one position in
+`BTC-USD-PERP` and one in `ETH-USD-PERP`. Three database settings steer it. The
+loop reads them in every pass, so a change needs no restart.
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `futures_keeper_switch` | not set | `off`, `dry_run` or `on`. Anything else counts as `off`, also a missing value. |
+| `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
+| `futures_keeper_request` | not set | The last request of an operator as JSON: a test by hand, or no position. |
+
+- **`off`:** nothing is opened. A position that is already open is still closed
+    at its end.
+- **`dry_run`:** the loop reads the real prices and plays its orders. None of
+    them leaves.
+- **`on`:** the loop sends real orders. It opens only while `live_trading_mode`
+    is `enabled` and the stop is released. Closing needs neither.
+
+These orders go straight to Kraken. The outbox and the limits of the section
+above don't apply to them. Their limits are the ones below, and the code never
+opens more than 0.0008 BTC or 0.03 ETH.
+
+An example for `futures_keeper_targets`:
+
+```json
+{
+    "ETH-USD-PERP": {
+        "strategy_name": "example",
+        "value_usd": "25",
+        "zone": "Europe/Berlin",
+        "open_from": "09:00",
+        "open_until": "10:00",
+        "close_at": "15:00",
+        "equity_floor_usd": "50",
+        "loss_limit_usd": "20"
+    }
+}
+```
+
+| Field | Meaning |
+| ----- | ------- |
+| `strategy_name` | Name under which the paper strategy stores its signals. |
+| `value_usd` | Wanted value of the position, at most 25. |
+| `zone` | Time zone of the three times. |
+| `open_from`, `open_until` | An opening order leaves only between these times. |
+| `close_at` | From here on the position is closed, whatever the settings say by then. |
+| `equity_floor_usd` | Value of the futures account that an opening order needs, at least twice `value_usd`. |
+| `loss_limit_usd` | Own loss after which nothing is opened any more. |
+
+An example for `futures_keeper_request`:
+
+```json
+{
+    "instrument": "ETH-USD-PERP",
+    "mode": "dry_run",
+    "side": "buy",
+    "size": "0.005",
+    "asked_at": "2026-01-18T12:00:00Z",
+    "asked_by": "admin"
+}
+```
+
+With `null` for both `side` and `size` the loop closes what it holds in this
+contract. A test by hand starts within five minutes or not at all, and it ends
+after an hour. It doesn't start either if the strategy opens a position first.
+
+What the loop reports is described in
+[Futures target keeper](operations.md#futures-target-keeper).
+
 ### Market Persist Policy
 
 Live market-data publishers publish ZMQ frames, while DB persistence is

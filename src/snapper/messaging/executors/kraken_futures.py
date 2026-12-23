@@ -22,22 +22,50 @@ strictly ``production`` or ``demo``; an absent field preserves legacy
 production routing. Loaded at executor startup via ``CredentialResolver``.
 ``wallet_credentials`` is the single source of truth for Kraken
 Futures API credentials.
+
+Futures target keeper
+---------------------
+The executor also runs the loop of
+:mod:`snapper.application.futures_keeper.loop`, which holds what a paper
+strategy decided. The loop reads its switch from the database in every
+pass. As long as the switch is off and nothing is open, it asks Kraken
+nothing and sends nothing.
 """
 
+import asyncio
 from collections.abc import Mapping
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from typing import Final
 from typing import Literal
 from typing import cast
 
+from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import get_repository
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
 from snapper.messaging.executors.base import ExchangeExecutorService
+
+_KEEPER_PASS_LIMIT: Final[timedelta] = timedelta(minutes=5)
+"""Age of the futures loop's last pass from which the heartbeat warns.
+
+Without any answer from Kraken a pass takes about three minutes, and the next one begins a
+minute later at the latest."""
+
+
+def _our_clock() -> datetime:
+    """Return the current time."""
+    return datetime.now(UTC)
 
 
 def _credential_environment(credentials: Mapping[str, object]) -> Literal["production", "demo"]:
@@ -82,6 +110,74 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
     Attributes:
         Inherits all attributes from ExchangeExecutorService.
     """
+
+    _futures_keeper: FuturesTargetKeeper | None = None
+
+    def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
+        """Also supervise the futures loop, with a connection of its own to the same account.
+
+        The task inherits the executor's private egress identity, because ``start()`` calls
+        this inside of it.
+        """
+        tasks = super()._create_supervised_tasks(supports_ws)
+        credentials, repository = self._credentials, self.repository
+        settings, wallet = self._settings_service, self.wallet_public_id
+        if wallet and credentials and repository is not None and settings is not None:
+            venue = KrakenFuturesKeeperVenue(
+                credentials["api_key"],
+                credentials["api_secret"],
+                sandbox=_credential_environment(credentials) == "demo",
+            )
+            tables = KeeperTables(repository, settings)
+            self._futures_keeper = FuturesTargetKeeper(tables, venue, wallet, _our_clock)
+            tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
+        return tasks
+
+    async def _keep_futures(
+        self, keeper: FuturesTargetKeeper, venue: KrakenFuturesKeeperVenue
+    ) -> None:
+        """Run the futures loop until the executor stops, and give its thread back then.
+
+        After an error the same keeper goes on. It may remember orders that the database
+        doesn't have yet.
+        """
+        try:
+            await self._supervise_loop("futures_keeper", keeper.run)
+        finally:
+            venue.close()
+
+    def _heartbeat_warning_reasons(
+        self,
+        recon_age: float,
+        inflight_age: float,
+        active_streaks: dict[str, float],
+    ) -> list[str]:
+        """Also show what keeps the futures loop from its work.
+
+        Its position is no warning, and a heartbeat isn't private. So it isn't shown here.
+        """
+        reasons = super()._heartbeat_warning_reasons(recon_age, inflight_age, active_streaks)
+        keeper = self._futures_keeper
+        if keeper is None:
+            return reasons
+        age = _our_clock() - keeper.passed_at
+        if age >= _KEEPER_PASS_LIMIT:
+            reasons.append(f"futures keeper: last pass {age.total_seconds():.0f}s ago")
+        reasons.extend(f"futures keeper: {problem}" for problem in keeper.problems)
+        return reasons
+
+    def _schedule_unmatched_fill_page(
+        self, exchange_order_id: str, expired: list[ExecutionUpdate]
+    ) -> None:
+        """Leave out the orders of the futures loop.
+
+        They go past this executor, so it finds no order for their fills. The loop has
+        records of them, and its own alarm and the drift check watch the position.
+        """
+        keeper = self._futures_keeper
+        if keeper is not None:
+            expired = [frame for frame in expired if not keeper.knows(frame.cl_ord_id)]
+        super()._schedule_unmatched_fill_page(exchange_order_id, expired)
 
     def _create_exchange_client(self) -> KrakenFuturesExchangeClient:
         """Create authenticated Kraken Futures client.
