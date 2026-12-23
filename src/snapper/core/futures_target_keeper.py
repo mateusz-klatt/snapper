@@ -79,16 +79,26 @@ CK_FUTURES_KEEPER_EVENT: Final[str] = (
 CK_FUTURES_KEEPER_END: Final[str] = "(event = 'sent' AND purpose = 'open') = (ends_at IS NOT NULL)"
 
 SEND_WINDOW: Final[timedelta] = timedelta(seconds=20)
-"""An order that could not leave for this long is dropped and counts as expired."""
+"""An opening order that could not leave for this long is dropped and counts as expired.
+
+A closing order has no such limit, because late is better than never.
+"""
 
 ORDER_DEADLINE: Final[timedelta] = timedelta(seconds=10)
-"""Time that Kraken gets to process an order after it has left."""
+"""Time that Kraken gets to process an opening order after it has left.
+
+A closing order has no deadline. A wrong clock must never keep a position open.
+"""
 
 ORDER_PAUSE: Final[timedelta] = timedelta(seconds=15)
 """Shortest time between two orders for one contract."""
 
 SETTLE_TIME: Final[timedelta] = timedelta(seconds=60)
-"""Time after which an order can no longer change anything, answered or not."""
+"""Time after which an opening order can no longer change anything, answered or not.
+
+It is longer than the send window, the deadline and the allowed gap between the clocks
+together. A closing order may still arrive later, but it can only reduce.
+"""
 
 MAX_LOOK_AGE: Final[timedelta] = timedelta(seconds=10)
 MAX_PRICE_AGE: Final[timedelta] = timedelta(minutes=3)
