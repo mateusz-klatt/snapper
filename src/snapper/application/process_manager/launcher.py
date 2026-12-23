@@ -1088,7 +1088,8 @@ class ProcessLauncherService:
         launch cannot adopt the failed run's ID while a waiting exact-ID
         handler or startup cleanup fallback can still retry the exact run. If
         the sole terminal write fails with no remaining handler, the residual
-        stale ``RUNNING`` row is left for startup stale-run cleanup (#557).
+        stale ``RUNNING`` row stays until this manager has ended and another
+        one starts (:meth:`_close_orphaned_runs`).
 
         Args:
             request: Run finalization parameters identifying the exact run ID.
@@ -2015,16 +2016,31 @@ class ProcessLauncherService:
             parameters,
         )
 
+    async def _close_orphaned_runs(self) -> None:
+        """Close the runs that dead process managers have left open.
+
+        This only tidies the run history, so a failure never stops the start.
+        """
+        try:
+            closed = await self._run_recorder.close_orphaned_runs()
+        except Exception as error:
+            logger.warning("Could not close the runs of dead process managers: {!r}", error)
+            return
+        if closed:
+            logger.info("Closed {} runs that dead process managers had left", closed)
+
     async def start_all_processes(self) -> None:
         """Start all enabled processes in priority order.
 
-        Loads configurations, sorts by priority (lower first), and starts
+        First closes the runs that dead process managers have left. Then loads
+        configurations, sorts by priority (lower first), and starts
         each enabled process that the current autostart profile selects
         (see :meth:`autostart_includes`). Tracks success/failure counts.
 
         Raises:
             CoreProcessStartupError: If any enabled CORE process fails to start.
         """
+        await self._close_orphaned_runs()
         configs = await self.get_process_configs()
         registry = get_registered_processes()
         configs_with_priority = [
@@ -2099,12 +2115,14 @@ class ProcessLauncherService:
         (the last-resort container trip). A clean exit-0 under an
         ALWAYS policy is restarted but never escalates, sparing the
         paper publisher's benign live-mode idle-exit. CORE startup
-        failures escalate the same way as :meth:`start_all_processes`.
+        failures escalate the same way as :meth:`start_all_processes`, and
+        the runs of dead process managers are closed first in the same way.
 
         Raises:
             CoreProcessStartupError: If any market-data publisher (all
                 CORE, long-running) fails to spawn.
         """
+        await self._close_orphaned_runs()
         configs = await self.get_process_configs()
         publishers = [
             config for config in configs if config.enabled and is_market_data_publisher(config.tags)
@@ -2837,6 +2855,7 @@ class ProcessLauncherService:
         """Stop all running processes in reverse priority order.
 
         Cancels asyncio tasks and stops subprocess instances.
+        Records the end of their runs.
         Cleans up state and clears tracking dictionaries.
         """
         for parked in tuple(self._parked_processes):
@@ -2851,6 +2870,7 @@ class ProcessLauncherService:
         await self._cancel_restart_tasks_for_shutdown()
         await self._cancel_tracked_tasks_for_shutdown(registry)
         await self._stop_started_instances_for_shutdown(registry)
+        await self._finalize_runs_for_shutdown()
         self._clear_process_tracking_state()
         logger.info("All processes stopped")
         await self._emit_summary_snapshot()
@@ -2928,6 +2948,31 @@ class ProcessLauncherService:
             if isinstance(instance, ProcessInstanceInfo):
                 with contextlib.suppress(Exception):
                     self.spawner.cleanup(name)
+
+    async def _finalize_runs_for_shutdown(self) -> None:
+        """Record the end of every run that the full shutdown has stopped.
+
+        The completion handler of a task may be writing it already, but the event
+        loop can end before the handler does. So the shutdown waits for each run,
+        for as long as one write may take. A row that isn't closed by then is
+        left for the next start of a process manager.
+        """
+        writes = {
+            asyncio.create_task(
+                self._finalize_run_record(
+                    _RunFinalization(
+                        name=name, public_id=public_id, status=ProcessRunStatusEnum.CANCELLED
+                    )
+                )
+            ): name
+            for name, public_id in self.active_runs.items()
+        }
+        if not writes:
+            return
+        done, _ = await asyncio.wait(writes, timeout=self._run_finalization_timeout_s)
+        for write, name in writes.items():
+            if write not in done or write.cancelled() or write.exception() is not None:
+                logger.warning("The end of the run of '{}' was not recorded in time", name)
 
     def _clear_process_tracking_state(self) -> None:
         """Clear every per-process tracking dictionary after full shutdown.

@@ -2829,6 +2829,12 @@ List historical process runs. Requires `read:processes` permission.
 | `limit` | int | no | Number of runs to return (default 50) |
 | `name` | string | no | Filter by process name |
 
+A run is `running` until it becomes `succeeded`, `failed` or `cancelled`. If its
+process manager was killed, the next start of any process manager with the same
+`data` directory sets the run to `failed`. `completed_at` is then the time of
+that start. A run stays `running` if nobody can prove that its manager is dead,
+for example because the manager ran on another computer.
+
 **Response (200):**
 
 ```json
