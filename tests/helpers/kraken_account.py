@@ -157,6 +157,22 @@ def raw_order(request: ExchangeOrderRequest, filled: str = "0") -> JsonObject:
     }
 
 
+def raw_order_by_hand(request: ExchangeOrderRequest) -> JsonObject:
+    """Describe an order that a person placed on Kraken's page with a close order attached.
+
+    Args:
+        request: Order to describe.
+
+    Returns:
+        A raw OpenOrders row without a client ID that Snapper can't read.
+    """
+    row = raw_order(request)
+    descr = row["descr"]
+    assert isinstance(descr, dict)
+    attached: JsonObject = descr | {"close": "close position @ stop loss 90.0"}
+    return row | {"cl_ord_id": None, "descr": attached}
+
+
 def margin_position(side: str, volume: str, *, closed: str = "0") -> JsonObject:
     """Describe a BTC-EUR margin position the way Kraken lists it.
 

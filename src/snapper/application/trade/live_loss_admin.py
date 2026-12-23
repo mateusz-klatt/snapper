@@ -500,7 +500,7 @@ class _Work:
             raise _unusable("The wallet snapshot and the sample name different Kraken accounts")
         unresolved = any(item.send is not None for item in (await wallet.reservations()).values())
         if (
-            snapshot.evidence.orders
+            snapshot.evidence.shows_open_orders
             or unresolved
             or await self.store.claimed_since(self.account_id, sample.requested_at - CLOCK_SKEW)
         ):

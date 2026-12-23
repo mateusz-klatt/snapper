@@ -23,6 +23,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import WalletWorkingOrders
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservationFact
@@ -103,14 +104,14 @@ async def test_contested_exit_is_sold_once_after_the_claim_ends(
     Then: The refused exit returns to the poll and one new exit closes the position.
     """
     run, strategy = await _bought(repo, monkeypatch)
-    open_orders = run.venue.open_orders
+    working_orders = run.venue.working_orders
 
-    async def with_other_pair() -> tuple[WalletVenueOrder, ...]:
+    async def with_other_pair() -> WalletWorkingOrders:
         """Report the order placed outside Snapper beside the simulated ones."""
-        return (*await open_orders(), _ELSEWHERE)
+        return WalletWorkingOrders((*(await working_orders()).readable, _ELSEWHERE))
 
     with monkeypatch.context() as contested:
-        contested.setattr(run.venue.client, "read_wallet_open_orders", with_other_pair)
+        contested.setattr(run.venue.client, "read_wallet_working_orders", with_other_pair)
         await strategy._poll_once()
         first = await journal(repo)
         assert first is not None and first.sell_command_public_id is not None

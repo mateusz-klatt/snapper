@@ -54,6 +54,7 @@ from tests.application.trade.test_trade_service import _make_venue_event
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
 from tests.helpers.kraken_account import KrakenAccount
+from tests.helpers.kraken_account import raw_order_by_hand
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_loss import holdings_document
 from tests.helpers.live_loss import loss_anchor
@@ -636,7 +637,7 @@ async def test_partial_walk_cannot_cross_accounts(
     assert (await _last(halt_repo)).account_id == ACCOUNT_B
 
 
-@pytest.mark.parametrize("kind", ["flat", "margin", "send", "stale", "working"])
+@pytest.mark.parametrize("kind", ["flat", "margin", "send", "stale", "working", "unreadable"])
 async def test_exposure_evidence(wallet_case: WalletCase, kind: str) -> None:
     """The outage watch cannot assume flat.
 
@@ -648,8 +649,10 @@ async def test_exposure_evidence(wallet_case: WalletCase, kind: str) -> None:
     await case.observation("0", long="0.1" if kind == "margin" else "0")
     if kind == "send":
         await case.place(case.request(0.1))
-    if kind == "working":
+    if kind in {"working", "unreadable"}:
         case.venue.accept(case.request(0.1))
+        if kind == "unreadable":
+            case.venue.open = {"HAND": raw_order_by_hand(case.request(0.1))}
         await case.gate().refresh()
     if kind == "stale":
         async with case.primary.session() as session:

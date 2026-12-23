@@ -42,7 +42,7 @@ def test_listed_executions_leave_the_full_claim(filled: str) -> None:
     Then: The reservation claims the full sent quantity.
     """
     claims = exit_claims(_evidence(filled), [_sent()])
-    assert [claim.quantity for claim in claims] == [Decimal("0.6")]
+    assert claims == [_SELL]
 
 
 def test_unsent_reservation_claims_in_full() -> None:
@@ -54,7 +54,7 @@ def test_unsent_reservation_claims_in_full() -> None:
     """
     unsent = WalletReservation("sibling", _SELL, Decimal(60))
     claims = exit_claims(_evidence("0.3"), [unsent])
-    assert [claim.quantity for claim in claims] == [Decimal("0.6"), Decimal("0.3")]
+    assert claims == [_SELL, replace(_SELL, quantity=Decimal("0.3"))]
 
 
 _REPORTED_AT = datetime(2026, 1, 5, 12, tzinfo=UTC)
@@ -74,7 +74,7 @@ def test_open_reservation_claims_full_quantity_after_terminal_report(
     terminal = WalletTerminal(_REPORTED_AT, Decimal(filled))
     reported = replace(_sent(), terminal=terminal, settled=settled)
     claims = exit_claims(WalletEvidence({"BTC": Decimal("0.7")}, {}), [reported])
-    assert [item.quantity for item in claims] == [Decimal("0.6")]
+    assert claims == [_SELL]
 
 
 _STEP = Decimal("0.00000001")
