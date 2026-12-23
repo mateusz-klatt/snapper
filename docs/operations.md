@@ -1010,8 +1010,9 @@ settlement delay. Until then the guard waits. With the default delay of 60
 seconds, an order that Kraken never received ends by itself within about three
 minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
 that. A warning in the meantime that the dispatched command has no venue
-evidence is normal for such an order. Conflicting wallet activity requires
-review.
+evidence is normal for such an order. If Kraken shows the order after all, the
+guard closes again with the next account reading and stays closed until an owner
+reset. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command

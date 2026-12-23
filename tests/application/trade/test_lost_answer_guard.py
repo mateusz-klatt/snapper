@@ -103,6 +103,27 @@ async def _accepted(
         await case.command(case.request(0.1))
 
 
+async def _shown_after_the_release(
+    outage: _Outage, request: ExchangeOrderRequest, guard: OrderResolutionGuard
+) -> None:
+    """Kraken shows the order only after the guard has opened, so it closes again at once."""
+    case = outage.case
+    await case.refresh_after(100)
+    await guard.sweep()
+    assert guard.unresolved_orders() == []
+    case.venue.accept(case.venue.sent())
+
+    await case.refresh_after(100)
+
+    assert await case.facts(request.client_order_id) == {"started", "closed"}
+    assert await case.venue_id(request.client_order_id) is not None
+    with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+        await case.command(case.request(0.1))
+    await guard.sweep()
+    assert guard.unresolved_orders() == [request.client_order_id]
+    assert await _reason(case, request) == REJECTION_CONTRADICTED
+
+
 async def _assert_guard_follows_kraken(
     case: WalletCase, monkeypatch: pytest.MonkeyPatch, outcome: Outcome
 ) -> None:
@@ -124,7 +145,7 @@ async def _assert_guard_follows_kraken(
     case.venue.create_order.assert_awaited_once()
 
 
-@pytest.mark.parametrize("outcome", [_never_accepted, _accepted])
+@pytest.mark.parametrize("outcome", [_never_accepted, _accepted, _shown_after_the_release])
 async def test_guard_after_a_lost_answer_follows_kraken(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, outcome: Outcome
 ) -> None:
@@ -132,14 +153,14 @@ async def test_guard_after_a_lost_answer_follows_kraken(
 
     Given: A live order whose answer was lost and which the executor found nowhere.
     When: The wallet reads the account after the order's deadline and the settlement delay.
-    Then: The guard opens if Kraken never had the order, stays if it had, and nothing is sent
-        twice.
+    Then: The guard opens if Kraken never had the order, stays if it had, closes again if
+        Kraken shows the order later, and nothing is sent twice.
     """
     await _assert_guard_follows_kraken(wallet_case, monkeypatch, outcome)
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
-@pytest.mark.parametrize("outcome", [_never_accepted, _accepted])
+@pytest.mark.parametrize("outcome", [_never_accepted, _accepted, _shown_after_the_release])
 async def test_guard_after_a_lost_answer_follows_kraken_on_postgresql(
     monkeypatch: pytest.MonkeyPatch, outcome: Outcome
 ) -> None:
@@ -147,8 +168,8 @@ async def test_guard_after_a_lost_answer_follows_kraken_on_postgresql(
 
     Given: A live order in a PostgreSQL scratch schema whose answer was lost.
     When: The wallet reads the account after the order's deadline and the settlement delay.
-    Then: The guard opens if Kraken never had the order, stays if it had, and nothing is sent
-        twice.
+    Then: The guard opens if Kraken never had the order, stays if it had, closes again if
+        Kraken shows the order later, and nothing is sent twice.
     """
     async with wallet_admission_tests._postgresql_case(monkeypatch) as case:
         await _assert_guard_follows_kraken(case, monkeypatch, outcome)
