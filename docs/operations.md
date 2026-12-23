@@ -241,6 +241,13 @@ fills. Other instruments remain available. Contradictory shard or wallet
 ownership still fails global certification; cancels remain available for repair.
 Shards with a recorded startup recovery failure also refuse new execution;
 creating a manual owner cannot replace their uncertified position with flat state.
+
+The trader sends one alert per start and cause while it refuses live orders this
+way. If it refuses every order, or a fill had no owner, the alert goes to the
+owners of all live wallets and to everyone who may reset a live halt. If the
+recovery of one live market failed, it goes to the owners of that wallet and to
+the same resetters. A refused paper market is only logged.
+
 Restart recovery can restore a filled manual spot position from persisted
 executions or fully attributed venue fill events. It does not submit another
 order, close the position, or replace missing or corrupt execution evidence.
