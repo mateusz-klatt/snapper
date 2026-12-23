@@ -706,6 +706,83 @@ async def test_venue_history_without_a_checkpoint_stays_idle(
     assert await _open_checkpoints(repo) == 0
 
 
+def _order_event(event_type: str, **values: str | float | None) -> VenueEvent:
+    """Return one event of an earlier manual order in the same scope."""
+    event = _unnamed_event()
+    event.event_type = event_type
+    event.client_order_id = "manual-order"
+    event.exchange_order_id = "OVDHBI-LBZYK-NW2PD5"
+    event.status = None
+    for name, value in values.items():
+        setattr(event, name, value)
+    return event
+
+
+async def test_an_order_that_ended_unfilled_leaves_the_scope_untouched(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """The first round trip can follow a manual order that was cancelled unfilled.
+
+    Given: No checkpoint, and an accepted order that Kraken ended with nothing filled.
+    When: The buy claim runs.
+    Then: A flat checkpoint and a buy claim are committed.
+    """
+    await _close_checkpoint(repo)
+    await persist(repo, _order_event("order_accepted"))
+    await persist(repo, _order_event("order_terminal", status="canceled", cum_fill_size=0.0))
+    result = await advance_oneshot(repo, request())
+    assert result.envelope is not None
+    assert await _open_checkpoints(repo) == 1
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [("order_accepted", {})],
+        [("order_terminal", {"status": "canceled"})],
+        [("order_terminal", {"status": "canceled", "cum_fill_size": 0.00002})],
+        [
+            ("order_terminal", {"status": "canceled", "cum_fill_size": 0.0}),
+            ("fill_observed", {"status": "canceled", "fill_size": 0.00002}),
+        ],
+        [
+            ("order_terminal", {"status": "canceled", "cum_fill_size": 0.0}),
+            ("order_terminal_quantity", {"status": "canceled", "cum_fill_size": 0.00002}),
+        ],
+        [
+            ("order_accepted", {"exchange_order_id": "another"}),
+            ("order_terminal", {"status": "canceled", "cum_fill_size": 0.0}),
+        ],
+        [("order_terminal", {"status": "canceled", "cum_fill_size": 0.0, "client_order_id": ""})],
+    ],
+    ids=[
+        "still-works",
+        "quantity-not-proven",
+        "partly-filled",
+        "late-fill",
+        "quantity-corrected",
+        "another-order-id",
+        "no-identity",
+    ],
+)
+async def test_an_order_without_a_proven_empty_end_keeps_the_scope_touched(
+    repo: SQLAlchemyRepository, history: list[tuple[str, dict[str, str | float]]]
+) -> None:
+    """Only a proven end with nothing filled is left out of the venue history.
+
+    Given: No checkpoint, and an earlier order whose empty end isn't proven.
+    When: The buy claim runs.
+    Then: No journal row and no open checkpoint are written.
+    """
+    await _close_checkpoint(repo)
+    for event_type, values in history:
+        await persist(repo, _order_event(event_type, **values))
+    result = await advance_oneshot(repo, request())
+    assert result.envelope is None
+    assert await journal(repo) is None
+    assert await _open_checkpoints(repo) == 0
+
+
 async def test_submit_rechecks_the_loaded_revision(repo: SQLAlchemyRepository) -> None:
     """Venue submit incidents when the loaded revision no longer matches.
 
