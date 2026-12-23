@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.exc import OperationalError
 
+from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.plans import service as plan_service
 from snapper.application.plans.bracket import BracketEvaluator
@@ -275,7 +276,13 @@ async def _insert_protective_plan(
         "instrument_public_id": HALT_INSTRUMENT,
         "exchange": "kraken",
         "mode": "live",
-        "shard_key": f"kraken.{HALT_MARKET}.live.{HALT_WALLET}",
+        "shard_key": compute_shard_key(
+            instrument=HALT_MARKET,
+            exchange="kraken",
+            mode="live",
+            wallet_public_id=HALT_WALLET,
+            strategy_tag=None,
+        ),
         "wallet_public_id": HALT_WALLET,
         "total_quantity": quantity,
         "side": side,
