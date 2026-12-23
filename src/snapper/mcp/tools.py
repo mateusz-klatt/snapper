@@ -13,7 +13,8 @@ matches the action:
 - ``READ_SYSTEM_STATUS`` for ``market_data_health``.
 - ``READ_SIGNALS`` for ``list_recent_signals``, ``list_ai_reviews`` and
   ``get_ai_review_aftermath``.
-- ``READ_MARKET_VIEWS`` for ``get_latest_research``.
+- ``READ_MARKET_VIEWS`` for ``get_latest_research``, ``list_market_views``,
+  ``get_market_view`` and ``list_research_rounds``.
 - ``SUBMIT_MARKET_VIEW`` for ``submit_market_view`` and ``list_pending_research_rounds``.
 - ``CREATE_ORDERS`` for ``submit_manual_order``.
 - ``SUBMIT_AI_REVIEW_DECISION`` for ``submit_ai_review_decision`` and ``list_pending_ai_reviews``,
@@ -115,7 +116,6 @@ from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import MarketViewInsertRow
-from snapper.data.repository_types import MarketViewRow
 from snapper.data.repository_types import MarketViewSourceInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PositionCycleRow
@@ -128,6 +128,7 @@ from snapper.mcp.auth import ensure_operator_in_claims
 from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
 from snapper.mcp.history_tools import register_history_tools
+from snapper.mcp.history_tools import serialize_market_view
 from snapper.mcp.market_data_health import register_market_data_health_tools
 from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
@@ -534,44 +535,6 @@ def _serialize_signal_row(row: SignalRow) -> dict[str, Any]:
         "fired_at": row["fired_at"].isoformat(),
         "wallet_public_id": row["wallet_public_id"],
         "operator_public_id": row["operator_public_id"],
-    }
-
-
-def _serialize_market_view_row(row: MarketViewRow) -> JsonObject:
-    """JSON-serialise a complete market view and its ordered sources."""
-    return {
-        "public_id": row["public_id"],
-        "research_round_public_id": row["research_round_public_id"],
-        "trigger": row["trigger"],
-        "status": row["status"],
-        "as_of": row["as_of"].isoformat(),
-        "submitted_at": row["submitted_at"].isoformat(),
-        "valid_until": row["valid_until"].isoformat(),
-        "regime": row["regime"],
-        "bias": row["bias"],
-        "confidence": row["confidence"],
-        "horizon_hours": row["horizon_hours"],
-        "key_risks": list(row["key_risks"]),
-        "next_events": [
-            {
-                "when_utc": event["when_utc"].isoformat(),
-                "name": event["name"],
-                "severity": event["severity"],
-            }
-            for event in row["next_events"]
-        ],
-        "rationale": row["rationale"],
-        "sources": [
-            {
-                "public_id": source["public_id"],
-                "market_view_public_id": source["market_view_public_id"],
-                "ordinal": source["ordinal"],
-                "url": source["url"],
-                "title": source["title"],
-                "retrieved_at": source["retrieved_at"].isoformat(),
-            }
-            for source in row["sources"]
-        ],
     }
 
 
@@ -1560,7 +1523,7 @@ async def _get_latest_research_tool(
         message="Returned the current market view.",
         details=cast(
             JsonObject,
-            sanitize_output({"market_view": _serialize_market_view_row(market_view)}),
+            sanitize_output({"market_view": serialize_market_view(market_view)}),
         ),
     )
 

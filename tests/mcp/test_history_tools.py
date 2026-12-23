@@ -1,4 +1,4 @@
-"""Tests for the read-only MCP tools that show earlier AI reviews."""
+"""Tests for the read-only MCP tools that show earlier AI reviews and market views."""
 
 import json
 from collections.abc import Generator
@@ -18,6 +18,7 @@ from mcp.types import CallToolResult
 from mcp.types import TextContent
 from sqlalchemy import update
 
+from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.auth.scope_grant_service import ScopeGrantService
@@ -35,7 +36,11 @@ from snapper.data.models import UserOperatorMembership
 from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import MarketViewInsertRow
+from snapper.data.repository_types import MarketViewRow
+from snapper.data.repository_types import MarketViewSourceInsertRow
 from snapper.mcp.history_tools import AiReviewFilters
+from snapper.mcp.history_tools import _market_view_status
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
 from snapper.mcp.tools import register_mcp_tools
@@ -43,6 +48,16 @@ from tests.mcp.raw_dispatch import call_raw_tool
 
 _REVIEWS = "list_ai_reviews"
 _AFTERMATH = "get_ai_review_aftermath"
+_VIEWS = "list_market_views"
+_VIEW = "get_market_view"
+_ROUNDS = "list_research_rounds"
+_LATEST = "get_latest_research"
+_HISTORY_CALLS: tuple[tuple[str, JsonObject], ...] = (
+    (_REVIEWS, {}),
+    (_VIEWS, {}),
+    (_VIEW, {"market_view_public_id": "019b0000-0000-7000-8000-000000000001"}),
+    (_ROUNDS, {}),
+)
 _START = datetime(2026, 12, 1, 12, tzinfo=UTC)
 _SEEDED = _START - timedelta(days=30)
 _SECRET = "SECRET-TEXT"
@@ -714,12 +729,12 @@ async def test_filters_may_arrive_as_text(world: _World, filters: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", [_REVIEWS])
+@pytest.mark.parametrize(("name", "arguments"), _HISTORY_CALLS)
 @pytest.mark.parametrize(
     "role", [UserRole.AI_REVIEWER, UserRole.AI_RESEARCHER, UserRole.AI_DELEGATE]
 )
 async def test_agents_that_write_cannot_call_the_history(
-    world: _World, name: str, role: UserRole
+    world: _World, name: str, arguments: JsonObject, role: UserRole
 ) -> None:
     """The agents for reviews and research keep the tools of their own job.
 
@@ -729,10 +744,36 @@ async def test_agents_that_write_cannot_call_the_history(
     """
     server = _server(world.repo, _claims(world.assistant, role, full=True))
 
-    envelope = await _call(server, name, {})
+    envelope = await _call(server, name, arguments)
 
     assert (envelope["success"], envelope["error_code"]) == (False, "permission_denied")
     assert envelope["details"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing", "refused"),
+    [
+        (Permission.READ_SIGNALS, {_REVIEWS}),
+        (Permission.READ_MARKET_VIEWS, {_VIEWS, _VIEW, _ROUNDS}),
+    ],
+)
+async def test_login_needs_the_read_permission_of_each_tool(
+    world: _World, missing: Permission, refused: set[str]
+) -> None:
+    """A narrower token loses exactly the tools that need the missing permission.
+
+    Given: The token of an assistant without one of its read permissions.
+    When: It calls every history tool.
+    Then: Only the tools that need this permission answer ``permission_denied``.
+    """
+    claims = _claims(world.assistant)
+    narrow = [value for value in claims.permissions or [] if value != missing.value]
+    server = _server(world.repo, claims.model_copy(update={"permissions": narrow}))
+
+    codes = {name: (await _call(server, name, call))["error_code"] for name, call in _HISTORY_CALLS}
+
+    assert {name for name, code in codes.items() if code == "permission_denied"} == refused
 
 
 @pytest.mark.asyncio
@@ -751,14 +792,268 @@ async def test_login_without_a_delegate_gets_no_reviews(world: _World) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", [_REVIEWS])
-async def test_history_is_unavailable_before_startup(name: str) -> None:
+@pytest.mark.parametrize(("name", "arguments"), _HISTORY_CALLS)
+async def test_history_is_unavailable_before_startup(name: str, arguments: JsonObject) -> None:
     """A call before the server is ready gets a clear answer.
 
     Given: No repository yet.
     When: The assistant calls a history tool.
     Then: The answer is ``service_unavailable``.
     """
-    envelope = await _call(_server(None, _claims("user")), name, {})
+    envelope = await _call(_server(None, _claims("user")), name, arguments)
 
     assert (envelope["success"], envelope["error_code"]) == (False, "service_unavailable")
+
+
+def _view(round_public_id: str, now: datetime, start: int, end: int) -> MarketViewInsertRow:
+    """Build a market view that is valid between two hours relative to now."""
+    return {
+        "research_round_public_id": round_public_id,
+        "as_of": now + timedelta(hours=start),
+        "valid_until": now + timedelta(hours=end),
+        "regime": "neutral",
+        "bias": "longs_ok",
+        "confidence": 0.75,
+        "horizon_hours": 12,
+        "key_risks": ["Inflation"],
+        "next_events": [
+            {"when_utc": now + timedelta(hours=3), "name": "CPI release", "severity": "high"}
+        ],
+        "rationale": f"Reasons for {start} to {end}",
+    }
+
+
+async def _store_view(
+    repo: SQLAlchemyRepository, now: datetime, start: int, end: int, submitted: int
+) -> str:
+    """Finish a new research round with one market view.
+
+    Args:
+        repo: Repository of the test.
+        now: Time to which the hours refer.
+        start: Hour at which the view starts.
+        end: Hour at which the view ends.
+        submitted: Hour at which the agent sent the view.
+
+    Returns:
+        ID of the market view.
+    """
+    sent_at = now + timedelta(hours=submitted)
+    round_public_id = await repo.create_ai_research_round(
+        {"trigger": "periodic", "created_at": sent_at}
+    )
+    sources: list[MarketViewSourceInsertRow] = [
+        {"url": f"https://example.com/{name}", "title": name, "retrieved_at": sent_at}
+        for name in ("second", "first")
+    ]
+    return await repo.insert_market_view(
+        _view(round_public_id, now, start, end), sources, submitted_at=sent_at
+    )
+
+
+@pytest.mark.asyncio
+async def test_market_views_say_whether_they_count_now(world: _World) -> None:
+    """Exactly one view is current, and it is the one of ``get_latest_research``.
+
+    Given: A view that is over, one that a newer view replaced, the newest valid
+        view, and one that starts in an hour.
+    When: The assistant lists the views and opens each one by its ID.
+    Then: List and detail give the same status, the newest view comes first, and
+        only the view of ``get_latest_research`` is current.
+    """
+    now = datetime.now(UTC)
+    expired = await _store_view(world.repo, now, -10, -2, submitted=-10)
+    replaced = await _store_view(world.repo, now, -5, 5, submitted=-5)
+    current = await _store_view(world.repo, now, -2, 5, submitted=-2)
+    upcoming = await _store_view(world.repo, now, 1, 5, submitted=-1)
+    server = _server(world.repo, _claims(world.assistant))
+
+    details = cast(JsonObject, (await _call(server, _VIEWS, {}))["details"])
+    views = cast(list[JsonObject], details["market_views"])
+
+    expected = {
+        upcoming: "upcoming",
+        current: "current",
+        replaced: "replaced",
+        expired: "expired",
+    }
+    assert [(view["public_id"], view["status"]) for view in views] == list(expected.items())
+    for public_id, status in expected.items():
+        envelope = await _call(server, _VIEW, {"market_view_public_id": public_id})
+        opened = cast(JsonObject, cast(JsonObject, envelope["details"])["market_view"])
+        assert (opened["public_id"], opened["status"]) == (public_id, status)
+        assert envelope["message"] == f"Returned a market view with the status {status}."
+    latest = cast(JsonObject, (await _call(server, _LATEST, {}))["details"])
+    assert cast(JsonObject, latest["market_view"])["public_id"] == current
+
+
+@pytest.mark.asyncio
+async def test_expired_view_is_never_shown_as_valid(world: _World) -> None:
+    """Without a valid view, no tool calls the last one current.
+
+    Given: Only one view, and it ended an hour ago.
+    When: The assistant lists it, opens it and asks for the latest research.
+    Then: The status is ``expired`` twice, and there is no latest research.
+    """
+    public_id = await _store_view(world.repo, datetime.now(UTC), -10, -1, submitted=-10)
+    server = _server(world.repo, _claims(world.assistant))
+
+    listed = cast(JsonObject, (await _call(server, _VIEWS, {}))["details"])
+    opened = await _call(server, _VIEW, {"market_view_public_id": public_id})
+    latest = cast(JsonObject, (await _call(server, _LATEST, {}))["details"])
+
+    assert [view["status"] for view in cast(list[JsonObject], listed["market_views"])] == [
+        "expired"
+    ]
+    detail = cast(JsonObject, cast(JsonObject, opened["details"])["market_view"])
+    assert detail["status"] == "expired"
+    assert latest["market_view"] is None
+
+
+@pytest.mark.parametrize(
+    ("valid_until", "as_of", "submitted_at", "status"),
+    [
+        (0, -2, -2, "expired"),
+        (1, -2, -2, "replaced"),
+        (1, 0, 0, "replaced"),
+        (2, 1, -2, "upcoming"),
+        (2, -2, 1, "upcoming"),
+        (-1, 1, 1, "expired"),
+    ],
+)
+def test_view_that_is_not_current_has_the_right_reason(
+    valid_until: int, as_of: int, submitted_at: int, status: str
+) -> None:
+    """The limits are those of ``get_latest_research``, to the second.
+
+    Given: A view that isn't current, with times in seconds relative to now.
+    When: Its status is worked out.
+    Then: A view that ends now is over, and one that starts now has started.
+    """
+    now = _START
+    row = cast(
+        MarketViewRow,
+        {
+            "public_id": "view",
+            "valid_until": now + timedelta(seconds=valid_until),
+            "as_of": now + timedelta(seconds=as_of),
+            "submitted_at": now + timedelta(seconds=submitted_at),
+        },
+    )
+
+    assert _market_view_status(row, "another", now) == status
+    assert _market_view_status(row, None, now) == status
+
+
+@pytest.mark.asyncio
+async def test_list_is_short_and_detail_is_complete(world: _World) -> None:
+    """The list has sources and times, the detail also has the reasons.
+
+    Given: One valid market view with two sources.
+    When: The assistant lists it and opens it.
+    Then: The list leaves out the reasons, the risks and the events. The detail
+        has the same fields as the latest research. The sources keep their order.
+    """
+    now = datetime.now(UTC)
+    public_id = await _store_view(world.repo, now, -2, 5, submitted=-2)
+    server = _server(world.repo, _claims(world.assistant))
+
+    listed = cast(JsonObject, (await _call(server, _VIEWS, {"limit": 1}))["details"])
+    opened = cast(
+        JsonObject, (await _call(server, _VIEW, {"market_view_public_id": public_id}))["details"]
+    )
+    latest = cast(JsonObject, (await _call(server, _LATEST, {}))["details"])
+
+    short = cast(list[JsonObject], listed["market_views"])[0]
+    full = cast(JsonObject, opened["market_view"])
+    assert set(full) - set(short) == {"rationale", "key_risks", "next_events"}
+    assert {name: full[name] for name in short} == short
+    assert {**full, "status": "completed"} == latest["market_view"]
+    assert full["rationale"] == "Reasons for -2 to 5"
+    sources = cast(list[JsonObject], short["sources"])
+    assert [source["title"] for source in sources] == ["second", "first"]
+    assert datetime.fromisoformat(cast(str, listed["checked_at"])) >= now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("public_id", ["019b0000-0000-7000-8000-000000000001", "no-id", "null"])
+async def test_unknown_market_view_is_not_found(world: _World, public_id: str) -> None:
+    """An ID that doesn't exist and a text that is no ID get the same answer.
+
+    Given: One stored market view.
+    When: The assistant asks for another ID.
+    Then: The answer is ``market_view_not_found`` with the ID that was sent.
+    """
+    await _store_view(world.repo, datetime.now(UTC), -2, 5, submitted=-2)
+    server = _server(world.repo, _claims(world.assistant))
+
+    envelope = await _call(server, _VIEW, {"market_view_public_id": public_id})
+
+    assert envelope == {
+        "success": False,
+        "error_code": "market_view_not_found",
+        "message": "There is no market view with this ID.",
+        "details": {"market_view_public_id": public_id},
+    }
+
+
+@pytest.mark.asyncio
+async def test_rounds_say_what_became_of_them(world: _World) -> None:
+    """The rounds come newest first with a status in plain words.
+
+    Given: A round that a newer one replaced, one that got its view, one that
+        nobody answered, and one that still waits.
+    When: The assistant lists all rounds, and then only the newest two.
+    Then: Every round has its status, and the finished one leads to its view.
+    """
+    now = datetime.now(UTC)
+    repo = world.repo
+    replaced = await repo.create_ai_research_round(
+        {"trigger": "event", "created_at": now - timedelta(hours=9)}
+    )
+    await _store_view(repo, now, -8, 5, submitted=-8)
+    unanswered = await repo.create_ai_research_round(
+        {"trigger": "periodic", "created_at": now - timedelta(hours=4)}
+    )
+    ended = now - timedelta(hours=3)
+    assert await repo.transition_ai_research_round_status(
+        unanswered, expected_status="pending", new_status="expired", transitioned_at=ended
+    )
+    waiting = await repo.create_ai_research_round({"trigger": "manual", "created_at": now})
+    server = _server(repo, _claims(world.assistant))
+
+    details = cast(JsonObject, (await _call(server, _ROUNDS, {}))["details"])
+    rounds = cast(list[JsonObject], details["rounds"])
+    newest = cast(JsonObject, (await _call(server, _ROUNDS, {"limit": 2}))["details"])
+    views = cast(JsonObject, (await _call(server, _VIEWS, {}))["details"])
+
+    finished = cast(list[JsonObject], views["market_views"])[0]["research_round_public_id"]
+    assert [(item["research_round_public_id"], item["status"]) for item in rounds] == [
+        (waiting, "waiting"),
+        (unanswered, "expired"),
+        (finished, "finished"),
+        (replaced, "replaced"),
+    ]
+    assert rounds[0] == {
+        "research_round_public_id": waiting,
+        "trigger": "manual",
+        "status": "waiting",
+        "created_at": now.isoformat(),
+        "resolved_at": None,
+    }
+    assert rounds[1]["resolved_at"] == ended.isoformat()
+    assert newest["rounds"] == rounds[:2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [_VIEWS, _ROUNDS])
+@pytest.mark.parametrize("limit", [0, 101, "10"])
+async def test_history_limit_has_bounds(world: _World, name: str, limit: int | str) -> None:
+    """The lists refuse a limit outside of 1 to 100.
+
+    Given: A limit that is too small, too large or a text.
+    When: The assistant sends it.
+    Then: The call fails before anything is read.
+    """
+    with pytest.raises(ToolError, match="limit"):
+        await _call(_server(world.repo, _claims(world.assistant)), name, {"limit": limit})

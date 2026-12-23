@@ -32,12 +32,12 @@ def _require_validator() -> _ScopeValidator:
     return validator
 
 
-def test_oauth_scope_policy_covers_catalog_with_twelve_base_read_tools() -> None:
+def test_oauth_scope_policy_covers_catalog_with_fifteen_base_read_tools() -> None:
     """Verify every MCP tool has one explicit OAuth scope contract.
 
     Given the authoritative internal tool visibility catalog,
     When OAuth scope mappings are compared and read-only entries counted,
-    Then every tool is covered and exactly twelve require only snapper.read.
+    Then every tool is covered and exactly fifteen require only snapper.read.
     """
     assert set(TOOL_OAUTH_SCOPES) == set(MCP_TOOL_VISIBILITY_POLICY)
     read_tools = {
@@ -45,7 +45,7 @@ def test_oauth_scope_policy_covers_catalog_with_twelve_base_read_tools() -> None
         for tool_name, required_scopes in TOOL_OAUTH_SCOPES.items()
         if required_scopes == {SNAPPER_READ}
     }
-    assert len(read_tools) == 12
+    assert len(read_tools) == 15
     assert "market_data_health" in read_tools
     assert {
         "submit_manual_order",
