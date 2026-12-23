@@ -151,26 +151,41 @@ concurrent workers do not race on the registry setting rows.
 
 ### Paper trading fees
 
-The trader reads `PAPER_FEE_BPS` to size paper orders, and the paper
-executor reads it to charge fees on fills. After changing it in `.env`,
-restart both services together. If you restart only one, the fee used
-for sizing can differ from the fee charged on fills.
+The fee depends on the venue that a paper instrument takes its prices
+from:
 
-The default is 80 basis points (0.80%) per side. Set it to `0` for
-fee-free fills. The rate must be finite and non-negative. Changing it
-leaves earlier trades and live orders unchanged.
+| Setting | Applies to | Default per side |
+|---|---|---|
+| `PAPER_FUTURES_FEE_BPS` | Kraken Futures | 5 basis points (0.05%) |
+| `PAPER_FEE_BPS` | everything else | 80 basis points (0.80%) |
+
+The trader reads both to size paper orders, and the paper executor reads
+them to charge fees on fills. After changing one in `.env`, restart both
+services together. If you restart only one, the fee used for sizing can
+differ from the fee charged on fills.
+
+Set a rate to `0` for fee-free fills. The rates must be finite and
+non-negative. Changing them leaves earlier trades and live orders
+unchanged.
 
 The simulator charges the same rate on market and limit orders because
 it cannot tell whether a limit order rested on the book. Each fill costs
-`filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
-currency. For example, buying and selling the same amount of BTC for
-1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
-net P&L both fall by 16 EUR.
+`filled quantity × fill price × rate / 10,000` in the quote currency. For
+example, buying and selling the same amount of BTC for 1,000 EUR each way
+costs 8 EUR per fill at 80 basis points. Cash and net P&L both fall by
+16 EUR.
+
+The venue is the `source_exchange` of the paper instrument. When the
+trader creates the instrument, it records Kraken Spot if Kraken Spot lists
+the symbol, and otherwise the only live venue that does. If several other
+venues list it, or none, it records nothing and logs a warning. Such an
+instrument pays `PAPER_FEE_BPS` and has no market value in the P&L.
 
 Derivative fees follow the same paper cash model as order sizing and
 portfolio accounting. Paper trading values both linear and inverse
 contracts at quantity times price, with a multiplier of one. It does
-not use the venue's contract notional or simulate margin or settlement.
+not use the venue's contract notional or simulate margin, settlement or
+the funding payments of perpetuals.
 
 Snapper looks up the quote currency by native symbol, then by registered
 alias. This works for tickers such as `AAPL` and contracts such as

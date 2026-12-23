@@ -65,7 +65,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
-from snapper.infrastructure.exchanges.paper_fees import paper_fee
+from snapper.infrastructure.exchanges.paper_fees import paper_fee_terms
 
 _NOT_CONNECTED_MSG = "PaperExchangeClient not connected"
 _REPO_REQUIRED_MSG = "Repository required for paper market data"
@@ -427,8 +427,8 @@ class PaperExchangeClient(ExchangeClientBase):
                     f"market order unpriceable, refusing a 0.0 fill"
                 )
                 return
-            rate = get_bootstrap_settings().paper_fee_rate
-            fee = await paper_fee(self.repository, self.source_exchange, order, fill_price, rate)
+            terms = await paper_fee_terms(self.repository, self.source_exchange, order.symbol)
+            rate = get_bootstrap_settings().paper_fee_rate(terms.venue)
             if not self._order_still_fillable(order):
                 return
             execution = ExecutionUpdate(
@@ -445,7 +445,7 @@ class PaperExchangeClient(ExchangeClientBase):
                 average_price=fill_price,
                 last_price=fill_price,
             )
-            self._apply_paper_fee(order, execution, fee, rate)
+            self._apply_paper_fee(order, execution, terms.fee(order, fill_price, rate), rate)
             order.status = ExchangeOrderStatusEnum.CLOSED
             order.filled = order.amount
             order.remaining = 0.0

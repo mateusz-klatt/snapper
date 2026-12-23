@@ -358,27 +358,37 @@ class TestEngineConfigModelDefaults:
 
 
 @pytest.mark.parametrize(
-    ("exchange", "paper_fee_bps", "expected_rate"),
+    ("exchange", "source", "expected_rate"),
     [
-        (ExchangeEnum.PAPER, 80.0, 0.008),
-        (ExchangeEnum.PAPER, 0.0, 0.0002),
-        (ExchangeEnum.KRAKEN, 80.0, 0.0002),
+        (ExchangeEnum.PAPER, None, 0.008),
+        (ExchangeEnum.PAPER, ExchangeEnum.KRAKEN, 0.008),
+        (ExchangeEnum.PAPER, ExchangeEnum.KRAKEN_FUTURES, 0.0005),
+        (ExchangeEnum.PAPER, ExchangeEnum.POLYGON, 0.0002),
+        (ExchangeEnum.KRAKEN, None, 0.0002),
     ],
 )
 def test_opening_cash_cap_reserves_paper_fee(
     exchange: OrderExchange,
-    paper_fee_bps: float,
+    source: ExchangeEnum | None,
     expected_rate: float,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reserve enough cash for a simulated buy without changing live sizing.
 
-    Given: A buy that would use all available cash,
+    Given: A buy that would use all available cash, on paper for several source venues,
     When: The engine caps its size,
-    Then: The paper fee can increase the existing fee reserve only for paper.
+    Then: The venue's paper fee can increase the existing fee reserve only for paper.
     """
-    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", paper_fee_bps)
-    engine = TradingEngineService("BTC-USD", execution_socket=MagicMock(), exchange=exchange)
+    monkeypatch.setattr(
+        get_bootstrap_settings(), "paper_fee_bps", 0.0 if source == ExchangeEnum.POLYGON else 80.0
+    )
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
+    engine = TradingEngineService(
+        "BTC-USD",
+        execution_socket=MagicMock(),
+        exchange=exchange,
+        instrument_specs={"BTC-USD": {"source_exchange": source}},
+    )
     quantity = engine._cap_opening_size(100, 100.0)
     assert quantity * 100.0 * (1 + expected_rate) == pytest.approx(9990.0)
 

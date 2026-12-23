@@ -145,6 +145,7 @@ from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import RefusedFillEvidence
 from snapper.data.order_resolution_store import guard_row_for_order
+from snapper.data.paper_source_venue import missing_paper_source
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import PairedLegOrderScope
 from snapper.data.repository import SQLAlchemyRepository
@@ -5021,12 +5022,19 @@ class TraderCoordinator(RegisterableProcess):
             if not isinstance(inst_pid, str) or not inst_pid:
                 return {instrument: sizing} if paper else {}
             spec = await self.repository.get_instrument_spec(inst_pid, as_of=now)
+            route = (
+                await self.repository.get_instrument_tick_route(inst_pid, as_of=now)
+                if paper
+                else None
+            )
         except Exception:
             logger.opt(exception=True).debug(
                 "InstrumentSpec lookup failed for {}/{}", instrument, exchange
             )
             return {instrument: sizing} if paper else {}
         sizing["public_id"] = inst_pid
+        if route is not None:
+            sizing["source_exchange"] = route["source_exchange"]
         if isinstance(spec, dict):
             self._populate_instrument_sizing(sizing, spec, paper=paper)
         return {instrument: sizing}
@@ -8315,7 +8323,8 @@ class TraderCoordinator(RegisterableProcess):
 
         Creates or updates the instrument record with base/quote currencies.
         Resolves Symbol.public_id so the Instrument carries the stable
-        symbol identity key.
+        symbol identity key. A paper instrument also gets its source venue,
+        unless one is already recorded.
 
         Args:
             instrument: Symbol string (e.g., "BTC-USD" or "BTC/USD").
@@ -8328,12 +8337,16 @@ class TraderCoordinator(RegisterableProcess):
                 f"ZMQTrader: No active Symbol row for {instrument}, skipping instrument upsert"
             )
             return
+        source = None
+        if exchange == ExchangeEnum.PAPER and isinstance(self.repository, SQLAlchemyRepository):
+            source = await missing_paper_source(self.repository, symbol_pid)
         await self.repository.ensure_instrument(
             symbol_public_id=symbol_pid,
             exchange=exchange,
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence("instruments"),
             timestamp=now,
+            source_exchange=source,
         )
 
     def _setup_external_execution(self) -> None:
