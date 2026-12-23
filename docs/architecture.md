@@ -1111,6 +1111,9 @@ Five order-safety layers sit on the dispatch path:
   (`find_order_by_client_id`: could-not-check never counts as
   venue-says-no); a found order is adopted, two consecutive
   authoritative absences reject safely, anything else stays parked.
+  On Kraken spot an absence after a lost answer counts only from 60 seconds
+  after the failure: Kraken may accept the request until the 30-second deadline
+  sent with it, and its clock may differ from ours by up to 30 seconds.
   The recon loop verifies parked entries each cycle under a per-cycle
   fairness cap with index-based rotation (a large parked set rotates
   through verification rounds instead of starving its tail or blowing
