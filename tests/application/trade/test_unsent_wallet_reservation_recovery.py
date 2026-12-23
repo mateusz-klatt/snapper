@@ -21,12 +21,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.pool import ConnectionPoolEntry
 from sqlalchemy.pool import PoolProxiedConnection
 
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
+from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
@@ -37,6 +41,7 @@ from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import close_and_insert_existing
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from tests.application.trade import test_live_wallet_admission as wallet_admission_tests
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
@@ -546,6 +551,83 @@ async def test_probe_admission_preserved_while_closed_probe_replay_skips_observa
         await wallet_case.gate(wallet_case.rival).submit(closed_request, probe=True)
     wallet_case.venue.create_order.assert_not_awaited()
     assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("status", ["failed", "rejected", "cancelled", "expired"])
+async def test_next_order_gets_the_room_of_one_that_was_never_sent(
+    wallet_case: WalletCase, status: str
+) -> None:
+    """A dead order frees its room at once, not with the next account reading.
+
+    Given: An order that takes the rest of the wallet's cap and ends before it is sent.
+    When: Another order needs the same room, and the account isn't read in between.
+    Then: It is admitted, the dead one is closed as never sent, and its late frame sends nothing.
+    """
+    await wallet_case.observation("0.8")
+    dead = wallet_case.request(0.2)
+    await _change_status(wallet_case, await wallet_case.command(dead), status)
+    following = await wallet_case.other_buy(0.2)
+    wallet_case.venue.calls.clear()
+
+    assert await wallet_case.command(following, wallet_case.rival)
+
+    assert await _is_closed_as_never_sent(wallet_case, dead.client_order_id)
+    assert await wallet_case.facts(following.client_order_id) == set()
+    await _submit_refuses(wallet_case.gate(), dead)
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert wallet_case.venue.calls == []
+
+
+@pytest.mark.parametrize("state", ["created", "dispatched", "known to Kraken"])
+async def test_order_that_may_still_live_keeps_its_room(
+    wallet_case: WalletCase, state: str
+) -> None:
+    """Only an order that is certainly over gives its room away.
+
+    Given: An order that takes the rest of the wallet's cap. It is still on its way, or its
+        command failed although Kraken lists the order.
+    When: Another order needs the same room.
+    Then: It is refused, and the first reservation stays open.
+    """
+    await wallet_case.observation("0.8")
+    first = wallet_case.request(0.2)
+    command_id = await wallet_case.command(first)
+    if state == "dispatched":
+        await _change_status(wallet_case, command_id, state)
+    if state == "known to Kraken":
+        await _change_status(wallet_case, command_id, "failed")
+        wallet_case.venue.accept(first)
+        await wallet_case.gate().refresh()
+
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
+        await wallet_case.command(await wallet_case.other_buy(0.2), wallet_case.rival)
+
+    assert await wallet_case.facts(first.client_order_id) == set()
+
+
+async def test_exit_replaces_a_dead_one_without_another_account_reading(
+    wallet_case: WalletCase,
+) -> None:
+    """An exit that ended before it was sent doesn't hold back the next one.
+
+    Given: A halted wallet and a sale of everything it holds.
+    When: The same sale is asked for again, before and after the first one expired.
+    Then: It waits while the first one may still be sent, and passes as soon as that is over.
+    """
+    await wallet_case.set_value(LIVE_MAX_ORDER_NOTIONAL_EUR, "200")
+    await wallet_case.observation("1")
+    await wallet_admission_tests._store_cash_position(wallet_case, 1.0)
+    await wallet_admission_tests._stop(wallet_case.rival)
+    first = wallet_case.request(1, OrderSideEnum.SELL)
+    command_id = await wallet_case.command(first)
+    again = wallet_case.request(1, OrderSideEnum.SELL)
+    with pytest.raises(CapsViolationError, match=LIVE_HALT_REDUCTION_UNPROVEN):
+        await wallet_case.command(again)
+
+    await _change_status(wallet_case, command_id, "expired")
+
+    assert await wallet_case.command(again)
+    assert await _is_closed_as_never_sent(wallet_case, first.client_order_id)
 
 
 @pytest.mark.parametrize("operation", ["submit", "refresh"])
