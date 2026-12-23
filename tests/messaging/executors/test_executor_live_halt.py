@@ -1373,20 +1373,26 @@ async def test_unproven_cap_exemption_only_delays_a_reduction(
 
 
 @pytest.mark.parametrize(
-    ("code", "sent"), [(LIVE_WALLET_EXIT_CONTESTED, 2), (LIVE_WALLET_EXIT_NOT_COVERED, 1)]
+    ("code", "sent"),
+    [
+        (LIVE_WALLET_EXIT_CONTESTED, 2),
+        (LIVE_WALLET_EXPOSURE_UNVERIFIABLE, 2),
+        (LIVE_WALLET_EXIT_NOT_COVERED, 1),
+    ],
 )
-async def test_contested_exit_is_sent_again_without_a_halt(
+async def test_undecided_exit_is_sent_again_without_a_halt(
     halt_repo: SQLAlchemyRepository,
     executor: _HaltExecutor,
     venue: MagicMock,
     code: str,
     sent: int,
 ) -> None:
-    """Retry a close that another order still contests, but not one the wallet can't cover.
+    """Retry a close that the wallet can't prove yet, but not one it can't cover.
 
     Given: No halt, a cash long and a send claim that refuses a closing sell once.
     When: The executor processes the sell and its retries end.
-    Then: A contested sell reaches the venue adapter again. An uncovered one is final.
+    Then: A sell that is contested, or whose account couldn't be read, reaches the venue
+        adapter again. An uncovered one is final.
     """
     await seed_position(halt_repo, 1)
     order = await _queued(halt_repo, halt_order("order", status="created", age=timedelta(0)))
@@ -1396,6 +1402,41 @@ async def test_contested_exit_is_sent_again_without_a_halt(
     assert ("order" in executor.pending_orders) is (sent == 2)
     await _drain(executor)
     assert venue.create_order.await_count == sent
+
+
+@pytest.mark.parametrize(
+    ("side", "leverage"),
+    [("buy", None), ("sell", 2)],
+    ids=["cash_buy", "leveraged_sell_without_reduce_only"],
+)
+async def test_entry_is_not_sent_again_when_the_wallet_is_unread(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    side: str,
+    leverage: int | None,
+) -> None:
+    """Hold an order that can add exposure after a single failed account read.
+
+    Given: A buy, or a leveraged sell without reduce-only, and an account that can't be read once.
+    When: The executor processes the order.
+    Then: It makes one attempt and plans no other. The command keeps its state without a refusal.
+    """
+    command = halt_order(
+        "order", side=side, status="dispatched", age=timedelta(0), leverage=leverage
+    )
+    order = await _queued(halt_repo, command)
+    accepted = venue.create_order.return_value
+    venue.create_order.side_effect = [
+        LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE),
+        accepted,
+    ]
+    await executor._process_order(order)
+    assert not executor._live_halt_retry_tasks
+    assert "order" not in executor.pending_orders
+    venue.create_order.assert_awaited_once()
+    assert not await halt_repo.get_order_lifecycle_events(["order"])
+    assert (await _command(halt_repo, command.public_id)).status == "dispatched"
 
 
 @pytest.mark.parametrize("recovers", [True, False], ids=["restored", "exhausted"])

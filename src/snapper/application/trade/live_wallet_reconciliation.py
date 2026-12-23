@@ -46,7 +46,13 @@ from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedEr
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 
-_VENUE_READ_TIMEOUT_S = 15
+_VENUE_READ_TIMEOUT_S = 25
+"""Bound on reading the account, or on looking up one order.
+
+The connector sends one request at a time, at least three seconds apart. These
+reads need several requests and wait for their turn behind other readers.
+"""
+
 _REMEMBER_TIMEOUT_S = 5
 _PROBE_SETTLEMENT_WAIT_S = 90
 
