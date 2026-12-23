@@ -19,6 +19,7 @@ from typing import NotRequired
 from typing import Required
 from typing import TypedDict
 
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import OrderExchange
@@ -2946,12 +2947,19 @@ class SpotAssetPrecisionEvidenceUpsertRow(TypedDict):
 
 @dataclass(frozen=True)
 class FuturesReconciliationBundle:
-    """One transactionally consistent futures evaluator input bundle."""
+    """One transactionally consistent futures evaluator input bundle.
+
+    ``projection`` follows from the fills that snapper booked. The orders of the futures
+    target keeper bypass that path, so ``keeper_rounds`` is a second source of expected
+    quantity: its live rounds of this wallet that can hold something and are neither over
+    nor overdue.
+    """
 
     projection: list[PositionRow] | None
     instrument_public_ids_by_symbol: dict[str, str]
     specs_by_instrument_public_id: dict[str, InstrumentSpecRow | None]
     error: str | None = None
+    keeper_rounds: tuple[KeeperRound, ...] = ()
 
 
 class SpotReplayExecutionSourceRow(TypedDict):

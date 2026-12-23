@@ -109,10 +109,10 @@ def _position(
     )
 
 
-async def test_bundle_reads_complete_projection_mappings_and_specs_in_four_sets(
+async def test_bundle_reads_complete_projection_mappings_and_specs_in_five_sets(
     tmp_path: Path,
 ) -> None:
-    """One snapshot uses four set reads regardless of candidate count."""
+    """One snapshot uses five set reads regardless of candidate count."""
     repository = await _make_repo(tmp_path, "complete-bundle.db")
     async with repository.session() as session:
         session.add_all(
@@ -186,7 +186,7 @@ async def test_bundle_reads_complete_projection_mappings_and_specs_in_four_sets(
     }
     assert bundle.specs_by_instrument_public_id[_TARGET_INSTRUMENT] is not None
     assert bundle.specs_by_instrument_public_id[_VENUE_ONLY_INSTRUMENT] is None
-    assert len(select_statements) == 4
+    assert len(select_statements) == 5
 
 
 async def test_bundle_preserves_proven_complete_zero_position_projection(
@@ -217,6 +217,7 @@ async def test_bundle_sets_repeatable_read_only_transaction_on_postgresql(
     transaction_context = AsyncMock()
     session = AsyncMock(begin=MagicMock(return_value=transaction_context))
     session.execute = AsyncMock(side_effect=[MagicMock(), position_result])
+    session.scalars = AsyncMock(return_value=position_result)
     with (
         patch.object(
             SQLAlchemyRepository,
@@ -238,6 +239,7 @@ async def test_bundle_sets_repeatable_read_only_transaction_on_postgresql(
     statement = session.execute.await_args_list[0].args[0]
     assert str(statement) == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
     assert session.execute.await_count == 2
+    session.scalars.assert_awaited_once()
     assert bundle.error is None
     assert bundle.projection == []
 
@@ -602,6 +604,7 @@ async def test_bundle_rejects_projection_without_consistent_symbol_mapping(
     transaction_context = AsyncMock()
     session = AsyncMock(begin=MagicMock(return_value=transaction_context))
     session.execute = AsyncMock(side_effect=[position_result, symbol_result])
+    session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
     with patch.object(repository, "session") as session_context:
         session_context.return_value.__aenter__.return_value = session
         session_context.return_value.__aexit__.return_value = None

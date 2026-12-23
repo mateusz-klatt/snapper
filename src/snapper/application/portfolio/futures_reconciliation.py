@@ -6,6 +6,11 @@ access, logging, publishing, or input mutation. All quantity arithmetic uses
 ``Decimal`` values converted at the float boundaries with ``Decimal(str(...))``.
 Unusable quantities, ambiguous identities, incomplete provenance, and
 uncertified effective units fail closed as incomplete evaluations.
+
+The orders of the futures target keeper never reach the fill projection. What its own
+records say it holds is a second source of expected quantity. It is added last, after the
+projection has passed all its checks, and the evidence names it separately. It has no
+venue event, so it neither moves the watermark nor makes up for a missing one.
 """
 
 import json
@@ -14,10 +19,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Final
 from typing import NotRequired
 from typing import TypedDict
 
+from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.types import TradeSideEnum
 from snapper.data.repository import is_effective_unit_certified
+from snapper.data.repository_types import FuturesReconciliationBundle
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 from snapper.data.repository_types import PositionRow
@@ -29,14 +38,29 @@ _METHOD = "futures_position"
 _MODE = "live"
 _WATERMARK_KIND = "venue_event_id"
 
+_UNANSWERED: Final[str] = "unanswered_keeper_order"
+"""Outcome of an instrument whose difference can come from orders without an answer.
+
+The evidence calls it incomplete and gives this reason. It is an outcome of its own because
+it must not hide a mismatch of another instrument, as every other incomplete one does.
+"""
+
 
 class _ExpectedInstrument(TypedDict):
-    """Canonical fill-projection evidence for one instrument."""
+    """Canonical evidence of the expected quantity for one instrument.
+
+    ``signed_qty`` is the fill projection plus ``keeper_signed_qty``. The keys of the target
+    keeper are only there while one of its rounds counts. The other two say what it can hold
+    at least and at most while the answer to one of its orders is missing.
+    """
 
     instrument_public_id: str | None
     signed_qty: str | None
     source_venue_event_id: int | None
     symbol: str
+    keeper_signed_qty: NotRequired[str]
+    keeper_lowest_qty: NotRequired[str]
+    keeper_highest_qty: NotRequired[str]
 
 
 class _ActualInstrument(TypedDict):
@@ -100,6 +124,25 @@ class _TolerancePayload(TypedDict):
 
 
 @dataclass(frozen=True)
+class _KeeperShare:
+    """What the target keeper holds in one instrument, below zero for a short position.
+
+    The three quantities are the same as long as every order has an answer.
+
+    Attributes:
+        contract: Canonical name of the contract.
+        held: Quantity that its records are sure of. Only this is expected.
+        lowest: Smallest quantity that orders without an answer can have led to.
+        highest: Largest quantity that they can have led to.
+    """
+
+    contract: str
+    held: Decimal
+    lowest: Decimal
+    highest: Decimal
+
+
+@dataclass(frozen=True)
 class _Candidate:
     """One resolved or unresolved instrument comparison candidate."""
 
@@ -109,6 +152,7 @@ class _Candidate:
     internal_symbol: str
     venue_symbol: str
     reason: str | None
+    keeper: _KeeperShare | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +176,7 @@ class _CandidateComparison:
     venue_quantity: Decimal | None
     lot_step: Decimal | None
     reason: str | None
+    keeper: _KeeperShare | None
 
 
 def _decimal(value: float | Decimal) -> Decimal | None:
@@ -371,16 +416,62 @@ def _group_venue_candidates(
     return groups, unresolved
 
 
+def _group_keeper_rounds(
+    keeper_rounds: Sequence[KeeperRound],
+    instrument_public_ids_by_symbol: Mapping[str, str],
+) -> tuple[dict[str, list[KeeperRound]], list[_Candidate]]:
+    """Group the keeper's rounds and retain contracts without a stable instrument identity."""
+    groups: dict[str, list[KeeperRound]] = {}
+    unresolved: list[_Candidate] = []
+    for item in keeper_rounds:
+        contract = item.first.scope.instrument
+        instrument_public_id = instrument_public_ids_by_symbol.get(contract)
+        if not instrument_public_id:
+            reason = "unresolved_keeper_contract"
+            share = _keeper_share([item])
+            unresolved.append(_Candidate(None, None, None, contract, contract, reason, share))
+            continue
+        groups.setdefault(instrument_public_id, []).append(item)
+    return groups, unresolved
+
+
+def _keeper_share(rounds: Sequence[KeeperRound]) -> _KeeperShare | None:
+    """Add up what the keeper's rounds hold in one instrument.
+
+    An order without an answer only moves a bound. An opening order can have made the
+    position larger, and a closing order can have made it smaller.
+
+    Args:
+        rounds: Rounds of the instrument, on either side.
+
+    Returns:
+        The signed sums, or ``None`` without a round.
+    """
+    if not rounds:
+        return None
+    held = lowest = highest = Decimal(0)
+    for item in rounds:
+        doubts = (max(Decimal(0), order.possible - order.executed) for order in item.closings)
+        least = max(Decimal(0), item.held - sum(doubts, Decimal(0)))
+        if item.side == TradeSideEnum.BUY:
+            held, lowest, highest = held + item.held, lowest + least, highest + item.possible
+        else:
+            held, lowest, highest = held - item.held, lowest - item.possible, highest - least
+    return _KeeperShare(rounds[0].first.scope.instrument, held, lowest, highest)
+
+
 def _resolved_candidate(
     instrument_public_id: str,
     internal_rows: list[PositionRow],
     venue_rows: list[AccountPositionEntry],
     internal_reason: str | None,
+    keeper: _KeeperShare | None,
 ) -> _Candidate:
     """Build one deterministic candidate for a resolved instrument identity."""
     internal = internal_rows[0] if len(internal_rows) == 1 else None
     venue = venue_rows[0] if len(venue_rows) == 1 else None
-    internal_symbol = min((row["instrument"] for row in internal_rows), default="")
+    contract = "" if keeper is None else keeper.contract
+    internal_symbol = min((row["instrument"] for row in internal_rows), default=contract)
     venue_symbol = min((row.symbol for row in venue_rows), default="")
     reason = internal_reason
     if len(internal_rows) > 1:
@@ -394,11 +485,13 @@ def _resolved_candidate(
         internal_symbol or venue_symbol,
         venue_symbol or internal_symbol,
         reason,
+        keeper,
     )
 
 
 def _build_candidates(
     projection: Sequence[PositionRow],
+    keeper_rounds: Sequence[KeeperRound],
     venue_positions: Sequence[AccountPositionEntry],
     venue_account: PortfolioAccountState,
     instrument_public_ids_by_symbol: Mapping[str, str],
@@ -407,6 +500,7 @@ def _build_candidates(
 
     Args:
         projection: Complete internal position projection.
+        keeper_rounds: Rounds of the target keeper that count.
         venue_positions: Authoritative venue open positions.
         venue_account: Owning account identity.
         instrument_public_ids_by_symbol: Native symbol resolution.
@@ -423,8 +517,12 @@ def _build_candidates(
         venue_positions,
         instrument_public_ids_by_symbol,
     )
+    keeper_groups, unresolved_keeper = _group_keeper_rounds(
+        keeper_rounds,
+        instrument_public_ids_by_symbol,
+    )
     candidates: list[_Candidate] = []
-    instrument_ids = sorted(set(internal_groups) | set(venue_groups))
+    instrument_ids = sorted(set(internal_groups) | set(venue_groups) | set(keeper_groups))
     for instrument_public_id in instrument_ids:
         internal_rows = internal_groups.get(instrument_public_id, [])
         venue_rows = venue_groups.get(instrument_public_id, [])
@@ -434,10 +532,12 @@ def _build_candidates(
                 internal_rows,
                 venue_rows,
                 internal_reasons.get(instrument_public_id),
+                _keeper_share(keeper_groups.get(instrument_public_id, [])),
             )
         )
     candidates.extend(unresolved_internal)
     candidates.extend(unresolved_venue)
+    candidates.extend(unresolved_keeper)
     return sorted(
         candidates,
         key=lambda item: (
@@ -544,13 +644,17 @@ def _candidate_quantities(
         candidate: Resolved or unresolved comparison candidate.
 
     Returns:
-        Internal signed quantity, venue signed quantity, and incomplete reason.
+        Internal signed quantity with the keeper's share, venue signed quantity, and
+        incomplete reason.
     """
-    internal_quantity: Decimal | None = Decimal(0)
+    internal_quantity = Decimal(0)
     if candidate.internal is not None:
-        internal_quantity = _decimal(candidate.internal["quantity"])
-        if internal_quantity is None:
+        projected_quantity = _decimal(candidate.internal["quantity"])
+        if projected_quantity is None:
             return None, None, "invalid_internal_quantity"
+        internal_quantity = projected_quantity
+    if candidate.keeper is not None:
+        internal_quantity += candidate.keeper.held
 
     venue_quantity = Decimal(0)
     if candidate.venue is not None:
@@ -582,6 +686,10 @@ def _candidate_expected_and_actual(
         source_venue_event_id=internal_watermark,
         symbol=candidate.internal_symbol or symbol,
     )
+    if candidate.keeper is not None:
+        expected["keeper_signed_qty"] = _decimal_string(candidate.keeper.held)
+        expected["keeper_lowest_qty"] = _decimal_string(candidate.keeper.lowest)
+        expected["keeper_highest_qty"] = _decimal_string(candidate.keeper.highest)
     actual = _ActualInstrument(
         instrument_public_id=candidate.instrument_public_id,
         side=candidate.venue.side if candidate.venue is not None else None,
@@ -591,11 +699,39 @@ def _candidate_expected_and_actual(
     return expected, actual
 
 
+def _difference_status(
+    signed_delta: Decimal,
+    lot_step: Decimal,
+    keeper: _KeeperShare | None,
+) -> str:
+    """Judge the difference between the expected and the venue quantity.
+
+    Args:
+        signed_delta: Expected minus venue quantity.
+        lot_step: Certified lot step. Every smaller difference is tolerated.
+        keeper: Share of the target keeper in the expected quantity, if it has one.
+
+    Returns:
+        ``matched``, ``mismatched``, or the unanswered outcome if the venue shows a quantity
+        within the bounds of the keeper's share.
+    """
+    if abs(signed_delta) < lot_step:
+        return "matched"
+    if keeper is None:
+        return "mismatched"
+    venue_surplus = -signed_delta
+    explained = min(
+        max(venue_surplus, keeper.lowest - keeper.held),
+        keeper.highest - keeper.held,
+    )
+    return _UNANSWERED if abs(venue_surplus - explained) < lot_step else "mismatched"
+
+
 def _candidate_difference(
     comparison: _CandidateComparison,
     tolerance: _ToleranceInstrument,
 ) -> tuple[_DifferenceInstrument, str]:
-    """Build canonical delta evidence and its status."""
+    """Build canonical delta evidence and the outcome of the candidate."""
     difference = _DifferenceInstrument(
         instrument_public_id=comparison.instrument_public_id,
         status="incomplete" if comparison.reason is not None else "matched",
@@ -609,8 +745,11 @@ def _candidate_difference(
     ):
         signed_delta = comparison.internal_quantity - comparison.venue_quantity
         absolute_delta = abs(signed_delta)
-        status = "mismatched" if absolute_delta >= comparison.lot_step else "matched"
+        status = _difference_status(signed_delta, comparison.lot_step, comparison.keeper)
         difference["status"] = status
+        if status == _UNANSWERED:
+            difference["status"] = "incomplete"
+            difference["reason"] = _UNANSWERED
         difference["signed_delta"] = _decimal_string(signed_delta)
         difference["absolute_delta"] = _decimal_string(absolute_delta)
         return difference, status
@@ -653,34 +792,38 @@ def _evaluate_candidate(
         venue_quantity=venue_quantity,
         lot_step=lot_step,
         reason=reason,
+        keeper=candidate.keeper,
     )
     difference, status = _candidate_difference(comparison, tolerance)
     return _CandidateEvaluation(expected, actual, difference, tolerance, status)
 
 
 def _aggregate_status(statuses: Sequence[str], watermark_valid: bool) -> str:
-    """Return the fail-closed account status for candidate outcomes."""
+    """Return the fail-closed account status for candidate outcomes.
+
+    A mismatch ranks above a difference that orders of the target keeper without an answer
+    can explain. The answer can be missing for hours, and a wrong position in another
+    contract has to be found in that time too.
+    """
     if not watermark_valid or "incomplete" in statuses:
         return "incomplete"
     if "mismatched" in statuses:
         return "mismatched"
-    return "matched"
+    return "incomplete" if _UNANSWERED in statuses else "matched"
 
 
 def _evaluate_supported(
     projection: Sequence[PositionRow],
+    bundle: FuturesReconciliationBundle,
     venue_account: PortfolioAccountState,
-    instrument_public_ids_by_symbol: Mapping[str, str],
-    specs_by_instrument_public_id: Mapping[str, InstrumentSpecRow | None],
     now: datetime,
 ) -> PortfolioReconciliationEvaluationRow:
     """Evaluate one supported, authoritative live futures account.
 
     Args:
         projection: Complete fill-derived account projection.
+        bundle: Keeper rounds, native-symbol resolution and effective-unit evidence.
         venue_account: Authoritative venue account view.
-        instrument_public_ids_by_symbol: Native-symbol resolution.
-        specs_by_instrument_public_id: Effective-unit evidence by instrument.
         now: Single caller-captured evaluation instant.
 
     Returns:
@@ -689,9 +832,10 @@ def _evaluate_supported(
     watermark, watermark_valid = _projection_watermark(projection)
     candidates = _build_candidates(
         projection,
+        bundle.keeper_rounds,
         venue_account.open_positions or [],
         venue_account,
-        instrument_public_ids_by_symbol,
+        bundle.instrument_public_ids_by_symbol,
     )
     expected: list[_ExpectedInstrument] = []
     actual: list[_ActualInstrument] = []
@@ -702,7 +846,7 @@ def _evaluate_supported(
     for candidate in candidates:
         evaluation = _evaluate_candidate(
             candidate,
-            specs_by_instrument_public_id,
+            bundle.specs_by_instrument_public_id,
             now,
         )
         expected.append(evaluation.expected)
@@ -749,27 +893,24 @@ def _error_text(error: Exception) -> str:
 
 
 def evaluate(
-    projection: Sequence[PositionRow] | None,
+    bundle: FuturesReconciliationBundle,
     venue_account: PortfolioAccountState,
-    instrument_public_ids_by_symbol: Mapping[str, str],
-    specs_by_instrument_public_id: Mapping[str, InstrumentSpecRow | None],
     position_capability: CapabilityStatus,
     now: datetime,
 ) -> PortfolioReconciliationEvaluationRow:
-    """Compare fill-derived and venue signed quantities without performing I/O.
+    """Compare expected and venue signed quantities without performing I/O.
 
-    ``projection=None`` means internal truth was unavailable and is distinct
+    A bundle without a projection means internal truth was unavailable and is distinct
     from a complete empty projection. Only a supported live account with an
     authoritative, observed, provenance-coherent position payload can produce
     a full matched or mismatched result. A simulated capability or paper
     account is outside S1's live-only persistence domain and is rejected.
 
     Args:
-        projection: Complete account-scoped durable position projection, or
+        bundle: Account-scoped position projection, rounds of the target keeper, native
+            symbol to instrument mapping and S2a specification evidence. The projection is
             ``None`` when it could not be read completely.
         venue_account: Fail-closed independently observed account view.
-        instrument_public_ids_by_symbol: Native symbol to instrument mapping.
-        specs_by_instrument_public_id: S2a specification evidence by instrument.
         position_capability: Typed structural venue capability.
         now: Single timezone-aware evaluation and bus instant.
 
@@ -791,16 +932,10 @@ def evaluate(
         return _evaluation_row(venue_account, now, "unsupported")
     if position_capability is not CapabilityStatus.SUPPORTED:
         raise ValueError("unknown futures position capability")
-    if projection is None or not _account_is_full(venue_account, now):
+    if bundle.projection is None or not _account_is_full(venue_account, now):
         return _evaluation_row(venue_account, now, "incomplete")
     try:
-        return _evaluate_supported(
-            projection,
-            venue_account,
-            instrument_public_ids_by_symbol,
-            specs_by_instrument_public_id,
-            now,
-        )
+        return _evaluate_supported(bundle.projection, bundle, venue_account, now)
     except Exception as error:
         return _evaluation_row(
             venue_account,

@@ -530,10 +530,8 @@ async def _dispatch_futures_reconciliation(
                 bundle.error,
             )
         return futures_reconciliation.evaluate(
-            bundle.projection,
+            bundle,
             account,
-            bundle.instrument_public_ids_by_symbol,
-            bundle.specs_by_instrument_public_id,
             context.position_capability,
             context.evaluated_at,
         )

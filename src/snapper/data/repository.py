@@ -283,6 +283,7 @@ from snapper.data.candle_void_types import CandleVoidTarget
 from snapper.data.candle_void_types import CatalogExpectation
 from snapper.data.db_stats_types import TableCounters
 from snapper.data.db_stats_types import TableEntry
+from snapper.data.futures_target_keeper_store import load_current_rounds
 from snapper.data.fx_conversion_digests import build_decision_inputs_digest
 from snapper.data.fx_conversion_digests import build_proof_digest
 from snapper.data.fx_conversion_digests import build_refusal_reason_digest
@@ -28821,6 +28822,10 @@ class SQLAlchemyRepository(Repository):
 
         Alias UUID spellings are canonicalized before filtering. A malformed
         wallet identity raises ``ValueError`` like reconciliation writers.
+
+        The rounds of the futures target keeper belong to the same snapshot. Their
+        contracts are always looked up, because a position that the venue doesn't
+        show has to be found as well. The keeper only trades on Kraken Futures.
         """
         wallet_public_id = _canonicalize_reconciliation_wallet_public_id(wallet_public_id)
         if mode != "live" or not exchange or exchange.strip().lower() != exchange:
@@ -28864,7 +28869,16 @@ class SQLAlchemyRepository(Repository):
             )
             if position_projection.error is not None:
                 return self._futures_bundle_unavailable(position_projection.error)
-            symbols = venue_symbols | set(position_projection.instrument_public_ids_by_symbol)
+            keeper_rounds = (
+                await load_current_rounds(s, wallet_public_id, as_of)
+                if exchange == ExchangeEnum.KRAKEN_FUTURES
+                else ()
+            )
+            symbols = (
+                venue_symbols
+                | set(position_projection.instrument_public_ids_by_symbol)
+                | {item.first.scope.instrument for item in keeper_rounds}
+            )
             symbol_rows: list[tuple[str, str]] = []
             if symbols:
                 symbol_result = await s.execute(
@@ -28922,6 +28936,7 @@ class SQLAlchemyRepository(Repository):
                 projection=position_projection.rows,
                 instrument_public_ids_by_symbol=mappings,
                 specs_by_instrument_public_id=specs,
+                keeper_rounds=keeper_rounds,
             )
 
     async def has_spot_margin_reconciliation_signal(
