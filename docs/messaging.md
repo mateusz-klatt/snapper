@@ -1129,25 +1129,31 @@ Key properties:
 - **Session closes seal their windows** — on a venue with sessions no later 1m
     arrives for a window that ends inside a closure until the next session. The
     Friday `1d` bar of a CME future would wait 49 hours in memory, and a restart
-    or a feed break in that time loses it for good. The Kraken Equities publisher
-    therefore checks its CME-group contracts every 30s while CME is closed
-    (`snapper.core.market_hours`), and emits each window as soon as it ends: the
-    `4h` and `1d` bars of a Friday at midnight UTC. Nothing is filled, so a
-    closure still produces no bars of its own. Three conditions keep a truncated
-    bar out:
-    - the closure is at least 25 minutes old, because the public feed delivers
-      the session's last trades up to about 20 minutes late. The last `1h` bar of
-      every session is therefore published 25 minutes after the close, not after
-      the reopen;
+    or a feed break in that time loses it for good. While CME is closed
+    (`snapper.core.market_hours`) the Kraken Equities publisher therefore checks
+    its CME-group contracts every 30s and emits each window 25 minutes after the
+    window's own end: the last `1h` bar of a session at 25 minutes past the close,
+    the `4h` and `1d` bars of a Friday at 00:25 UTC. Nothing is filled, so a
+    closure still produces no bars of its own. Three rules keep a bar whole:
+    - the 25 minutes cover the delay of the public feed, which delivers a minute
+      up to about 20 minutes after its end. A minute that is later still is
+      dropped from the bars already published, which the late-correction repair
+      below then re-derives, and counts in the windows still open;
+    - a contract with a minute at or after the listed close trades on, so only the
+      live path closes its windows. This covers CME's crypto futures at weekends,
+      and gold and oil on half-days, when they trade 90 minutes past the equity
+      halt. Such a contract can still lose its last windows to a restart;
     - the last minute of the session was observed for at least one CME-group
-      contract. Otherwise the feed may have died before the close, and the
-      windows stay open for the live path or a feed break to resolve;
-    - the contract belongs to the CME group. Bitnomial contracts (`-BTNL`) share
-      the feed but trade through the closure, so only the live path closes theirs.
+      contract that stopped. Otherwise the feed may have died before the close, and
+      the windows stay open for the live path or a feed break to resolve.
 
-    A restart in the first 25 minutes of a closure can still lose the bars of
-    windows that ended at the close, because a restart rebuilds only windows that
-    are still open.
+    Bitnomial contracts (`-BTNL`) share the feed but not the calendar, so the
+    closure does not touch them. A restart in the 25 minutes after a window's end
+    still loses that window, because a restart rebuilds only windows that are open.
+
+    Strategies receive these bars while CME is closed. No live order can follow for
+    the contract itself, because CME contracts are market data only. A strategy that
+    observes one and trades another venue decides then, not after the reopen.
 - **Persisted (provenance-tagged)** — synthesized bars are published to ZMQ and,
     when a higher timeframe is configured for persistence (off by default —
     `timeframes` defaults to `["1m"]`), also written to the `candles` table tagged

@@ -449,50 +449,58 @@ class CandleAggregator:
         return self._seal_through(through, fill_at=produced_at)
 
     def seal_session(
-        self, closed_at: datetime, now: datetime, in_session: Callable[[str], bool]
+        self, closed_at: datetime, settled_at: datetime, on_venue: Callable[[str], bool]
     ) -> list[tuple[str, CandleUpdate]]:
-        """Emit the windows that ended after a venue's session closed, filling none.
+        """Emit the ended windows of contracts that stopped at a venue's close.
 
         :meth:`fold` closes a window when a later 1m arrives. After a scheduled
         close the next one comes with the next session, so a window that ends in
         the closure would stay open until then: 49 hours for the Friday 1d bar of
-        a futures contract. A feed break or a restart in that time loses it.
+        a futures contract. A restart or a feed break in that time loses it.
 
-        A closure proves that no trade follows the session, not that every trade
-        before it was received. The windows are therefore sealed only when the
-        session's last minute was observed for at least one of its symbols.
-        Without that the feed may have died before the close, and the windows
-        stay open for the data path or a feed break to resolve.
+        The calendar alone is no evidence, so two things are read from the minutes:
 
-        The caller leaves enough time after ``closed_at`` for the venue to deliver
-        the session's last minutes. A minute that is later still is recorded as
-        late, like any other minute of a sealed window.
+        - whether a contract stopped. One with a minute at or after the close
+          trades on, and its windows stay with :meth:`fold`.
+        - whether the session was delivered. Its last minute must have been
+          observed for at least one contract that stopped. Otherwise the feed may
+          have died before the close, and every window stays open for the data
+          path or a feed break to resolve.
+
+        A window is emitted once its end is at or before ``settled_at``. The caller
+        sets that boundary far enough back for the venue to have delivered every
+        minute before it. A minute that comes later still is dropped as late from
+        the windows already emitted and counts in those still open. Empty windows
+        are never filled.
 
         Args:
             closed_at: When the session closed.
-            now: Current wall-clock time (UTC).
-            in_session: Whether a symbol trades only in the session that closed.
+            settled_at: Boundary up to which every minute was delivered (UTC).
+            on_venue: Whether a symbol belongs to the venue that closed.
 
         Returns:
             Closed higher-TF bars as ``(timeframe_label, candle)`` pairs, per symbol
             in ascending-timeframe order.
         """
+        closed_ts = int(closed_at.timestamp())
         observed = self._folded_minute.keys() | self._open_minutes.keys()
-        symbols = [sym for sym in sorted(observed) if in_session(sym)]
-        last_minute_ts = int(closed_at.timestamp()) - 60
-        if not any(self._newest_minute(sym) >= last_minute_ts for sym in symbols):
+        newest = {sym: self._newest_minute(sym) for sym in observed if on_venue(sym)}
+        stopped = sorted(sym for sym, minute_ts in newest.items() if minute_ts < closed_ts)
+        if all(newest[sym] < closed_ts - 60 for sym in stopped):
             return []
-        minute_floor_ts = int(self._floor(now, 60).timestamp())
-        for sym in symbols:
+        minute_floor_ts = int(self._floor(settled_at, 60).timestamp())
+        for sym in stopped:
             self._finalize_ended_minutes(sym, minute_floor_ts)
-        now_ts = now.timestamp()
+        settled_ts = settled_at.timestamp()
         ended = {
-            sym for sym, tf, begin_ts in self._buckets if begin_ts + self._tf_seconds[tf] <= now_ts
+            sym
+            for sym, tf, begin_ts in self._buckets
+            if begin_ts + self._tf_seconds[tf] <= settled_ts
         }
         out: list[tuple[str, CandleUpdate]] = []
-        for sym in symbols:
+        for sym in stopped:
             if sym in ended:
-                out += self._emit_closed(sym, ended_by=now)
+                out += self._emit_closed(sym, ended_by=settled_at)
         return out
 
     def _newest_minute(self, sym: str) -> int:

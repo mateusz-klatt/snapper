@@ -27,8 +27,8 @@ from snapper.application.process_manager.process_parameters import PublisherSymb
 from snapper.application.process_manager.registry import register_process
 from snapper.config.settings import AppSettings
 from snapper.core.market_hours import cme_closed_since
-from snapper.core.market_hours import follows_cme_sessions
 from snapper.core.market_hours import is_cme_closed
+from snapper.core.market_hours import is_cme_group_contract
 from snapper.core.market_hours import next_cme_open
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataExchange
@@ -94,14 +94,15 @@ a slightly longer window avoids tearing down a quiet-but-healthy connection
 during genuine lulls. Scheduled CME closures still fully suppress recovery."""
 
 
-_SESSION_CLOSE_SETTLE: Final = timedelta(minutes=25)
-"""How long after a CME close the session's last minutes may still be on their way.
+_WINDOW_SETTLE: Final = timedelta(minutes=25)
+"""How long after a window's end its last minutes may still be on their way.
 
 The public feed delivers CME-group trades 13 to 15 minutes late, that delay varies by
 up to two minutes, and the exchange client holds a silent symbol's last minute for
-three more, so the 1m bar of 15:59 CT can arrive 20 minutes after the close. Sealing
-earlier would publish the last window without its end. The daily break lasts an hour,
-so its windows are still sealed well before the reopen."""
+three more, so a 1m bar can arrive 20 minutes after its minute ended. Counting from the
+window's own end rather than from the close keeps a bar whole even for a contract that
+trades past the listed close. The daily break lasts an hour, so the last hour of a
+session is still published well before the reopen."""
 
 
 def _is_cme_closed(now_utc: datetime) -> bool:
@@ -358,13 +359,14 @@ class KrakenEquitiesMarketDataPublisher(
     def _flush_ended_windows(
         self, aggregator: CandleAggregator, now: datetime
     ) -> list[tuple[str, CandleUpdate]]:
-        """Seal the windows of a CME session that closed long enough ago.
+        """Seal the windows that ended while CME is closed.
 
-        While CME is open, and until :data:`_SESSION_CLOSE_SETTLE` has passed since
-        it closed, later minutes are still due and the live path closes the
-        windows. After that nothing more can arrive before the reopen, so a window
-        is emitted as soon as it ends. Contracts of venues that trade through the
-        closure are left to the live path.
+        While CME is open the live path closes the windows. In a closure the
+        contracts that stopped bring no later minute, so each of their windows is
+        emitted :data:`_WINDOW_SETTLE` after its own end. The calendar only says
+        when to look. Contracts that trade on, such as crypto futures at a weekend
+        or metals after an early equity halt, are recognised by their own minutes
+        and left to the live path.
 
         Args:
             aggregator: The aggregator whose windows are evaluated.
@@ -374,9 +376,9 @@ class KrakenEquitiesMarketDataPublisher(
             Bars to publish as ``(timeframe_label, candle)`` pairs.
         """
         closed_at = cme_closed_since(now)
-        if closed_at is None or now - closed_at < _SESSION_CLOSE_SETTLE:
+        if closed_at is None:
             return []
-        return aggregator.seal_session(closed_at, now, follows_cme_sessions)
+        return aggregator.seal_session(closed_at, now - _WINDOW_SETTLE, is_cme_group_contract)
 
     async def _attempt_liveness_recovery(self, reason: str) -> None:
         """Rebuild a stale socket when egress is usable, preserving SDK reconnects."""

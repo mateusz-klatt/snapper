@@ -20,8 +20,8 @@ import pytest
 
 from snapper.core.market_hours import CME_HOLIDAY_CLOSURES
 from snapper.core.market_hours import cme_closed_since
-from snapper.core.market_hours import follows_cme_sessions
 from snapper.core.market_hours import is_cme_closed
+from snapper.core.market_hours import is_cme_group_contract
 from snapper.core.market_hours import last_cme_reopen
 from snapper.core.market_hours import next_cme_open
 
@@ -215,13 +215,14 @@ class TestCmeClosedSince:
         )
 
 
-class TestFollowsCmeSessions:
-    """Contracts whose trading ends with a CME closure."""
+class TestIsCmeGroupContract:
+    """Contracts listed on a venue of the CME group."""
 
     @pytest.mark.parametrize(
         ("native_symbol", "expected"),
         [
             ("ESH7-CME", True),
+            ("MBTZ6-CME", True),
             ("ZRH7-CBOT", True),
             ("CLG7-NYMEX", True),
             ("GCG7-COMEX", True),
@@ -231,14 +232,15 @@ class TestFollowsCmeSessions:
         ],
     )
     def test_venue_suffix_decides(self, native_symbol: str, expected: bool) -> None:
-        """Only CME-group venue suffixes follow the calendar.
+        """Only the venue suffix counts, whatever hours the contract keeps.
 
-        Given: Contracts of the four CME-group venues, a Bitnomial contract that
-            trades through the weekend and names without a known venue,
-        When: ``follows_cme_sessions`` is evaluated,
-        Then: Everything outside the CME group is reported as not following it.
+        Given: Contracts of the four CME-group venues, one of them a crypto future
+            that trades through weekends, a Bitnomial contract and names without a
+            known venue,
+        When: ``is_cme_group_contract`` is evaluated,
+        Then: Everything outside the CME group is reported as not belonging to it.
         """
-        assert follows_cme_sessions(native_symbol) is expected
+        assert is_cme_group_contract(native_symbol) is expected
 
 
 class TestLastCmeReopen:

@@ -45,7 +45,7 @@ CME_DAILY_BREAK_END_CT: Final = datetime_time(hour=17)
 """End of the daily CME maintenance break and the reopen wall time."""
 
 CME_GROUP_VENUES: Final[frozenset[str]] = frozenset({"CME", "CBOT", "NYMEX", "COMEX"})
-"""Venue suffixes of the native symbols whose sessions this calendar describes."""
+"""Venue suffixes of CME-group contracts in native symbols."""
 
 _CLOSURE_START_STEP: Final = timedelta(minutes=15)
 """Grid that holds every closure start: each weekly and holiday halt is on a quarter hour."""
@@ -152,6 +152,11 @@ the next reopen check) would be suppressed — traded off against
 GUARANTEED false pages every holiday without the table. If the feed
 is ever observed ticking past an encoded halt, tighten that entry
 instead of widening the alert window.
+
+A listed halt is no proof that one contract stopped. Gold and crude oil
+traded until 13:30 CT on 2026-11-26 and gold until 13:45 CT on 2026-11-27,
+90 minutes past the encoded equity halts, and CME's crypto futures trade
+through weekends. A caller that acts on single contracts has to check them.
 """
 
 
@@ -215,9 +220,8 @@ def cme_closed_since(now_utc: datetime) -> datetime | None:
 
     Closures that touch or overlap count as one: a Friday early close runs
     into the weekend, so any instant of that weekend resolves to the early
-    halt. The minute before the returned instant is the last one in which
-    the venue could trade, which lets a caller check that it heard the
-    whole session.
+    halt. The minute before the returned instant is the last one of the
+    session, which lets a caller check that it heard the whole session.
 
     Args:
         now_utc: Reference instant; a naive value is assumed UTC.
@@ -234,18 +238,19 @@ def cme_closed_since(now_utc: datetime) -> datetime | None:
     return start.astimezone(UTC)
 
 
-def follows_cme_sessions(native_symbol: str) -> bool:
-    """Return whether a contract trades only while CME is open.
+def is_cme_group_contract(native_symbol: str) -> bool:
+    """Return whether a contract is listed on a venue of the CME group.
 
-    The Kraken Equities feed also relays contracts of other venues.
-    Bitnomial's (``-BTNL``) trade through the CME weekend, so a CME closure
-    says nothing about them. An unknown venue counts as one of those.
+    The Kraken Equities feed also relays Bitnomial contracts (``-BTNL``),
+    which trade through CME closures and arrive with another delay. The
+    venue does not say that a contract stops at a closure: CME's own crypto
+    futures trade through weekends.
 
     Args:
         native_symbol: Native contract symbol such as ``ESH7-CME``.
 
     Returns:
-        ``True`` when the symbol's venue belongs to the CME group.
+        ``True`` for a CME-group venue suffix, ``False`` for any other name.
     """
     return native_symbol.rpartition("-")[2] in CME_GROUP_VENUES
 

@@ -2707,6 +2707,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     ) -> list[tuple[str, CandleUpdate]]:
         """Collect the higher-TF bars that one flush tick may emit.
 
+        An override has to leave a window open for at least a minute after its
+        end. A restart in that minute rebuilds the window that just ended, see
+        :meth:`_seed_aggregator_from_db`, and would publish it a second time.
+
         Args:
             aggregator: The aggregator whose windows are evaluated.
             now: Wall-clock time of the tick (UTC).
