@@ -128,7 +128,14 @@ class _StubRepo:
         complete: bool | None = None,
     ) -> list[dict[str, Any]]:
         """Return configured rows filtered like the SQL implementation."""
-        self.calls.append({"instrument": instrument, "timeframe": timeframe, "complete": complete})
+        self.calls.append(
+            {
+                "instrument": instrument,
+                "timeframe": timeframe,
+                "complete": complete,
+                "as_of": as_of,
+            }
+        )
         rows = [r for r in self._rows.get(instrument, []) if r["timeframe"] == timeframe]
         if complete is not None:
             rows = [r for r in rows if bool(r["complete"]) is complete]
@@ -172,7 +179,8 @@ class TestPerInstrumentMode:
         Given: Three complete persisted 1h rows and no warmup_market_type,
         When: Warmup runs,
         Then: The buffer holds the bars stamped 1h, the read used the
-            leg's timeframe with complete=True, and high-water is set.
+            leg's timeframe with complete=True and no point in time, and
+            high-water is set.
         """
         repo = _StubRepo({"BTC-USD": [_db_row(i) for i in range(3)]})
         _wire_repo(monkeypatch, repo)
@@ -181,7 +189,9 @@ class TestPerInstrumentMode:
         buffer = strategy.candle_buffer["BTC-USD"]
         assert [c.open_at for c in buffer] == [_BASE_OPEN_AT + timedelta(hours=i) for i in range(3)]
         assert all(c.timeframe == "1h" for c in buffer)
-        assert repo.calls == [{"instrument": "BTC-USD", "timeframe": "1h", "complete": True}]
+        assert repo.calls == [
+            {"instrument": "BTC-USD", "timeframe": "1h", "complete": True, "as_of": None}
+        ]
         assert strategy._warmup_high_water["BTC-USD"] == _BASE_OPEN_AT + timedelta(hours=2)
 
     @pytest.mark.asyncio

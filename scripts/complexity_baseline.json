@@ -253,9 +253,6 @@
     "src/snapper/application/portfolio/futures_reconciliation.py": {
       "_evaluation_row": {
         "PLR0913": 12
-      },
-      "evaluate": {
-        "PLR0913": 6
       }
     },
     "src/snapper/application/portfolio/fx_rates.py": {

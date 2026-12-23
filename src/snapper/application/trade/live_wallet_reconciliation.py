@@ -438,15 +438,26 @@ class KrakenWalletAdmission:
         up late takes the lock of its order.
         """
         account_id = await self.client.read_wallet_account_id()
-        orders = await self.client.read_wallet_open_orders()
+        orders = await self.client.read_wallet_working_orders()
         named = [
-            (item.client_id, item.exchange_id) for item in orders if item.client_id is not None
+            (item.client_id, item.exchange_id)
+            for item in orders.readable
+            if item.client_id is not None
         ]
         for client_id, exchange_id in sorted(named, key=itemgetter(0)):
             await store.record_venue_order(client_id, exchange_id)
+        for foreign in orders.unreadable:
+            logger.warning(
+                "Kraken order {} on {} can't be read and blocks new exposure: {}",
+                foreign.exchange_id,
+                foreign.instrument or "an unknown pair",
+                foreign.reason,
+            )
         spot = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
-        evidence = WalletEvidence(spot.held, margin, orders, spot.unresolved)
+        evidence = WalletEvidence(
+            spot.held, margin, orders.readable, spot.unresolved, orders.unreadable
+        )
         return WalletSnapshot(requested_at, account_id, evidence)
 
     @staticmethod

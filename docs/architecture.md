@@ -1460,10 +1460,10 @@ commit, stays an error. If an earlier chunk committed before
 a later failure or deferral, repair still reads the complete committed minute grid;
 partial input never proves a complete higher-timeframe candle.
 
-In a priority hour, catchup corrects false zeros before filling gaps.
-The independent repair worker can announce the hour as soon as the last gap
-closes, so deferring a correction must leave the gap open. For other history,
-catchup still inserts missing minutes first.
+Catchup corrects false zeros before filling gaps, in every window.
+The independent repair worker can announce a window as soon as the last gap
+closes, so deferring a correction must leave the gap open. The missing minutes
+of that batch then wait for the next pass too.
 
 A false zero is a current flat synthesized minute with zero volume and zero
 trades whose native row reports
