@@ -106,6 +106,11 @@ def _closing(
     return [sent, _record(event, size, clock, purpose="close", attempt=attempt)]
 
 
+def _finished(event: str, size: str = "0") -> list[KeeperRecord]:
+    """Return a finished round whose closing order of 15:01 got this answer."""
+    return [*_held(), *_closing(event, size), _record(FINISHED, clock="15:03")]
+
+
 @pytest.mark.parametrize("side", [BUY, SELL])
 @pytest.mark.parametrize("clock", ["09:00", "09:59:59"])
 def test_opening_order(side: TradeSide, clock: str) -> None:
@@ -159,8 +164,8 @@ def test_reasons_not_to_open(look: KeeperLook, reason: str) -> None:
         ("open_orders", 0, 1, "there is an open order"),
         ("equity_usd", Decimal(50), Decimal("49.99"), "the account holds too little"),
         ("price_at", _at("09:00"), _at("08:59:59"), "the last price is too old"),
-        ("last_price", Decimal(25000), Decimal(25001), "there is no usable price"),
-        ("last_price", Decimal(1), NOTHING, "there is no usable price"),
+        ("last_price", Decimal(25000), Decimal(25001), "there is no usable price or size"),
+        ("last_price", Decimal(1), NOTHING, "there is no usable price or size"),
     ],
 )
 def test_account_must_allow_an_opening_order(
@@ -323,8 +328,10 @@ def test_round_by_hand() -> None:
     """Let an operator try a smaller position at any time of the day.
 
     Given: A finished round of the strategy and a test of 0.001 ETH at 20:00.
-    When: The test is asked for, and one that is larger than the plan allows.
-    Then: It gets its own round that ends after an hour, and never more than the plan's size.
+    When: The test is asked for, one that is larger than the plan allows, one between two
+        steps and one below the first step.
+    Then: It gets its own round that ends after an hour, never more than the plan's size, and
+        always a multiple of the step.
     """
     rounds = read_rounds([*_held(), _record(FINISHED, clock="15:03")])
     small = replace(_wish(SELL, "19:59", number=1), size=Decimal("0.001"))
@@ -332,17 +339,20 @@ def test_round_by_hand() -> None:
     assert isinstance(answer, KeeperRecord)
     assert answer.order == KeeperOrder(SCOPE, DAY, 1, "open", 1)
     assert (answer.side, answer.size, answer.ends_at) == (SELL, Decimal("0.001"), _at("21:00"))
-    large = decide(PLAN, rounds, _look("20:00", wish=replace(small, size=Decimal(1))))
-    assert isinstance(large, KeeperRecord)
-    assert large.size == LOT
+    for asked, size in ((Decimal(1), LOT), (Decimal("0.0029"), Decimal("0.002"))):
+        other = decide(PLAN, rounds, _look("20:00", wish=replace(small, size=asked)))
+        assert isinstance(other, KeeperRecord)
+        assert other.size == size
+    tiny = _look("20:00", wish=replace(small, size=Decimal("0.0009")))
+    assert decide(PLAN, rounds, tiny) == KeeperWait("there is no usable price or size")
 
 
 def test_test_by_hand_starts_soon_and_only_once() -> None:
     """Forget a test that could not start within five minutes, also around midnight.
 
     Given: A test that was asked for at 23:58.
-    When: The keeper sees it just within five minutes, at five minutes, and again after the
-        round of that evening has failed.
+    When: The keeper sees it just within five minutes, at five minutes, with a clock that is
+        a second behind, and again after the round of that evening has failed.
     Then: Only the first look opens it, and the round belongs to the day of the wish.
     """
     wish = replace(_wish(decided="23:58", number=1), size=Decimal("0.001"))
@@ -356,7 +366,9 @@ def test_test_by_hand_starts_soon_and_only_once() -> None:
         account=replace(fresh.account, read_at=now, price_at=now),
     )
     in_time = replace(late, now=now - SECOND)
-    assert decide(PLAN, (), late) == KeeperWait("it is not the time for opening orders")
+    early = replace(late, now=wish.decided_at - SECOND)
+    for look in (early, late):
+        assert decide(PLAN, (), look) == KeeperWait("it is not the time for opening orders")
     record = decide(PLAN, (), in_time)
     assert isinstance(record, KeeperRecord)
     assert record.order == KeeperOrder(SCOPE, DAY, 1, "open", 1)
@@ -571,6 +583,22 @@ def test_closing_goes_on_without_a_real_answer(event: str | None) -> None:
     assert (record.event, record.order.attempt) == (SENT, 2)
 
 
+def test_lost_records_do_not_repeat_an_order_id() -> None:
+    """Count on from the last closing order that is known, not from the number of them.
+
+    Kraken refuses an ID that it knows, so an order with an old ID closes nothing.
+
+    Given: Closing orders 1 and 3. The second one was sent while the database was away, and a
+        restart lost its records.
+    When: A part of the position is still there.
+    Then: The next order is number 4.
+    """
+    closings = [*_closing(ACCEPTED, "0.004"), *_closing(ACCEPTED, "0.005", "15:02", attempt=3)]
+    record = decide(PLAN, read_rounds([*_held(), *closings]), _look("15:03", "0.006"))
+    assert isinstance(record, KeeperRecord)
+    assert (record.order.attempt, record.size) == (4, Decimal("0.006"))
+
+
 @pytest.mark.parametrize(
     ("clock", "repeats", "is_finished"),
     [("15:01:59", 2, False), ("15:02", 1, False), ("15:02", 2, True)],
@@ -614,6 +642,68 @@ def test_yesterday_is_closed_before_today_opens() -> None:
     assert record.order == KeeperOrder(SCOPE, yesterday, 0, "close", 1)
 
 
+def _two_rounds() -> list[KeeperRecord]:
+    """Return the strategy's position and one of a test by hand that ends at 10:10."""
+    test = [
+        replace(record, order=replace(record.order, round_number=1), happened_at=_at("09:10"))
+        for record in _held()
+    ]
+    return [*_held(), replace(test[0], ends_at=_at("10:10")), test[1]]
+
+
+@pytest.mark.parametrize(
+    ("clock", "extra", "shown", "expected"),
+    [
+        ("10:09:59", 0, "0.030", None),
+        ("10:10", 0, "0.030", (1, "close", "0.015")),
+        ("10:12", 1, "0.015", (1, "open", "0")),
+        ("10:12", 2, "0.015", None),
+        ("15:00", 2, "0.015", (0, "close", "0.015")),
+        ("15:00", 0, "0.030", (0, "close", "0.015")),
+    ],
+)
+def test_two_open_rounds_are_closed_one_by_one(
+    clock: str, extra: int, shown: str, expected: tuple[int, str, str] | None
+) -> None:
+    """Close every round at its own end, also when another one is still held.
+
+    Two loops that saw different wishes can open two rounds.
+
+    Given: A position of the strategy until 15:00 and one of a test until 10:10.
+    When: The test is over, its closing order was executed, and its round is finished.
+    Then: Each time only the round whose end has come gets an order, over its own size.
+    """
+    closing = _closing(ACCEPTED, "0.015", "10:10")
+    finished = _record(FINISHED, clock="10:12")
+    more = [[], closing, [*closing, finished]][extra]
+    end = [replace(item, order=replace(item.order, round_number=1)) for item in more]
+    answer = decide(PLAN, read_rounds([*_two_rounds(), *end]), _look(clock, shown))
+    if expected is None:
+        until = "09:10" if extra == 0 else "14:00"
+        assert answer == KeeperWait(f"holding until 2026-12-16 {until} UTC")
+    else:
+        assert isinstance(answer, KeeperRecord)
+        number, purpose, size = expected
+        assert (answer.order.round_number, answer.order.purpose) == (number, purpose)
+        assert answer.size == Decimal(size)
+
+
+def test_waiting_round_does_not_hold_up_another_one() -> None:
+    """Close the second round while the first one waits for its confirmation.
+
+    Given: Two rounds whose time is over. The first one was closed half a minute ago.
+    When: The keeper looks for the next step.
+    Then: It closes the second one now. Within 15 seconds of an order it waits with both.
+    """
+    rounds = read_rounds([*_two_rounds(), *_closing(ACCEPTED, "0.015", "15:01")])
+    record = decide(PLAN, rounds, _look("15:01:30", "0.015"))
+    assert isinstance(record, KeeperRecord)
+    assert (record.order.round_number, record.order.purpose) == (1, "close")
+    assert decide(PLAN, rounds, _look("15:01:14", "0.015")) == KeeperWait(
+        "the last order is less than 15 seconds old"
+    )
+
+
 def test_records_without_an_end_are_closed() -> None:
     """Hold nothing whose end is unknown.
 
@@ -638,6 +728,39 @@ def test_order_of_the_records_does_not_matter() -> None:
         *_closing(ACCEPTED, "0.015"),
     ]
     assert len({repr(read_rounds(order)) for order in permutations(records)}) == 1
+
+
+def test_record_that_comes_twice_counts_once() -> None:
+    """Don't add up the same fill from the memory and from the database.
+
+    Given: A closing order without an answer, and a fill over half of the position.
+    When: The fill is in the list twice.
+    Then: The other half is still held.
+    """
+    fill = _record(f"{FILL_PREFIX}a", "0.010", "15:01", purpose="close")
+    [item] = read_rounds([*_held(), *_closing(None), fill, fill])
+    assert (item.held, item.possible) == (Decimal("0.005"), Decimal("0.005"))
+
+
+def test_times_come_from_the_first_order() -> None:
+    """Take the time of an order from its own record, and the end from the first attempt.
+
+    Given: Two attempts to open. The second one names a later end, its answer came 40 seconds
+        later, and its fill has the time of a clock that is behind.
+    When: The records are read, with and without the record of sending.
+    Then: The round ends with the first attempt. The order was sent when its record says so,
+        and without that record at the oldest time that is known.
+    """
+    second = _record(SENT, "0.015", "09:05", attempt=2)
+    news = [
+        _record(ACCEPTED, "0.015", "09:05:40", attempt=2),
+        _record(f"{FILL_PREFIX}a", "0.015", "09:04:50", attempt=2),
+    ]
+    first = [_record(SENT, "0.015"), _record(EXPIRED)]
+    [item] = read_rounds([*news, replace(second, ends_at=_at("16:00")), *first])
+    assert (item.ends_at, item.last_sent_at) == (_at("15:00"), _at("09:05"))
+    [without] = read_rounds([*first, *news])
+    assert without.last_sent_at == _at("09:04:50")
 
 
 def test_answer_and_fills_count_once() -> None:
@@ -701,7 +824,7 @@ def test_result_after_fees(side: TradeSide, closed: str, expected: str) -> None:
     [item] = read_rounds(turned)
     assert item.result_usd == Decimal(expected)
     assert total_result([item]) == 0
-    assert total_result([replace(item, is_finished=True)]) == Decimal(expected)
+    assert total_result([replace(item, finished_at=_at("15:03"))]) == Decimal(expected)
 
 
 def test_closing_order_alone_is_no_round() -> None:
@@ -727,7 +850,10 @@ def test_closing_order_alone_is_no_round() -> None:
         (_held(), _look("12:00", "-0.015"), ("foreign_position",)),
         (_held(), _look("09:03:59", "0.016"), ()),
         (_held(), _look("12:00", "0"), ("position_missing",)),
-        ([_record(SENT, "0.015")], _look("12:00", "0"), ()),
+        ([_record(SENT, "0.015")], _look("09:03:59", "0"), ()),
+        ([_record(SENT, "0.015")], _look("09:04", "0"), ("opening_unanswered",)),
+        ([_record(SENT, "0.015")], _look("12:00", None), ("opening_unanswered",)),
+        ([_record(SENT, "0.015"), _record("fill:a", "0.001")], _look("12:00", "0.001"), ()),
         (_held(), _look("15:14:59", "0.015"), ()),
         (_held(), _look("15:15", "0.015"), ("still_open",)),
         ([*_held(), *_closing(ACCEPTED, "0.015")], _look("15:15", None), ()),
@@ -739,7 +865,23 @@ def test_closing_order_alone_is_no_round() -> None:
             _look("09:20"),
             ("opening_failed",),
         ),
-        ([*_held(), _record(FINISHED, clock="15:03")], _look("16:00"), ()),
+        ([_record(SENT, "0.015"), _record(REFUSED)], _look("10:02:59"), ("opening_failed",)),
+        ([_record(SENT, "0.015"), _record(REFUSED)], _look("10:03"), ()),
+        (_finished(EMPTY), _look("15:30"), ("result_unknown",)),
+        ([*_held(), _record(FINISHED, clock="15:03")], _look("15:30"), ("result_unknown",)),
+        (_finished(ACCEPTED, "0.014"), _look("16:02:59"), ("result_unknown",)),
+        (_finished(ACCEPTED, "0.014"), _look("16:03"), ()),
+        (_finished(ACCEPTED, "0.015"), _look("15:30"), ()),
+        (
+            [_record(SENT, "0.015"), _record(FINISHED, clock="15:03")],
+            _look("15:30"),
+            ("result_unknown",),
+        ),
+        (_two_rounds(), _look("10:12", "0.030"), ()),
+        (_two_rounds(), _look("10:12", "0.031"), ("foreign_position",)),
+        (_two_rounds(), _look("10:12", "0"), ("position_missing",)),
+        (_two_rounds(), _look("10:25", "0.030"), ("still_open",)),
+        ([*_two_rounds(), *_closing(None, attempt=3)], _look("10:12", None), ("closing_fails",)),
         (
             [*_held(), *(item for number in (1, 2) for item in _closing(None, attempt=number))],
             _look("15:05", "0.015"),
@@ -838,12 +980,26 @@ def test_size_is_rounded_down_and_bounded(instrument: str, price: str, size: str
     assert plan.size_at(Decimal(price)) == Decimal(size)
 
 
+@pytest.mark.parametrize(("price", "size"), [("1600", "0.003"), ("100", "0.006")])
+def test_small_plan_has_a_small_limit(price: str, size: str) -> None:
+    """Let a wrong price multiply a small plan as little as a large one.
+
+    Given: A plan over 5 USD, a fifth of what is allowed.
+    When: The price is normal, and far too low.
+    Then: The size stays below a fifth of the largest one.
+    """
+    assert replace(PLAN, value_usd=Decimal(5)).size_at(Decimal(price)) == Decimal(size)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
         {"scope": replace(SCOPE, instrument="SOL-USD-PERP")},
         {"value_usd": Decimal(0)},
         {"value_usd": Decimal("25.01")},
+        {"value_usd": Decimal("NaN")},
+        {"equity_floor_usd": Decimal("Infinity")},
+        {"loss_limit_usd": Decimal("NaN")},
         {"equity_floor_usd": Decimal("49.99")},
         {"loss_limit_usd": NOTHING},
         {"open_until": time(9)},
@@ -888,3 +1044,49 @@ def test_execution_needs_a_size_and_a_price(
     record = replace(_record(REFUSED), size=size, price=price)
     with pytest.raises(ValueError, match="must have a size and a price"):
         replace(record, event=event)
+
+
+@pytest.mark.parametrize("amount", [Decimal("NaN"), Decimal("Infinity")])
+def test_numbers_must_be_finite(amount: Decimal) -> None:
+    """Refuse NaN before a comparison with it stops the loop.
+
+    Given: One valid record, wish, position and account.
+    When: One of their amounts is NaN or infinite.
+    Then: None of them can be made.
+    """
+    look = _look("09:03", wish=_wish())
+    assert look.position is not None and look.account is not None
+    record = _record(ACCEPTED, "0.015")
+    for item, fields in (
+        (record, ("size", "price", "fee")),
+        (_wish(), ("size",)),
+        (look.position, ("size",)),
+        (look.account, ("equity_usd", "last_price")),
+    ):
+        for field in fields:
+            with pytest.raises(ValueError, match="finite"):
+                replace(item, **{field: amount})
+
+
+def test_record_must_fit_into_the_table() -> None:
+    """Refuse a fill whose ID is too long, because it would keep all others from being stored.
+
+    Given: The longest event that the table can store.
+    When: It gets one more letter.
+    Then: The record is refused.
+    """
+    longest = _record(FILL_PREFIX.ljust(80, "a"), "0.015")
+    with pytest.raises(ValueError, match="too long"):
+        replace(longest, event=f"{longest.event}a")
+
+
+@pytest.mark.parametrize("changes", [{"round_number": -1}, {"attempt": 0}])
+def test_order_needs_real_numbers(changes: dict[str, int]) -> None:
+    """Refuse a round below 0 and an attempt below 1.
+
+    Given: A valid order.
+    When: One of its numbers is too small.
+    Then: The order can't be made.
+    """
+    with pytest.raises(ValueError, match="counted from"):
+        replace(KeeperOrder(SCOPE, DAY, 0, "open", 1), **changes)

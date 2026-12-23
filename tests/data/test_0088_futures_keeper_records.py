@@ -65,7 +65,7 @@ def _table() -> Table:
     return table
 
 
-def _row(**values: str | datetime | None) -> dict[str, object]:
+def _row(**values: str | int | datetime | None) -> dict[str, object]:
     """Build the columns of one sent opening order, with some of them changed."""
     return {
         "client_order_id": str(uuid7()),
@@ -144,6 +144,8 @@ def test_impossible_records_are_refused(dialect: str, source: str) -> None:
         _row(ends_at=None),
         _row(purpose="close"),
         _row(event="accepted"),
+        _row(round_number=-1),
+        _row(attempt=0),
         _row(client_order_id=str(valid[0]["client_order_id"])),
     ]
     with _connection(dialect) as connection:
