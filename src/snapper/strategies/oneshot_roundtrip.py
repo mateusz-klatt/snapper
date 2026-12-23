@@ -12,6 +12,7 @@ import math
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid7
 
@@ -55,6 +56,8 @@ from snapper.strategies.decorators import register_strategy
 _DEFAULT_QUANTITY = 0.00006
 _OUTAGE_RETRY_S = 5.0
 _OUTAGE_ALERT_POLLS = 12
+_WAIT_LOG_PAUSE = timedelta(minutes=1)
+"""Pause between two log lines with the same reason to wait."""
 
 
 def configured_quantity(value: object) -> Decimal:
@@ -184,6 +187,7 @@ class OneShotRoundtrip(BaseStrategy):
         self._quote: PriceSnapshot | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._logged_done = False
+        self._logged_waits: dict[str, datetime] = {}
         self._clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     def reasserts_targets(self) -> bool:
@@ -307,8 +311,25 @@ class OneShotRoundtrip(BaseStrategy):
             self._logged_done = True
             if result.open_incident is not None:
                 await self._report_open_incident(result.open_incident)
+        if result.waiting is not None:
+            self._log_wait(result.phase, result.waiting, request.now)
         if result.envelope is not None:
             await self._publish(result.envelope, repository, request.shard_key)
+
+    def _log_wait(self, phase: str | None, reason: str, now: datetime) -> None:
+        """Say at intervals why the next leg is not claimed, once a minute for each reason.
+
+        Args:
+            phase: Journal phase, or None before the buy.
+            reason: Short reason from the poll.
+            now: Time of the poll.
+        """
+        leg = "buy" if phase is None else "sell"
+        logged = self._logged_waits.get(f"{leg}:{reason}")
+        if logged is not None and now - logged < _WAIT_LOG_PAUSE:
+            return
+        self._logged_waits[f"{leg}:{reason}"] = now
+        logger.info("One-shot round trip {} waits to {}: {}", self.name, leg, reason)
 
     async def _report_open_incident(self, reason: str) -> None:
         """Ask the notify service to tell the owners that nothing closes the position any more.

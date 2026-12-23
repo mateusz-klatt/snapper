@@ -15,6 +15,7 @@ from typing import Literal
 from typing import Protocol
 from uuid import uuid7
 
+import ccxt
 from loguru import logger
 from pydantic import AwareDatetime
 from pydantic import BaseModel
@@ -40,35 +41,39 @@ from snapper.data.repository import oneshot_current_setting
 from snapper.data.repository import oneshot_open_orders
 from snapper.data.repository import oneshot_recent_buy_probes
 from snapper.data.repository import upsert_scd2
-from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 
-_MAX_AGE = timedelta(seconds=10)
-_REFRESH_AGE = timedelta(seconds=5)
-_READ_TIMEOUT = 4.0
+_MAX_AGE = timedelta(seconds=60)
+"""Longest age of a clean account read, counted from before its first request.
+
+It covers one repeat that is due after ``_REFRESH_AGE`` and takes all of
+``_ACCOUNT_READ_LIMIT``, so a slow connection alone never expires the proof.
+The executor reads the whole account again before it sends the order.
+"""
+_REFRESH_AGE = timedelta(seconds=30)
+"""Time between the starts of two clean account reads.
+
+The loss sampler needs the same connection for most of every 20 seconds.
+"""
+_RETRY_AGE = timedelta(seconds=5)
+"""Pause after a read that proved nothing."""
+_ACCOUNT_READ_LIMIT = 25.0
+_FEE_READ_LIMIT = 35.0
+"""Seconds for two account or three fee requests.
+
+One Kraken client sends its private requests three seconds apart, and six
+before a ledger page. Other readers of the executor may hold the connection
+first and take turns with this one.
+"""
 VENUE_INCIDENTS = frozenset({"open-order", "fee-asset", "margin"})
 _INCIDENTS = VENUE_INCIDENTS
 _ACCOUNT_SCOPE: Final = "account-v1"
+AccountVerdict = Literal["ready", "open-order", "margin"]
 VenueVerdict = Literal["ready", "waiting", "open-order", "fee-asset", "margin"]
 StoredVerdict = VenueVerdict | Literal["unproven"]
 
 
 class OneShotVenue(Protocol):
     """Private account reads supported by the Kraken spot executor."""
-
-    async def has_oneshot_open_orders(
-        self, instrument: str, filled_order_id: str | None = None
-    ) -> bool:
-        """Report open orders in scope other than the verified filled leg.
-
-        Args:
-            instrument: Native symbol for the journaled scope.
-            filled_order_id: Completed order the venue may still list as open.
-
-        Returns:
-            True when the private account has another open order in scope
-            or returns an order that cannot be classified.
-        """
-        ...
 
     async def verify_oneshot_quote_fees(
         self, exchange_order_id: str, instrument: str, quantity: Decimal
@@ -104,12 +109,17 @@ class OneShotVenue(Protocol):
 
 
 class VenueObservation(BaseModel):
-    """The latest private observation for one journaled command."""
+    """The latest private observation for one journaled command.
+
+    The fees of a filled order never change, so ``fees_verified`` survives
+    every later verdict. The account read behind the verdict does expire.
+    """
 
     command_id: str
     checked_at: AwareDatetime
     verdict: StoredVerdict
     scope: Literal["account-v1"] | None = None
+    fees_verified: bool = False
 
 
 class BuyVenueProbe(BaseModel):
@@ -212,7 +222,7 @@ def _live_buy_probe(row: Setting | None, instrument: str, now: datetime) -> BuyV
     probe = _buy_probe(row)
     if probe is None or probe.instrument != instrument:
         return None
-    max_age = _REFRESH_AGE if probe.verdict in {"open-order", "margin"} else _MAX_AGE
+    max_age = _RETRY_AGE if probe.verdict in {"open-order", "margin"} else _MAX_AGE
     return probe if timedelta(0) <= now - probe.checked_at <= max_age else None
 
 
@@ -286,18 +296,13 @@ async def _observe_buy_probe(
 ) -> None:
     """Record the venue response only if the probe has not already been replaced."""
     try:
-        async with asyncio.timeout(_READ_TIMEOUT):
-            working = await client.read_wallet_open_orders()
-            margin = await client.read_wallet_margin_sizes()
+        async with asyncio.timeout(_ACCOUNT_READ_LIMIT):
+            verdict = await _read_account(client, probe.instrument)
     except Exception as exc:
         logger.warning("One-shot private BUY evidence unavailable: {}", type(exc).__name__)
         return
-    verdict: Literal["ready", "open-order", "margin"] = "ready"
-    if any(order.terms.instrument == probe.instrument for order in working):
-        verdict = "open-order"
-    elif _holds_margin(working, margin):
-        logger.warning("One-shot BUY refused: the venue lists open margin or a leveraged order")
-        verdict = "margin"
+    if verdict != "ready":
+        logger.warning("One-shot BUY refused by the account read: {}", verdict)
     result = BuyVenueProbe(
         instrument=probe.instrument, checked_at=now, verdict=verdict, scope=_ACCOUNT_SCOPE
     )
@@ -313,30 +318,16 @@ async def _observe_buy_probe(
         await _write_observation(session, row.key, now, decide)
 
 
-async def _account_holds_margin(client: OneShotVenue) -> bool:
-    """Read the whole account once and report open margin or a leveraged order.
+async def _read_account(
+    client: OneShotVenue, instrument: str, own_order_id: str | None = None
+) -> AccountVerdict:
+    """Read every open order and then every margin position of the account once.
 
-    A payload the connector rejects, such as an order with an attached close
-    or an unidentified pair, cannot prove cash after a paid buy, so it counts
-    as margin. A leveraged working order counts before ``OpenPositions`` is
-    read, so a later failed read cannot hide it. A busy lock or timeout raises
-    instead and leaves the leg waiting.
-    """
-    try:
-        working = await client.read_wallet_open_orders()
-        if any(order.terms.leverage for order in working):
-            return True
-        margin = await client.read_wallet_margin_sizes()
-    except ValueError as exc:
-        logger.warning("One-shot exit evidence: unclassifiable account read: {}", exc)
-        return True
-    return _holds_margin(working, margin)
-
-
-def _holds_margin(
-    working: tuple[WalletVenueOrder, ...], margin: Mapping[str, WalletMarginSize]
-) -> bool:
-    """Return whether the account has a working leveraged order or an open margin pair.
+    Another order on the pair blocks the leg. A leveraged order counts before
+    the positions are read, so a later failed read cannot hide it. Orders come
+    first, so an order that opens a position between the two requests shows up
+    in one of them. The connector raises ``ValueError`` when it cannot classify
+    an order, for example one on a pair it does not know.
 
     Kraken lists margin positions, and the borrowing behind them, in
     ``OpenPositions``. The owner's decision for the #606 round trip lets
@@ -344,9 +335,16 @@ def _holds_margin(
     Snapper's own connector is what proves that no margin is open now, on
     any pair and including orders placed outside Snapper.
     """
-    return any(order.terms.leverage for order in working) or any(
-        size.long or size.short for size in margin.values()
-    )
+    working = await client.read_wallet_open_orders()
+    if any(
+        order.terms.instrument == instrument and order.exchange_id != own_order_id
+        for order in working
+    ):
+        return "open-order"
+    if any(order.terms.leverage for order in working):
+        return "margin"
+    margin = await client.read_wallet_margin_sizes()
+    return "margin" if any(size.long or size.short for size in margin.values()) else "ready"
 
 
 async def _observation_row(session: AsyncSession, journal_id: int) -> Setting | None:
@@ -363,6 +361,15 @@ def _observation(row: Setting | None, command_id: str) -> VenueObservation | Non
     except ValidationError:
         return None
     return proof if proof.command_id == command_id else None
+
+
+def _is_proven(proof: VenueObservation) -> bool:
+    """Return whether an observation is a clear read of the whole account.
+
+    A READY from before the account-wide read existed has no scope. It proved
+    only the pair, so it never counts.
+    """
+    return proof.verdict == "ready" and proof.scope == _ACCOUNT_SCOPE
 
 
 async def venue_evidence(
@@ -386,9 +393,7 @@ async def venue_evidence(
         return "waiting"
     if proof.verdict == "unproven":
         return "waiting"
-    if proof.verdict == "ready" and (
-        now - proof.checked_at > _MAX_AGE or proof.scope != _ACCOUNT_SCOPE
-    ):
+    if proof.verdict == "ready" and (now - proof.checked_at > _MAX_AGE or not _is_proven(proof)):
         return "waiting"
     return proof.verdict
 
@@ -454,7 +459,7 @@ async def _record_observation(
         previous = _observation(existing, proof.command_id)
         if previous is not None and previous.verdict in _INCIDENTS:
             return None
-        if previous is not None and previous.verdict == "ready" and proof.verdict == "waiting":
+        if previous is not None and _is_proven(previous) and proof.verdict == "waiting":
             return None
         if (
             previous is not None
@@ -472,96 +477,106 @@ async def _record_observation(
         await _write_observation(session, key, datetime.now(UTC), decide)
 
 
-@dataclass
-class _ReadState:
-    """Whether this cycle has already seen a read that contradicts cash proof.
-
-    ``revoke`` stores ``unproven`` as soon as the first adverse read returns,
-    before its confirming read starts, so a concurrent admission cannot rely
-    on an earlier READY while the confirmation is pending.
-    """
-
-    revoke: Callable[[], Awaitable[None]]
-    adverse: bool = False
+_TRANSIENT_READ_ERRORS = (OSError, ccxt.NetworkError)
+"""A timeout or a connection error, which says nothing about the account."""
 
 
-async def _read_venue(
-    client: OneShotVenue,
-    target: _VenueTarget,
-    previous: VenueObservation | None,
-    state: _ReadState,
-) -> StoredVerdict:
-    """Verify fee debits and read all open orders using the executor's private client.
-
-    A first adverse read marks the cycle before the confirming read runs, so a
-    confirming read that fails or times out still revokes an earlier READY.
-    """
-    if await _adverse(
-        state, client.has_oneshot_open_orders(target.instrument, target.exchange_order_id)
-    ):
-        if await client.has_oneshot_open_orders(target.instrument, target.exchange_order_id):
-            return "open-order"
-    if await _adverse(state, _account_holds_margin(client)):
-        if await _account_holds_margin(client):
-            logger.warning(
-                "One-shot exit evidence: the venue lists open margin or a leveraged order"
+async def _fee_evidence(client: OneShotVenue, target: _VenueTarget) -> bool | None:
+    """Verify the fee debits of one filled leg, or return None to try again later."""
+    try:
+        async with asyncio.timeout(_FEE_READ_LIMIT):
+            return await client.verify_oneshot_quote_fees(
+                target.exchange_order_id, target.instrument, target.quantity
             )
-            return "margin"
-    if state.adverse:
-        return "unproven"
-    if previous is not None and previous.verdict == "ready" and previous.scope == _ACCOUNT_SCOPE:
+    except Exception as exc:
+        logger.warning("One-shot fee evidence unavailable: {}", type(exc).__name__)
+        return None
+
+
+async def _exit_account(client: OneShotVenue, target: _VenueTarget) -> AccountVerdict:
+    """Read the account after a paid buy, when an unclassifiable one counts as margin.
+
+    A payload the connector rejects, such as an order with an attached close
+    or an unidentified pair, cannot prove cash.
+    """
+    try:
+        async with asyncio.timeout(_ACCOUNT_READ_LIMIT):
+            return await _read_account(client, target.instrument, target.exchange_order_id)
+    except ValueError as exc:
+        logger.warning("One-shot exit evidence: unclassifiable account read: {}", exc)
+        return "margin"
+
+
+async def _account_evidence(
+    client: OneShotVenue, target: _VenueTarget, revoke: Callable[[], Awaitable[None]]
+) -> StoredVerdict:
+    """Read the account, and let a second read confirm whatever contradicts cash.
+
+    The first contradiction revokes an earlier READY before the second read
+    starts, so neither a concurrent admission nor a failure of that read can
+    rely on it. Only two reads that agree are an incident.
+
+    A transient failure of the first read says nothing about the account and
+    leaves the leg waiting. Any other failure, such as a malformed native
+    order set, cannot keep an earlier READY.
+    """
+    try:
+        found = await _exit_account(client, target)
+    except Exception as exc:
+        logger.warning("One-shot private evidence unavailable: {}", type(exc).__name__)
+        return "waiting" if isinstance(exc, _TRANSIENT_READ_ERRORS) else "unproven"
+    if found == "ready":
         return "ready"
-    fees = await client.verify_oneshot_quote_fees(
-        target.exchange_order_id, target.instrument, target.quantity
-    )
-    if fees is None:
-        return "waiting"
-    return "ready" if fees else "fee-asset"
-
-
-async def _adverse(state: _ReadState, read: Awaitable[bool]) -> bool:
-    """Await one read and record in ``state`` when it contradicts cash proof."""
-    found = await read
-    if found and not state.adverse:
-        state.adverse = True
-        await state.revoke()
+    await revoke()
+    try:
+        confirmed = await _exit_account(client, target)
+    except Exception as exc:
+        logger.warning("One-shot private evidence unconfirmed: {}", type(exc).__name__)
+        return "unproven"
+    if confirmed != found:
+        return "unproven"
+    logger.warning("One-shot exit evidence: two account reads found {}", found)
     return found
 
 
-_TRANSIENT_READ_ERRORS = (TimeoutError, OSError, PrivateRestBusyError)
+async def _prove_leg(
+    repository: SQLAlchemyRepository,
+    client: OneShotVenue,
+    target: _VenueTarget,
+    previous: VenueObservation | None,
+    now: datetime,
+) -> None:
+    """Take the next step to a ready leg: verify its fees once, then read the account.
 
-
-def _failed_read_verdict(state: _ReadState, exc: Exception) -> StoredVerdict:
-    """Revoke READY unless the read failed cleanly on a transient error.
-
-    A timeout, a connection error or a busy private lock with no adverse data
-    in the cycle leaves the leg waiting. Anything else, such as a malformed
-    native order set, cannot keep an earlier READY.
+    The verified fees are stored before the first account read, so no later
+    pass requests them again and the account read starts with a new clock.
     """
-    if not state.adverse and isinstance(exc, _TRANSIENT_READ_ERRORS):
-        return "waiting"
-    return "unproven"
 
-
-def _revoker(
-    repository: SQLAlchemyRepository, target: _VenueTarget, now: datetime
-) -> Callable[[], Awaitable[None]]:
-    """Build the callback that stores ``unproven`` for one exit leg."""
-
-    async def revoke() -> None:
-        """Store the revocation before the confirming read runs."""
-        await _record_observation(
-            repository,
-            target.journal_id,
-            VenueObservation(
-                command_id=target.command_id,
-                checked_at=now,
-                verdict="unproven",
-                scope=_ACCOUNT_SCOPE,
-            ),
+    async def record(verdict: StoredVerdict, fees_verified: bool = True) -> None:
+        """Store what this pass has established so far."""
+        proof = VenueObservation(
+            command_id=target.command_id,
+            checked_at=now,
+            verdict=verdict,
+            scope=_ACCOUNT_SCOPE,
+            fees_verified=fees_verified,
         )
+        await _record_observation(repository, target.journal_id, proof)
 
-    return revoke
+    if previous is not None and (previous.fees_verified or _is_proven(previous)):
+        await record(await _account_evidence(client, target, lambda: record("unproven")))
+        return
+    fees = await _fee_evidence(client, target)
+    await record("fee-asset" if fees is False else "waiting", fees_verified=fees is True)
+
+
+def _read_is_due(previous: VenueObservation | None, now: datetime) -> bool:
+    """Return whether a leg needs another read. A recorded incident is final."""
+    if previous is None:
+        return True
+    if previous.verdict in _INCIDENTS:
+        return False
+    return now - previous.checked_at >= (_REFRESH_AGE if _is_proven(previous) else _RETRY_AGE)
 
 
 async def refresh_venue_evidence(
@@ -579,23 +594,6 @@ async def refresh_venue_evidence(
         now: Time captured before the private observation cycle.
     """
     for target, previous in await _venue_work(repository, revision, now):
-        if previous is not None and (
-            previous.verdict in _INCIDENTS or now - previous.checked_at < _REFRESH_AGE
-        ):
-            continue
-        state = _ReadState(revoke=_revoker(repository, target, now))
-        verdict: StoredVerdict
-        try:
-            async with asyncio.timeout(_READ_TIMEOUT):
-                verdict = await _read_venue(client, target, previous, state)
-        except Exception as exc:
-            logger.warning("One-shot private evidence unavailable: {}", type(exc).__name__)
-            verdict = _failed_read_verdict(state, exc)
-        await _record_observation(
-            repository,
-            target.journal_id,
-            VenueObservation(
-                command_id=target.command_id, checked_at=now, verdict=verdict, scope=_ACCOUNT_SCOPE
-            ),
-        )
+        if _read_is_due(previous, now):
+            await _prove_leg(repository, client, target, previous, now)
     await _refresh_buy_probes(repository, client, revision, now)

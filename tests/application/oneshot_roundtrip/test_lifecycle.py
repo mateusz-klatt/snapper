@@ -242,11 +242,11 @@ async def test_exit_paths_incident_or_wait(repo: SQLAlchemyRepository) -> None:
     """
     instrument_id = await _prove_buy(repo)
     waiting = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6), price=None)))
-    assert waiting.phase == "buy_filled" and waiting.envelope is None
+    assert waiting.phase == "buy_filled" and waiting.waiting == "price"
     quiet = await advance_oneshot(
         repo, request(Poll(now=NOW + timedelta(seconds=6), allow_publish=False))
     )
-    assert quiet.envelope is None
+    assert quiet.envelope is None and quiet.waiting == "publisher"
     async with repo.session() as session:
         instrument = await session.scalar(
             select(Instrument).where(Instrument.public_id == instrument_id)

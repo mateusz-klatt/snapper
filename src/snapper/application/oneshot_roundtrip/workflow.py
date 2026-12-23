@@ -1,6 +1,7 @@
 """Claim, admit, and observe one one-shot round trip."""
 
 import math
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -111,11 +112,22 @@ _IDLE = AdvanceResult(None, None, None)
 _INCIDENT_REPORT_WINDOW = timedelta(hours=1)
 """Age up to which a finished incident is reported, so later restarts stay silent."""
 _ENGINE_BUSY = "engine-pending"
-_EXIT_WAIT_REASONS = EXIT_RETRYABLE_CODES | {_ENGINE_BUSY, "order-in-flight"}
+_ACCOUNT_UNREAD = "venue-evidence"
+"""The executor has no current private read of the account."""
+_CHECKPOINT_BEHIND = "checkpoint-behind"
+"""The position checkpoint has not consumed the newest venue event of the scope."""
+_EXIT_WAIT_REASONS = EXIT_RETRYABLE_CODES | {
+    _ACCOUNT_UNREAD,
+    _CHECKPOINT_BEHIND,
+    _ENGINE_BUSY,
+    "order-in-flight",
+}
 """Refusals after which the next poll claims the exit again.
 
 The engine keeps its guard until it hears that its previous order ended, or for a
-minute when that message is lost. No order is stored while the exit waits for it.
+minute when that message is lost. The account read and the checkpoint can each
+fall behind between the claim and its admission. No order is stored while the
+exit waits for any of them.
 """
 _UNSENT_RETRY_STATUSES = frozenset({"failed", "rejected", "expired"})
 """Ends of an unsent exit that another exit may follow. A cancel is a decision and stays final."""
@@ -336,6 +348,15 @@ async def _advance_row(
     return await _commit_incident(session, row, request.now, "unknown-phase")
 
 
+@dataclass(frozen=True)
+class _BuyTerms:
+    """What a buy claim pins once its scope is ready."""
+
+    instrument_public_id: str
+    revision: tuple[str, datetime]
+    limit_price: float
+
+
 async def _claim_buy(
     repository: SQLAlchemyRepository, session: AsyncSession, request: RoundtripRequest
 ) -> AdvanceResult:
@@ -347,35 +368,18 @@ async def _claim_buy(
         request: Current poll.
 
     Returns:
-        The committed buy envelope, or idle when the claim is refused.
+        The committed buy envelope, or the reason why the claim has to wait.
     """
-    if not _buy_preconditions(request) or not await trading_enabled(session):
-        return _IDLE
-    if await halt_active(session, request.wallet_public_id, request.strategy_name):
-        return _IDLE
-    spec = await active_spec(session, request)
-    if spec is None:
-        return _IDLE
-    limit_price = marketable_buy_limit(request, spec.tick_size)
-    revision = await loaded_revision(session, request.wallet_public_id, request.exchange)
-    if (
-        limit_price is None
-        or revision is None
-        or not await positive_cash_proof(session, request, revision, limit_price=limit_price)
-    ):
-        return _IDLE
-    if not await _config_matches_request(repository, session, request):
-        return _IDLE
-    if (
-        not await require_buy_venue_read(session, request, revision, utc_now())
-        or await scope_is_busy(session, request)
-        or not fresh_venue_time(request.ask_source_at, utc_now())
-    ):
-        return _IDLE
+    waiting = await _buy_gate(session, request)
+    if waiting is not None:
+        return _waits(None, waiting)
+    terms = await _buy_terms(repository, session, request)
+    if isinstance(terms, str):
+        return _waits(None, terms)
     ids = request.signal_ids()
-    session.add(_new_journal(request, ids.public_id, revision, limit_price))
+    session.add(_new_journal(request, ids.public_id, terms.revision, terms.limit_price))
     session.add(
-        _new_signal(request, ids, spec.instrument_public_id, float(request.quantity), BUY_REASON)
+        _new_signal(request, ids, terms.instrument_public_id, float(request.quantity), BUY_REASON)
     )
     try:
         await _commit_session(session)
@@ -386,16 +390,88 @@ async def _claim_buy(
     )
 
 
+def _waits(phase: str | None, reason: str) -> AdvanceResult:
+    """Return an unchanged phase with the reason why its next leg is not claimed yet."""
+    return AdvanceResult(None, phase, None, waiting=reason)
+
+
+def _signal_gap(request: RoundtripRequest) -> str | None:
+    """Return what this poll lacks to publish a signal, or None when it has everything."""
+    if request.price is None:
+        return "price"
+    return None if request.allow_publish else "publisher"
+
+
+async def _buy_gate(session: AsyncSession, request: RoundtripRequest) -> str | None:
+    """Return why no buy may be considered now, whatever the account holds.
+
+    Args:
+        session: Reserved write transaction.
+        request: Current poll.
+
+    Returns:
+        A short reason, or None when the account decides.
+    """
+    gap = _signal_gap(request)
+    if gap is not None:
+        return gap
+    if not _buy_preconditions(request):
+        return "config"
+    if not await trading_enabled(session):
+        return "trading-mode"
+    if await halt_active(session, request.wallet_public_id, request.strategy_name):
+        return "halt"
+    return None
+
+
+async def _buy_terms(
+    repository: SQLAlchemyRepository, session: AsyncSession, request: RoundtripRequest
+) -> _BuyTerms | str:
+    """Return what the claim pins, or a short reason why the scope is not ready.
+
+    The private read of the account comes last, so it is requested only when
+    everything that Snapper knows itself already allows the buy.
+
+    Args:
+        repository: Repository for strategy scope resolution.
+        session: Reserved write transaction.
+        request: Current poll that passed the buy gate.
+
+    Returns:
+        The terms, or the reason to wait for a later poll.
+    """
+    spec = await active_spec(session, request)
+    if spec is None:
+        return "spec"
+    limit_price = marketable_buy_limit(request, spec.tick_size)
+    if limit_price is None:
+        return "ask-price"
+    revision = await loaded_revision(session, request.wallet_public_id, request.exchange)
+    if revision is None:
+        return "credential"
+    if not await positive_cash_proof(session, request, revision, limit_price=limit_price):
+        return "cash-proof"
+    if not await _config_matches_request(repository, session, request):
+        return "config"
+    if not await require_buy_venue_read(session, request, revision, utc_now()):
+        return _ACCOUNT_UNREAD
+    if await scope_is_busy(session, request):
+        return "open-order"
+    if not fresh_venue_time(request.ask_source_at, utc_now()):
+        return "price-stale"
+    return _BuyTerms(spec.instrument_public_id, revision, limit_price)
+
+
 def _buy_preconditions(request: RoundtripRequest) -> bool:
-    """Return whether a poll may attempt the buy claim.
+    """Return whether the configured scope may ever buy.
 
     Args:
         request: Current poll.
 
     Returns:
-        True when the venue, quantity, cap, and price are admissible.
+        True when the venue, quantity and cap are admissible.
     """
-    if request.exchange != "kraken" or request.price is None or not request.allow_publish:
+    if request.exchange != "kraken":
         return False
     try:
         oneshot_journal_amounts(request.quantity, request.cap)
@@ -607,7 +683,7 @@ async def _advance_buy_filled(
         request: Current poll.
 
     Returns:
-        The committed flat envelope, an incident, or idle.
+        The committed flat envelope, an incident, or the reason to wait.
     """
     if row.exit_deadline is None or request.now >= row.exit_deadline:
         return await _commit_incident(session, row, request.now, "deadline")
@@ -618,15 +694,16 @@ async def _advance_buy_filled(
     if instrument_id is None:
         return await _commit_incident(session, row, request.now, "spec")
     if not await _scope_is_current(session, row):
-        return AdvanceResult(None, PHASE_BUY_FILLED, None)
+        return _waits(PHASE_BUY_FILLED, _CHECKPOINT_BEHIND)
     blocked = await _sell_block(session, row, request)
     if blocked is not None:
         return await _commit_incident(session, row, request.now, blocked)
-    venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
-    if venue in VENUE_INCIDENTS:
-        return await _commit_incident(session, row, request.now, venue)
-    if venue != "ready" or request.price is None or not request.allow_publish:
-        return AdvanceResult(None, PHASE_BUY_FILLED, None)
+    account = await _account_block(session, row)
+    if account in VENUE_INCIDENTS:
+        return await _commit_incident(session, row, request.now, account)
+    waiting = account or _signal_gap(request)
+    if waiting is not None:
+        return _waits(PHASE_BUY_FILLED, waiting)
     if not _request_matches_row(request, row):
         return await _commit_incident(session, row, request.now, "retarget")
     ids = request.signal_ids()
@@ -640,6 +717,22 @@ async def _advance_buy_filled(
     except RoundtripClaimLostError:
         return _IDLE
     return AdvanceResult(_envelope(scoped, ids, 0.0, FLAT_REASON), PHASE_SELL_SENT, None)
+
+
+async def _account_block(session: AsyncSession, row: OneshotRoundtripJournal) -> str | None:
+    """Return why the account does not prove the exit, or None when it does.
+
+    Args:
+        session: Reserved write transaction.
+        row: Locked buy proof or sell claim.
+
+    Returns:
+        A recorded venue incident, or the reason to wait for a current read.
+    """
+    venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
+    if venue == "ready":
+        return None
+    return _ACCOUNT_UNREAD if venue == "waiting" else venue
 
 
 async def _sell_block(
@@ -1312,17 +1405,14 @@ async def _admit_sell(
         await _commit_incident(session, row, locked_now, pinned)
         return _HANDLED
     if not await _scope_is_current(session, row):
-        await _commit_incident(session, row, locked_now, "open-order")
-        return _HANDLED
+        return await _refuse_admitted_leg(session, row, "sell", _CHECKPOINT_BEHIND, locked_now)
     blocked = await _sell_block(session, row, _roundtrip_from_admission(request))
     if blocked is not None:
         await _commit_incident(session, row, locked_now, blocked)
         return _HANDLED
-    venue = await venue_evidence(session, row.id, row.buy_command_public_id, utc_now())
-    if venue != "ready":
-        reason = "venue-evidence" if venue == "waiting" else venue
-        await _commit_incident(session, row, locked_now, reason)
-        return _HANDLED
+    account = await _account_block(session, row)
+    if account is not None:
+        return await _refuse_admitted_leg(session, row, "sell", account, locked_now)
     return await _insert_admitted_command(repository, session, row, request, "sell")
 
 
@@ -1546,10 +1636,11 @@ async def _refuse_admitted_leg(
 
     The sell only closes the proven long. An unreadable halt latch, a
     reduction that is not provable yet, an unresolved order on the scope,
-    wallet evidence that is stale or unreadable, or an engine that still holds
-    its previous order returns the journal to ``buy_filled``, so the next poll
-    claims the exit again with fresh evidence until the exit deadline. Every
-    other refusal, and any refusal of the buy, is an incident.
+    wallet or account evidence that is stale or unreadable, a checkpoint that
+    is behind, or an engine that still holds its previous order returns the
+    journal to ``buy_filled``, so the next poll claims the exit again with
+    fresh evidence until the exit deadline. Every other refusal, and any
+    refusal of the buy, is an incident.
 
     Args:
         session: Reserved write transaction.

@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -87,7 +88,6 @@ class _Venue:
         self.orders: list[ExchangeOrderSnapshot] = []
         self.balances = {"BTC": Decimal(0)}
         monkeypatch.setattr(self.client, "create_order", self.create)
-        monkeypatch.setattr(self.client, "has_oneshot_open_orders", AsyncMock(return_value=False))
         monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
         monkeypatch.setattr(self.client, "read_wallet_open_orders", self.open_orders)
         monkeypatch.setattr(self.client, "read_wallet_spot_totals", self.spot_totals)
@@ -241,8 +241,12 @@ class _RoundTrip:
         await self.trader._handle_signal_message(topic, payload.publish_to(topic))
 
     async def observe_venue(self) -> None:
-        """Run the executor's private evidence collector without starting sockets."""
-        await refresh_venue_evidence(self.repository, self.venue.client, self.revision, NOW)
+        """Run the executor's private evidence collector without starting sockets.
+
+        One pass verifies the fees of a filled leg and the next reads the account.
+        """
+        for at in (NOW - timedelta(seconds=5), NOW):
+            await refresh_venue_evidence(self.repository, self.venue.client, self.revision, at)
         await self.executor._refresh_kraken_wallet_exposure()
 
 

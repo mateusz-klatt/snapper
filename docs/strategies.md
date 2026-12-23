@@ -188,8 +188,10 @@ claim pins the attested revision, and both legs check the loaded revision
 again before venue submit. Either attestation kind satisfies that check for
 the loaded revision. A stale or different credential revision still refuses.
 The gate logs which kind it used. The buy requires a current private
-account observation taken after the attestation, with free quote funds, zero
-base inventory and no margin positions. The sell requires the same attested
+account observation taken after the attestation, with free quote funds and no
+margin positions. The account may hold a remainder of the base asset that is
+smaller than the pair's smallest order, because no order can sell it. The run
+sells only what it bought. The sell requires the same attested
 revision and absence of open leverage or unexplained borrow evidence.
 
 Finished leverage history on the account does not block the round trip. The
@@ -209,8 +211,20 @@ and short sizes refuse too. A failed or malformed read leaves the probe
 unanswered, and the strategy stays idle. Only a result of this account-wide
 read permits a buy, so a pair-only result written by an earlier release is
 ignored. The exit and completion evidence repeats the account-wide read
-after the paid buy. Margin confirmed by two reads records a `margin`
-incident instead of cash proof or success.
+after the paid buy. It ignores the filled leg's own order, which Kraken may
+still list as open. Another order on the pair, margin, or an answer that
+Snapper can't classify revokes an earlier proof at once. If a second read finds
+the same, the run records an `open-order` or `margin` incident instead of cash
+proof or success.
+
+The connector sends one private request at a time, at least three seconds
+apart, and the loss guard reads the same account every 20 seconds. The one-shot
+reads therefore wait for their turn instead of giving up when the connection is
+busy, while the loss guard's own reads stand back. Reading the account usually
+takes less than 15 seconds and may take up to 25. While a leg waits for its
+claim, the read is repeated every 30 seconds. It proves the leg for 60 seconds,
+and a timeout does not revoke it early. The executor verifies the fee debits of
+a filled order once and stores the result, because they never change.
 
 Snapper has no margin portfolio evaluator yet, so it cannot value or
 reconcile margin positions itself. It also does not read Kraken credit lines,
@@ -226,16 +240,35 @@ records. A base-asset or other non-quote fee stops the run. The key needs
 permission to query open orders and trades, closed orders and trades, and
 ledger entries.
 
-Before claiming the buy, the executor must verify that the instrument has
-no open orders on Kraken using the attested credential revision. An unknown
-or unavailable result leaves the unstarted strategy idle. Exit and
-completion checks ignore the filled leg's own venue order ID and confirm
-other or unclassifiable orders with a second read before recording an
-incident. Proof expires after ten seconds; a busy lock or timeout does not
-revoke it early. These private reads use direct executor egress only. The
-local scope must also have no other live order or unresolved venue event.
-The checkpoint must cover the fills and all unresolved lifecycle evidence.
-A late acceptance for an already covered terminal fill does not invalidate it.
+All these reads use the attested credential revision and direct executor
+egress only. The local scope must also have no other live order or unresolved
+venue event. The checkpoint must cover the fills and all unresolved lifecycle
+evidence. A late acceptance for an already covered terminal fill does not
+invalidate it.
+
+While a leg waits for its claim, the strategy logs the reason once a minute, for
+example `One-shot round trip ... waits to buy: venue-evidence`. A claimed sell
+that meets `venue-evidence` or `checkpoint-behind` at admission also goes back to
+the poll and waits.
+
+| Reason | What the leg waits for |
+|---|---|
+| `price` | A live price for the pair |
+| `publisher` | The strategy's connection for sending signals |
+| `config` | A stored configuration that matches the running strategy and allows this order |
+| `trading-mode` | Live trading to be switched on |
+| `halt` | The end of a trading halt on this wallet or strategy |
+| `spec` | A current specification of the pair that accepts the quantity |
+| `ask-price` | An ask from which a limit price can be built |
+| `credential` | The executor to publish the credential revision that it loaded |
+| `cash-proof` | An attested credential, enough free quote funds, no base position and no margin |
+| `venue-evidence` | A current read of the whole account that finds nothing in the way |
+| `open-order` | Another position, live order or unresolved venue event on the scope to end |
+| `price-stale` | A newer price, because this one aged while the evidence was read |
+| `checkpoint-behind` | The checkpoint to cover every venue event of the buy |
+
+A sell waits only for `price`, `publisher`, `venue-evidence` or
+`checkpoint-behind`. Everything else that stops it is an incident.
 
 A price used for a claim has to come from a live tick or trade topic for
 the pinned venue and instrument. Its age is the venue time: `executed_at`

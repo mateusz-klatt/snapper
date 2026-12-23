@@ -8,12 +8,14 @@ from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
+import ccxt
 import pytest
 from sqlalchemy import delete
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.venue import BuyVenueProbe
 from snapper.application.oneshot_roundtrip.venue import OneShotVenue
 from snapper.application.oneshot_roundtrip.venue import VenueObservation
@@ -37,7 +39,6 @@ from snapper.data.models import Setting
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import read_loaded_credential_witness
-from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from tests.application.oneshot_roundtrip.support import EXCHANGE
 from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NOW
@@ -55,6 +56,27 @@ from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.test_lifecycle import _claim_sell
 from tests.application.oneshot_roundtrip.test_review_fixes import _prove
+
+_PROVEN_AT = NOW - timedelta(seconds=30)
+"""Time of an account read that is due again at the fixture clock."""
+_OTHER_PAIR_LEVERAGED = WalletVenueOrder(
+    None,
+    WalletOrderTerms("ETHEUR", "sell", "limit", Decimal(1), Decimal(2000), 2),
+    Decimal(0),
+    "O1",
+)
+_PAIR_CASH_ORDER = WalletVenueOrder(
+    None,
+    WalletOrderTerms(INSTRUMENT, "buy", "limit", Decimal(1), Decimal(1000), None),
+    Decimal(0),
+    "O3",
+)
+_CASH_ORDER = WalletVenueOrder(
+    None,
+    WalletOrderTerms("ETHEUR", "buy", "limit", Decimal(1), Decimal(1000), None),
+    Decimal(0),
+    "O2",
+)
 
 
 @dataclass(frozen=True)
@@ -97,20 +119,40 @@ async def _filled_buy(repo: SQLAlchemyRepository, order_id: str | None = "venue-
     )
 
 
-def _client(*, open_orders: bool = False, fees: bool | None = True) -> MagicMock:
-    """Build the simulated private reader."""
+def _client(*working: WalletVenueOrder, fees: bool | None = True) -> MagicMock:
+    """Build the simulated private reader of an account with these working orders."""
     client = MagicMock(spec=OneShotVenue)
-    client.has_oneshot_open_orders = AsyncMock(return_value=open_orders)
     client.verify_oneshot_quote_fees = AsyncMock(return_value=fees)
-    client.read_wallet_open_orders = AsyncMock(return_value=())
+    client.read_wallet_open_orders = AsyncMock(return_value=working)
     client.read_wallet_margin_sizes = AsyncMock(return_value={})
     return client
+
+
+async def _prove_leg(
+    repo: SQLAlchemyRepository, client: MagicMock, leg: _Leg, at: datetime = _PROVEN_AT
+) -> None:
+    """Verify the fees of a filled leg, then read the account at the stated time."""
+    await refresh_venue_evidence(repo, client, leg.revision, at - timedelta(seconds=5))
+    await refresh_venue_evidence(repo, client, leg.revision, at)
 
 
 async def _read(repo: SQLAlchemyRepository, leg: _Leg, now: datetime = NOW) -> VenueVerdict:
     """Read the verdict for a known leg."""
     async with repo.session() as session:
         return await venue_evidence(session, leg.journal_id, leg.command_id, now)
+
+
+async def _forget_buy_probe(repo: SQLAlchemyRepository) -> None:
+    """Remove the clear account read that the shared fixture starts with."""
+    async with repo.session() as session:
+        await session.execute(delete(Setting).where(Setting.key.startswith("oneshot-buy-")))
+        await session.commit()
+
+
+async def _admit_exit(repo: SQLAlchemyRepository, signal_id: str, now: datetime) -> AdmissionResult:
+    """Route a claimed exit to its admission while the engine holds the bought lot."""
+    chosen = Admit(now=now, strength=0.0, command_side="sell", position=float(QUANTITY))
+    return await admit_oneshot(repo, admission(signal_id, chosen))
 
 
 async def _loaded_revision(repo: SQLAlchemyRepository) -> CredentialVersion:
@@ -143,36 +185,44 @@ async def test_invalid_or_future_observations_cannot_admit_sell(repo: SQLAlchemy
     await record_venue_observation(repo, leg.command_id, "ready", future)
     assert await _read(repo, leg) == "waiting"
     assert await _read(repo, leg, future) == "ready"
-    assert await _read(repo, leg, future + timedelta(seconds=11)) == "waiting"
+    assert await _read(repo, leg, future + timedelta(seconds=60)) == "ready"
+    assert await _read(repo, leg, future + timedelta(seconds=61)) == "waiting"
 
 
-async def test_private_refresh_reuses_verified_fees_and_refreshes_orders(
+async def test_verified_fees_are_kept_while_the_account_is_read_again(
     repo: SQLAlchemyRepository,
 ) -> None:
-    """Refresh the live order book while reusing verified fees.
+    """Verify the fees once and repeat only the account read.
 
-    Given: A filled buy whose fees were verified on the first private read.
-    When: The refresh interval elapses and a late unsafe observation arrives.
-    Then: The order book is checked again, fee verification is reused, and the incident latches.
+    Given: A filled buy whose fees and account were never read.
+    When: The executor refreshes its evidence over the next minute, and a late
+        unsafe observation arrives.
+    Then: The first pass verifies the fees, each due pass after it reads the
+        account once, and the incident latches.
     """
     leg = await _filled_buy(repo)
     client = _client()
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
-    client.has_oneshot_open_orders.assert_awaited_once_with(INSTRUMENT, "venue-buy")
+    fees_at = NOW - timedelta(seconds=5)
+    await refresh_venue_evidence(repo, client, leg.revision, fees_at)
     client.verify_oneshot_quote_fees.assert_awaited_once_with("venue-buy", INSTRUMENT, QUANTITY)
+    client.read_wallet_open_orders.assert_not_awaited()
+    assert await _read(repo, leg) == "waiting"
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    client.read_wallet_open_orders.assert_awaited_once_with()
+    client.read_wallet_margin_sizes.assert_awaited_once_with()
     assert await _read(repo, leg) == "ready"
-    await refresh_venue_evidence(repo, client, leg.revision, NOW + timedelta(seconds=1))
-    client.has_oneshot_open_orders.assert_awaited_once()
-    refreshed_at = NOW + timedelta(seconds=6)
+    await refresh_venue_evidence(repo, client, leg.revision, NOW + timedelta(seconds=29))
+    client.read_wallet_open_orders.assert_awaited_once()
+    refreshed_at = NOW + timedelta(seconds=30)
     await refresh_venue_evidence(repo, client, leg.revision, refreshed_at)
-    assert client.has_oneshot_open_orders.await_count == 2
+    assert client.read_wallet_open_orders.await_count == 2
     client.verify_oneshot_quote_fees.assert_awaited_once()
-    assert await _read(repo, leg, NOW + timedelta(seconds=11)) == "ready"
+    assert await _read(repo, leg, refreshed_at + timedelta(seconds=60)) == "ready"
     async with repo.session() as session:
         versions = await session.scalar(
             select(func.count(Setting.id)).where(Setting.key == _key(leg.journal_id))
         )
-    assert versions == 2
+    assert versions == 3
     await _record_observation(
         repo,
         leg.journal_id,
@@ -181,12 +231,35 @@ async def test_private_refresh_reuses_verified_fees_and_refreshes_orders(
     assert await _read(repo, leg, refreshed_at) == "open-order"
 
 
+async def test_completed_leg_still_listed_as_open_does_not_block(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Ignore only the completed leg when Kraken briefly still lists it.
+
+    Given: A filled buy that the account read still lists on its pair.
+    When: The executor reads the account, and a later read also lists another
+        order on that pair.
+    Then: The first read proves cash and only the other order is an incident.
+    """
+    leg = await _filled_buy(repo)
+    own = replace(_PAIR_CASH_ORDER, exchange_id="venue-buy")
+    client = _client(own)
+    await _prove_leg(repo, client, leg)
+    assert await _read(repo, leg, _PROVEN_AT) == "ready"
+    client.read_wallet_open_orders.return_value = (own, _PAIR_CASH_ORDER)
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "open-order"
+
+
 @pytest.mark.parametrize(
-    ("open_orders", "fees", "verdict"),
-    [(True, True, "open-order"), (False, False, "fee-asset")],
+    ("working", "fees", "verdict"),
+    [((_PAIR_CASH_ORDER,), True, "open-order"), ((), False, "fee-asset")],
 )
 async def test_unsafe_venue_evidence_latches(
-    repo: SQLAlchemyRepository, open_orders: bool, fees: bool, verdict: VenueVerdict
+    repo: SQLAlchemyRepository,
+    working: tuple[WalletVenueOrder, ...],
+    fees: bool,
+    verdict: VenueVerdict,
 ) -> None:
     """Known working orders and nonquote fees remain incidents.
 
@@ -195,13 +268,14 @@ async def test_unsafe_venue_evidence_latches(
     Then: The recorded incident remains authoritative for the leg.
     """
     leg = await _filled_buy(repo)
-    client = _client(open_orders=open_orders, fees=fees)
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
-    if open_orders:
-        client.verify_oneshot_quote_fees.assert_not_awaited()
-    later = NOW + timedelta(seconds=11)
+    client = _client(*working, fees=fees)
+    await _prove_leg(repo, client, leg, NOW)
+    reads = client.read_wallet_open_orders.await_count
+    assert reads == (2 if working else 0)
+    later = NOW + timedelta(seconds=61)
     await refresh_venue_evidence(repo, client, leg.revision, later)
-    assert client.has_oneshot_open_orders.await_count == (2 if open_orders else 1)
+    assert client.read_wallet_open_orders.await_count == reads
+    client.verify_oneshot_quote_fees.assert_awaited_once()
     await _record_observation(
         repo,
         leg.journal_id,
@@ -212,31 +286,35 @@ async def test_unsafe_venue_evidence_latches(
     assert await _read(repo, leg, later) == verdict
 
 
-async def test_unavailable_private_data_waits_safely(repo: SQLAlchemyRepository) -> None:
-    """Unavailable or incomplete private reads leave the leg waiting.
+async def test_unavailable_fee_details_wait_safely(repo: SQLAlchemyRepository) -> None:
+    """Unavailable or incomplete fee reads leave the leg waiting.
 
-    Given: A filled buy with an unavailable private order read and pending fee details.
-    When: The order book responds and the fee proof is still incomplete.
-    Then: The latest durable verdict remains waiting.
+    Given: A filled buy whose ledger entries are not complete yet.
+    When: The next fee read fails and the one after it verifies the fees.
+    Then: The leg waits, nothing reads the account before the fees are
+        verified, and a positive observation of the same time is rejected.
     """
     leg = await _filled_buy(repo)
-    client = _client(fees=None)
-    client.has_oneshot_open_orders.side_effect = RuntimeError("offline")
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
-    assert await _read(repo, leg) == "waiting"
-    client.has_oneshot_open_orders.side_effect = None
-    refreshed_at = NOW + timedelta(seconds=5)
-    await refresh_venue_evidence(repo, client, leg.revision, refreshed_at)
-    assert await _read(repo, leg, refreshed_at) == "waiting"
-    client.verify_oneshot_quote_fees.assert_awaited_once()
+    client = _client()
+    client.verify_oneshot_quote_fees.side_effect = [None, RuntimeError("offline"), True]
+    for seconds in (15, 10, 5):
+        assert await _read(repo, leg) == "waiting"
+        client.read_wallet_open_orders.assert_not_awaited()
+        await refresh_venue_evidence(repo, client, leg.revision, NOW - timedelta(seconds=seconds))
+    assert client.verify_oneshot_quote_fees.await_count == 3
     await _record_observation(
         repo,
         leg.journal_id,
         VenueObservation(
-            command_id=leg.command_id, checked_at=refreshed_at, verdict="ready", scope="account-v1"
+            command_id=leg.command_id,
+            checked_at=NOW - timedelta(seconds=5),
+            verdict="ready",
+            scope="account-v1",
         ),
     )
-    assert await _read(repo, leg, refreshed_at) == "waiting"
+    assert await _read(repo, leg) == "waiting"
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "ready"
 
 
 async def test_unconfirmed_open_order_does_not_latch(repo: SQLAlchemyRepository) -> None:
@@ -250,15 +328,30 @@ async def test_unconfirmed_open_order_does_not_latch(repo: SQLAlchemyRepository)
     """
     leg = await _filled_buy(repo)
     client = _client()
-    client.has_oneshot_open_orders.side_effect = [True, False]
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    assert client.has_oneshot_open_orders.await_count == 2
+    client.read_wallet_open_orders.side_effect = [(_PAIR_CASH_ORDER,), (), ()]
+    earlier = NOW - timedelta(seconds=5)
+    await _prove_leg(repo, client, leg, earlier)
+    assert client.read_wallet_open_orders.await_count == 2
     assert await _read(repo, leg, earlier) == "waiting"
-    client.has_oneshot_open_orders.side_effect = None
-    client.has_oneshot_open_orders.return_value = False
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "ready"
+    client.verify_oneshot_quote_fees.assert_awaited_once()
+
+
+async def test_two_different_contradictions_do_not_latch(repo: SQLAlchemyRepository) -> None:
+    """Two reads that contradict cash in different ways prove neither.
+
+    Given: A filled buy with a proven account.
+    When: One read lists an order on the pair and the confirming read lists
+        only a leveraged order on another pair.
+    Then: The leg waits without an incident.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    await _prove_leg(repo, client, leg)
+    client.read_wallet_open_orders.side_effect = [(_PAIR_CASH_ORDER,), (_OTHER_PAIR_LEVERAGED,)]
+    await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert await _read(repo, leg) == "waiting"
 
 
 async def test_buy_claim_requires_private_open_order_read(
@@ -266,33 +359,34 @@ async def test_buy_claim_requires_private_open_order_read(
 ) -> None:
     """Require positive private evidence before a buy claim.
 
-    Given: A locally flat and clear cash scope without fresh private order evidence.
+    Given: A locally flat and clear cash scope without private order evidence.
     When: One account-wide read first lists a cash order on the trial pair and
         later a clear account.
     Then: The same snapshot that proves no margin also refuses the pair order,
         and only the fresh clear observation permits a claim.
     """
-    now = NOW + timedelta(seconds=11)
+    await _forget_buy_probe(repo)
+    now = NOW
     monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
-    poll = request(Poll(now=now))
-    assert (await advance_oneshot(repo, poll)).envelope is None
+    assert (await advance_oneshot(repo, request())).waiting == "venue-evidence"
     revision = await _loaded_revision(repo)
-    client = _client()
-    client.read_wallet_open_orders.return_value = (_PAIR_CASH_ORDER,)
-    await refresh_venue_evidence(repo, client, replace(revision, timestamp=now), now)
+    client = _client(_PAIR_CASH_ORDER)
+    other_revision = replace(revision, timestamp=NOW + timedelta(seconds=1))
+    await refresh_venue_evidence(repo, client, other_revision, now)
     client.read_wallet_open_orders.assert_not_awaited()
     await refresh_venue_evidence(repo, client, revision, now)
     client.read_wallet_open_orders.assert_awaited_once_with()
-    client.has_oneshot_open_orders.assert_not_awaited()
     assert await _buy_verdict(repo, revision) == "open-order"
-    assert (await advance_oneshot(repo, poll)).envelope is None
+    refused = await advance_oneshot(repo, request())
+    assert refused.envelope is None and refused.waiting == "venue-evidence"
     assert await journal(repo) is None
     now += timedelta(seconds=6)
     poll = request(Poll(now=now))
     assert (await advance_oneshot(repo, poll)).envelope is None
     client.read_wallet_open_orders.return_value = ()
     await refresh_venue_evidence(repo, client, revision, now)
-    assert (await advance_oneshot(repo, poll)).envelope is not None
+    claimed = await advance_oneshot(repo, poll)
+    assert claimed.envelope is not None and claimed.waiting is None
     client.verify_oneshot_quote_fees.assert_not_awaited()
 
 
@@ -301,22 +395,24 @@ async def test_late_buy_probe_cannot_replace_new_request(
 ) -> None:
     """Reject a late response after a newer probe is queued.
 
-    Given: A requested private read first hits a busy lock and then starts.
+    Given: A requested private read that first fails and then starts again.
     When: The request expires and is replaced before the read returns.
     Then: The old response cannot permit a buy, but the new clear read can.
     """
-    now = NOW + timedelta(seconds=11)
+    await _forget_buy_probe(repo)
+    now = NOW
     monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
     revision = await _loaded_revision(repo)
     assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
     client = _client()
-    client.read_wallet_open_orders.side_effect = PrivateRestBusyError("busy")
+    client.read_wallet_open_orders.side_effect = ccxt.NetworkError("connection reset")
     await refresh_venue_evidence(repo, client, revision, now)
     assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
 
     async def late_response() -> tuple[WalletVenueOrder, ...]:
+        """Answer only after the strategy has replaced its expired request."""
         nonlocal now
-        now += timedelta(seconds=11)
+        now += timedelta(seconds=61)
         assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
         return ()
 
@@ -381,26 +477,34 @@ async def test_buy_probe_request_cannot_replace_concurrent_proof(
     assert (await advance_oneshot(repo, request())).envelope is not None
 
 
-@pytest.mark.parametrize("error", [PrivateRestBusyError("busy"), TimeoutError()])
-async def test_failed_current_open_orders_read_preserves_ready(
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        ConnectionError("reset"),
+        ccxt.RequestTimeout("no answer"),
+        ccxt.RateLimitExceeded("EAPI:Rate limit exceeded"),
+    ],
+)
+async def test_transient_failure_keeps_ready_until_it_expires(
     repo: SQLAlchemyRepository, error: Exception
 ) -> None:
     """Do not revoke a current observation merely because it cannot be refreshed.
 
-    Given: A filled buy with a current positive observation.
-    When: The next private read hits a busy lock or times out.
-    Then: The original proof remains ready until its original freshness boundary.
+    Given: A filled buy with a READY exit observation.
+    When: The next account read times out, loses its connection or meets the
+        venue's rate limit.
+    Then: The earlier READY stands until a minute after its own read.
     """
     leg = await _filled_buy(repo)
     client = _client()
+    await _prove_leg(repo, client, leg)
+    client.read_wallet_open_orders.side_effect = error
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    assert client.read_wallet_open_orders.await_count == 2
     assert await _read(repo, leg) == "ready"
-    client.has_oneshot_open_orders.side_effect = error
-    refreshed_at = NOW + timedelta(seconds=5)
-    await refresh_venue_evidence(repo, client, leg.revision, refreshed_at)
-    assert await _read(repo, leg, refreshed_at) == "ready"
-    assert await _read(repo, leg, NOW + timedelta(seconds=10)) == "ready"
-    assert await _read(repo, leg, NOW + timedelta(seconds=11)) == "waiting"
+    assert await _read(repo, leg, _PROVEN_AT + timedelta(seconds=60)) == "ready"
+    assert await _read(repo, leg, _PROVEN_AT + timedelta(seconds=61)) == "waiting"
 
 
 async def test_unbound_order_or_credential_never_reaches_private_client(
@@ -420,7 +524,8 @@ async def test_unbound_order_or_credential_never_reaches_private_client(
     await refresh_venue_evidence(
         repo, client, replace(leg.revision, timestamp=NOW + timedelta(seconds=1)), NOW
     )
-    client.has_oneshot_open_orders.assert_not_awaited()
+    client.verify_oneshot_quote_fees.assert_not_awaited()
+    client.read_wallet_open_orders.assert_not_awaited()
     proof = VenueObservation(command_id="other-command", checked_at=NOW, verdict="ready")
     await _record_observation(repo, leg.journal_id, proof)
     await _record_observation(repo, leg.journal_id + 1, proof)
@@ -437,25 +542,20 @@ async def test_sell_claim_keeps_buy_evidence_current_until_admission(
     Then: The first refresh checks the buy, and the second waits for a filled sell.
     """
     leg = await _filled_buy(repo)
-    await record_venue_observation(repo, leg.command_id, "ready")
+    await record_venue_observation(repo, leg.command_id, "ready", _PROVEN_AT)
     now = NOW + timedelta(seconds=6)
     monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
     claimed = await advance_oneshot(repo, request(Poll(now=now)))
     assert claimed.envelope is not None and claimed.phase == "sell_sent"
     client = _client()
-    client.has_oneshot_open_orders.side_effect = PrivateRestBusyError("busy")
+    client.read_wallet_open_orders.side_effect = ccxt.NetworkError("connection reset")
     await refresh_venue_evidence(repo, client, leg.revision, now)
-    client.has_oneshot_open_orders.assert_awaited_once()
-    admitted = await admit_oneshot(
-        repo,
-        admission(
-            claimed.envelope.public_id,
-            Admit(now=now, strength=0.0, command_side="sell", position=float(QUANTITY)),
-        ),
-    )
+    client.read_wallet_open_orders.assert_awaited_once()
+    client.verify_oneshot_quote_fees.assert_not_awaited()
+    admitted = await _admit_exit(repo, claimed.envelope.public_id, now)
     assert admitted.command_public_id is not None
     await refresh_venue_evidence(repo, client, leg.revision, now)
-    client.has_oneshot_open_orders.assert_awaited_once()
+    client.read_wallet_open_orders.assert_awaited_once()
     assert (await advance_oneshot(repo, request(Poll(now=later())))).phase == "done"
     await _record_observation(
         repo,
@@ -466,11 +566,11 @@ async def test_sell_claim_keeps_buy_evidence_current_until_admission(
 
 
 @pytest.mark.parametrize(
-    ("open_orders", "fees", "reason"),
-    [(True, True, "open-order"), (False, False, "fee-asset")],
+    ("working", "fees", "reason"),
+    [((_PAIR_CASH_ORDER,), True, "open-order"), ((), False, "fee-asset")],
 )
 async def test_sell_claim_waits_for_current_private_proof_then_incidents(
-    repo: SQLAlchemyRepository, open_orders: bool, fees: bool, reason: str
+    repo: SQLAlchemyRepository, working: tuple[WalletVenueOrder, ...], fees: bool, reason: str
 ) -> None:
     """A sell claim waits for a current read and records adverse evidence.
 
@@ -481,51 +581,73 @@ async def test_sell_claim_waits_for_current_private_proof_then_incidents(
     leg = await _filled_buy(repo)
     poll = request(Poll(now=NOW + timedelta(seconds=6)))
     waiting = await advance_oneshot(repo, poll)
-    assert waiting.phase == "buy_filled" and waiting.envelope is None
-    if open_orders:
-        await record_venue_observation(repo, leg.command_id, "ready", NOW - timedelta(seconds=11))
+    assert waiting.phase == "buy_filled" and waiting.waiting == "venue-evidence"
+    if working:
+        await record_venue_observation(repo, leg.command_id, "ready", NOW - timedelta(seconds=61))
         stale = await advance_oneshot(repo, poll)
-        assert stale.phase == "buy_filled" and stale.envelope is None
-    await refresh_venue_evidence(
-        repo, _client(open_orders=open_orders, fees=fees), leg.revision, NOW
-    )
+        assert stale.phase == "buy_filled" and stale.waiting == "venue-evidence"
+    await refresh_venue_evidence(repo, _client(*working, fees=fees), leg.revision, NOW)
     stopped = await advance_oneshot(repo, poll)
     row = await journal(repo)
     assert stopped.outcome == "incident" and stopped.envelope is None
     assert row is not None and row.incident_reason == reason
 
 
-@pytest.mark.parametrize("reason", ["venue-evidence", "open-order", "fee-asset"])
-async def test_sell_admission_also_requires_current_private_proof(
+@pytest.mark.parametrize("reason", ["open-order", "fee-asset"])
+async def test_sell_admission_stops_on_adverse_private_proof(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    """A sell claim needs current private proof at admission.
+    """Adverse evidence that arrives after the claim still stops the sell.
 
     Given: A sell claim based on a verified private observation of the buy.
-    When: The private proof expires or an adverse observation arrives before admission.
+    When: An adverse observation arrives before admission.
     Then: Admission records the incident and inserts zero sell commands.
     """
     leg = await _filled_buy(repo)
-    await refresh_venue_evidence(repo, _client(), leg.revision, NOW)
+    await _prove_leg(repo, _client(), leg, NOW)
     claimed = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     assert claimed.envelope is not None
     now = NOW + timedelta(seconds=11)
-    if reason != "venue-evidence":
-        proof = VenueObservation.model_validate(
-            {"command_id": leg.command_id, "checked_at": now, "verdict": reason}
-        )
-        await _record_observation(repo, leg.journal_id, proof)
-    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
-    admitted = await admit_oneshot(
-        repo,
-        admission(
-            claimed.envelope.public_id,
-            Admit(now=now, strength=0.0, command_side="sell", position=float(QUANTITY)),
-        ),
+    proof = VenueObservation.model_validate(
+        {"command_id": leg.command_id, "checked_at": now, "verdict": reason}
     )
+    await _record_observation(repo, leg.journal_id, proof)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    admitted = await _admit_exit(repo, claimed.envelope.public_id, now)
     row = await journal(repo)
     assert admitted.handled and admitted.command_public_id is None
     assert row is not None and row.incident_reason == reason
+
+
+async def test_sell_admission_waits_for_a_new_account_read(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proof that expires before admission delays the exit instead of ending the run.
+
+    Given: A sell claim based on a verified private observation of the buy.
+    When: The observation expires before the trader admits the sell, and the
+        executor then reads the account again.
+    Then: Admission stores no command and returns the exit to the poll, which
+        claims it again and gets it admitted.
+    """
+    leg = await _filled_buy(repo)
+    client = _client()
+    await _prove_leg(repo, client, leg, NOW)
+    claimed = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
+    assert claimed.envelope is not None
+    now = NOW + timedelta(seconds=61)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    refused = await _admit_exit(repo, claimed.envelope.public_id, now)
+    assert refused.handled and refused.command_public_id is None
+    row = await journal(repo)
+    assert row is not None and (row.phase, row.sell_signal_public_id) == ("buy_filled", None)
+    poll = request(Poll(now=now))
+    assert (await advance_oneshot(repo, poll)).waiting == "venue-evidence"
+    await refresh_venue_evidence(repo, client, leg.revision, now)
+    again = await advance_oneshot(repo, poll)
+    assert again.envelope is not None
+    admitted = await _admit_exit(repo, again.envelope.public_id, now)
+    assert admitted.command_public_id is not None
 
 
 @pytest.mark.parametrize("reason", ["open-order", "fee-asset"])
@@ -547,7 +669,7 @@ async def test_sell_success_requires_the_sell_legs_current_private_proof(
     await set_position(repo, 0.0, watermark)
     poll = request(Poll(now=NOW + timedelta(seconds=8)))
     await record_venue_observation(
-        repo, row.sell_command_public_id, "ready", NOW - timedelta(seconds=11)
+        repo, row.sell_command_public_id, "ready", NOW - timedelta(seconds=61)
     )
     waiting = await advance_oneshot(repo, poll)
     assert waiting.phase == "sell_sent" and waiting.outcome is None
@@ -556,26 +678,6 @@ async def test_sell_success_requires_the_sell_legs_current_private_proof(
     done = await journal(repo)
     assert stopped.outcome == "incident"
     assert done is not None and done.incident_reason == reason
-
-
-_OTHER_PAIR_LEVERAGED = WalletVenueOrder(
-    None,
-    WalletOrderTerms("ETHEUR", "sell", "limit", Decimal(1), Decimal(2000), 2),
-    Decimal(0),
-    "O1",
-)
-_PAIR_CASH_ORDER = WalletVenueOrder(
-    None,
-    WalletOrderTerms(INSTRUMENT, "buy", "limit", Decimal(1), Decimal(1000), None),
-    Decimal(0),
-    "O3",
-)
-_CASH_ORDER = WalletVenueOrder(
-    None,
-    WalletOrderTerms("ETHEUR", "buy", "limit", Decimal(1), Decimal(1000), None),
-    Decimal(0),
-    "O2",
-)
 
 
 @pytest.mark.parametrize(
@@ -590,7 +692,6 @@ _CASH_ORDER = WalletVenueOrder(
 )
 async def test_buy_probe_refuses_any_open_margin(
     repo: SQLAlchemyRepository,
-    monkeypatch: pytest.MonkeyPatch,
     working: tuple[WalletVenueOrder, ...],
     margin: dict[str, WalletMarginSize],
     verdict: str,
@@ -605,23 +706,20 @@ async def test_buy_probe_refuses_any_open_margin(
     Then: Any open margin pair or working leveraged order, on any pair and even
         when long and short are equal, refuses; a cash-only account is ready.
     """
-    now = NOW + timedelta(seconds=11)
-    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
-    poll = request(Poll(now=now))
-    assert (await advance_oneshot(repo, poll)).envelope is None
+    await _forget_buy_probe(repo)
+    assert (await advance_oneshot(repo, request())).envelope is None
     revision = await _loaded_revision(repo)
-    client = _client()
-    client.read_wallet_open_orders.return_value = working
+    client = _client(*working)
     client.read_wallet_margin_sizes.return_value = margin
-    await refresh_venue_evidence(repo, client, revision, now)
+    await refresh_venue_evidence(repo, client, revision, NOW)
     assert await _buy_verdict(repo, revision) == verdict
-    claimed = (await advance_oneshot(repo, poll)).envelope is not None
+    claimed = (await advance_oneshot(repo, request())).envelope is not None
     assert claimed is (verdict == "ready")
 
 
 @pytest.mark.parametrize("failing", ["read_wallet_open_orders", "read_wallet_margin_sizes"])
 async def test_failed_margin_read_never_proves_cash(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, failing: str
+    repo: SQLAlchemyRepository, failing: str
 ) -> None:
     """A failed or malformed account read leaves the buy probe unanswered.
 
@@ -629,16 +727,14 @@ async def test_failed_margin_read_never_proves_cash(
     When: The executor answers the pre-buy probe.
     Then: The probe stays requested and no buy is claimed.
     """
-    now = NOW + timedelta(seconds=11)
-    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
-    poll = request(Poll(now=now))
-    assert (await advance_oneshot(repo, poll)).envelope is None
+    await _forget_buy_probe(repo)
+    assert (await advance_oneshot(repo, request())).envelope is None
     revision = await _loaded_revision(repo)
     client = _client()
     getattr(client, failing).side_effect = ValueError("Malformed Kraken margin position")
-    await refresh_venue_evidence(repo, client, revision, now)
+    await refresh_venue_evidence(repo, client, revision, NOW)
     assert await _buy_verdict(repo, revision) == "requested"
-    assert (await advance_oneshot(repo, poll)).envelope is None
+    assert (await advance_oneshot(repo, request())).envelope is None
 
 
 async def _buy_verdict(repo: SQLAlchemyRepository, revision: CredentialVersion) -> str:
@@ -671,8 +767,8 @@ async def test_margin_after_the_paid_buy_stops_the_run(repo: SQLAlchemyRepositor
     leg = await _filled_buy(repo)
     client = _client()
     client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), ()]
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    earlier = NOW - timedelta(seconds=5)
+    await _prove_leg(repo, client, leg, earlier)
     assert await _read(repo, leg, earlier) == "waiting"
     client.read_wallet_open_orders.side_effect = None
     client.read_wallet_open_orders.return_value = (_OTHER_PAIR_LEVERAGED,)
@@ -696,9 +792,8 @@ async def test_unclassifiable_account_read_after_the_paid_buy_stops_the_run(
     """
     leg = await _filled_buy(repo)
     client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    assert await _read(repo, leg, earlier) == "ready"
+    await _prove_leg(repo, client, leg)
+    assert await _read(repo, leg, _PROVEN_AT) == "ready"
     client.read_wallet_open_orders.side_effect = ValueError("attached order unsupported")
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "margin"
@@ -711,32 +806,15 @@ async def test_adverse_read_whose_confirmation_fails_revokes_ready(
     """A contradicting read revokes READY even when its confirmation fails.
 
     Given: A filled buy with a READY exit observation.
-    When: Six seconds later the first account read lists a foreign leveraged
-        order and the confirming read raises.
+    When: The next account read lists a foreign leveraged order and the
+        confirming read raises.
     Then: The leg is no longer ready, and nothing is latched yet.
     """
     leg = await _filled_buy(repo)
     client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    assert await _read(repo, leg, earlier) == "ready"
+    await _prove_leg(repo, client, leg)
+    assert await _read(repo, leg, _PROVEN_AT) == "ready"
     client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), confirm_error]
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
-    assert await _read(repo, leg) == "waiting"
-
-
-async def test_malformed_pair_read_revokes_ready(repo: SQLAlchemyRepository) -> None:
-    """An unclassifiable leading pair read revokes an earlier READY.
-
-    Given: A filled buy with a READY exit observation.
-    When: The first open-order read for the pair rejects its payload.
-    Then: The leg is no longer ready.
-    """
-    leg = await _filled_buy(repo)
-    client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    client.has_oneshot_open_orders.side_effect = ValueError("unsupported order")
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "waiting"
 
@@ -750,20 +828,20 @@ async def test_unscoped_exit_ready_proves_nothing(repo: SQLAlchemyRepository) ->
         before it proves cash again.
     """
     leg = await _filled_buy(repo)
-    await record_venue_observation(repo, leg.command_id, "ready", NOW - timedelta(seconds=6))
+    await record_venue_observation(repo, leg.command_id, "ready", NOW - timedelta(seconds=10))
     async with repo.session() as session:
         run = await journal(repo)
         assert run is not None
         row = await session.scalar(select(Setting).where(Setting.key == _key(run.id)))
         assert row is not None
         row.value = VenueObservation(
-            command_id=leg.command_id, checked_at=NOW - timedelta(seconds=6), verdict="ready"
+            command_id=leg.command_id, checked_at=NOW - timedelta(seconds=10), verdict="ready"
         ).model_dump_json()
         await session.commit()
-    assert await _read(repo, leg, NOW - timedelta(seconds=6)) == "waiting"
+    assert await _read(repo, leg, NOW - timedelta(seconds=10)) == "waiting"
     client = _client()
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
-    client.verify_oneshot_quote_fees.assert_awaited()
+    await _prove_leg(repo, client, leg, NOW)
+    client.verify_oneshot_quote_fees.assert_awaited_once()
     assert await _read(repo, leg) == "ready"
 
 
@@ -779,8 +857,7 @@ async def test_leveraged_order_counts_before_a_failed_position_read(
     """
     leg = await _filled_buy(repo)
     client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    await _prove_leg(repo, client, leg)
     client.read_wallet_open_orders.side_effect = [(_OTHER_PAIR_LEVERAGED,), TimeoutError()]
     client.read_wallet_margin_sizes.side_effect = TimeoutError()
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
@@ -791,38 +868,15 @@ async def test_malformed_native_order_set_revokes_ready(repo: SQLAlchemyReposito
     """A malformed native order set from the parser revokes an earlier READY.
 
     Given: A filled buy with a READY exit observation.
-    When: The pair read raises the parser's ``RuntimeError`` for a malformed set.
+    When: The order read raises the parser's ``RuntimeError`` for a malformed set.
     Then: The leg is no longer ready.
     """
     leg = await _filled_buy(repo)
     client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    client.has_oneshot_open_orders.side_effect = RuntimeError("malformed open-orders set")
+    await _prove_leg(repo, client, leg)
+    client.read_wallet_open_orders.side_effect = RuntimeError("malformed open-orders set")
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert await _read(repo, leg) == "waiting"
-
-
-@pytest.mark.parametrize(
-    "error", [TimeoutError(), ConnectionError("reset"), PrivateRestBusyError("busy")]
-)
-async def test_clean_transient_failure_keeps_ready(
-    repo: SQLAlchemyRepository, error: Exception
-) -> None:
-    """A transient failure with no adverse data keeps the earlier READY.
-
-    Given: A filled buy with a READY exit observation.
-    When: The first read of the next cycle fails with a timeout, a connection
-        error or a busy private lock.
-    Then: The earlier READY still stands.
-    """
-    leg = await _filled_buy(repo)
-    client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
-    client.has_oneshot_open_orders.side_effect = error
-    await refresh_venue_evidence(repo, client, leg.revision, NOW)
-    assert await _read(repo, leg) == "ready"
 
 
 async def test_adverse_read_is_stored_before_its_confirmation(
@@ -837,8 +891,7 @@ async def test_adverse_read_is_stored_before_its_confirmation(
     """
     leg = await _filled_buy(repo)
     client = _client()
-    earlier = NOW - timedelta(seconds=6)
-    await refresh_venue_evidence(repo, client, leg.revision, earlier)
+    await _prove_leg(repo, client, leg)
     seen: list[VenueVerdict] = []
 
     async def confirming() -> tuple[WalletVenueOrder, ...]:
