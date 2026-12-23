@@ -30,6 +30,7 @@ import time
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import ClassVar
 from uuid import UUID
 
 from loguru import logger
@@ -39,6 +40,8 @@ from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_loss_sampler import LiveLossSampler
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
+from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
+from snapper.core.live_wallet_risk import ORDER_DEADLINE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
@@ -105,10 +108,17 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
 
     Attributes:
         Inherits all attributes from ExchangeExecutorService.
+        LATE_ACCEPTANCE_S: Kraken can keep a request waiting and accept it until
+            the deadline sent with it. The rest covers a difference between
+            Kraken's clock and ours, as in the wallet's reservations.
 
     Direct construction with an empty ``wallet_public_id`` is for
     tests that inject ``self._credentials`` before ``start()``.
     """
+
+    LATE_ACCEPTANCE_S: ClassVar[float] = (
+        ORDER_DEADLINE + timedelta(seconds=MIN_SETTLEMENT_DELAY_SECONDS)
+    ).total_seconds()
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
         """Supervise round-trip evidence and the loss samples on the credentialed executor."""

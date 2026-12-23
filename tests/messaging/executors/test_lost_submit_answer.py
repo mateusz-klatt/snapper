@@ -1,7 +1,9 @@
-"""Keep an order whose submit was answered late or never (snapper#927)."""
+"""Keep an order whose submit was answered late or never (snapper#927, #961)."""
 
+import asyncio
 import time
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -73,6 +75,65 @@ async def test_lookup_stops_once_another_one_has_adopted_the_order(
     assert await executor._verify_ambiguous_submit(pending.request, pending, None) is True
     executor._adopt_found_order.assert_not_awaited()
     executor._reject_verified_absent_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("wait_s", "answered", "rejected"),
+    [(60.0, False, False), (0.0, False, True), (60.0, True, True)],
+    ids=["may-still-accept", "keeps-nothing-waiting", "has-answered"],
+)
+async def test_unknown_order_is_not_rejected_while_the_venue_may_still_accept_it(
+    monkeypatch: pytest.MonkeyPatch, wait_s: float, answered: bool, rejected: bool
+) -> None:
+    """Report an order as unknown, not as rejected, until the venue can't accept it any more.
+
+    Given: A failed submit of an order that the venue doesn't know.
+    When: The lookups right after it have ended.
+    Then: The order stays parked and is reported as unknown while the venue may still
+        accept it. It's rejected at once if the venue keeps no request waiting, or if it
+        has answered.
+    """
+    executor = _make_sweep_executor()
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", wait_s)
+    for name in ("RESPONSE_LOST", "VENUE_ANSWERED"):
+        monkeypatch.setattr(executor_base, f"_AMBIGUOUS_VERIFY_DELAYS_{name}_S", (0.0, 0.0, 0.0))
+    executor.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+    executor._reject_verified_absent_order = AsyncMock(return_value=True)
+    executor._record_submit_unknown = AsyncMock()
+    executor._publish_unknown_until_confirmed = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    await executor._handle_ambiguous_submit(
+        order,
+        AmbiguousOrderSubmitError("cid-1", "BTC-USD", "no answer", venue_answered=answered),
+    )
+    assert executor._reject_verified_absent_order.await_count == int(rejected)
+    assert executor._publish_unknown_until_confirmed.await_count == int(not rejected)
+    assert executor.pending_orders["cid-1"].submit_ambiguous
+
+
+async def test_lookup_counts_only_if_it_starts_after_the_last_possible_acceptance() -> None:
+    """Ask twice more after the time in which the venue may still accept the order.
+
+    Given: A parked order, and a lookup that starts within that time and ends after it.
+    When: The next round of lookups runs and the venue doesn't know the order.
+    Then: That lookup proves nothing, and only two later ones reject the order.
+    """
+    executor = _make_sweep_executor()
+    executor._ambiguous_verify_delays = MagicMock(return_value=(0.0, 0.0, 0.0))
+    executor._reject_verified_absent_order = AsyncMock(return_value=True)
+    pending = PendingOrderState(
+        request=make_order(), submit_ambiguous=True, acceptable_until=time.monotonic() + 0.05
+    )
+
+    async def look(client_order_id: str, symbol: str) -> None:
+        """Find nothing, and answer after the time is over."""
+        await asyncio.sleep(0.1)
+
+    lookup = AsyncMock(side_effect=look)
+    executor.exchange_client.find_order_by_client_id = lookup
+    assert await executor._verify_ambiguous_submit(pending.request, pending, None) is True
+    assert lookup.await_count == 3
+    executor._reject_verified_absent_order.assert_awaited_once()
 
 
 async def test_order_that_has_already_ended_is_stored_as_open() -> None:
