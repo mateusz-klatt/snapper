@@ -958,6 +958,8 @@ class PendingOrderState:
         submit_ambiguous: True when the submit failed ambiguously (the
             venue MAY have the order); the entry is parked pending
             venue verification instead of being rejected.
+        acceptable_until: Monotonic time until which the venue may still
+            accept a submit that got no answer. Zero when nothing is waiting.
         unknown_published: True once the single UNKNOWN order event has
             been published for this entry (guards duplicate publishes
             across recon touches).
@@ -1083,6 +1085,7 @@ class PendingOrderState:
     last_recorded_fee: dict[str, float] = field(default_factory=dict)
     last_published_fee: dict[str, float] = field(default_factory=dict)
     submit_ambiguous: bool = field(default=False)
+    acceptable_until: float = field(default=0.0)
     unknown_published: bool = field(default=False)
     accept_event_pending: bool = field(default=False)
     breaker_open_pending: bool = field(default=False)
@@ -1268,9 +1271,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             come from a private venue stream. A polling venue derives them
             from the same REST reads that confirm a cancel, so they cannot
             replace the review interval.
+        LATE_ACCEPTANCE_S: How long after a submit without an answer the venue
+            may still accept the order. Its not knowing the order proves
+            nothing before that. Zero means that it proves it at once.
     """
 
     PRIVATE_TERMINAL_STREAM: ClassVar[bool] = True
+    LATE_ACCEPTANCE_S: ClassVar[float] = 0.0
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -4696,6 +4703,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
           definitive rejection. One answer is not enough: closed-order
           listings can lag the submit by seconds. Missing material proof
           leaves the entry parked without declaring a venue rejection.
+          Both lookups must start after ``acceptable_until``. Until then the
+          venue may still accept a request that it kept waiting, so the entry
+          parks and the recon loop asks again.
         - Anything else (lookup unsupported, venue unreachable, mixed
           answers): unresolved — the caller parks the order UNKNOWN.
 
@@ -4756,6 +4766,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         not_found_streak = 0
         for delay_s in self._ambiguous_verify_delays(error):
             await asyncio.sleep(delay_s)
+            asked_at = time.monotonic()
             try:
                 async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
                     snapshot = await self.exchange_client.find_order_by_client_id(
@@ -4785,7 +4796,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     return True
                 not_found_streak = 0
                 continue
-            not_found_streak += 1
+            if asked_at >= pending.acceptable_until:
+                not_found_streak += 1
             if not_found_streak >= 2:
                 return await self._reject_verified_absent_order(order, error)
         return bool(pending.exchange_order_id)
@@ -5099,6 +5111,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         pending = self._ensure_pending_order(order)
         pending.submit_ambiguous = True
+        if not error.venue_answered:
+            pending.acceptable_until = time.monotonic() + self.LATE_ACCEPTANCE_S
         logger.error(
             f"[{exchange_name}] Order {order.client_order_id} submit AMBIGUOUS "
             f"(order may exist on venue): {error} (cause: {error.__cause__!r})"
