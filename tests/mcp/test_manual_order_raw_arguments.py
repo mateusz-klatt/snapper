@@ -20,8 +20,9 @@ from pydantic import ValidationError
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.mcp import tools as mcp_tools
-from snapper.mcp._manual_order_arguments import ManualOrderMetadata
-from snapper.mcp._manual_order_arguments import preserve_manual_order_numeric_inputs
+from snapper.mcp._tool_arguments import ManualOrderMetadata
+from snapper.mcp._tool_arguments import ToolMetadata
+from snapper.mcp._tool_arguments import install_argument_reading
 from snapper.mcp.tools import register_mcp_tools
 from tests.mcp.raw_dispatch import call_raw_tool
 from tests.mcp.test_tools import _make_claims
@@ -254,7 +255,7 @@ def test_missing_manual_tool_refuses_metadata_installation() -> None:
     """
     server: MCPServer[None] = MCPServer("missing-manual-order")
     with pytest.raises(RuntimeError, match="Register submit_manual_order"):
-        preserve_manual_order_numeric_inputs(server)
+        install_argument_reading(server)
 
 
 @pytest.mark.asyncio
@@ -267,14 +268,14 @@ async def test_complete_registered_schema_and_original_metadata_are_preserved(
     When only manual-order raw numeric preservation is installed,
     Then the entire tool catalog and every public metadata attribute stay equal.
     """
-    monkeypatch.setattr(mcp_tools, "preserve_manual_order_numeric_inputs", lambda _server: None)
+    monkeypatch.setattr(mcp_tools, "install_argument_reading", lambda _server: None)
     boundary = _registered_boundary()
     tool = _manual_tool(boundary.server)
     original = tool.fn_metadata
     before = [
         item.model_dump(mode="json", by_alias=True) for item in await boundary.server.list_tools()
     ]
-    preserve_manual_order_numeric_inputs(boundary.server)
+    install_argument_reading(boundary.server)
     after = [
         item.model_dump(mode="json", by_alias=True) for item in await boundary.server.list_tools()
     ]
@@ -385,7 +386,7 @@ async def test_output_schema_and_conversion_survive_metadata_replacement(shape: 
         item.model_dump(mode="json", by_alias=True) for item in await server.list_tools()
     ]
     converted_before = original.convert_result(result).model_dump(mode="json", by_alias=True)
-    preserve_manual_order_numeric_inputs(server)
+    install_argument_reading(server)
     replacement = tool.fn_metadata
     assert replacement.arg_model is original.arg_model
     assert replacement.output_model is original.output_model
@@ -407,24 +408,25 @@ def _container_tool(items: list[int], optional_id: str | None = None) -> JsonObj
 
 
 @pytest.mark.asyncio
-async def test_unrelated_tool_keeps_sdk_preprocessing(boundary: _Boundary) -> None:
-    """Installing manual-order protection cannot alter another tool's metadata.
+async def test_unrelated_tool_still_decodes_containers(boundary: _Boundary) -> None:
+    """Only a manual order keeps its numbers raw. Every other tool decodes like the SDK.
 
-    Given an unrelated tool accepting encoded container and optional identifier arguments,
-    When manual-order metadata is installed and that unrelated tool dispatches,
-    Then its original SDK metadata and decoded argument behavior remain intact.
+    Given: An unrelated tool with a list and an optional ID.
+    When: The argument reading is installed and the tool gets both as text.
+    Then: The list is decoded, the text ``null`` is a real null, and nothing else is called.
     """
     boundary.server.add_tool(_container_tool, name="container_probe")
     tool = boundary.server._tool_manager.get_tool("container_probe")
     assert tool is not None
     original: FuncMetadata = tool.fn_metadata
-    preserve_manual_order_numeric_inputs(boundary.server)
-    assert tool.fn_metadata is original
-    assert type(original) is FuncMetadata
+    install_argument_reading(boundary.server)
+    assert type(tool.fn_metadata) is ToolMetadata
+    assert tool.fn_metadata.model_dump() == original.model_dump()
+    assert tool.fn_metadata.arg_model is original.arg_model
     result = await call_raw_tool(
         boundary.server, "container_probe", {"items": "[1, 2]", "optional_id": "null"}
     )
-    assert result == {"items": [1, 2], "optional_id": "null"}
+    assert result == {"items": [1, 2], "optional_id": None}
     boundary.repository.assert_not_called()
     boundary.caps.assert_not_called()
 
