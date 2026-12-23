@@ -31,6 +31,7 @@ from snapper.application.data_quality.trade_integrity import TradeIntegrityMonit
 from snapper.application.data_quality.trade_integrity import TradeIntegrityRepository
 from snapper.application.data_quality.trade_integrity import TradeIntegrityWatchdog
 from snapper.application.data_quality.trade_integrity import _resolve_interval
+from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.core.types import HealthStatusEnum
 from snapper.data.repository_types import TradeIntegrityFinding
 from snapper.data.repository_types import TradeIntegrityMonitor
@@ -282,6 +283,8 @@ async def test_clean_tick_publishes_one_healthy_frame_per_monitor() -> None:
     assert first_frame.status == HealthStatusEnum.HEALTHY
     assert second_frame.status == HealthStatusEnum.HEALTHY
     assert first_frame.meta["reason"] == "healthy"
+    assert "degraded_code" not in first_frame.meta
+    assert "degraded_reason" not in first_frame.meta
     assert first_frame.meta["finding_count"] == 0
     assert first_frame.meta["sweep_rows"] == 17
     assert first_frame.meta["worklog_rows"] == 3
@@ -343,6 +346,8 @@ async def test_findings_and_lag_publish_exact_warning_bursts(
     m2_frame = publisher.send.await_args_list[5].args[1]
     assert m1_frame.status == HealthStatusEnum.WARNING
     assert m1_frame.meta["reason"] == "integrity_findings"
+    assert m1_frame.meta["degraded_code"] == "integrity_findings"
+    assert m1_frame.meta["degraded_reason"] == "integrity_findings"
     assert m1_frame.meta["finding_count"] == 1
     assert m1_frame.meta["findings"] == [
         {
@@ -356,6 +361,8 @@ async def test_findings_and_lag_publish_exact_warning_bursts(
     assert m2_frame.status == HealthStatusEnum.WARNING
     assert m2_frame.lag_ms == 901_000
     assert m2_frame.meta["reason"] == "monitor_lagged"
+    assert m2_frame.meta["degraded_code"] == "monitor_lagged"
+    assert m2_frame.meta["degraded_reason"] == "monitor_lagged"
     assert m2_frame.meta["lagged"] is True
 
 
@@ -395,6 +402,65 @@ async def test_combined_finding_and_lag_has_one_stable_reason(
     assert publisher.send.await_count == 4
     frame = publisher.send.await_args_list[2].args[1]
     assert frame.meta["reason"] == "integrity_findings_and_monitor_lagged"
+    assert frame.meta["degraded_code"] == "integrity_findings"
+    assert frame.meta["degraded_reason"] == "integrity_findings_and_monitor_lagged"
+
+
+@pytest.mark.asyncio
+async def test_finding_pages_although_a_lag_page_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page about lag never hides trades that contradict each other.
+
+    Given the alert rule paged because the M1 check was behind,
+    When the check stays behind and one hour later also finds a contradiction,
+    Then only the contradiction pages again, once, and each page names its cause.
+    """
+
+    async def no_sleep(delay: float) -> None:
+        """Skip warning spacing between the frames of one burst.
+
+        Args:
+            delay: Ignored requested delay.
+        """
+
+    monkeypatch.setattr(monitor_module.asyncio, "sleep", no_sleep)
+    rule = CriticalSystemErrorRule()
+    alert_repo = MagicMock()
+    alert_repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+    alert_repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+
+    async def pages_after(result: TradeIntegrityRunResult, minutes: int) -> list[str]:
+        """Run one tick and return the text of every page it causes.
+
+        Args:
+            result: Outcome of the M1 check; M2 is clean.
+            minutes: Time of the tick after the first one.
+
+        Returns:
+            Alert bodies in publication order.
+        """
+        now = _NOW + timedelta(minutes=minutes)
+        publisher = _make_publisher()
+        await _make_watchdog(_make_repo(result, _result("m2")), publisher)._tick(now=now)
+        bodies: list[str] = []
+        for sent in publisher.send.await_args_list:
+            topic, frame = sent.args
+            rows = await rule.evaluate(topic, frame.to_json().encode(), alert_repo, now)
+            bodies.extend(row["body"] for row in rows)
+        return bodies
+
+    behind = _result("m1", lagged=True, lag_seconds=901)
+    behind_and_wrong = _result("m1", findings=(_finding("m1"),), lagged=True, lag_seconds=4_501)
+    suffix = "reported warning for 3 consecutive heartbeats"
+
+    assert await pages_after(behind, 0) == [f"trade_integrity/m1 (monitor_lagged) {suffix}"]
+    assert await pages_after(behind, 59) == []
+    assert await pages_after(behind_and_wrong, 60) == [
+        f"trade_integrity/m1 (integrity_findings) {suffix}"
+    ]
+    assert await pages_after(behind_and_wrong, 61) == []
+    assert await pages_after(behind, 62) == []
 
 
 @pytest.mark.asyncio
