@@ -31,8 +31,12 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
+from snapper.data.models import OrderResolutionFact
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
@@ -781,6 +785,42 @@ async def test_an_order_without_a_proven_empty_end_keeps_the_scope_touched(
     assert result.envelope is None
     assert await journal(repo) is None
     assert await _open_checkpoints(repo) == 0
+
+
+@pytest.mark.parametrize("stored_position", [True, False], ids=["traded-before", "untouched"])
+async def test_a_round_trip_can_follow_an_order_that_kraken_refused(
+    repo: SQLAlchemyRepository, stored_position: bool
+) -> None:
+    """One refused order doesn't keep every later run from buying (snapper#919).
+
+    Given: An earlier order that was sent and refused, with or without a stored
+        position. Its reservation is closed.
+    When: The buy claim runs before and after the order's guard is released.
+    Then: The run waits first and buys afterwards.
+    """
+    if not stored_position:
+        await _close_checkpoint(repo)
+    order = {"wallet_id": WALLET, "client_id": "manual-order"}
+    await persist(repo, LiveWalletReservation(**order, intent={}, upper_eur="1"))
+    for fact in ("started", "closed"):
+        await persist(repo, LiveWalletReservationFact(**order, fact=fact, recorded_at=NOW))
+    guard = {
+        "wallet_public_id": WALLET,
+        "exchange": EXCHANGE,
+        "client_order_id": "manual-order",
+        "generation": 0,
+    }
+    terms = {"instrument": INSTRUMENT, "side": "sell", "quantity": float(QUANTITY)}
+    await persist(repo, OrderResolutionGuard(**guard, **terms, opened_at=NOW))
+    await persist(repo, _order_event("order_rejected", exchange_order_id=None))
+    waits = await advance_oneshot(repo, request())
+    assert waits.envelope is None
+    assert waits.waiting == ("open-order" if stored_position else "position-unproven")
+    why = {"kind": "owner_reset", "actor": "admin", "reason": "test"}
+    await persist(repo, OrderResolutionFact(**guard, **why, fact="released", recorded_at=NOW))
+    result = await advance_oneshot(repo, request())
+    assert result.envelope is not None
+    assert await _open_checkpoints(repo) == 1
 
 
 async def test_submit_rechecks_the_loaded_revision(repo: SQLAlchemyRepository) -> None:

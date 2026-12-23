@@ -390,6 +390,7 @@ from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import fully_released
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
@@ -49316,7 +49317,7 @@ async def oneshot_live_venue_count(
         VenueEvent.mode == "live",
         VenueEvent.known_to == KNOWN_TO_MAX,
         ~_oneshot_superseded_acceptance(),
-        ~_oneshot_unsent_refusal(scope.wallet_public_id),
+        ~_oneshot_ended_refusal(scope.wallet_public_id),
     )
     owned = []
     if exclude_command_id is not None:
@@ -49604,13 +49605,14 @@ _ONESHOT_END_EVENT_TYPES: tuple[str, ...] = ("order_terminal", "order_terminal_q
 """Events that end an order at the venue. The second adds a quantity that was proven later."""
 
 
-def _oneshot_unsent_refusal(wallet_public_id: str) -> ColumnElement[bool]:
-    """Recognize the refusal of an order that never left Snapper and never can.
+def _oneshot_ended_refusal(wallet_public_id: str) -> ColumnElement[bool]:
+    """Recognize the refusal of an order that can't change the position any more.
 
-    The wallet reservation is closed and was never claimed for sending. A closed
-    reservation can't be claimed any more, so the refusal leaves nothing to
-    consume or resolve. Any other event of the same order contradicts that and
-    still counts.
+    A closed wallet reservation can't be claimed for sending again. If it never
+    was, the order never left Snapper. If it was, Kraken's own reports closed it,
+    and the guard of the order must be released as well, by proof or by the owner.
+    Then the refusal leaves nothing to consume or resolve. Any other event of the
+    same order still counts, and a late fill opens the guard again.
     """
     fact = LiveWalletReservationFact
 
@@ -49630,7 +49632,10 @@ def _oneshot_unsent_refusal(wallet_public_id: str) -> ColumnElement[bool]:
     return and_(
         VenueEvent.event_type.in_(_ONESHOT_REFUSAL_EVENT_TYPES),
         recorded("closed"),
-        ~recorded("started"),
+        or_(
+            ~recorded("started"),
+            fully_released(wallet_public_id, VenueEvent.exchange, VenueEvent.client_order_id),
+        ),
     )
 
 
@@ -49696,7 +49701,7 @@ async def oneshot_scope_venue_max_id(
             VenueEvent.mode == "live",
             VenueEvent.known_to == KNOWN_TO_MAX,
             ~_oneshot_superseded_acceptance(),
-            ~_oneshot_unsent_refusal(wallet_public_id),
+            ~_oneshot_ended_refusal(wallet_public_id),
             ~_oneshot_unfilled_order(),
         )
     )

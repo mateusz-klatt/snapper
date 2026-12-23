@@ -1,12 +1,16 @@
 """Scope evidence for accepted orders and terminal fills."""
 
+from dataclasses import replace
 from uuid import uuid7
 
 import pytest
 
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import OrderResolutionFact
+from snapper.data.models import OrderResolutionGuard
 from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import OneshotScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import oneshot_live_venue_count
@@ -20,6 +24,7 @@ from tests.application.oneshot_roundtrip.support import record_reservation_fact
 from tests.application.oneshot_roundtrip.support import shard_key
 
 SCOPE = OneshotScope(wallet_public_id=WALLET, exchange=EXCHANGE, instrument=INSTRUMENT)
+GUARD = GuardKey(WALLET, EXCHANGE, "client-order", 0)
 
 
 def venue_event(
@@ -109,7 +114,7 @@ async def test_acceptance_without_exact_terminal_fill_stays_unresolved(
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
 
 
-async def _refused(
+async def refused(
     repo: SQLAlchemyRepository, event_type: str, facts: tuple[str, ...]
 ) -> VenueEvent:
     """Store the refusal of a reserved order and what its reservation went through."""
@@ -136,7 +141,7 @@ async def test_refusal_of_an_order_that_never_left_is_resolved(
     When: The scope is read for open orders and for its watermark.
     Then: The refusal asks for neither, because nothing can follow it.
     """
-    await _refused(repo, event_type, ("closed",))
+    await refused(repo, event_type, ("closed",))
     async with repo.session() as session:
         assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
@@ -162,7 +167,157 @@ async def test_refusal_that_may_have_reached_the_venue_stays_unresolved(
     When: The scope is read for open orders and for its watermark.
     Then: The order counts as open and its event has to be covered.
     """
-    event = await _refused(repo, event_type, facts)
+    event = await refused(repo, event_type, facts)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+async def guard_fact(
+    repo: SQLAlchemyRepository, fact: str, kind: str, key: GuardKey = GUARD
+) -> None:
+    """Store one fact about one generation of an order's guard."""
+    row = OrderResolutionFact(
+        wallet_public_id=key.wallet_public_id,
+        exchange=key.exchange,
+        client_order_id=key.client_order_id,
+        generation=key.generation,
+        fact=fact,
+        recorded_at=NOW,
+        kind=kind,
+        actor="engine",
+        reason="test",
+    )
+    await persist(repo, row)
+
+
+async def guard(repo: SQLAlchemyRepository, *facts: tuple[str, str], key: GuardKey = GUARD) -> None:
+    """Store one generation of an order's guard with the kind of each of its facts."""
+    row = OrderResolutionGuard(
+        wallet_public_id=key.wallet_public_id,
+        exchange=key.exchange,
+        client_order_id=key.client_order_id,
+        generation=key.generation,
+        instrument=INSTRUMENT,
+        side="buy",
+        quantity=0.00006,
+        opened_at=NOW,
+    )
+    await persist(repo, row)
+    for fact, kind in facts:
+        await guard_fact(repo, fact, kind, key)
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        [("released", "proof")],
+        [("hold", "rejection_contradicted"), ("released", "owner_reset")],
+    ],
+    ids=["refused-by-the-venue", "never-arrived-and-reset-by-the-owner"],
+)
+async def test_refusal_is_resolved_once_nothing_is_kept_for_the_order(
+    repo: SQLAlchemyRepository, facts: list[tuple[str, str]]
+) -> None:
+    """Ignore a sent order that the venue refused or never got, once that is settled.
+
+    Given: A refusal of an order that was claimed for sending, whose reservation is
+        closed and whose guard is released.
+    When: The scope is read for open orders and for its watermark.
+    Then: The refusal asks for neither, so the next round trip can buy.
+    """
+    await refused(repo, "order_rejected", ("started", "closed"))
+    await guard(repo, *facts)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
+
+
+@pytest.mark.parametrize(
+    ("reservation", "facts"),
+    [
+        (("started",), [("released", "proof")]),
+        (("started", "closed"), []),
+        (("started", "closed"), [("hold", "rejection_contradicted")]),
+    ],
+    ids=["still-reserved", "guard-open", "guard-held"],
+)
+async def test_refusal_stays_unresolved_while_something_is_kept_for_the_order(
+    repo: SQLAlchemyRepository, reservation: tuple[str, ...], facts: list[tuple[str, str]]
+) -> None:
+    """Count a sent order until both its reservation and its guard are settled.
+
+    Given: A refusal of an order that was claimed for sending, and either its
+        reservation or its guard is still open.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and its event has to be covered.
+    """
+    event = await refused(repo, "order_rejected", reservation)
+    await guard(repo, *facts)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+async def test_refusal_counts_again_when_its_guard_opens_again(repo: SQLAlchemyRepository) -> None:
+    """Judge a refusal by every generation of its guard.
+
+    Given: A settled refusal whose guard was opened again after its release.
+    When: The scope is read before and after the second release.
+    Then: The order counts as open until that release.
+    """
+    event = await refused(repo, "order_rejected", ("started", "closed"))
+    await guard(repo, ("released", "proof"))
+    reopened = replace(GUARD, generation=1)
+    await guard(repo, key=reopened)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+    await guard_fact(repo, "released", "owner_reset", reopened)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
+
+
+async def test_fill_after_a_settled_refusal_still_has_to_be_covered(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Leave out only the refusal, never a fill of the same order.
+
+    Given: A settled refusal, and a partial fill of the same order that came later.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and the fill has to be covered.
+    """
+    await refused(repo, "order_rejected", ("started", "closed"))
+    await guard(repo, ("released", "owner_reset"))
+    fill = venue_event("fill_observed", "venue-order", "client-order", "partial")
+    await persist(repo, fill)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == fill.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        replace(GUARD, wallet_public_id=str(uuid7())),
+        replace(GUARD, exchange="kraken_futures"),
+        replace(GUARD, client_order_id="another-order"),
+    ],
+    ids=["another-wallet", "another-exchange", "another-order"],
+)
+async def test_refusal_is_not_resolved_by_the_guard_of_something_else(
+    repo: SQLAlchemyRepository, other: GuardKey
+) -> None:
+    """Judge a sent order only by its own guard.
+
+    Given: A closed refusal without a guard, and a released guard that differs in the
+        wallet, the exchange or the client id.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and its event has to be covered.
+    """
+    event = await refused(repo, "order_rejected", ("started", "closed"))
+    await guard(repo, ("released", "proof"), key=other)
     async with repo.session() as session:
         assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
@@ -179,7 +334,7 @@ async def test_refusal_is_not_resolved_by_another_wallet(repo: SQLAlchemyReposit
     other = {"wallet_id": str(uuid7()), "client_id": "client-order"}
     await persist(repo, LiveWalletReservation(**other, intent={}, upper_eur="1"))
     await persist(repo, LiveWalletReservationFact(**other, fact="closed", recorded_at=NOW))
-    event = await _refused(repo, "order_rejected", ())
+    event = await refused(repo, "order_rejected", ())
     async with repo.session() as session:
         assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
@@ -198,7 +353,7 @@ async def test_acceptance_beside_a_refusal_stays_unresolved(
     accepted = venue_event("order_accepted", "venue-order", "client-order")
     if accepted_first:
         await persist(repo, accepted)
-    await _refused(repo, "order_rejected", ("closed",))
+    await refused(repo, "order_rejected", ("closed",))
     if not accepted_first:
         await persist(repo, accepted)
     async with repo.session() as session:

@@ -31,9 +31,11 @@ from snapper.data.repository import begin_process_config_write
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.data.repository import oneshot_live_venue_count
+from snapper.data.repository import oneshot_scope_venue_max_id
 from snapper.data.repository import read_loaded_credential_witness
 from snapper.data.repository import write_loaded_credential_witness
 from tests.application.oneshot_roundtrip.support import EXCHANGE
+from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NAME
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import QUANTITY
@@ -58,6 +60,9 @@ from tests.application.oneshot_roundtrip.test_unsent_exit_retry import poll_exit
 from tests.application.oneshot_roundtrip.test_unsent_exit_retry import sell_journal
 from tests.application.oneshot_roundtrip.test_unsent_exit_retry import send_exit
 from tests.application.oneshot_roundtrip.test_venue_events import SCOPE
+from tests.application.oneshot_roundtrip.test_venue_events import guard
+from tests.application.oneshot_roundtrip.test_venue_events import guard_fact
+from tests.application.oneshot_roundtrip.test_venue_events import refused
 from tests.application.oneshot_roundtrip.test_venue_events import venue_event
 from tests.helpers.live_admission import live_halt_row
 
@@ -253,6 +258,29 @@ async def test_venue_count_groups_uuid_and_text_on_postgresql(
             await oneshot_live_venue_count(session, SCOPE, None, "venue client ID", ("filled",))
             == 1
         )
+
+
+async def test_refused_order_counts_until_its_guard_is_released_on_postgresql(
+    postgres_repo: tuple[SQLAlchemyRepository, str],
+) -> None:
+    """The guard's columns can be compared with a venue event on PostgreSQL.
+
+    Given: A refusal of an order that was claimed for sending, with a closed reservation.
+    When: The scope is read before and after the order's guard is released.
+    Then: The order counts as open only until the release.
+    """
+    repository, _name = postgres_repo
+    await seed(repository)
+    refusal = await refused(repository, "order_rejected", ("started", "closed"))
+    await guard(repository)
+    async with repository.session() as session:
+        newest = await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT)
+        assert newest == refusal.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+    await guard_fact(repository, "released", "owner_reset")
+    async with repository.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
 
 
 async def test_witness_reader_and_writers_interleave_on_postgresql(
