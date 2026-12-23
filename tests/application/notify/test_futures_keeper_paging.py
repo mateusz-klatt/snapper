@@ -1,0 +1,484 @@
+"""Verify the alarm for a futures position that is still open after its end.
+
+The pages go through the real notifier into a real database, because its rules for storing a
+page decide whether a reminder can go out at all.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from collections.abc import Iterator
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from loguru import logger
+from sqlalchemy import event
+from sqlalchemy import select
+from sqlalchemy import text
+from sqlalchemy import update
+
+from snapper.application.notify import futures_keeper_paging as paging
+from snapper.application.notify.futures_keeper_paging import FuturesKeeperPagingScanner
+from snapper.application.notify.live_halt_paging import AlertRowEmitter
+from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.trade.live_halt import latch_live_halt
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import REFUSED
+from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.types import TradeSideEnum
+from snapper.data.futures_target_keeper_store import store_records
+from snapper.data.models import AlertEvent
+from snapper.data.models import User
+from snapper.data.models import UserOperatorMembership
+from snapper.data.models import WalletOperatorScopeGrant
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import AlertEventInsertRow
+from snapper.messaging.infrastructure.publisher import MessagePublisher
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
+from tests.helpers.live_halt import SYSTEM_ACTOR
+
+BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
+END = datetime(2026, 4, 1, 12, tzinfo=UTC)
+LOT = Decimal("0.0003")
+
+
+@dataclass(frozen=True, slots=True)
+class _Notifier:
+    """One run of the notifier, with everything that it publishes."""
+
+    sidecar: NotifySidecar
+    send: AsyncMock
+
+    @property
+    def scanner(self) -> FuturesKeeperPagingScanner:
+        """Return the scanner that the notifier has wired."""
+        return self.sidecar._futures_keeper_paging_scanner
+
+
+@dataclass(frozen=True, slots=True)
+class _Case:
+    """A database, a wallet and an administrator who gets every page."""
+
+    repo: SQLAlchemyRepository
+    admin: str = ""
+    wallet: str = field(default_factory=lambda: str(uuid7()))
+
+    def notifier(self) -> _Notifier:
+        """Start from nothing but the database, like a notifier after a restart."""
+        send = AsyncMock()
+        publisher = MagicMock(spec=MessagePublisher, tracker=SequenceTracker(), send=send)
+        sidecar = NotifySidecar(
+            subscriber=MagicMock(spec=ValidatedSubscriber),
+            repo=self.repo,
+            apns=None,
+            apns_topic="",
+            tracker=SequenceTracker(),
+            publisher=publisher,
+        )
+        return _Notifier(sidecar, send)
+
+    async def add_user(self, role: str, wallet: str | None = None) -> str:
+        """Store a user, and for a wallet also a desk of the user that may trade on it."""
+        user, desk = str(uuid7()), str(uuid7())
+        since = END - timedelta(days=1)
+        rows: list[User | UserOperatorMembership | WalletOperatorScopeGrant] = [
+            User(
+                public_id=user,
+                username=user,
+                password_hash="unused",
+                role=role,
+                created_at=since,
+                session_id="seed",
+                sequence_id=1,
+                timestamp=since,
+            )
+        ]
+        if wallet is not None:
+            rows += [
+                UserOperatorMembership(
+                    user_public_id=user,
+                    operator_public_id=desk,
+                    session_id="seed",
+                    sequence_id=2,
+                    timestamp=since,
+                ),
+                WalletOperatorScopeGrant(
+                    operator_public_id=desk,
+                    wallet_public_id=wallet,
+                    granted_by_user_public_id=user,
+                    scope_kind="underlying",
+                    underlying_public_id=str(uuid7()),
+                    session_id="seed",
+                    sequence_id=3,
+                    timestamp=since,
+                ),
+            ]
+        async with self.repo.session() as session:
+            session.add_all(rows)
+            await session.commit()
+        return user
+
+    async def pages(self) -> list[AlertEvent]:
+        """Read every stored page, oldest first."""
+        async with self.repo.session() as session:
+            return list(await session.scalars(select(AlertEvent).order_by(AlertEvent.timestamp)))
+
+
+@pytest.fixture
+async def case(tmp_path: Path) -> AsyncIterator[_Case]:
+    """Provide an empty database with one administrator."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'notify.db').as_posix()}")
+    await repo.create_all()
+    try:
+        empty = _Case(repo)
+        yield replace(empty, admin=await empty.add_user("admin"))
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.fixture
+def log() -> Iterator[list[str]]:
+    """Collect every log line, with its level."""
+    lines: list[str] = []
+    handler = logger.add(lambda line: lines.append(str(line)), level=0, format="{level} {message}")
+    try:
+        yield lines
+    finally:
+        logger.remove(handler)
+
+
+def _opening(
+    wallet: str,
+    *,
+    instrument: str = "BTC-USD-PERP",
+    mode: KeeperMode = "live",
+    number: int = 0,
+    side: TradeSideEnum = BUY,
+) -> KeeperRecord:
+    """Return an opening order that nobody has answered yet."""
+    order = KeeperOrder(KeeperScope(wallet, mode, instrument), END.date(), number, "open", 1)
+    return KeeperRecord(order, SENT, side, LOT, END - timedelta(hours=1), ends_at=END)
+
+
+def _executed(sent: KeeperRecord, size: Decimal = LOT) -> KeeperRecord:
+    """Return Kraken's answer that an order was executed."""
+    return replace(sent, event=ACCEPTED, size=size, price=Decimal(50000), ends_at=None)
+
+
+def _closing(opening: KeeperRecord) -> KeeperRecord:
+    """Return a closing order at the end of a round."""
+    return replace(
+        opening,
+        order=replace(opening.order, purpose="close"),
+        side=SELL if opening.side == BUY else BUY,
+        happened_at=END,
+        ends_at=None,
+    )
+
+
+def _finished(opening: KeeperRecord) -> KeeperRecord:
+    """Return the record that nothing is left of a round."""
+    return replace(opening, event=FINISHED, size=Decimal(0), happened_at=END, ends_at=None)
+
+
+async def test_page_tells_the_right_people_what_to_do(case: _Case) -> None:
+    """Page the owners of the wallet and whoever may reset the live halt, and nobody else.
+
+    Given: A short round of which a third was closed. Its wallet has two owners, and one of
+        them is an administrator. There are also another administrator, a viewer and the
+        owner of another wallet.
+    When: The notifier scans 15 minutes after the end, and both owners then lose the wallet.
+    Then: The owners and the administrators get a safety-critical page with the open rest and
+        the way out. A page that still waits for its delivery doesn't reach the owner who is
+        no administrator any more.
+    """
+    owner = await case.add_user("viewer", case.wallet)
+    both = await case.add_user("admin", case.wallet)
+    await case.add_user("viewer", str(uuid7()))
+    await case.add_user("viewer")
+    opening = _opening(case.wallet, instrument="ETH-USD-PERP", side=SELL)
+    closing = _closing(opening)
+    records = [opening, _executed(opening), closing, _executed(closing, Decimal("0.0001"))]
+    await store_records(case.repo, records)
+    notifier = case.notifier()
+    await notifier.scanner.run_once(END + timedelta(minutes=15))
+    pages = {page.user_public_id: page for page in await case.pages()}
+    desks = {user: page.operator_public_id is not None for user, page in pages.items()}
+    assert desks == {owner: True, both: True, case.admin: False}
+    page = pages[owner]
+    assert (page.alert_type, page.priority, page.is_safety_critical) == (
+        "critical_system_error",
+        "high",
+        True,
+    )
+    assert page.title == "Futures position may still be open"
+    assert page.body == (
+        "ETH-USD-PERP short, up to 0.0002, should have been closed at 2026-04-01 12:00 UTC, but "
+        f"no record says that it was. Look at the Kraken account of wallet {case.wallet} and "
+        "close the position there if it is still open. This alarm repeats until the futures "
+        "target keeper has recorded the end."
+    )
+    assert page.payload == {"live_wallet_public_id": case.wallet, "body_suppressed": False}
+    frames = [call.args[1] for call in notifier.send.await_args_list]
+    assert {frame.user_public_id for frame in frames} == pages.keys()
+    thread = f"snapper.futures_keeper.{opening.order.client_order_id}"
+    assert {frame.thread_key for frame in frames} == {thread}
+    async with case.repo.session() as session:
+        await session.execute(update(WalletOperatorScopeGrant).values(known_to=END))
+        await session.commit()
+    is_refused = {}
+    for user, stored in pages.items():
+        row = await case.repo.get_alert_event_by_public_id(stored.public_id)
+        assert row is not None
+        checker = ScopeRevalidator(SequenceTracker())
+        is_refused[user] = await checker.should_skip_send(row, case.repo, END)
+    assert is_refused == {owner: True, both: False, case.admin: False}
+
+
+@pytest.mark.parametrize(
+    ("scans", "expected"),
+    [
+        (["14:59.999999", "15:00", "29:59", "30:00", "30:01", "45:00", "45:02"], [1, 4, 6]),
+        (["28:00", "30:00", "42:59", "43:01", "45:00", "58:00", "58:02"], [0, 3, 6]),
+        (["15:00", "59:00", "60:00", "73:59", "74:01"], [0, 1, 4]),
+    ],
+    ids=["steady", "late start", "long outage"],
+)
+async def test_pages_are_never_closer_than_fifteen_minutes(
+    case: _Case, scans: list[str], expected: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Page from 15 minutes after the end and keep the distance across restarts.
+
+    Given: An open round and scans at some times after its end.
+    When: Every scan is made by a new notifier, which knows only the database.
+    Then: The first possible scan pages, and after that the first one more than 15 minutes
+        after the last page. No other scan does, not even at the start of a new slot, and
+        none tries to store a page in vain.
+    """
+    opening = _opening(case.wallet)
+    await store_records(case.repo, [opening, _executed(opening)])
+    insert = AsyncMock(wraps=case.repo.insert_alert_event_if_dedup_absent)
+    monkeypatch.setattr(case.repo, "insert_alert_event_if_dedup_absent", insert)
+    times = []
+    for clock in scans:
+        minutes, seconds = clock.split(":")
+        times.append(END + timedelta(minutes=int(minutes), seconds=float(seconds)))
+        await case.notifier().scanner.run_once(times[-1])
+    assert [page.timestamp for page in await case.pages()] == [times[i] for i in expected]
+    assert insert.await_count == len(expected)
+
+
+async def test_two_notifiers_send_one_page(case: _Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let only one of two notifiers send a page.
+
+    Given: Two notifiers with their own connections and an open round.
+    When: Both have found that there is no page yet, and then both send one.
+    Then: The administrator gets one.
+    """
+    await store_records(case.repo, [_opening(case.wallet)])
+    other = replace(case, repo=SQLAlchemyRepository(str(case.repo.engine.url)))
+    notifiers = case.notifier(), other.notifier()
+    both_are_ready = asyncio.Barrier(2)
+    for notifier in notifiers:
+        emit = notifier.scanner._emit_alert_row
+
+        async def emit_together(
+            row: AlertEventInsertRow, now: datetime, emit: AlertRowEmitter = emit
+        ) -> None:
+            """Wait for the other notifier before the page is stored."""
+            await both_are_ready.wait()
+            await emit(row, now)
+
+        monkeypatch.setattr(notifier.scanner, "_emit_alert_row", emit_together)
+    now = END + timedelta(minutes=20)
+    try:
+        await asyncio.gather(*(notifier.scanner.run_once(now) for notifier in notifiers))
+    finally:
+        await other.repo.engine.dispose()
+    assert [page.user_public_id for page in await case.pages()] == [case.admin]
+    assert sum(notifier.send.await_count for notifier in notifiers) == 1
+
+
+async def test_every_open_live_round_has_its_own_page(case: _Case) -> None:
+    """Look at every round, not only at the first or the last one of a contract.
+
+    Given: Rounds that may be open: two of one contract, one of another contract, one of
+        another wallet and one without any answer. Next to them a finished round, one with an
+        executed closing order, one that was refused, one of the other mode and one that ended
+        a second later.
+    When: The notifier scans 15 minutes after the end of the others.
+    Then: There is one page for each overdue round that may be open, and no other page.
+    """
+    first, second = _opening(case.wallet), _opening(case.wallet, number=2)
+    contract = _opening(case.wallet, instrument="ETH-USD-PERP")
+    wallet = _opening(str(uuid7()))
+    unanswered = _opening(case.wallet, number=5)
+    finished, closed, refused = (_opening(case.wallet, number=number) for number in (1, 3, 4))
+    still_open = [first, second, contract, wallet, unanswered]
+    records = [
+        *still_open,
+        *(_executed(opening) for opening in (first, second, contract, wallet)),
+        *(finished, _executed(finished), _finished(finished)),
+        *(closed, _executed(closed), _closing(closed), _executed(_closing(closed))),
+        *(refused, replace(refused, event=REFUSED, size=Decimal(0), ends_at=None)),
+        _opening(case.wallet, mode="dry_run"),
+        replace(_opening(case.wallet, number=6), ends_at=END + timedelta(seconds=1)),
+    ]
+    assert await store_records(case.repo, records) == len(records)
+    await case.notifier().scanner.run_once(END + timedelta(minutes=15))
+    assert sorted(page.thread_key or "" for page in await case.pages()) == sorted(
+        f"snapper.futures_keeper.{opening.order.client_order_id}" for opening in still_open
+    )
+
+
+async def test_empty_table_costs_one_query(case: _Case, log: list[str]) -> None:
+    """Do nothing but one query as long as the keeper has never traded.
+
+    Given: No record.
+    When: The notifier scans.
+    Then: It sends one statement to the database, writes no log line and stores no page.
+    """
+    statements: list[str] = []
+
+    def remember(_connection: object, _cursor: object, statement: str, *_: object) -> None:
+        """Keep the text of a statement."""
+        statements.append(statement)
+
+    scanner = case.notifier().scanner
+    engine = case.repo.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", remember)
+    try:
+        await scanner.run_once()
+    finally:
+        event.remove(engine, "before_cursor_execute", remember)
+    assert len(statements) == 1
+    assert "FROM futures_keeper_records" in statements[0]
+    assert log == []
+    assert await case.pages() == []
+
+
+async def test_nobody_to_page_is_critical(case: _Case, log: list[str]) -> None:
+    """Say in the log that an alarm reaches nobody.
+
+    Given: An open round, and no owner and no active administrator.
+    When: The notifier scans.
+    Then: There is a critical log line and no page.
+    """
+    async with case.repo.session() as session:
+        await session.execute(update(User).values(is_active=False))
+        await session.commit()
+    await store_records(case.repo, [_opening(case.wallet)])
+    await case.notifier().scanner.run_once(END + timedelta(minutes=15))
+    assert log == [
+        "CRITICAL futures_keeper_paging: nobody to page about an open futures position\n"
+    ]
+    assert await case.pages() == []
+
+
+async def test_failed_page_is_repeated_and_harms_nobody_else(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, log: list[str]
+) -> None:
+    """Page the others when one page fails, and try that one again.
+
+    Given: Two administrators, and a page that can't be stored for the first one.
+    When: The notifier scans, and again a minute later.
+    Then: The second one gets the page at once and the first one a minute later.
+    """
+    first, second = sorted([case.admin, await case.add_user("admin")])
+    await store_records(case.repo, [_opening(case.wallet)])
+    scanner = case.notifier().scanner
+    emit = scanner._emit_alert_row
+
+    async def emit_for_second(row: AlertEventInsertRow, now: datetime) -> None:
+        """Fail for the first administrator."""
+        if row["user_public_id"] == first:
+            raise OSError
+        await emit(row, now)
+
+    times = [END + timedelta(minutes=minutes) for minutes in (15, 16)]
+    with monkeypatch.context() as broken:
+        broken.setattr(scanner, "_emit_alert_row", emit_for_second)
+        await scanner.run_once(times[0])
+    await scanner.run_once(times[1])
+    pages = [(page.user_public_id, page.timestamp) for page in await case.pages()]
+    assert pages == [(second, times[0]), (first, times[1])]
+    assert [line.splitlines()[0] for line in log if line.startswith("ERROR")] == [
+        f"ERROR futures_keeper_paging: recipient {first} failed, will retry"
+    ]
+
+
+async def test_unreadable_table_is_reported_and_stops_no_other_scanner(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, log: list[str]
+) -> None:
+    """Keep the notifier and its other alarms running while the records can't be read.
+
+    Given: An open round in a table that can't be read, and a live halt. The pause between
+        two scans is a minute, and shorter for this test.
+    When: The notifier starts, the table can be read again, and the notifier is stopped.
+    Then: The failed scans are in the log and the halt is paged. The open round is paged as
+        soon as the table is back. No task is left.
+    """
+    await store_records(case.repo, [_opening(case.wallet)])
+    async with case.repo.session() as session:
+        await latch_live_halt(session, "because of a test", SYSTEM_ACTOR)
+        await session.execute(text("ALTER TABLE futures_keeper_records RENAME TO away"))
+        await session.commit()
+    assert paging.FUTURES_KEEPER_SCAN_INTERVAL_SECONDS == 60
+    monkeypatch.setattr(paging, "FUTURES_KEEPER_SCAN_INTERVAL_SECONDS", 0.02)
+    notifier = case.notifier()
+    sidecar, scanner = notifier.sidecar, notifier.scanner
+    monkeypatch.setattr(sidecar._subscriber, "recv_multipart", asyncio.Event().wait)
+    failure = "ERROR futures_keeper_paging: scan failed, will retry: OperationalError\n"
+
+    async def reach(alert_types: set[str], failures: int) -> None:
+        """Wait for these types of stored pages and for some failed scans."""
+        while (
+            log.count(failure) < failures
+            or {page.alert_type for page in await case.pages()} != alert_types
+        ):
+            await asyncio.sleep(0.02)
+
+    running = asyncio.create_task(sidecar.start())
+    try:
+        await asyncio.wait_for(reach({"live_halt_latched"}, failures=2), 5)
+        assert "keeper=pending" in sidecar.diagnostic_state()
+        async with case.repo.session() as session:
+            await session.execute(text("ALTER TABLE away RENAME TO futures_keeper_records"))
+            await session.commit()
+        await asyncio.wait_for(reach({"live_halt_latched", "critical_system_error"}, 2), 5)
+    finally:
+        await sidecar.stop()
+        await asyncio.wait_for(running, 5)
+    assert scanner._loop_task is not None and scanner._loop_task.done()
+
+
+async def test_scanner_that_never_started_can_be_stopped(case: _Case) -> None:
+    """Allow a stop at any time.
+
+    Given: A scanner that was not started.
+    When: It is stopped, then started and stopped twice.
+    Then: Nothing is raised, and its loop has ended.
+    """
+    scanner = case.notifier().scanner
+    await scanner.stop()
+    assert scanner._loop_task is None
+    await scanner.start()
+    await scanner.stop()
+    await scanner.stop()
+    assert scanner._loop_task is not None and scanner._loop_task.cancelled()

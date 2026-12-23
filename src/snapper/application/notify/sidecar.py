@@ -61,6 +61,7 @@ from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.futures_keeper_paging import FuturesKeeperPagingScanner
 from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_loss_paging import LiveLossPagingScanner
@@ -398,6 +399,9 @@ class NotifySidecar(RegisterableProcess):
         self._live_loss_paging_scanner = LiveLossPagingScanner(
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
+        self._futures_keeper_paging_scanner = FuturesKeeperPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -432,6 +436,7 @@ class NotifySidecar(RegisterableProcess):
             await self._drain_outbox(self._clock())
             await self._live_halt_paging_scanner.start()
             await self._live_loss_paging_scanner.start()
+            await self._futures_keeper_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -515,7 +520,8 @@ class NotifySidecar(RegisterableProcess):
         scanners = (
             f"drift={_describe_scanner_state(self._portfolio_drift_recovery_scanner)},"
             f"halt={_describe_scanner_state(self._live_halt_paging_scanner)},"
-            f"loss={_describe_scanner_state(self._live_loss_paging_scanner)}"
+            f"loss={_describe_scanner_state(self._live_loss_paging_scanner)},"
+            f"keeper={_describe_scanner_state(self._futures_keeper_paging_scanner)}"
         )
         return (
             f"running={self._running} stop={self._stop_event.is_set()} "
@@ -538,6 +544,7 @@ class NotifySidecar(RegisterableProcess):
             self._portfolio_drift_recovery_scanner.stop(),
             self._live_halt_paging_scanner.stop(),
             self._live_loss_paging_scanner.stop(),
+            self._futures_keeper_paging_scanner.stop(),
             return_exceptions=True,
         )
         for scanner_failure in scanner_results:
