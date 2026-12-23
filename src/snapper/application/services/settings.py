@@ -44,8 +44,10 @@ from snapper.core.live_loss_risk import parse_loss_limit
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION_DESCRIPTION
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
+from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.live_order_risk import parse_live_risk_setting
+from snapper.core.live_order_risk import require_live_trading_mode
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
 from snapper.data.financial_account_owner_policy_writer import FinancialOwnerPolicyChange
@@ -483,6 +485,11 @@ class SettingsService:
             description: Optional description.
             updated_by: Optional user identifier.
             force_encrypt_cleartext: Whether to encrypt sensitive values.
+
+        Raises:
+            ValueError: The key belongs to the process configuration.
+            LiveRiskSettingError: A live policy has another writer, or its value
+                is outside the domain that the live order path accepts.
         """
         if key.startswith(PROCESS_CONFIG_PREFIX):
             raise ValueError("Process settings must be updated through process configuration")
@@ -495,6 +502,9 @@ class SettingsService:
         str_value = self._serialize_value(value)
         if key in LIVE_NOTIONAL_DEFAULTS or key in LIVE_WALLET_DEFAULTS:
             parse_live_risk_setting(key, str_value)
+            category = "risk"
+        if key == LIVE_TRADING_MODE:
+            require_live_trading_mode(str_value)
             category = "risk"
         if key == FINANCIAL_OWNER_SETTING_KEY:
             await self._update_financial_owner_policy(str_value, updated_by)

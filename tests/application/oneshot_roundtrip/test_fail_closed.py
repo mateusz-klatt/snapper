@@ -124,10 +124,11 @@ def test_price_scope_and_fee_parsers_fail_closed() -> None:
     assert _fee_assets('[{"asset": "EUR", "quantity": "nope"}]') is None
     assert _fee_assets('[{"asset": "EUR", "quantity": "NaN"}]') is None
     assert _fee_assets('[{"asset": "EUR", "quantity": "0"}]') == []
-    assert _flat_funded_balances("{}", "BTCEUR") is False
-    assert _flat_funded_balances("{", INSTRUMENT) is False
-    assert _flat_funded_balances("[]", INSTRUMENT) is False
-    assert _flat_funded_balances('{"EUR": "nope", "BTC": "0"}', INSTRUMENT) is False
+    one = Decimal(1)
+    assert _flat_funded_balances("{}", "BTCEUR", one, one) is False
+    assert _flat_funded_balances("{", INSTRUMENT, one, one) is False
+    assert _flat_funded_balances("[]", INSTRUMENT, one, one) is False
+    assert _flat_funded_balances('{"EUR": "nope", "BTC": "0"}', INSTRUMENT, one, one) is False
     assert scope_evidence_current(None, 1) is False
     assert scope_evidence_current(_mark(None), None) is True
     assert scope_evidence_current(_mark(None), 4) is False
@@ -369,6 +370,7 @@ async def test_buy_filled_waits_when_scope_evidence_lags(repo: SQLAlchemyReposit
     waiting = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=20))))
     stored = await journal(repo)
     assert waiting.phase == "buy_filled" and waiting.outcome is None
+    assert waiting.waiting == "checkpoint-behind"
     assert stored is not None and stored.incident_reason is None
 
 
@@ -509,12 +511,12 @@ async def test_config_fence_rejects_a_bad_quantity_and_an_unreadable_row(
         assert await _config_matches_request(repo, session, request()) is False
 
 
-async def test_sell_admission_refuses_lagging_scope(repo: SQLAlchemyRepository) -> None:
-    """Sell admission incidents when the checkpoint has not consumed the scope.
+async def test_sell_admission_waits_when_scope_evidence_lags(repo: SQLAlchemyRepository) -> None:
+    """Sell admission waits while the checkpoint has not consumed the scope.
 
     Given: A proven buy and a newer venue event.
     When: The sell is admitted.
-    Then: The reason is open-order and no sell command is stored.
+    Then: No sell command is stored and the exit goes back to the poll without an incident.
     """
     await _prove(repo)
     await persist(repo, _unnamed_event())
@@ -528,9 +530,10 @@ async def test_sell_admission_refuses_lagging_scope(repo: SQLAlchemyRepository) 
         row = await session.scalar(select(OneshotRoundtripJournal))
         assert row is not None
         result = await _admit_sell(repo, session, row, admission("sell-signal", chosen), NOW)
-    assert result.client_order_id is None
+    assert result.handled and result.client_order_id is None
     stored = await journal(repo)
-    assert stored is not None and stored.incident_reason == "open-order"
+    assert stored is not None
+    assert (stored.phase, stored.incident_reason) == ("buy_filled", None)
 
 
 async def _empty(*_args: object) -> list[VenueEvent]:

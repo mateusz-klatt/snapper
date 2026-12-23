@@ -647,7 +647,10 @@ closed to blocked.
 _INTERLOCK_REASON_HALTED = "live_trading_halted"
 _INTERLOCK_REASON_REDUCE_ONLY = "live_trading_reduce_only_unavailable"
 _INTERLOCK_REASON_MODE_UNAVAILABLE = "live_trading_mode_unavailable"
-_REDUCTION_RETRYABLE_CODES = LIVE_HALT_RETRYABLE_CODES | {_INTERLOCK_REASON_MODE_UNAVAILABLE}
+_REDUCTION_RETRYABLE_CODES = LIVE_HALT_RETRYABLE_CODES | {
+    _INTERLOCK_REASON_MODE_UNAVAILABLE,
+    LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+}
 _INTERLOCK_REASON_BY_MODE = {
     _LIVE_TRADING_HALTED: _INTERLOCK_REASON_HALTED,
     _LIVE_TRADING_REDUCE_ONLY: _INTERLOCK_REASON_REDUCE_ONLY,
@@ -1029,9 +1032,9 @@ class PendingOrderState:
             recovery. Only a successful publish writes it, so it is an
             independent record of the published total that the executions
             plane must explain. None when no such record was read.
-        unpublished_fees: Recorded fees by execution ID awaiting replay. A journal
-            lookup can recover between the durable write and a publish retry,
-            but both deliveries must agree with the recorded amount and asset.
+        unpublished_fees: Recorded fees by execution ID awaiting replay. Kraken can
+            send the same fill again with other fee fields than the first time,
+            but the retry must keep the recorded amount and asset.
         unpublished_fills: Live frames or recovered rows in durable
             order on every venue, including proven later rows that advance quantity once
             earlier gaps are replayed.
@@ -3781,18 +3784,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
 
     def _defer_possible_reduction(self, order: OrderRequestData, reason: str) -> bool:
-        """Hold a possible reduction whose halt refusal can clear by itself.
+        """Hold a possible reduction whose refusal can clear by itself.
 
-        An unreadable latch, or a reduction that is not provable yet, is no
-        final answer for an order that can only reduce. The order keeps its
-        pending entry, so a replayed dispatch stays a duplicate, and a task
-        repeats the whole check shortly. The dispatch TTL and
-        ``_LIVE_HALT_MAX_DEFERRALS`` bound the wait. If the executor stops
-        first, the command stays dispatched without venue evidence and
-        startup verification owns it. Nothing reaches the venue meanwhile.
+        An unreadable latch, an account that couldn't be read, or a reduction
+        that is not provable yet, is no final answer for an order that can only
+        reduce. The order keeps its pending entry, so a replayed dispatch stays
+        a duplicate, and a task repeats the whole check shortly. The dispatch
+        TTL and ``_LIVE_HALT_MAX_DEFERRALS`` bound the wait. If the executor
+        stops first, the command stays dispatched without venue evidence and
+        startup verification owns it. Nothing reaches the venue meanwhile, and
+        a wallet send claim that was stored after all stops the next attempt.
 
         Args:
-            order: Order the latch refused before any send.
+            order: Order that was refused before any send.
             reason: Stable refusal code.
 
         Returns:
@@ -4363,7 +4367,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         The notional check wraps a failed read with its cause. A direct
         cap violation has no cause, and a wire price refusal is an explicit
-        decision made by the adapter before attempting a send.
+        decision made by the adapter before attempting a send. An account that
+        couldn't be read decides nothing either. An order that can only reduce
+        has used up its retries by the time it is held here.
         """
         if isinstance(error, LiveSubmitRefusalError) and (
             error.refusal_reason == LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -6513,6 +6519,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             credential,
             self._schedule_wallet_safety_page,
             pending_order_ids=self._pending_kraken_order_ids,
+            dispatch_ttl_s=self._resolve_dispatch_ttl(),
         )
 
     def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
@@ -11366,11 +11373,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             anchor = pending.last_published_fee.get(asset, 0.0) if pending is not None else 0.0
             return cum_fee - anchor, asset
         quote_asset = None
-        if (
-            exchange_name == ExchangeEnum.KRAKEN
-            and pending is not None
-            and pending.oneshot is False
-        ):
+        if exchange_name == ExchangeEnum.KRAKEN and pending is not None:
             quote_asset = pending.request.instrument.partition("-")[2]
         return self._resolve_fee(execution, quote_asset=quote_asset)
 

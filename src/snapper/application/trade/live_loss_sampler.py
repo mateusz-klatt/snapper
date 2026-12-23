@@ -125,12 +125,15 @@ class LiveLossSampler:
         client: The executor's Kraken client.
         credential: Exact wallet credential loaded by the executor.
         busy: Whether an order or another private call needs the connection.
+        valid_samples: How many valid samples this sampler has stored. Other
+            readers of the account wait for the next one between their own reads.
     """
 
     repository: Repository
     client: KrakenAccountReader
     credential: CredentialVersion
     busy: Callable[[], bool]
+    valid_samples: int = field(default=0, init=False)
     _walker: LedgerWalker | None = field(default=None, init=False)
     _tracker: SequenceTracker = field(default_factory=SequenceTracker, init=False)
     _ledger_account: str | None = field(default=None, init=False)
@@ -197,6 +200,8 @@ class LiveLossSampler:
                 credential=self.credential,
             )
             await session.commit()
+        if outcome == "valid":
+            self.valid_samples += 1
         return outcome
 
     async def _observe(self) -> Observation:

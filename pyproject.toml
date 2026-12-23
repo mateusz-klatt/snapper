@@ -466,6 +466,7 @@ asyncio_default_fixture_loop_scope = "function"
 timeout = 15
 testpaths = ["tests", "proprietary/tests", "integrations/snapper-delegate/tests"]
 pythonpath = ["src", "proprietary/src", "integrations/snapper-delegate/src"]
+tmp_path_retention_policy = "failed"
 markers = [
     "real_settings: mark test to use real Settings instead of mocked version",
     "integration: real-broker integration test (excluded from default test run; opt in via make test-integration)",

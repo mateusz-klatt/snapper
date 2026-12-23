@@ -206,7 +206,7 @@ async def test_sell_deadline_while_working(repo: SQLAlchemyRepository) -> None:
     Then: A working sell past the exit deadline incidents.
     """
     await _claim_sell(repo)
-    expired = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(minutes=4))))
+    expired = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(minutes=11))))
     assert expired.outcome == "incident"
     assert (await _row(repo)).incident_reason == "deadline"
 

@@ -11084,11 +11084,11 @@ def _kraken_fee_executor(
 
 
 @pytest.mark.asyncio
-async def test_kraken_redelivery_keeps_recorded_fee_after_lookup_recovers() -> None:
-    """A recovered classification must not change the fee matching a durable fill.
+async def test_kraken_redelivery_with_other_fee_fields_keeps_recorded_fee() -> None:
+    """A redelivery must not change the fee matching a durable fill.
 
-    Given: The journal lookup fails and P1 is recorded in USD,
-    When: Publication fails and the next lookup identifies an ordinary order,
+    Given: The journal lookup fails and P1, sent without its EUR fee, is recorded in USD,
+    When: Publication fails, the lookup recovers and P1 comes again with its EUR fee,
     Then: Redelivered P1 publishes the original USD fee and only P2 uses EUR.
     """
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
@@ -11097,7 +11097,8 @@ async def test_kraken_redelivery_keeps_recorded_fee_after_lookup_recovers() -> N
     pending.oneshot = None
     executor.repository = MagicMock(spec=SQLAlchemyRepository)
     published.side_effect = [False, True, True]
-    first = replace(_kraken_fee_stream(order), exec_id="P1", fee_usd_equiv=0.44)
+    complete = replace(_kraken_fee_stream(order), exec_id="P1", fee_usd_equiv=0.44)
+    first = replace(complete, fees=None)
     with patch.object(
         base_module, "is_oneshot_client", side_effect=[RuntimeError(), False]
     ) as lookup:
@@ -11108,7 +11109,7 @@ async def test_kraken_redelivery_keeps_recorded_fee_after_lookup_recovers() -> N
         assert (row["exec_id"], row["fee"], row["fee_asset"]) == ("P1", 0.44, "USD")
         published.assert_awaited_once()
         assert pending.last_seen_cum_qty == 0.0
-        await executor._process_execution(replace(first))
+        await executor._process_execution(complete)
         assert lookup.await_count == 2
         assert pending.oneshot is False
 
@@ -11183,13 +11184,15 @@ async def test_kraken_unpublished_stream_precedes_gap(filled: float, cum_qty: fl
     """
     order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="sell")
     executor, pending, published, recorded = _kraken_fee_executor(order)
-    pending.oneshot = True
     published.side_effect = [False, False, True, True]
     stream = replace(
-        _kraken_fee_stream(order), fee_usd_equiv=0.44, last_price=99.0, cum_qty=cum_qty
+        _kraken_fee_stream(order),
+        fees=None,
+        fee_usd_equiv=0.44,
+        last_price=99.0,
+        cum_qty=cum_qty,
     )
     await executor._process_execution(stream)
-    pending.oneshot = False
     snapshot = replace(_kraken_fee_snapshot(order), filled=filled, fee=filled)
     assert await executor._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == "deferred"
     recorded.assert_awaited_once()
@@ -13643,16 +13646,22 @@ async def test_kraken_spot_fees_stay_native(
 
 
 @pytest.mark.parametrize(
-    ("exchange", "oneshot"), [("kraken", True), ("kraken", None), ("kraken_futures", False)]
+    ("exchange", "oneshot", "fee", "asset"),
+    [
+        ("kraken", True, 0.4, "EUR"),
+        ("kraken", None, 0.4, "EUR"),
+        ("kraken", False, 0.4, "EUR"),
+        ("kraken_futures", False, 0.44, "USD"),
+    ],
 )
-def test_legacy_kraken_fills_keep_usd_equivalent(
-    exchange: OrderExchange, oneshot: bool | None
+def test_every_kraken_spot_fill_books_the_fee_as_charged(
+    exchange: OrderExchange, oneshot: bool | None, fee: float, asset: str
 ) -> None:
-    """Preserve the scalar fee in the other accounting paths.
+    """Book the EUR fee of a spot fill, whoever sent the order.
 
-    Given: A confirmed or unclassified one-shot spot fill, or a futures fill,
+    Given: A one-shot, unclassified or ordinary spot fill, or a futures fill,
     When: The fill contains native and USD equivalent fees,
-    Then: The published fee uses the USD equivalent.
+    Then: A spot fill uses the native fee, a futures fill the USD equivalent.
     """
     executor = MergedDummyExecutor()
     order = make_order(
@@ -13663,6 +13672,22 @@ def test_legacy_kraken_fills_keep_usd_equivalent(
     )
 
     _, fill = executor._build_execution_data(_kraken_fee_stream(order), "ex-1", order, exchange)
+
+    assert fill.fee == pytest.approx(fee)
+    assert fill.fee_asset == asset
+
+
+def test_spot_fill_of_an_untracked_order_keeps_the_usd_equivalent() -> None:
+    """An order the executor no longer tracks is outside the quote-fee rule.
+
+    Given: A Kraken spot fill whose order has no pending state,
+    When: The fill contains native and USD equivalent fees,
+    Then: The USD equivalent is booked.
+    """
+    executor = MergedDummyExecutor()
+    order = make_order(exchange="kraken", instrument="BTC-EUR", side="sell")
+
+    _, fill = executor._build_execution_data(_kraken_fee_stream(order), "ex-1", order, "kraken")
 
     assert fill.fee == pytest.approx(0.44)
     assert fill.fee_asset == "USD"

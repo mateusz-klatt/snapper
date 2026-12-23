@@ -286,7 +286,7 @@ def _seed_old_generation(client: KrakenExchangeClient) -> None:
     minute = datetime(2026, 10, 28, 21, 20, tzinfo=UTC)
     client._trade_built_candle_builder = TradeCandleBuilder(history_start=minute)
     client._trade_built_candle_builder.update(_trade(minute))
-    candle = client._trade_built_candle_builder.pop_all()[0]
+    candle = client._trade_built_candle_builder.pop_completed(minute + timedelta(minutes=1))[0]
     client._trade_built_candle_queue.put_nowait(candle)
 
 

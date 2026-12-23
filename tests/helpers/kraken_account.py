@@ -37,12 +37,15 @@ class KrakenAccount:
     executions: Callable[[JsonObject, str], None] | None = None
     """Stores the durable fill events of an order that finishes with an execution."""
 
-    async def answer(self, operation: str, params: dict[str, object]) -> dict[str, object]:
+    async def answer(
+        self, operation: str, params: dict[str, object], *, queue: bool = True
+    ) -> dict[str, object]:
         """Answer one private endpoint, applying the documented client ID filter.
 
         Args:
             operation: Kraken endpoint name.
             params: Request parameters.
+            queue: Whether the caller waits for a busy connection. This one never is.
 
         Returns:
             The raw ``result`` object.

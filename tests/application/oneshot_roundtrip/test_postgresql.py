@@ -21,8 +21,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
+from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import begin_process_config_write
@@ -45,12 +47,24 @@ from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import record_venue_observation
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import seed
+from tests.application.oneshot_roundtrip.test_halt_retry import _prove_buy
 from tests.application.oneshot_roundtrip.test_review_fixes import _prove
+from tests.application.oneshot_roundtrip.test_unsent_exit_retry import STALE
+from tests.application.oneshot_roundtrip.test_unsent_exit_retry import (
+    check_unsent_exit_is_sold_again,
+)
+from tests.application.oneshot_roundtrip.test_unsent_exit_retry import end_exit
+from tests.application.oneshot_roundtrip.test_unsent_exit_retry import poll_exit
+from tests.application.oneshot_roundtrip.test_unsent_exit_retry import sell_journal
+from tests.application.oneshot_roundtrip.test_unsent_exit_retry import send_exit
 from tests.application.oneshot_roundtrip.test_venue_events import SCOPE
 from tests.application.oneshot_roundtrip.test_venue_events import venue_event
 from tests.helpers.live_admission import live_halt_row
 
 _POSTGRES_URL = os.environ.get("PNL_TEST_POSTGRES_URL", "").strip()
+_CONFIG_LOCK = "%pg_advisory_xact_lock%process_config%"
+_WALLET_FENCE = "%pg_advisory_xact_lock%execution_fence%"
+_JOURNAL_LOCK = "SELECT %oneshot_roundtrip_journal%"
 
 
 def _configured_backend_name() -> str:
@@ -130,17 +144,21 @@ async def _write_enabled(session: AsyncSession, enabled: bool) -> None:
     await session.flush()
 
 
-async def _wait_for_config_lock(repository: SQLAlchemyRepository, application_name: str) -> None:
-    """Witness the contender blocked on the process config advisory lock."""
+async def _wait_for_lock(
+    repository: SQLAlchemyRepository, application_name: str, query: str
+) -> None:
+    """Witness the contender blocked in the statement whose start matches a ``LIKE`` pattern.
+
+    PostgreSQL cuts a long statement here, so a pattern can't rely on its end.
+    """
     statement = text(
         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = :name "
-        "AND wait_event_type = 'Lock' AND wait_event = 'advisory' "
-        "AND query LIKE '%pg_advisory_xact_lock%process_config%')"
+        "AND wait_event_type = 'Lock' AND query LIKE :query)"
     )
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(30):
         while True:
             async with repository.session() as observer:
-                if await observer.scalar(statement, {"name": application_name}):
+                if await observer.scalar(statement, {"name": application_name, "query": query}):
                     return
             await asyncio.sleep(0.02)
 
@@ -185,7 +203,7 @@ async def test_claim_and_sell_admission_wait_for_config_writer(
     async with asyncio.TaskGroup() as tasks, repository.session() as writer:
         await _write_enabled(writer, False)
         claim = tasks.create_task(advance_oneshot(repository, request()))
-        await _wait_for_config_lock(repository, application_name)
+        await _wait_for_lock(repository, application_name, _CONFIG_LOCK)
         await writer.commit()
     assert claim.result().envelope is None
     assert await journal(repository) is None
@@ -203,7 +221,7 @@ async def test_claim_and_sell_admission_wait_for_config_writer(
     async with asyncio.TaskGroup() as tasks, repository.session() as writer:
         await _write_enabled(writer, False)
         submit = tasks.create_task(admit_oneshot(repository, order))
-        await _wait_for_config_lock(repository, application_name)
+        await _wait_for_lock(repository, application_name, _CONFIG_LOCK)
         await writer.commit()
     assert submit.result().client_order_id is None
     row = await journal(repository)
@@ -358,3 +376,52 @@ async def test_cancelled_exemption_read_releases_the_sell_claim_on_postgresql(
     retried = await advance_oneshot(repository, request(Poll(now=now)))
     assert retried.envelope is not None and retried.phase == "sell_sent"
     assert retried.envelope.public_id != claim.envelope.public_id
+
+
+async def test_unsent_exit_is_sold_again_on_postgresql(
+    postgres_repo: tuple[SQLAlchemyRepository, str],
+) -> None:
+    """Repeat an exit that never left while its identities have native column types.
+
+    Given: A proven long whose exit was refused before its send, stored on PostgreSQL.
+    When: The strategy polls again within the exit deadline.
+    Then: The refusal no longer blocks the scope and a new exit is admitted.
+    """
+    repository, _ = postgres_repo
+    await seed(repository)
+    await check_unsent_exit_is_sold_again(repository, STALE)
+
+
+async def test_exit_release_waits_for_a_running_send_claim_on_postgresql(
+    postgres_repo: tuple[SQLAlchemyRepository, str],
+) -> None:
+    """Never sell again while the executor claims the send of the first exit.
+
+    The journal row holds the poll back until it owns the process lock. That lock and
+    the wallet fence belong to the whole database, so a test in another schema could
+    otherwise wait for one while it holds the other.
+
+    Given: An exit whose command has ended, and an executor that holds the wallet
+        fence with a send claim it has not committed yet.
+    When: The strategy polls, and the claim then commits.
+    Then: The poll waited for the fence, sees the claim, and records an incident.
+    """
+    repository, application_name = postgres_repo
+    await seed(repository)
+    await _prove_buy(repository)
+    sent = await send_exit(repository)
+    await end_exit(repository, sent, STALE)
+    async with asyncio.TaskGroup() as tasks, repository.session() as holder:
+        await holder.scalar(select(OneshotRoundtripJournal.id).with_for_update())
+        poll = tasks.create_task(poll_exit(repository, 2))
+        await _wait_for_lock(repository, application_name, _JOURNAL_LOCK)
+        async with repository.live_wallet_writer(WALLET) as executor:
+            store = await LiveWalletStore.open(executor, WALLET)
+            store.record_fact(sent[0], "started")
+            await executor.flush()
+            await holder.rollback()
+            await _wait_for_lock(repository, application_name, _WALLET_FENCE)
+            await executor.commit()
+    assert poll.result().outcome == "incident"
+    row = await sell_journal(repository)
+    assert (row.incident_reason, row.sell_command_public_id) == ("rejected", sent[1])

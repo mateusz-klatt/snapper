@@ -326,23 +326,29 @@ async def _client_order_id(session: AsyncSession, command_public_id: str | None)
     return command.client_order_id
 
 
-async def scope_is_busy(session: AsyncSession, request: RoundtripRequest) -> bool:
-    """Return whether the scope has position or unresolved orders.
+async def scope_block(session: AsyncSession, request: RoundtripRequest) -> str | None:
+    """Return why a flat cash entry is not proven, or None when it is.
+
+    A scope with venue history gets its checkpoint from the engine, after a
+    fill. Until then nothing here proves its position.
 
     Args:
         session: Caller-owned transaction.
         request: Configured round trip.
 
     Returns:
-        True when a flat cash entry is not proven.
+        ``position-unproven`` unless exactly one checkpoint is open, and
+        ``open-order`` for a position or an unresolved order.
     """
     checkpoints = await open_checkpoints(session, request.shard_key, request.wallet_public_id)
     if not checkpoints and await _untouched_scope(session, request):
         await _bootstrap_flat_checkpoint(session, request)
         checkpoints = await open_checkpoints(session, request.shard_key, request.wallet_public_id)
-    if len(checkpoints) != 1 or not _checkpoint_is_flat(checkpoints[0]):
-        return True
-    return await scope_has_foreign_live(session, request, None)
+    if len(checkpoints) != 1:
+        return "position-unproven"
+    if not _checkpoint_is_flat(checkpoints[0]):
+        return "open-order"
+    return "open-order" if await scope_has_foreign_live(session, request, None) else None
 
 
 async def _untouched_scope(session: AsyncSession, request: RoundtripRequest) -> bool:
@@ -967,14 +973,13 @@ async def positive_cash_proof(
 
     Returns:
         True when the revision is attested, fresh ask evidence exists, and
-        venue balances cover the required quote balance with zero base inventory.
+        venue balances cover the required quote balance while the base balance
+        is too small for an order of its own.
     """
-    if not fresh_venue_time(request.ask_source_at, request.now):
+    spec = await active_spec(session, request)
+    if spec is None or not fresh_venue_time(request.ask_source_at, request.now):
         return False
     if limit_price is None:
-        spec = await active_spec(session, request)
-        if spec is None:
-            return False
         limit_price = marketable_buy_limit(request, spec.tick_size)
     required = required_buy_quote(request.quantity, limit_price)
     if required is None:
@@ -987,7 +992,9 @@ async def positive_cash_proof(
     balances = await oneshot_current_cash_balances(
         session, request.wallet_public_id, request.exchange, attested_at, request.now
     )
-    return balances is not None and _flat_funded_balances(balances, request.instrument, required)
+    return balances is not None and _flat_funded_balances(
+        balances, request.instrument, required, Decimal(str(spec.min_order_size))
+    )
 
 
 async def cash_close_allowed(session: AsyncSession, row: OneshotRoundtripJournal) -> bool:
@@ -1057,16 +1064,22 @@ async def _cash_revision(
     return accepted.attested_at
 
 
-def _flat_funded_balances(raw: str, instrument: str, required_quote: Decimal | None = None) -> bool:
-    """Return whether the private balance read shows funded quote and zero base.
+def _flat_funded_balances(
+    raw: str, instrument: str, required_quote: Decimal, smallest_order: Decimal
+) -> bool:
+    """Return whether the private balance read shows funded quote and no base to trade.
+
+    A remainder below the smallest order can't be sold, so it isn't a position
+    and doesn't block the round trip. The run still sells only what it bought.
 
     Args:
         raw: Persisted native balances from the executor.
         instrument: Native symbol.
-        required_quote: Minimum free quote balance required, or None for positive.
+        required_quote: Smallest free quote balance that funds the buy.
+        smallest_order: Smallest base quantity the venue accepts in one order.
 
     Returns:
-        True when free quote satisfies the requirement and base total is zero.
+        True when free quote covers the buy and the base total is below one order.
     """
     base = base_asset(instrument)
     quote = quote_asset(instrument)
@@ -1079,11 +1092,9 @@ def _flat_funded_balances(raw: str, instrument: str, required_quote: Decimal | N
         balances = {entry["currency"]: entry for entry in entries}
         if len(entries) != len(balances):
             return False
-        base_flat = _balance_amount(balances.get(base), "total") == 0
+        held = _balance_amount(balances.get(base), "total")
         free_quote = _balance_amount(balances.get(quote), "free")
-        if required_quote is None:
-            return base_flat and free_quote > 0
-        return base_flat and free_quote >= required_quote
+        return 0 <= held < smallest_order and free_quote >= required_quote
     except (ValueError, KeyError, TypeError, ArithmeticError):
         return False
 
