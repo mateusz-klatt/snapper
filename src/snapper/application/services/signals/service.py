@@ -14,9 +14,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from snapper.config.settings import get_settings
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import Instrument
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
+from snapper.data.paper_source_venue import new_paper_source
 from snapper.data.repository import get_repository
 from snapper.data.repository import where_active
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
@@ -40,6 +42,10 @@ class SignalReadService:
         as_of: datetime,
     ) -> str | None:
         """Look up or lazily create the instrument row for a signal.
+
+        A strategy stores its first signal before or while the trader handles it,
+        so this is often the place where a paper instrument is created. It gets its
+        source venue here, because nobody adds one later.
 
         Args:
             signal: Signal carrying the instrument symbol.
@@ -81,12 +87,16 @@ class SignalReadService:
         if symbol_pid is None:
             logger.error(f"No active Symbol row for {signal.instrument}")
             return None
+        source = None
+        if exchange == ExchangeEnum.PAPER:
+            source = await new_paper_source(self.repo, symbol_pid)
         _id, public_id = await self.repo.ensure_instrument(
             symbol_public_id=symbol_pid,
             exchange=exchange,
             session_id=tracker.session_id,
             sequence_id=tracker.next_sequence("instruments"),
             timestamp=t,
+            source_exchange=source,
         )
         return public_id
 

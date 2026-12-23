@@ -34,9 +34,11 @@ Limitations:
       support only ``1m``; use REST ``get_ohlcv`` for historical and
       non-1m intervals.
     - ``supports_websocket_executions = False``.
-    - Public feed is delayed (~10 minutes). Authenticated realtime feed
-      reports ``delayed:false``. TickerUpdate carries the envelope-level
-      delayed flag routed through ``_on_ws_message``.
+    - Public feed is delayed, and not equally for every exchange: on 2026-12-23
+      by 13 to 15 minutes for the CME group and by 3 to 5 for Bitnomial.
+      Authenticated realtime feed reports ``delayed:false``. TickerUpdate
+      carries the envelope-level delayed flag routed through
+      ``_on_ws_message``.
 """
 
 import asyncio
@@ -141,26 +143,14 @@ Candles are derived/aggregated at lower frequency than raw trades;
 the same 30k headroom that works for tickers works for candles.
 """
 
-_CANDLE_WATERMARK_GRACE_S = 60.0
-"""Event-time slack beyond a minute's end before its candle is finalized.
+_CANDLE_SILENCE_GRACE_S = 180.0
+"""How far a silent symbol's event clock runs past a minute before its candle closes.
 
-Kraken Equities is a ~10-min DELAYED feed (see module docstring): a single
-event-minute's trades arrive across many WS batches. Closing buckets by the
-feed's own event watermark (max folded ``trade.timestamp``) plus this grace
-lets every batch accumulate into ONE candle instead of fragmenting the minute
-into partial, mutually-superseding rows where the last fragment wrongly
-becomes the current SCD2 version.
-"""
-
-_CANDLE_IDLE_FLUSH_S = 120.0
-"""Wall-clock silence after which stranded buckets are flushed.
-
-When the whole delayed feed goes quiet (e.g. session close) no trades arrive
-and the event watermark stalls, so the final minute's bucket would never
-close. After this much wall-clock time with no trade activity at all (keyed
-on the builder's activity counter, not watermark movement) the aggregator
-flushes whatever remains so the last bar is not stranded until the next
-session reopens.
+Kraken Equities is a DELAYED feed (see module docstring), and the delay of one
+symbol's trades is not constant. On 2026-12-23 it varied by up to 116 seconds,
+so a symbol can be silent for about two minutes while the rest of its minute is
+still on the way. A shorter grace would close the minute early and write its
+candle twice.
 """
 
 _LIVE_TRADE_MAX_AGE = timedelta(hours=24)
@@ -1857,42 +1847,30 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         return self._subscribe_candles_impl(symbols, timeframe)
 
     async def _candle_aggregator(self) -> None:
-        """Emit completed 1-minute candles using the feed's EVENT clock.
+        """Emit completed 1-minute candles using each symbol's EVENT clock.
 
         Kraken Equities has no WS OHLC channel and its trade feed is
-        delayed ~10 min, so candles are synthesized from trades. Closing
+        delayed by minutes, so candles are synthesized from trades. Closing
         buckets by wall-clock (the kraken_futures path) would fragment each
         delayed minute into many partial, mutually-superseding rows — the
         last fragment wrongly becoming the current SCD2 version. Instead
-        this closes a bucket once the builder's event watermark (the highest
-        folded ``trade.timestamp``) has passed the bucket's minute by
-        :data:`_CANDLE_WATERMARK_GRACE_S`, so every delayed batch for a
-        minute accumulates into ONE correct candle. If the feed goes quiet
-        (NO trades at all) the remaining buckets are flushed after
-        :data:`_CANDLE_IDLE_FLUSH_S` of wall-clock silence so the final bar
-        is not stranded until the next session. The idle timer is keyed on
-        the builder's trade-activity counter, NOT on watermark movement, so
-        a stream of out-of-order / duplicate / same-minute delayed trades
-        (which do not advance the watermark) still counts as activity and
-        correctly DEFERS the flush — otherwise the flush could fire
-        mid-activity and re-fragment a minute.
+        this closes a bucket once a later trade of the same symbol has arrived,
+        so every delayed batch for a minute accumulates into ONE correct
+        candle. One clock for the whole feed would fragment again: Bitnomial
+        contracts arrive about ten minutes earlier than the CME group's and
+        would close every CME minute before its trades are in.
+
+        A silent symbol's clock runs on in real time, so its final bar closes
+        after :data:`_CANDLE_SILENCE_GRACE_S` instead of being stranded until
+        the next session. Every trade that arrives stops that run, even an
+        out-of-order or duplicate one, so a minute that is still being
+        delivered stays open.
         """
-        last_update_count = self._candle_builder.update_count
-        last_advance = monotonic()
         while True:
             await asyncio.sleep(1.0)
-            now_mono = monotonic()
-            update_count = self._candle_builder.update_count
-            if update_count != last_update_count:
-                last_update_count = update_count
-                last_advance = now_mono
-            candles = self._candle_builder.pop_completed_by_event_watermark(
-                _CANDLE_WATERMARK_GRACE_S
-            )
-            if not candles and now_mono - last_advance >= _CANDLE_IDLE_FLUSH_S:
-                candles = self._candle_builder.pop_all()
-                last_advance = now_mono
-            for candle in candles:
+            for candle in self._candle_builder.pop_completed_by_symbol_clock(
+                _CANDLE_SILENCE_GRACE_S
+            ):
                 enqueue_or_drop_oldest_candle(self._candle_queue, candle, "Candle")
 
     def subscribe_trades(self, symbols: list[str]) -> AsyncIterator[TradeUpdate]:

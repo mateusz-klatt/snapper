@@ -51,7 +51,9 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_loss_risk import parse_loss_limit
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.live_order_risk import LiveRiskSettingError
+from snapper.core.live_order_risk import require_live_trading_mode
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.infrastructure.exchanges.reconciliation_policy import account_mode_for_exchange
 from snapper.infrastructure.exchanges.reconciliation_policy import is_reconciliation_method_allowed
@@ -941,6 +943,8 @@ def seed_settings(conn: Connection, settings: list[SeedSetting], tracker: Sequen
     for setting in settings:
         if setting.key == LIVE_WALLET_LOSS_LIMIT_EUR:
             parse_loss_limit(setting.value)
+        if setting.key == LIVE_TRADING_MODE:
+            require_live_trading_mode(setting.value)
     encryption = get_encryption_service()
     now = _timestamp_value(conn)
     inserted = 0

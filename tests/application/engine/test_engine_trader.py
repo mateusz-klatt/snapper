@@ -675,22 +675,9 @@ class _RepositoryStub:
         self.calls: list[dict[str, Any]] = []
 
     async def ensure_instrument(
-        self,
-        *,
-        symbol_public_id: str,
-        exchange: str,
-        session_id: str = "",
-        sequence_id: int = 0,
-        timestamp: datetime,
+        self, *, symbol_public_id: str, exchange: str, **fields: str | int | datetime | None
     ) -> tuple[int, str]:
-        self.calls.append(
-            {
-                "symbol_public_id": symbol_public_id,
-                "exchange": exchange,
-                "session_id": session_id,
-                "sequence_id": sequence_id,
-            }
-        )
+        self.calls.append({"symbol_public_id": symbol_public_id, "exchange": exchange, **fields})
         return (1, "stub-inst-pub-id")
 
 
@@ -1281,6 +1268,7 @@ async def test_ensure_instrument_handles_delimiters(monkeypatch: pytest.MonkeyPa
     assert repository_stub.calls[0]["exchange"] == "kraken"
     assert repository_stub.calls[1]["symbol_public_id"] == "stub-spid"
     assert repository_stub.calls[1]["exchange"] == "binance"
+    assert [call["source_exchange"] for call in repository_stub.calls] == [None, None]
     assert repository_stub.calls[0]["session_id"] != ""
     assert repository_stub.calls[0]["sequence_id"] >= 1
     assert repository_stub.calls[1]["sequence_id"] >= 2
@@ -5803,6 +5791,7 @@ class TestResolveInstrumentSpecs:
         coord.repository = AsyncMock()
         coord.repository.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-1")
         coord.repository.get_instrument_spec = AsyncMock(return_value=None)
+        coord.repository.get_instrument_tick_route = AsyncMock(return_value=None)
         result = await cast(Any, coord)._resolve_instrument_specs("BTC-USD", "paper")
         assert result == {"BTC-USD": {"public_id": "inst-1", "tick_size": 0.01, "lot_size": 0.0001}}
 
@@ -5832,9 +5821,9 @@ class TestResolveInstrumentSpecs:
     ) -> None:
         """Paper observed spec with null precision keeps defaults.
 
-        Given: A paper spec with null precision.
+        Given: A paper spec with null precision and a recorded source venue.
         When: Loaded.
-        Then: Retain simulation defaults.
+        Then: Retain simulation defaults and name the venue that sets the fee.
         """
         _configure_settings(monkeypatch)
         coordinator = TraderCoordinator()
@@ -5843,8 +5832,16 @@ class TestResolveInstrumentSpecs:
         coordinator.repository.get_instrument_spec = AsyncMock(
             return_value={"tick_size": None, "lot_size": None, "quantity_unit": "base_asset"}
         )
+        coordinator.repository.get_instrument_tick_route = AsyncMock(
+            return_value={"source_exchange": "kraken_futures"}
+        )
         assert await coordinator._resolve_instrument_specs("BTC-USD", "paper") == {
-            "BTC-USD": {"public_id": "paper", "tick_size": 0.01, "lot_size": 0.0001}
+            "BTC-USD": {
+                "public_id": "paper",
+                "source_exchange": "kraken_futures",
+                "tick_size": 0.01,
+                "lot_size": 0.0001,
+            }
         }
 
     @pytest.mark.asyncio

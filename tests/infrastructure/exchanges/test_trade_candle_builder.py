@@ -9,6 +9,7 @@ assertions inside every client test file.
 """
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace
@@ -58,13 +59,40 @@ def _builder(
     return TradeCandleBuilder(history_start=datetime(2000, 1, 1, tzinfo=UTC), retention=retention)
 
 
+_AFTER_ALL = datetime(2100, 1, 1, tzinfo=UTC)
+"""A wall clock past every test trade, so that all open minutes are emitted."""
+
+_SILENCE_GRACE = 180.0
+"""The delayed feed's own grace for a symbol that stopped trading."""
+
+
+@dataclass
+class _Clock:
+    """A settable stand-in for the builder module's ``monotonic``."""
+
+    now: float = 100.0
+
+    def __call__(self) -> float:
+        """Return the current fake monotonic reading."""
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """Replace the builder module's ``monotonic`` so that ``gap_s`` is deterministic."""
+    fake = _Clock()
+    monkeypatch.setattr(tcb, "monotonic", fake)
+    return fake
+
+
 class TestTradeCandleBuilder:
     """Tests for the per-minute OHLCV accumulator."""
 
-    @pytest.mark.parametrize("close_method", ["wall_clock", "event_watermark", "idle"])
+    @pytest.mark.parametrize("close_method", ["wall_clock", "later_trade", "silence"])
     def test_late_correction_retains_the_entire_emitted_minute(
         self,
-        close_method: Literal["wall_clock", "event_watermark", "idle"],
+        close_method: Literal["wall_clock", "later_trade", "silence"],
+        clock: _Clock,
     ) -> None:
         """A late correction includes original trades and preserves event-time OHLC.
 
@@ -78,18 +106,23 @@ class TestTradeCandleBuilder:
         builder.update(_trade("X-USD", 110.0, 1.0, minute + timedelta(seconds=40)))
         if close_method == "wall_clock":
             emitted = builder.pop_completed(minute + timedelta(minutes=1))
-        elif close_method == "event_watermark":
-            builder.update(_trade("X-USD", 120.0, 1.0, minute + timedelta(minutes=3)))
-            emitted = builder.pop_completed_by_event_watermark(60.0)
         else:
-            emitted = builder.pop_all()
+            if close_method == "later_trade":
+                builder.update(_trade("X-USD", 120.0, 1.0, minute + timedelta(minutes=3)))
+            else:
+                clock.now += 200.0
+            emitted = builder.pop_completed_by_symbol_clock(_SILENCE_GRACE)
         assert len(emitted) == 1
         assert emitted[0].volume == 3.0
         assert emitted[0].trades == 2
 
         builder.update(_trade("X-USD", 90.0, 3.0, minute + timedelta(seconds=5)))
         builder.update(_trade("X-USD", 105.0, 4.0, minute + timedelta(seconds=55)))
-        corrected = [candle for candle in builder.pop_all() if candle.interval_begin == minute]
+        corrected = [
+            candle
+            for candle in builder.pop_completed(_AFTER_ALL)
+            if candle.interval_begin == minute
+        ]
 
         assert len(corrected) == 1
         candle = corrected[0]
@@ -232,40 +265,25 @@ class TestTradeCandleBuilderEventWatermark:
         b.update(_trade("MCLQ6-CME", 89.7, 1.0, m + timedelta(seconds=50)))
         assert b.watermark == m + timedelta(seconds=50)
 
-    def test_event_watermark_returns_empty_before_first_trade(self) -> None:
-        """No watermark yet → the event-clock pop is a no-op.
+    def test_symbol_clock_returns_empty_before_first_trade(self) -> None:
+        """Without a trade there is nothing to close.
 
         Given: A fresh builder with no trades,
-        When: ``pop_completed_by_event_watermark`` runs,
-        Then: It returns ``[]`` (the ``watermark is None`` guard).
+        When: ``pop_completed_by_symbol_clock`` runs,
+        Then: It returns ``[]``.
         """
-        b = _builder()
-        assert b.pop_completed_by_event_watermark(60.0) == []
+        assert _builder().pop_completed_by_symbol_clock(_SILENCE_GRACE) == []
 
-    def test_event_watermark_keeps_minute_open_within_grace(self) -> None:
-        """A minute stays open while the watermark is within interval+grace.
-
-        Given: A single trade in minute M (watermark == M's region),
-        When: ``pop_completed_by_event_watermark(60)`` runs,
-        Then: Nothing is emitted and the bucket stays live — the feed's
-            event-clock has not yet advanced an interval + grace past M.
-        """
-        m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
-        b = _builder()
-        b.update(_trade("MCLQ6-CME", 89.5, 1.0, m + timedelta(seconds=30)))
-        assert b.pop_completed_by_event_watermark(60.0) == []
-        assert b.active_buckets() == 1
-
-    def test_event_watermark_accumulates_delayed_batches_into_one_candle(self) -> None:
+    def test_symbol_clock_accumulates_delayed_batches_into_one_candle(self) -> None:
         """Delayed multi-batch trades for one minute fold into ONE candle.
 
         Regression guard for the delayed-feed fragmentation bug: three trades
-        for minute M arrive across batches, then a later trade in M+2 advances
-        the event watermark past M's end + grace.
+        for minute M arrive across batches, then a trade in M+2 proves that M is
+        over.
 
         Given: M trades (89.59 / 90.00 / 89.74; volumes 1 / 33 / 8) then an
             M+2 trade,
-        When: ``pop_completed_by_event_watermark(60)`` runs,
+        When: ``pop_completed_by_symbol_clock`` runs,
         Then: Exactly ONE candle for M is emitted carrying the FULL minute
             (open 89.59, high 90.00, low 89.59, close 89.74, volume 42,
             trades 3); the M+2 bucket stays open.
@@ -275,9 +293,9 @@ class TestTradeCandleBuilderEventWatermark:
         b.update(_trade("MCLQ6-CME", 89.59, 1.0, m + timedelta(seconds=5)))
         b.update(_trade("MCLQ6-CME", 90.00, 33.0, m + timedelta(seconds=30)))
         b.update(_trade("MCLQ6-CME", 89.74, 8.0, m + timedelta(seconds=58)))
-        assert b.pop_completed_by_event_watermark(60.0) == []
+        assert b.pop_completed_by_symbol_clock(_SILENCE_GRACE) == []
         b.update(_trade("MCLQ6-CME", 89.80, 1.0, m + timedelta(minutes=2)))
-        candles = b.pop_completed_by_event_watermark(60.0)
+        candles = b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
         assert len(candles) == 1
         c = candles[0]
         assert c.open == pytest.approx(89.59)
@@ -288,31 +306,13 @@ class TestTradeCandleBuilderEventWatermark:
         assert c.trades == 3
         assert b.active_buckets() == 1
 
-    def test_pop_all_emits_every_remaining_bucket(self) -> None:
-        """``pop_all`` flushes all buckets regardless of completion.
-
-        Given: Two live buckets for different symbols,
-        When: ``pop_all`` is called,
-        Then: Both are emitted, the accumulator is empty, and a second
-            ``pop_all`` returns ``[]``.
-        """
-        m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
-        b = _builder()
-        b.update(_trade("A-USD", 1.0, 1.0, m + timedelta(seconds=5)))
-        b.update(_trade("B-USD", 2.0, 1.0, m + timedelta(seconds=5)))
-        flushed = b.pop_all()
-        assert len(flushed) == 2
-        assert b.active_buckets() == 0
-        assert b.pop_all() == []
-
     def test_update_count_increments_per_trade(self) -> None:
         """``update_count`` counts every folded trade, including out-of-order.
 
         Given: A fresh builder,
         When: Two trades fold (the second with an earlier timestamp),
         Then: ``update_count`` is 0, then 2 — it tracks activity regardless
-            of whether a trade advances the watermark (the property the
-            idle-flush driver relies on).
+            of whether a trade advances the watermark.
         """
         m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
         b = _builder()
@@ -321,40 +321,83 @@ class TestTradeCandleBuilderEventWatermark:
         b.update(_trade("X-USD", 1.0, 1.0, m - timedelta(minutes=5)))
         assert b.update_count == 2
 
-    def test_event_watermark_boundary_at_and_just_before_cutoff(self) -> None:
-        """A bucket closes exactly at watermark = begin + interval + grace.
+    def test_only_a_trade_of_a_later_minute_closes_a_minute_at_once(self) -> None:
+        """A symbol's trades arrive in order, so its next minute ends the one before.
 
-        Given: Bucket M (interval 60, grace 60 → closes when watermark
-            reaches M+120s),
-        When: The watermark is advanced to M+119s (one short) then M+120s,
-        Then: Nothing closes at M+119s; bucket M closes at exactly M+120s.
+        Given: A trade in minute M,
+        When: The symbol trades in M's last millisecond, then at the start of M+1,
+        Then: M stays open after the first and closes after the second.
         """
         m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
         b = _builder()
         b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=10)))
-        b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=119)))
-        assert b.pop_completed_by_event_watermark(60.0) == []
-        b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=120)))
-        candles = b.pop_completed_by_event_watermark(60.0)
-        assert [c.interval_begin for c in candles] == [m]
+        b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=59, milliseconds=999)))
+        assert b.pop_completed_by_symbol_clock(_SILENCE_GRACE) == []
+        b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=60)))
+        candles = b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
+        assert [(c.interval_begin, c.trades) for c in candles] == [(m, 2)]
 
-    def test_global_watermark_closes_a_quiet_symbol_bucket(self) -> None:
-        """The GLOBAL watermark closes a quiet symbol's bucket via other activity.
+    def test_silent_symbol_closes_its_minute_after_the_grace(self, clock: _Clock) -> None:
+        """A symbol that stops trading doesn't strand its last bar.
 
-        Given: Symbol A trades once in minute M then goes quiet, while symbol
-            B trades into M+2,
-        When: B's trades advance the global event watermark past
-            M + interval + grace and ``pop_completed_by_event_watermark`` runs,
-        Then: A's M bucket is closed — no per-symbol stall — proving the
-            global (not per-symbol) watermark design. B's later bucket stays.
+        Given: One trade ten seconds into minute M and no later one,
+        When: 229 s and then 230 s of silence have passed,
+        Then: M closes at 230 s, when the symbol's clock is 180 s past M's end.
         """
         m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
         b = _builder()
-        b.update(_trade("A-USD", 1.0, 1.0, m + timedelta(seconds=10)))
-        b.update(_trade("B-USD", 2.0, 1.0, m + timedelta(minutes=2)))
-        candles = b.pop_completed_by_event_watermark(60.0)
-        assert {c.symbol for c in candles} == {"A-USD"}
-        assert b.active_buckets() == 1
+        b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=10)))
+        clock.now += 229.0
+        assert b.pop_completed_by_symbol_clock(_SILENCE_GRACE) == []
+        clock.now += 1.0
+        candles = b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
+        assert [c.interval_begin for c in candles] == [m]
+
+    def test_arriving_trades_keep_their_minute_open(self, clock: _Clock) -> None:
+        """A minute that is still being delivered stays open, whatever the wall clock says.
+
+        Given: A trade at the end of minute M,
+        When: Older trades of M keep arriving 200 s apart,
+        Then: M stays open, and one candle holds all of them after the last one.
+        """
+        m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
+        b = _builder()
+        b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=59)))
+        for second in (10, 20, 30):
+            clock.now += 200.0
+            b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(seconds=second)))
+            assert b.pop_completed_by_symbol_clock(_SILENCE_GRACE) == []
+        clock.now += 200.0
+        candles = b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
+        assert [(c.interval_begin, c.trades) for c in candles] == [(m, 4)]
+
+    def test_faster_symbol_never_splits_the_minutes_of_a_delayed_one(self, clock: _Clock) -> None:
+        """Every minute gives one candle when a feed mixes two delays (#889).
+
+        Given: One contract that arrives 240 s late and one that arrives in batches
+            every 120 s, 770 to 889 s late, as measured in production,
+        When: Both trade every 5 s for ten minutes and the builder is read every second,
+        Then: Each contract's ten minutes give ten candles with all twelve trades.
+        """
+        start = datetime(2026, 12, 23, 14, 30, tzinfo=UTC)
+        arrivals: dict[int, list[TradeUpdate]] = {}
+        for event in range(0, 600, 5):
+            at = start + timedelta(seconds=event)
+            arrivals.setdefault(event + 240, []).append(_trade("FAST-BTNL", 1.0, 1.0, at))
+            batch = -(-(event + 770) // 120) * 120
+            arrivals.setdefault(batch, []).append(_trade("SLOW-CME", 1.0, 1.0, at))
+        b = _builder()
+        candles: list[CandleUpdate] = []
+        for second in range(1800):
+            clock.now += 1.0
+            for trade in arrivals.get(second, []):
+                b.update(trade)
+            candles.extend(b.pop_completed_by_symbol_clock(_SILENCE_GRACE))
+        rows = Counter((c.symbol, c.interval_begin) for c in candles)
+        assert len(rows) == 20
+        assert set(rows.values()) == {1}
+        assert {c.trades for c in candles} == {12}
+        assert b.late_trades_after_close == 0
 
     def test_open_close_track_event_order_not_arrival_order(self) -> None:
         """``open`` / ``close`` follow event-time, not arrival order.
@@ -378,7 +421,9 @@ class TestTradeCandleBuilderEventWatermark:
         b.update(_trade("X-USD", 95.0, 1.0, m + timedelta(seconds=5)))
         b.update(_trade("X-USD", 110.0, 1.0, m + timedelta(seconds=40)))
         b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(minutes=2)))
-        candles = [c for c in b.pop_completed_by_event_watermark(60.0) if c.interval_begin == m]
+        candles = [
+            c for c in b.pop_completed_by_symbol_clock(_SILENCE_GRACE) if c.interval_begin == m
+        ]
         assert len(candles) == 1
         c = candles[0]
         assert c.open == pytest.approx(95.0)
@@ -403,7 +448,7 @@ class TestTradeCandleBuilderEventWatermark:
         b.update(_trade("X-USD", 105.0, 1.0, ts))
         b.update(_trade("X-USD", 110.0, 1.0, ts))
         b.update(_trade("X-USD", 1.0, 1.0, m + timedelta(minutes=2)))
-        c = [x for x in b.pop_completed_by_event_watermark(60.0) if x.interval_begin == m][0]
+        c = [x for x in b.pop_completed_by_symbol_clock(_SILENCE_GRACE) if x.interval_begin == m][0]
         assert c.open == pytest.approx(100.0)
         assert c.close == pytest.approx(110.0)
 
@@ -414,7 +459,7 @@ class TestLateTradesAfterClose:
     A trade landing in an already-emitted ``(symbol, minute)`` produces
     a corrective candle that re-fragments the SCD2 row — the 2026-06
     Kraken Equities fragmentation class. The counter is the agreed
-    trigger for widening the grace/idle-flush bound, so these tests pin
+    trigger for widening the silence grace, so these tests pin
     every accounting path: fresh re-open, fold into a re-opened bucket,
     idle flush as a close, per-symbol independence, and the zero
     steady-state.
@@ -424,7 +469,7 @@ class TestLateTradesAfterClose:
         """On-time trades never touch the late counter.
 
         Given: Trades folding into open minutes and a normal
-            watermark-driven pop,
+            clock-driven pop,
         When: No trade targets an already-emitted minute,
         Then: ``late_trades_after_close`` stays 0.
         """
@@ -433,7 +478,7 @@ class TestLateTradesAfterClose:
         b.update(_trade("X-USD", 100.0, 1.0, m + timedelta(seconds=10)))
         b.update(_trade("X-USD", 101.0, 1.0, m + timedelta(seconds=40)))
         b.update(_trade("X-USD", 102.0, 1.0, m + timedelta(minutes=3)))
-        b.pop_completed_by_event_watermark(60.0)
+        b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
         assert b.late_trades_after_close == 0
 
     def test_late_trade_reopens_bucket_counts_and_warns(
@@ -441,7 +486,7 @@ class TestLateTradesAfterClose:
     ) -> None:
         """A late trade for an emitted minute counts and WARNs once.
 
-        Given: Minute M emitted via the event-watermark pop,
+        Given: Minute M emitted via the symbol-clock pop,
         When: A trade for M arrives afterwards,
         Then: The counter increments, a fresh bucket exists for M (the
             corrective candle is not lost), and the re-open WARNING was
@@ -451,7 +496,7 @@ class TestLateTradesAfterClose:
         b = _builder()
         b.update(_trade("X-USD", 100.0, 1.0, m + timedelta(seconds=10)))
         b.update(_trade("X-USD", 102.0, 1.0, m + timedelta(minutes=3)))
-        emitted = b.pop_completed_by_event_watermark(60.0)
+        emitted = b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
         assert [c.interval_begin for c in emitted] == [m]
         sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
         try:
@@ -477,7 +522,7 @@ class TestLateTradesAfterClose:
         b = _builder()
         b.update(_trade("X-USD", 100.0, 1.0, m + timedelta(seconds=10)))
         b.update(_trade("X-USD", 102.0, 1.0, m + timedelta(minutes=3)))
-        b.pop_completed_by_event_watermark(60.0)
+        b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
         b.update(_trade("X-USD", 99.0, 1.0, m + timedelta(seconds=50)))
         sink_id = logger.add(caplog.handler, format="{message}", level="WARNING")
         try:
@@ -487,24 +532,25 @@ class TestLateTradesAfterClose:
         assert b.late_trades_after_close == 2
         reopens = [rec for rec in caplog.records if "re-opens bucket" in rec.message]
         assert len(reopens) == 0
-        final = b.pop_all()
+        final = b.pop_completed(_AFTER_ALL)
         corrective = [c for c in final if c.interval_begin == m][0]
         assert corrective.trades == 3
         assert corrective.close == pytest.approx(98.0)
 
-    def test_idle_flush_counts_as_close(self) -> None:
-        """``pop_all`` closes minutes for late-trade accounting.
+    def test_close_by_silence_counts_as_close(self, clock: _Clock) -> None:
+        """A minute closed by silence is part of the late-trade accounting.
 
-        Given: A bucket flushed by the idle path (``pop_all``), the
-            exact bypass that can re-fragment after a delivery pause,
-        When: A trade for the flushed minute arrives later,
-        Then: The counter increments — the idle flush must not be
+        Given: A bucket that closed because its symbol was silent, which
+            can re-fragment after a delivery pause,
+        When: A trade for that minute arrives later,
+        Then: The counter increments — closing by silence must not be
             invisible to the early-close signal.
         """
         m = datetime(2026, 6, 8, 14, 39, tzinfo=UTC)
         b = _builder()
         b.update(_trade("X-USD", 100.0, 1.0, m + timedelta(seconds=10)))
-        b.pop_all()
+        clock.now += 230.0
+        assert len(b.pop_completed_by_symbol_clock(_SILENCE_GRACE)) == 1
         b.update(_trade("X-USD", 99.0, 1.0, m + timedelta(seconds=50)))
         assert b.late_trades_after_close == 1
 
@@ -520,7 +566,7 @@ class TestLateTradesAfterClose:
         b = _builder()
         b.update(_trade("A-USD", 100.0, 1.0, m + timedelta(seconds=10)))
         b.update(_trade("A-USD", 102.0, 1.0, m + timedelta(minutes=3)))
-        b.pop_completed_by_event_watermark(60.0)
+        b.pop_completed_by_symbol_clock(_SILENCE_GRACE)
         b.update(_trade("B-USD", 50.0, 1.0, m + timedelta(seconds=20)))
         b.update(_trade("A-USD", 103.0, 1.0, m + timedelta(minutes=4)))
         assert b.late_trades_after_close == 0
@@ -582,14 +628,14 @@ class TestRetainedTradeHistory:
             _trade("ETH-USD", 10.0, 1.0, later + timedelta(seconds=10)),
             observed_at=later + timedelta(seconds=11),
         )
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
 
         builder.update(
             _trade("ETH-USD", 11.0, 2.0, later + timedelta(minutes=1)),
             observed_at=later + timedelta(minutes=1, seconds=1),
         )
 
-        candles = builder.pop_all()
+        candles = builder.pop_completed(_AFTER_ALL)
         assert [(c.symbol, c.interval_begin) for c in candles] == [
             ("ETH-USD", later + timedelta(minutes=1))
         ]
@@ -618,13 +664,13 @@ class TestRetainedTradeHistory:
         builder = TradeCandleBuilder()
         builder.update(_trade("X", 100.0, 1.0, minute + timedelta(seconds=20)))
         builder.update(_trade("X", 90.0, 2.0, minute - timedelta(seconds=10)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         assert builder.refused_trades == 2
         builder.update(_trade("X", 110.0, 3.0, minute + timedelta(minutes=1)))
-        assert builder.pop_all()[0].volume == 3.0
+        assert builder.pop_completed(_AFTER_ALL)[0].volume == 3.0
         restarted = TradeCandleBuilder()
         restarted.update(_trade("X", 120.0, 1.0, minute + timedelta(minutes=1, seconds=30)))
-        assert restarted.pop_all() == []
+        assert restarted.pop_completed(_AFTER_ALL) == []
 
     def test_known_history_start_does_not_certify_partial_leading_minute(self) -> None:
         """An actual mid-minute history boundary withholds only its partial leading bar."""
@@ -632,7 +678,9 @@ class TestRetainedTradeHistory:
         builder = TradeCandleBuilder(history_start=minute + timedelta(seconds=15))
         builder.update(_trade("X", 100.0, 1.0, minute + timedelta(seconds=20)))
         builder.update(_trade("X", 110.0, 2.0, minute + timedelta(minutes=1)))
-        assert [c.interval_begin for c in builder.pop_all()] == [minute + timedelta(minutes=1)]
+        assert [c.interval_begin for c in builder.pop_completed(_AFTER_ALL)] == [
+            minute + timedelta(minutes=1)
+        ]
 
     @pytest.mark.parametrize(
         "start",
@@ -664,9 +712,9 @@ class TestRetainedTradeHistory:
         builder = _builder()
         builder.update(trade)
         builder.update(trade)
-        candle = builder.pop_all()[0]
+        candle = builder.pop_completed(_AFTER_ALL)[0]
         builder.update(trade)
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         assert (candle.volume, candle.trades) == (2.0, 1)
         assert builder.duplicate_trades == 2
         assert builder.update_count == 3
@@ -681,7 +729,7 @@ class TestRetainedTradeHistory:
         builder = _builder()
         builder.update(replace(trade, trade_id="one" if identified else None))
         builder.update(replace(trade, trade_id="two" if identified else None))
-        candle = builder.pop_all()[0]
+        candle = builder.pop_completed(_AFTER_ALL)[0]
         assert (candle.volume, candle.trades) == (4.0, 2)
 
     def test_trade_identity_is_scoped_to_symbol(self) -> None:
@@ -690,7 +738,7 @@ class TestRetainedTradeHistory:
         builder = _builder()
         for symbol in ["X", "Y"]:
             builder.update(replace(_trade(symbol, 100.0, 1.0, minute), trade_id="one"))
-        assert len(builder.pop_all()) == 2
+        assert len(builder.pop_completed(_AFTER_ALL)) == 2
         assert builder.retained_trade_ids == 2
 
     def test_changed_id_payload_invalidates_the_whole_minute(self) -> None:
@@ -699,10 +747,10 @@ class TestRetainedTradeHistory:
         trade = replace(_trade("X", 100.0, 1.0, minute), trade_id="one")
         builder = _builder()
         builder.update(trade)
-        builder.pop_all()
+        builder.pop_completed(_AFTER_ALL)
         builder.update(replace(trade, price=110.0))
         builder.update(replace(trade, trade_id="two"))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         assert builder.refused_trades == 2
         assert builder.retained_trade_ids == 0
 
@@ -716,9 +764,9 @@ class TestRetainedTradeHistory:
         if target_exists:
             builder.update(replace(trade, timestamp=minute + timedelta(minutes=1), trade_id="two"))
         builder.update(replace(trade, timestamp=minute + timedelta(minutes=1)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         builder.update(_trade("X", 100.0, 1.0, minute + timedelta(minutes=1)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
 
     def test_retention_evicts_whole_closed_minutes_and_refuses_old_fragments(self) -> None:
         """A bounded closed history permits full recent corrections and refuses evicted history."""
@@ -727,12 +775,12 @@ class TestRetainedTradeHistory:
         for offset in range(3):
             trade = _trade("X", 100.0 + offset, 1.0, minute + timedelta(minutes=offset))
             builder.update(replace(trade, trade_id=str(offset)))
-            builder.pop_all()
+            builder.pop_completed(_AFTER_ALL)
         assert builder.retained_buckets == builder.retained_trade_ids == 2
         builder.update(_trade("X", 90.0, 1.0, minute + timedelta(seconds=20)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         builder.update(_trade("X", 99.0, 2.0, minute + timedelta(minutes=1, seconds=20)))
-        assert builder.pop_all()[0].volume == 3.0
+        assert builder.pop_completed(_AFTER_ALL)[0].volume == 3.0
 
     def test_default_retention_corrects_a_nine_minute_old_candle(self) -> None:
         """The live default covers multi-minute delayed corrections with original economics intact."""
@@ -740,9 +788,9 @@ class TestRetainedTradeHistory:
         builder = _builder()
         for offset in range(10):
             builder.update(_trade("X", 100.0, 1.0, minute + timedelta(minutes=offset)))
-            builder.pop_all()
+            builder.pop_completed(_AFTER_ALL)
         builder.update(_trade("X", 110.0, 2.0, minute + timedelta(seconds=30)))
-        candle = builder.pop_all()[0]
+        candle = builder.pop_completed(_AFTER_ALL)[0]
         assert candle.interval_begin == minute
         assert (candle.volume, candle.trades, candle.open, candle.close) == (3.0, 2, 100.0, 110.0)
 
@@ -753,7 +801,7 @@ class TestRetainedTradeHistory:
         builder.update(_trade("X", 100.0, 1.0, minute))
         builder.update(_trade("X", 110.0, 2.0, minute + timedelta(minutes=1)))
         builder.update(_trade("X", 90.0, 3.0, minute + timedelta(seconds=30)))
-        candles = builder.pop_all()
+        candles = builder.pop_completed(_AFTER_ALL)
         assert [(c.interval_begin, c.volume) for c in candles] == [
             (minute + timedelta(minutes=1), 2.0)
         ]
@@ -766,7 +814,7 @@ class TestRetainedTradeHistory:
         builder = _builder(TradeCandleRetentionPolicy(max_buckets=1))
         builder.update(_trade("X", 100.0, 1.0, minute + timedelta(minutes=2)))
         builder.update(_trade("X", 90.0, 1.0, minute + timedelta(minutes=1)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
 
     def test_id_budget_loss_invalidates_an_active_minute(self) -> None:
         """An exhausted ID budget drops the whole active accumulator instead of forgetting one ID."""
@@ -776,7 +824,7 @@ class TestRetainedTradeHistory:
         builder.update(replace(trade, trade_id="one"))
         builder.update(replace(trade, trade_id="two"))
         builder.update(replace(trade, trade_id="three"))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         assert builder.retained_trade_ids == builder.retained_buckets == 0
         assert builder.refused_trades == 2
 
@@ -787,7 +835,7 @@ class TestRetainedTradeHistory:
         builder.update(_trade("NO-ID", 100.0, 1.0, minute))
         builder.update(replace(_trade("X", 100.0, 1.0, minute), trade_id="one"))
         builder.update(replace(_trade("Y", 110.0, 2.0, minute), trade_id="two"))
-        assert [c.symbol for c in builder.pop_all()] == ["Y"]
+        assert [c.symbol for c in builder.pop_completed(_AFTER_ALL)] == ["Y"]
         assert builder.retained_trade_ids == 1
 
     def test_symbol_history_eviction_reinstates_cold_start(self) -> None:
@@ -798,9 +846,9 @@ class TestRetainedTradeHistory:
         builder.update(_trade("Y", 100.0, 1.0, minute))
         builder.update(_trade("Y", 100.0, 1.0, minute + timedelta(minutes=1)))
         builder.update(_trade("X", 100.0, 1.0, minute + timedelta(minutes=2)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         builder.update(_trade("X", 100.0, 2.0, minute + timedelta(minutes=3)))
-        assert builder.pop_all()[0].volume == 2.0
+        assert builder.pop_completed(_AFTER_ALL)[0].volume == 2.0
         assert builder.tracked_symbols == builder.retained_buckets == 1
 
     def test_history_eviction_keeps_lost_active_minutes_fenced_after_old_replay(self) -> None:
@@ -811,9 +859,9 @@ class TestRetainedTradeHistory:
         builder.update(_trade("Y", 100.0, 1.0, minute + timedelta(minutes=6)))
         builder.update(_trade("X", 100.0, 1.0, minute + timedelta(minutes=2)))
         builder.update(_trade("X", 110.0, 2.0, minute + timedelta(minutes=5)))
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
         builder.update(_trade("X", 120.0, 3.0, minute + timedelta(minutes=7)))
-        assert builder.pop_all()[0].volume == 3.0
+        assert builder.pop_completed(_AFTER_ALL)[0].volume == 3.0
 
 
 class TestEnqueueOrDropOldestCandle:
@@ -922,25 +970,6 @@ class TestEnqueueOrDropOldestCandle:
 _CONFLICT_MINUTE = datetime(2026, 11, 10, 18, 40, tzinfo=UTC)
 _CONFLICT_MINUTE_TS = int(_CONFLICT_MINUTE.timestamp())
 _CONFLICT_ID = "7706614438048191161"
-
-
-@dataclass
-class _Clock:
-    """A settable stand-in for the builder module's ``monotonic``."""
-
-    now: float = 100.0
-
-    def __call__(self) -> float:
-        """Return the current fake monotonic reading."""
-        return self.now
-
-
-@pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
-    """Replace the builder module's ``monotonic`` so that ``gap_s`` is deterministic."""
-    fake = _Clock()
-    monkeypatch.setattr(tcb, "monotonic", fake)
-    return fake
 
 
 def _identified_fill(trade_id: str = _CONFLICT_ID, minute_offset: int = 0) -> TradeUpdate:
@@ -1098,7 +1127,7 @@ class TestConflictDiagnostics:
         assert " reason=conflicting_trade_id refused=1 fields=price " in lines[0]
         assert (builder.refused_trades, builder.duplicate_trades) == (2, 0)
         assert builder.conflict_fields == {"price": 1}
-        assert builder.pop_all() == []
+        assert builder.pop_completed(_AFTER_ALL) == []
 
     def test_conflict_counts_are_returned_as_a_copy(self, clock: _Clock) -> None:
         """Changing the returned mapping cannot change the builder's own counts."""
@@ -1130,7 +1159,7 @@ class TestConflictDiagnostics:
                 builder.update(trade)
 
         lines = _warnings_during(run)
-        candles = builder.pop_all()
+        candles = builder.pop_completed(_AFTER_ALL)
         assert len(lines) == 1
         assert (builder.refused_trades, builder.duplicate_trades) == (1, 2)
         assert candles == [

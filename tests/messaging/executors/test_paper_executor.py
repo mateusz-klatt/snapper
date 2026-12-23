@@ -225,10 +225,12 @@ async def test_paper_fee_reconciles_long_to_short_once(
     When: The executor misses the reversal fill and reconciles the snapshot twice,
     Then: The opening short stays within post-fee equity and both cash books agree.
     """
-    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 80.0)
     symbol = "BTC-USD-PERP"
     engine = TradingEngineService(
-        symbol, execution_socket=MagicMock(), instrument_specs={symbol: {"lot_size": 0.0001}}
+        symbol,
+        execution_socket=MagicMock(),
+        instrument_specs={symbol: {"lot_size": 0.0001, "source_exchange": "kraken_futures"}},
     )
     trades = TradeService()
     executor = PaperOrderExecutor()
@@ -257,7 +259,7 @@ async def test_paper_fee_reconciles_long_to_short_once(
                 else:
                     assert prepared.side == TradeSideEnum.SELL
                     assert prepared.quantity > 2.0
-                    monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 0.0)
+                    monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 0.0)
                     await _reconcile_paper_order(executor, order, pending)
                 assert publisher.send.await_count == events.insert_venue_event.await_count == index
                 row = VenueEvent(id=index, **events.insert_venue_event.await_args.args[0])

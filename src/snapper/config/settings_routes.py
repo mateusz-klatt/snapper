@@ -75,6 +75,7 @@ from snapper.config.settings import get_settings
 from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
 from snapper.data.models import Setting
@@ -498,6 +499,8 @@ async def remove_setting(
         raise HTTPException(status_code=409, detail="Set the live cap reduction policy to false")
     if key == LIVE_WALLET_LOSS_LIMIT_EUR:
         raise HTTPException(status_code=409, detail="The live wallet loss limit cannot be deleted")
+    if key == LIVE_TRADING_MODE:
+        raise HTTPException(status_code=409, detail="Set the live trading mode to halted")
     settings = get_settings()
     settings_service = await get_settings_service(settings.db_url, settings.zmq_broker_xsub)
     if not await settings_service.delete_setting(key, updated_by=user.username):
