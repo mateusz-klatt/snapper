@@ -17,6 +17,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors import base as executor_base
+from snapper.messaging.executors.base import PendingOrderState
 from tests.application.oneshot_roundtrip.support import QUANTITY
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.test_config_fence import _add_catalog_scope
@@ -127,3 +128,31 @@ async def test_round_trip_survives_a_late_or_lost_answer(
         ("sell", "closed", float(QUANTITY)),
     ]
     assert [row.exec_id for row in fills] == [f"sim-1:{QUANTITY}", f"sim-2:{QUANTITY}"]
+
+
+async def test_order_found_again_after_its_fill_is_not_booked_twice(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Book a fill once, even if a lookup adopts its order a second time.
+
+    Given: A purchase that is answered, filled and stored.
+    When: A lookup finds the finished order again and adopts it.
+    Then: There is still one fill, and the order row stays closed with its quantity.
+    """
+    await _add_catalog_scope(repo)
+    run = await _roundtrip(repo, monkeypatch)
+    strategy = await _ready(monkeypatch, repo, run.on_signal)
+    await run.observe_venue()
+    await strategy._poll_once()
+    await run.outbox._dispatch_batch()
+    (order,) = (entry.request for entry in run.executor.pending_orders.values())
+    await run.venue.fill(0, str(QUANTITY), str(QUANTITY))
+    assert not run.executor.pending_orders
+    pending = PendingOrderState(request=order)
+    run.executor.pending_orders[order.client_order_id] = pending
+    assert await run.executor._adopt_found_order(order, pending, run.venue.orders[0]) is True
+    async with repo.session() as session:
+        (row,) = await session.scalars(select(Order).where(Order.known_to == KNOWN_TO_MAX))
+        (fill,) = await session.scalars(select(Execution))
+    assert (row.status, row.filled_size) == ("closed", float(QUANTITY))
+    assert fill.exec_id == f"sim-1:{QUANTITY}"

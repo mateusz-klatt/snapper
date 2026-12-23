@@ -4786,7 +4786,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             not_found_streak += 1
             if not_found_streak >= 2:
                 return await self._reject_verified_absent_order(order, error)
-        return False
+        return bool(pending.exchange_order_id)
 
     async def _reject_verified_absent_order(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError | None
@@ -5000,7 +5000,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             snapshot: The venue's order snapshot for the client id.
 
         Returns:
-            False when the snapshot's id or scope cannot bind to the order.
+            False when the snapshot's id or scope cannot bind to the order, or
+            when the fills that are booked for it already can't be read.
         """
         if not self._can_address_snapshot(
             snapshot, order.client_order_id, instrument=order.instrument
@@ -5009,8 +5010,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         pending.submit_ambiguous = False
         pending.exchange_order_id = snapshot.id
-        if pending.db_order_id is None:
-            await self._repair_adopted_order_row(order, snapshot, pending)
+        if pending.db_order_id is None and not await self._bind_adopted_order_row(
+            order, snapshot, pending
+        ):
+            pending.submit_ambiguous = True
+            pending.exchange_order_id = None
+            return False
         is_live = snapshot.status in (
             ExchangeOrderStatusEnum.PENDING,
             ExchangeOrderStatusEnum.PENDING_NEW,
@@ -5025,6 +5030,34 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._flush_orphaned_inline(snapshot.id)
             await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
         return True
+
+    async def _bind_adopted_order_row(
+        self,
+        order: OrderRequestData,
+        snapshot: ExchangeOrderSnapshot,
+        pending: PendingOrderState,
+    ) -> bool:
+        """Give an adopted order its row, and take over what is booked already.
+
+        A new row starts without fills. A row that existed before can have some,
+        and with watermarks at zero the reconciler would book them a second time.
+
+        Args:
+            order: The original order request.
+            snapshot: The venue's order snapshot for the client id.
+            pending: The pending entry being adopted.
+
+        Returns:
+            False when the fills of an existing row can't be read. The adoption
+            then has to wait for the next lookup.
+        """
+        await self._repair_adopted_order_row(order, snapshot, pending)
+        if pending.published_total_record is None or await self._seed_adoption_watermarks(
+            pending, order.client_order_id, exchange_order_id=snapshot.id
+        ):
+            return True
+        pending.db_order_id = None
+        return False
 
     async def _handle_ambiguous_submit(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError
@@ -5071,7 +5104,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if await self._verify_ambiguous_submit(order, pending, error):
             return
         await self._record_submit_unknown(order, error, exchange_name)
-        await self._publish_unknown_until_confirmed(order, pending, exchange_name)
+        if not pending.exchange_order_id:
+            await self._publish_unknown_until_confirmed(order, pending, exchange_name)
 
     def _ensure_pending_order(self, order: OrderRequestData) -> PendingOrderState:
         """Return the existing pending state for an order or create it."""
