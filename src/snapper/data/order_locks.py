@@ -19,11 +19,12 @@ Nothing takes the fence after an order lock, so two writers can never wait on
 each other in a cycle. The wallet is spelled canonically, so every alias of a
 UUID maps to one lock.
 
-One writer takes order locks in the middle of its transaction: the wallet
-snapshot, when Kraken shows an order whose reservation is closed already. It
-holds the fence from its first statement on, goes through the orders in the
-same ascending order, and runs in ``READ COMMITTED``. It keeps the lock until
-the account read ends, so a proof of that order can wait a few seconds.
+The wallet transaction takes order locks later than its first statements. It
+holds the fence from the start and runs in ``READ COMMITTED``. The account
+snapshot locks each order that Kraken shows although its reservation is closed,
+in the same ascending order, and keeps the locks until the account read ends. So
+a proof of such an order can wait a few seconds. The send claim then locks its
+own order.
 """
 
 from collections.abc import Iterable

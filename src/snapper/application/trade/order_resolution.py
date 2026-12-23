@@ -774,8 +774,8 @@ class OrderResolutionGuard:
             key = guard.key
             if key in added and key.generation > 0 and guard.hold_kind is None:
                 logger.warning(
-                    "Order {} reached the venue after its guard was released. The guard reopened "
-                    "as generation {} and new exposure is refused until proof",
+                    "New evidence for order {} arrived after its guard was released. The guard "
+                    "reopened as generation {} and new exposure is refused until proof",
                     key.client_order_id,
                     key.generation,
                 )

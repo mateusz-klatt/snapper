@@ -1009,8 +1009,8 @@ reservation closes with `rejected` after a definitive refusal, or with
 settlement delay. Until then the guard waits. With the default delay of 60
 seconds, an order that Kraken never received ends by itself within about three
 minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
-that, and so does every failed account read. A warning in the meantime that the
-order `has been unresolved for 120s` is normal for such an order. If Kraken
+that, and so does every failed account read. A warning after two minutes that the
+order `has been unresolved` is normal for such an order. If Kraken
 lists the order as open after all, the guard closes again with that account
 reading and stays closed until an owner reset. An order that shows up late but
 fills or ends before the next reading isn't noticed that way, because a closed
