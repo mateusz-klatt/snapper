@@ -19,6 +19,7 @@ from loguru import logger
 from typer.testing import CliRunner
 
 from snapper.application.notify.apns_client import ApnsClientPool
+from snapper.application.notify.futures_keeper_paging import FuturesKeeperPagingScanner
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_loss_paging import LiveLossPagingScanner
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
@@ -97,6 +98,7 @@ class _Harness:
         )
         self.sidecar._live_halt_paging_scanner = MagicMock(spec=LiveHaltPagingScanner)
         self.sidecar._live_loss_paging_scanner = MagicMock(spec=LiveLossPagingScanner)
+        self.sidecar._futures_keeper_paging_scanner = MagicMock(spec=FuturesKeeperPagingScanner)
         self.sidecar._drain_outbox = AsyncMock()
         self.sidecar._process_retry_queue_loop = self.retry.run
 
@@ -623,8 +625,7 @@ def test_cli_final_stop_preserves_retry_failure(monkeypatch: pytest.MonkeyPatch)
     assert result.exception is primary
     harness.scanner.stop.assert_awaited_once()
     assert harness.retry.finalized.is_set()
-    context.term.assert_called_once()
-    assert context.socket.return_value.close.call_count == 2
+    context.destroy.assert_called_once_with(linger=cli_app._NOTIFY_LINGER_MS)
 
 
 @pytest.mark.asyncio

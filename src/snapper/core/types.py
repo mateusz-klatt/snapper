@@ -436,6 +436,17 @@ class AiReviewStatusEnum(StrEnum):
     SUPERSEDED = "superseded"
 
 
+TERMINAL_AI_REVIEW_STATUSES: frozenset[str] = frozenset(
+    {
+        AiReviewStatusEnum.RESOLVED_APPROVED.value,
+        AiReviewStatusEnum.RESOLVED_REJECTED.value,
+        AiReviewStatusEnum.TIMEOUT.value,
+        AiReviewStatusEnum.SUPERSEDED.value,
+    }
+)
+"""Final states of an AI review. Only a review in one of them has an aftermath."""
+
+
 class AiReviewDecisionEnum(StrEnum):
     """AI delegate decision outcome.
 

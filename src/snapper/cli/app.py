@@ -103,6 +103,7 @@ from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
+from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.result_collector import ResultCollector
@@ -634,6 +635,15 @@ def feed(
     asyncio.run(run_feed())
 
 
+def _shutdown_event() -> asyncio.Event:
+    """Return an event that SIGINT and SIGTERM set from now on."""
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+    return stop_event
+
+
 async def _await_shutdown_signal() -> None:
     """Block until SIGINT/SIGTERM, then return so callers can shut down.
 
@@ -642,11 +652,7 @@ async def _await_shutdown_signal() -> None:
     ``docker stop`` (SIGTERM) unwinds its ``finally`` block and tears
     down its child publisher subprocesses cleanly.
     """
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_event.set)
-    await stop_event.wait()
+    await _shutdown_event().wait()
 
 
 async def _await_feed_shutdown_or_failure(launcher: ProcessLauncherService) -> str | None:
@@ -2829,6 +2835,11 @@ def restore_data(
         f"{result.skipped_known_to_differs} skipped with different known_to "
         f"({result.files_processed} files)"
     )
+    if result.rows_without_source:
+        typer.echo(
+            f"Unknown source: {result.rows_without_source} archived candles don't say where "
+            "they came from. The new ones are stored as not complete."
+        )
     repo.dispose()
 
 
@@ -2933,7 +2944,10 @@ def backtest_run(
     execution_mode: Annotated[str, typer.Option("--execution-mode")] = "direct_db",
     fill_model: Annotated[str, typer.Option("--fill-model")] = "market",
     slippage_bps: Annotated[float, typer.Option("--slippage-bps")] = 0.0,
-    commission_bps: Annotated[float, typer.Option("--commission-bps")] = 0.0,
+    commission_bps: Annotated[
+        float | None,
+        typer.Option("--commission-bps", help="Default: the exchange's paper trading fee"),
+    ] = None,
 ) -> None:
     """Run a backtest synchronously via CLI.
 
@@ -2954,10 +2968,13 @@ def backtest_run(
         execution_mode: Engine type (direct_db / zmq_replay).
         fill_model: Fill simulation model.
         slippage_bps: Per-fill slippage in basis points.
-        commission_bps: Per-fill commission in basis points.
+        commission_bps: Per-fill commission in basis points. Without it the run
+            pays the fee that paper trading charges for the exchange. Zero means
+            no fee.
     """
     start_dt = _parse_utc(start)
     end_dt = _parse_utc(end)
+    charged_bps = resolve_commission_bps(commission_bps, exchange)
     strategy_params: dict[str, Any] = json_mod.loads(params_json)
 
     async def run_backtest() -> None:
@@ -2992,7 +3009,7 @@ def backtest_run(
             execution_mode=BacktestExecutionMode(execution_mode),
             fill_model=BacktestFillModel(fill_model),
             slippage_bps=slippage_bps,
-            commission_bps=commission_bps,
+            commission_bps=charged_bps,
         )
         try:
             config_hash = compute_fingerprint(config, for_pairing=True)
@@ -3014,7 +3031,7 @@ def backtest_run(
                 "execution_mode": execution_mode,
                 "fill_model": fill_model,
                 "slippage_bps": slippage_bps,
-                "commission_bps": commission_bps,
+                "commission_bps": charged_bps,
                 "config_hash": config_hash,
                 "created_by_user_id": "cli",
                 "session_id": tracker.session_id,
@@ -3026,6 +3043,7 @@ def backtest_run(
             sequence_id=tracker.next_sequence("cli"),
         )
         typer.echo(f"Created backtest run: {public_id}")
+        typer.echo(f"Commission per fill: {charged_bps:g} bps")
 
         try:
             engine = DirectDbEngine(repo, now)
@@ -3271,6 +3289,21 @@ def backtest_rerun(
     )
 
 
+_NOTIFY_LINGER_MS: Final[int] = 1000
+"""How long the end of the notifier waits for the bus to take its last messages.
+
+They only refresh open web pages, the alerts themselves are in the database. Without a
+limit a broker that doesn't answer could hold the process until it is killed.
+"""
+
+
+async def _stop_sidecar_after(stop_requested: asyncio.Event, sidecar: NotifySidecar) -> None:
+    """Let the sidecar end its own work once the process is asked to stop."""
+    await stop_requested.wait()
+    typer.echo("snapper-notify: stopping")
+    await sidecar.stop()
+
+
 @app.command()
 def notify() -> None:
     """Run the notification sidecar with APNs and explicitly configured FCM FID delivery.
@@ -3285,11 +3318,15 @@ def notify() -> None:
     var.
 
     Run under systemd / K8s with ``Restart=always`` — the sidecar
-    exits only on unhandled errors or SIGINT, and the outbox drain
-    on the next start recovers any queued deliveries left behind.
+    exits only on unhandled errors, SIGINT or SIGTERM, and the outbox drain
+    on the next start recovers any queued deliveries left behind. A signal
+    during the start counts too. As process 1 of a container the command
+    would ignore SIGTERM without a handler, and every stop would take until
+    the kill.
     """
 
     async def _run() -> None:
+        stop_requested = _shutdown_event()
         bootstrap = get_bootstrap_settings()
         repo = get_repository(bootstrap.db_url)
         settings_svc = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
@@ -3326,15 +3363,13 @@ def notify() -> None:
             if android_runtime.sender is not None:
                 sidecar.configure_android(android_runtime.sender)
             typer.echo(f"snapper-notify: connected to {broker_addr}; topic={apns_topic}")
+            stopper = asyncio.create_task(_stop_sidecar_after(stop_requested, sidecar))
             try:
                 await sidecar.start()
-            except KeyboardInterrupt:
-                typer.echo("snapper-notify: stopped by user")
             finally:
+                stopper.cancel()
                 await sidecar.stop()
-                sub_sock.close()
-                pub_sock.close()
-                zmq_ctx.term()
+                zmq_ctx.destroy(linger=_NOTIFY_LINGER_MS)
 
     asyncio.run(_run())
 

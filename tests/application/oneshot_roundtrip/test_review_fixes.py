@@ -31,12 +31,15 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
+from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Order
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import loaded_credential_setting_key
 from snapper.data.repository import read_loaded_credential_witness
@@ -77,11 +80,15 @@ from tests.application.oneshot_roundtrip.test_engine import _submit
 from tests.application.oneshot_roundtrip.test_strategy import _bind
 from tests.application.oneshot_roundtrip.test_strategy import _strategy
 from tests.application.oneshot_roundtrip.test_strategy import _tick
+from tests.application.oneshot_roundtrip.test_venue_events import guard
+from tests.application.oneshot_roundtrip.test_venue_events import guard_fact
 from tests.application.oneshot_roundtrip.test_workflow import _admitted_buy
 from tests.messaging.executors.test_executor_base import _orphan_trade
 from tests.messaging.executors.test_executor_base import _place_with_test_client
 from tests.messaging.executors.test_executor_base import make_order
 from tests.messaging.executors.test_executor_execution_evidence import _executor
+
+MANUAL = GuardKey(WALLET, EXCHANGE, "manual-order", 0)
 
 
 def _quantity(raw: str) -> str:
@@ -704,6 +711,146 @@ async def test_venue_history_without_a_checkpoint_stays_idle(
     assert (result.envelope, result.waiting) == (None, "position-unproven")
     assert await journal(repo) is None
     assert await _open_checkpoints(repo) == 0
+
+
+def _order_event(event_type: str, **values: str | float | None) -> VenueEvent:
+    """Return one event of an earlier manual order in the same scope."""
+    event = _unnamed_event()
+    event.event_type = event_type
+    event.client_order_id = MANUAL.client_order_id
+    event.exchange_order_id = "OVDHBI-LBZYK-NW2PD5"
+    event.status = None
+    for name, value in values.items():
+        setattr(event, name, value)
+    return event
+
+
+async def test_an_order_that_ended_unfilled_leaves_the_scope_untouched(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """The first round trip can follow a manual order that was cancelled unfilled.
+
+    Given: No checkpoint, and an accepted order that Kraken ended with nothing filled.
+    When: The buy claim runs.
+    Then: A flat checkpoint and a buy claim are committed.
+    """
+    await _close_checkpoint(repo)
+    await persist(repo, _order_event("order_accepted"))
+    await persist(repo, _order_event("order_terminal", status="canceled", cum_fill_size=0.0))
+    result = await advance_oneshot(repo, request())
+    assert result.envelope is not None
+    assert await _open_checkpoints(repo) == 1
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [("order_accepted", {})],
+        [("order_terminal", {"status": "canceled"})],
+        [("order_terminal", {"status": "canceled", "cum_fill_size": 0.00002})],
+        [
+            ("order_terminal", {"status": "canceled", "cum_fill_size": 0.0}),
+            ("fill_observed", {"status": "canceled", "fill_size": 0.00002}),
+        ],
+        [
+            ("order_terminal", {"status": "canceled", "cum_fill_size": 0.0}),
+            ("order_terminal_quantity", {"status": "canceled", "cum_fill_size": 0.00002}),
+        ],
+        [
+            ("order_accepted", {"exchange_order_id": "another"}),
+            ("order_terminal", {"status": "canceled", "cum_fill_size": 0.0}),
+        ],
+        [("order_terminal", {"status": "canceled", "cum_fill_size": 0.0, "client_order_id": ""})],
+        [("order_terminal", {"status": "canceled", "cum_fill_size": 0.0, "client_order_id": None})],
+        [("order_terminal", {"status": "canceled", "cum_fill_size": 0.0, "exchange_order_id": ""})],
+    ],
+    ids=[
+        "still-works",
+        "quantity-not-proven",
+        "partly-filled",
+        "late-fill",
+        "quantity-corrected",
+        "another-order-id",
+        "empty-client-id",
+        "no-client-id",
+        "empty-order-id",
+    ],
+)
+async def test_an_order_without_a_proven_empty_end_keeps_the_scope_touched(
+    repo: SQLAlchemyRepository, history: list[tuple[str, dict[str, str | float | None]]]
+) -> None:
+    """Only a proven end with nothing filled is left out of the venue history.
+
+    Given: No checkpoint, and an earlier order whose empty end isn't proven.
+    When: The buy claim runs.
+    Then: No journal row and no open checkpoint are written.
+    """
+    await _close_checkpoint(repo)
+    for event_type, values in history:
+        await persist(repo, _order_event(event_type, **values))
+    result = await advance_oneshot(repo, request())
+    assert result.envelope is None
+    assert await journal(repo) is None
+    assert await _open_checkpoints(repo) == 0
+
+
+async def _refused_order(repo: SQLAlchemyRepository) -> None:
+    """Store a sent order that Kraken refused, with a closed reservation and an open guard."""
+    order = {"wallet_id": WALLET, "client_id": MANUAL.client_order_id}
+    await persist(repo, LiveWalletReservation(**order, intent={}, upper_eur="1"))
+    for fact in ("started", "closed"):
+        await persist(repo, LiveWalletReservationFact(**order, fact=fact, recorded_at=NOW))
+    await guard(repo, key=MANUAL)
+    await persist(repo, _order_event("order_rejected", exchange_order_id=None))
+
+
+@pytest.mark.parametrize("stored_position", [True, False], ids=["traded-before", "untouched"])
+async def test_a_round_trip_can_follow_an_order_that_kraken_refused(
+    repo: SQLAlchemyRepository, stored_position: bool
+) -> None:
+    """One refused order doesn't keep every later run from buying (snapper#919).
+
+    Given: An earlier order that was sent and refused, with or without a stored
+        position. Its reservation is closed.
+    When: The buy claim runs before and after the order's guard is released.
+    Then: The run waits first and buys afterwards.
+    """
+    if not stored_position:
+        await _close_checkpoint(repo)
+    await _refused_order(repo)
+    waits = await advance_oneshot(repo, request())
+    assert waits.envelope is None
+    assert waits.waiting == ("open-order" if stored_position else "position-unproven")
+    await guard_fact(repo, "released", "owner_reset", MANUAL)
+    result = await advance_oneshot(repo, request())
+    assert result.envelope is not None
+    assert await _open_checkpoints(repo) == 1
+
+
+async def test_finished_orders_do_not_hold_up_the_sale(repo: SQLAlchemyRepository) -> None:
+    """The run sells its Bitcoin although other orders ended after its purchase.
+
+    Given: A proven buy, then a refused order that is settled and a cancelled one that
+        ended unfilled. The stored position doesn't cover their events.
+    When: The sell is claimed and admitted.
+    Then: Snapper creates the sell command.
+    """
+    await _prove(repo)
+    await _refused_order(repo)
+    await guard_fact(repo, "released", "owner_reset", MANUAL)
+    other: dict[str, str | float | None] = {"client_order_id": "cancelled-order"}
+    await persist(repo, _order_event("order_accepted", **other))
+    empty: dict[str, str | float | None] = {"status": "canceled", "cum_fill_size": 0.0}
+    await persist(repo, _order_event("order_terminal", **other, **empty))
+    later_on = NOW + timedelta(seconds=6)
+    claimed = await advance_oneshot(repo, request(Poll(now=later_on)))
+    assert claimed.envelope is not None
+    exit_order = Admit(now=later_on, strength=0.0, command_side="sell", position=float(QUANTITY))
+    result = await admit_oneshot(repo, admission(claimed.envelope.public_id, exit_order))
+    stored = await journal(repo)
+    assert stored is not None and stored.incident_reason is None
+    assert result.client_order_id is not None
+    assert stored.sell_command_public_id is not None
 
 
 async def test_submit_rechecks_the_loaded_revision(repo: SQLAlchemyRepository) -> None:

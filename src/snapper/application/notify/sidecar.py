@@ -61,6 +61,7 @@ from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import is_network_delivery_error
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.futures_keeper_paging import FuturesKeeperPagingScanner
 from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_loss_paging import LiveLossPagingScanner
@@ -71,6 +72,10 @@ from snapper.application.notify.live_wallet_paging import build_wallet_safety_al
 from snapper.application.notify.portfolio_drift_paging import PORTFOLIO_DRIFT_ALERT_TYPE
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
+from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_PAGE_PREFIX
+from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
+from snapper.application.notify.recovery_refusal_paging import RecoveryRefusalPage
+from snapper.application.notify.recovery_refusal_paging import build_recovery_refusal_alert_rows
 from snapper.application.notify.retry_schedule import RetryScheduleUpdate
 from snapper.application.notify.retry_schedule import persist_retry_schedule
 from snapper.application.notify.routing import allows_device_alert
@@ -78,6 +83,9 @@ from snapper.application.notify.routing import route_alert_to_devices
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
+from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
+from snapper.application.notify.unmatched_fill_paging import build_unmatched_fill_alert_rows
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.core.json_types import JsonObject
 from snapper.data.models import KNOWN_TO_MAX
@@ -398,6 +406,9 @@ class NotifySidecar(RegisterableProcess):
         self._live_loss_paging_scanner = LiveLossPagingScanner(
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
+        self._futures_keeper_paging_scanner = FuturesKeeperPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -429,9 +440,12 @@ class NotifySidecar(RegisterableProcess):
             self._subscriber.subscribe("admin.user_deactivated")
             self._subscriber.subscribe("admin.membership_revoked")
             self._subscriber.subscribe(LIVE_WALLET_SAFETY_TOPIC)
+            self._subscriber.subscribe(RECOVERY_REFUSAL_TOPIC)
+            self._subscriber.subscribe(UNMATCHED_FILL_TOPIC)
             await self._drain_outbox(self._clock())
             await self._live_halt_paging_scanner.start()
             await self._live_loss_paging_scanner.start()
+            await self._futures_keeper_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -515,7 +529,8 @@ class NotifySidecar(RegisterableProcess):
         scanners = (
             f"drift={_describe_scanner_state(self._portfolio_drift_recovery_scanner)},"
             f"halt={_describe_scanner_state(self._live_halt_paging_scanner)},"
-            f"loss={_describe_scanner_state(self._live_loss_paging_scanner)}"
+            f"loss={_describe_scanner_state(self._live_loss_paging_scanner)},"
+            f"keeper={_describe_scanner_state(self._futures_keeper_paging_scanner)}"
         )
         return (
             f"running={self._running} stop={self._stop_event.is_set()} "
@@ -538,6 +553,7 @@ class NotifySidecar(RegisterableProcess):
             self._portfolio_drift_recovery_scanner.stop(),
             self._live_halt_paging_scanner.stop(),
             self._live_loss_paging_scanner.stop(),
+            self._futures_keeper_paging_scanner.stop(),
             return_exceptions=True,
         )
         for scanner_failure in scanner_results:
@@ -596,6 +612,12 @@ class NotifySidecar(RegisterableProcess):
         if topic == LIVE_WALLET_SAFETY_TOPIC:
             await self._dispatch_wallet_safety(payload, now)
             return
+        if topic == RECOVERY_REFUSAL_TOPIC:
+            await self._dispatch_recovery_refusal(payload, now)
+            return
+        if topic == UNMATCHED_FILL_TOPIC:
+            await self._dispatch_unmatched_fill(payload, now)
+            return
         if await self._dispatch_admin_revocation(topic, payload, now):
             return
         matching = self._registry.get_longest_match(topic)
@@ -634,6 +656,34 @@ class NotifySidecar(RegisterableProcess):
                 await self._persist_and_fanout_row(row, now)
             except Exception as exc:
                 logger.warning("Could not handle live wallet safety page: {}", type(exc).__name__)
+
+    async def _dispatch_recovery_refusal(self, payload: bytes, now: datetime) -> None:
+        """Page a refusal once per user; the trader's next notice retries a failure."""
+        try:
+            page = RecoveryRefusalPage.model_validate_json(payload)
+            rows = await build_recovery_refusal_alert_rows(self._repo, page, now)
+        except Exception as exc:
+            logger.warning("Could not read a recovery refusal: {}", type(exc).__name__)
+            return
+        for row in rows:
+            try:
+                await self._persist_and_fanout_row(row, now)
+            except Exception as exc:
+                logger.warning("Could not page a recovery refusal: {}", type(exc).__name__)
+
+    async def _dispatch_unmatched_fill(self, payload: bytes, now: datetime) -> None:
+        """Page a dropped fill once per user; the executor's next copy retries a failure."""
+        try:
+            page = UnmatchedFillPage.model_validate_json(payload)
+            rows = await build_unmatched_fill_alert_rows(self._repo, page, now)
+        except Exception as exc:
+            logger.warning("Could not read an unmatched fill: {}", type(exc).__name__)
+            return
+        for row in rows:
+            try:
+                await self._persist_and_fanout_row(row, now)
+            except Exception as exc:
+                logger.warning("Could not page an unmatched fill: {}", type(exc).__name__)
 
     async def _dispatch_admin_revocation(
         self,
@@ -798,7 +848,7 @@ class NotifySidecar(RegisterableProcess):
         deliveries = [*android, *apns]
         if enriched["alert_type"] in (PORTFOLIO_DRIFT_ALERT_TYPE, LIVE_HALT_ALERT_TYPE) or (
             enriched.get("dedup_key") or ""
-        ).startswith(LIVE_WALLET_PAGE_PREFIX):
+        ).startswith((LIVE_WALLET_PAGE_PREFIX, RECOVERY_REFUSAL_PAGE_PREFIX)):
             if await self._repo.insert_alert_event_if_dedup_absent(enriched, deliveries) is None:
                 return None
         else:

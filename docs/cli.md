@@ -2375,6 +2375,11 @@ snapper archive --table instruments --day 2024-03-15
 - `candles-audit` always groups CSVs by `open_at` date. A close-time window
   can therefore add rows to CSVs for older candle dates. Run passes that
   share an output directory sequentially so each pass merges the prior files.
+- `candles-audit` files end with the columns `source`, `complete` and
+  `price_basis`. Older files don't have them. The next export into such a
+  file adds the columns and leaves them empty for the older rows, which
+  means unknown. The export stops before it changes or purges anything if
+  an existing file has another header or an incomplete row.
 
 For an incremental weekly purge, use a seven-day close window with a
 seven-day delay. With GNU `date`, the following example uses UTC midnight
@@ -2440,6 +2445,10 @@ snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
   `known_to` counts as `skipped_known_to_differs` and is not inserted. An old
   active archive copy therefore cannot re-activate a closed version, while an
   entirely absent version can still be restored.
+- **Candles without a source:** archives from before the columns `source`,
+  `complete` and `price_basis` can still be restored. The table has no value
+  for an unknown source, so such a version is stored as `native`, but as not
+  complete, and the command says how many there were.
 - Candle restore holds the same blocking fence as other candle writers; run it
   in quiet hours.
 - **Execution exception (restore refused):** `snapper restore --table
@@ -2568,8 +2577,8 @@ snapper notify
 ```
 
 Run under systemd / K8s with `Restart=always` — the sidecar exits
-only on unhandled errors or SIGINT; the outbox drain on the next
-start recovers any queued deliveries left behind. Drift recovery is
+only on unhandled errors, SIGINT or SIGTERM (`docker stop`); the outbox
+drain on the next start recovers any queued deliveries left behind. Drift recovery is
 notify-only: it reads episode/ownership/dedup evidence and writes only the
 normal alert/delivery outbox rows; it never trades, rebases, or mutates
 portfolio truth.
@@ -2710,7 +2719,12 @@ snapper backtest-run \
 | `--execution-mode` | str | `direct_db` | Engine type (`direct_db` or `zmq_replay`) |
 | `--fill-model` | str | `market` | Fill simulation model |
 | `--slippage-bps` | float | `0.0` | Per-fill slippage in basis points |
-| `--commission-bps` | float | `0.0` | Per-fill commission in basis points |
+| `--commission-bps` | float | fee of the exchange | Per-fill commission in basis points, from 0 to 500 |
+
+Without `--commission-bps`, the run pays what paper trading charges for the
+exchange: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and `PAPER_FEE_BPS`
+for every other one. `--commission-bps 0` runs without fees. The command
+prints the commission and stores it with the run.
 
 `--execution-mode` is persisted on the run, but the CLI computes the
 pairing config hash with execution mode excluded and currently
@@ -2745,9 +2759,10 @@ snapper backtest-cancel <run-public-id>
 ### `backtest-rerun`
 
 Re-run a CLI-compatible backtest with the fields exposed by
-`backtest-run`, including strategy params. The CLI rerun path does not
-preserve `target_execution_exchange`; use the API/process runner for
-cross-asset reruns.
+`backtest-run`, including strategy params. The new run keeps the commission
+stored with the old one, even if the fee of the exchange has changed since.
+The CLI rerun path does not preserve `target_execution_exchange`; use the
+API/process runner for cross-asset reruns.
 
 ```bash
 snapper backtest-rerun <run-public-id>

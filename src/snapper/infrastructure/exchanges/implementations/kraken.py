@@ -69,7 +69,9 @@ from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSpotTotals
+from snapper.core.live_wallet_risk import WalletUnreadableOrder
 from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import WalletWorkingOrders
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -532,6 +534,11 @@ def _resolve_ccxt_fill_price(ccxt_order: dict[str, Any]) -> float | None:
     price = ccxt_order.get("price")
     if price:
         return float(price)
+    return _resolve_ccxt_average_price(ccxt_order)
+
+
+def _resolve_ccxt_average_price(ccxt_order: dict[str, Any]) -> float | None:
+    """Return the venue's average over the fills of a CCXT order, once it has any."""
     average = ccxt_order.get("average")
     if not average:
         return None
@@ -2816,14 +2823,57 @@ class KrakenExchangeClient(ExchangeClientBase):
         return self._wallet_account_id
 
     async def read_wallet_open_orders(self) -> tuple[WalletVenueOrder, ...]:
-        """Read the complete native Kraken working set without CCXT status filtering.
+        """Read the complete native Kraken working set, or fail if any order is unreadable.
 
         Returns:
             Every open order of the account, including orders placed elsewhere.
+
+        Raises:
+            ValueError: If the product or the open size of any order is unknown.
+        """
+        orders = await self.read_wallet_working_orders()
+        if orders.unreadable:
+            first = orders.unreadable[0]
+            raise ValueError(f"Cannot read Kraken order {first.exchange_id}: {first.reason}")
+        return orders.readable
+
+    async def read_wallet_working_orders(self) -> WalletWorkingOrders:
+        """Read the complete native Kraken working set without CCXT status filtering.
+
+        One order that somebody placed by hand, for example with an attached
+        close order, must not hide the rest of the account. It is named instead.
+
+        Returns:
+            Every open order of the account, including orders placed elsewhere.
+
+        Raises:
+            ValueError: If an unreadable order may be one of Snapper's own.
         """
         result = await self._read_oneshot_private_result("OpenOrders", {})
         rows = self._native_order_set(result, "open", "wallet exposure")
-        return tuple(self._wallet_open_order(txid, row) for txid, row in rows.items())
+        readable: list[WalletVenueOrder] = []
+        unreadable: list[WalletUnreadableOrder] = []
+        for txid, row in rows.items():
+            try:
+                readable.append(self._wallet_open_order(txid, row))
+            except ValueError as exc:
+                unreadable.append(self._unreadable_foreign_order(txid, row, exc))
+        return WalletWorkingOrders(tuple(readable), tuple(unreadable))
+
+    def _unreadable_foreign_order(
+        self, txid: object, row: object, error: ValueError
+    ) -> WalletUnreadableOrder:
+        """Name an order placed elsewhere, or raise the error when it may be Snapper's own.
+
+        Snapper gives each of its orders a client ID, and a person who trades on
+        Kraken's own page gives none.
+        """
+        if not isinstance(txid, str) or not txid or not isinstance(row, dict):
+            raise error
+        if row.get("cl_ord_id"):
+            raise error
+        pair = _mapping_string_value(_kraken_user_order_descr(row), "pair")
+        return WalletUnreadableOrder(txid, str(error), self._resolve_oneshot_open_order_pair(pair))
 
     def _wallet_open_order(self, txid: object, row: object) -> WalletVenueOrder:
         """Reject an open order whose remaining base quantity cannot be established."""
@@ -5349,6 +5399,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             type=_resolve_ccxt_order_type(ccxt_order),
             amount=_reported_float(raw_amount),
             price=_resolve_ccxt_fill_price(ccxt_order),
+            average_price=_resolve_ccxt_average_price(ccxt_order),
             status=_CCXT_STATUS_MAP[ccxt_order["status"]],
             filled=_reported_float(raw_filled),
             remaining=_reported_float(raw_remaining),
@@ -5421,6 +5472,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             type=order_type,
             amount=amount,
             price=price,
+            average_price=_resolve_native_order_price(0.0, filled, average_price),
             status=_CCXT_STATUS_MAP[str(payload["status"])],
             filled=filled,
             remaining=max(0.0, amount - filled),

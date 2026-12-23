@@ -488,7 +488,10 @@ delta, stamping the synthetic execution with the deterministic
 `exec_id=recon-<exchange_oid>-c<venue_cum>` — re-emitting the same
 gap (after a failed publish, or again at the next startup recovery)
 dedupes at every consumer instead of double-applying, while a gap
-whose venue cumulative advanced gets a fresh id. Correctives carry
+whose venue cumulative advanced gets a fresh id. The missing part is
+booked at the price that was paid for it: the venue's average over the
+whole order, less what the booked fills already cost. The limit counts
+only on venues that report no average. Correctives carry
 venue-true fees instead of fabricating fee=0: the snapshot's
 order-level running commission, or the venue fills-summary total,
 rides the frame's cumulative `cum_fee`. When a venue-implemented fee
@@ -1113,6 +1116,9 @@ Five order-safety layers sit on the dispatch path:
   (`find_order_by_client_id`: could-not-check never counts as
   venue-says-no); a found order is adopted, two consecutive
   authoritative absences reject safely, anything else stays parked.
+  On Kraken spot an absence after a lost answer counts only from 60 seconds
+  after the failure: Kraken may accept the request until the 30-second deadline
+  sent with it, and its clock may differ from ours by up to 30 seconds.
   The recon loop verifies parked entries each cycle under a per-cycle
   fairness cap with index-based rotation (a large parked set rotates
   through verification rounds instead of starving its tail or blowing
@@ -1294,7 +1300,8 @@ retries inside a pass; normal executor reads retain their existing retry policy.
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
 refusal. Dispatch of `margin_ledger_replay` stays `error` /
-`margin_ledger_replay_not_implemented`.
+`margin_ledger_replay_not_implemented`. The account view shows exactly this
+reason as `unsupported`, because nothing failed: the check doesn't exist yet.
 
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as
@@ -1458,10 +1465,10 @@ commit, stays an error. If an earlier chunk committed before
 a later failure or deferral, repair still reads the complete committed minute grid;
 partial input never proves a complete higher-timeframe candle.
 
-In a priority hour, catchup corrects false zeros before filling gaps.
-The independent repair worker can announce the hour as soon as the last gap
-closes, so deferring a correction must leave the gap open. For other history,
-catchup still inserts missing minutes first.
+Catchup corrects false zeros before filling gaps, in every window.
+The independent repair worker can announce a window as soon as the last gap
+closes, so deferring a correction must leave the gap open. The missing minutes
+of that batch then wait for the next pass too.
 
 A false zero is a current flat synthesized minute with zero volume and zero
 trades whose native row reports

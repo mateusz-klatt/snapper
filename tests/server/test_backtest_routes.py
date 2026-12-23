@@ -19,6 +19,7 @@ from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.settings import get_bootstrap_settings
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
@@ -931,6 +932,72 @@ class TestCreateBacktest:
             assert inserted["exchange"] == "kraken_futures"
             client.close()
 
+    @pytest.mark.parametrize(
+        ("exchange", "target", "fee"),
+        [
+            ("kraken", None, 80.0),
+            ("kraken_futures", None, 5.0),
+            ("kraken", "kraken_futures", 5.0),
+            ("kraken_futures", "paper", 5.0),
+        ],
+    )
+    def test_create_without_commission_stores_the_venue_fee(
+        self, exchange: str, target: str | None, fee: float, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Store the rate that is really charged, and let it define the run.
+
+        Given: A paper fee of 80 basis points, and 5 for Kraken Futures,
+        When: One request names no commission and another names the same rate,
+        Then: Both runs store that rate and get the same config hash.
+        """
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
+        bt = AsyncMock()
+        bt.create_run = AsyncMock(return_value=(1, "run-new"))
+        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        silent = _create_body()
+        silent["payload"].update(exchange=exchange, target_execution_exchange=target)
+        named = _create_body()
+        named["payload"].update(silent["payload"], commission_bps=fee)
+        with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
+            client = _create_client(wallet="wallet-1")
+            for body in (silent, named):
+                assert client.post("/api/backtests", json=body).status_code == 200
+            client.close()
+
+        rows = [call.kwargs["row"] for call in bt.create_run.await_args_list]
+        assert [row["commission_bps"] for row in rows] == [fee, fee]
+        assert rows[0]["config_hash"] is not None
+        assert rows[0]["config_hash"] == rows[1]["config_hash"]
+
+    def test_create_with_zero_commission_stays_free(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An explicit zero means no fee, whatever the venue charges."""
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+        bt = AsyncMock()
+        bt.create_run = AsyncMock(return_value=(1, "run-new"))
+        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        body = _create_body()
+        body["payload"]["commission_bps"] = 0
+        with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
+            client = _create_client(wallet="wallet-1")
+            assert client.post("/api/backtests", json=body).status_code == 200
+            client.close()
+        assert bt.create_run.await_args.kwargs["row"]["commission_bps"] == 0.0
+
+    def test_create_refuses_a_venue_fee_above_the_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Explain a configured fee that no run can store, instead of a database error."""
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 600.0)
+        bt = AsyncMock()
+        with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
+            client = _create_client(wallet="wallet-1")
+            response = client.post("/api/backtests", json=_create_body())
+            client.close()
+        assert response.status_code == 422
+        assert "fee of kraken is 600 bps" in response.json()["detail"]
+        bt.create_run.assert_not_called()
+
     def test_create_rejects_invalid_target_exchange(self) -> None:
         """Non order-capable target exchange rejected by request schema validator."""
         bt = AsyncMock()
@@ -1150,6 +1217,28 @@ class TestRerunBacktest:
 
             assert inserted["target_execution_exchange"] == "kraken"
             client.close()
+
+    @pytest.mark.parametrize("stored", [0.0, 26.0])
+    def test_rerun_keeps_the_stored_commission(
+        self, stored: float, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Repeat an old run with its own rate, not with today's fee of the venue.
+
+        Given: A run from before the venue fee became the default, or with another fee,
+        When: It is run again while the fee is 80 basis points,
+        Then: The new run stores the rate of the old one, also when that is zero.
+        """
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+        original = _make_run_row(status="completed")
+        original["commission_bps"] = stored
+        bt = AsyncMock()
+        bt.get_run = AsyncMock(side_effect=[original, _make_run_row(public_id="run-rerun")])
+        bt.create_run = AsyncMock(return_value=(2, "run-rerun"))
+        with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
+            client = _create_client(wallet="wallet-1")
+            assert client.post("/api/backtests/run-1/rerun").status_code == 200
+            client.close()
+        assert bt.create_run.await_args.kwargs["row"]["commission_bps"] == stored
 
 
 def _make_equity_row(equity: float = 10_000.0) -> dict[str, Any]:

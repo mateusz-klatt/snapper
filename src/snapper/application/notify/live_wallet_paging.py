@@ -10,6 +10,9 @@ from datetime import UTC
 from datetime import datetime
 from typing import Literal
 
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
+
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.application.notify.portfolio_drift_paging import (
     resolve_portfolio_drift_recipient_operators,
@@ -28,12 +31,32 @@ LIVE_WALLET_PAGE_PREFIX = "live_wallet_"
 
 
 class LiveWalletSafetyPage(StrictDataSchema[Literal["live_wallet_safety"]]):
-    """Internal notice of a stale credential or an unstored Kraken order ID."""
+    """Internal notice of a stale credential, or of one order that needs its owner.
+
+    With an order ID and without ``unsent``, the Kraken ID of that order could
+    not be stored. With ``unsent``, the order never left Snapper and its
+    reservation could not be closed.
+
+    The executor and notify run in different containers. A notify from before
+    ``unsent`` existed refuses any unknown field. So the field is only on the
+    wire when it is set. The two older notices keep their exact form, and an old
+    notify drops the new one with a warning instead of sending the wrong text.
+    The executor repeats the notice, so an updated notify still gets it.
+    """
 
     type: Literal["live_wallet_safety"] = "live_wallet_safety"
     wallet_public_id: str
     revision: str
     client_order_id: str | None = None
+    unsent: bool = False
+
+    @model_serializer(mode="wrap")
+    def _without_unset_flag(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Leave ``unsent`` off the wire unless it is set."""
+        document: dict[str, object] = handler(self)
+        if not self.unsent:
+            del document["unsent"]
+        return document
 
 
 async def build_wallet_safety_alert_rows(
@@ -56,6 +79,17 @@ async def build_wallet_safety_alert_rows(
         body = f"Restart the Kraken executor for wallet {wallet} before it can trade or settle."
         dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}credential.{wallet}.{notice.revision}"
         alert_type: AlertType = "critical_system_error"
+    elif notice.unsent:
+        title = "Unsent Kraken order still blocks wallet room"
+        body = (
+            f"Order {client_id} was never sent to Kraken, but for more than 10 minutes Snapper"
+            " could not end it. Its share of the wallet stays blocked. Check the Kraken"
+            " executor log for this order and restart the executor. If that does not help,"
+            " free the order with live-wallet-release."
+        )
+        dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}unsent.{client_id}"
+        alert_type = "order_unknown"
+        payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
     else:
         title = "Kraken order ID could not be stored"
         body = (

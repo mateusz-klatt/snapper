@@ -128,6 +128,7 @@ from snapper.application.db_stats.snapshotter import DbStatsSnapshotter
 from snapper.application.db_stats.snapshotter import (
     resolve_disabled as _resolve_db_metrics_disabled,
 )
+from snapper.application.market_data_watchdog.feed_lag_listener import FeedLagListener
 from snapper.application.market_data_watchdog.watchdog import MarketDataWatchdog
 from snapper.application.notify.android_runtime import android_runtime_lifespan
 from snapper.application.portfolio.account_view import build_portfolio_account_state
@@ -136,6 +137,7 @@ from snapper.application.portfolio.pnl_snapshotter_config import (
     resolve_enabled as _resolve_pnl_snapshotter_enabled,
 )
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.application.process_manager.launcher import TRADER_COORDINATOR_PROCESS
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.retention.scheduler import RetentionScheduler
@@ -580,6 +582,7 @@ async def _start_market_data_watchdog(
     db_url: str,
     msg_publisher: MessagePublisher | None = None,
     live_candle_exchanges: Callable[[], frozenset[str]] | None = None,
+    zmq_broker_xpub: str = "",
 ) -> None:
     """Build + start the :class:`MarketDataWatchdog`.
 
@@ -598,6 +601,8 @@ async def _start_market_data_watchdog(
             heartbeats. ``None`` degrades to detection + logging only.
         live_candle_exchanges: Exchanges whose candles must also come from
             live trades, read on every tick.
+        zmq_broker_xpub: Broker XPUB endpoint with the feed heartbeats that
+            show how late a feed is. Empty leaves that check out.
     """
     try:
         watchdog = MarketDataWatchdog(
@@ -606,6 +611,8 @@ async def _start_market_data_watchdog(
         )
         if live_candle_exchanges is not None:
             watchdog.require_live_candles(live_candle_exchanges)
+        if zmq_broker_xpub:
+            watchdog.watch_feed_lag(FeedLagListener(zmq_broker_xpub))
         await watchdog.start()
     except Exception:
         logger.exception("MarketDataWatchdog startup failed — exchange-silence alerting is offline")
@@ -1406,6 +1413,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             db_url=settings.db_url,
             msg_publisher=user_publisher,
             live_candle_exchanges=partial(_trade_built_candle_exchanges, settings),
+            zmq_broker_xpub=settings.zmq_broker_xpub,
         )
         _start_trade_integrity_watchdog(
             app,
@@ -1790,7 +1798,6 @@ def _build_strategy_payload(
     )
 
 
-TRADER_COORDINATOR_PROCESS = "trader_coordinator"
 _REST_HEALTH_STREAM = "rest.health"
 _REST_DATA_STREAM = "rest.data"
 _CACHE_CANDLE_NAMESPACE = uuid.UUID("4d4f1f7e-aa6a-4a32-9f3c-3c1b5e9a4b00")

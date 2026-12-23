@@ -58,6 +58,7 @@ from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
+from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.metrics import PROMOTED_METRIC_NAMES
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
@@ -415,6 +416,28 @@ def _unknown_instrument(instrument_ref: str, exchange: str) -> HTTPException:
     )
 
 
+def _commission_of_new_run(body: BacktestCreateBody) -> float:
+    """Fix the commission that a new run stores and charges.
+
+    Args:
+        body: Create request. A rerun names the commission of the original run.
+
+    Returns:
+        The named commission, or else the fee of the run's venue, in basis points.
+
+    Raises:
+        HTTPException: 422 when that fee is above the limit of a backtest.
+    """
+    try:
+        return resolve_commission_bps(
+            body.commission_bps, body.exchange, body.target_execution_exchange
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+
+
 @router.post(
     "",
     openapi_extra=openapi_schema(BacktestCreateCommand),
@@ -455,6 +478,7 @@ async def create_backtest(
     instrument_public_id = await _resolve_backtest_instrument(
         repo, body.instrument_public_id, body.exchange, now
     )
+    commission_bps = _commission_of_new_run(body)
     try:
         pairing_config = BacktestConfig(
             strategy_class=body.strategy_class,
@@ -469,7 +493,7 @@ async def create_backtest(
             timeframe=body.timeframe,
             fill_model=BacktestFillModel(body.fill_model),
             slippage_bps=body.slippage_bps,
-            commission_bps=body.commission_bps,
+            commission_bps=commission_bps,
             target_execution_exchange=body.target_execution_exchange,
         )
         config_hash = compute_fingerprint(pairing_config, for_pairing=True)
@@ -492,7 +516,7 @@ async def create_backtest(
             "execution_mode": body.execution_mode,
             "fill_model": body.fill_model,
             "slippage_bps": body.slippage_bps,
-            "commission_bps": body.commission_bps,
+            "commission_bps": commission_bps,
             "config_hash": config_hash,
             "target_execution_exchange": body.target_execution_exchange,
             "created_by_user_id": principal.username,
@@ -1135,6 +1159,9 @@ async def rerun_backtest(
     wallet_id: Annotated[str, Depends(require_tradable_active_wallet)],
 ) -> BacktestRunResponse:
     """Re-run a backtest with the same configuration.
+
+    The stored commission of the original is part of it, even if the fee of the
+    venue has changed since.
 
     Args:
         run_id: Original run public ID.

@@ -11,9 +11,10 @@ matches the action:
 - ``READ_POSITIONS`` for ``list_positions`` and ``get_position_cycle``.
 - ``READ_ACCOUNT_STATE`` for ``list_venue_account_states``.
 - ``READ_SYSTEM_STATUS`` for ``market_data_health``.
-- ``READ_SIGNALS`` for ``list_recent_signals`` and
+- ``READ_SIGNALS`` for ``list_recent_signals``, ``list_ai_reviews`` and
   ``get_ai_review_aftermath``.
-- ``READ_MARKET_VIEWS`` for ``get_latest_research``.
+- ``READ_MARKET_VIEWS`` for ``get_latest_research``, ``list_market_views``,
+  ``get_market_view`` and ``list_research_rounds``.
 - ``SUBMIT_MARKET_VIEW`` for ``submit_market_view`` and ``list_pending_research_rounds``.
 - ``CREATE_ORDERS`` for ``submit_manual_order``.
 - ``SUBMIT_AI_REVIEW_DECISION`` for ``submit_ai_review_decision`` and ``list_pending_ai_reviews``,
@@ -99,8 +100,8 @@ from snapper.core.idempotency import validate_idempotency_key
 from snapper.core.json_types import JsonObject
 from snapper.core.order_numbers import OrderLeverage
 from snapper.core.order_numbers import PositiveOrderNumber
+from snapper.core.types import TERMINAL_AI_REVIEW_STATUSES
 from snapper.core.types import AiReviewDecisionEnum
-from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import OrderStatusEnum
@@ -115,7 +116,6 @@ from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import MarketViewInsertRow
-from snapper.data.repository_types import MarketViewRow
 from snapper.data.repository_types import MarketViewSourceInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import PositionCycleRow
@@ -123,10 +123,12 @@ from snapper.data.repository_types import PositionRow
 from snapper.data.repository_types import SignalRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.symbols.functions import is_tradeable
-from snapper.mcp._manual_order_arguments import preserve_manual_order_numeric_inputs
+from snapper.mcp._tool_arguments import install_argument_reading
 from snapper.mcp.auth import ensure_operator_in_claims
 from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
+from snapper.mcp.history_tools import register_history_tools
+from snapper.mcp.history_tools import serialize_market_view
 from snapper.mcp.market_data_health import register_market_data_health_tools
 from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
@@ -266,14 +268,6 @@ _LIST_ORDERS_LIMIT_CAP = 200
 _LIST_SIGNALS_LIMIT_CAP = 200
 _OHLCV_LIMIT_CAP = 1000
 _VALID_OHLCV_TIMEFRAMES: frozenset[str] = frozenset({"1m", "5m", "15m", "1h", "4h", "1d"})
-_TERMINAL_AI_REVIEW_STATUSES = frozenset(
-    {
-        AiReviewStatusEnum.RESOLVED_APPROVED.value,
-        AiReviewStatusEnum.RESOLVED_REJECTED.value,
-        AiReviewStatusEnum.TIMEOUT.value,
-        AiReviewStatusEnum.SUPERSEDED.value,
-    }
-)
 _MARKET_VIEW_INSERT_ERROR_CODES: dict[str, str] = {
     "market view requires at least one source": "invalid_market_view",
     "market view rationale must not exceed 2048 UTF-8 bytes": "invalid_market_view",
@@ -541,44 +535,6 @@ def _serialize_signal_row(row: SignalRow) -> dict[str, Any]:
         "fired_at": row["fired_at"].isoformat(),
         "wallet_public_id": row["wallet_public_id"],
         "operator_public_id": row["operator_public_id"],
-    }
-
-
-def _serialize_market_view_row(row: MarketViewRow) -> JsonObject:
-    """JSON-serialise a complete market view and its ordered sources."""
-    return {
-        "public_id": row["public_id"],
-        "research_round_public_id": row["research_round_public_id"],
-        "trigger": row["trigger"],
-        "status": row["status"],
-        "as_of": row["as_of"].isoformat(),
-        "submitted_at": row["submitted_at"].isoformat(),
-        "valid_until": row["valid_until"].isoformat(),
-        "regime": row["regime"],
-        "bias": row["bias"],
-        "confidence": row["confidence"],
-        "horizon_hours": row["horizon_hours"],
-        "key_risks": list(row["key_risks"]),
-        "next_events": [
-            {
-                "when_utc": event["when_utc"].isoformat(),
-                "name": event["name"],
-                "severity": event["severity"],
-            }
-            for event in row["next_events"]
-        ],
-        "rationale": row["rationale"],
-        "sources": [
-            {
-                "public_id": source["public_id"],
-                "market_view_public_id": source["market_view_public_id"],
-                "ordinal": source["ordinal"],
-                "url": source["url"],
-                "title": source["title"],
-                "retrieved_at": source["retrieved_at"].isoformat(),
-            }
-            for source in row["sources"]
-        ],
     }
 
 
@@ -1567,7 +1523,7 @@ async def _get_latest_research_tool(
         message="Returned the current market view.",
         details=cast(
             JsonObject,
-            sanitize_output({"market_view": _serialize_market_view_row(market_view)}),
+            sanitize_output({"market_view": serialize_market_view(market_view)}),
         ),
     )
 
@@ -1900,7 +1856,7 @@ async def _get_ai_review_aftermath_tool(
             message=_REVIEW_AFTERMATH_NOT_FOUND_MESSAGE,
             details=sanitize_output({"review_public_id": review_public_id}),
         )
-    if review["status"] not in _TERMINAL_AI_REVIEW_STATUSES:
+    if review["status"] not in TERMINAL_AI_REVIEW_STATUSES:
         return to_call_tool_result(
             success=False,
             error_code="review_not_terminal",
@@ -2051,7 +2007,7 @@ async def _get_ohlcv_tool(
         start=parsed_since,
         end=parsed_until,
         exchange=cast(Any, exchange),
-        as_of=datetime.now(UTC),
+        as_of=None,
         limit=min(limit, _OHLCV_LIMIT_CAP),
         order="asc" if range_mode else "desc",
     )
@@ -2322,6 +2278,11 @@ def register_mcp_tools(
         repository_getter=repository_getter,
         claims_getter=claims_getter,
     )
+    register_history_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
 
     @mcp_server.tool()
     @_anticipated
@@ -2513,8 +2474,6 @@ def register_mcp_tools(
             }
         )
         return sanitized
-
-    preserve_manual_order_numeric_inputs(mcp_server)
 
     @mcp_server.tool()
     @_anticipated
@@ -2987,3 +2946,5 @@ def register_mcp_tools(
             wallet_public_id=wallet_public_id,
             limit=limit,
         )
+
+    install_argument_reading(mcp_server)

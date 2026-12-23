@@ -42,6 +42,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import ORDER_DEADLINE
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletExitClaim
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletPendingOrder
 from snapper.core.live_wallet_risk import WalletReservation
@@ -104,7 +105,7 @@ class _ReservationClaims:
     unconfirmed: list[WalletReservation]
     contradicted_ids: frozenset[str] = frozenset()
 
-    def exits(self, evidence: WalletEvidence) -> list[WalletOrderTerms]:
+    def exits(self, evidence: WalletEvidence) -> list[WalletExitClaim]:
         """Return full exit claims from held reservations and unreserved open orders."""
         return exit_claims(evidence, [*self.counted, *self.unconfirmed])
 
@@ -199,7 +200,7 @@ async def _require_owned_close(
     store: LiveWalletStore,
     terms: WalletOrderTerms,
     owner: CloseInventoryOwner,
-    claims: list[WalletOrderTerms],
+    claims: list[WalletExitClaim],
 ) -> None:
     """Check a capped cash sale against unclaimed ownership at reservation and send.
 
@@ -207,6 +208,10 @@ async def _require_owned_close(
     still covers the sale. Apply the same asset claims to its booked share.
     Ownership follows the entry reviews or stored entry signals. A rule-based
     close needs neither a new review nor an already persisted exit signal.
+
+    An unreadable order proves nothing about the strategy's lot, and this refusal
+    is final. It is left to the checks of the whole wallet, which let the exit
+    wait until that order is gone.
     """
     scope = StrategyInventoryScope(
         strategy_public_id=owner.strategy_public_id,
@@ -217,8 +222,23 @@ async def _require_owned_close(
         require_reviewed_entry=owner.strategy_public_id is not None,
     )
     owned = await load_open_owned_quantity(store.session, scope, datetime.now(UTC))
-    if uncovered_quantity(WalletEvidence({terms.asset: owned}, {}), terms, claims):
+    stated = [claim for claim in claims if isinstance(claim, WalletOrderTerms)]
+    if uncovered_quantity(WalletEvidence({terms.asset: owned}, {}), terms, stated):
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
+
+
+async def _counted_reservations(store: LiveWalletStore) -> dict[str, WalletReservation]:
+    """Read the orders that claim a share, and close those that ended before they were sent.
+
+    An order can expire on its way to the executor. The next account reading closes
+    its reservation too, but it comes only once a minute. Until then the dead order
+    would keep its room, and it would hold back the exit that replaces it.
+    """
+    return {
+        client_id: item
+        for client_id, item in (await store.reservations()).items()
+        if not await store.retire_failed_command(item)
+    }
 
 
 async def reserve_wallet_order(
@@ -248,7 +268,7 @@ async def reserve_wallet_order(
         snapshot: Account quantities to check against, with their account.
         close_inventory_owner: Inventory owner resolved from the enabled strategy policy.
     """
-    reservations = await store.reservations()
+    reservations = await _counted_reservations(store)
     client_id, terms = request.client_id, request.terms
     halt_order = _halt_order(store, request)
     episode = await require_fenced_live_halt_admission(store.session, halt_order)
@@ -608,9 +628,10 @@ def _refusal(reason: str, detail: str) -> LiveSubmitRefusalError:
     return LiveSubmitRefusalError(reason, detail)
 
 
-def _unresolved_detail(evidence: WalletEvidence) -> str:
-    """Format unresolved balance rows for operator diagnostics."""
-    return ", ".join(f"{name}: {reason}" for name, reason in evidence.unresolved.items())
+def _unknown_detail(evidence: WalletEvidence) -> str:
+    """Name every balance row and open order of unknown size for the operator."""
+    orders = {f"order {item.exchange_id}": item.reason for item in evidence.unreadable_orders}
+    return ", ".join(f"{name}: {reason}" for name, reason in (evidence.unresolved | orders).items())
 
 
 async def _cash_value(
@@ -633,9 +654,12 @@ async def _cash_value(
 async def _gross_positions(
     repository: Repository, evidence: WalletEvidence, catalog: _Catalog
 ) -> Decimal:
-    """Mark spot assets, Earn balances and gross margin quantities using current EUR valuation."""
-    if evidence.unresolved:
-        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, _unresolved_detail(evidence))
+    """Mark spot assets, Earn balances and gross margin quantities using current EUR valuation.
+
+    The sum means nothing beside a balance or an open order of unknown size.
+    """
+    if evidence.unresolved or evidence.unreadable_orders:
+        raise _refusal(LIVE_WALLET_EXPOSURE_UNVERIFIABLE, _unknown_detail(evidence))
     with localcontext(_VALUATION_CONTEXT):
         gross = Decimal(0)
         for asset, quantity in evidence.inventory.items():

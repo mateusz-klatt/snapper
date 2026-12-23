@@ -731,7 +731,7 @@ class LiveLossStore:
             snapshot = await store.fresh_snapshot()
         except ValueError:
             return True
-        return bool(snapshot.evidence.orders) or any(
+        return snapshot.evidence.shows_open_orders or any(
             size != WalletMarginSize() for size in snapshot.evidence.margin.values()
         )
 

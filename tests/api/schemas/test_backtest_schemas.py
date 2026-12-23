@@ -105,6 +105,21 @@ class TestBacktestCreateBody:
                 slippage_bps=-1.0,
             )
 
+    def test_commission_can_be_left_to_the_server(self) -> None:
+        """An omitted commission and ``null`` both mean the fee of the venue, not zero."""
+        payload = {
+            "strategy_class": "sma_cross",
+            "instrument_public_id": "BTC-USD",
+            "exchange": "kraken",
+            "start_date": NOW,
+            "end_date": WINDOW_END,
+        }
+        assert BacktestCreateBody.model_validate(payload).commission_bps is None
+        explicit = BacktestCreateBody.model_validate({**payload, "commission_bps": None})
+        assert explicit.commission_bps is None
+        free = BacktestCreateBody.model_validate({**payload, "commission_bps": 0})
+        assert free.commission_bps == 0.0
+
     def test_commission_above_cap_rejected(self) -> None:
         """commission_bps above 500 fails API validation."""
         with pytest.raises(ValueError, match="bps fields must be in"):

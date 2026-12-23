@@ -26,9 +26,12 @@ client is created.
 """
 
 import asyncio
+import time
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import ClassVar
+from uuid import UUID
 
 from loguru import logger
 
@@ -36,11 +39,17 @@ from snapper.application.oneshot_roundtrip.venue import keep_venue_evidence
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_loss_sampler import LiveLossSampler
+from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
+from snapper.core.live_wallet_risk import ORDER_DEADLINE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import TradeCommandRow
@@ -57,6 +66,24 @@ A held wallet fence can use up a pass. The orders behind it wait for the next on
 """
 
 _NEVER_SENT_ERROR = "command was never sent to Kraken"
+_NOT_SENT_BECAUSE = {
+    LIVE_WALLET_EXIT_CONTESTED: (
+        "an earlier order for this quantity is not settled yet."
+        " Check whether it was filled before you try again"
+    ),
+    LIVE_WALLET_EXPOSURE_UNVERIFIABLE: (
+        f"Snapper could not verify the account ({LIVE_WALLET_EXPOSURE_UNVERIFIABLE})"
+    ),
+}
+
+_UNSENT_PAGE_AFTER_S = 600.0
+"""How long the closure of one unsent order may keep failing before its owner is paged.
+
+The time runs on the monotonic clock and only in memory. A restart starts it again.
+"""
+
+_UNSENT_PAGE_READ_TIMEOUT_S = 5.0
+"""Bound on the ledger reads of one cycle that confirm such orders before the page."""
 
 
 @register_process(
@@ -92,10 +119,17 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
 
     Attributes:
         Inherits all attributes from ExchangeExecutorService.
+        LATE_ACCEPTANCE_S: Kraken can keep a request waiting and accept it until
+            the deadline sent with it. The rest covers a difference between
+            Kraken's clock and ours, as in the wallet's reservations.
 
     Direct construction with an empty ``wallet_public_id`` is for
     tests that inject ``self._credentials`` before ``start()``.
     """
+
+    LATE_ACCEPTANCE_S: ClassVar[float] = (
+        ORDER_DEADLINE + timedelta(seconds=MIN_SETTLEMENT_DELAY_SECONDS)
+    ).total_seconds()
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
         """Supervise round-trip evidence and the loss samples on the credentialed executor."""
@@ -177,14 +211,73 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         is down, where a lookup that finds nothing proves nothing. The whole
         pass is bounded, because the live halt and every venue read of this
         cycle wait for it. Orders it doesn't reach wait for the next cycle.
+
+        A pass that fails as a whole tells nothing about single orders. It
+        neither starts nor resets the time that leads to the owner's page, see
+        :meth:`_close_unsent`. The page is decided after every pass, also after
+        a failed one. Its ledger reads have their own short bound on top.
         """
         try:
             async with asyncio.timeout(_END_UNSENT_TIMEOUT_S):
-                for command in await self._aged_dispatched_commands():
+                commands = await self._aged_dispatched_commands()
+                self._forget_closures_except(commands)
+                for command in commands:
                     if command["client_order_id"] not in self.pending_orders:
                         await self._end_abandoned_command(command)
         except Exception as exc:
             logger.warning("Unsent Kraken orders wait for the next cycle: {!r}", exc)
+        await self._page_unended_orders()
+
+    def _forget_closures_except(self, commands: list[TradeCommandRow]) -> None:
+        """Forget the failing closure of every order that this step no longer handles.
+
+        An order that is no longer listed has ended some other way. A tracked
+        order belongs to its frame. Without this the memory would grow.
+        """
+        handled = {
+            command["client_order_id"]
+            for command in commands
+            if command["client_order_id"] not in self.pending_orders
+        }
+        for client_id in tuple(self._unsent_closure_failing_since):
+            if client_id not in handled:
+                del self._unsent_closure_failing_since[client_id]
+
+    async def _page_unended_orders(self) -> None:
+        """Page the owner about each unsent order whose closure failed for too long.
+
+        A failed closure doesn't tell whether the order was claimed for sending.
+        So the ledger is read before the page, without the wallet fence. A
+        claimed order, or one that Kraken has shown, is forgotten here: only
+        Kraken can tell what became of it, and other code watches it. An order
+        whose reservation is closed blocks nothing and is forgotten too. An
+        order that its frame holds may be on its way, so it waits. If the
+        ledger can't be read, nobody is paged in this cycle. The notice goes out
+        in every cycle while the closure keeps failing, because a notice can get
+        lost. Notify turns the repeats into one alert per order.
+        """
+        due_since = time.monotonic() - _UNSENT_PAGE_AFTER_S
+        due = [
+            client_id
+            for client_id, since in self._unsent_closure_failing_since.items()
+            if since < due_since and client_id not in self.pending_orders
+        ]
+        try:
+            async with asyncio.timeout(_UNSENT_PAGE_READ_TIMEOUT_S):
+                for client_id in due:
+                    if await self._unsent_order_blocks_wallet(client_id):
+                        self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, unsent=True))
+                    else:
+                        self._unsent_closure_failing_since.pop(client_id, None)
+        except Exception as exc:
+            logger.warning("Cannot confirm the unsent Kraken orders {}: {!r}", due, exc)
+
+    async def _unsent_order_blocks_wallet(self, client_id: str) -> bool:
+        """Read without the wallet fence whether an unsent order still has an open reservation."""
+        repository = self._require_sqlalchemy_repository()
+        async with repository.session() as session:
+            store = LiveWalletStore(session, str(UUID(self.wallet_public_id)))
+            return await store.never_sent(client_id) and not await store.has_closed_fact(client_id)
 
     async def _aged_dispatched_commands(self) -> list[TradeCommandRow]:
         """Read the unresolved orders that left the outbox too long ago to be on their way."""
@@ -245,7 +338,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         if not await self._disposition_stale_protective_child(
             order, pending=pending, command=command
         ):
-            await self._reject_unsent_order(order)
+            await self._reject_unsent_order(order, pending)
         elif not await self._is_refused(client_id):
             logger.warning(
                 "Protective Kraken order {} never left, but its plan can't take it back", client_id
@@ -271,21 +364,46 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             return True
 
     async def _close_unsent(self, client_id: str) -> bool:
-        """Close one reservation that was never claimed. A failure is retried later."""
+        """Close one reservation that was never claimed. A failure is retried later.
+
+        False has two meanings. The ledger answered that the order was claimed
+        or shown by Kraken, or the closure itself failed. Only the second starts
+        the time that leads to the owner's page, and any answer of the ledger
+        ends it. A closure that the bound of the whole pass cancels counts as
+        failed too, because it is known which order waited.
+        """
         admission = self._kraken_wallet_admission(self.exchange_client)
-        if admission is None:
-            return False
+        answered = False
         try:
+            if admission is None:
+                return False
             async with asyncio.timeout(_END_UNSENT_TIMEOUT_S):
-                return await admission.close_unsent(client_id)
+                unsent = await admission.close_unsent(client_id)
+            answered = True
+            return unsent
         except Exception as exc:
             logger.warning("Cannot close unsent Kraken order {}: {!r}", client_id, exc)
             return False
+        finally:
+            if answered:
+                self._unsent_closure_failing_since.pop(client_id, None)
+            else:
+                self._unsent_closure_failing_since.setdefault(client_id, time.monotonic())
 
-    async def _reject_unsent_order(self, order: OrderRequestData) -> None:
-        """Release the engine's intent, and record the rejection once that is published."""
+    async def _reject_unsent_order(
+        self, order: OrderRequestData, pending: PendingOrderState | None
+    ) -> None:
+        """Release the engine's intent, and record the rejection once that is published.
+
+        The owner reads the reason in the alert and next to the order. If the
+        order was held, it also says why and what to do.
+        """
         client_id = order.client_order_id
-        if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+        reason = _NEVER_SENT_ERROR
+        if pending is not None and pending.held_because is not None:
+            cause = _NOT_SENT_BECAUSE.get(pending.held_because, pending.held_because)
+            reason = f"{reason}: {cause}"
+        if not await self._publish_order_status(order, OrderEventEnum.REJECTED, reason=reason):
             logger.warning("Rejection of unsent Kraken order {} is not published yet", client_id)
             return
         try:
@@ -296,7 +414,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                     "instrument": order.instrument,
                     "client_order_id": client_id,
                     "side": order.side,
-                    "error": _NEVER_SENT_ERROR,
+                    "error": reason,
                     "strategy_tag": order.strategy_tag,
                 }
             )
@@ -306,7 +424,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
             return
         self._dispatched_absence_counts.pop(client_id, None)
-        logger.warning("Rejected Kraken order {}: {}", client_id, _NEVER_SENT_ERROR)
+        logger.warning("Rejected Kraken order {}: {}", client_id, reason)
 
     def _create_exchange_client(self) -> KrakenExchangeClient:
         """Create authenticated Kraken client.

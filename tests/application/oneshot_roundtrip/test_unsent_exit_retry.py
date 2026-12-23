@@ -1,5 +1,6 @@
 """Exits that Snapper refused before the venue saw them go back to the poll."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -22,6 +23,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import WalletWorkingOrders
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservationFact
@@ -85,6 +87,12 @@ async def _bought(
     return run, strategy
 
 
+async def _every_hold_ended(run: _RoundTrip) -> None:
+    """Wait until the executor holds no exit, because one hold can start the next."""
+    while holds := tuple(run.executor._live_halt_retry_tasks):
+        await asyncio.gather(*holds)
+
+
 async def test_contested_exit_is_sold_once_after_the_claim_ends(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -96,21 +104,21 @@ async def test_contested_exit_is_sold_once_after_the_claim_ends(
     Then: The refused exit returns to the poll and one new exit closes the position.
     """
     run, strategy = await _bought(repo, monkeypatch)
-    open_orders = run.venue.open_orders
+    working_orders = run.venue.working_orders
 
-    async def with_other_pair() -> tuple[WalletVenueOrder, ...]:
+    async def with_other_pair() -> WalletWorkingOrders:
         """Report the order placed outside Snapper beside the simulated ones."""
-        return (*await open_orders(), _ELSEWHERE)
+        return WalletWorkingOrders((*(await working_orders()).readable, _ELSEWHERE))
 
     with monkeypatch.context() as contested:
-        contested.setattr(run.venue.client, "read_wallet_open_orders", with_other_pair)
+        contested.setattr(run.venue.client, "read_wallet_working_orders", with_other_pair)
         await strategy._poll_once()
         first = await journal(repo)
         assert first is not None and first.sell_command_public_id is not None
         await run.outbox._dispatch_batch()
-        [held] = run.executor._live_halt_retry_tasks
+        assert run.executor._live_halt_retry_tasks
         contested.setattr(run.executor.settings, "trade_command_dispatch_ttl_s", 1e-6)
-        await held
+        await _every_hold_ended(run)
     await run.reconciler._reconcile_cycle()
     assert len(run.venue.orders) == 1
 

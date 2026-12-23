@@ -241,6 +241,24 @@ fills. Other instruments remain available. Contradictory shard or wallet
 ownership still fails global certification; cancels remain available for repair.
 Shards with a recorded startup recovery failure also refuse new execution;
 creating a manual owner cannot replace their uncertified position with flat state.
+
+If the trader runs in the API's process, the `status` of `GET /api/health` shows
+such a refusal of live orders: `error` when it refuses every order, `warning`
+when it refuses single markets. The HTTP code stays 200, so Docker keeps the
+container healthy.
+
+The trader sends one alert per start and cause while it refuses live orders this
+way. If it refuses every order, or a fill had no owner, the alert goes to the
+owners of all live wallets and to everyone who may reset a live halt. If the
+recovery of one live market failed, it goes to the owners of that wallet and to
+the same resetters. A refused paper market is only logged.
+
+If a live executor gets a fill that matches no order and is not booked, the
+owners of that wallet and the same resetters get "Kraken filled an unknown
+order": unless somebody traded there by hand, compare the position with Kraken.
+The text says what was true when it was sent. After a lost answer the
+reconciliation can still book the fill a few minutes later.
+
 Restart recovery can restore a filled manual spot position from persisted
 executions or fully attributed venue fill events. It does not submit another
 order, close the position, or replace missing or corrupt execution evidence.
@@ -318,6 +336,13 @@ at-most-once ZMQ bus:
   the database. ZMQ events published while the sidecar is down are not replayed
   in general, so an event that never reached rule evaluation can be missed.
   Portfolio-drift pages additionally have a durable database recovery scan.
+
+A normal restart records the end of every run in `process_runs` as `cancelled`.
+After a kill, the next start of a process manager sets the open runs of the dead
+one to `failed`. It recognizes a dead manager by its lock file in
+`data/process-managers/`, so all containers need the same `./data` directory.
+Don't delete files there while containers run. Otherwise their runs stay
+`running` after a kill.
 
 Android delivery is disabled by default. For a configured backend, inspect
 `snapper android-push-state` before changing the runtime JSON. Activation or global
@@ -982,6 +1007,16 @@ refused paired compensation goes to an operator at once, and a refused one-shot
 buy is an incident. Other orders are refused at once.
 Paper commands and cancels do not require a live CREATE guard.
 
+An open order placed by hand at Kraken can have a form that Snapper can't read, for
+example with an attached close order. The log names it: `Kraken order ... can't be read
+and blocks new exposure`. Until it is gone, the wallet refuses every order that adds
+exposure with `live_wallet_exposure_unverifiable`. An exit still passes, unless the order
+can use the same holding, which is one of the two currencies of its pair or the margin
+position on it. Then the exit waits like above. If Snapper doesn't know the pair, every
+exit waits. An unreadable order with a client ID can be Snapper's own, so the whole account
+reading fails, as it does for a one-shot round trip beside any unreadable order. Cancel the
+order at Kraken to end this.
+
 The outbox and executor both check the original admission. A legacy command
 without a matching guard remains blocked. Never create a replacement guard
 to authorize a replay. Kraken checks again in the wallet transaction before
@@ -1003,8 +1038,18 @@ quantity, keep the guard open. This is on purpose: no later report can show
 which total was right, so the guard stays open until an owner reset. A first
 report without a quantity is no contradiction, and a later one may supply it.
 An uncontradicted rejection can
-also end the order. A Kraken send claim requires the wallet's definitive
-rejection record as well. Conflicting wallet activity requires review.
+also end the order. After a Kraken send claim the wallet has to agree: its
+reservation closes with `rejected` after a definitive refusal, or with
+`never_accepted` when Kraken lists the order nowhere after its deadline and the
+settlement delay. Until then the guard waits. With the default delay of 60
+seconds, an order that Kraken never received ends by itself within about three
+minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
+that, and so does every failed account read. A warning after two minutes that the
+order `has been unresolved` is normal for such an order. If Kraken
+lists the order as open after all, the guard closes again with that account
+reading and stays closed until an owner reset. An order that shows up late but
+fills or ends before the next reading isn't noticed that way, because a closed
+reservation is not looked up again. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
@@ -1012,7 +1057,15 @@ has since expired. Elapsed time alone never releases a guard. A dispatched
 Kraken order without that marker never left. The executor closes its
 reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
-was never sent to Kraken`.
+was never sent to Kraken`. If the executor held a closing order before, the line
+also says what held it last, for example `an earlier order for this quantity is
+not settled yet. Check whether it was filled before you try again`. The alert
+carries the same text. A restart forgets the cause, and then only the first
+sentence is left.
+
+The share of the wallet that such an order had reserved is free before that. As soon
+as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the
+wallet can use it. That order doesn't wait for the next account reading.
 
 Two kinds of unsent orders end differently:
 
@@ -1023,6 +1076,18 @@ Two kinds of unsent orders end differently:
     reset.
 - An order whose stored terms can't be read or proven only gets its reservation
     closed. It is never sent, but its guard also stays until an owner reset.
+
+If the reservation of an unsent order can't be closed, the log says `Cannot
+close unsent Kraken order ...` in each cycle and the order keeps its share of
+the wallet. After more than 10 minutes of this, the wallet owners and the users
+who may reset the live halt get one safety-critical alert for that order:
+`Unsent Kraken order still blocks wallet room`. Check the executor log for the
+order and restart the executor. If the closure still fails, free the order with
+[`live-wallet-release`](cli.md#live-wallet-release). The 10 minutes are counted
+in the executor's memory, so a restart starts them again. An order that was
+claimed for sending never gets this alert. The alert needs a notify container
+of the same release or a newer one. An older one drops the notice with the
+warning `Ignoring malformed live wallet safety page`.
 
 The sweep identifies each order by wallet, exchange, client order ID and
 guard generation. When wallets share a client order ID, the coordinator
@@ -1400,6 +1465,12 @@ instance. `exit_unsettled`, a live position whose exit does not complete,
 pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
 until it clears. Every other code follows the normal limit.
 
+`signal_write_hung` means that the database didn't answer within 10 seconds while
+a strategy stored a signal. The strategy goes on. The code clears when a later
+signal is stored, or two hours after the last write that took too long. If the
+strategy reports a problem of its own or a missing candle at the same time, the
+heartbeat has the code of that one and the reason names both.
+
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
 delivered during quiet hours; every other code respects them.
@@ -1436,8 +1507,9 @@ overdue 20 minutes after close, five minutes beyond the publisher's
 overdue close with `missing_closed_candle`. The `critical_system_error`
 notification shows that topic, its UTC close, and how many other topics
 are affected. The alert follows the normal three-heartbeat gate, episode
-deduplication, and quiet hours. Data lag and existing strategy degradation
-metadata take precedence over the missing-candle code.
+deduplication, and quiet hours. Data lag and a problem that the strategy
+reports itself take precedence over the missing-candle code. A slow signal
+write (`signal_write_hung`) doesn't.
 
 Each topic retains receipts for its 64 most recent windows. An active gap
 keeps its first missed close until delivery reaches at least the latest due
@@ -1578,6 +1650,9 @@ the feed heartbeat:
     than 10 s.
 3. `queue_depth`, `consumer_lag_s` and `consumer_lag_max_s` show the backlog.
     `overflows`, `discards` and `lost_bars` stay at 0 in normal operation.
+4. When `completed_through` stays more than three minutes behind, the market-data
+    watchdog sends an alert, and one message when the feed has caught up; see
+    [observability.md](observability.md#late-candles-of-a-feed-that-still-moves).
 
 Rollback, without a restart: `spot_completion_follows_consumer=false` returns
 the sweep and the flush to the wall clock, and windows to processing-time
@@ -2028,9 +2103,53 @@ for other orders on the same side. An oversized order keeps the cap on its
 full quantity. Missing, stale or slow evidence never lets an order through.
 While the opt-in is on or cannot be read, a possible reduction without a
 complete proof is refused with `live_cap_reduction_unproven`, and system
-reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off,
+the cap's own refusal is final, except for the close of a live stop (see below). The
 [reduction proof](#orders-while-the-latch-is-set) applies even when the latch
 is released.
+
+A stop or trailing stop that a person or a delegate created also counts
+against that user's own limits when it fires: `max_order_quantity_per_instrument`,
+`max_open_orders` and `max_daily_notional_usd`. With the opt-in on, its close may
+exceed them, too, but only with the same proof. An order that the user or delegate
+places directly always keeps their limits. Two consequences of the opt-in:
+
+- A delegate can create a stop that fires at once. So a delegate can close a whole
+    position, whatever their limits say. They can't add exposure that way.
+- If the USD price is missing, the exempted close is stored without a value. With a
+    daily limit, that user's later orders are then refused for 24 hours with
+    `prior_notional_unpriced`, also a close by hand. Remove the daily limit for that
+    time if they have to trade.
+
+Without the opt-in or the proof, the plan of a live stop stays armed. It tries again
+after at most 30 seconds, for as long as new prices arrive and they are beyond the
+stop. The EUR cap per order and the wallet exposure cap keep a live stop armed in the
+same way. The wallet's owners get a safety-critical alert ("Stop waiting") at the
+first refusal, and about every 16 minutes while the refusals go on. Each plan alerts
+on its own. The alert names the reason:
+
+| Reason | What it means for a stop | What helps |
+|---|---|---|
+| `max_order_quantity_per_instrument`, `max_open_orders`, `max_daily_notional_usd` | A limit of the user who created the stop | Raise the limit |
+| `price_unavailable`, `prior_notional_unpriced` | That user's daily limit can't be checked without a USD price | A current price, or no daily limit |
+| `live_caps_row_required` | That user has no limits at all, which live orders need | Set the limits |
+| `live_order_notional_cap_exceeded` | The close is worth more than the EUR cap per order. The code is the same when there is no current price or no lot size, or when the quantity is less than one lot | Raise the cap. Less than one lot never passes, so cancel such a stop |
+| `live_wallet_exposure_cap_exceeded` | The wallet's position doesn't cover the whole close, for example after a sale by hand or because another exit claims it | Check the position, then set a new stop for what is left |
+| `live_cap_reduction_unproven` | The opt-in is on, but nothing proves yet that the close only reduces | Usually the next account reading |
+
+If the price stays beyond the stop for a minute, users with `read:system_status` also
+get an `exit_unsettled` alert, repeated every 15 minutes. The same alert follows when
+the database can't be read at the moment a stop fires, or when a fired stop needs a new
+order. An unreadable position is not a closed one, so the plan tries again.
+
+Any other final refusal ends the plan of a live stop as `failed`, for example when
+the close is larger than the position, when the market can't be routed any more,
+when the venue took a capability away or when the close can't be stored. Nothing
+closes the position then, so the wallet's owners get a safety-critical alert at once
+("Stop ended"), one for each plan. Check the position, then set a new stop or close it
+by hand.
+
+The plan of a paper stop ends as `failed` in all these cases and nobody is alerted.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and
@@ -2470,6 +2589,11 @@ Trading mode still applies, and so do the caps as described under
 | `live_halt_latched` | The order does not only reduce a position | refused |
 | `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late, or an unsettled sibling still claims what the wallet holds | retried |
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
+
+If a leg of a paired group ends refused with one of these codes, the group is
+never flattened automatically, not even after a reset. That includes
+`live_halt_state_unavailable`: nobody could tell whether a stop was set at that
+moment, so a person decides.
 
 An empty latch table reads as unavailable, never as released. Migration 0083
 seeds a release only when creating the table. Replaying the migration

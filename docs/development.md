@@ -195,10 +195,10 @@ before retrying. After the parent merge, verify that each module's `HEAD`,
 `origin/master` and the parent gitlink agree and that the checked-out
 branch is `master` with upstream `origin/master`.
 
-Make's test and coverage targets allow 60 seconds per test on native Windows
-and 15 seconds on POSIX hosts. This includes fixture setup: cold subprocess
-startup and the session's complete SQLite migration chain exceed 15 seconds on
-Windows. Explicit per-test timeout markers still take precedence.
+Every test may take 60 seconds, fixture setup included. The limit is there to
+end a test that hangs, not to measure speed: with coverage on a busy computer,
+tests that need five seconds alone have needed more than 15. Explicit per-test
+timeout markers still take precedence.
 Bridge tests allow 30 seconds on Windows for filesystem operations and retain
 their 10-second default on POSIX hosts.
 
@@ -819,6 +819,10 @@ used locally in additional build and smoke stages:
 5.  `make check-all` — Backend checks, frontend checks, generated-type drift, exclusion scan, and tests with coverage
 6.  `make cov-xml` — Export coverage XML, consumed by the SonarCloud scan step
 7.  Docker smoke stage — `make docker-build-dev`, `make docker-migrate-dev`, `docker compose up` for the `snapper` and `snapper-web` services, then a `make server-check` health check
+
+A new push to a pull request cancels the run for its previous commit, because only the
+newest commit can be merged. Runs on `master` are never cancelled. A run usually takes
+35 to 50 minutes and is stopped after 75.
 
 SonarCloud analyzes checked-out backend code, data, migrations, and tooling without
 coverage, duplication, or issue suppressions. The parent project excludes

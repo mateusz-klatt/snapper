@@ -328,6 +328,37 @@ class TestSignalService:
             assert stored_signal.public_id == envelope_public_id
             assert stored_signal.timestamp == envelope_timestamp
 
+    async def test_second_write_with_the_same_public_id_adds_no_row(
+        self,
+        signal_service: SignalReadService,
+        sample_signal: StrategySignal,
+        test_repository: SQLAlchemyRepository,
+    ) -> None:
+        """Verify a repeated write can't duplicate a signal.
+
+        Given: A signal whose write reached the database, although its strategy
+            may have given up on it,
+        When: The same envelope is stored again,
+        Then: The second write counts as failed and one row remains.
+        """
+        tracker = SequenceTracker()
+        results = [
+            await signal_service.store_signal(
+                signal=sample_signal,
+                exchange="testexchange",
+                session_id=tracker.session_id,
+                sequence_id=1,
+                tracker=tracker,
+                timestamp=FIXED_TEST_TIME,
+                public_id="envelope-public-id-abc",
+            )
+            for _ in range(2)
+        ]
+        assert results == ["envelope-public-id-abc", ""]
+        async with test_repository.session() as session:
+            rows = (await session.scalars(select(Signal.public_id))).all()
+        assert rows == ["envelope-public-id-abc"]
+
     async def test_get_recent_signals(
         self,
         signal_service: SignalReadService,

@@ -3,7 +3,9 @@
 import asyncio
 import builtins
 import importlib
+import os
 import signal
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -51,6 +53,7 @@ from snapper.cli.app import server
 from snapper.cli.app import settings_rotate_encryption
 from snapper.cli.app import validate_api_keys
 from snapper.cli.app import zmq_logger
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ProcessAutostartProfileEnum
 from snapper.data.archiver import ExportResult
 from snapper.data.models import KNOWN_TO_MAX
@@ -4304,6 +4307,54 @@ class TestBacktestRun:
             mock_bt_repo.insert_trades_batch.assert_called_once()
             mock_bt_repo.insert_equity_points_batch.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("options", "charged"),
+        [
+            (["--exchange", "kraken"], 80.0),
+            (["--exchange", "kraken_futures"], 5.0),
+            (["--exchange", "kraken", "--commission-bps", "0"], 0.0),
+        ],
+    )
+    @patch.dict(
+        "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"sma_cross": MagicMock()}
+    )
+    def test_run_charges_the_venue_fee_unless_one_is_named(
+        self,
+        options: list[str],
+        charged: float,
+        cli_runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The simulation, the stored run and the output agree on the commission.
+
+        Given: A paper fee of 80 basis points, and 5 for Kraken Futures,
+        When: A backtest runs with and without ``--commission-bps``,
+        Then: It charges the fee of its exchange, or nothing if the option is zero.
+        """
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
+        bt_repo = AsyncMock()
+        bt_repo.create_run = AsyncMock(return_value=(1, "run-new"))
+        engine = AsyncMock()
+        repo = MagicMock()
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-uuid-1")
+        command = ["backtest-run", "--strategy", "sma_cross", "--instrument", "BTC-USD", *options]
+        with (
+            patch("snapper.cli.app.BootstrapSettingsLoader"),
+            patch("snapper.cli.app.get_repository", return_value=repo),
+            patch("snapper.cli.app.BacktestRepository", return_value=bt_repo),
+            patch("snapper.cli.app.DirectDbEngine", return_value=engine),
+        ):
+            result = cli_runner.invoke(
+                app, [*command, "--start", "2026-01-01", "--end", "2026-06-01"]
+            )
+        assert result.exit_code == 0
+        assert f"Commission per fill: {charged:g} bps" in result.output
+        assert bt_repo.create_run.await_args is not None
+        assert bt_repo.create_run.await_args.kwargs["row"]["commission_bps"] == charged
+        assert engine.run.await_args is not None
+        assert engine.run.await_args.args[1].commission_bps == charged
+
     @patch.dict(
         "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"sma_cross": MagicMock()}
     )
@@ -4439,67 +4490,102 @@ class TestNotifyCommand:
         monkeypatch.setattr(app_module, "apply_hwm", lambda *a, **k: None)
 
         fake_ctx = MagicMock()
-        fake_sock = MagicMock()
-        fake_sock.close = MagicMock()
-        fake_ctx.socket = MagicMock(return_value=fake_sock)
-        fake_ctx.term = MagicMock()
         monkeypatch.setattr(app_module.zmq.asyncio, "Context", lambda: fake_ctx)
+        monkeypatch.setattr(app_module, "_shutdown_event", asyncio.Event)
 
         result = cli_runner.invoke(app_module.app, ["notify"])
 
         assert result.exit_code == 0
-        assert "start" in calls
-        assert "stop" in calls
-        assert fake_sock.close.called
-        assert fake_ctx.term.called
+        assert "stopping" not in result.output
+        assert calls == ["sidecar_init", "start", "stop"]
+        fake_ctx.destroy.assert_called_once_with(linger=app_module._NOTIFY_LINGER_MS)
 
-    def test_notify_catches_keyboard_interrupt(
+    def test_notify_stops_the_sidecar_when_the_process_is_asked_to_end(
         self, cli_runner: CliRunner, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """KeyboardInterrupt during start() prints a stop message and exits 0."""
+        """A signal lets the sidecar end by itself, and the command exits with 0.
 
-        class InterruptingSidecar:
-            def __init__(self, **_: Any) -> None:
-                pass
+        Given: A sidecar that runs until it is stopped, and a signal during the start.
+        When: The command runs.
+        Then: The sidecar starts, is stopped and returns. The command says so.
+        """
+        calls: list[str] = []
+
+        class WaitingSidecar:
+            def __init__(self, **_: object) -> None:
+                self._stopped = asyncio.Event()
 
             async def start(self) -> None:
-                raise KeyboardInterrupt()
+                calls.append("start")
+                await self._stopped.wait()
+                calls.append("returned")
 
             async def stop(self) -> None:
-                return None
+                calls.append("stop")
+                self._stopped.set()
+
+        def requested_already() -> asyncio.Event:
+            event = asyncio.Event()
+            event.set()
+            return event
 
         bootstrap = SimpleNamespace(
             db_url="sqlite+aiosqlite:///:memory:",
             zmq_broker_xsub="tcp://127.0.0.1:7500",
             zmq_broker_xpub="tcp://127.0.0.1:7501",
         )
-        apns_config = SimpleNamespace(
-            topic="ie.klatt.snapper",
-            environment="sandbox",
-        )
-
-        monkeypatch.setattr(app_module, "NotifySidecar", InterruptingSidecar)
+        monkeypatch.setattr(app_module, "NotifySidecar", WaitingSidecar)
         monkeypatch.setattr(app_module, "get_bootstrap_settings", lambda: bootstrap)
         monkeypatch.setattr(app_module, "get_repository", lambda _url: MagicMock())
-        monkeypatch.setattr(
-            app_module,
-            "get_settings_service",
-            AsyncMock(return_value=MagicMock()),
-        )
-        monkeypatch.setattr(app_module, "load_apns_config", lambda _s: apns_config)
+        settings = AsyncMock(return_value=MagicMock())
+        monkeypatch.setattr(app_module, "get_settings_service", settings)
+        config = SimpleNamespace(topic="ie.klatt.snapper", environment="sandbox")
+        monkeypatch.setattr(app_module, "load_apns_config", lambda _s: config)
         monkeypatch.setattr(app_module, "build_apns_client_pool", lambda _c: MagicMock())
         monkeypatch.setattr(app_module, "ValidatedSubscriber", lambda _sock: MagicMock())
-        monkeypatch.setattr(app_module, "apply_hwm", lambda *a, **k: None)
-
-        fake_ctx = MagicMock()
-        fake_sock = MagicMock()
-        fake_ctx.socket = MagicMock(return_value=fake_sock)
-        monkeypatch.setattr(app_module.zmq.asyncio, "Context", lambda: fake_ctx)
+        monkeypatch.setattr(app_module.zmq.asyncio, "Context", MagicMock())
+        monkeypatch.setattr(app_module, "_shutdown_event", requested_already)
 
         result = cli_runner.invoke(app_module.app, ["notify"])
 
         assert result.exit_code == 0
-        assert "stopped by user" in result.output
+        assert "snapper-notify: stopping" in result.output
+        assert calls == ["start", "stop", "returned", "stop"]
+
+    @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+    def test_notify_process_ends_on_a_signal(self, name: str) -> None:
+        """``docker stop`` ends the notifier at once, not with a kill after 30 seconds.
+
+        Given: The real command in a process of its own, with the real sidecar and database.
+        When: The process gets the signal.
+        Then: It says that it stops and exits with 0 within the time that Docker allows.
+        """
+        program = (
+            "from types import SimpleNamespace\n"
+            "from unittest.mock import MagicMock\n"
+            "from snapper.cli import app as module\n"
+            "module.load_apns_config = lambda _: SimpleNamespace(topic='ie.klatt.snapper')\n"
+            "module.build_apns_client_pool = lambda _: MagicMock()\n"
+            "module.app(['notify'])\n"
+        )
+        environment = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "ZMQ_BROKER_XSUB": "tcp://127.0.0.1:9",
+            "ZMQ_BROKER_XPUB": "tcp://127.0.0.1:9",
+        }
+        with subprocess.Popen(
+            [sys.executable, "-c", program], stdout=subprocess.PIPE, text=True, env=environment
+        ) as process:
+            assert process.stdout is not None
+            try:
+                assert process.stdout.readline().startswith("snapper-notify: connected")
+                process.send_signal(signal.Signals[name])
+                output, _ = process.communicate(timeout=25)
+            finally:
+                process.kill()
+        assert process.returncode == 0
+        assert "snapper-notify: stopping" in output
 
 
 class TestEgressCommand:

@@ -356,7 +356,7 @@ async def test_create_order_with_ai_review_citation_uses_resolved_wallet() -> No
     repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-1")
     repo.get_ai_review = AsyncMock(
         return_value={
-            "public_id": "review-1",
+            "public_id": "019be5fa-5fda-7000-8000-0000000000a1",
             "user_public_id": "user-1",
             "wallet_public_id": "wallet-live",
             "instrument_public_id": "inst-1",
@@ -368,12 +368,14 @@ async def test_create_order_with_ai_review_citation_uses_resolved_wallet() -> No
         request=_make_request(),
         principal=_make_principal(),
         _csrf=None,
-        command=_make_command(wallet_public_id=None, ai_review_public_id="review-1"),
+        command=_make_command(
+            wallet_public_id=None, ai_review_public_id="019be5fa-5fda-7000-8000-0000000000a1"
+        ),
         repo=repo,
         caps_enforcer=_make_enforcer(),
     )
 
-    repo.get_ai_review.assert_awaited_once_with("review-1")
+    repo.get_ai_review.assert_awaited_once_with("019be5fa-5fda-7000-8000-0000000000a1")
 
 
 @pytest.mark.asyncio
@@ -392,7 +394,9 @@ async def test_create_order_unknown_ai_review_citation_returns_403() -> None:
 
     error_request = _make_request()
     error_principal = _make_principal()
-    error_command = _make_command(wallet_public_id=None, ai_review_public_id="review-missing")
+    error_command = _make_command(
+        wallet_public_id=None, ai_review_public_id="019be5fa-5fda-7000-8000-0000000000a2"
+    )
     error_caps_enforcer = _make_enforcer()
     with pytest.raises(HTTPException) as exc_info:
         await order_routes.create_order(

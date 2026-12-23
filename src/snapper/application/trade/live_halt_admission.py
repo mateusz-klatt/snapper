@@ -231,7 +231,10 @@ async def proves_reduction(session: AsyncSession, order: LiveHaltOrder) -> bool:
 async def order_verdict(session: AsyncSession, order: LiveHaltOrder) -> ReductionVerdict:
     """Judge an order from durable positions, fills and sibling orders.
 
-    Missing, ambiguous or unreadable evidence is ``unproven``, never a pass.
+    Missing, ambiguous or unreadable evidence is ``unproven``, never a pass. The
+    reads run in a savepoint. PostgreSQL refuses every further statement of a
+    transaction after an error, so without it the caller could not store the
+    refusal.
 
     Args:
         session: Session that reads the evidence.
@@ -247,24 +250,26 @@ async def order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reductio
     derivative = venue_supports_reduce_only(order.exchange)
     product: PositionProduct = "margin" if derivative or order.leverage is not None else "cash"
     try:
-        instrument_id, native = await instrument_identity(
-            session, order.exchange, order.instrument_public_id, order.native_instrument
-        )
-        if product == "cash" and _sells_settlement_currency(order.exchange, native):
-            return "increases"
-        market = (order.exchange, native)
-        position = await live_position_quantity(session, wallet, instrument_id, market)
-        evidence = ReductionEvidence(
-            position=position.quantity,
-            product=(
-                "margin"
-                if derivative
-                else await position_product(session, wallet, market, position.quantity)
-            ),
-            committed_same_side=await committed_same_side_quantity(
-                session, SiblingScope(wallet, market, side, order.client_order_id, product=product)
-            ),
-        )
+        async with session.begin_nested():
+            instrument_id, native = await instrument_identity(
+                session, order.exchange, order.instrument_public_id, order.native_instrument
+            )
+            if product == "cash" and _sells_settlement_currency(order.exchange, native):
+                return "increases"
+            market = (order.exchange, native)
+            position = await live_position_quantity(session, wallet, instrument_id, market)
+            evidence = ReductionEvidence(
+                position=position.quantity,
+                product=(
+                    "margin"
+                    if derivative
+                    else await position_product(session, wallet, market, position.quantity)
+                ),
+                committed_same_side=await committed_same_side_quantity(
+                    session,
+                    SiblingScope(wallet, market, side, order.client_order_id, product=product),
+                ),
+            )
     except Exception as exc:
         logger.warning("Live halt reduction unproven: {}", type(exc).__name__)
         return "unproven"

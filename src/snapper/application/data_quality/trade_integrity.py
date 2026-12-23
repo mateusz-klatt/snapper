@@ -10,7 +10,9 @@ failure guard, so one unavailable invariant cannot suppress the other.
 A clean result emits one HEALTHY frame to reset the alert rule's
 rolling state. Findings or excessive completed-coverage lag emit three
 WARNING frames spaced two seconds apart, satisfying the existing
-three-consecutive-warning gate.
+three-consecutive-warning gate. Each WARNING frame carries a degraded
+code, so the alert names its cause and a page for lag never hides a
+later finding. Findings take precedence when both apply.
 
 Swept rows are probed only within ``TRADE_INTEGRITY_PROBE_WINDOW``, seven
 days before and after each row's own execution time, so completed coverage
@@ -34,6 +36,10 @@ from uuid import uuid7
 
 from sqlalchemy.exc import DBAPIError
 
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_INTEGRITY_FINDINGS
+from snapper.core.degraded_codes import DEGRADED_MONITOR_LAGGED
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
@@ -519,6 +525,11 @@ class TradeIntegrityWatchdog:
                 "probe_window_days": TRADE_INTEGRITY_PROBE_WINDOW.days,
                 "evaluated_at": evaluated_at.isoformat(),
             }
+            if status != HealthStatusEnum.HEALTHY:
+                meta[DEGRADED_CODE_META_KEY] = (
+                    DEGRADED_INTEGRITY_FINDINGS if result.findings else DEGRADED_MONITOR_LAGGED
+                )
+                meta[DEGRADED_REASON_META_KEY] = reason
             frame = HeartbeatData(
                 public_id=str(uuid7()),
                 timestamp=datetime.now(UTC),

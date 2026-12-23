@@ -110,6 +110,7 @@ def _build_two_feed_fixture() -> tuple[list[CandleRow], list[CandleRow], Backtes
         initial_balance=10_000.0,
         strategy_params={"fast_period": 2, "slow_period": 3, "min_candles": 3},
         timeframe="1h",
+        commission_bps=0.0,
         target_execution_exchange=_TARGET_EXCHANGE,
     )
     return mnqu6_rows, btc_rows, config

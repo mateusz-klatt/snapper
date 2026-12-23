@@ -224,19 +224,17 @@ def _chunks(
     rows: list[CandleUpsertRow],
     inserts: set[datetime],
     corrections: set[datetime],
-    *,
-    correct_first: bool,
 ) -> Iterator[tuple[list[CandleUpsertRow], list[CandleUpsertRow]]]:
-    """Keep the last gap open until known false zeros in a priority hour are corrected.
+    """Correct the known false zeros of a chunk before its missing minutes are inserted.
 
     The independent repair worker can announce a complete grid between commits
-    or after a deferral. Ordinary history retains its insert-first order.
+    or after a deferral. An open gap keeps it from announcing a false zero.
     """
     for offset in range(0, len(rows), 100):
         chunk = rows[offset : offset + 100]
         missing = [row for row in chunk if row["open_at"] in inserts]
         zeros = [row for row in chunk if row["open_at"] in corrections]
-        if correct_first and missing and zeros:
+        if missing and zeros:
             yield [], zeros
             zeros = []
         yield missing, zeros
@@ -591,7 +589,7 @@ class KrakenCandleCatchup:
             key=lambda row: row["open_at"],
             reverse=True,
         )
-        chunks = _chunks(work, inserts, corrections, correct_first=hour is not None)
+        chunks = _chunks(work, inserts, corrections)
         self._enter_phase("commit")
         await self._commit_chunks(symbol, start, end, chunks)
 

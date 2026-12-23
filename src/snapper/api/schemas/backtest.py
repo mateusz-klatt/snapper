@@ -40,6 +40,8 @@ class BacktestCreateBody(StrictBody):
         fill_model: Simulated fill model. Only ``market`` is accepted.
         slippage_bps: Simulated slippage in basis points, from 0 to 500.
         commission_bps: Simulated commission in basis points, from 0 to 500.
+            ``None`` (default) uses the fee of the run's venue, the same one
+            that paper trading charges. ``0`` means no fee.
         target_execution_exchange: Optional order-capable venue that
             simulated fills are attributed to. ``None`` (default) keeps
             fills on the source feed for single-exchange backtests.
@@ -61,7 +63,7 @@ class BacktestCreateBody(StrictBody):
     execution_mode: str = "direct_db"
     fill_model: str = "market"
     slippage_bps: float = 0.0
-    commission_bps: float = 0.0
+    commission_bps: float | None = None
     target_execution_exchange: OrderExchange | None = None
 
     _validate_backtest_params = field_validator("strategy_params")(validate_backtest_params)
@@ -126,16 +128,16 @@ class BacktestCreateBody(StrictBody):
 
     @field_validator("slippage_bps", "commission_bps")
     @classmethod
-    def validate_bps_bounds(cls, v: float) -> float:
+    def validate_bps_bounds(cls, v: float | None) -> float | None:
         """Basis-point fields must be in [0, 500].
 
         Args:
-            v: Basis-point value.
+            v: Basis-point value, or None for the fee of the run's venue.
 
         Returns:
             Validated value.
         """
-        if v < 0 or v > 500:
+        if v is not None and (v < 0 or v > 500):
             raise ValueError("bps fields must be in [0, 500]")
         return v
 

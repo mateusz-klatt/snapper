@@ -19,6 +19,7 @@ from typing import NotRequired
 from typing import Required
 from typing import TypedDict
 
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import OrderExchange
@@ -280,6 +281,9 @@ type CandleArchiveRow = tuple[
     float,
     float | None,
     int | None,
+    str,
+    bool,
+    str | None,
 ]
 """Physical id followed by the columns in candle audit CSV order."""
 
@@ -2946,12 +2950,19 @@ class SpotAssetPrecisionEvidenceUpsertRow(TypedDict):
 
 @dataclass(frozen=True)
 class FuturesReconciliationBundle:
-    """One transactionally consistent futures evaluator input bundle."""
+    """One transactionally consistent futures evaluator input bundle.
+
+    ``projection`` follows from the fills that snapper booked. The orders of the futures
+    target keeper bypass that path, so ``keeper_rounds`` is a second source of expected
+    quantity: its live rounds of this wallet that can hold something and are neither over
+    nor overdue.
+    """
 
     projection: list[PositionRow] | None
     instrument_public_ids_by_symbol: dict[str, str]
     specs_by_instrument_public_id: dict[str, InstrumentSpecRow | None]
     error: str | None = None
+    keeper_rounds: tuple[KeeperRound, ...] = ()
 
 
 class SpotReplayExecutionSourceRow(TypedDict):
@@ -4562,6 +4573,53 @@ class AiReviewRow(TypedDict):
     updated_at: datetime
     resolved_at: datetime | None
     instrument: NotRequired[str | None]
+
+
+class AiReviewHistoryQuery(TypedDict):
+    """Filters and page for the finished AI reviews that one delegate may open.
+
+    ``None`` means no filter. A review created exactly at ``since`` is in the
+    range, one created exactly at ``until`` isn't.
+    """
+
+    delegate_public_id: str
+    since: datetime | None
+    until: datetime
+    wallet_public_id: str | None
+    exchange: str | None
+    instrument: str | None
+    strategy_public_id: str | None
+    status: str | None
+    decision: str | None
+    limit: int
+    offset: int
+
+
+class AiReviewHistoryRow(TypedDict):
+    """One finished AI review without its prompt, its signal and the rationale.
+
+    ``exchange`` and ``instrument`` are ``None`` when the instrument has no
+    active version in the catalog.
+    """
+
+    public_id: str
+    status: str
+    decision: str | None
+    created_at: datetime
+    deadline: datetime
+    resolved_at: datetime | None
+    wallet_public_id: str
+    exchange: str | None
+    instrument: str | None
+    instrument_public_id: str
+    strategy_public_id: str
+
+
+class AiReviewHistoryPage(TypedDict):
+    """One page of finished AI reviews and the number of all that match."""
+
+    reviews: list[AiReviewHistoryRow]
+    total_count: int
 
 
 class AiResearchRoundInsertRow(TypedDict):
