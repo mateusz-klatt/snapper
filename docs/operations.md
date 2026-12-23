@@ -723,6 +723,23 @@ History absence, an incomplete leg pair, multiple matching order ids,
 or a zero-fill cancellation does not prove refusal and therefore
 continues to park UNKNOWN.
 
+Kraken Futures lists an order while it is open and until five seconds after
+its end. If it doesn't list the order, the adapter also looks for the client
+order ID in the newest 100 fills of the account:
+
+- A fill proves that the order exists. The executor adopts it as open, and the
+  disappeared-order reconciler then determines its end.
+- No fill proves absence only if the list has fewer than 100 entries, or
+  starts at least 30 seconds before the order was made. Otherwise the lookup
+  fails, and the order stays UNKNOWN.
+
+A futures order that isn't reduce-only carries `processBefore`, 30 seconds
+after it was sent. Kraken refuses it after that time with
+`wouldProcessAfterSpecifiedTime`. Like on spot, absences count only from
+60 seconds after a lost answer. A reduce-only order has neither a time limit
+nor that wait: a wrong clock must not keep a position open, and repeating the
+order can't open one.
+
 Kraken Futures uses `python-kraken-sdk` for the private send-order call.
 The SDK's `check_send_status` raises only for status strings present in
 its exception assignment and otherwise returns the payload unchanged;
