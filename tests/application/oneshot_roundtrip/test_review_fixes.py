@@ -695,12 +695,13 @@ async def test_venue_history_without_a_checkpoint_stays_idle(
 
     Given: A closed checkpoint and one venue event in the scope.
     When: The buy claim runs.
-    Then: No journal row and no open checkpoint are written.
+    Then: The buy waits for a proven position. No journal row and no open checkpoint
+        are written.
     """
     await _close_checkpoint(repo)
     await persist(repo, _unnamed_event())
     result = await advance_oneshot(repo, request())
-    assert result.envelope is None
+    assert (result.envelope, result.waiting) == (None, "position-unproven")
     assert await journal(repo) is None
     assert await _open_checkpoints(repo) == 0
 

@@ -74,7 +74,7 @@ async def _prove_buy(repo: SQLAlchemyRepository) -> str:
     assert stored.buy_execution_public_id
     assert stored.buy_checkpoint_watermark == event_id
     assert stored.proven_long_text == "0.00006"
-    assert stored.exit_deadline is not None
+    assert stored.exit_deadline == NOW + timedelta(minutes=10, seconds=5)
     return instrument_id
 
 

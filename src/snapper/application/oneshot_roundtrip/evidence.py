@@ -326,23 +326,29 @@ async def _client_order_id(session: AsyncSession, command_public_id: str | None)
     return command.client_order_id
 
 
-async def scope_is_busy(session: AsyncSession, request: RoundtripRequest) -> bool:
-    """Return whether the scope has position or unresolved orders.
+async def scope_block(session: AsyncSession, request: RoundtripRequest) -> str | None:
+    """Return why a flat cash entry is not proven, or None when it is.
+
+    A scope with venue history gets its checkpoint from the engine, after a
+    fill. Until then nothing here proves its position.
 
     Args:
         session: Caller-owned transaction.
         request: Configured round trip.
 
     Returns:
-        True when a flat cash entry is not proven.
+        ``position-unproven`` unless exactly one checkpoint is open, and
+        ``open-order`` for a position or an unresolved order.
     """
     checkpoints = await open_checkpoints(session, request.shard_key, request.wallet_public_id)
     if not checkpoints and await _untouched_scope(session, request):
         await _bootstrap_flat_checkpoint(session, request)
         checkpoints = await open_checkpoints(session, request.shard_key, request.wallet_public_id)
-    if len(checkpoints) != 1 or not _checkpoint_is_flat(checkpoints[0]):
-        return True
-    return await scope_has_foreign_live(session, request, None)
+    if len(checkpoints) != 1:
+        return "position-unproven"
+    if not _checkpoint_is_flat(checkpoints[0]):
+        return "open-order"
+    return "open-order" if await scope_has_foreign_live(session, request, None) else None
 
 
 async def _untouched_scope(session: AsyncSession, request: RoundtripRequest) -> bool:
