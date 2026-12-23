@@ -21,6 +21,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from datetime import tzinfo
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -34,13 +35,21 @@ from snapper.application.ai_review.service import AiReviewDecisionOutcome
 from snapper.application.ai_review.service import DelegateBusyError
 from snapper.application.ai_review.service import NoLiveDelegateError
 from snapper.application.ai_review.service import _serialize_signal_envelope_canonical
+from snapper.application.engine.config import EngineConfigModel
+from snapper.application.engine.service import InstrumentSpec
+from snapper.application.engine.service import TradingEngineService
+from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.services.signals.service import signal_service
+from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import AllExchange
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import MarketViewRow
+from snapper.messaging.infrastructure.publisher import MessagePublisher
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import StrategyConfig
 from snapper.strategies.heartbeat_consult import CONSULT_SEQUENCE_STREAM
@@ -967,6 +976,7 @@ class TestHeartbeatConsultConstruction:
         assert strategy.consult_strategy_public_id == config.params["ai_review_strategy_public_id"]
         assert strategy.consult_deadline_seconds == DEFAULT_CONSULT_DEADLINE_SECONDS
         assert strategy.consult_signal_strength == 0.0
+        assert strategy.flatten_on_reject is True
         assert strategy.macro_contract_symbol == DEFAULT_MACRO_CONTRACT_SYMBOL
         assert strategy.macro_stale_after_minutes == DEFAULT_MACRO_STALE_AFTER_MINUTES
         assert strategy._consult_task is None
@@ -1129,6 +1139,29 @@ class TestHeartbeatConsultConstruction:
         strategy = HeartbeatConsult(_config(params=params))
         assert strategy.consult_signal_strength == 0.0
 
+    def test_flatten_on_reject_can_be_disabled(self) -> None:
+        """Verify flatten_on_reject accepts an explicit False boolean.
+
+        Given: Params with flatten_on_reject=False,
+        When: HeartbeatConsult is instantiated,
+        Then: flatten_on_reject binds to False.
+        """
+        strategy = HeartbeatConsult(_config(params=_consult_params(flatten_on_reject=False)))
+        assert strategy.flatten_on_reject is False
+
+    @pytest.mark.parametrize("bad_value", ["false", 1, None])
+    def test_invalid_flatten_on_reject_rejected(self, bad_value: object) -> None:
+        """Verify non-boolean flatten_on_reject values fail fast.
+
+        Given: Params carrying a string, int, or None for flatten_on_reject,
+        When: HeartbeatConsult is instantiated,
+        Then: ValueError names 'flatten_on_reject'.
+        """
+        params = _consult_params(flatten_on_reject=bad_value)
+        invalid_config = _config(params=params)
+        with pytest.raises(ValueError, match="flatten_on_reject"):
+            HeartbeatConsult(invalid_config)
+
 
 class TestHeartbeatConsultOnCandle:
     """Per-window consult dispatch and emission semantics."""
@@ -1199,20 +1232,148 @@ class TestHeartbeatConsultOnCandle:
         await _drain_round(strategy)
 
     @pytest.mark.asyncio
-    async def test_rejected_outcome_does_not_emit(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify a rejected consult never emits.
+    async def test_rejected_outcome_emits_target_flat_without_citation_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify a rejected consult emits an unattributed flat target by default.
 
-        Given: A consult resolving RESOLVED_REJECTED,
+        Given: Default HeartbeatConsult (flatten_on_reject=True) and a
+            consult resolving RESOLVED_REJECTED,
+        When: A new 1h candle arrives and the round drains,
+        Then: emit_signal publishes strength 0.0 with no outcome citation.
+        """
+        strategy = HeartbeatConsult(_config())
+        monkeypatch.setattr(strategy, "_consult", AsyncMock(return_value=_rejected_outcome()))
+        emit = AsyncMock()
+        monkeypatch.setattr(strategy, "emit_signal", emit)
+        candle = _candle()
+        assert await strategy.on_candle("BTC-USD", candle) is None
+        await _drain_round(strategy)
+        emit.assert_awaited_once()
+        assert emit.await_args is not None
+        signal = emit.await_args.args[0]
+        assert signal.instrument == "BTC-USD"
+        assert signal.side == TradeSideEnum.BUY
+        assert signal.strength == 0.0
+        assert signal.reason == "heartbeat rejected"
+        assert signal.price == candle.close
+        assert emit.await_args.kwargs.get("outcome") is None
+
+    @pytest.mark.asyncio
+    async def test_rejected_outcome_does_not_emit_when_flatten_on_reject_disabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify disabling flatten_on_reject restores silent rejections.
+
+        Given: HeartbeatConsult with flatten_on_reject=False and a
+            consult resolving RESOLVED_REJECTED,
         When: A new 1h candle arrives and the round drains,
         Then: No signal is emitted.
         """
-        strategy = HeartbeatConsult(_config())
+        strategy = HeartbeatConsult(_config(params=_consult_params(flatten_on_reject=False)))
         monkeypatch.setattr(strategy, "_consult", AsyncMock(return_value=_rejected_outcome()))
         emit = AsyncMock()
         monkeypatch.setattr(strategy, "emit_signal", emit)
         assert await strategy.on_candle("BTC-USD", _candle()) is None
         await _drain_round(strategy)
         emit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_timeout_outcome_does_not_emit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a timed-out consult never flattens or emits.
+
+        Given: A consult resolving TIMEOUT with flatten_on_reject=True,
+        When: A new 1h candle arrives and the round drains,
+        Then: No signal is emitted.
+        """
+        timeout_outcome = AiReviewDecisionOutcome(
+            review_public_id=str(uuid7()),
+            status=AiReviewStatusEnum.TIMEOUT,
+            resolution_mode=None,
+            decision=None,
+            rationale=None,
+            dispatch_version=1,
+            responding_delegate_public_id=None,
+        )
+        strategy = HeartbeatConsult(_config())
+        monkeypatch.setattr(strategy, "_consult", AsyncMock(return_value=timeout_outcome))
+        emit = AsyncMock()
+        monkeypatch.setattr(strategy, "emit_signal", emit)
+        assert await strategy.on_candle("BTC-USD", _candle()) is None
+        await _drain_round(strategy)
+        emit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_rejected_flat_signal_closes_held_paper_position_without_citation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify the reject flat target flattens a held paper long and is a no-op when flat.
+
+        Given: A paper TradingEngineService with TradingCapsEnforcer wired,
+        When: HeartbeatConsult emits its unattributed reject flat target
+            while holding 0.02 BTC-USD and again while flat,
+        Then: The held position dispatches a reduce-only SELL 0.02 without
+            touching AI-review citation lookup, and flat emits no order.
+        """
+        strategy = HeartbeatConsult(_config())
+        monkeypatch.setattr(strategy, "_consult", AsyncMock(return_value=_rejected_outcome()))
+        emit = AsyncMock()
+        monkeypatch.setattr(strategy, "emit_signal", emit)
+        assert await strategy.on_candle("BTC-USD", _candle(close=50_000.0)) is None
+        await _drain_round(strategy)
+        assert emit.await_args is not None
+        signal = emit.await_args.args[0]
+
+        repo = MagicMock(spec=SQLAlchemyRepository)
+        repo.get_ai_review = AsyncMock()
+        repo.insert_trade_command = AsyncMock(return_value=(1, "cmd-flat"))
+        repo.update_trade_command_status = AsyncMock()
+        pricing = MagicMock(spec=USDConverter)
+        pricing.to_usd = AsyncMock(return_value=Decimal("1000"))
+        enforcer = TradingCapsEnforcer(repo, pricing)
+        publisher = MagicMock(spec=MessagePublisher)
+        publisher.tracker = SequenceTracker()
+        publisher.send = AsyncMock()
+
+        engine = TradingEngineService(
+            instrument="BTC-USD",
+            execution_socket=publisher,
+            cfg=EngineConfigModel(initial_cash=10_000.0, fee_bps=10.0),
+            exchange=ExchangeEnum.PAPER,
+            repository=repo,
+            caps_enforcer=enforcer,
+            wallet_public_id=str(uuid7()),
+            operator_public_id=str(uuid7()),
+        )
+        engine.instrument_specs = {
+            "BTC-USD": InstrumentSpec(public_id=str(uuid7()), tick_size=0.01, lot_size=0.0001),
+        }
+        engine.position_qty = 0.02
+
+        command_id = await engine.execute_desired_units(
+            signal.strength,
+            current_price=signal.price,
+            ai_review_public_id=None,
+        )
+        assert command_id == "cmd-flat"
+        repo.get_ai_review.assert_not_awaited()
+        publisher.send.assert_awaited_once()
+        order = publisher.send.await_args.args[1]
+        assert order.side == TradeSideEnum.SELL
+        assert order.quantity == pytest.approx(0.02)
+        assert order.reduce_only is True
+
+        engine.clear_pending_intent(order.client_order_id)
+        engine.position_qty = 0.0
+        assert (
+            await engine.execute_desired_units(
+                signal.strength,
+                current_price=signal.price,
+                ai_review_public_id=None,
+            )
+            is None
+        )
+        assert publisher.send.await_count == 1
 
     @pytest.mark.asyncio
     async def test_none_outcome_does_not_emit(self, monkeypatch: pytest.MonkeyPatch) -> None:

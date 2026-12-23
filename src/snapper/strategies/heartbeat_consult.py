@@ -126,6 +126,36 @@ opens no position); a higher value in ``[0.0, 1.0]`` makes an approved
 round emit an actionable paper long, exercising the execution plane.
 """
 
+DEFAULT_FLATTEN_ON_REJECT = True
+"""Default behavior when a consult resolves ``RESOLVED_REJECTED``.
+
+When enabled on paper ``HeartbeatConsult``, a rejection emits an
+unattributed target-flat signal (``strength=0.0``) so any held paper
+position flattens instead of staying frozen indefinitely, while flat
+state remains a no-op.
+"""
+
+
+def _parse_flatten_on_reject(strategy_name: str, value: object) -> bool:
+    """Validate the boolean ``flatten_on_reject`` parameter.
+
+    Args:
+        strategy_name: Strategy instance name for error context.
+        value: Raw parameter value from strategy configuration.
+
+    Returns:
+        Validated boolean flag.
+
+    Raises:
+        ValueError: If ``value`` is not strictly a ``bool``.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"Strategy {strategy_name}: param 'flatten_on_reject' must be a boolean, got {value!r}"
+        )
+    return value
+
+
 SNAPSHOT_BARS = 200
 """Trailing complete bars read for the consult market snapshot.
 
@@ -608,6 +638,7 @@ async def _build_research_digest(repo: Repository, as_of: datetime) -> JsonObjec
             "ai_review_strategy_public_id": "",
             "ai_review_deadline_seconds": DEFAULT_CONSULT_DEADLINE_SECONDS,
             "heartbeat_signal_strength": DEFAULT_HEARTBEAT_SIGNAL_STRENGTH,
+            "flatten_on_reject": DEFAULT_FLATTEN_ON_REJECT,
             "macro_contract_symbol": DEFAULT_MACRO_CONTRACT_SYMBOL,
             "macro_stale_after_minutes": DEFAULT_MACRO_STALE_AFTER_MINUTES,
         },
@@ -639,6 +670,9 @@ class HeartbeatConsult(BaseStrategy):
         consult_signal_strength: Emit strength for an approved round in
             ``[0.0, 1.0]``; 0.0 (default) stays target-flat, higher opens
             an actionable paper long.
+        flatten_on_reject: When True (default), a ``RESOLVED_REJECTED``
+            outcome emits an unattributed target-flat signal on paper so
+            held positions flatten rather than remaining frozen.
         macro_contract_symbol: CME product root that follows the quarterly
             roll, or a full symbol that pins one contract, used for the
             cross-asset regime snapshot.
@@ -738,6 +772,10 @@ class HeartbeatConsult(BaseStrategy):
         self.consult_strategy_public_id = strategy_public_id
         self.consult_deadline_seconds = deadline_seconds
         self.consult_signal_strength = signal_strength
+        self.flatten_on_reject = _parse_flatten_on_reject(
+            config.name,
+            self.params.get("flatten_on_reject", DEFAULT_FLATTEN_ON_REJECT),
+        )
         self.macro_contract_symbol = macro_contract_symbol
         self.macro_stale_after_minutes = macro_stale_after_minutes
         self._last_consult_open_at: datetime | None = None
@@ -793,9 +831,14 @@ class HeartbeatConsult(BaseStrategy):
 
         Awaits the consult, and on an approved outcome emits the
         heartbeat signal at the configured strength with the AI-review
-        attribution stamped. Every failure (consult errors are already
-        absorbed by :meth:`_consult`; emit-path failures are absorbed
-        here) is logged and swallowed — a detached task has no caller to
+        attribution stamped. On a rejected outcome with
+        ``flatten_on_reject`` enabled, emits an unattributed target-flat
+        signal (no ``outcome`` citation, because strategy attribution
+        accepts only approved reviews) so held paper positions flatten.
+        Timeouts, superseded rounds, and ``None`` outcomes emit nothing.
+        Every failure (consult errors are already absorbed by
+        :meth:`_consult`; emit-path failures are absorbed here) is
+        logged and swallowed — a detached task has no caller to
         propagate to, and the heartbeat's job is to keep probing the
         wake path every window. Cancellation propagates untouched so
         ``stop``/``reset`` can drain the round deterministically.
@@ -806,18 +849,24 @@ class HeartbeatConsult(BaseStrategy):
         """
         try:
             outcome = await self._consult(instrument, candle)
-            if outcome is None or outcome.status != AiReviewStatusEnum.RESOLVED_APPROVED:
+            if outcome is None:
                 return
-            await self.emit_signal(
-                StrategySignal(
-                    instrument=instrument,
-                    side=TradeSideEnum.BUY,
-                    strength=self.consult_signal_strength,
-                    reason="heartbeat approved",
-                    price=candle.close,
-                ),
-                outcome=outcome,
-            )
+            if outcome.status == AiReviewStatusEnum.RESOLVED_APPROVED:
+                await self.emit_signal(
+                    StrategySignal(
+                        instrument=instrument,
+                        side=TradeSideEnum.BUY,
+                        strength=self.consult_signal_strength,
+                        reason="heartbeat approved",
+                        price=candle.close,
+                    ),
+                    outcome=outcome,
+                )
+                return
+            if outcome.status == AiReviewStatusEnum.RESOLVED_REJECTED and self.flatten_on_reject:
+                await self.emit_signal(
+                    self.emit_flat(instrument, "heartbeat rejected", candle.close)
+                )
         except Exception as exc:
             logger.warning(f"Strategy {self.name}: heartbeat round failed — {exc}")
 

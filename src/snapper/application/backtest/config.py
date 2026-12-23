@@ -251,3 +251,28 @@ def compute_fingerprint(
         payload["buffer_size"] = buffer_size
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def resolve_strategy_outputs(config: BacktestConfig) -> list[str]:
+    """Derive strategy output instruments for a backtest run.
+
+    When ``target_execution_exchange`` is set and maps to a non-empty list
+    of instruments in ``config.instruments``, only that target venue's
+    instruments are exposed as outputs so observation-only feeds do not
+    collide with output tradeability checks or single-output constructors.
+    Otherwise all configured instruments are returned in insertion order.
+
+    Args:
+        config: Backtest configuration.
+
+    Returns:
+        Ordered list of strategy output instrument symbols.
+    """
+    if config.target_execution_exchange is not None:
+        target_instruments = config.instruments.get(config.target_execution_exchange)
+        if target_instruments:
+            return list(target_instruments)
+    outputs: list[str] = []
+    for instruments in config.instruments.values():
+        outputs.extend(instruments)
+    return outputs
