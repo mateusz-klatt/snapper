@@ -219,14 +219,22 @@ Snapper can't classify revokes an earlier proof at once. If a second read finds
 the same, the run records an `open-order` or `margin` incident instead of cash
 proof or success.
 
-The connector sends one private request at a time, at least three seconds
-apart, and the loss guard reads the same account every 20 seconds. The one-shot
-reads therefore wait for their turn instead of giving up when the connection is
-busy, while the loss guard's own reads stand back. Reading the account usually
-takes less than 15 seconds and may take up to 25. While a leg waits for its
-claim, the read is repeated every 30 seconds. It proves the leg for 60 seconds,
-and a timeout does not revoke it early. The executor verifies the fee debits of
-a filled order once and stores the result, because they never change.
+The connector sends one private request at a time, and a read waits until three
+seconds have passed since the last one. The reads that an order depends on queue
+for the connection: the one-shot evidence, the wallet check before a send and
+the wallet snapshot every minute. The loss guard reads the same account every 20
+seconds, but it stands back while another read runs or waits. Without a valid
+sample for two minutes, the wallet takes no new exposure. So the one-shot makes
+one round of reads and then waits until the guard has stored a valid sample, or
+for a minute if none comes.
+
+A round covers either the fee debits of a filled order or the account. The fee
+debits are verified once and the result is stored, because they never change. A
+read of the account usually takes less than 15 seconds and is given up after 25.
+After the paid buy, a read that contradicts cash is repeated at once. A clean
+read proves the leg for 30 seconds, counted from its start, and a later timeout
+does not revoke it early. If the leg still waits after that, the account is read
+again.
 
 Snapper has no margin portfolio evaluator yet, so it cannot value or
 reconcile margin positions itself. It also does not read Kraken credit lines,
@@ -271,7 +279,8 @@ the poll and waits.
 | `checkpoint-behind` | The checkpoint to cover every venue event of the buy |
 
 A sell waits only for `price`, `publisher`, `venue-evidence` or
-`checkpoint-behind`. Everything else that stops it is an incident.
+`checkpoint-behind`, or because its admission was refused for a reason that can
+clear by itself. Everything else that stops it is an incident.
 
 A price used for a claim has to come from a live tick or trade topic for
 the pinned venue and instrument. Its age is the venue time: `executed_at`
