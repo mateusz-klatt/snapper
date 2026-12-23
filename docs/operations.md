@@ -879,7 +879,9 @@ Two executor/outbox gates close the remaining order-flow loss windows:
   (a crash-window replay that actually placed), an unverifiable frame
   drops silently (the row stays DISPATCHED for the verification sweep
   below and the engine valve), and only a venue-verified-absent frame
-  rejects. A stale row that DOES
+  rejects. A live Kraken frame whose send was never claimed needs no
+  venue answer: the executor closes its wallet reservation under the
+  wallet fence and rejects it at once. A stale row that DOES
   carry submit evidence publishes anyway and is absorbed by the
   duplicate guard — expiring it would fabricate a terminal state for a
   possibly-live order. Cancels and replaces are exempt: expiring a
@@ -913,7 +915,9 @@ engine intent. Absence never auto-rejects when
 the dispatch TTL is disabled (nothing expires frames, so one may
 legitimately still be in flight at any age) or past the hour bound
 (venue closed-order lookback makes absence non-authoritative) — those
-cases WARN for operator attention instead. Consecutive executor venue
+cases WARN for operator attention instead. A live Kraken command whose send was
+never claimed needs no absence proof. The executor ends it at any age and with
+the TTL disabled, see the order guard section below. Consecutive executor venue
 reconciliation failures are exposed on executor heartbeats; after
 three failures, the coordinator halts known real shard keys for that
 exchange/wallet scope and drops new cold-path signals for the same
@@ -1004,7 +1008,21 @@ rejection record as well. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
-has since expired. Elapsed time alone never releases a guard.
+has since expired. Elapsed time alone never releases a guard. A dispatched
+Kraken order without that marker never left. The executor closes its
+reservation and records the rejection that releases the guard, also while
+Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
+was never sent to Kraken`.
+
+Two kinds of unsent orders end differently:
+
+- A fired protective stop goes back to its plan. The command becomes `failed`
+    with `protective_dispatch_expired`, and an active plan sends a new stop. If the
+    plan can't take it back, each cycle logs `Protective Kraken order ... never
+    left, but its plan can't take it back`, and the guard stays until an owner
+    reset.
+- An order whose stored terms can't be read or proven only gets its reservation
+    closed. It is never sent, but its guard also stays until an owner reset.
 
 The sweep identifies each order by wallet, exchange, client order ID and
 guard generation. When wallets share a client order ID, the coordinator

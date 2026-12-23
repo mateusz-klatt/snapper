@@ -1879,7 +1879,11 @@ adopted as accepted, an unverifiable venue (lookup unsupported or unreachable)
 makes the frame drop silently, and only a verified absence publishes
 `rejected` and records an `order_rejected` venue event — the durable row is
 written only after a confirmed publish, so a failed publish leaves the command
-for the reconciliation loop to release durably.
+for the reconciliation loop to release durably. A live Kraken command whose
+send was never claimed skips the lookup: the executor closes its wallet
+reservation, publishes `rejected` and records `order_rejected` even while Kraken
+is unreachable. Each reconciliation cycle does the same for such commands that
+no frame resolves.
 
 When a submit fails ambiguously (the order may exist on the venue), the
 executor never fabricates a rejection. It parks the pending entry and

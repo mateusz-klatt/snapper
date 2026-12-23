@@ -1092,7 +1092,9 @@ Five order-safety layers sit on the dispatch path:
   orders priced off old signals. The executor-side stale check is
   venue-truth-backed: a found order is adopted, an unverifiable venue
   drops the frame silently (recon resolves it), and only venue-verified
-  absence rejects.
+  absence rejects. For a live Kraken order the wallet's send claim answers
+  first: without a claim the order never left, and the executor rejects it
+  without asking Kraken.
 - **Duplicate-submit guard**: before placing, the executor drops
   outbox replays of an already-evidenced `client_order_id` (live
   pending entry, unhealed-accept queue, or a durable venue-event
