@@ -1029,9 +1029,9 @@ class PendingOrderState:
             recovery. Only a successful publish writes it, so it is an
             independent record of the published total that the executions
             plane must explain. None when no such record was read.
-        unpublished_fees: Recorded fees by execution ID awaiting replay. A journal
-            lookup can recover between the durable write and a publish retry,
-            but both deliveries must agree with the recorded amount and asset.
+        unpublished_fees: Recorded fees by execution ID awaiting replay. Kraken can
+            send the same fill again with other fee fields than the first time,
+            but the retry must keep the recorded amount and asset.
         unpublished_fills: Live frames or recovered rows in durable
             order on every venue, including proven later rows that advance quantity once
             earlier gaps are replayed.
@@ -11366,11 +11366,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             anchor = pending.last_published_fee.get(asset, 0.0) if pending is not None else 0.0
             return cum_fee - anchor, asset
         quote_asset = None
-        if (
-            exchange_name == ExchangeEnum.KRAKEN
-            and pending is not None
-            and pending.oneshot is False
-        ):
+        if exchange_name == ExchangeEnum.KRAKEN and pending is not None:
             quote_asset = pending.request.instrument.partition("-")[2]
         return self._resolve_fee(execution, quote_asset=quote_asset)
 
