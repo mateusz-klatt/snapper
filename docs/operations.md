@@ -2073,7 +2073,9 @@ on its own. The alert names the reason:
 | `live_cap_reduction_unproven` | The opt-in is on, but nothing proves yet that the close only reduces | Usually the next account reading |
 
 If the price stays beyond the stop for a minute, users with `read:system_status` also
-get an `exit_unsettled` alert, repeated every 15 minutes.
+get an `exit_unsettled` alert, repeated every 15 minutes. The same alert follows when
+the database can't be read at the moment a stop fires. An unreadable position is not a
+closed one, so the plan stays armed and tries again.
 
 Any other final refusal ends the plan of a live stop as `failed`, for example when
 the close is larger than the position, when the market can't be routed any more,

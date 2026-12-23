@@ -1180,6 +1180,7 @@ async def test_protective_replacement_waits_for_wallet_admission(
         ("unlinked", ExecutionPlanStatusEnum.ACTIVE),
         ("capability_revoked", ExecutionPlanStatusEnum.FAILED),
         ("cycle_closed", ExecutionPlanStatusEnum.CANCELLED),
+        ("cycle_unreadable", ExecutionPlanStatusEnum.ACTIVE),
     ],
 )
 async def test_fired_protection_rechecks_dispatch_guards(
@@ -1191,7 +1192,8 @@ async def test_fired_protection_rechecks_dispatch_guards(
     """Revalidate the plan and its close prerequisites before replacing the child.
 
     Given: A fired protective close with an expired child.
-    When: The cached link disappears, reduce-only support is revoked, or the cycle closes.
+    When: The cached link disappears, reduce-only support is revoked, or the cycle closes
+        or can't be read.
     Then: The clock creates no new close and preserves or terminates the plan as appropriate.
     """
     await _settle_sibling(fired_exit)
@@ -1205,17 +1207,17 @@ async def test_fired_protection_rechecks_dispatch_guards(
         )
     else:
         plan["position_cycle_public_id"] = str(uuid7())
+        answer = OSError("down") if blocker == "cycle_unreadable" else [{"status": "closed"}]
         monkeypatch.setattr(
-            fired_exit.repo,
-            "get_position_cycle_by_public_id",
-            AsyncMock(return_value={"status": "closed"}),
+            fired_exit.repo, "get_position_cycle_by_public_id", AsyncMock(side_effect=answer)
         )
 
-    await fired_exit.service._retry_fired_protection(fired_exit.plan_id, _ExitClock.now(UTC))
+    await fired_exit.service._retry_fired_protection_safely(fired_exit.plan_id, _ExitClock.now(UTC))
 
     stored = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert stored is not None and stored["status"] == expected_status
-    assert (fired_exit.plan_id in fired_exit.service.plans) == (blocker == "unlinked")
+    is_kept = expected_status == ExecutionPlanStatusEnum.ACTIVE
+    assert (fired_exit.plan_id in fired_exit.service.plans) == is_kept
     [old] = await fired_exit.children()
     assert old.client_order_id == fired_exit.frame.client_order_id
     fired_exit.venue.create_order.assert_not_awaited()
@@ -2034,6 +2036,44 @@ async def test_protective_plan_survives_an_unreadable_cap_exemption(
     assert gate.await_count == 2
     [command] = await _plan_commands(plan_halt_repo, plan_id)
     assert (command.side, command.reduce_only) == ("sell", True)
+
+
+async def test_stop_survives_a_position_that_cannot_be_read(
+    plan_halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a stop when the database can't say whether its position is still open.
+
+    Given: A live bracket that belongs to a position cycle.
+    When: The price stays below the stop while the cycle can't be read for more than a
+        minute, and then the database answers again.
+    Then: The plan stays armed without an order, and one alert goes out. Afterwards
+        exactly one close is stored and the alert ends.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    statuses = _record_heartbeats(service)
+    await service._recover_plans()
+    service.plans[plan_id]["position_cycle_public_id"] = str(uuid7())
+    lookup = AsyncMock(side_effect=[OSError("down"), OSError("down"), {"status": "open"}])
+    monkeypatch.setattr(plan_halt_repo, "get_position_cycle_by_public_id", lookup)
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    with patch("snapper.application.plans.service.datetime") as mock_dt:
+        for seconds, tries in ((0, 1), (1, 1), (65, 2)):
+            mock_dt.now.return_value = t0 + timedelta(seconds=seconds)
+            await service._handle_tick(topic, _tick(94.0, mock_dt.now.return_value))
+            assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+            assert service._halt_retry_state[plan_id].last_code == "OSError"
+            assert lookup.await_count == tries
+        assert statuses == [HealthStatusEnum.WARNING] * 3
+        assert await _plan_commands(plan_halt_repo, plan_id) == []
+        for seconds in (100, 101):
+            mock_dt.now.return_value = t0 + timedelta(seconds=seconds)
+            await service._handle_tick(topic, _tick(94.0, mock_dt.now.return_value))
+    [command] = await _plan_commands(plan_halt_repo, plan_id)
+    assert (command.side, command.reduce_only) == ("sell", True)
+    assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert statuses[3:] == [HealthStatusEnum.HEALTHY]
 
 
 async def _set_limits(
