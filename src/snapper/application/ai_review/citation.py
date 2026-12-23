@@ -24,6 +24,7 @@ delegates' UIs (info leak + fanout spam). The validator enforces:
    row cannot.
 """
 
+from snapper.core.ids import is_uuid7
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AiReviewRow
 
@@ -37,6 +38,15 @@ class AiReviewCitationError(ValueError):
     can distinguish "owner mismatch" from "wallet mismatch" from
     "wrong status" without re-fetching the row.
     """
+
+
+async def _cited_review(repo: Repository, public_id: str) -> AiReviewRow | None:
+    """Read the cited review. Text that is not a UUID7 names none.
+
+    PostgreSQL raises on such text instead of finding nothing, so the caller
+    would get a database error in place of the refusal.
+    """
+    return await repo.get_ai_review(public_id) if is_uuid7(public_id) else None
 
 
 async def validate_ai_review_citation(
@@ -84,7 +94,7 @@ async def validate_ai_review_citation(
             (row missing / owner mismatch / wallet mismatch /
             instrument mismatch / non-approved status).
     """
-    review = await repo.get_ai_review(ai_review_public_id)
+    review = await _cited_review(repo, ai_review_public_id)
     if review is None:
         raise AiReviewCitationError(f"ai_review_public_id={ai_review_public_id!r} not found")
     if review["user_public_id"] != expected_user_public_id:
@@ -165,7 +175,7 @@ async def validate_ai_review_citation_for_strategy(
             mismatch). Each failure carries a predicate-specific
             message suffix so audit logs can distinguish the cause.
     """
-    review = await repo.get_ai_review(ai_review_public_id)
+    review = await _cited_review(repo, ai_review_public_id)
     if review is None:
         raise AiReviewCitationError(f"ai_review_public_id={ai_review_public_id!r} not found")
     if review["status"] != "resolved_approved":
