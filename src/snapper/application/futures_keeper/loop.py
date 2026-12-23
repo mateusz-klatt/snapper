@@ -68,7 +68,10 @@ IDLE_PAUSE: Final[float] = 60.0
 """Seconds between two passes while there is nothing to do."""
 
 BAD_SETTINGS: Final[str] = "bad_settings"
-"""A setting for this contract isn't valid, so nothing is opened."""
+"""A setting for this contract isn't valid, so nothing is opened.
+
+That is also true for the last request. Whoever wrote it may have wanted to close everything.
+"""
 
 RECORDS_UNSAVED: Final[str] = "records_unsaved"
 """The database doesn't have all records yet. Another process may see an old state."""
@@ -295,6 +298,8 @@ class FuturesTargetKeeper:
         """
         answer = await _ask("reading the settings", self._tables.read_instructions())
         instructions = _NO_INSTRUCTIONS if answer is None else answer
+        if instructions.switch != "off" and any(desk.is_stopped for desk in self._desks.values()):
+            await self._turn_off()
         statuses: list[KeeperStatus] = []
         for desk in self._desks.values():
             statuses.extend(await self._visit(desk, instructions))
@@ -382,7 +387,9 @@ class FuturesTargetKeeper:
         look = KeeperLook(
             now=now,
             wish=choose_wish(rounds, brief.request, signal, now),
-            obstacle=instructions.obstacle_for(desk.mode),
+            obstacle=(
+                "a setting is wrong" if brief.is_wrong else instructions.obstacle_for(desk.mode)
+            ),
             result_usd=desk.result_usd,
             position=position,
             blind_looks=book.blind_looks,
@@ -422,7 +429,11 @@ class FuturesTargetKeeper:
             await self._store(book, [answer.record])
         if answer.problem == REDUCE_ONLY_IGNORED:
             desk.is_stopped = True
-            await _ask("turning the switch off", self._tables.turn_off())
+            await self._turn_off()
+
+    async def _turn_off(self) -> None:
+        """Set the switch to off. If that fails, the next pass tries it again."""
+        await _ask("turning the switch off", self._tables.turn_off())
 
     async def _may_open(self, desk: _Desk, book: _Book, step: KeeperRecord) -> bool:
         """Commit the record of an opening order and report whether the order may leave.

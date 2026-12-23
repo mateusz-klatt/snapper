@@ -505,6 +505,44 @@ async def test_wrong_settings_are_reported(world: _World, instructions: KeeperIn
     assert world.kraken.sizes[ETH] == 0
 
 
+async def test_wrong_request_opens_nothing(world: _World) -> None:
+    """Don't open a position while nobody knows what the operator wanted.
+
+    Given: A strategy that wants a position, and a request that can't be read.
+    When: A pass looks in the opening time, and again after the request was corrected.
+    Then: The first one opens nothing and says why. The second one opens.
+    """
+    allowed = world.tables.instructions
+    world.tables.instructions = replace(allowed, request={"side": "close"})
+    assert await world.passes("09:03") == ["a setting is wrong"]
+    assert world.troubles() == (loop.BAD_SETTINGS,)
+    assert world.kraken.sent == []
+    world.tables.instructions = allowed
+    await world.passes("09:04")
+    assert len(world.kraken.sent) == 1
+
+
+async def test_switch_is_turned_off_until_it_works(world: _World) -> None:
+    """Try again to turn the switch off, because it has to survive a restart.
+
+    Given: A Kraken that ignores reduce-only, while the database can't write the switch.
+    When: The next passes find the switch still on, then off.
+    Then: Each one tries it again until it is off, and none after that.
+    """
+    await world.passes("09:03")
+    world.kraken.problem = REDUCE_ONLY_IGNORED
+    world.tables.failures = {"turn_off"}
+    await world.passes("15:00", "15:01")
+    assert not world.tables.is_turned_off
+    world.tables.failures = set()
+    await world.passes("15:02")
+    assert world.tables.is_turned_off
+    world.tables.is_turned_off = False
+    world.tables.instructions = replace(world.tables.instructions, switch="off")
+    await world.passes("15:03")
+    assert not world.tables.is_turned_off
+
+
 async def test_loss_limit_is_reported(world: _World) -> None:
     """Open nothing more once the keeper has lost as much as it may.
 
