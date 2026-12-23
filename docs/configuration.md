@@ -653,7 +653,7 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
 | `live_wallet_loss_limit_eur` | `50` | Cumulative EUR loss since sealing that triggers the [automatic live halt](operations.md#automatic-live-loss-halt). Accepts finite decimal strings greater than zero and at most 50. |
-| `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). Accepts the strings `"true"` and `"false"`. |
+| `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). A stop may then also exceed the limits of the user or delegate who created it. Accepts the strings `"true"` and `"false"`. |
 | `live_wallet_settlement_delay_seconds` | `60` | Seconds after Kraken's report of a finished order before an account snapshot can confirm it. Accepts 30 to 3600. |
 
 Migration 0084 and the dev seed install `live_wallet_loss_limit_eur` in

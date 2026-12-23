@@ -26,6 +26,7 @@ import zmq.asyncio
 from loguru import logger
 
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StopState
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.evaluator import PlanEvaluator
@@ -143,9 +144,10 @@ _LIVE_STOP_LIMIT_CODES: frozenset[str] = USER_LIMIT_REFUSAL_CODES | {
 """Limits that keep a live stop armed, besides :data:`EXIT_RETRYABLE_CODES`.
 
 They only say how large an order may be, so closing the position stays right. The
-EUR cap per order also refuses while no current price is known. Other refusals
-mean that the close no longer fits the position. Then the plan ends, and the
-wallet's owners are told.
+EUR cap per order also refuses while no current price is known. Somebody may have
+to raise the limit, so the wallet's owners hear of the first refusal. Other
+refusals mean that the close no longer fits the position. Then the plan ends, and
+the owners are told that.
 """
 
 
@@ -1681,19 +1683,31 @@ class PlanExecutorService(RegisterableProcess):
         return exc.cap_type if isinstance(exc, CapsViolationError) else type(exc).__name__
 
     async def _report_lost_stop(self, plan: ExecutionPlanRow, reason: str) -> None:
-        """Ask the notify service to tell the owners that a live stop is gone.
+        """Tell the owners that a live stop ended before its close was stored.
 
-        The plan ended before its close was stored, so no order exists that could
-        cause an alert, and nothing closes the position any more. The send never
-        waits, and a failed report never reaches the dispatch path.
+        A plan whose end couldn't be stored stays registered and tries again, so
+        it isn't lost yet.
 
         Args:
             plan: Plan that ended as failed.
             reason: Short code without database details.
         """
+        if plan["public_id"] not in self.plans:
+            await self._report_stop(plan, reason, "ended")
+
+    async def _report_stop(self, plan: ExecutionPlanRow, reason: str, state: StopState) -> None:
+        """Ask the notify service to tell the owners that a live stop didn't close.
+
+        No order exists that could cause an alert. The send never waits, and a
+        failed report never reaches the dispatch path.
+
+        Args:
+            plan: Plan whose close was refused.
+            reason: Short code without database details.
+            state: Whether the plan tries again or is over.
+        """
         if (
             self._publisher is None
-            or plan["public_id"] in self.plans
             or plan["mode"] != ExecutionModeEnum.LIVE
             or not self._is_protective_plan(plan)
         ):
@@ -1711,7 +1725,7 @@ class PlanExecutorService(RegisterableProcess):
                     plan["params"].get("native_instrument") or plan["instrument_public_id"]
                 ),
                 reason=reason,
-                stop_ended=True,
+                stop=state,
             )
             await self._publisher.send_multipart(
                 topic=STRATEGY_CLOSE_REFUSED_TOPIC,
@@ -1719,7 +1733,7 @@ class PlanExecutorService(RegisterableProcess):
                 flags=zmq.NOBLOCK,
             )
         except Exception as exc:
-            logger.warning("Could not report a lost stop: {}", type(exc).__name__)
+            logger.warning("Could not report a refused stop: {}", type(exc).__name__)
 
     def _build_dispatch_row(
         self,
@@ -1846,8 +1860,25 @@ class PlanExecutorService(RegisterableProcess):
         code: str,
         now: datetime,
     ) -> None:
-        """Record backoff and alert when a protective plan hits a retryable refusal."""
+        """Record backoff and alert when a protective plan hits a retryable refusal.
+
+        The owners hear at once when a limit starts to refuse the close. Waiting for
+        the usual minute isn't enough: the price can cross the stop for a few
+        seconds at a time, and a limit doesn't go away by itself.
+
+        Args:
+            plan_public_id: Protective plan whose close was refused.
+            code: Refusal.
+            now: Time of the attempt.
+        """
         existing = self._halt_retry_state.get(plan_public_id)
+        plan = self.plans.get(plan_public_id)
+        if (
+            plan is not None
+            and code in _LIVE_STOP_LIMIT_CODES
+            and (existing is None or existing.last_code != code)
+        ):
+            await self._report_stop(plan, code, "waiting")
         if existing is None:
             state = _HaltRetryState(
                 first_blocked_at=self._fired_at(plan_public_id, now),

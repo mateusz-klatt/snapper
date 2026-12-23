@@ -753,6 +753,17 @@ def _record_heartbeats(service: PlanExecutorService) -> list[HealthStatusEnum]:
     return seen
 
 
+def _stop_notices(service: PlanExecutorService) -> list[tuple[str | None, str]]:
+    """Return the state and the reason of every notice about a stop, oldest first."""
+    assert isinstance(service._publisher, MagicMock)
+    pages = [
+        StrategyCloseRefusedPage.model_validate_json(call.kwargs["payload"])
+        for call in service._publisher.send_multipart.await_args_list
+        if call.kwargs["topic"] == STRATEGY_CLOSE_REFUSED_TOPIC
+    ]
+    return [(page.stop, page.reason) for page in pages]
+
+
 async def _end_unsent_exit(fired_exit: _FiredExit, frame: OrderRequestData, outcome: str) -> None:
     """End the wait of a fired exit by acceptance, a fill or the end of its plan."""
     if outcome == "accepted":
@@ -2122,6 +2133,8 @@ async def _assert_stop_waits_alerts_and_closes(
 ) -> None:
     """Run a stop into a refusal for more than a minute, then make room for it.
 
+    The owners must hear of the first refusal, and the operators after a minute.
+
     Args:
         service: Plan service whose limits refuse the close.
         plan_type: Bracket or trailing stop.
@@ -2141,6 +2154,7 @@ async def _assert_stop_waits_alerts_and_closes(
             await service._handle_tick(topic, _tick(price, mock_dt.now.return_value))
             assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
             assert service._halt_retry_state[plan_id].last_code == code
+            assert _stop_notices(service) == [("waiting", code)]
         assert statuses == [HealthStatusEnum.WARNING] * 3
         assert await _plan_commands(repo, plan_id) == []
         await give_room()
@@ -2151,6 +2165,7 @@ async def _assert_stop_waits_alerts_and_closes(
     assert (command.side, command.reduce_only) == ("sell", True)
     assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
     assert statuses[3:] == [HealthStatusEnum.HEALTHY]
+    assert len(_stop_notices(service)) == 1
 
 
 @pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
@@ -2291,10 +2306,44 @@ async def test_owners_hear_when_a_live_stop_ends_without_its_close(
     ]
     assert notice["flags"] == zmq.NOBLOCK
     page = StrategyCloseRefusedPage.model_validate_json(notice["payload"])
-    assert (page.stop_ended, page.reason) == (True, ending)
+    assert (page.stop, page.reason) == ("ended", ending)
     assert (page.strategy_name, page.wallet_public_id) == ("bracket", HALT_WALLET)
     assert (page.exchange, page.instrument) == ("kraken", HALT_MARKET)
     assert b"hidden" not in notice["payload"]
+
+
+async def test_owners_hear_of_a_refused_stop_although_the_price_recovers(
+    plan_halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Report a limit at the first refusal, not only after a minute beyond the stop.
+
+    Given: A live bracket whose creator may only sell half of the position.
+    When: The price falls below the stop for some seconds and recovers.
+    Then: The plan stays armed. The owners get a safety-critical alert that names
+        the limit, and the operators get none.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await _set_limits(plan_halt_repo, quantity=0.5)
+    statuses = _record_heartbeats(service)
+    await service._recover_plans()
+    now = datetime.now(UTC)
+    for price in (94.0, 100.0):
+        await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(price, now))
+    assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+    assert (service._halt_retry_state, statuses) == ({}, [])
+    assert isinstance(service._publisher, MagicMock)
+    [call] = service._publisher.send_multipart.await_args_list
+    [page] = await StrategyCloseRefusedRule().evaluate(
+        call.kwargs["topic"], call.kwargs["payload"], plan_halt_repo, now
+    )
+    assert (page["title"], page["is_safety_critical"]) == ("Stop waiting", True)
+    assert page["user_public_id"] == _OWNER_USER_ID
+    assert page["body"] == (
+        f"The stop for {HALT_MARKET} on kraken can't close the position yet: "
+        "max_order_quantity_per_instrument. Snapper tries again while the price is beyond "
+        "the stop. Raise the limit or close the position by hand."
+    )
 
 
 async def test_only_a_lost_live_stop_is_reported(plan_halt_repo: SQLAlchemyRepository) -> None:

@@ -29,6 +29,10 @@ _TEMPORARY_REASONS: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {CLOSE_N
 """Refusals that a later attempt may overcome."""
 
 
+StopState = Literal["waiting", "ended"]
+"""What became of a stop whose close was refused."""
+
+
 class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"]]):
     """Internal notice of a live close that was refused.
 
@@ -41,8 +45,9 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
         paired_leg: Set when the close compensates one leg of a broken pair:
             ``waiting`` while it is retried, ``manual`` once only an operator
             can close it.
-        stop_ended: Whether the plan of a stop ended without a close, so nothing
-            protects the position any more.
+        stop: Set when the close belongs to a bracket or trailing-stop plan:
+            ``waiting`` while a limit refuses it and the plan tries again,
+            ``ended`` once the plan is over and nothing closes the position.
     """
 
     type: Literal["strategy_close_refused"] = "strategy_close_refused"
@@ -52,7 +57,7 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
     instrument: str
     reason: str
     paired_leg: Literal["waiting", "manual"] | None = None
-    stop_ended: bool = False
+    stop: StopState | None = None
 
 
 def _is_temporary(page: StrategyCloseRefusedPage) -> bool:
@@ -75,7 +80,13 @@ def _body(page: StrategyCloseRefusedPage) -> str:
             f"{page.strategy_name} stopped trying to close one leg of a broken pair, {place}: "
             f"{page.reason}. The leg is open and unhedged. An operator must close it."
         )
-    if page.stop_ended:
+    if page.stop == "waiting":
+        return (
+            f"The stop for {place} can't close the position yet: {page.reason}. "
+            "Snapper tries again while the price is beyond the stop. "
+            "Raise the limit or close the position by hand."
+        )
+    if page.stop == "ended":
         return (
             f"The stop for {place} has ended without closing the position: {page.reason}. "
             "Check the position, then set a new stop or close it by hand."
@@ -91,8 +102,8 @@ class StrategyCloseRefusedRule(AlertRule):
 
     A final refusal shares the recipients and the 15-minute spacing with a
     close that the executor refused, so one stuck position does not page twice.
-    A refusal that may still be retried is spaced on its own, and so is the end
-    of a stop.
+    A refusal that may still be retried is spaced on its own, and so are a stop
+    that waits and one that ended.
     """
 
     alert_type = "order_rejected"
@@ -132,7 +143,7 @@ class StrategyCloseRefusedRule(AlertRule):
                 page.instrument,
                 temporary=_is_temporary(page),
                 paired=page.paired_leg is not None,
-                stop_ended=page.stop_ended,
+                stop=page.stop,
             ),
             repo,
             now,
@@ -145,7 +156,7 @@ class StrategyCloseRefusedRule(AlertRule):
                 alert_type=self.alert_type,
                 priority=self.priority,
                 is_safety_critical=self.is_safety_critical,
-                title="Stop ended" if page.stop_ended else "Strategy close refused",
+                title="Strategy close refused" if page.stop is None else f"Stop {page.stop}",
                 body=_body(page),
                 payload={"reason": page.reason, "body_suppressed": False},
                 dedup_key=audience.dedup_key,
