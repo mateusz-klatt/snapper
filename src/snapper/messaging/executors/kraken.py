@@ -51,7 +51,10 @@ from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import OrderRequestData
 
 _END_UNSENT_TIMEOUT_S = 15.0
-"""Bound on one closure and on a whole pass, so a held wallet fence can't stall the rest."""
+"""Bound on a frame's own closure and on a whole pass of the sweep.
+
+A held wallet fence can use up a pass. The orders behind it wait for the next one.
+"""
 
 _NEVER_SENT_ERROR = "command was never sent to Kraken"
 
@@ -226,7 +229,8 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         stored terms are unusable, and it stops a late frame. The final status
         comes last, because it ends the search for this command: an interrupted
         attempt starts over in the next cycle. A fired protective order gets
-        its own retirement, which lets its plan send a replacement.
+        its own retirement, which lets its plan send a replacement. If the plan
+        can't take it back, the order stays unresolved and every pass says so.
 
         Args:
             order: Order that nobody is about to send.
@@ -239,7 +243,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         client_id = order.client_order_id
         if not await self._close_unsent(client_id):
             return False
-        if self.pending_orders.get(client_id) is not pending:
+        if self.pending_orders.get(client_id) is not pending or await self._is_refused(client_id):
             return True
         if await self._refuse_inconsistent_command_material(order):
             return True
@@ -247,7 +251,29 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             order, pending=pending, command=command
         ):
             await self._reject_unsent_order(order)
+        elif not await self._is_refused(client_id):
+            logger.warning(
+                "Protective Kraken order {} never left, but its plan can't take it back", client_id
+            )
         return True
+
+    async def _is_refused(self, client_id: str) -> bool:
+        """Check whether an unsent order already has a recorded refusal.
+
+        A late frame can get one while the closure waits for the wallet fence.
+        A second refusal of another kind would contradict it and keep the order
+        guard closed until its owner resets it. If the events can't be read, the
+        order counts as refused and the next pass decides.
+        """
+        repository = self._require_sqlalchemy_repository()
+        key = self._delivery_identity(client_id)
+        try:
+            return await repository.has_order_submit_evidence(
+                key
+            ) or await repository.has_venue_event(key, "order_rejected")
+        except Exception as exc:
+            logger.warning("Cannot read the events of Kraken order {}: {!r}", client_id, exc)
+            return True
 
     async def _close_unsent(self, client_id: str) -> bool:
         """Close one reservation that was never claimed. A failure is retried later."""

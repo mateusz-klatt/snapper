@@ -409,20 +409,70 @@ async def test_order_tracked_during_the_closure_ends_on_its_own_path(
     assert await outage.rejections(request) == [_NEVER_SENT]
 
 
-@pytest.mark.parametrize("step", ["publish", "record"])
+@pytest.mark.parametrize(
+    ("ttl", "refusal"), [(0.0, "order_interlock_blocked"), (30.0, "order_rejected")]
+)
+async def test_frame_refused_during_the_closure_keeps_its_only_refusal(
+    outage: _Outage, monkeypatch: pytest.MonkeyPatch, ttl: float, refusal: str
+) -> None:
+    """Two different refusals would keep the order guard closed until an owner reset.
+
+    Given: Halted trading and an unsent order whose late frame arrives during the closure.
+    When: The frame is refused by the halt, or as stale, before the closure returns.
+    Then: That refusal is the only one, it is published once and the guard is released.
+    """
+    request = outage.case.request(0.2)
+    await outage.dispatched(request)
+    frame = await outage.frame(request)
+    outage.executor._settings_service = MagicMock(
+        get_setting_fresh=AsyncMock(return_value="halted")
+    )
+    monkeypatch.setattr(outage.executor, "_resolve_dispatch_ttl", lambda: ttl)
+    close = KrakenWalletAdmission.close_unsent
+
+    async def close_after_a_late_frame(gate: KrakenWalletAdmission, client_id: str) -> bool:
+        """Process the late frame completely before the first closure starts."""
+        monkeypatch.setattr(KrakenWalletAdmission, "close_unsent", close)
+        await outage.executor._process_order(frame)
+        return await close(gate, client_id)
+
+    monkeypatch.setattr(KrakenWalletAdmission, "close_unsent", close_after_a_late_frame)
+    await outage.executor._end_unsent_orders()
+
+    async with outage.case.primary.session() as session:
+        events = await session.scalars(
+            select(VenueEvent.event_type).where(
+                VenueEvent.client_order_id == request.client_order_id
+            )
+        )
+        assert list(events) == [refusal]
+    assert outage.published() == [_REJECTED_TOPIC]
+    assert await outage.case.facts(request.client_order_id) == {"closed"}
+    key = GuardKey(outage.case.credential.wallet_public_id, "kraken", request.client_order_id)
+    store = OrderResolutionStore(outage.case.primary)
+    assert (await store.prove_and_release(key, datetime.now(UTC))).released
+
+
+@pytest.mark.parametrize("step", ["read", "publish", "record"])
 async def test_interrupted_rejection_completes_in_the_next_cycle(
     outage: _Outage, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
-    """An unsent order ends even if publishing or recording its rejection fails once.
+    """An unsent order ends even if one step of its rejection fails once.
 
-    Given: A closed unsent order whose rejection fails to publish or to record.
+    Given: A closed unsent order whose events can't be read, published or recorded.
     When: The next cycle runs without the failure.
     Then: The rejection is durable exactly once and the reservation closed only once.
     """
     request = outage.case.request(0.2)
     await outage.dispatched(request)
     with monkeypatch.context() as broken:
-        if step == "publish":
+        if step == "read":
+            broken.setattr(
+                outage.case.primary,
+                "has_order_submit_evidence",
+                AsyncMock(side_effect=OSError("db")),
+            )
+        elif step == "publish":
             broken.setattr(outage.send, "side_effect", OSError("broker down"))
         else:
             broken.setattr(

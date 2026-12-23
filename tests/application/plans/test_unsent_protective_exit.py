@@ -8,9 +8,11 @@ from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import update
 
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.models import ExecutionPlan
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -115,4 +117,46 @@ async def test_unsent_stop_of_a_cancelled_plan_ends_with_its_plan(
     plan = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
     assert plan is not None and plan["status"] == ExecutionPlanStatusEnum.FAILED
     assert len(await fired_exit.children()) == 1
+    fired_exit.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+async def test_unsent_stop_that_its_plan_disowns_is_reported(
+    fired_exit: _FiredExit, kraken: KrakenOrderExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop that no plan takes back frees its coin and stays visible to the operator.
+
+    Given: A fired stop whose only frame was lost, and a plan that already counts a fill.
+    When: The step for unsent orders runs twice.
+    Then: The reservation closes once, each pass warns, and no refusal is recorded or published.
+    """
+    client_id = fired_exit.frame.client_order_id
+    async with fired_exit.repo.session() as session:
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == fired_exit.plan_id)
+            .values(filled_quantity=0.001)
+        )
+        await session.commit()
+    _ExitClock.elapsed = timedelta(seconds=200)
+    log = MagicMock()
+    monkeypatch.setattr(kraken_executor, "logger", log)
+
+    for _ in range(2):
+        await kraken._end_unsent_orders()
+
+    warnings = [call.args for call in log.warning.call_args_list]
+    assert (
+        warnings
+        == [("Protective Kraken order {} never left, but its plan can't take it back", client_id)]
+        * 2
+    )
+    async with fired_exit.repo.session() as session:
+        fact = await session.get(LiveWalletReservationFact, (HALT_WALLET, client_id, "closed"))
+        assert fact is not None and fact.detail == {"basis": "never_sent"}
+    child = await fired_exit.repo.get_active_create_command_by_client_order_id(client_id, "kraken")
+    assert child is not None and child["status"] == TradeCommandStatusEnum.DISPATCHED
+    assert not await fired_exit.repo.has_order_submit_evidence(
+        GuardKey(HALT_WALLET, "kraken", client_id)
+    )
     fired_exit.venue.create_order.assert_not_awaited()
