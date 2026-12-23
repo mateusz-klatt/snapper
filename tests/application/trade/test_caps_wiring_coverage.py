@@ -218,6 +218,7 @@ async def test_plan_executor_emit_trade_command_service_principal_path() -> None
 
     plan_row: dict[str, Any] = {
         "public_id": "plan-1",
+        "plan_type": "manual_once",
         "created_by_user_id": None,
         "wallet_public_id": "w1",
         "operator_public_id": None,
@@ -298,6 +299,7 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
 
     plan_row: dict[str, Any] = {
         "public_id": "plan-1",
+        "plan_type": "manual_once",
         "created_by_user_id": "user-1",
         "wallet_public_id": "w1",
         "operator_public_id": "op-1",

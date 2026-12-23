@@ -1,5 +1,6 @@
-"""Tests for protective plan retries on retryable live halt refusals."""
+"""Tests for protective plan retries on refusals that can pass later."""
 
+import json
 from asyncio import CancelledError
 from asyncio import Event
 from collections.abc import AsyncIterator
@@ -12,6 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import ClassVar
 from typing import Self
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -28,11 +30,13 @@ from snapper.application.plans import service as plan_service
 from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.service import PlanExecutorService
 from snapper.application.plans.trailing_stop import TrailingStopEvaluator
+from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import live_halt_admission
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade import outbox as outbox_module
+from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
@@ -45,6 +49,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -61,6 +66,7 @@ from snapper.data import protective_plan_recovery
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
+from snapper.data.models import Control
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentOrderCapability
@@ -1992,3 +1998,158 @@ async def test_protective_plan_survives_an_unreadable_cap_exemption(
     assert gate.await_count == 2
     [command] = await _plan_commands(plan_halt_repo, plan_id)
     assert (command.side, command.reduce_only) == ("sell", True)
+
+
+async def _set_limits(
+    repo: SQLAlchemyRepository,
+    *,
+    quantity: float | None = None,
+    open_orders: int | None = None,
+    daily_usd: float | None = None,
+) -> None:
+    """Replace all limits of the user who created the plans."""
+    async with repo.session() as session:
+        await session.execute(
+            update(UserTradingCaps).values(
+                max_order_quantity_per_instrument=(
+                    None if quantity is None else {HALT_INSTRUMENT: quantity}
+                ),
+                max_open_orders=open_orders,
+                max_daily_notional_usd=daily_usd,
+            )
+        )
+        await session.commit()
+
+
+async def _use_up_limit(
+    repo: SQLAlchemyRepository, service: PlanExecutorService, code: str
+) -> None:
+    """Leave the plan's creator one limit that refuses a close of one unit.
+
+    Args:
+        repo: Isolated repository.
+        service: Plan service whose price source is replaced.
+        code: Refusal that the limit causes.
+    """
+    assert service._caps_enforcer is not None
+    price = AsyncMock(return_value=Decimal("100"))
+    if code == "price_unavailable":
+        price.side_effect = PriceUnavailableError("no_market_snapshot", HALT_INSTRUMENT)
+    service._caps_enforcer._pricing = MagicMock(spec=USDConverter, to_usd=price)
+    resting = halt_order("resting", exchange="paper")
+    resting.user_public_id = _OWNER_USER_ID
+    await add_rows(repo, resting)
+    if code == "max_order_quantity_per_instrument":
+        await _set_limits(repo, quantity=0.5)
+    elif code == "max_open_orders":
+        await _set_limits(repo, open_orders=1)
+    elif code == LIVE_CAPS_ROW_REQUIRED:
+        await _set_limits(repo)
+    else:
+        await _set_limits(repo, daily_usd=50.0)
+
+
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "max_order_quantity_per_instrument",
+        "max_open_orders",
+        "max_daily_notional_usd",
+        "price_unavailable",
+        LIVE_CAPS_ROW_REQUIRED,
+    ],
+)
+async def test_stop_waits_for_its_creators_limits_and_alerts(
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str, code: str
+) -> None:
+    """Keep a live stop that its creator's own limits refuse, and tell the operators.
+
+    Given: A held long with a stop, and a creator whose limit refuses the close.
+    When: The price stays below the stop for more than a minute, and then the
+        creator gets enough room.
+    Then: The plan stays armed without an order and one alert goes out. Afterwards
+        exactly one close is stored and the alert ends.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type=plan_type)
+    service = _build_service(plan_halt_repo)
+    await _use_up_limit(plan_halt_repo, service, code)
+    statuses = _record_heartbeats(service)
+    await service._recover_plans()
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    with patch("snapper.application.plans.service.datetime") as mock_dt:
+        for seconds, price in ((0, 94.0), (65, 93.0)):
+            mock_dt.now.return_value = t0 + timedelta(seconds=seconds)
+            await service._handle_tick(topic, _tick(price, mock_dt.now.return_value))
+            assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+            assert service._halt_retry_state[plan_id].last_code == code
+        assert statuses == [HealthStatusEnum.WARNING] * 3
+        assert await _plan_commands(plan_halt_repo, plan_id) == []
+        await _set_limits(plan_halt_repo, open_orders=10)
+        for seconds, price in ((100, 92.0), (101, 91.0)):
+            mock_dt.now.return_value = t0 + timedelta(seconds=seconds)
+            await service._handle_tick(topic, _tick(price, mock_dt.now.return_value))
+    [command] = await _plan_commands(plan_halt_repo, plan_id)
+    assert (command.side, command.reduce_only) == ("sell", True)
+    assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert statuses[3:] == [HealthStatusEnum.HEALTHY]
+
+
+@pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "max_order_quantity_per_instrument",
+        "max_open_orders",
+        "max_daily_notional_usd",
+        "price_unavailable",
+    ],
+)
+async def test_proven_stop_passes_its_creators_limits(
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str, code: str
+) -> None:
+    """Send a stop at once when it is proven to only reduce the position.
+
+    Given: The exemption for proven reductions is on, and the creator's limit
+        refuses the close of a held long.
+    When: The price falls below the stop.
+    Then: The first tick stores one close, and one audit row names the limit.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type=plan_type)
+    await seed_cap_reduction_exemption(plan_halt_repo, "true")
+    service = _build_service(plan_halt_repo)
+    await _use_up_limit(plan_halt_repo, service, code)
+    await service._recover_plans()
+    await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(94.0, datetime.now(UTC)))
+    [command] = await _plan_commands(plan_halt_repo, plan_id)
+    assert (command.side, command.quantity, command.reduce_only) == ("sell", 1.0, True)
+    assert command.submitted_notional_usd == (None if code == "price_unavailable" else 100.0)
+    assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+    async with plan_halt_repo.session() as session:
+        audits = await session.scalars(
+            select(Control.payload).where(Control.message_type == "live-cap-exemption")
+        )
+        assert [json.loads(payload or "")["cap"] for payload in audits] == [code]
+
+
+@pytest.mark.parametrize(
+    ("mode", "code", "waits"),
+    [
+        ("live", "max_open_orders", True),
+        ("live", "prior_notional_unpriced", True),
+        ("paper", "max_open_orders", False),
+        ("paper", LIVE_CAP_REDUCTION_UNPROVEN, True),
+        ("live", LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, False),
+    ],
+)
+def test_only_a_live_close_waits_for_a_users_limit(mode: str, code: str, waits: bool) -> None:
+    """A paper stop ends as before when its creator's limit refuses it.
+
+    Given: A live or paper plan and a refusal of its close.
+    When: The service decides whether the plan waits.
+    Then: A user's limit keeps only a live plan. The other codes don't depend on
+        the mode.
+    """
+    plan = cast(ExecutionPlanRow, {"mode": mode})
+    assert PlanExecutorService._is_retryable_refusal(plan, CapsViolationError(code)) is waits

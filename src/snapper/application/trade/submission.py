@@ -73,6 +73,10 @@ class TradeCommandSubmission:
     reduce_only: bool = False
     """Whether the order carries the venue's reduce-only flag. A latched live
     halt admits a margin or futures order only when it does."""
+    is_protective_close: bool = False
+    """Whether this is the close of a bracket or trailing-stop plan. If it is also
+    proven to only reduce the position, it may exceed the limits of the plan's
+    creator. Orders that a user or delegate places directly never set it."""
     ai_review_public_id: str | None = None
     """UUID7 of the ``ai_reviews`` row that AI-approved
     this trade, or ``None`` for non-AI-mediated submissions. When set,

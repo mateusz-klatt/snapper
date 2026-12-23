@@ -52,6 +52,7 @@ from snapper.application.trade.cancel_target import CancelTargetIdentityReader
 from snapper.application.trade.cancel_target import cancel_target_exchange_order_id
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import target_end_time
+from snapper.application.trade.caps_enforcer import USER_LIMIT_REFUSAL_CODES
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
@@ -1033,6 +1034,7 @@ class PlanExecutorService(RegisterableProcess):
             round_to_lot=True,
             leverage=row.get("leverage"),
             reduce_only=row.get("reduce_only", False),
+            is_protective_close=command_type != "cancel" and self._is_protective_plan(plan),
         )
         guard = (
             self._caps_enforcer.guard
@@ -1638,9 +1640,26 @@ class PlanExecutorService(RegisterableProcess):
         return plan is not None and plan["plan_type"] in PROTECTIVE_PLAN_TYPES
 
     @staticmethod
-    def _is_retryable_halt_refusal(exc: Exception) -> bool:
-        """Return whether later evidence can clear the refusal of a protective close."""
-        return isinstance(exc, CapsViolationError) and exc.cap_type in EXIT_RETRYABLE_CODES
+    def _is_retryable_refusal(plan: ExecutionPlanRow, exc: Exception) -> bool:
+        """Return whether a refused protective close waits instead of ending its plan.
+
+        Later evidence can clear the retryable codes. The limits of the plan's
+        creator can free up or be changed, and a live position must not lose its
+        stop silently until then. A paper position risks nothing, so its plan
+        still ends and nobody is alerted.
+
+        Args:
+            plan: Protective plan whose close was refused.
+            exc: What the dispatch raised.
+
+        Returns:
+            True when the plan stays armed, tries again and alerts.
+        """
+        if not isinstance(exc, CapsViolationError):
+            return False
+        return exc.cap_type in EXIT_RETRYABLE_CODES or (
+            plan["mode"] == ExecutionModeEnum.LIVE and exc.cap_type in USER_LIMIT_REFUSAL_CODES
+        )
 
     def _build_dispatch_row(
         self,
@@ -1934,7 +1953,7 @@ class PlanExecutorService(RegisterableProcess):
                     emitted_command_public_id=client_order_id,
                 )
         except Exception as exc:
-            if not child_ids and is_protective and self._is_retryable_halt_refusal(exc):
+            if not child_ids and is_protective and self._is_retryable_refusal(plan, exc):
                 await self._record_retryable_halt_block(
                     plan_public_id, cast(CapsViolationError, exc).cap_type, now
                 )

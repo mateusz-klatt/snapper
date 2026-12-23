@@ -2,6 +2,8 @@
 
 The opt-in is off by default. It covers the EUR cap per order, the strategy's
 ``max_order_base_qty`` and the wallet exposure cap, with or without a live halt.
+The close of a bracket or trailing-stop plan may also exceed the limits of the
+user who created the plan.
 The entire order must fit the current position after booked fees and other
 same-side commitments. A spot buy cannot qualify. Admission and the send
 claim each require their own proof when a cap would refuse the order.

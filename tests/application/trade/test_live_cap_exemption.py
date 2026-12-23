@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade import caps_enforcer
 from snapper.application.trade import live_cap_exemption
 from snapper.application.trade import live_halt_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
@@ -279,6 +280,93 @@ async def test_admission_lets_a_reduction_past_the_order_cap(
     with pytest.raises(CapsViolationError, match=LIVE_ORDER_NOTIONAL_CAP_EXCEEDED):
         async with enforcer.guard_service_principal(submission):
             pytest.fail("The capped order was admitted")
+    assert await _audits(halt_repo) == []
+
+
+_CLOSE = TradeCommandSubmission(
+    user_public_id="creator",
+    operator_public_id=None,
+    wallet_public_id=HALT_WALLET,
+    instrument_public_id=HALT_INSTRUMENT,
+    command_type="create",
+    side="sell",
+    order_type="market",
+    quantity=Decimal(1),
+    price=None,
+    source_surface="strategy",
+    idempotency_key=None,
+    execution_exchange="kraken",
+    is_protective_close=True,
+)
+"""Close of a one-unit long by a stop whose creator has limits of their own."""
+
+
+@pytest.mark.parametrize(
+    ("order", "sibling", "setting", "code"),
+    [
+        (_CLOSE, 0.0, "true", None),
+        (_CLOSE, 0.0, "false", "max_order_quantity_per_instrument"),
+        (_CLOSE, 0.5, "true", LIVE_CAP_REDUCTION_UNPROVEN),
+        (
+            replace(_CLOSE, quantity=Decimal("1.5")),
+            0.0,
+            "true",
+            "max_order_quantity_per_instrument",
+        ),
+        (
+            replace(_CLOSE, is_protective_close=False),
+            0.0,
+            "true",
+            "max_order_quantity_per_instrument",
+        ),
+        (
+            replace(_CLOSE, execution_exchange="paper"),
+            0.0,
+            "true",
+            "max_order_quantity_per_instrument",
+        ),
+    ],
+    ids=["proven stop", "opt-in off", "claimed by a sibling", "too large", "by hand", "paper"],
+)
+async def test_only_a_proven_stop_passes_the_limits_of_its_creator(
+    halt_repo: SQLAlchemyRepository,
+    order: TradeCommandSubmission,
+    sibling: float,
+    setting: str,
+    code: str | None,
+) -> None:
+    """Being the close of a stop is not enough, and neither is the proof alone.
+
+    Given: A held unit and a user who may trade 0.1 units per order.
+    When: An order over that limit is checked.
+    Then: Only the proven close of a live stop passes, valued and with one audit
+        row. Every other order keeps the numbers of the limit, or can retry when
+        only the proof is missing.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, setting)
+    if sibling:
+        await add_rows(halt_repo, halt_order("resting", quantity=sibling))
+    pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
+    enforcer = TradingCapsEnforcer(halt_repo, pricing)
+    limits = {"max_order_quantity_per_instrument": 0.1, "max_open_orders": None}
+    with (
+        patch.object(halt_repo, "get_user_trading_caps", AsyncMock(return_value=limits)),
+        patch.object(caps_enforcer, "require_live_submit_caps"),
+        patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()),
+    ):
+        if code is None:
+            async with enforcer.guard(order) as guard:
+                assert guard.submitted_notional_usd == 99.5
+            assert [(a["cap"], a["quantity"]) for a in await _audits(halt_repo)] == [
+                ("max_order_quantity_per_instrument", "1")
+            ]
+            return
+        with pytest.raises(CapsViolationError) as caught:
+            async with enforcer.guard(order):
+                pytest.fail("The order was admitted")
+    assert caught.value.cap_type == code
+    assert caught.value.limit == (None if code == LIVE_CAP_REDUCTION_UNPROVEN else 0.1)
     assert await _audits(halt_repo) == []
 
 
