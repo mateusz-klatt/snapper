@@ -734,6 +734,11 @@ async def _expire_and_replace(fired_exit: _FiredExit) -> OrderRequestData:
     dispatcher = OutboxDispatcher(fired_exit.repo, publish_fn=AsyncMock(), dispatch_ttl_s=30.0)
     await dispatcher._dispatch_batch()
     await fired_exit.recover_at_market_price()
+    return await _latest_frame(fired_exit)
+
+
+async def _latest_frame(fired_exit: _FiredExit) -> OrderRequestData:
+    """Return the frame of the newest close of the plan."""
     latest = max(await fired_exit.children(), key=lambda child: child.created_at)
     command = await fired_exit.repo.get_active_create_command_by_client_order_id(
         latest.client_order_id, "kraken"
@@ -838,6 +843,46 @@ async def test_unsent_exit_alerts_from_the_fired_stop_until_it_ends(
     await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
     assert service._halt_retry_state == {}
     assert health == [HealthStatusEnum.WARNING] * 3 + [HealthStatusEnum.HEALTHY]
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["outbox"], indirect=True)
+async def test_fired_stop_alerts_while_its_position_cannot_be_read(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report a fired stop that gets no new order because the database doesn't answer.
+
+    Given: A fired stop whose close expired without being sent.
+    When: Its position can't be read for more than a minute, and then it can again.
+    Then: The plan stays active, the tries are spaced and one alert goes out. Afterwards the
+        stop gets its new order.
+    """
+    await _settle_sibling(fired_exit)
+    monkeypatch.setattr(_ExitClock, "held_at", datetime.now(UTC))
+    service = fired_exit.service
+    health = _record_heartbeats(service)
+    service.plans[fired_exit.plan_id]["position_cycle_public_id"] = str(uuid7())
+    lookup = AsyncMock(side_effect=[OSError("down"), OSError("down"), {"status": "open"}])
+    monkeypatch.setattr(fired_exit.repo, "get_position_cycle_by_public_id", lookup)
+    await fired_exit.wallet.refresh()
+    outbox = OutboxDispatcher(fired_exit.repo, publish_fn=AsyncMock(), dispatch_ttl_s=30.0)
+    await outbox._dispatch_batch()
+
+    for seconds, tries in ((0, 1), (1, 1), (5, 2)):
+        _ExitClock.elapsed += timedelta(seconds=seconds)
+        await service._dispatch_clock_commands(_ExitClock.now(UTC))
+        assert lookup.await_count == tries
+    assert service.plans[fired_exit.plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert len(await fired_exit.children()) == 1
+    assert health == [HealthStatusEnum.WARNING] * 3
+
+    _ExitClock.elapsed += timedelta(seconds=10)
+    await service._dispatch_clock_commands(_ExitClock.now(UTC))
+    assert len(await fired_exit.children()) == 2
+    frame = await _latest_frame(fired_exit)
+    await _end_unsent_exit(fired_exit, frame, "accepted")
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert health[3:] == [HealthStatusEnum.HEALTHY]
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
@@ -1218,6 +1263,8 @@ async def test_fired_protection_rechecks_dispatch_guards(
     assert stored is not None and stored["status"] == expected_status
     is_kept = expected_status == ExecutionPlanStatusEnum.ACTIVE
     assert (fired_exit.plan_id in fired_exit.service.plans) == is_kept
+    is_refusal = blocker == "cycle_unreadable"
+    assert (fired_exit.plan_id in fired_exit.service._halt_retry_state) == is_refusal
     [old] = await fired_exit.children()
     assert old.client_order_id == fired_exit.frame.client_order_id
     fired_exit.venue.create_order.assert_not_awaited()
@@ -1446,9 +1493,11 @@ async def test_failed_protective_revision_retries_link_without_emitting_again(
 ) -> None:
     """Keep the original close even when the atomic link transaction fails.
 
-    Given: The outbox commit succeeds but a plain exception aborts the plan revision.
-    When: The running executor sees the next breach.
-    Then: The original unlinked plan gains one active child without a second emission.
+    Given: The outbox commit succeeds but a plain exception aborts the plan revision, also
+        at the next breach.
+    When: The running executor sees one more breach.
+    Then: The original unlinked plan gains one active child without a second emission. The
+        close is stored, so nothing counts as refused meanwhile.
     """
     repo = plan_halt_repo
     plan_id = await _insert_protective_plan(repo, plan_type="trailing_stop")
@@ -1458,8 +1507,11 @@ async def test_failed_protective_revision_retries_link_without_emitting_again(
     with patch(
         "snapper.data.protective_plan_recovery.close_and_insert_existing",
         side_effect=Exception("write interrupted"),
-    ):
-        await service._handle_tick(topic, _tick(94, datetime.now(UTC)))
+    ) as write:
+        for price in (94, 93.5):
+            await service._handle_tick(topic, _tick(price, datetime.now(UTC)))
+    assert write.await_count == 2
+    assert service._halt_retry_state == {}
     (child,) = await _plan_commands(repo, plan_id)
     before = await repo.get_execution_plan(plan_id, as_of=None)
     assert before is not None and before["status"] == "armed"

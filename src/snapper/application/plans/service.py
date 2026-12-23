@@ -2861,7 +2861,6 @@ class PlanExecutorService(RegisterableProcess):
                 plan is not None
                 and self._is_protective_plan(plan)
                 and plan["mode"] == ExecutionModeEnum.LIVE
-                and plan["status"] == ExecutionPlanStatusEnum.ARMED
                 and not self._extract_child_ids(plan["params"])
             ):
                 await self._record_retryable_halt_block(
@@ -2980,10 +2979,16 @@ class PlanExecutorService(RegisterableProcess):
             async with self._get_plan_lock(public_id):
                 await self._retry_fired_protection(public_id, now)
         except Exception as exc:
-            logger.error("Protective child replacement failed for plan {}: {}", public_id, exc)
+            logger.error("Protective child lookup failed for plan {}: {}", public_id, exc)
 
     async def _retry_fired_protection(self, public_id: str, now: datetime) -> None:
-        """Replace a refused protective child using its original fired terms."""
+        """Replace a refused protective child using its original fired terms.
+
+        Every error after the refused child was found leaves a fired stop without a
+        working order. So it counts as a refusal, with a wait before the next try and
+        an alert after a minute. A failed look for that child doesn't count, because
+        its order may be working.
+        """
         plan = self.plans.get(public_id)
         state = self._halt_retry_state.get(public_id)
         if plan is None or (state is not None and now < state.next_attempt_at):
@@ -2994,16 +2999,20 @@ class PlanExecutorService(RegisterableProcess):
         previous = await load_protective_retry_source(self.repository, plan, children[0])
         if previous is None:
             return
-        if await self._fail_dispatch_for_invalid_route(public_id, plan):
-            return
-        if await self._fail_dispatch_for_missing_capabilities(public_id, plan):
-            return
-        if await self._cancel_dispatch_for_closed_cycle(public_id, plan):
-            return
         try:
+            if (
+                await self._fail_dispatch_for_invalid_route(public_id, plan)
+                or await self._fail_dispatch_for_missing_capabilities(public_id, plan)
+                or await self._cancel_dispatch_for_closed_cycle(public_id, plan)
+            ):
+                return
             current = await self._emit_protective_replacement(plan, previous, now)
         except CapsViolationError as exc:
             await self._record_retryable_halt_block(public_id, exc.cap_type, now)
+            return
+        except Exception as exc:
+            logger.error("Protective child replacement failed for plan {}: {}", public_id, exc)
+            await self._record_retryable_halt_block(public_id, type(exc).__name__, now)
             return
         if current is None:
             await self._refresh_dispatch_state(public_id)
