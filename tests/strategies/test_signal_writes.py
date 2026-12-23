@@ -201,11 +201,17 @@ def _run_apart[T](program: Coroutine[object, object, T]) -> T:
     """Run a program on an event loop of its own, which has to close in time.
 
     A loop that can't close would hang the test run, so it gets a daemon thread.
+    The garbage collector skips the objects of earlier tests meanwhile. Late in a full
+    run there are so many that one collection takes longer than the time limit.
     """
     results: list[T] = []
     process = threading.Thread(target=lambda: results.append(asyncio.run(program)), daemon=True)
-    process.start()
-    process.join(PATIENCE)
+    gc.freeze()
+    try:
+        process.start()
+        process.join(PATIENCE)
+    finally:
+        gc.unfreeze()
     assert results, "the event loop could not close"
     return results[0]
 
