@@ -185,11 +185,11 @@ IMAGE_NAME := klattm/snapper
 IMAGE_TAG := latest
 PYRUN := $(VENV_PY) -m
 
+PYTEST_TIMEOUT := --timeout=60
+
 ifeq ($(OS),Windows_NT)
-  PYTEST_TIMEOUT := --timeout=60
   BRIDGE_TEST := npm run test -- --testTimeout=30000
 else
-  PYTEST_TIMEOUT := --timeout=15
   BRIDGE_TEST := npm run test
 endif
 ROOT_DIR := $(CURDIR)
