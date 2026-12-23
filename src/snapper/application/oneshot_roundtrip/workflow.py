@@ -80,6 +80,7 @@ from snapper.application.trade.live_wallet_admission import wallet_command_admis
 from snapper.core.engine_orders import ENGINE_BUY_ID
 from snapper.core.engine_orders import ENGINE_SELL_ID
 from snapper.core.json_types import JsonObject
+from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.partitioning import compute_shard_key
@@ -87,12 +88,14 @@ from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import oneshot_journal_amounts
+from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
@@ -107,6 +110,17 @@ _HANDLED = AdmissionResult(True, None)
 _IDLE = AdvanceResult(None, None, None)
 _INCIDENT_REPORT_WINDOW = timedelta(hours=1)
 """Age up to which a finished incident is reported, so later restarts stay silent."""
+_ENGINE_BUSY = "engine-pending"
+_EXIT_WAIT_REASONS = EXIT_RETRYABLE_CODES | {_ENGINE_BUSY, "order-in-flight"}
+"""Refusals after which the next poll claims the exit again.
+
+The engine keeps its guard until it hears that its previous order ended, or for a
+minute when that message is lost. No order is stored while the exit waits for it.
+"""
+_UNSENT_RETRY_STATUSES = frozenset({"failed", "rejected", "expired"})
+"""Ends of an unsent exit that another exit may follow. A cancel is a decision and stays final."""
+_FINAL_REFUSALS = LIVE_SUBMIT_REFUSAL_CODES - EXIT_RETRYABLE_CODES
+"""Refusals of a sent-out command that later evidence can't change."""
 _CLAIM_RACE = "uq_oneshot_roundtrip_strategy_name"
 _CLAIM_COLUMN = "oneshot_roundtrip_journal.strategy_name"
 
@@ -194,8 +208,8 @@ async def refuse_oneshot_signal(repository: SQLAlchemyRepository, refusal: Signa
 
     Ensures no claimed BUY or SELL vanishes silently in routing, drawdown, or
     target-already-reached sizing guards without updating the journal. A sell
-    refused with a code in :data:`EXIT_RETRYABLE_CODES` before its
-    deadline returns to ``buy_filled`` so the next poll retries the exit.
+    refused for a reason in ``_EXIT_WAIT_REASONS`` before its deadline returns
+    to ``buy_filled`` so the next poll retries the exit.
 
     Args:
         repository: Repository that owns the journal.
@@ -318,7 +332,7 @@ async def _advance_row(
     if row.phase == PHASE_BUY_FILLED:
         return await _advance_buy_filled(repository, session, row, request)
     if row.phase == PHASE_SELL_SENT:
-        return await _advance_sell_sent(session, row, request)
+        return await _advance_sell_sent(repository, session, row, request)
     return await _commit_incident(session, row, request.now, "unknown-phase")
 
 
@@ -656,17 +670,25 @@ async def _sell_block(
 
 
 async def _advance_sell_sent(
-    session: AsyncSession, row: OneshotRoundtripJournal, request: RoundtripRequest
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    request: RoundtripRequest,
 ) -> AdvanceResult:
-    """Observe the original sell through its exit deadline.
+    """Observe the current sell through the exit deadline.
+
+    A sell that ended before Snapper sent it returns to the poll, which claims
+    a new exit within the same deadline.
 
     Args:
+        repository: Repository that owns the wallet fence.
         session: Reserved write transaction.
         row: Locked sell claim.
         request: Current poll.
 
     Returns:
-        Success, an incident, or idle while the sell is still working.
+        Success, an incident, or idle while the sell is still working or waits
+        for another exit.
     """
     blocked = await _sell_observation_block(session, row, request)
     if blocked is not None:
@@ -677,11 +699,71 @@ async def _advance_sell_sent(
         return await _finish_sell(session, row, request)
     progress = await _fill_progress(session, row, row.sell_command_public_id, "sell")
     buy_progress = await _fill_progress(session, row, row.buy_command_public_id, "buy", False)
+    if progress in _UNSENT_RETRY_STATUSES and await _release_unsent_exit(
+        repository, session, row, request.now
+    ):
+        return AdvanceResult(None, PHASE_BUY_FILLED, None)
     if progress not in {"waiting", "ready"}:
         return await _commit_incident(session, row, request.now, progress)
     if buy_progress not in {"waiting", "ready"}:
         return await _commit_incident(session, row, request.now, buy_progress)
     return AdvanceResult(None, PHASE_SELL_SENT, None)
+
+
+async def _release_unsent_exit(
+    repository: SQLAlchemyRepository,
+    session: AsyncSession,
+    row: OneshotRoundtripJournal,
+    now: datetime,
+) -> bool:
+    """Let another exit follow a sell that provably never left Snapper.
+
+    The executor claims a send under the same wallet fence. Without that claim
+    nothing reached the venue, and closing the reservation here means that a
+    late attempt on the old command can't reach it either. A sell that was
+    claimed for sending, that somebody cancelled, or whose refusal is final
+    keeps its journal reference and ends as an incident.
+
+    Args:
+        repository: Repository that owns the wallet fence.
+        session: Reserved write transaction.
+        row: Locked sell claim whose command has ended.
+        now: Transition time.
+
+    Returns:
+        Whether the exit went back to the poll.
+    """
+    command = await command_by_public_id(session, row.sell_command_public_id)
+    if command is None or command.last_error in _FINAL_REFUSALS:
+        return False
+    await repository._acquire_execution_fence_lock(session, row.wallet_public_id)
+    store = LiveWalletStore(session, canonical_wallet(row.wallet_public_id))
+    client_id = command.client_order_id
+    if await store.has_send_claim(client_id) or not await store.command_failed_before_send(
+        client_id
+    ):
+        return False
+    if await store.has_claimable_reservation(client_id):
+        store.record_fact(client_id, "closed", {"basis": "never_sent"})
+    logger.warning(
+        "One-shot exit {} for {} was never sent and will be tried again: {}",
+        client_id,
+        row.strategy_name,
+        command.last_error or command.status,
+    )
+    await _return_exit_to_poll(session, row, now)
+    return True
+
+
+async def _return_exit_to_poll(
+    session: AsyncSession, row: OneshotRoundtripJournal, now: datetime
+) -> None:
+    """Commit the proven long as waiting for a new exit within the same deadline."""
+    row.phase = PHASE_BUY_FILLED
+    row.sell_signal_public_id = None
+    row.sell_command_public_id = None
+    row.updated_at = now
+    await _commit_session(session)
 
 
 async def _finish_sell(
@@ -1185,7 +1267,7 @@ async def _buy_block(
     if pinned is not None:
         return pinned
     if request.engine_in_flight or request.engine_pending is not None:
-        return "engine-pending"
+        return _ENGINE_BUSY
     if Decimal(str(request.engine_position_qty)) != 0:
         return "engine-position"
     if not fresh_venue_time(row.buy_price_source_at, request.now):
@@ -1219,8 +1301,7 @@ async def _admit_sell(
         The handled result, with a command id when the insert commits.
     """
     if request.engine_in_flight or request.engine_pending is not None:
-        await _commit_incident(session, row, locked_now, "engine-pending")
-        return _HANDLED
+        return await _refuse_admitted_leg(session, row, "sell", _ENGINE_BUSY, locked_now)
     if not projection_matches(
         Decimal(str(request.engine_position_qty)), stored_decimal(row.quantity_text)
     ):
@@ -1464,11 +1545,11 @@ async def _refuse_admitted_leg(
     """End the round trip on a refusal, or release the exit claim for another poll.
 
     The sell only closes the proven long. An unreadable halt latch, a
-    reduction that is not provable yet, an unresolved order on the scope, or
-    wallet evidence that is stale or unreadable returns the journal to
-    ``buy_filled``, so the next poll claims the exit again with fresh evidence
-    until the exit deadline. Every other refusal, and any refusal of the buy,
-    is an incident.
+    reduction that is not provable yet, an unresolved order on the scope,
+    wallet evidence that is stale or unreadable, or an engine that still holds
+    its previous order returns the journal to ``buy_filled``, so the next poll
+    claims the exit again with fresh evidence until the exit deadline. Every
+    other refusal, and any refusal of the buy, is an incident.
 
     Args:
         session: Reserved write transaction.
@@ -1480,14 +1561,11 @@ async def _refuse_admitted_leg(
     Returns:
         The handled result after commit.
     """
-    if side == "buy" or reason not in EXIT_RETRYABLE_CODES:
+    if side == "buy" or reason not in _EXIT_WAIT_REASONS:
         await _commit_incident(session, row, now, reason)
         return _HANDLED
     logger.warning("One-shot exit for {} waits for the next poll: {}", row.strategy_name, reason)
-    row.phase = PHASE_BUY_FILLED
-    row.sell_signal_public_id = None
-    row.updated_at = now
-    await _commit_session(session)
+    await _return_exit_to_poll(session, row, now)
     return _HANDLED
 
 

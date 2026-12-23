@@ -141,9 +141,16 @@ deadline. The quantity and the cap are finite decimals, the quantity is
 greater than zero and at most one, the cap is at least the quantity, and
 both texts fit the journal columns.
 
-The strategy does not retry a leg and does not cancel a working venue order.
-A partial fill, rejection, halt, stale price, cash-proof failure, leftover
-inventory, or deadline finishes the row as `done` with outcome `incident`.
+The strategy does not retry the buy and does not cancel a working venue order.
+It sells again only when the journal can prove that the previous sell never left
+Snapper: the command ended as `failed`, `rejected` or `expired`, and its wallet
+reservation was never claimed for sending. The poll then closes that reservation
+for good, so a late attempt on the old command is refused, and the row returns to
+`buy_filled` with its original exit deadline. A sell is not repeated if it was
+claimed for sending, if somebody cancelled it, or if later evidence can't change
+its refusal, for example because it is larger than the holding.
+Any other rejection, a partial fill, halt, stale price, cash-proof failure,
+leftover inventory, or deadline finishes the row as `done` with outcome `incident`.
 The process then stays idle until an operator disables it. The operator
 reconciles any remaining order or inventory, including a fill that arrives
 after the deadline. Cancelling a venue order that is still working is a
@@ -164,8 +171,10 @@ remainder at the venue for the operator to reconcile.
 
 The exit is one market sell with no leverage and `reduce_only` left false.
 The EUR cap values the buy at its journaled limit and the sell at a
-fresh mark with the market buffer. A refused leg records a journal
-incident.
+fresh mark with the market buffer. A refused buy records a journal
+incident. A refused sell waits for the next poll if the refusal can clear by
+itself, for example while the engine has not heard yet how its previous order
+ended. Any other refused sell is an incident too.
 
 The executor publishes the credential revision it loaded at startup. Before
 enabling the strategy, record an attestation for that exact revision with

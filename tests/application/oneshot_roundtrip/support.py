@@ -29,6 +29,7 @@ from snapper.application.oneshot_roundtrip.venue import _key
 from snapper.application.trade import live_cap_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
@@ -377,6 +378,16 @@ async def observe_wallet_inventory(repository: SQLAlchemyRepository, quantity: D
         now = datetime.now(UTC)
         evidence = WalletEvidence({"BTC": quantity}, {})
         store.record_snapshot(now, WalletSnapshot(now, ACCOUNT_A, evidence))
+        await session.commit()
+
+
+async def record_reservation_fact(
+    repository: SQLAlchemyRepository, client_id: str, fact: str, detail: JsonObject | None = None
+) -> None:
+    """Store one step in the life of a reservation under the real wallet fence."""
+    async with repository.live_wallet_writer(WALLET) as session:
+        store = await LiveWalletStore.open(session, WALLET)
+        store.record_fact(client_id, fact, detail)
         await session.commit()
 
 

@@ -4,6 +4,7 @@ from uuid import uuid7
 
 import pytest
 
+from snapper.data.models import LiveWalletReservation
 from snapper.data.models import VenueEvent
 from snapper.data.repository import OneshotScope
 from snapper.data.repository import SQLAlchemyRepository
@@ -14,6 +15,7 @@ from tests.application.oneshot_roundtrip.support import INSTRUMENT
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import WALLET
 from tests.application.oneshot_roundtrip.support import persist
+from tests.application.oneshot_roundtrip.support import record_reservation_fact
 from tests.application.oneshot_roundtrip.support import shard_key
 
 SCOPE = OneshotScope(wallet_public_id=WALLET, exchange=EXCHANGE, instrument=INSTRUMENT)
@@ -103,4 +105,85 @@ async def test_acceptance_without_exact_terminal_fill_stays_unresolved(
     await persist(repo, unknown)
     async with repo.session() as session:
         assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == unknown.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+async def _refused(
+    repo: SQLAlchemyRepository, event_type: str, facts: tuple[str, ...]
+) -> VenueEvent:
+    """Store the refusal of a reserved order and what its reservation went through."""
+    await persist(
+        repo,
+        LiveWalletReservation(wallet_id=WALLET, client_id="client-order", intent={}, upper_eur="1"),
+    )
+    for fact in facts:
+        await record_reservation_fact(repo, "client-order", fact)
+    refusal = venue_event(event_type, None, "client-order")
+    await persist(repo, refusal)
+    return refusal
+
+
+@pytest.mark.parametrize(
+    "event_type", ["order_rejected", "order_breaker_open", "order_interlock_blocked"]
+)
+async def test_refusal_of_an_order_that_never_left_is_resolved(
+    repo: SQLAlchemyRepository, event_type: str
+) -> None:
+    """Ignore the refusal of an order that can't reach the venue any more.
+
+    Given: A refused order whose reservation closed without a send claim.
+    When: The scope is read for open orders and for its watermark.
+    Then: The refusal asks for neither, because nothing can follow it.
+    """
+    await _refused(repo, event_type, ("closed",))
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
+
+
+@pytest.mark.parametrize(
+    ("event_type", "facts"),
+    [
+        ("order_rejected", ()),
+        ("order_rejected", ("started",)),
+        ("order_rejected", ("started", "closed")),
+        ("order_submit_unknown", ("closed",)),
+    ],
+    ids=["still-reserved", "claimed", "claimed-and-closed", "unknown-outcome"],
+)
+async def test_refusal_that_may_have_reached_the_venue_stays_unresolved(
+    repo: SQLAlchemyRepository, event_type: str, facts: tuple[str, ...]
+) -> None:
+    """Count an order whose reservation doesn't prove that it never left.
+
+    Given: An event without a status for an order that is still reserved, was claimed
+        for sending, or has an unknown submit outcome.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and its event has to be covered.
+    """
+    event = await _refused(repo, event_type, facts)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+@pytest.mark.parametrize("accepted_first", [True, False], ids=["before", "after"])
+async def test_acceptance_beside_a_refusal_stays_unresolved(
+    repo: SQLAlchemyRepository, accepted_first: bool
+) -> None:
+    """Count an order again when the venue accepted what Snapper refused.
+
+    Given: A refused order whose reservation closed without a send claim.
+    When: An acceptance of the same order lands before or after the refusal.
+    Then: The acceptance keeps the scope busy, whatever the reservation says.
+    """
+    accepted = venue_event("order_accepted", "venue-order", "client-order")
+    if accepted_first:
+        await persist(repo, accepted)
+    await _refused(repo, "order_rejected", ("closed",))
+    if not accepted_first:
+        await persist(repo, accepted)
+    async with repo.session() as session:
+        watermark = await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT)
+        assert watermark == accepted.id
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1

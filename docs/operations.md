@@ -2481,7 +2481,8 @@ follows when the TTL ends depends on the order:
 
 - A bracket or trailing stop gets a fresh child.
 - A paired compensation reopens its leg, and a later scan stores a new order.
-- A one-shot exit ends the round trip as an incident. The position stays open.
+- A one-shot exit goes back to the next poll, which stores a new order until the exit
+    deadline. After the deadline the round trip is an incident and the position stays open.
 - Any other closing order fails.
 
 1. Check the order and remaining position at Kraken. A sibling can hold back
