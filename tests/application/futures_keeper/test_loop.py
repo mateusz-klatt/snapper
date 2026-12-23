@@ -14,13 +14,16 @@ from unittest.mock import AsyncMock
 import pytest
 from loguru import logger
 
+import snapper.infrastructure.exchanges.kraken_futures_keeper_venue as connection
 from snapper.application.futures_keeper import loop
+from snapper.application.futures_keeper.database import DATABASE_PATIENCE
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperLook
@@ -682,6 +685,19 @@ async def test_hanging_call_does_not_stop_the_other_contract(
     monkeypatch.setattr(loop, "CALL_PATIENCE", 0.01)
     await world.passes("15:00")
     assert world.kraken.sizes[ETH] == 0
+
+
+def test_waiting_times_fit_together() -> None:
+    """Keep the limits in the order that the loop relies on.
+
+    Given: Three calls to the database between the decision and an opening order, and a
+        connection to Kraken with a limit of its own.
+    When: Each call takes as long as it may.
+    Then: The order can still leave in time, and the connection answers before the loop
+        gives up on it.
+    """
+    assert SEND_WINDOW.total_seconds() > 3 * DATABASE_PATIENCE
+    assert connection._TIME_LIMIT.total_seconds() < loop.CALL_PATIENCE
 
 
 async def test_wrong_request_opens_nothing(world: _World) -> None:
