@@ -1,6 +1,8 @@
 """Exercise the journal through the managed signal, outbox, and executor rails."""
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -440,6 +442,41 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     run.executor._credential_version = run.revision
     run.executor.repository = None
     assert run.executor._create_supervised_tasks(False) == []
+
+
+async def test_evidence_worker_counts_the_samples_of_the_loss_worker(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Let the loss guard's own count decide when the evidence is read again.
+
+    Given: A Kraken executor whose loss guard has stored three valid samples.
+    When: The evidence worker starts, the guard stores one more, and the executor stops.
+    Then: The worker sees each of these changes.
+    """
+    run = await _roundtrip(repo, monkeypatch)
+    monkeypatch.setattr(
+        ExchangeExecutorService, "_create_supervised_tasks", MagicMock(side_effect=lambda _: [])
+    )
+    sampler = MagicMock(valid_samples=3, run=AsyncMock())
+    monkeypatch.setattr(
+        "snapper.messaging.executors.kraken.LiveLossSampler", MagicMock(return_value=sampler)
+    )
+    seen: list[tuple[int, bool]] = []
+
+    async def keep(
+        _: Callable[[], Awaitable[bool]],
+        valid_samples: Callable[[], int],
+        running: Callable[[], bool],
+    ) -> None:
+        seen.append((valid_samples(), running()))
+        sampler.valid_samples += 1
+        seen.append((valid_samples(), running()))
+        run.executor.running = False
+        seen.append((valid_samples(), running()))
+
+    monkeypatch.setattr("snapper.messaging.executors.kraken.keep_venue_evidence", keep)
+    await asyncio.gather(*run.executor._create_supervised_tasks(False))
+    assert seen == [(3, True), (4, True), (4, False)]
 
 
 async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(

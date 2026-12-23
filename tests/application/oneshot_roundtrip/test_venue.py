@@ -345,6 +345,30 @@ async def test_loss_guard_gets_its_sample_between_two_rounds(
     assert events.count("look") == (4 if asked else 9)
 
 
+async def test_sample_from_inside_a_round_does_not_open_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wait for a loss sample that was stored after the round.
+
+    Given: A loss guard whose sample ends while a round of reads is under way.
+    When: The executor looks again and no further sample comes.
+    Then: No second round starts.
+    """
+    monkeypatch.setattr(venue, "_LOOP_PAUSE", 0.0)
+    events: list[str] = []
+    looks = iter(range(5))
+
+    async def refresh() -> bool:
+        """Finish a loss sample and then the round itself."""
+        events.extend(["sample", "round"])
+        return True
+
+    await keep_venue_evidence(
+        refresh, lambda: events.count("sample"), lambda: next(looks, None) is not None
+    )
+    assert events == ["sample", "round"]
+
+
 async def test_loss_guard_that_cannot_read_does_not_hold_the_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
