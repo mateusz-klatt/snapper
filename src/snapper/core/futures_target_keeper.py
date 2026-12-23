@@ -394,6 +394,10 @@ class KeeperWait:
     reason: str
 
 
+UNREAD: Final[KeeperWait] = KeeperWait("Kraken could not be read")
+"""Everything else allows the opening order. Only Kraken's numbers are missing."""
+
+
 @dataclass(frozen=True, slots=True)
 class KeeperWish:
     """The position that the strategy or an operator wants.
@@ -886,7 +890,7 @@ def _open(
     if look.obstacle is not None:
         return KeeperWait(look.obstacle)
     if position is None or account is None:
-        return KeeperWait("Kraken could not be read")
+        return UNREAD
     price = account.last_price
     size = plan.size_at(price, wish.size) if price > 0 else _NOTHING
     obstacle = _find_obstacle(plan, look, position, account, size)

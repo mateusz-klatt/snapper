@@ -122,3 +122,10 @@ class KeeperTables:
         """
         async with asyncio.timeout(DATABASE_PATIENCE):
             return await store_records(self._repository, records)
+
+    async def turn_off(self) -> None:
+        """Set the switch to off, so that nothing is opened any more, also after a restart."""
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            await self._settings.update_setting(
+                FUTURES_KEEPER_SWITCH, "off", updated_by="futures_keeper"
+            )

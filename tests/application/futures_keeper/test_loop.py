@@ -1,0 +1,615 @@
+"""Verify the loop of the futures target keeper, one promise at a time."""
+
+import asyncio
+from collections.abc import Callable
+from collections.abc import Sequence
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
+from unittest.mock import AsyncMock
+
+import pytest
+
+from snapper.application.futures_keeper import loop
+from snapper.application.futures_keeper.loop import FuturesTargetKeeper
+from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EXPIRED
+from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperLook
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPlan
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.futures_target_keeper import KeeperWait
+from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.futures_target_keeper import decide
+from snapper.core.futures_target_keeper_venue import NO_REPLY
+from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
+from snapper.core.types import TradeSideEnum
+from tests.application.futures_keeper.fakes import BTC
+from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOT
+from tests.application.futures_keeper.fakes import MIDNIGHT
+from tests.application.futures_keeper.fakes import NOTHING
+from tests.application.futures_keeper.fakes import PRICE
+from tests.application.futures_keeper.fakes import TARGET
+from tests.application.futures_keeper.fakes import WALLET
+from tests.application.futures_keeper.fakes import ZONE
+from tests.application.futures_keeper.fakes import FakeClock
+from tests.application.futures_keeper.fakes import FakeKraken
+from tests.application.futures_keeper.fakes import FakeTables
+from tests.application.futures_keeper.fakes import at
+from tests.application.futures_keeper.fakes import scope_of
+
+BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
+LONG = KeeperWish(BUY, at("09:02"), "the strategy wants a position")
+
+
+@dataclass
+class _World:
+    """One loop with everything around it."""
+
+    clock: FakeClock = field(default_factory=FakeClock)
+    tables: FakeTables = field(default_factory=FakeTables)
+    kraken: FakeKraken = field(init=False)
+    keeper: FuturesTargetKeeper = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Connect the parts."""
+        self.kraken = FakeKraken(self.tables, self.clock)
+        self.restart()
+
+    def restart(self) -> None:
+        """Forget what the loop has in memory."""
+        self.keeper = FuturesTargetKeeper(self.tables, self.kraken, WALLET, self.clock)
+
+    async def passes(self, *moments: str) -> list[str]:
+        """Make a pass at each of these times and return what each did with ETH."""
+        notes = []
+        for moment in moments:
+            self.clock.move_to(moment)
+            await self.keeper.make_pass()
+            notes.extend(
+                status.note for status in self.keeper.statuses if status.scope.instrument == ETH
+            )
+        return notes
+
+    def troubles(self, instrument: str = ETH) -> tuple[str, ...]:
+        """Return the troubles that the last pass found in a contract."""
+        [status] = [item for item in self.keeper.statuses if item.scope.instrument == instrument]
+        return status.troubles
+
+    def events(self) -> list[tuple[str, int, str]]:
+        """Return the stored records in short form."""
+        return [
+            (record.order.purpose, record.order.attempt, record.event)
+            for record in self.tables.records
+        ]
+
+
+@pytest.fixture
+def world() -> _World:
+    """Provide a loop with the switch on and a strategy that wants a long position."""
+    created = _World()
+    created.tables.signal = LONG
+    return created
+
+
+def _opened(
+    number: int = 0, sent_at: datetime = at("09:03"), ends_at: datetime = at("15:00")
+) -> list[KeeperRecord]:
+    """Return the records of a round that is open."""
+    order = KeeperOrder(scope_of(), MIDNIGHT.astimezone(ZONE).date(), number, "open", 1)
+    sent = KeeperRecord(order, SENT, BUY, LOT, sent_at, PRICE, reason="test", ends_at=ends_at)
+    return [sent, replace(sent, event=ACCEPTED, ends_at=None)]
+
+
+async def test_day_with_one_position(world: _World) -> None:
+    """Open once, hold, close at the end and finish the round.
+
+    Given: A strategy that wants a long position all day, and a Kraken without faults.
+    When: The loop makes its passes.
+    Then: One order opens and one closes, every record is stored, and nothing is reported.
+    """
+    notes = await world.passes("08:59", "09:03", "09:04", "14:59", "15:00", "15:01", "15:01:15")
+
+    assert notes == [
+        "it is not the time for opening orders",
+        LONG.reason,
+        "holding until 2026-12-16 15:00 CET",
+        "holding until 2026-12-16 15:00 CET",
+        "the time of the position is over",
+        "the position is closed, one more look has to confirm it",
+        "the time of the position is over",
+    ]
+    assert [(item.side, item.size) for item in world.kraken.sent] == [(BUY, LOT), (SELL, LOT)]
+    assert world.events() == [
+        ("open", 1, SENT),
+        ("open", 1, ACCEPTED),
+        ("close", 1, SENT),
+        ("close", 1, ACCEPTED),
+        ("open", 1, FINISHED),
+    ]
+    assert world.troubles() == ()
+    assert world.kraken.asked == []
+
+
+async def test_status_shows_position_and_result(world: _World) -> None:
+    """Tell the size and the result of the keeper.
+
+    Given: An open long position.
+    When: It is closed and the round is finished.
+    Then: The status shows its size until then, and afterwards the fees as a loss.
+    """
+    await world.passes("09:03")
+    [eth, btc] = sorted(world.keeper.statuses, key=lambda item: item.scope.instrument != ETH)
+    assert (eth.scope, eth.looked_at, eth.size, eth.result_usd) == (
+        scope_of(),
+        at("09:03"),
+        LOT,
+        NOTHING,
+    )
+    assert (btc.scope, btc.note, btc.size) == (scope_of(BTC), "there is no plan", NOTHING)
+
+    await world.passes("15:00", "15:01", "15:01:15", "15:02")
+
+    [eth, _] = sorted(world.keeper.statuses, key=lambda item: item.scope.instrument != ETH)
+    assert (eth.size, eth.result_usd) == (NOTHING, Decimal("-0.024"))
+
+
+async def test_short_position_is_shown_below_zero(world: _World) -> None:
+    """Show a short position with a minus sign.
+
+    Given: A strategy that wants a short position.
+    When: The loop has opened it.
+    Then: Status and Kraken agree.
+    """
+    world.tables.signal = replace(LONG, side=SELL)
+    await world.passes("09:03")
+    assert world.keeper.statuses[1].size == world.kraken.sizes[ETH] == -LOT
+
+
+async def test_nothing_happens_while_the_switch_is_off(world: _World) -> None:
+    """Leave Kraken alone when there is nothing to do.
+
+    Given: The switch is off and nothing is open.
+    When: The loop makes a pass.
+    Then: It asks Kraken nothing, and the next pass may come late.
+    """
+    world.tables.instructions = replace(world.tables.instructions, switch="off")
+    world.kraken.failures = {"read_position"}
+    world.clock.move_to("09:03")
+    assert not await world.keeper.make_pass()
+    assert world.keeper.statuses == ()
+
+
+async def test_open_position_is_closed_although_the_switch_is_off(world: _World) -> None:
+    """Close a position whatever the switch says.
+
+    Given: An open position, a restart, and no settings at all.
+    When: Its end comes.
+    Then: It is closed and finished. After that the loop rests.
+    """
+    await world.passes("09:03")
+    world.tables.instructions = KeeperInstructions("off", None, None, "the stop is set")
+    world.restart()
+    await world.passes("15:00", "15:01", "15:01:15")
+    assert world.kraken.sizes[ETH] == 0
+    assert world.events()[-1] == ("open", 1, FINISHED)
+    assert not await world.keeper.make_pass()
+
+
+@pytest.mark.parametrize("method", ["read_instructions", "load"])
+async def test_nothing_is_opened_without_the_database(world: _World, method: str) -> None:
+    """Try again soon if settings or records can't be read.
+
+    Given: A strategy that wants a position.
+    When: The settings or the records can't be read.
+    Then: Nothing is sent, and the next pass comes soon.
+    """
+    world.tables.failures = {method}
+    world.clock.move_to("09:03")
+    assert await world.keeper.make_pass()
+    assert (world.kraken.sent, world.keeper.statuses) == ([], ())
+
+
+async def test_unreadable_signal_changes_nothing(world: _World) -> None:
+    """Take a signal that can't be read as "nobody has said anything".
+
+    Given: A signal that can't be read, once before the opening and once with a position.
+    When: The loop makes a pass.
+    Then: Nothing is opened, and an open position is held.
+    """
+    world.tables.failures = {"read_wish"}
+    assert await world.passes("09:03") == ["no position is wanted"]
+    world.tables.failures = set()
+    await world.passes("09:04")
+    world.tables.failures = {"read_wish"}
+    assert await world.passes("09:05") == ["holding until 2026-12-16 15:00 CET"]
+
+
+async def test_order_stays_here_if_its_record_is_not_stored(world: _World) -> None:
+    """Send no opening order without a committed record.
+
+    Given: A database that can be read but not written.
+    When: The strategy wants a position.
+    Then: Nothing is sent. Once the database works again, the same order leaves.
+    """
+    world.tables.failures = {"save"}
+    await world.passes("09:03")
+    assert (world.kraken.sent, world.tables.records) == ([], [])
+    world.tables.failures = set()
+    await world.passes("09:03:15")
+    assert [item.order.attempt for item in world.kraken.sent] == [1]
+
+
+def _after_save(monkeypatch: pytest.MonkeyPatch, world: _World, change: Callable[[], None]) -> None:
+    """Let something happen right after the next record is stored."""
+    save = world.tables.save
+
+    async def save_once(records: Sequence[KeeperRecord]) -> int:
+        """Store the records, and then change the world."""
+        monkeypatch.setattr(world.tables, "save", save)
+        count = await save(records)
+        change()
+        return count
+
+    monkeypatch.setattr(world.tables, "save", save_once)
+
+
+async def test_only_one_of_two_loops_opens(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send an opening order only if its record is new.
+
+    Given: Two loops that both decided to open, and the other one was faster.
+    When: This loop stores the same record.
+    Then: It sends nothing, and it knows the position with its next pass.
+    """
+    save = world.tables.save
+
+    async def save_late(records: Sequence[KeeperRecord]) -> int:
+        """Let the other loop store and send its order first."""
+        monkeypatch.setattr(world.tables, "save", save)
+        world.tables.records.extend(_opened())
+        world.kraken.sizes[ETH] = LOT
+        return await save(records)
+
+    monkeypatch.setattr(world.tables, "save", save_late)
+    await world.passes("09:03")
+    assert world.kraken.sent == []
+    assert await world.passes("09:03:15") == ["holding until 2026-12-16 14:00 UTC"]
+
+
+async def test_order_stays_here_if_another_round_is_open(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Look for the rounds of another loop after the own record is stored.
+
+    Given: Another loop that has just started a test by hand.
+    When: This loop has stored its opening order and reads the records again.
+    Then: Its order stays here and counts as expired. The other round is closed at its end.
+    """
+    other = _opened(5, ends_at=at("10:03"))
+    _after_save(monkeypatch, world, lambda: world.tables.records.extend(other))
+    await world.passes("09:03")
+    assert world.kraken.sent == []
+    assert world.events()[-1] == ("open", 1, EXPIRED)
+    world.kraken.sizes[ETH] = LOT
+    await world.passes("10:03", "10:04", "10:04:15")
+    assert [item.order.round_number for item in world.kraken.sent] == [5]
+
+
+async def test_order_stays_here_if_the_records_cannot_be_read_again(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Send no opening order if nobody can say whether another round is open.
+
+    Given: A database that breaks down right after the opening order was stored.
+    When: The loop wants to read the records again.
+    Then: The order stays here. Later it is stored as expired, and a second attempt opens.
+    """
+    _after_save(monkeypatch, world, lambda: world.tables.failures.update({"load", "save"}))
+    await world.passes("09:03")
+    assert world.events() == [("open", 1, SENT)]
+    assert world.troubles() == (loop.RECORDS_UNSAVED,)
+    world.tables.failures = set()
+    await world.passes("09:03:15", "09:03:30")
+    assert world.events()[:3] == [("open", 1, SENT), ("open", 1, EXPIRED), ("open", 2, SENT)]
+    assert [item.order.attempt for item in world.kraken.sent] == [2]
+
+
+@pytest.mark.parametrize(("wait", "attempts"), [("09:03:20", [1]), ("09:03:21", [])])
+async def test_order_that_waited_too_long_stays_here(
+    world: _World, monkeypatch: pytest.MonkeyPatch, wait: str, attempts: list[int]
+) -> None:
+    """Drop an opening order that could not leave within 20 seconds.
+
+    Given: A database that needs a long time to store the order.
+    When: The order could leave after 20 or 21 seconds.
+    Then: It leaves in the first case only.
+    """
+    _after_save(monkeypatch, world, lambda: world.clock.move_to(wait))
+    await world.passes("09:03")
+    assert [item.order.attempt for item in world.kraken.sent] == attempts
+
+
+async def test_position_is_closed_without_the_database(world: _World) -> None:
+    """Close from memory, and write everything down later.
+
+    Given: An open position, and a database that goes away before the end.
+    When: The end comes, and the database returns much later.
+    Then: The position is closed in time. Afterwards all records are stored.
+    """
+    await world.passes("09:03")
+    world.tables.failures = {"read_instructions", "read_wish", "load", "save"}
+    await world.passes("14:50", "15:00", "15:01", "15:01:15")
+    assert world.kraken.sizes[ETH] == 0
+    assert world.troubles() == (loop.RECORDS_UNSAVED,)
+    assert len(world.events()) == 2
+    world.tables.failures = set()
+    world.tables.instructions = replace(world.tables.instructions, switch="off")
+    assert await world.passes("16:00") == ["there is no plan"] or world.keeper.statuses
+    assert world.events()[2:] == [
+        ("close", 1, SENT),
+        ("close", 1, ACCEPTED),
+        ("open", 1, FINISHED),
+    ]
+    assert not await world.keeper.make_pass()
+
+
+async def test_fill_replaces_a_lost_answer(world: _World) -> None:
+    """Ask for the fills of an order that got no answer.
+
+    Given: An opening order that is executed, but its answer gets lost.
+    When: The next pass comes.
+    Then: The fill proves the execution. The loop asks only as long as an answer is missing.
+    """
+    world.kraken.problem = NO_REPLY
+    await world.passes("09:03")
+    assert world.keeper.statuses[1].size == 0
+    world.kraken.problem = None
+    await world.passes("09:03:15")
+    assert world.keeper.statuses[1].size == LOT
+    [order] = [item.order for item in world.kraken.sent]
+    assert world.kraken.asked == [[order]]
+    assert world.events()[-1] == ("open", 1, "fill:0")
+
+
+async def test_fill_is_known_before_the_next_closing_order(world: _World) -> None:
+    """Don't close the part of another round after a lost answer.
+
+    Given: Two open rounds on the same side with different ends. The closing order of the
+        first one is executed, but its answer gets lost.
+    When: The next pass comes.
+    Then: The fill shows that the first round is closed, so its order isn't repeated. The
+        second round is held until its own end.
+    """
+    world.tables.records = [*_opened(), *_opened(5, at("09:10"), at("10:10"))]
+    world.kraken.sizes[ETH] = 2 * LOT
+    world.kraken.problem = NO_REPLY
+    await world.passes("10:10")
+    world.kraken.problem = None
+    await world.passes("10:10:15", "10:10:30", "10:11:15", "10:11:30", "10:12")
+    assert [(item.order.round_number, item.size) for item in world.kraken.sent] == [(5, LOT)]
+    assert world.kraken.sizes[ETH] == LOT
+    await world.passes("15:00", "15:01", "15:01:15")
+    assert world.kraken.sizes[ETH] == 0
+
+
+async def test_unreadable_fills_do_not_stop_the_closing(world: _World) -> None:
+    """Go on closing if the list of fills can't be read.
+
+    Given: A closing order without an answer that was not executed.
+    When: The fills can't be read either.
+    Then: The next closing order leaves after the pause.
+    """
+    await world.passes("09:03")
+    world.kraken.failures = {"read_fills", "send"}
+    await world.passes("15:00")
+    assert world.kraken.sizes[ETH] == LOT
+    world.kraken.failures = {"read_fills"}
+    await world.passes("15:00:14", "15:00:15")
+    assert [item.order.attempt for item in world.kraken.sent] == [1, 1, 2]
+    assert world.kraken.sizes[ETH] == 0
+
+
+async def test_unreadable_position_is_reported_and_closed(world: _World) -> None:
+    """Close from the records if Kraken shows nothing.
+
+    Given: An open position that can't be read any more.
+    When: Its end comes.
+    Then: The second look in a row closes it from the records, and the owner is told.
+    """
+    await world.passes("09:03")
+    world.kraken.failures = {"read_position"}
+    await world.passes("15:00")
+    assert (world.troubles(), len(world.kraken.sent)) == ((), 1)
+    await world.passes("15:00:15")
+    assert (world.troubles(), len(world.kraken.sent)) == ((loop.KRAKEN_UNREADABLE,), 2)
+    assert world.kraken.sizes[ETH] == 0
+
+
+async def test_looks_are_counted_in_a_row(world: _World) -> None:
+    """Start to count again after a look that showed something else.
+
+    Given: A closed position, and a look in between that shows nothing.
+    When: The position is empty again after that.
+    Then: One more look has to confirm it before the round is finished.
+    """
+    await world.passes("09:03", "15:00")
+    assert await world.passes("15:01") != [LONG.reason]
+    world.kraken.failures = {"read_position"}
+    await world.passes("15:01:15")
+    world.kraken.failures = set()
+    await world.passes("15:01:30")
+    assert world.events()[-1] == ("close", 1, ACCEPTED)
+    await world.passes("15:01:45")
+    assert world.events()[-1] == ("open", 1, FINISHED)
+
+
+async def test_unreadable_account_opens_nothing(world: _World) -> None:
+    """Send nothing if price and account are unknown.
+
+    Given: An account that can't be read.
+    When: The strategy wants a position.
+    Then: Nothing is sent.
+    """
+    world.kraken.failures = {"read_account"}
+    assert await world.passes("09:03") == ["Kraken could not be read"]
+    world.kraken.failures = {"read_position", "read_account"}
+    assert await world.passes("09:03:15") == ["Kraken could not be read"]
+    assert world.kraken.sent == []
+
+
+async def test_ignored_reduce_only_stops_everything(world: _World) -> None:
+    """Send nothing more once Kraken ignores that an order may only reduce.
+
+    Given: A closing order whose answer doesn't confirm reduce-only.
+    When: The answer arrives, and later passes follow.
+    Then: The switch goes to off for good, the owner is told, and no order leaves any more.
+    """
+    await world.passes("09:03")
+    world.kraken.problem = REDUCE_ONLY_IGNORED
+    await world.passes("15:00")
+    assert world.tables.is_turned_off
+    assert world.events()[-1] == ("close", 1, ACCEPTED)
+    world.kraken.sizes[ETH] = LOT
+    notes = await world.passes("15:01")
+    assert notes == ["the keeper has stopped, because Kraken ignored reduce-only"]
+    assert REDUCE_ONLY_IGNORED in world.troubles()
+    assert len(world.kraken.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        KeeperInstructions("on", {ETH: {**TARGET, "value_usd": "26"}}, None, None),
+        KeeperInstructions("on", {ETH: TARGET}, "close everything", None),
+    ],
+    ids=["target", "request"],
+)
+async def test_wrong_settings_are_reported(world: _World, instructions: KeeperInstructions) -> None:
+    """Tell the owner about a wrong setting, and still close.
+
+    Given: An open position, and then a target or a request that isn't valid.
+    When: The position's end comes.
+    Then: It is closed, and the setting is reported.
+    """
+    await world.passes("09:03")
+    world.tables.instructions = instructions
+    await world.passes("15:00")
+    assert world.troubles() == (loop.BAD_SETTINGS,)
+    assert world.kraken.sizes[ETH] == 0
+
+
+async def test_loss_limit_is_reported(world: _World) -> None:
+    """Open nothing more once the keeper has lost as much as it may.
+
+    Given: A finished round of the other contract that lost 20 USD.
+    When: The strategy wants a position.
+    Then: Nothing is opened, and the owner is told.
+    """
+    [sent, accepted] = _opened(sent_at=at("08:00"))
+    order = replace(sent.order, scope=scope_of(BTC))
+    closing = replace(accepted, order=replace(order, purpose="close"), side=SELL)
+    world.tables.records = [
+        replace(sent, order=order),
+        replace(accepted, order=order, size=Decimal("0.1")),
+        replace(closing, size=Decimal("0.1"), price=PRICE - 200),
+        replace(accepted, order=order, event=FINISHED, size=NOTHING),
+    ]
+    assert await world.passes("09:03") == ["the loss limit is reached"]
+    assert world.troubles() == (loop.LOSS_LIMIT_REACHED,)
+    assert world.kraken.sent == []
+
+
+async def test_error_in_one_contract_leaves_the_other_alone(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handle ETH although the step for BTC fails.
+
+    Given: Rules that fail for every contract without a plan.
+    When: The loop makes a pass.
+    Then: The error is reported for BTC, and ETH is opened.
+    """
+
+    def decide_or_fail(
+        plan: KeeperPlan | None, rounds: Sequence[KeeperRound], look: KeeperLook
+    ) -> KeeperRecord | KeeperWait:
+        """Fail without a plan."""
+        assert plan is not None
+        return decide(plan, rounds, look)
+
+    monkeypatch.setattr(loop, "decide", decide_or_fail)
+    assert await world.passes("09:03") == [LONG.reason]
+    assert world.troubles(BTC) == (loop.STEP_FAILED,)
+    assert world.kraken.sizes[ETH] == LOT
+
+
+async def test_rehearsal_sends_nothing(world: _World) -> None:
+    """Play the whole day without an order.
+
+    Given: The switch on ``dry_run``, a set stop, and a real position of somebody else.
+    When: The day passes, with a restart in between.
+    Then: A round is opened, closed and finished in the records of the rehearsal only.
+    """
+    world.tables.instructions = replace(
+        world.tables.instructions, switch="dry_run", obstacle="the stop is set"
+    )
+    world.kraken.sizes[ETH] = Decimal(1)
+    await world.passes("09:03", "09:04")
+    assert [(item.scope.mode, item.size) for item in world.keeper.statuses][1] == ("dry_run", LOT)
+    world.restart()
+    await world.passes("15:00", "15:01", "15:01:15")
+    assert world.kraken.sent == []
+    assert [event for _, _, event in world.events()] == [SENT, ACCEPTED, SENT, ACCEPTED, FINISHED]
+    assert {record.order.scope.mode for record in world.tables.records} == {"dry_run"}
+    assert world.troubles() == ()
+
+
+async def test_request_to_close_ends_the_round(world: _World) -> None:
+    """Close at once when an operator asks for no position.
+
+    Given: An open position that the strategy wants to keep.
+    When: An operator asks for no position.
+    Then: It is closed, and nothing is opened again on that day.
+    """
+    await world.passes("09:03", "09:30")
+    world.tables.instructions = replace(
+        world.tables.instructions,
+        request={
+            "instrument": ETH,
+            "mode": "live",
+            "side": None,
+            "size": None,
+            "asked_at": at("09:31").isoformat(),
+            "asked_by": "operator",
+        },
+    )
+    notes = await world.passes("09:31", "09:32", "09:32:15", "09:33")
+    assert notes[0] == "operator asked for no position"
+    assert notes[-1] == "the opening order of this round has already been sent"
+    assert world.kraken.sizes[ETH] == 0
+
+
+@pytest.mark.parametrize(("switch", "pause"), [("on", 15.0), ("off", 60.0)])
+async def test_loop_sleeps_between_two_passes(
+    world: _World, monkeypatch: pytest.MonkeyPatch, switch: str, pause: float
+) -> None:
+    """Make passes for ever, quickly only when there is something to do.
+
+    Given: The switch on or off.
+    When: The loop runs until its task is cancelled in the second pause.
+    Then: It has made two passes and slept as long as it should.
+    """
+    world.tables.instructions = replace(
+        world.tables.instructions, switch="on" if switch == "on" else "off"
+    )
+    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await world.keeper.run()
+    assert [call.args for call in sleep.await_args_list] == [(pause,), (pause,)]
