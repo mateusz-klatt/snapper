@@ -26,6 +26,7 @@ from snapper.application.backtest.market import load_market
 from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.backtest.runner import BacktestRunnerProcess
+from snapper.application.backtest.zmq_engine import ZmqReplayEngine
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.core.json_types import JsonObject
 from snapper.core.types import OrderExchange
@@ -38,6 +39,7 @@ from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.factory import StrategyFactory
 from snapper.strategies.macd import MACDCrossover
+from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
 
 START = datetime(2026, 4, 13, tzinfo=UTC)
@@ -295,7 +297,9 @@ def test_invalid_timeframe_is_rejected(timeframe: str) -> None:
         BacktestConfig.model_validate({**_config().model_dump(), "timeframe": timeframe})
 
 
-@pytest.mark.parametrize("settings", [{"fill_delay_bars": -1}, {"accrue_funding": "yes"}])
+@pytest.mark.parametrize(
+    "settings", [{"fill_delay_bars": -1}, {"accrue_funding": "yes"}, {"allow_short": "yes"}]
+)
 def test_bad_public_options_are_rejected(settings: JsonObject) -> None:
     """Validate the engine options at the REST request boundary.
 
@@ -322,12 +326,16 @@ def test_option_values_participate_in_run_pairing() -> None:
     Then: Only configurations with the equivalent settings hash together.
     """
     default = compute_fingerprint(_config(), for_pairing=True)
-    explicit = _config({"_backtest": {"fill_delay_bars": 1, "accrue_funding": False}})
+    explicit = _config(
+        {"_backtest": {"fill_delay_bars": 1, "accrue_funding": False, "allow_short": False}}
+    )
     legacy = _config({"_backtest": {"fill_delay_bars": 0}})
     funding = _config({"_backtest": {"accrue_funding": True}})
+    shorting = _config({"_backtest": {"allow_short": True}})
     assert compute_fingerprint(explicit, for_pairing=True) == default
     assert compute_fingerprint(legacy, for_pairing=True) != default
     assert compute_fingerprint(funding, for_pairing=True) != default
+    assert compute_fingerprint(shorting, for_pairing=True) != default
 
 
 @pytest.mark.asyncio
@@ -824,3 +832,113 @@ async def test_end_of_data_persists_unfilled_count_and_calendar_warning(
         for item in warnings
     )
     assert "Backtest run has unfilled orders at end of data (count=1)" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [0, 1])
+async def test_allow_short_round_trip_via_batch_processor_without_loaded_market(
+    delay: int,
+) -> None:
+    """Exercise batch-processor allow_short fallback when collector.market is None.
+
+    Given: A backtest config with allow_short=True and no loaded market metadata,
+    When: A SELL enters from flat and a BUY covers on same-close or next-open,
+    Then: The trade sequence realizes the expected short profit.
+    """
+    config = _config({"_backtest": {"allow_short": True, "fill_delay_bars": delay}})
+    bars = [_bar(0, 100, 100), _bar(1, 100, 80), _bar(2, 80, 80)]
+    sell = StrategySignal("BTC-USD", "sell", 1.0, "short_entry", 100.0)
+    buy = StrategySignal("BTC-USD", "buy", 1.0, "short_cover", 80.0)
+    collector, portfolio = await _batches(config, bars, _strategy([[sell], [buy], []]))
+    assert len(collector.trades) == 2
+    assert collector.trades[0]["side"] == "sell"
+    assert collector.trades[0]["pnl"] is None
+    assert collector.trades[1]["side"] == "buy"
+    assert collector.trades[1]["pnl"] == pytest.approx(204.0)
+    assert portfolio.position_qty("BTC-USD") == pytest.approx(0.0)
+    assert portfolio.cash == pytest.approx(1224.0)
+
+
+@pytest.mark.asyncio
+async def test_allow_short_direct_and_zmq_parity_with_funding() -> None:
+    """Verify short round-trip parity across DirectDbEngine and ZmqReplayEngine.
+
+    Given: Perpetual candles with a positive funding rate while short,
+    When: DirectDbEngine and ZmqReplayEngine run with allow_short and accrue_funding enabled,
+    Then: Both engines credit the short holder and produce identical metrics.
+    """
+    market = ("kraken_futures", "BTC-USD")
+    config = _config(
+        {"_backtest": {"allow_short": True, "accrue_funding": True}},
+        {market[0]: [market[1]]},
+    )
+    bars = [_bar(0, 100, 100, market), _bar(1, 100, 80, market), _bar(2, 80, 80, market)]
+    repository = AsyncMock(spec=Repository)
+    repository.get_candles.return_value = [bar.row for bar in bars]
+    repository.get_instrument_public_id_by_symbol.return_value = "perp-id"
+    repository.get_instrument_spec.return_value = {"instrument_kind": "perpetual"}
+    repository.get_funding_rates.return_value = [_rate(1.5, 0.01)]
+    sell = StrategySignal(market[1], "sell", 1.0, "short_entry", 100.0)
+    buy = StrategySignal(market[1], "buy", 1.0, "short_cover", 80.0)
+
+    def _build_stub(*_args: object, **_kwargs: object) -> BaseStrategy:
+        """Build a fresh deterministic short round-trip stub per engine run."""
+        return _strategy([[sell], [buy], []])
+
+    class _ReplayShortStrategy(BaseStrategy):
+        """Deterministic short round-trip strategy for ZMQ replay parity."""
+
+        def __init__(self, strategy_config: StrategyConfig) -> None:
+            """Initialize the stub candle counter."""
+            super().__init__(strategy_config)
+            self._index = 0
+
+        async def reset(self) -> None:
+            """Reset the stub candle counter."""
+            self._index = 0
+
+        async def _handle_candle_data(self, instrument: str, payload: str) -> list[StrategySignal]:
+            """Emit short entry on bar 0 and cover on bar 1."""
+            idx = self._index
+            self._index += 1
+            if idx == 0:
+                return [sell]
+            if idx == 1:
+                return [buy]
+            return []
+
+    direct_collector = ResultCollector()
+    zmq_collector = ResultCollector()
+    with (
+        patch.dict(
+            StrategyFactory.STRATEGY_CLASSES,
+            {"MACDCrossover": MagicMock(side_effect=_build_stub)},
+        ),
+        patch("snapper.strategies.models.is_tradeable", return_value=True),
+    ):
+        direct_portfolio, _ = await DirectDbEngine(repository, SNAPSHOT).run(
+            "run-dir", config, direct_collector
+        )
+    with (
+        patch.dict(
+            StrategyFactory.STRATEGY_CLASSES,
+            {"MACDCrossover": _ReplayShortStrategy},
+        ),
+        patch("snapper.strategies.models.is_tradeable", return_value=True),
+    ):
+        zmq_portfolio, _ = await ZmqReplayEngine(repository, SNAPSHOT).run(
+            "run-zmq", config, zmq_collector
+        )
+
+    assert len(direct_collector.trades) == 2
+    assert len(zmq_collector.trades) == 2
+    expected_pnl = 204.0 + 10.2
+    assert direct_collector.trades[-1]["pnl"] == pytest.approx(expected_pnl)
+    assert zmq_collector.trades[-1]["pnl"] == pytest.approx(expected_pnl)
+    assert direct_portfolio.cash == pytest.approx(1020.0 + expected_pnl, abs=2e-6)
+    assert zmq_portfolio.cash == pytest.approx(1020.0 + expected_pnl, abs=2e-6)
+    direct_metrics = compute_metrics(direct_collector.equity_points, direct_collector.trades)
+    zmq_metrics = compute_metrics(zmq_collector.equity_points, zmq_collector.trades)
+    assert direct_metrics.total_trades == 1
+    assert direct_metrics.win_rate == pytest.approx(1.0)
+    assert direct_metrics.total_pnl == pytest.approx(zmq_metrics.total_pnl)

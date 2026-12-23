@@ -5,6 +5,8 @@ from datetime import datetime
 
 import pytest
 
+from snapper.application.backtest.fill_model import MarketFillRequest
+from snapper.application.backtest.fill_model import execute_market_fill
 from snapper.application.backtest.fill_model import simulate_market_fill
 from snapper.application.portfolio.models import PortfolioTracker
 
@@ -259,3 +261,246 @@ class TestSimulateMarketFill:
             portfolio=portfolio,
         )
         assert fill is None
+
+
+class TestExecuteMarketFillShorting:
+    """Tests for opt-in 1x-collateralized short execution."""
+
+    def test_short_entry_from_flat_with_slippage_and_commission(self) -> None:
+        """Allow short entry from flat when allow_short is enabled."""
+        portfolio = PortfolioTracker(cash=10_000.0)
+        fill = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                slippage_bps=10.0,
+                commission_bps=10.0,
+                signal_strength=1.0,
+                signal_reason="orb_short",
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert fill is not None
+        expected_price = 100.0 * (1.0 - 10.0 / 10_000)
+        fee_rate = 10.0 / 10_000
+        expected_size = 10_000.0 / (expected_price * (1.0 + fee_rate))
+        assert fill.side == "sell"
+        assert fill.price == pytest.approx(expected_price)
+        assert fill.size == pytest.approx(expected_size)
+        assert fill.pnl is None
+        assert fill.signal_reason == "orb_short"
+        assert portfolio.position_qty("BTC-USD-PERP") == pytest.approx(-expected_size)
+
+    def test_repeat_sell_while_fully_short_is_rejected(self) -> None:
+        """Short-sale proceeds must not fund additional leverage."""
+        portfolio = PortfolioTracker(cash=10_000.0)
+        first = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                commission_bps=10.0,
+                signal_strength=1.0,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        second = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                commission_bps=10.0,
+                signal_strength=1.0,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert first is not None
+        assert second is None
+
+    def test_scaled_short_and_cover_realize_exact_net_pnl(self) -> None:
+        """Half short plus full follow-up caps total exposure at 1x and covers net of fees."""
+        portfolio = PortfolioTracker(cash=10_000.0)
+        first = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                commission_bps=10.0,
+                signal_strength=0.5,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        second = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                commission_bps=10.0,
+                signal_strength=1.0,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        third = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                commission_bps=10.0,
+                signal_strength=1.0,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert first is not None
+        assert second is not None
+        assert third is None
+        cover = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="buy",
+                close_price=90.0,
+                fill_at=NOW,
+                commission_bps=10.0,
+                signal_strength=1.0,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert cover is not None
+        assert cover.side == "buy"
+        assert cover.pnl is not None
+        assert portfolio.position_qty("BTC-USD-PERP") == pytest.approx(0.0)
+        assert portfolio.cash == pytest.approx(10_000.0 + cover.pnl)
+
+    def test_cross_instrument_short_collateral_uses_latest_closes_and_fallback(self) -> None:
+        """Reserve collateral for other open shorts using marks or average-price fallback."""
+        portfolio = PortfolioTracker(cash=10_000.0)
+        portfolio.update_fill("BTC-USD-PERP", "sell", 30.0, 100.0, 0.0)
+        portfolio.update_fill("SOL-USD-PERP", "buy", 1.0, 50.0, 0.0)
+        with_marks = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="ETH-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                signal_strength=1.0,
+                latest_closes={"BTC-USD-PERP": 120.0},
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert with_marks is not None
+        expected_with_marks = (portfolio.cash - with_marks.size * 100.0) - 2.0 * (30.0 * 120.0)
+        assert with_marks.size * 100.0 == pytest.approx(expected_with_marks)
+
+        portfolio_fallback = PortfolioTracker(cash=10_000.0)
+        portfolio_fallback.update_fill("BTC-USD-PERP", "sell", 30.0, 100.0, 0.0)
+        without_marks = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="ETH-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                signal_strength=1.0,
+                latest_closes=None,
+            ),
+            portfolio_fallback,
+            allow_short=True,
+        )
+        assert without_marks is not None
+        assert without_marks.size == pytest.approx(70.0)
+
+    def test_sell_while_long_closes_without_flipping(self) -> None:
+        """Positive-strength SELL while long closes the long without opening a short."""
+        portfolio = PortfolioTracker(cash=0.0)
+        portfolio.update_fill("BTC-USD-PERP", "buy", 2.0, 100.0, 0.0)
+        fill = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=110.0,
+                fill_at=NOW,
+                signal_strength=1.0,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert fill is not None
+        assert fill.side == "sell"
+        assert fill.size == pytest.approx(2.0)
+        assert fill.pnl == pytest.approx(20.0)
+        assert portfolio.position_qty("BTC-USD-PERP") == pytest.approx(0.0)
+
+    def test_invalid_strength_or_price_returns_none(self) -> None:
+        """Reject non-positive close prices and negative signal strengths."""
+        portfolio = PortfolioTracker(cash=10_000.0)
+        assert (
+            execute_market_fill(
+                MarketFillRequest(
+                    exchange="kraken_futures",
+                    instrument="BTC-USD-PERP",
+                    side="sell",
+                    close_price=0.0,
+                    fill_at=NOW,
+                    signal_strength=1.0,
+                ),
+                portfolio,
+                allow_short=True,
+            )
+            is None
+        )
+        assert (
+            execute_market_fill(
+                MarketFillRequest(
+                    exchange="kraken_futures",
+                    instrument="BTC-USD-PERP",
+                    side="sell",
+                    close_price=100.0,
+                    fill_at=NOW,
+                    signal_strength=-0.5,
+                ),
+                portfolio,
+                allow_short=True,
+            )
+            is None
+        )
+
+    def test_strength_above_one_clamps_to_one_x_short(self) -> None:
+        """Signal strength above 1.0 cannot exceed 1x unencumbered capital."""
+        portfolio = PortfolioTracker(cash=10_000.0)
+        fill = execute_market_fill(
+            MarketFillRequest(
+                exchange="kraken_futures",
+                instrument="BTC-USD-PERP",
+                side="sell",
+                close_price=100.0,
+                fill_at=NOW,
+                signal_strength=2.5,
+            ),
+            portfolio,
+            allow_short=True,
+        )
+        assert fill is not None
+        assert fill.size == pytest.approx(100.0)

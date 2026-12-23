@@ -663,7 +663,12 @@ configurable `heartbeat_signal_strength` param: the default `0.0` stays
 target-flat (the emit + AI-review attribution path runs without ever
 opening a position), while a value in `[0.0, 1.0]` opens an actionable
 paper long so the full signal -> order -> fill -> position plane is
-exercised. The constructor rejects any non-paper exchange and requires a
+exercised. When `flatten_on_reject` is `true` (default), a
+`RESOLVED_REJECTED` outcome emits an unattributed target-flat signal
+(`strength=0.0`, no AI-review citation) so held paper positions flatten
+while flat state remains a no-op; timeouts emit nothing, and
+`HeartbeatConsultLive` keeps live exits strictly in its wallet guard.
+The constructor rejects any non-paper exchange and requires a
 scoped config (both `wallet_public_id` and `operator_public_id`), and
 validates `ai_review_user_public_id` / `ai_review_strategy_public_id` as
 canonical UUID7 fail-fast.
@@ -713,6 +718,7 @@ affected section and never prevents the consult.
 | `ai_review_strategy_public_id` | `""` | Stable UUID7 identifying this strategy instance; seeded-once (minted fill-if-empty), never label-resolved. |
 | `ai_review_deadline_seconds` | `25` | Per-round decision deadline, bounded `[5, 300]`. |
 | `heartbeat_signal_strength` | `0.0` | Approved-round emit strength, bounded `[0.0, 1.0]`; `0.0` = target-flat. |
+| `flatten_on_reject` | `true` | When `true`, `RESOLVED_REJECTED` emits an unattributed target-flat signal (`strength=0.0`) so held paper positions flatten instead of remaining frozen; timeouts and `HeartbeatConsultLive` are unaffected. |
 | `macro_contract_symbol` | `"MNQ"` | CME product root or full contract symbol used for the macro snapshot. A root follows the quarterly contracts automatically; a full symbol such as `MNQH7-CME` pins one contract and never rolls. |
 | `macro_stale_after_minutes` | `10.0` | Maximum healthy age for the newest complete 1m candle while CME is open. Exceeding it marks the session halted and suppresses derived values; scheduled closures are exempt. |
 
