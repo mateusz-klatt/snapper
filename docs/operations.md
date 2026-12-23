@@ -1003,8 +1003,18 @@ quantity, keep the guard open. This is on purpose: no later report can show
 which total was right, so the guard stays open until an owner reset. A first
 report without a quantity is no contradiction, and a later one may supply it.
 An uncontradicted rejection can
-also end the order. A Kraken send claim requires the wallet's definitive
-rejection record as well. Conflicting wallet activity requires review.
+also end the order. After a Kraken send claim the wallet has to agree: its
+reservation closes with `rejected` after a definitive refusal, or with
+`never_accepted` when Kraken lists the order nowhere after its deadline and the
+settlement delay. Until then the guard waits. With the default delay of 60
+seconds, an order that Kraken never received ends by itself within about three
+minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
+that, and so does every failed account read. A warning after two minutes that the
+order `has been unresolved` is normal for such an order. If Kraken
+lists the order as open after all, the guard closes again with that account
+reading and stays closed until an owner reset. An order that shows up late but
+fills or ends before the next reading isn't noticed that way, because a closed
+reservation is not looked up again. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
