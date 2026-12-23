@@ -317,6 +317,31 @@ def _classify_recovery_snapshot(snapshot: ExchangeOrderSnapshot) -> str:
     return "open"
 
 
+def _first_order_row_snapshot(
+    order: OrderRequestData, snapshot: ExchangeOrderSnapshot
+) -> ExchangeOrderSnapshot:
+    """Return what the first ``orders`` row of an adopted order says.
+
+    A snapshot built from the order's fills doesn't know the ordered size, so
+    the request supplies it. The row starts as open even when the venue has
+    already ended the order, because it has no filled quantity yet. The booked
+    fill or the terminal closes it, and until then a restart recovers it.
+
+    Args:
+        order: The original order request.
+        snapshot: The venue snapshot of the adopted order.
+
+    Returns:
+        The snapshot itself, or a copy with the size or the status replaced.
+    """
+    first = snapshot
+    if not snapshot.amount_is_order_size:
+        first = replace(first, amount=order.quantity, amount_decimal=str(order.quantity))
+    if _classify_recovery_snapshot(snapshot) == "terminal":
+        first = replace(first, status=ExchangeOrderStatusEnum.OPEN)
+    return first
+
+
 _EXEC_STREAM_BACKOFF_CAP_S = 60.0
 """Backoff ceiling between execution-stream reconnect attempts.
 
@@ -762,10 +787,19 @@ _ORPHAN_MAX_FRAMES_PER_ORDER = 256
 
 An order that walks the book can fill in many trades before the venue
 acknowledges the submit, and every one of them must be booked, so the
-orphan buffer keeps a list per order. The 5 s TTL bounds it in time; this
+orphan buffer keeps a list per order. The TTL bounds it in time; this
 cap bounds one order's list in count. At the cap the oldest frame is
 dropped, counted and logged: a later cumulative frame still carries its
 quantity, and a last-quantity-only frame is left to reconciliation.
+"""
+
+_ORPHAN_UNANSWERED_SUBMIT_TTL_S = 120.0
+"""How long early frames are kept while a submit has no venue order id yet.
+
+Until the venue answers, or a lookup by client id finds the order, nothing says
+which order such a frame belongs to. A submit can take 30 s to fail and its
+lookups another 62 s. A fill dropped before that is booked from the order
+snapshot later, without its own exec id and without the venue's list of fees.
 """
 
 
@@ -4695,6 +4729,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         only the spacing before each read changes. Nothing here is
         allowed to reject on a single ``None``.
 
+        The round right after the submit and one of the recon loop can
+        overlap. Once either has adopted the order, the other stops: a
+        second acceptance would follow the fill, and an older ``None``
+        must not reject the order.
+
         Args:
             order: The original order request.
             pending: The parked pending entry for the order.
@@ -4733,6 +4772,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 not_found_streak = 0
                 continue
+            if pending.exchange_order_id:
+                return True
             if snapshot is not None:
                 logger.warning(
                     f"[{exchange_name}] Order {order.client_order_id} VERIFIED on venue "
@@ -4901,10 +4942,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Adopt an order the venue confirmed exists under our client id.
 
         Shared by the ambiguous-submit verifier and the stale-frame
-        gate: records the venue id on the pending entry, finalizes
-        acceptance, and — for an already-terminal snapshot — drains any
-        buffered orphan fill inline before projecting through the
-        disappeared-order reconciler (full WS fidelity, no background
+        gate: records the venue id on the pending entry, writes the
+        ``orders`` row that only an answered submit writes by itself,
+        finalizes acceptance, and — for an already-terminal snapshot —
+        drains any buffered orphan fill inline before projecting through
+        the disappeared-order reconciler (full WS fidelity, no background
         interleaving).
 
         LIVE snapshots finalize with ``adopted=True`` so the ACCEPTED
@@ -4967,6 +5009,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         pending.submit_ambiguous = False
         pending.exchange_order_id = snapshot.id
+        if pending.db_order_id is None:
+            await self._repair_adopted_order_row(order, snapshot, pending)
         is_live = snapshot.status in (
             ExchangeOrderStatusEnum.PENDING,
             ExchangeOrderStatusEnum.PENDING_NEW,
@@ -9290,14 +9334,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 pending.published_total_record = filled
                 return
             request = _exchange_order_request_from_core(order, self.wallet_public_id)
-            durable_snapshot = snapshot
-            if not snapshot.amount_is_order_size:
-                durable_snapshot = replace(
-                    snapshot,
-                    amount=order.quantity,
-                    amount_decimal=str(order.quantity),
-                )
-            logged = await self.exchange_client._log_order_to_db(request, durable_snapshot)
+            logged = await self.exchange_client._log_order_to_db(
+                request, _first_order_row_snapshot(order, snapshot)
+            )
             if logged is not None:
                 pending.db_order_id, pending.order_public_id = logged
         except Exception as e:
@@ -10649,7 +10688,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Each buffered frame expires on its own arrival time, so a fresh
         frame for an order outlives an older one; every dropped frame is
-        counted in ``orphan_drop_count``.
+        counted in ``orphan_drop_count``. While a submit has no venue
+        order id yet, the longer ``_ORPHAN_UNANSWERED_SUBMIT_TTL_S``
+        applies, because the frames may belong to that order.
 
         Called from two sites:
 
@@ -10657,16 +10698,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
           where no new orphans arrive to trigger lazy eviction.
         - The inline insert path in :meth:`_resolve_execution_order` —
           drops stale entries BEFORE adding a new one so the dict
-          stays bounded by the 5s TTL window rather than the 60s
+          stays bounded by the TTL window rather than the 60s
           cleanup-task period. Without this lazy eviction a sustained
           stream of unmapped executions plus a hung cleanup task would
           let ``orphaned_executions`` grow unbounded.
         """
         now = time.monotonic()
+        unanswered = any(not entry.exchange_order_id for entry in self.pending_orders.values())
+        ttl_s = _ORPHAN_UNANSWERED_SUBMIT_TTL_S if unanswered else self.orphan_ttl_seconds
         dropped = 0
         for key in list(self.orphaned_executions):
             frames = self.orphaned_executions[key]
-            fresh = [entry for entry in frames if now - entry[1] <= self.orphan_ttl_seconds]
+            fresh = [entry for entry in frames if now - entry[1] <= ttl_s]
             dropped += len(frames) - len(fresh)
             if fresh:
                 self.orphaned_executions[key] = fresh
