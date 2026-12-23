@@ -171,8 +171,9 @@ database warm-up bars do not update this value.
 
 `meta.degraded_code` is `signal_write_hung` once the database has not answered
 a signal write within 10 seconds. `meta.degraded_reason` gives the time of the
-first such write. Both clear when a later signal is stored. If the strategy
-also reports a problem of its own, that problem keeps its code and the reason
+first such write. Both clear when a later signal is stored, or two hours after
+the last write that took too long. If the strategy also reports a problem of its
+own or a missing candle, the code is that of the other problem and the reason
 names both.
 
 The per-wallet executor heartbeat envelope additionally carries

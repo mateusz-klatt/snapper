@@ -1447,9 +1447,10 @@ pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
 until it clears. Every other code follows the normal limit.
 
 `signal_write_hung` means that the database didn't answer within 10 seconds while
-a strategy stored a signal. The strategy goes on, and the code clears when a later
-signal is stored. If the strategy reports a problem of its own at the same time,
-that problem keeps its code and the reason names both.
+a strategy stored a signal. The strategy goes on. The code clears when a later
+signal is stored, or two hours after the last write that took too long. If the
+strategy reports a problem of its own or a missing candle at the same time, the
+heartbeat has the code of that one and the reason names both.
 
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
@@ -1487,8 +1488,9 @@ overdue 20 minutes after close, five minutes beyond the publisher's
 overdue close with `missing_closed_candle`. The `critical_system_error`
 notification shows that topic, its UTC close, and how many other topics
 are affected. The alert follows the normal three-heartbeat gate, episode
-deduplication, and quiet hours. Data lag and existing strategy degradation
-metadata take precedence over the missing-candle code.
+deduplication, and quiet hours. Data lag and a problem that the strategy
+reports itself take precedence over the missing-candle code. A slow signal
+write (`signal_write_hung`) doesn't.
 
 Each topic retains receipts for its 64 most recent windows. An active gap
 keeps its first missed close until delivery reaches at least the latest due
