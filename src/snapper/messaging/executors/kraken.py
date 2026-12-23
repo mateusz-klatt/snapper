@@ -32,10 +32,10 @@ from datetime import timedelta
 
 from loguru import logger
 
+from snapper.application.oneshot_roundtrip.venue import keep_venue_evidence
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_loss_sampler import LiveLossSampler
-from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
@@ -104,14 +104,6 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         repository = self.repository
         if revision is not None and isinstance(repository, SQLAlchemyRepository):
             client = self._require_exchange_client()
-            tasks.append(
-                asyncio.create_task(
-                    self._supervise_loop(
-                        "oneshot_venue",
-                        lambda: self._oneshot_venue_loop(repository, client, revision),
-                    )
-                )
-            )
             sampler = LiveLossSampler(
                 repository,
                 client,
@@ -120,21 +112,24 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
             tasks.append(
                 asyncio.create_task(
+                    self._supervise_loop(
+                        "oneshot_venue",
+                        lambda: keep_venue_evidence(
+                            lambda: refresh_venue_evidence(
+                                repository, client, revision, datetime.now(UTC)
+                            ),
+                            lambda: sampler.valid_samples,
+                            lambda: self.running,
+                        ),
+                    )
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
                     self._supervise_loop("live_loss", lambda: sampler.run(lambda: self.running))
                 )
             )
         return tasks
-
-    async def _oneshot_venue_loop(
-        self,
-        repository: SQLAlchemyRepository,
-        client: KrakenExchangeClient,
-        revision: CredentialVersion,
-    ) -> None:
-        """Refresh evidence while a journaled leg is awaiting exit or completion."""
-        while self.running:
-            await refresh_venue_evidence(repository, client, revision, datetime.now(UTC))
-            await asyncio.sleep(1)
 
     async def _reject_if_stale(
         self, order: OrderRequestData, *, pending: PendingOrderState | None = None

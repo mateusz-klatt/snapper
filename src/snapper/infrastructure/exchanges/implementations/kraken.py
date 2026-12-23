@@ -203,7 +203,12 @@ _BUDGETED_LEDGER_READ: Final[ContextVar[bool]] = ContextVar(
     "kraken_budgeted_ledger_read",
     default=False,
 )
-"""Mark budgeted ledger reads for atomic lock skipping and circuit-state isolation."""
+"""Mark budgeted ledger reads for circuit-state isolation and, unless they queue, lock skipping."""
+_QUEUED_LEDGER_READ: Final[ContextVar[bool]] = ContextVar(
+    "kraken_queued_ledger_read",
+    default=False,
+)
+"""Mark the budgeted reads an order decision waits for. They queue for the nonce lock."""
 
 
 class PrivateRestBusyError(RuntimeError):
@@ -2969,14 +2974,16 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Kraken documents Balance as "all cash balances, net of pending
         withdrawals". It does not subtract amounts that open orders hold.
+        The loss sampler reads this in the background, so it never queues.
 
         Returns:
             Signed units by canonical asset.
 
         Raises:
+            PrivateRestBusyError: When another private call holds the connection.
             ValueError: When two entries name one asset or an amount is no number.
         """
-        result = await self._read_oneshot_private_result("Balance", {})
+        result = await self._read_oneshot_private_result("Balance", {}, queue=False)
         balances: dict[str, Decimal] = {}
         for raw_asset, raw_amount in result.items():
             asset = self._wallet_currency_code(raw_asset)
@@ -3028,37 +3035,6 @@ class KrakenExchangeClient(ExchangeClientBase):
         if not opened or closed > opened:
             raise ValueError("Invalid Kraken margin position quantities")
         return native, side, opened - closed
-
-    async def has_oneshot_open_orders(
-        self, instrument: str, filled_order_id: str | None = None
-    ) -> bool:
-        """Check every raw open order on the authenticated account for the instrument.
-
-        Args:
-            instrument: Native spot pair of the journaled run.
-            filled_order_id: Verified terminal leg to exclude from this read.
-
-        Returns:
-            True when another open order matches the instrument, including
-            orders outside Snapper, or when an order cannot be classified.
-
-        Raises:
-            RuntimeError: When the native response lacks an open-order mapping.
-        """
-        result = await self._read_oneshot_private_result("OpenOrders", {})
-        orders = self._native_order_set(result, "open", instrument)
-        for order_id, order in orders.items():
-            if not isinstance(order_id, str) or not order_id:
-                return True
-            if order_id == filled_order_id:
-                continue
-            if not isinstance(order, dict):
-                return True
-            pair = _mapping_string_value(_kraken_user_order_descr(order), "pair")
-            native = self._resolve_oneshot_open_order_pair(pair)
-            if native is None or native == instrument:
-                return True
-        return False
 
     def _resolve_oneshot_open_order_pair(self, pair: str) -> str | None:
         """Resolve a raw Kraken pair to a native spot symbol.
@@ -3119,18 +3095,31 @@ class KrakenExchangeClient(ExchangeClientBase):
         return str(self._ccxt_client.safe_currency_code(asset))
 
     async def _read_oneshot_private_result(
-        self, operation: KrakenPrivateLookupOperation, params: dict[str, object]
+        self,
+        operation: KrakenPrivateLookupOperation,
+        params: dict[str, object],
+        *,
+        queue: bool = True,
     ) -> dict[str, object]:
-        """Run an authenticated spot lookup under the executor's private REST lock."""
+        """Run an authenticated spot lookup under the executor's private REST lock.
+
+        An order or its proof waits for these reads, so they queue for the
+        lock like the order itself. The caller limits the time. While one is
+        queued, background readers see a busy connection and stand back.
+        """
         method = f"privatePost{operation}"
         client = self._get_ledger_ccxt_client()
-        return await self._read_private_ledger_payload(
-            getattr(client, method),
-            params,
-            method,
-            parse_kraken_private_result,
-            egress_kind="private_direct_read",
-        )
+        token = _QUEUED_LEDGER_READ.set(queue)
+        try:
+            return await self._read_private_ledger_payload(
+                getattr(client, method),
+                params,
+                method,
+                parse_kraken_private_result,
+                egress_kind="private_direct_read",
+            )
+        finally:
+            _QUEUED_LEDGER_READ.reset(token)
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
         """Read Kraken TradeBalance through this client's private nonce.
@@ -3179,8 +3168,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     ) -> PayloadT:
         """Call one private read on the dedicated ledger client and parse it.
 
-        The scoped budgeted-read marker selects atomic lock skipping and keeps
-        both successful and failed observations out of trading circuit state.
+        The scoped budgeted-read marker keeps both successful and failed
+        observations out of trading circuit state. It also selects atomic lock
+        skipping, unless the caller marked the read as one that queues.
 
         Args:
             func: Bound method of this instance's ccxt client.
@@ -5022,11 +5012,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         after the blocking worker has actually finished. The context guard
         rejects nested entry because asyncio locks are not reentrant. It
         targets async/coroutine invocations; synchronous worker-thread
-        callables cannot await a nested private invocation. Budgeted ledger
+        callables cannot await a nested private invocation. Background ledger
         reads opt into try-acquire-or-skip. On the event loop, the contention
         check and an uncontended ``Lock.acquire`` fast path do not yield, so
         check-and-take is atomic. The self-maintained waiter count also catches
         released-but-not-yet-resumed locks without using private lock attrs.
+        Account reads behind an order decision queue like the order itself.
 
         CCXT's 30-second and python-kraken-sdk's 10-second HTTP bounds are
         per socket operation (connect and each read), not total wall-clock.
@@ -5044,11 +5035,12 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Raises:
             RuntimeError: If the current invocation attempts nested entry.
-            PrivateRestBusyError: If a budgeted read would have to queue.
+            PrivateRestBusyError: If a background read would have to queue.
         """
         if _IN_PRIVATE_REST.get():
             raise RuntimeError("nested Kraken private REST call would deadlock the nonce lock")
-        if _BUDGETED_LEDGER_READ.get() and self._private_rest_contended():
+        skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
+        if skips and self._private_rest_contended():
             raise PrivateRestBusyError("Kraken private REST lock is busy")
         wait_started = monotonic()
         holder = self._private_rest_holder

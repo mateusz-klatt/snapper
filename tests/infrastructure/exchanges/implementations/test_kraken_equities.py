@@ -22,6 +22,7 @@ from snapper.config.credentials import CredentialNotFoundError
 from snapper.core.json_types import JsonValue
 from snapper.data.repository_types import WalletCredentialRow
 from snapper.data.repository_types import WalletRow
+from snapper.infrastructure.exchanges import _trade_candle_builder
 from snapper.infrastructure.exchanges import kraken_rest_egress
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
@@ -216,6 +217,19 @@ def _install_exhausted_public_pool(state: str) -> None:
         configure_egress_pool(
             EgressPoolConfig(enabled=True, routes=[RouteConfig(id="default", kind="direct")])
         )
+
+
+def _candle_trade(at: _dt, trade_id: str) -> TradeUpdate:
+    """Build one delayed fill for the candle aggregator."""
+    return TradeUpdate(
+        symbol="MNQM6-CME",
+        side="buy",
+        quantity=1.0,
+        price=22500.0,
+        ord_type="fill",
+        timestamp=at,
+        trade_id=trade_id,
+    )
 
 
 def _equities_wire_symbol(symbol: str) -> str:
@@ -4155,13 +4169,12 @@ class TestNotImplementedMethods:
     async def test_subscribe_candles_emits_built_from_trades(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
-        """subscribe_candles emits a candle once the EVENT watermark passes it.
+        """subscribe_candles emits a candle once its symbol trades in a later minute.
 
         Given: A trade in past minute M, plus a later (still past) trade in
-            M+2 that advances the builder's event watermark beyond M's end +
-            grace. Kraken Equities closes candles by the feed's event-clock,
+            M+2. Kraken Equities closes candles by the symbol's event clock,
             not wall-clock (the delayed-feed fix), so a lone trade does NOT
-            finalize — a later trade must move the watermark,
+            finalize,
         When: subscribe_candles is iterated with ``asyncio.sleep`` collapsed,
         Then: A ``CandleUpdate`` carrying M's OHLCV is yielded; the M+2
             bucket stays open.
@@ -4210,128 +4223,70 @@ class TestNotImplementedMethods:
         assert result.interval == 60
 
     @pytest.mark.asyncio
-    async def test_candle_aggregator_idle_flush_emits_stranded_bucket(
-        self, client: KrakenEquitiesExchangeClient
+    async def test_silent_feed_still_yields_its_last_candle(
+        self, client: KrakenEquitiesExchangeClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A quiet feed triggers the idle flush so the final bar is not stranded.
+        """The last bar of a session is not stranded until the next one.
 
-        Given: One trade whose minute the event watermark never passes (no
-            later trade arrives), so the watermark-close path leaves it open,
-        When: wall-clock silence exceeds ``_CANDLE_IDLE_FLUSH_S`` — simulated
-            by a ``monotonic`` stub that jumps past the threshold,
-        Then: ``pop_all`` flushes the stranded bucket and subscribe_candles
-            yields it.
+        Given: One trade and no later one,
+        When: The aggregator reads the builder every 100 s of simulated silence,
+        Then: subscribe_candles yields the candle.
         """
+        now = 0.0
+        monkeypatch.setattr(_trade_candle_builder, "monotonic", lambda: now)
         minute = _dt(2026, 6, 8, 14, 39, tzinfo=_UTC)
         client._candle_builder = TradeCandleBuilder(history_start=minute)
-        client._candle_builder.update(
-            TradeUpdate(
-                symbol="MNQM6-CME",
-                side="buy",
-                quantity=3.0,
-                price=22500.0,
-                ord_type="fill",
-                timestamp=minute,
-                trade_id="t1",
-            )
-        )
-
+        client._candle_builder.update(_candle_trade(minute, "t1"))
         real_sleep = asyncio.sleep
 
-        async def fast_sleep(_: float) -> None:
+        async def silent_sleep(_: float) -> None:
+            nonlocal now
+            now += 100.0
             await real_sleep(0)
 
-        mono_values = iter([0.0, 0.0, 1000.0])
-
-        def fake_monotonic() -> float:
-            try:
-                return next(mono_values)
-            except StopIteration:
-                return 1000.0
-
-        with (
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken_equities.asyncio.sleep",
-                new=fast_sleep,
-            ),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken_equities.monotonic",
-                new=fake_monotonic,
-            ),
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.asyncio.sleep",
+            new=silent_sleep,
         ):
             iterator = client.subscribe_candles(["MNQM6-CME"], "1m")
             result = await asyncio.wait_for(iterator.__anext__(), timeout=2.0)
-        assert isinstance(result, CandleUpdate)
-        assert result.symbol == "MNQM6-CME"
-        assert result.volume == pytest.approx(3.0)
-        assert result.trades == 1
+        assert (result.symbol, result.interval_begin, result.trades) == ("MNQM6-CME", minute, 1)
 
     @pytest.mark.asyncio
-    async def test_candle_aggregator_idle_flush_deferred_while_trades_arrive(
-        self, client: KrakenEquitiesExchangeClient
+    async def test_arriving_trades_keep_their_candle_open(
+        self, client: KrakenEquitiesExchangeClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ongoing trade activity defers the idle flush even with a stuck watermark.
+        """Trades that still arrive defer the candle although none is newer.
 
-        Regression for the review finding: keying the idle timer on watermark
-        movement would flush mid-activity when out-of-order / same-minute
-        delayed trades keep arriving (they do NOT advance the watermark).
+        Closing by wall-clock silence alone would split the minute while
+        out-of-order or same-minute delayed trades keep arriving.
 
-        Given: A bucket open within grace, with a trade arriving every tick at
-            a timestamp that does NOT advance the watermark (so the activity
-            counter changes but the watermark is stuck),
-        When: wall-clock jumps far past ``_CANDLE_IDLE_FLUSH_S``,
-        Then: the idle flush does NOT fire (activity resets the timer) and no
-            premature/fragmented candle is emitted — the iterator times out.
+        Given: A trade of one minute,
+        When: An equally old trade of that minute arrives before every read, 1000 s apart,
+        Then: No partial candle is emitted and the iterator times out.
         """
+        now = 0.0
+        monkeypatch.setattr(_trade_candle_builder, "monotonic", lambda: now)
         minute = _dt(2026, 6, 8, 14, 39, tzinfo=_UTC)
-        builder = client._candle_builder
-        builder.update(
-            TradeUpdate(
-                symbol="MNQM6-CME",
-                side="buy",
-                quantity=1.0,
-                price=22500.0,
-                ord_type="fill",
-                timestamp=minute,
-                trade_id="t0",
-            )
-        )
-
+        builder = TradeCandleBuilder(history_start=minute)
+        client._candle_builder = builder
+        builder.update(_candle_trade(minute, "t0"))
         real_sleep = asyncio.sleep
-        state = {"n": 0}
 
-        async def fast_sleep_with_trade(_: float) -> None:
-            state["n"] += 1
-            builder.update(
-                TradeUpdate(
-                    symbol="MNQM6-CME",
-                    side="buy",
-                    quantity=1.0,
-                    price=22500.0,
-                    ord_type="fill",
-                    timestamp=minute + _td(seconds=5),
-                    trade_id=f"t{state['n']}",
-                )
-            )
+        async def sleep_with_trade(_: float) -> None:
+            nonlocal now
+            now += 1000.0
+            builder.update(_candle_trade(minute, f"t{now}"))
             await real_sleep(0)
 
-        def fake_monotonic() -> float:
-            return state["n"] * 1000.0
-
-        with (
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken_equities.asyncio.sleep",
-                new=fast_sleep_with_trade,
-            ),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken_equities.monotonic",
-                new=fake_monotonic,
-            ),
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.asyncio.sleep",
+            new=sleep_with_trade,
         ):
-            iterator = client.subscribe_candles(["MNQM6-CME"], "1m")
-            next_candle = iterator.__anext__()
+            next_candle = client.subscribe_candles(["MNQM6-CME"], "1m").__anext__()
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(next_candle, timeout=0.3)
+        assert builder.update_count > 1
 
     def test_subscribe_executions_raises(self, client: KrakenEquitiesExchangeClient) -> None:
         """subscribe_executions raises NotImplementedError.

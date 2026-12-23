@@ -76,7 +76,8 @@ def may_only_reduce(order: LiveHaltOrder) -> bool:
     """Return whether the order's terms alone allow it to be a pure reduction.
 
     Where the venue enforces reduce-only, the order must ask for it. Cash has
-    no such flag, and only an unlevered sell can shrink cash inventory.
+    no such flag, and only an unlevered sell can shrink cash inventory. A sell
+    of the settlement currency buys the other one, so it adds exposure.
 
     Args:
         order: Executable order terms.
@@ -86,7 +87,18 @@ def may_only_reduce(order: LiveHaltOrder) -> bool:
     """
     if venue_supports_reduce_only(order.exchange, leverage=order.leverage):
         return order.reduce_only
-    return order.side == "sell" and order.leverage is None
+    if order.side != "sell" or order.leverage is not None:
+        return False
+    return not _sells_settlement_currency(order.exchange, order.native_instrument)
+
+
+def _sells_settlement_currency(exchange: str, instrument: str | None) -> bool:
+    """Return whether a cash sell of this pair pays with the wallet's settlement currency."""
+    return (
+        exchange == ExchangeEnum.KRAKEN
+        and instrument is not None
+        and is_settlement_currency_base(instrument)
+    )
 
 
 def require_fenced_venue(exchange: str) -> None:
@@ -238,11 +250,7 @@ async def order_verdict(session: AsyncSession, order: LiveHaltOrder) -> Reductio
         instrument_id, native = await instrument_identity(
             session, order.exchange, order.instrument_public_id, order.native_instrument
         )
-        if (
-            order.exchange == ExchangeEnum.KRAKEN
-            and product == "cash"
-            and is_settlement_currency_base(native)
-        ):
+        if product == "cash" and _sells_settlement_currency(order.exchange, native):
             return "increases"
         market = (order.exchange, native)
         position = await live_position_quantity(session, wallet, instrument_id, market)

@@ -59,6 +59,7 @@ from pydantic_settings import BaseSettings
 from pydantic_settings import SettingsConfigDict
 
 from snapper.config.env_contract import validate_env_file
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import ProcessAutostartProfileEnum
 
 __all__ = ["BootstrapSettingsLoader"]
@@ -182,6 +183,8 @@ class BootstrapSettingsLoader(BaseSettings):
             group waits for its legs to fill before the guard treats a
             laggard as a breakage. Sets ``fill_deadline = created_at + this``.
         paper_fee_bps: Fee in basis points on each simulated fill. Zero disables fees.
+        paper_futures_fee_bps: The same fee for paper instruments that stand for a
+            Kraken Futures contract.
         trade_command_dispatch_ttl_s: Maximum command age before outbox
             dispatch and executor order processing refuse a stale trade
             command. ``<= 0`` disables both gates.
@@ -289,6 +292,9 @@ class BootstrapSettingsLoader(BaseSettings):
         alias="PAIRED_EXECUTION_FILL_TIMEOUT_S",
     )
     paper_fee_bps: float = Field(default=80.0, ge=0.0, allow_inf_nan=False, alias="PAPER_FEE_BPS")
+    paper_futures_fee_bps: float = Field(
+        default=5.0, ge=0.0, allow_inf_nan=False, alias="PAPER_FUTURES_FEE_BPS"
+    )
     trade_command_dispatch_ttl_s: float = Field(
         default=30.0,
         allow_inf_nan=False,
@@ -409,14 +415,18 @@ class BootstrapSettingsLoader(BaseSettings):
             )
         return self
 
-    @property
-    def paper_fee_rate(self) -> float:
-        """Convert the configured paper fee from basis points.
+    def paper_fee_rate(self, venue: str | None) -> float:
+        """Convert the paper fee of one venue from basis points.
+
+        Args:
+            venue: Exchange that the paper instrument stands for, or None if
+                unknown.
 
         Returns:
             Fraction of filled notional charged on each paper trade.
         """
-        return self.paper_fee_bps / 10_000.0
+        futures = venue == ExchangeEnum.KRAKEN_FUTURES
+        return (self.paper_futures_fee_bps if futures else self.paper_fee_bps) / 10_000.0
 
     @property
     def requires_explicit_secrets(self) -> bool:

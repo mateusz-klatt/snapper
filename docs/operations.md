@@ -2346,6 +2346,10 @@ call `latch_live_halt`.
 | `POST /api/live-halt/stop` | `stop:live_trading` | `admin` |
 | `POST /api/live-halt/reset` | `reset:live_halt` | `admin`, never an AI, delegate or service principal |
 
+The web app offers both changes to an active administrator, on phones and
+desktops. **Stop live trading** is always in the safety bar at the top.
+**Release the stop** appears next to it while a stop is set.
+
 Both `POST` routes take a JSON `reason`. Browser sessions use the normal CSRF
 token. From the application host, run
 `snapper stop-live-trading --operator NAME --reason REASON` against the
@@ -2499,8 +2503,17 @@ follows when the TTL ends depends on the order:
 
 - A bracket or trailing stop gets a fresh child.
 - A paired compensation reopens its leg, and a later scan stores a new order.
-- A one-shot exit ends the round trip as an incident. The position stays open.
+- A one-shot exit goes back to the poll, which stores a new order until the exit
+    deadline. This happens once Snapper has recorded the end of the refused order, up to
+    a minute after the refusal. After the deadline the round trip is an incident and the
+    position stays open.
 - Any other closing order fails.
+
+An exit whose account can't be read at the send claim
+(`live_wallet_exposure_unverifiable`) waits and ends the same way. An entry, or a cash
+sell of euros, gets only one attempt, and the executor rejects it as never sent a few
+minutes later. The send claim checks the dispatch TTL again once it has read the
+account, so an order that got too old meanwhile is refused with the same code.
 
 1. Check the order and remaining position at Kraken. A sibling can hold back
     a larger exit even after Kraken reports it terminal. A smaller exit can
@@ -2533,6 +2546,24 @@ old-account-unreachable override releases that account's claims. Contradictory
 fills keep an ordinary release claimed and remain visible to the halt pager.
 
 ### Releasing the latch
+
+In the web app, press **Release the stop** in the safety bar. The dialog shows
+when the stop was set, who or what set it, its reason, the working orders with
+their last cancel attempt, and the open live positions that Snapper knows.
+Write a reason and confirm. When anything on the screen changes after that, the
+dialog asks for a new confirmation. It sends the episode that was on the screen,
+so all rules below apply, and it explains a refusal in words. It never changes
+`live_trading_mode`. In time travel the button is hidden.
+
+The dialog can't solve two refusals. Both need your own request, as described
+below:
+
+- **Orders are not settled.** Check them at the exchange, because the dialog
+    doesn't list orders that only the exchange knows. If the server keeps
+    refusing, step 3 below explains `override_unresolved`.
+- **The wallet uses another Kraken account.** See `release_anchor_ids` below.
+
+With your own request:
 
 1. Read `GET /api/live-halt/status`. It lists the episode, the working orders
     and their last cancel attempt. `pending` means the venue has not confirmed

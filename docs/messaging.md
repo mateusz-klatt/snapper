@@ -1927,7 +1927,9 @@ bypassing the ZMQ-refreshed settings cache, so a lost `system.settings`
 broadcast cannot leave a stale kill-switch): only `enabled` proceeds,
 while `halted`, `reduce_only` (which blocks like `halted` today), and a
 missing or unreadable value (surfaced as `live_trading_mode_unavailable`)
-all fail closed. A block runs a distinct disposition mirroring the
+all fail closed. After a missing or unreadable value the executor holds the
+order and publishes nothing, because no operator chose to block it. A block by
+`halted` or `reduce_only` runs a distinct disposition mirroring the
 breaker-open path — a durable `order_interlock_blocked` venue event
 (counted as duplicate-submit evidence; a redispatch reruns this terminal
 disposition instead of reaching order placement), the

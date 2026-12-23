@@ -151,26 +151,43 @@ concurrent workers do not race on the registry setting rows.
 
 ### Paper trading fees
 
-The trader reads `PAPER_FEE_BPS` to size paper orders, and the paper
-executor reads it to charge fees on fills. After changing it in `.env`,
-restart both services together. If you restart only one, the fee used
-for sizing can differ from the fee charged on fills.
+The fee depends on the venue that a paper instrument takes its prices
+from:
 
-The default is 80 basis points (0.80%) per side. Set it to `0` for
-fee-free fills. The rate must be finite and non-negative. Changing it
-leaves earlier trades and live orders unchanged.
+| Setting | Applies to | Default per side |
+|---|---|---|
+| `PAPER_FUTURES_FEE_BPS` | Kraken Futures | 5 basis points (0.05%) |
+| `PAPER_FEE_BPS` | everything else | 80 basis points (0.80%) |
+
+The trader reads both to size paper orders, and the paper executor reads
+them to charge fees on fills. After changing one in `.env`, restart both
+services together. If you restart only one, the fee used for sizing can
+differ from the fee charged on fills.
+
+Set a rate to `0` for fee-free fills. The rates must be finite and
+non-negative. Changing them leaves earlier trades and live orders
+unchanged.
 
 The simulator charges the same rate on market and limit orders because
 it cannot tell whether a limit order rested on the book. Each fill costs
-`filled quantity × fill price × PAPER_FEE_BPS / 10,000` in the quote
-currency. For example, buying and selling the same amount of BTC for
-1,000 EUR each way costs 8 EUR per fill at the default rate. Cash and
-net P&L both fall by 16 EUR.
+`filled quantity × fill price × rate / 10,000` in the quote currency. For
+example, buying and selling the same amount of BTC for 1,000 EUR each way
+costs 8 EUR per fill at 80 basis points. Cash and net P&L both fall by
+16 EUR.
+
+The venue is the `source_exchange` of the paper instrument. The strategy's
+first stored signal creates the instrument, or the trader if it is faster.
+Both record Kraken Spot if Kraken Spot lists the symbol, and otherwise the
+only live venue that does. If several other venues list it, or none, they
+record nothing and log a warning. Such an instrument pays `PAPER_FEE_BPS`
+and has no market value in the P&L. A paper instrument that exists already
+is never changed.
 
 Derivative fees follow the same paper cash model as order sizing and
 portfolio accounting. Paper trading values both linear and inverse
 contracts at quantity times price, with a multiplier of one. It does
-not use the venue's contract notional or simulate margin or settlement.
+not use the venue's contract notional or simulate margin, settlement or
+the funding payments of perpetuals.
 
 Snapper looks up the quote currency by native symbol, then by registered
 alias. This works for tickers such as `AAPL` and contracts such as
@@ -631,7 +648,7 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. |
+| `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. Any other text is refused, even with an extra space or line break, and the key can't be deleted. |
 | `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
@@ -659,11 +676,12 @@ duplicate active row, a missing row, or a value that is not exactly one
 of the three accepted strings — blocks the submit with reason
 `live_trading_mode_unavailable`, a blocking sentinel distinct from a
 deliberate `halted`. Currently, `reduce_only` blocks like `halted` (differing
-only in the observability reason). A blocked submit
-gets a durable `order_interlock_blocked` disposition and is then
+only in the observability reason). A submit blocked by `halted` or
+`reduce_only` gets a durable `order_interlock_blocked` disposition and is then
 REJECTED, so a replayed frame can never execute after the mode later
-flips to `enabled`. Flipping to `enabled` is an explicit operator
-money-risk action.
+flips to `enabled`. After a failed read the executor holds the order instead,
+because no operator chose to block it. Flipping to `enabled` is an explicit
+operator money-risk action.
 
 The database migration installs the two notional settings in the `risk`
 category. Live admission reads the applicable values fresh. A buy limit
@@ -888,9 +906,11 @@ administrator can release them one by one with
 The other refusals are `live_wallet_exposure_cap_exceeded` and
 `live_wallet_exposure_unverifiable`, which means that account evidence is
 missing, failed, or older than 90 seconds. The executor refreshes it at
-startup, during reconciliation, and before each submit. A stop, trailing stop
-or one-shot sell refused with `live_wallet_exposure_unverifiable` tries again;
-an entry does not.
+startup, during reconciliation, and before each submit. Its requests wait for
+earlier ones and may take up to 25 seconds in all. An order whose dispatch TTL
+ended meanwhile is not sent. An order that can only reduce the position and is
+refused with `live_wallet_exposure_unverifiable` tries again until its dispatch
+TTL ends; an entry does not.
 
 Two cases need an operator: Kraken reports a finished order with an executed
 quantity that is missing or larger than reserved, or it acknowledged an order

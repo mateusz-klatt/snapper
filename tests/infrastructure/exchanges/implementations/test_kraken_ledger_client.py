@@ -357,6 +357,66 @@ async def test_ledger_read_skips_an_unlocked_lock_with_a_waiter() -> None:
         client._shutdown_rest_pool()
 
 
+async def test_account_read_behind_an_order_queues_while_the_sampler_stands_back() -> None:
+    """Only a background read gives up on a busy connection.
+
+    Given: A private call in flight and an order that waits for its account read.
+    When: The account read queues and the loss sampler then asks for balances.
+    Then: The sampler gives up at once, the account read runs after the call
+        ends, and neither read leaves its marks behind.
+    """
+    client = _real_ledger_client(_ledger_body())
+    orders = AsyncMock(return_value={"error": [], "result": {"open": {}}})
+    balances = AsyncMock()
+    ledger = client._get_ledger_ccxt_client()
+    await client._private_rest_lock.acquire()
+    with (
+        patch.object(ledger, "privatePostOpenOrders", orders, create=True),
+        patch.object(ledger, "privatePostBalance", balances, create=True),
+    ):
+        read = asyncio.create_task(client.read_wallet_open_orders())
+        try:
+            await _until_private_rest_waiter(client)
+            with pytest.raises(PrivateRestBusyError):
+                await client.read_account_balances()
+            orders.assert_not_awaited()
+        finally:
+            client._private_rest_lock.release()
+        assert await read == ()
+    orders.assert_awaited_once_with({})
+    balances.assert_not_awaited()
+    assert not client.private_rest_busy()
+    assert kr._BUDGETED_LEDGER_READ.get() is False
+    assert kr._QUEUED_LEDGER_READ.get() is False
+    client._shutdown_rest_pool()
+
+
+async def test_failed_account_read_behind_an_order_leaves_the_trading_circuit_alone() -> None:
+    """A read that queues like an order is still not counted as a trading call.
+
+    Given: One earlier trading failure and an account read that cannot connect.
+    When: The read fails and the next one succeeds.
+    Then: The trading failure count is unchanged both times.
+    """
+    client = _real_ledger_client(_ledger_body())
+    client._circuit_failures = 1
+    orders = AsyncMock(
+        side_effect=[
+            ccxt.NetworkError("connection reset"),
+            {"error": [], "result": {"open": {}}},
+        ]
+    )
+    with patch.object(
+        client._get_ledger_ccxt_client(), "privatePostOpenOrders", orders, create=True
+    ):
+        with pytest.raises(ccxt.NetworkError, match="connection reset"):
+            await client.read_wallet_open_orders()
+        assert client._circuit_failures == 1
+        assert await client.read_wallet_open_orders() == ()
+    assert client._circuit_failures == 1
+    client._shutdown_rest_pool()
+
+
 @pytest.mark.asyncio
 async def test_permission_denied_becomes_ledger_permission_missing() -> None:
     """Permission failures become one typed error and other failures propagate.

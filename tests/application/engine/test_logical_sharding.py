@@ -41,6 +41,7 @@ def _make_coord(monkeypatch: pytest.MonkeyPatch) -> TraderCoordinator:
     monkeypatch.setattr(
         trader_module, "resolve_symbol_public_id", AsyncMock(return_value="stub-spid")
     )
+    monkeypatch.setattr(trader_module, "new_paper_source", AsyncMock(return_value=None))
     monkeypatch.setattr(trader_module, "is_tradeable", lambda _i, _e: True)
     coord = TraderCoordinator()
     coord.msg_publisher = cast(Any, MagicMock(tracker=Mock(session_id="s1")))

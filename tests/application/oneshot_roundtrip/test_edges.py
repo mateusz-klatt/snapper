@@ -396,47 +396,49 @@ def test_unused_signal_ids_fail_closed() -> None:
 
 
 async def test_idle_when_the_buy_is_not_admissible(repo: SQLAlchemyRepository) -> None:
-    """A poll that fails a precondition does not write a journal row.
+    """A poll that fails a precondition says which one and writes no journal row.
 
-    Given: The one-shot round-trip scope used by this test.
-    When: The scenario described above is exercised.
-    Then: A poll that fails a precondition does not write a journal row.
+    Given: Polls without a price, publisher, ask, known instrument or usable quantity.
+    When: Each of them tries to claim the buy.
+    Then: Each names its reason to wait, and the journal stays empty.
     """
     odd = Poll(quantity=Decimal("0.0000600000000000001"))
-    cases = (
-        replace(request(), exchange="coinbase"),
-        request(Poll(price=None)),
-        request(Poll(allow_publish=False)),
-        request(Poll(quantity=Decimal(0))),
-        request(Poll(quantity=Decimal("2"))),
-        request(odd),
-    )
-    odd.cap = odd.quantity
     low_cap = Poll()
     low_cap.cap = Decimal("0.00001")
-    cases = (*cases, request(low_cap))
-    for item in cases:
-        assert (await advance_oneshot(repo, item)).envelope is None
+    cases = (
+        (request(Poll(price=None)), "price"),
+        (request(Poll(allow_publish=False)), "publisher"),
+        (replace(request(), exchange="coinbase"), "config"),
+        (request(Poll(quantity=Decimal(0))), "config"),
+        (request(Poll(quantity=Decimal("2"))), "config"),
+        (request(odd), "spec"),
+        (request(low_cap), "config"),
+        (replace(request(), instrument="NO-SUCH"), "spec"),
+        (replace(request(), ask_price=None), "ask-price"),
+    )
+    for item, reason in cases:
+        result = await advance_oneshot(repo, item)
+        assert result.envelope is None and result.waiting == reason
     assert await journal(repo) is None
 
 
 async def test_buy_waits_when_trading_scope_or_credential_is_not_ready(
     repo: SQLAlchemyRepository,
 ) -> None:
-    """Disabled trading, a halt, a busy scope, or two credentials do not claim.
+    """Disabled trading, a halt, a busy scope, or no loaded credential do not claim.
 
-    Given: The one-shot round-trip scope used by this test.
-    When: The scenario described above is exercised.
-    Then: Disabled trading, a halt, a busy scope, or two credentials do not claim.
+    Given: A scope that is ready to buy.
+    When: One condition after the other is broken and repaired again.
+    Then: Each poll names the broken condition and claims nothing.
     """
     await _set_value(repo, "live_trading_mode", "halted")
-    assert (await advance_oneshot(repo, request())).envelope is None
+    assert (await advance_oneshot(repo, request())).waiting == "trading-mode"
     await _set_value(repo, "live_trading_mode", "enabled")
     await persist(repo, _halt())
-    assert (await advance_oneshot(repo, request())).envelope is None
+    assert (await advance_oneshot(repo, request())).waiting == "halt"
     await _close_halts(repo)
     await set_position(repo, float(QUANTITY), None)
-    assert (await advance_oneshot(repo, request())).envelope is None
+    assert (await advance_oneshot(repo, request())).waiting == "open-order"
     await set_position(repo, 0.0, None)
     async with repo.session() as session:
         witness = await session.scalar(
@@ -445,7 +447,24 @@ async def test_buy_waits_when_trading_scope_or_credential_is_not_ready(
         assert witness is not None
         witness.value = "{}"
         await session.commit()
-    assert (await advance_oneshot(repo, request())).envelope is None
+    assert (await advance_oneshot(repo, request())).waiting == "credential"
+    assert await journal(repo) is None
+
+
+async def test_buy_waits_when_the_price_ages_during_the_checks(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A price that was fresh for the poll can be too old once the evidence is read.
+
+    Given: A poll with a fresh price.
+    When: Reading the evidence takes sixteen seconds.
+    Then: The poll waits for a newer price and claims nothing.
+    """
+    monkeypatch.setattr(
+        "snapper.application.oneshot_roundtrip.workflow.utc_now",
+        lambda: NOW + timedelta(seconds=16),
+    )
+    assert (await advance_oneshot(repo, request())).waiting == "price-stale"
     assert await journal(repo) is None
 
 

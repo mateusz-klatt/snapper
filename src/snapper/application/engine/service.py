@@ -294,10 +294,12 @@ class InstrumentSpec(TypedDict, total=False):
     :meth:`TraderCoordinator._resolve_instrument_specs` whenever
     the upstream lookup succeeds; it is the UUID7 identity used
     by the AI-attribution gate to evaluate per-instrument quantity
-    and notional caps.
+    and notional caps. ``source_exchange`` is the live venue that a paper
+    instrument stands for. It decides the simulated fee.
     """
 
     public_id: str
+    source_exchange: str | None
     tick_size: float
     lot_size: float
     quantity_unit: str | None
@@ -1830,8 +1832,9 @@ class TradingEngineService:
             if self.position_qty < 0
             else self.portfolio.cash + closing_proceeds
         )
+        specs = self.instrument_specs.get(self.instrument, InstrumentSpec())
         if self.exchange == ExchangeEnum.PAPER:
-            paper_rate = get_bootstrap_settings().paper_fee_rate
+            paper_rate = get_bootstrap_settings().paper_fee_rate(specs.get("source_exchange"))
             base_cash -= closing_proceeds * paper_rate
             fee_rate = max(fee_rate, paper_rate)
         reserve = max(0.01, base_cash * 1e-3)
@@ -1845,7 +1848,6 @@ class TradingEngineService:
         opening_qty = max(min(opening_qty, max_size_by_cash), 0.0)
         if self.exchange != ExchangeEnum.PAPER:
             return opening_qty
-        specs = self.instrument_specs.get(self.instrument, InstrumentSpec())
         lot = float(specs.get("lot_size", 0.0))
         tick = float(specs.get("tick_size", 0.0))
         return self.risk.round_size(opening_qty, lot, current_price, tick)

@@ -107,12 +107,14 @@ class AdvanceResult:
         outcome: Outcome of a finished round trip.
         open_incident: Reason of a recent incident after the buy was admitted.
             The bought position may still be open, and nothing closes it any more.
+        waiting: Why this poll did not claim the buy or the exit that is next.
     """
 
     envelope: PublishedSignal | None
     phase: str | None
     outcome: str | None
     open_incident: str | None = None
+    waiting: str | None = None
 
 
 @dataclass(frozen=True)
