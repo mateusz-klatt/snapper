@@ -4391,13 +4391,23 @@ creates a pending run row, and starts a one-shot `BacktestRunnerProcess`.
         "execution_mode": "direct_db",
         "fill_model": "market",
         "slippage_bps": 0.0,
-        "commission_bps": 0.0,
+        "commission_bps": null,
         "target_execution_exchange": null
     }
 }
 ```
 
-**Response:** `BacktestRunResponse` with the created run details.
+`commission_bps` is the fee per fill in basis points, from 0 to 500. If it
+is missing or `null`, the run pays what paper trading charges for the venue
+that fills its orders: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and
+`PAPER_FEE_BPS` for every other one. That venue is
+`target_execution_exchange`, or `exchange` if the target is `null` or
+`paper`. `0` means no fee. If the venue's fee is above 500 basis points, the
+request fails with 422 and has to name a commission.
+
+**Response:** `BacktestRunResponse` with the created run details. Its
+`commission_bps` is the rate that the run charges, also when the request
+named none.
 
 ### GET /api/backtests
 
@@ -4457,7 +4467,8 @@ state. Requires `manage:backtests`.
 ### POST /api/backtests/{run_id}/rerun
 
 Create a new backtest run with the same configuration as the original.
-Requires `manage:backtests`.
+The new run keeps the original's stored `commission_bps`, even if the fee of
+the venue has changed since. Requires `manage:backtests`.
 
 ### GET /api/backtests/{run_id}/trades
 

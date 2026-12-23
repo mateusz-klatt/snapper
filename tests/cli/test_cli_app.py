@@ -51,6 +51,7 @@ from snapper.cli.app import server
 from snapper.cli.app import settings_rotate_encryption
 from snapper.cli.app import validate_api_keys
 from snapper.cli.app import zmq_logger
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ProcessAutostartProfileEnum
 from snapper.data.archiver import ExportResult
 from snapper.data.models import KNOWN_TO_MAX
@@ -4303,6 +4304,54 @@ class TestBacktestRun:
             mock_bt_repo.insert_signals_batch.assert_called_once()
             mock_bt_repo.insert_trades_batch.assert_called_once()
             mock_bt_repo.insert_equity_points_batch.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("options", "charged"),
+        [
+            (["--exchange", "kraken"], 80.0),
+            (["--exchange", "kraken_futures"], 5.0),
+            (["--exchange", "kraken", "--commission-bps", "0"], 0.0),
+        ],
+    )
+    @patch.dict(
+        "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"sma_cross": MagicMock()}
+    )
+    def test_run_charges_the_venue_fee_unless_one_is_named(
+        self,
+        options: list[str],
+        charged: float,
+        cli_runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The simulation, the stored run and the output agree on the commission.
+
+        Given: A paper fee of 80 basis points, and 5 for Kraken Futures,
+        When: A backtest runs with and without ``--commission-bps``,
+        Then: It charges the fee of its exchange, or nothing if the option is zero.
+        """
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
+        bt_repo = AsyncMock()
+        bt_repo.create_run = AsyncMock(return_value=(1, "run-new"))
+        engine = AsyncMock()
+        repo = MagicMock()
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-uuid-1")
+        command = ["backtest-run", "--strategy", "sma_cross", "--instrument", "BTC-USD", *options]
+        with (
+            patch("snapper.cli.app.BootstrapSettingsLoader"),
+            patch("snapper.cli.app.get_repository", return_value=repo),
+            patch("snapper.cli.app.BacktestRepository", return_value=bt_repo),
+            patch("snapper.cli.app.DirectDbEngine", return_value=engine),
+        ):
+            result = cli_runner.invoke(
+                app, [*command, "--start", "2026-01-01", "--end", "2026-06-01"]
+            )
+        assert result.exit_code == 0
+        assert f"Commission per fill: {charged:g} bps" in result.output
+        assert bt_repo.create_run.await_args is not None
+        assert bt_repo.create_run.await_args.kwargs["row"]["commission_bps"] == charged
+        assert engine.run.await_args is not None
+        assert engine.run.await_args.args[1].commission_bps == charged
 
     @patch.dict(
         "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"sma_cross": MagicMock()}
