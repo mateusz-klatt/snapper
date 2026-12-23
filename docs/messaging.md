@@ -1148,12 +1148,19 @@ Key properties:
       the windows stay open for the live path or a feed break to resolve.
 
     Bitnomial contracts (`-BTNL`) share the feed but not the calendar, so the
-    closure does not touch them. A restart in the 25 minutes after a window's end
-    still loses that window, because a restart rebuilds only windows that are open.
+    closure does not touch them. Two limits remain:
+
+    - a restart in the 25 minutes after a window's end still loses that window,
+      because a restart rebuilds only windows that are open;
+    - if the feed dies after the session's last minute but before the first later
+      trade of a contract that trades on, that contract looks as if it had stopped.
+      Its next bars are then published without their end and marked `complete`. The
+      liveness check is off while CME is closed, so nothing reports such a feed.
 
     Strategies receive these bars while CME is closed. No live order can follow for
     the contract itself, because CME contracts are market data only. A strategy that
     observes one and trades another venue decides then, not after the reopen.
+
 - **Persisted (provenance-tagged)** — synthesized bars are published to ZMQ and,
     when a higher timeframe is configured for persistence (off by default —
     `timeframes` defaults to `["1m"]`), also written to the `candles` table tagged

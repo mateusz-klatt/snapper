@@ -840,23 +840,28 @@ class TestSealSession:
             ("ZRH7-CBOT", _FRIDAY + timedelta(hours=20)),
         ]
 
-    def test_contract_that_trades_past_the_close_is_left_to_the_live_path(self) -> None:
+    @pytest.mark.parametrize("later_minutes", [1, 10])
+    def test_contract_that_trades_past_the_close_is_left_to_the_live_path(
+        self, later_minutes: int
+    ) -> None:
         """A listed close does not end the windows of a contract that ignores it.
 
-        Given: one contract that stopped at the listed close and one that traded
-            for ten more minutes,
+        Given: one contract that stopped at the listed close and one that traded on,
+            in the shortest case only in the minute that begins at the close,
         When: the closure is sealed at midnight UTC and the second one trades again,
         Then: only the first is sealed, and the second closes its hour with every
             minute it traded.
         """
         agg = _friday_session(["1h"], "ESH7-CME", "MBTZ6-CME")
-        for offset in range(10):
+        for offset in range(later_minutes):
             agg.fold(_candle("MBTZ6-CME", _CLOSE + timedelta(minutes=offset), volume=1.0))
         sealed = agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol)
         assert [bar.symbol for _label, bar in sealed] == ["ESH7-CME"]
         agg.fold(_candle("MBTZ6-CME", _MIDNIGHT))
         emitted = agg.fold(_candle("MBTZ6-CME", _MIDNIGHT + timedelta(minutes=1)))
-        assert [(bar.interval_begin, bar.volume) for _label, bar in emitted] == [(_CLOSE, 10.0)]
+        assert [(bar.interval_begin, bar.volume) for _label, bar in emitted] == [
+            (_CLOSE, float(later_minutes))
+        ]
 
     def test_contract_that_trades_on_is_no_evidence_for_the_session(self) -> None:
         """Later trades of one contract do not show that the others were heard."""

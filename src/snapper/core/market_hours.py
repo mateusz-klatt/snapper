@@ -143,20 +143,21 @@ and none of them straddles a US DST transition.
 SCOPE — this table models the KRAKEN FCM FEED, not raw CME product
 groups. The feed mixes equity-index with NYMEX/COMEX contracts whose
 official half-day halts differ by group (metals/energy publish later
-closes than the 12:00 CT equity halt), but the venue EMPIRICALLY
-halts as a whole on the equity schedule: on 2026-07-03 every carried
-instrument went silent at 12:00 CT sharp (the incident this table
-exists to suppress). Accepted residual: a real outage inside a
+closes than the 12:00 CT equity halt). The table encodes the equity
+halt for all of them: on 2026-07-03 every carried instrument went
+silent at 12:00 CT sharp (the incident this table exists to
+suppress). Accepted residual: a real outage inside a
 later-group window on a half-day (~6 days/year, a few hours, ends at
 the next reopen check) would be suppressed — traded off against
 GUARANTEED false pages every holiday without the table. If the feed
 is ever observed ticking past an encoded halt, tighten that entry
 instead of widening the alert window.
 
-A listed halt is no proof that one contract stopped. Gold and crude oil
-traded until 13:30 CT on 2026-11-26 and gold until 13:45 CT on 2026-11-27,
-90 minutes past the encoded equity halts, and CME's crypto futures trade
-through weekends. A caller that acts on single contracts has to check them.
+A listed halt is no proof that one contract stopped. On later half-days
+gold and crude oil traded until 13:30 CT (2026-11-26) and gold until
+13:45 CT (2026-11-27), 90 minutes past the encoded halts, and CME's
+crypto futures trade through weekends. A caller that acts on single
+contracts has to check them.
 """
 
 
