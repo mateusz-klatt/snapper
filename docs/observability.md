@@ -81,10 +81,20 @@ watchdog publishes a synthetic 3-frame WARNING heartbeat burst on
 `system.heartbeats.marketdata.{exchange}` (frames spaced 2 s to clear
 the bridge's 1 s heartbeat throttle). The existing
 `critical_system_error` rule then supplies the 3-consecutive gate,
-rolling hourly cooldown, hour-bucket dedup, and fan-out to every user
-with `read:system_status` — about one page per hour per silent
-exchange, with `meta` carrying `silent_seconds`, `threshold_seconds`,
-and `latest_candle_open_at` for forensics.
+the dedup, and the fan-out to every user with `read:system_status`. An
+outage is one page, repeated every 24 hours while it lasts, with `meta`
+carrying `silent_seconds`, `threshold_seconds`, and
+`latest_candle_open_at` for forensics.
+
+While an exchange has fresh candles, each tick sends one HEALTHY
+heartbeat for it. Three in a row end the outage, so the next one pages
+again, at the earliest an hour after the last page. Nobody gets a message
+that the candles are back. A restart of the notify sidecar in between
+forgets that the first outage is over, and a second one within 24 hours
+of the page then stays quiet. `kraken` with `spot_candle_source =
+trade_built` gets its HEALTHY heartbeats only from the check for
+[late candles](#late-candles-of-a-feed-that-still-moves), because refilled
+candles look fresh while the live stream stands still.
 
 With `spot_candle_source = trade_built`, a second check covers `kraken`.
 The history catch-up keeps inserting venue candles while the live stream

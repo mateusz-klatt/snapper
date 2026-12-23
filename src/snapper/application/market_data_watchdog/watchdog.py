@@ -50,14 +50,18 @@ CME closures are suppressed via the shared calendar), which is
 exactly the invariant this watchdog exists to defend.
 
 Alert cadence: the check is level-triggered — a silent exchange gets
-one 3-frame WARNING burst per tick — and the critical-system-error
-rule's rolling cooldown plus hour-bucket dedup cap operator pages at
-about one per hour per exchange for the duration of the outage. No
-recovery frame is sent when data resumes after a silence: the bursts
-simply stop, the rule's rolling window ages out, and the alert trail ends.
+one 3-frame WARNING burst per tick — and the critical-system-error rule
+turns an outage into one page, repeated every 24 hours while it lasts.
+Every tick on which an exchange has fresh candles sends one HEALTHY frame.
+Three in a row end the outage for the rule, so the next one pages again,
+at the earliest an hour after the last page. Without them a second outage
+within 24 hours would look like the first one and page nobody. Nobody gets
+a message that data has resumed.
 A feed that was behind is different, because an operator can't see that it
 has caught up. Every tick on which it has sends one HEALTHY frame that names
 the code, and the rule turns the first one after an alert into one message.
+Kraken Spot with trade-built candles gets its HEALTHY frames only from this
+check, because refilled candles look fresh while its live stream stands still.
 
 Configuration (env, infra-tier):
 
@@ -506,6 +510,8 @@ class MarketDataWatchdog:
             if silence is None and row["exchange"] in live_exchanges:
                 silence = await self._guarded_live_candle_silence(row, reference_now)
             if silence is None:
+                if row["exchange"] not in live_exchanges:
+                    await self._report_fresh(row, reference_now)
                 continue
             logger.warning(
                 "MarketDataWatchdog: exchange %s silent for %ds (threshold %ds, "
@@ -519,6 +525,29 @@ class MarketDataWatchdog:
             silent.add(silence.exchange)
             await self._publish_silence_burst(silence)
         self._silent = frozenset(silent)
+
+    async def _report_fresh(self, row: MarketDataFreshnessRow, now: datetime) -> None:
+        """Send one HEALTHY frame for an exchange that receives candles.
+
+        An unmonitored exchange gets none, nor does one whose market is closed
+        for longer than the threshold: its silence may only be on hold.
+
+        Args:
+            row: Newest candle of an exchange that is not silent.
+            now: Reference instant of the tick.
+        """
+        exchange = row["exchange"]
+        latest_open_at = row["latest_open_at"]
+        if latest_open_at is None:
+            return
+        age_seconds = max(int((now - latest_open_at).total_seconds()) - _CANDLE_MINUTE_SECONDS, 0)
+        if age_seconds >= self.threshold_for(exchange):
+            return
+        meta: JsonObject = {
+            "reason": "candles_fresh",
+            "latest_candle_open_at": latest_open_at.isoformat(),
+        }
+        await self._publish_frames(exchange, HealthStatusEnum.HEALTHY, age_seconds, meta)
 
     async def _check_feed_lag(self, source: FeedLagSource) -> None:
         """Report every feed that is behind or has caught up.

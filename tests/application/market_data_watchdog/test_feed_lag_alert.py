@@ -306,6 +306,39 @@ async def test_heartbeats_that_stop_leave_it_to_the_silence_alert(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fresh_for", "reported"),
+    [
+        pytest.param(120, [], id="two minutes of candles in between don't end an outage"),
+        pytest.param(1800, [], id="again within the hour"),
+        pytest.param(3600, [_DEGRADED], id="again after the hour"),
+    ],
+)
+async def test_a_second_silence_on_the_same_day_is_a_new_alert(
+    monkeypatch: pytest.MonkeyPatch,
+    production: _Production,
+    fresh_for: int,
+    reported: list[str],
+) -> None:
+    """An outage that is over doesn't hide the next one for 24 hours.
+
+    Given: An exchange whose heartbeats say nothing about its candles, and a
+        silence of it that was reported.
+    When: Its candles come back for a while and then stop again.
+    Then: The second silence is reported, but at the earliest an hour after the
+        first report, and nobody gets a message that the first one is over.
+    """
+    monkeypatch.setattr(production, "delay", {"walutomat": None})
+    assert await production.run(600) == []
+    production.silent_seconds = 660
+    assert await production.run(600) == [_DEGRADED]
+    production.silent_seconds = 0
+    assert await production.run(fresh_for) == []
+    production.silent_seconds = 660
+    assert await production.run(600) == reported
+
+
+@pytest.mark.asyncio
 async def test_no_recovery_while_the_exchange_is_silent(production: _Production) -> None:
     """Finished minutes without any candle are no good news.
 

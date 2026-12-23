@@ -15,6 +15,8 @@ Pins the silent-exchange watchdog contract:
   critical-system-error rule's 3-consecutive gate + the bridge's 1 s
   heartbeat throttle), domain sequence continuity, per-frame failure
   swallowing, and the publisher-less detection-only mode;
+* fresh exchanges — one HEALTHY frame per tick, by which the rule tells a
+  second outage from a long one;
 * late feeds — which frames a verdict on a feed's delay sends, and that this
   check and the silence checks can't hide each other.
 """
@@ -467,19 +469,45 @@ class TestDetection:
         assert publisher.tracker.streams == ["system.heartbeats.marketdata.kraken"] * 3
 
     @pytest.mark.asyncio
-    async def test_fresh_exchange_stays_silent(self) -> None:
-        """Silence under the threshold publishes nothing.
+    async def test_fresh_exchange_gets_one_healthy_frame(self) -> None:
+        """Silence under the threshold is no problem, and the rule is told so.
 
         Given: kraken's newest candle minute ended 9 minutes ago
             against a 600 s threshold (silence 540 s),
         When: A tick runs,
-        Then: No frame is published.
+        Then: One HEALTHY frame goes out, and it reports no code as recovered,
+            so nobody gets a message.
         """
-        repo = _make_repo([_row("kraken", _NOW - timedelta(minutes=10))])
+        latest = _NOW - timedelta(minutes=10)
+        repo = _make_repo([_row("kraken", latest)])
         publisher = _make_publisher()
         wd = _make_watchdog(repo, publisher)
         await wd._tick(now=_NOW)
-        publisher.send.assert_not_awaited()
+        publisher.send.assert_awaited_once()
+        topic, frame = publisher.send.await_args.args
+        assert topic == "system.heartbeats.marketdata.kraken"
+        assert frame.status is HealthStatusEnum.HEALTHY
+        assert frame.lag_ms == 540_000
+        assert frame.meta == {
+            "synthetic": True,
+            "origin": "market_data_watchdog",
+            "exchange": "kraken",
+            "reason": "candles_fresh",
+            "latest_candle_open_at": latest.isoformat(),
+        }
+
+    @pytest.mark.asyncio
+    async def test_candle_of_the_running_minute_has_no_delay(self) -> None:
+        """A minute that isn't over yet doesn't give a negative delay.
+
+        Given: A candle whose minute started 20 seconds ago.
+        When: A tick runs.
+        Then: The HEALTHY frame reports a delay of zero.
+        """
+        publisher = _make_publisher()
+        wd = _make_watchdog(_make_repo([_row("kraken", _NOW - timedelta(seconds=20))]), publisher)
+        await wd._tick(now=_NOW)
+        assert publisher.send.await_args.args[1].lag_ms == 0
 
     @pytest.mark.asyncio
     async def test_silence_exactly_at_threshold_fires(
