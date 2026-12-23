@@ -56,6 +56,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
@@ -96,6 +97,7 @@ from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -1858,8 +1860,9 @@ async def test_protective_plan_alerts_when_blocked_and_fails_on_final_refusal(
     assert (page["title"], page["is_safety_critical"]) == ("Stop ended", True)
     assert page["user_public_id"] == _OWNER_USER_ID
     assert page["body"] == (
-        f"The stop for {HALT_MARKET} on kraken has ended without closing the position: "
-        f"{LIVE_HALT_LATCHED}. Check the position, then set a new stop or close it by hand."
+        f"The trailing stop plan for {HALT_MARKET} on kraken has ended without closing the "
+        f"position: {LIVE_HALT_LATCHED}. Check the position, then set a new stop or close it "
+        "by hand."
     )
 
     bracket_row = await plan_halt_repo.get_execution_plan(bracket_id, as_of=None)
@@ -2306,7 +2309,7 @@ async def test_owners_hear_when_a_live_stop_ends_without_its_close(
     ]
     assert notice["flags"] == zmq.NOBLOCK
     page = StrategyCloseRefusedPage.model_validate_json(notice["payload"])
-    assert (page.stop, page.reason) == ("ended", ending)
+    assert (page.stop, page.plan_public_id, page.reason) == ("ended", plan_id, ending)
     assert (page.strategy_name, page.wallet_public_id) == ("bracket", HALT_WALLET)
     assert (page.exchange, page.instrument) == ("kraken", HALT_MARKET)
     assert b"hidden" not in notice["payload"]
@@ -2318,32 +2321,105 @@ async def test_owners_hear_of_a_refused_stop_although_the_price_recovers(
     """Report a limit at the first refusal, not only after a minute beyond the stop.
 
     Given: A live bracket whose creator may only sell half of the position.
-    When: The price falls below the stop for some seconds and recovers.
-    Then: The plan stays armed. The owners get a safety-critical alert that names
-        the limit, and the operators get none.
+    When: The price crosses the stop for some seconds, again and again for more than
+        15 minutes.
+    Then: The plan stays armed. The owners get a safety-critical alert that names the
+        limit, and a second one when the refusals go on. The crossings in between
+        send nothing, and the operators hear nothing.
     """
     plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
     service = _build_service(plan_halt_repo)
     await _set_limits(plan_halt_repo, quantity=0.5)
     statuses = _record_heartbeats(service)
     await service._recover_plans()
-    now = datetime.now(UTC)
-    for price in (94.0, 100.0):
-        await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(price, now))
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    counts: list[int] = []
+    with patch("snapper.application.plans.service.datetime") as mock_dt:
+        for minutes in (0, 5, 15, 16, 17):
+            mock_dt.now.return_value = t0 + timedelta(minutes=minutes)
+            for price in (94.0, 100.0):
+                await service._handle_tick(topic, _tick(price, mock_dt.now.return_value))
+            counts.append(len(_stop_notices(service)))
+    assert counts == [1, 1, 1, 2, 2]
     assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
     assert (service._halt_retry_state, statuses) == ({}, [])
     assert isinstance(service._publisher, MagicMock)
-    [call] = service._publisher.send_multipart.await_args_list
-    [page] = await StrategyCloseRefusedRule().evaluate(
-        call.kwargs["topic"], call.kwargs["payload"], plan_halt_repo, now
+    call = service._publisher.send_multipart.await_args_list[0]
+    [alert] = await StrategyCloseRefusedRule().evaluate(
+        call.kwargs["topic"], call.kwargs["payload"], plan_halt_repo, t0
     )
-    assert (page["title"], page["is_safety_critical"]) == ("Stop waiting", True)
-    assert page["user_public_id"] == _OWNER_USER_ID
-    assert page["body"] == (
-        f"The stop for {HALT_MARKET} on kraken can't close the position yet: "
+    assert (alert["title"], alert["is_safety_critical"]) == ("Stop waiting", True)
+    assert alert["user_public_id"] == _OWNER_USER_ID
+    assert alert["body"] == (
+        f"The bracket plan for {HALT_MARKET} on kraken can't close the position yet: "
         "max_order_quantity_per_instrument. Snapper tries again while the price is beyond "
-        "the stop. Raise the limit or close the position by hand."
+        "the stop. Check the position and the limits, or close it by hand."
     )
+    service._unregister_plan(plan_id)
+    assert service._stop_notices == {}
+
+
+async def test_every_stop_that_ends_alerts(
+    plan_halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tell the owners about each stop that is gone, not only about the first one.
+
+    Given: A bracket and a trailing stop on one position, and a market that lost a
+        capability.
+    When: One price falls below both stops.
+    Then: Both plans end, and the owners get one alert for each of them.
+    """
+    plans = {
+        await _insert_protective_plan(plan_halt_repo, plan_type=kind): kind
+        for kind in ("bracket", "trailing_stop")
+    }
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    monkeypatch.setattr(plan_halt_repo, "get_instrument_capabilities", AsyncMock(return_value=[]))
+    send = AsyncMock()
+    service._publisher = MagicMock(send_multipart=send)
+    now = datetime.now(UTC)
+    await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(80.0, now))
+    assert service.plans == {}
+    alerts: list[AlertEventInsertRow] = []
+    for call in send.await_args_list:
+        if call.kwargs["topic"] != STRATEGY_CLOSE_REFUSED_TOPIC:
+            continue
+        rows = await StrategyCloseRefusedRule().evaluate(
+            call.kwargs["topic"], call.kwargs["payload"], plan_halt_repo, now
+        )
+        for row in rows:
+            stored = {"session_id": "test", "sequence_id": len(alerts), "timestamp": now}
+            await plan_halt_repo.insert_alert_event(cast(AlertEventInsertRow, {**row, **stored}))
+            alerts.append(row)
+    assert {(row["payload"] or {})["plan_public_id"] for row in alerts} == set(plans)
+    assert sorted(row["body"].split(" for ")[0] for row in alerts) == [
+        "The bracket plan",
+        "The trailing stop plan",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "notices"),
+    [(LIVE_CAP_REDUCTION_UNPROVEN, 1), (LIVE_HALT_STATE_UNAVAILABLE, 0)],
+)
+async def test_owners_hear_of_limits_and_missing_proof_only(
+    plan_halt_repo: SQLAlchemyRepository, code: str, notices: int
+) -> None:
+    """Report a refusal that only a person may be able to end, and no short outage.
+
+    Given: A live bracket that is still armed.
+    When: Its close is refused because a limit was exceeded without a proof, or
+        because the state of the halt couldn't be read.
+    Then: The owners hear of the limit. The outage is left to the alert after a minute.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    _record_heartbeats(service)
+    await service._record_retryable_halt_block(plan_id, code, datetime.now(UTC))
+    assert _stop_notices(service) == [("waiting", code)] * notices
 
 
 async def test_only_a_lost_live_stop_is_reported(plan_halt_repo: SQLAlchemyRepository) -> None:

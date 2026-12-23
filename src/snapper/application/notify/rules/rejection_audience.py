@@ -60,9 +60,10 @@ class RefusedReduction:
             window of its own, so it never hides a final one.
         paired: Whether the position is one leg of a broken pair. Its alerts
             have windows of their own, so a rejected order never hides them.
-        stop: What became of the position's stop, if its close was refused. Each
-            state has a window of its own, because an earlier alert about the
-            position didn't tell it.
+        stop: What became of a stop of the position, if its close was refused.
+        plan_public_id: Plan of that stop, or an empty string. Each plan and state
+            has a window of its own, so one stop never hides what became of
+            another one.
     """
 
     wallet_public_id: str
@@ -71,6 +72,7 @@ class RefusedReduction:
     temporary: bool = False
     paired: bool = False
     stop: Literal["waiting", "ended"] | None = None
+    plan_public_id: str = ""
 
 
 def _is_live_reduction(data: OrderData) -> bool:
@@ -122,20 +124,21 @@ async def resolve_reduction_audience(
     Returns:
         The wallet's owners, or the system observers when it has none, without
         users who got an alert of the same kind (temporary, final, waiting stop
-        or ended stop) about this position in the last 15 minutes.
+        or ended stop) about this position and plan in the last 15 minutes.
     """
     kind = "temporary" if position.temporary else "final"
     if position.stop is not None:
         kind = f"stop_{position.stop}"
-    key = ".".join(
-        (
-            REFUSED_REDUCTION_KEY_PREFIX,
-            f"paired_{kind}" if position.paired else kind,
-            position.wallet_public_id,
-            position.exchange,
-            position.instrument,
-        )
-    )
+    parts = [
+        REFUSED_REDUCTION_KEY_PREFIX,
+        f"paired_{kind}" if position.paired else kind,
+        position.wallet_public_id,
+        position.exchange,
+        position.instrument,
+    ]
+    if position.plan_public_id:
+        parts.append(position.plan_public_id)
+    key = ".".join(parts)
     candidates = await _wallet_audience(position, repo, now)
     return await _without_notified(key, candidates, repo, now, REFUSED_REDUCTION_WINDOW_SECONDS)
 

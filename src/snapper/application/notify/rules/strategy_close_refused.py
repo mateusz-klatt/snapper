@@ -16,6 +16,7 @@ from snapper.api.schemas.base import StrictDataSchema
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.rejection_audience import RefusedReduction
 from snapper.application.notify.rules.rejection_audience import resolve_reduction_audience
+from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -48,6 +49,7 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
         stop: Set when the close belongs to a bracket or trailing-stop plan:
             ``waiting`` while a limit refuses it and the plan tries again,
             ``ended`` once the plan is over and nothing closes the position.
+        plan_public_id: That plan, or an empty string.
     """
 
     type: Literal["strategy_close_refused"] = "strategy_close_refused"
@@ -58,6 +60,7 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
     reason: str
     paired_leg: Literal["waiting", "manual"] | None = None
     stop: StopState | None = None
+    plan_public_id: str = ""
 
 
 def _is_temporary(page: StrategyCloseRefusedPage) -> bool:
@@ -65,6 +68,21 @@ def _is_temporary(page: StrategyCloseRefusedPage) -> bool:
     if page.paired_leg is not None:
         return page.paired_leg == "waiting"
     return page.reason in _TEMPORARY_REASONS
+
+
+def _stop_body(page: StrategyCloseRefusedPage, place: str) -> str:
+    """Say which kind of stop didn't close, why, and what the owner can do."""
+    plan = f"The {page.strategy_name.replace('_', ' ')} plan for {place}"
+    if page.stop == "waiting":
+        return (
+            f"{plan} can't close the position yet: {page.reason}. "
+            "Snapper tries again while the price is beyond the stop. "
+            "Check the position and the limits, or close it by hand."
+        )
+    return (
+        f"{plan} has ended without closing the position: {page.reason}. "
+        "Check the position, then set a new stop or close it by hand."
+    )
 
 
 def _body(page: StrategyCloseRefusedPage) -> str:
@@ -80,17 +98,8 @@ def _body(page: StrategyCloseRefusedPage) -> str:
             f"{page.strategy_name} stopped trying to close one leg of a broken pair, {place}: "
             f"{page.reason}. The leg is open and unhedged. An operator must close it."
         )
-    if page.stop == "waiting":
-        return (
-            f"The stop for {place} can't close the position yet: {page.reason}. "
-            "Snapper tries again while the price is beyond the stop. "
-            "Raise the limit or close the position by hand."
-        )
-    if page.stop == "ended":
-        return (
-            f"The stop for {place} has ended without closing the position: {page.reason}. "
-            "Check the position, then set a new stop or close it by hand."
-        )
+    if page.stop is not None:
+        return _stop_body(page, place)
     return (
         f"{page.strategy_name} could not close {place}: "
         f"{page.reason}. The position may still be open."
@@ -102,8 +111,8 @@ class StrategyCloseRefusedRule(AlertRule):
 
     A final refusal shares the recipients and the 15-minute spacing with a
     close that the executor refused, so one stuck position does not page twice.
-    A refusal that may still be retried is spaced on its own, and so are a stop
-    that waits and one that ended.
+    A refusal that may still be retried is spaced on its own. A stop that waits
+    or ended is spaced for each plan, so one stop never hides another one.
     """
 
     alert_type = "order_rejected"
@@ -144,10 +153,14 @@ class StrategyCloseRefusedRule(AlertRule):
                 temporary=_is_temporary(page),
                 paired=page.paired_leg is not None,
                 stop=page.stop,
+                plan_public_id=page.plan_public_id,
             ),
             repo,
             now,
         )
+        details: JsonObject = {"reason": page.reason, "body_suppressed": False}
+        if page.plan_public_id:
+            details["plan_public_id"] = page.plan_public_id
         return [
             AlertEventInsertRow(
                 user_public_id=user,
@@ -158,7 +171,7 @@ class StrategyCloseRefusedRule(AlertRule):
                 is_safety_critical=self.is_safety_critical,
                 title="Strategy close refused" if page.stop is None else f"Stop {page.stop}",
                 body=_body(page),
-                payload={"reason": page.reason, "body_suppressed": False},
+                payload=details,
                 dedup_key=audience.dedup_key,
                 thread_key=f"{self.thread_key_prefix}.{page.wallet_public_id}",
                 source_topic=topic,

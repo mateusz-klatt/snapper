@@ -69,6 +69,7 @@ from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -143,11 +144,22 @@ _LIVE_STOP_LIMIT_CODES: frozenset[str] = USER_LIMIT_REFUSAL_CODES | {
 }
 """Limits that keep a live stop armed, besides :data:`EXIT_RETRYABLE_CODES`.
 
-They only say how large an order may be, so closing the position stays right. The
-EUR cap per order also refuses while no current price is known. Somebody may have
-to raise the limit, so the wallet's owners hear of the first refusal. Other
-refusals mean that the close no longer fits the position. Then the plan ends, and
-the owners are told that.
+The close can pass later: a person changes a limit, a price returns, or a new
+account reading covers it. The EUR cap per order also refuses while no current price
+is known. The wallet cap refuses only a close that the wallet's position doesn't
+cover. Other refusals mean that the close no longer fits the position. Then the plan
+ends, and the wallet's owners are told.
+"""
+_STOP_NOTICE_CODES: frozenset[str] = _LIVE_STOP_LIMIT_CODES | {LIVE_CAP_REDUCTION_UNPROVEN}
+"""Refusals of a live stop that the wallet's owners hear about at once.
+
+A limit refuses the close, and nothing proves that it may pass.
+"""
+_STOP_NOTICE_INTERVAL = timedelta(minutes=16)
+"""Time between two notices that the same refusal goes on.
+
+It is a little longer than the spacing of the alerts, so that no repeated notice is
+dropped there.
 """
 
 
@@ -244,6 +256,7 @@ class PlanExecutorService(RegisterableProcess):
         self._caps_enforcer = caps_enforcer
         self._decision_outbox_task: asyncio.Task[None] | None = None
         self._halt_retry_state: dict[str, _HaltRetryState] = {}
+        self._stop_notices: dict[str, dict[str, datetime]] = {}
         self._halt_heartbeat_sequence = 0
         self._halt_alert_active = False
 
@@ -1571,6 +1584,7 @@ class PlanExecutorService(RegisterableProcess):
         self._last_checkpoint_signatures.pop(public_id, None)
         self._plan_locks.pop(public_id, None)
         self._halt_retry_state.pop(public_id, None)
+        self._stop_notices.pop(public_id, None)
         self._registered_route_bindings.pop(public_id, None)
         registered_key = self._registered_symbol_keys.pop(public_id, None)
         if registered_key is not None:
@@ -1726,6 +1740,7 @@ class PlanExecutorService(RegisterableProcess):
                 ),
                 reason=reason,
                 stop=state,
+                plan_public_id=plan["public_id"],
             )
             await self._publisher.send_multipart(
                 topic=STRATEGY_CLOSE_REFUSED_TOPIC,
@@ -1854,31 +1869,37 @@ class PlanExecutorService(RegisterableProcess):
             now,
         )
 
-    async def _record_retryable_halt_block(
-        self,
-        plan_public_id: str,
-        code: str,
-        now: datetime,
-    ) -> None:
-        """Record backoff and alert when a protective plan hits a retryable refusal.
+    async def _report_waiting_stop(self, plan_public_id: str, code: str, now: datetime) -> None:
+        """Tell the owners when a limit starts to refuse a stop, and while that goes on.
 
-        The owners hear at once when a limit starts to refuse the close. Waiting for
-        the usual minute isn't enough: the price can cross the stop for a few
-        seconds at a time, and a limit doesn't go away by itself.
+        Waiting for the usual minute isn't enough: the price can cross the stop for a
+        few seconds at a time, and a limit doesn't go away by itself. The time of the
+        last notice survives a price that recovers. So a price that swings around the
+        stop doesn't send a notice with every crossing.
 
         Args:
             plan_public_id: Protective plan whose close was refused.
             code: Refusal.
             now: Time of the attempt.
         """
-        existing = self._halt_retry_state.get(plan_public_id)
         plan = self.plans.get(plan_public_id)
-        if (
-            plan is not None
-            and code in _LIVE_STOP_LIMIT_CODES
-            and (existing is None or existing.last_code != code)
-        ):
+        if plan is None or code not in _STOP_NOTICE_CODES:
+            return
+        notices = self._stop_notices.setdefault(plan_public_id, {})
+        last = notices.get(code)
+        if last is None or now - last >= _STOP_NOTICE_INTERVAL:
+            notices[code] = now
             await self._report_stop(plan, code, "waiting")
+
+    async def _record_retryable_halt_block(
+        self,
+        plan_public_id: str,
+        code: str,
+        now: datetime,
+    ) -> None:
+        """Record backoff and alert when a protective plan hits a retryable refusal."""
+        await self._report_waiting_stop(plan_public_id, code, now)
+        existing = self._halt_retry_state.get(plan_public_id)
         if existing is None:
             state = _HaltRetryState(
                 first_blocked_at=self._fired_at(plan_public_id, now),

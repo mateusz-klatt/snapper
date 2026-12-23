@@ -328,12 +328,13 @@ async def test_open_paired_leg_alerts_apart_from_rejected_orders(desk: _Desk) ->
 
 
 async def test_refused_stop_alerts_apart_from_a_refused_close(desk: _Desk) -> None:
-    """Tell the owners what became of a stop although a close was just refused.
+    """Tell the owners what became of each stop although a close was just refused.
 
     Given: A final alert for the same position within the window.
-    When: Two notices arrive that a stop of the position waits, and two that it
-        ended.
-    Then: Each state alerts once under its own key and says what to do.
+    When: Two notices arrive that a bracket waits, two that it ended, and one that a
+        trailing stop of the same position ended.
+    Then: Each plan alerts once for each state, under its own key, and the text says
+        what to do.
     """
     scope = f"{WALLET}.kraken.BTC-USD"
     stored = [f"refused_reduction.final.{scope}"]
@@ -356,29 +357,38 @@ async def test_refused_stop_alerts_apart_from_a_refused_close(desk: _Desk) -> No
     )
     rule = load_default_registry().get_longest_match(STRATEGY_CLOSE_REFUSED_TOPIC)[0]
     texts: list[tuple[str, str]] = []
-    for state in ("waiting", "waiting", "ended", "ended"):
-        payload = page.model_copy(update={"stop": state}).to_json().encode("utf-8")
+    for state, plan_type, plan_id in (
+        ("waiting", "bracket", "plan-1"),
+        ("waiting", "bracket", "plan-1"),
+        ("ended", "bracket", "plan-1"),
+        ("ended", "bracket", "plan-1"),
+        ("ended", "trailing_stop", "plan-2"),
+    ):
+        notice = page.model_copy(
+            update={"stop": state, "strategy_name": plan_type, "plan_public_id": plan_id}
+        )
+        payload = notice.to_json().encode("utf-8")
         rows = await rule.evaluate(STRATEGY_CLOSE_REFUSED_TOPIC, payload, repo, NOW)
         stored.extend(str(row.get("dedup_key")) for row in rows)
         texts.extend((row["title"], row["body"]) for row in rows)
+    ended = (
+        "plan for BTC-USD on kraken has ended without closing the position: "
+        f"{LIVE_HALT_LATCHED}. Check the position, then set a new stop or close it by hand."
+    )
     assert texts == [
         (
             "Stop waiting",
             (
-                f"The stop for BTC-USD on kraken can't close the position yet: {LIVE_HALT_LATCHED}. "
-                "Snapper tries again while the price is beyond the stop. "
-                "Raise the limit or close the position by hand."
+                "The bracket plan for BTC-USD on kraken can't close the position yet: "
+                f"{LIVE_HALT_LATCHED}. Snapper tries again while the price is beyond the stop. "
+                "Check the position and the limits, or close it by hand."
             ),
         ),
-        (
-            "Stop ended",
-            (
-                "The stop for BTC-USD on kraken has ended without closing the position: "
-                f"{LIVE_HALT_LATCHED}. Check the position, then set a new stop or close it by hand."
-            ),
-        ),
+        ("Stop ended", f"The bracket {ended}"),
+        ("Stop ended", f"The trailing stop {ended}"),
     ]
     assert stored[1:] == [
-        f"refused_reduction.stop_waiting.{scope}",
-        f"refused_reduction.stop_ended.{scope}",
+        f"refused_reduction.stop_waiting.{scope}.plan-1",
+        f"refused_reduction.stop_ended.{scope}.plan-1",
+        f"refused_reduction.stop_ended.{scope}.plan-2",
     ]
