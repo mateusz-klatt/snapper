@@ -4027,7 +4027,7 @@ class TestCycleCloseDispatchGuard:
         mock_repo.insert_trade_command.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @patch("snapper.application.plans.service.get_settings")
+    @patch("snapper.application.plans.service.get_settings", MagicMock())
     @patch("snapper.application.plans.service.get_repository")
     @pytest.mark.parametrize(
         ("plan_type", "mode", "status", "is_refusal"),
@@ -4041,7 +4041,6 @@ class TestCycleCloseDispatchGuard:
     async def test_cycle_lookup_error_cancels_nothing(
         self,
         mock_repo_fn: MagicMock,
-        mock_settings: MagicMock,
         plan_type: str,
         mode: str,
         status: str,
