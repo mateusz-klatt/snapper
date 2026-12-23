@@ -3513,6 +3513,30 @@ class TestGetOhlcvTool:
         assert kwargs["limit"] == 200
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bounds",
+        [{}, {"since": "2026-04-28T08:00:00Z", "until": "2026-04-28T12:00:00Z"}],
+        ids=["latest", "range"],
+    )
+    async def test_reads_the_current_rows_without_a_point_in_time(
+        self, bounds: dict[str, str]
+    ) -> None:
+        """A point in time keeps PostgreSQL from using the index with the timeframe.
+
+        Given: A request for the latest candles or for a range.
+        When: The tool reads them.
+        Then: It asks for the current rows and names no point in time.
+        """
+        repo = self._build_repo_with_candles([_CANDLE_ROW_FIXTURE.copy()])
+        result = await call_raw_tool(
+            _build_server(repository=repo),
+            "get_ohlcv",
+            {"exchange": "kraken", "instrument": "BTC-USD", "timeframe": "1d", **bounds},
+        )
+        assert _decode_envelope(result)["success"] is True
+        assert repo.get_candles.await_args.kwargs["as_of"] is None
+
+    @pytest.mark.asyncio
     async def test_range_mode_uses_ascending_order(self) -> None:
         """Both since/until supplied → range mode; ASC order, parsed bounds."""
         candle = _CANDLE_ROW_FIXTURE.copy()
