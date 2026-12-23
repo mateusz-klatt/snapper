@@ -45,7 +45,9 @@ from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
 _VENUE = ExchangeEnum.KRAKEN
 _VENUE_FACTS = ("accepted", "terminal", "settled", "unusable_report")
-_NON_CLAIMABLE_FACTS = ("started", *_VENUE_FACTS, "closed")
+_SENT_FACTS = ("started", *_VENUE_FACTS)
+_NON_CLAIMABLE_FACTS = (*_SENT_FACTS, "closed")
+_VENUE_EVENTS = ("order_accepted", "order_terminal", "fill_observed", "order_submit_unknown")
 
 
 class WalletAccountSharedError(ValueError):
@@ -179,16 +181,46 @@ class LiveWalletStore(WalletInventory):
         Returns:
             Whether the reservation exists without send, venue or closing facts.
         """
+        return await self._is_reserved_without(client_id, _NON_CLAIMABLE_FACTS)
+
+    async def close_unsent(self, client_id: str) -> bool:
+        """Close a reservation whose order never left and stop it from ever leaving.
+
+        The send claim commits under the wallet fence before anything is sent.
+        While the caller holds that fence, a missing claim proves that nothing
+        was sent, whatever the age of the order and whether or not Kraken
+        answers. A claim needs an open reservation, so a late frame cannot send
+        it after this either. Any sign of the order at the venue still keeps
+        the reservation.
+
+        Args:
+            client_id: Client order ID of an order that nobody is about to send.
+
+        Returns:
+            Whether the order is closed without ever having been claimed, by
+            this call or by an earlier one.
+        """
+        if not await self._is_reserved_without(client_id, _SENT_FACTS):
+            return False
+        if await self._has_venue_evidence(client_id):
+            return False
+        if not await self.has_closed_fact(client_id):
+            self.record_fact(client_id, "closed", {"basis": "never_sent"})
+            await self.session.flush()
+        return True
+
+    async def _is_reserved_without(self, client_id: str, facts: Sequence[str]) -> bool:
+        """Check in one read that a reservation exists and carries none of the facts."""
         reserved = exists().where(
             LiveWalletReservation.wallet_id == self.wallet_id,
             LiveWalletReservation.client_id == client_id,
         )
-        used = exists().where(
+        recorded = exists().where(
             LiveWalletReservationFact.wallet_id == self.wallet_id,
             LiveWalletReservationFact.client_id == client_id,
-            LiveWalletReservationFact.fact.in_(_NON_CLAIMABLE_FACTS),
+            LiveWalletReservationFact.fact.in_(facts),
         )
-        return bool(await self.session.scalar(select(and_(reserved, ~used))))
+        return bool(await self.session.scalar(select(and_(reserved, ~recorded))))
 
     def record_snapshot(self, requested_at: datetime, snapshot: WalletSnapshot | None) -> None:
         """Append a complete snapshot, or a failed attempt that invalidates earlier ones.
@@ -355,19 +387,21 @@ class LiveWalletStore(WalletInventory):
         if len(commands) != 1:
             return False
         command = commands[0]
-        if (
-            command.origin != "live"
-            or command.status not in ("failed", "rejected", "cancelled", "expired")
-            or bool(command.exchange_order_id)
-            or await self.has_venue_order(client_id)
-        ):
-            return False
-        events = await scoped_events(self.session, key)
-        return not any(
-            event.event_type
-            in ("order_accepted", "order_terminal", "fill_observed", "order_submit_unknown")
-            or bool(event.exchange_order_id)
-            for event in events
+        return (
+            command.origin == "live"
+            and command.status in ("failed", "rejected", "cancelled", "expired")
+            and not command.exchange_order_id
+            and not await self._has_venue_evidence(client_id)
+        )
+
+    async def _has_venue_evidence(self, client_id: str) -> bool:
+        """Look for any stored sign that Kraken received this order or may have."""
+        if await self.has_venue_order(client_id):
+            return True
+        key = GuardKey(self.wallet_id, _VENUE, client_id)
+        return any(
+            event.event_type in _VENUE_EVENTS or bool(event.exchange_order_id)
+            for event in await scoped_events(self.session, key)
         )
 
     async def instruments(self) -> Sequence[tuple[str, str, str, str]]:
