@@ -67,6 +67,12 @@ BUSY_PAUSE: Final[float] = 15.0
 IDLE_PAUSE: Final[float] = 60.0
 """Seconds between two passes while there is nothing to do."""
 
+CALL_PATIENCE: Final[float] = 45.0
+"""Seconds after which the loop stops waiting for any call.
+
+A connection that hangs must not keep the loop from closing the other positions.
+"""
+
 BAD_SETTINGS: Final[str] = "bad_settings"
 """A setting for this contract isn't valid, so nothing is opened.
 
@@ -207,7 +213,8 @@ async def _ask[T](what: str, call: Awaitable[T]) -> T | None:
     their type is logged.
     """
     try:
-        return await call
+        async with asyncio.timeout(CALL_PATIENCE):
+            return await call
     except Exception as error:
         detail = str(error) if isinstance(error, KeeperVenueError) else type(error).__name__
         logger.warning("Futures keeper: {} failed: {}", what, detail)
@@ -215,16 +222,20 @@ async def _ask[T](what: str, call: Awaitable[T]) -> T | None:
 
 
 def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
-    """Read the settings of one contract. A wrong one counts as missing."""
+    """Read the settings of one contract. A wrong one counts as missing.
+
+    No error may leave this function, whatever is written in the settings. Otherwise an open
+    position would not be closed at its end.
+    """
     target, request, is_wrong = None, None, False
     try:
         target = read_target(instructions.targets, scope)
-    except ValueError as error:
+    except Exception as error:
         logger.warning("Futures keeper: the target of {} is wrong: {}", scope.instrument, error)
         is_wrong = True
     try:
         request = read_request(instructions.request, scope)
-    except ValueError as error:
+    except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
     return _Brief(target, request, is_wrong)
@@ -360,7 +371,7 @@ class FuturesTargetKeeper:
         if isinstance(step, KeeperRecord) and desk.is_stopped:
             step = KeeperWait("the keeper has stopped, because Kraken ignored reduce-only")
         if isinstance(step, KeeperRecord):
-            await self._carry_out(desk, book, step)
+            await self._carry_out(desk, book, step, instructions)
         limit = None if brief.plan is None else -brief.plan.loss_limit_usd
         own = (
             (brief.is_wrong, BAD_SETTINGS),
@@ -413,10 +424,12 @@ class FuturesTargetKeeper:
             book.stored.extend(book.unsaved)
             book.unsaved.clear()
 
-    async def _carry_out(self, desk: _Desk, book: _Book, step: KeeperRecord) -> None:
+    async def _carry_out(
+        self, desk: _Desk, book: _Book, step: KeeperRecord, instructions: KeeperInstructions
+    ) -> None:
         """Store the record of a step and send its order, if it has one."""
         is_opening = step.event != FINISHED and step.order.purpose == "open"
-        if is_opening and not await self._may_open(desk, book, step):
+        if is_opening and not await self._may_open(desk, book, step, instructions):
             return
         if not is_opening:
             await self._store(book, [step])
@@ -435,12 +448,17 @@ class FuturesTargetKeeper:
         """Set the switch to off. If that fails, the next pass tries it again."""
         await _ask("turning the switch off", self._tables.turn_off())
 
-    async def _may_open(self, desk: _Desk, book: _Book, step: KeeperRecord) -> bool:
+    async def _may_open(
+        self, desk: _Desk, book: _Book, step: KeeperRecord, instructions: KeeperInstructions
+    ) -> bool:
         """Commit the record of an opening order and report whether the order may leave.
 
         If nobody knows whether the record is stored, or if it was stored before, the order
         stays here. The next pass reads what the database says. If the record is new, no
         other loop can send the order. So when it doesn't leave, it has certainly expired.
+
+        The settings are read again as well. Somebody may have set the stop, turned the switch
+        off or asked for something since the pass began.
         """
         if await _ask("storing an opening order", self._tables.save([step])) != 1:
             return False
@@ -450,8 +468,9 @@ class FuturesTargetKeeper:
             item.is_over or (item.first.trading_day, item.first.round_number) == own
             for item in book.rounds
         )
+        newest = await _ask("reading the settings again", self._tables.read_instructions())
         now = self._clock()
-        if is_alone and now - step.happened_at <= SEND_WINDOW:
+        if is_alone and newest == instructions and now - step.happened_at <= SEND_WINDOW:
             return True
         dropped = KeeperRecord(
             step.order, EXPIRED, step.side, _NOTHING, now, reason="the order did not leave"

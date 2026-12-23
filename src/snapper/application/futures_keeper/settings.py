@@ -46,6 +46,11 @@ FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
 FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
 FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
 
+_STRICT: Final[ConfigDict] = ConfigDict(
+    extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
+)
+"""Accept only what is written down here. The errors don't quote amounts, so they can be logged."""
+
 
 class KeeperTargetSetting(BaseModel):
     """What the keeper may do with one contract, as an administrator writes it.
@@ -61,11 +66,11 @@ class KeeperTargetSetting(BaseModel):
         loss_limit_usd: Own loss after which nothing is opened any more.
     """
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = _STRICT
 
     strategy_name: str = Field(min_length=1, max_length=64)
     value_usd: Decimal
-    zone: str
+    zone: str = Field(min_length=1, max_length=64)
     open_from: time
     open_until: time
     close_at: time
@@ -93,7 +98,7 @@ class KeeperRequest(BaseModel):
         asked_by: Who asked, for the records.
     """
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = _STRICT
 
     instrument: str
     mode: KeeperMode
@@ -220,7 +225,7 @@ def read_target(raw: JsonValue, scope: KeeperScope) -> KeeperTarget | None:
         raise ValueError("the times must not have a zone of their own")
     try:
         zone = ZoneInfo(setting.zone)
-    except ZoneInfoNotFoundError as error:
+    except (ZoneInfoNotFoundError, OSError) as error:
         raise ValueError(f"{setting.zone} is not a time zone") from error
     plan = KeeperPlan(
         scope, setting.value_usd, zone, *times, setting.equity_floor_usd, setting.loss_limit_usd

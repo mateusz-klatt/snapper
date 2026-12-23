@@ -154,9 +154,12 @@ async def _simulate(seed: int) -> _Day:
     return day
 
 
-@pytest.mark.parametrize("block", range(4))
+@pytest.mark.parametrize("block", [1, 3, 4, 5])
 async def test_every_bad_day_ends_without_a_position(block: int) -> None:
     """Keep every promise on 30 days with random faults.
+
+    The rarest fault needs a lost reply first, so these are blocks of days in which it happens
+    more than once.
 
     Given: A Kraken, a database and a process that fail at any moment.
     When: The strategy asks for one position, and sometimes takes that back.

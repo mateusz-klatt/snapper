@@ -132,6 +132,9 @@ def test_contract_without_target(raw: JsonValue) -> None:
         ({ETH: {**TARGET, "close_at": "15:00+01:00"}}, "zone of their own"),
         ({ETH: {**TARGET, "zone": "Europe/Atlantis"}}, "is not a time zone"),
         ({ETH: {**TARGET, "zone": "../../etc/passwd"}}, "ZoneInfo keys"),
+        ({ETH: {**TARGET, "zone": "Europe"}}, "is not a time zone"),
+        ({ETH: {**TARGET, "zone": ""}}, "at least 1 character"),
+        ({ETH: {**TARGET, "zone": "x" * 65}}, "at most 64 characters"),
     ],
 )
 def test_wrong_target_is_refused(raw: JsonValue, message: str) -> None:

@@ -11,24 +11,30 @@ from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
+from loguru import logger
 
 from snapper.application.futures_keeper import loop
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperLook
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPlan
+from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWait
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
+from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
@@ -450,6 +456,75 @@ async def test_looks_are_counted_in_a_row(world: _World) -> None:
     assert world.events()[-1] == ("open", 1, FINISHED)
 
 
+async def test_one_good_look_ends_the_count_of_blind_ones(world: _World) -> None:
+    """Tell the owner only about looks in a row that showed nothing.
+
+    Given: An open position.
+    When: Every second look can't read it.
+    Then: Nobody is told.
+    """
+    await world.passes("09:03")
+    for moment, failures in (
+        ("09:04", {"read_position"}),
+        ("09:04:15", set[str]()),
+        ("09:04:30", {"read_position"}),
+    ):
+        world.kraken.failures = failures
+        await world.passes(moment)
+        assert world.troubles() == ()
+
+
+async def test_position_that_somebody_else_closed_is_forgotten(world: _World) -> None:
+    """Show no position once nothing is left of it.
+
+    Given: A position that the owner has closed at Kraken.
+    When: Its end comes, and Kraken says that there is nothing to close.
+    Then: The round is finished, and the status shows no position any more.
+    """
+    await world.passes("09:03")
+    world.kraken.sizes[ETH] = NOTHING
+    await world.passes("15:00", "15:01", "15:01:15")
+    assert world.events()[-2:] == [("close", 1, EMPTY), ("open", 1, FINISHED)]
+    assert world.keeper.statuses[1].size == 0
+
+
+async def test_late_fills_are_looked_for_during_an_hour(world: _World) -> None:
+    """Ask for a missing answer a while longer than the round lasts, but not for ever.
+
+    Given: A closing order that got no answer, and a second one that closed the position.
+    When: Passes come less than an hour after the end of the round, and exactly an hour after.
+    Then: Only the first one asks for the fills of the order without an answer.
+    """
+    await world.passes("09:03")
+    world.kraken.failures = {"send"}
+    await world.passes("15:00")
+    world.kraken.failures = set()
+    await world.passes("15:00:15", "15:01:15", "15:01:30")
+    assert world.events()[-1] == ("open", 1, FINISHED)
+    world.kraken.asked.clear()
+    await world.passes("16:01:29")
+    assert world.kraken.asked == [[world.kraken.sent[1].order]]
+    await world.passes("16:01:30")
+    assert len(world.kraken.asked) == 1
+
+
+async def test_log_quotes_only_errors_that_are_safe(world: _World) -> None:
+    """Never write down the text of an unknown error, because it can quote amounts.
+
+    Given: A signal and a position that can't be read.
+    When: A pass meets both errors.
+    Then: The log has only the type of the database's error, and the text of the venue's.
+    """
+    world.tables.failures = {"read_wish"}
+    world.kraken.failures = {"read_position"}
+    lines: list[str] = []
+    sink = logger.add(lines.append, format="{message}")
+    await world.passes("09:03")
+    logger.remove(sink)
+    assert "Futures keeper: reading the signal failed: TimeoutError\n" in lines
+    assert "Futures keeper: reading the position failed: read_position has no reply\n" in lines
+
+
 async def test_unreadable_account_opens_nothing(world: _World) -> None:
     """Send nothing if price and account are unknown.
 
@@ -502,6 +577,88 @@ async def test_wrong_settings_are_reported(world: _World, instructions: KeeperIn
     world.tables.instructions = instructions
     await world.passes("15:00")
     assert world.troubles() == (loop.BAD_SETTINGS,)
+    assert world.kraken.sizes[ETH] == 0
+
+
+async def test_no_setting_can_keep_a_position_open(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close at the end, whatever error the settings cause.
+
+    Given: An open position, and settings whose reading ends with an error that nobody expects.
+    When: The end comes.
+    Then: The position is closed, and the owner hears about the settings.
+    """
+    await world.passes("09:03")
+
+    def fail(raw: JsonValue, scope: KeeperScope) -> None:
+        """Fail like a broken library."""
+        raise RuntimeError(f"nobody expects this for {scope.instrument}")
+
+    monkeypatch.setattr(loop, "read_target", fail)
+    monkeypatch.setattr(loop, "read_request", fail)
+    await world.passes("15:00")
+    assert world.troubles() == (loop.BAD_SETTINGS,)
+    assert world.kraken.sizes[ETH] == 0
+
+
+@pytest.mark.parametrize(
+    "newest",
+    [
+        pytest.param(KeeperInstructions("off", {ETH: TARGET}, None, None), id="switch"),
+        pytest.param(KeeperInstructions("on", {ETH: TARGET}, None, "the stop is set"), id="stop"),
+        pytest.param(KeeperInstructions("on", {}, None, None), id="target"),
+        pytest.param(KeeperInstructions("on", {ETH: TARGET}, "close", None), id="request"),
+        pytest.param(None, id="unreadable"),
+    ],
+)
+async def test_order_stays_here_if_somebody_steps_in(
+    world: _World, monkeypatch: pytest.MonkeyPatch, newest: KeeperInstructions | None
+) -> None:
+    """Drop an opening order if the settings changed while the pass was under way.
+
+    Given: A strategy that wants a position.
+    When: The settings change, or can't be read any more, while the pass still reads Kraken.
+    Then: The order doesn't leave, and its record says so.
+    """
+    read_account = world.kraken.read_account
+
+    async def change_and_read(instrument: str) -> KeeperAccount:
+        """Change the settings in the middle of the pass."""
+        if newest is None:
+            world.tables.failures = {"read_instructions"}
+        else:
+            world.tables.instructions = newest
+        return await read_account(instrument)
+
+    monkeypatch.setattr(world.kraken, "read_account", change_and_read)
+    await world.passes("09:03")
+    assert world.kraken.sent == []
+    assert world.events() == [("open", 1, SENT), ("open", 1, EXPIRED)]
+
+
+async def test_hanging_call_does_not_stop_the_other_contract(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give up on a call that never ends.
+
+    Given: An open position, and a Kraken that never answers for the other contract, which
+        the loop asks first.
+    When: The end comes.
+    Then: The pass goes on and closes the position.
+    """
+    await world.passes("09:03")
+    read_position = world.kraken.read_position
+
+    async def hang(instrument: str) -> KeeperPosition:
+        """Wait for ever in one of the contracts."""
+        if instrument == BTC:
+            await asyncio.Event().wait()
+        return await read_position(instrument)
+
+    monkeypatch.setattr(world.kraken, "read_position", hang)
+    monkeypatch.setattr(loop, "CALL_PATIENCE", 0.01)
+    await world.passes("15:00")
     assert world.kraken.sizes[ETH] == 0
 
 
