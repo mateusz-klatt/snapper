@@ -289,40 +289,46 @@ async def _refresh_buy_probe(
             and probe.verdict == "requested"
             and timedelta(0) <= now - probe.checked_at <= _MAX_AGE
         ):
-            await _observe_buy_probe(repository, client, row, probe, now)
+            await _answer_buy_probe(repository, client, row.key, probe.instrument, now)
             return True
     return False
 
 
-async def _observe_buy_probe(
+async def _answer_buy_probe(
     repository: SQLAlchemyRepository,
     client: OneShotVenue,
-    row: Setting,
-    probe: BuyVenueProbe,
+    key: str,
+    instrument: str,
     now: datetime,
 ) -> None:
-    """Record the venue response only if the probe has not already been replaced."""
+    """Read the account and store the result, as long as the strategy still asks for one.
+
+    The strategy renews a request that has waited too long, often while its
+    read is under way. That read answers the renewed request too, because its
+    age counts from its own start.
+    """
     try:
         async with asyncio.timeout(_ACCOUNT_READ_LIMIT):
-            verdict = await _read_account(client, probe.instrument)
+            verdict = await _read_account(client, instrument)
     except Exception as exc:
         logger.warning("One-shot private BUY evidence unavailable: {}", type(exc).__name__)
         return
     if verdict != "ready":
         logger.warning("One-shot BUY refused by the account read: {}", verdict)
     result = BuyVenueProbe(
-        instrument=probe.instrument, checked_at=now, verdict=verdict, scope=_ACCOUNT_SCOPE
+        instrument=instrument, checked_at=now, verdict=verdict, scope=_ACCOUNT_SCOPE
     )
 
     def decide(existing: Setting | None) -> Mapping[str, object] | None:
-        """Compare against the outstanding request rather than overwriting a newer proof."""
-        if existing is None or existing.id != row.id:
+        """Answer an open request, but never replace another result."""
+        current = _buy_probe(existing)
+        if current is None or current.verdict != "requested":
             return None
-        return _setting_values(row.key, result.model_dump_json())
+        return _setting_values(key, result.model_dump_json())
 
     async with repository.session() as session:
         await begin_scd2_write(session)
-        await _write_observation(session, row.key, now, decide)
+        await _write_observation(session, key, now, decide)
 
 
 async def _read_account(

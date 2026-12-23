@@ -16,6 +16,7 @@ from sqlalchemy import delete
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip import venue
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
@@ -152,6 +153,33 @@ async def _forget_buy_probe(repo: SQLAlchemyRepository) -> None:
     async with repo.session() as session:
         await session.execute(delete(Setting).where(Setting.key.startswith("oneshot-buy-")))
         await session.commit()
+
+
+async def _buy_slot(session: AsyncSession, revision: CredentialVersion) -> Setting:
+    """Return the current pre-buy probe row of the fixture scope."""
+    prefix = _buy_prefix(WALLET, EXCHANGE, (revision.public_id, revision.timestamp))
+    rows = await session.scalars(
+        select(Setting).where(
+            Setting.key == _buy_key(prefix, INSTRUMENT), Setting.known_to == KNOWN_TO_MAX
+        )
+    )
+    return rows.one()
+
+
+async def _overwrite_buy_slot(
+    repo: SQLAlchemyRepository, revision: CredentialVersion, value: str
+) -> None:
+    """Replace the stored pre-buy probe, as another writer would."""
+    async with repo.session() as session:
+        (await _buy_slot(session, revision)).value = value
+        await session.commit()
+
+
+async def _buy_verdict(repo: SQLAlchemyRepository, revision: CredentialVersion) -> str:
+    """Read the stored pre-buy probe verdict of the fixture scope."""
+    async with repo.session() as session:
+        value = (await _buy_slot(session, revision)).value
+    return BuyVenueProbe.model_validate_json(value).verdict
 
 
 async def _admit_exit(repo: SQLAlchemyRepository, signal_id: str, now: datetime) -> AdmissionResult:
@@ -315,6 +343,30 @@ async def test_loss_guard_gets_its_sample_between_two_rounds(
     looked = ["look", "sample", "look"] if asked else ["look", "look", "sample", "look"]
     assert events[: len(looked)] == looked
     assert events.count("look") == (4 if asked else 9)
+
+
+async def test_sample_from_inside_a_round_does_not_open_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wait for a loss sample that was stored after the round.
+
+    Given: A loss guard whose sample ends while a round of reads is under way.
+    When: The executor looks again and no further sample comes.
+    Then: No second round starts.
+    """
+    monkeypatch.setattr(venue, "_LOOP_PAUSE", 0.0)
+    events: list[str] = []
+    looks = iter(range(5))
+
+    async def refresh() -> bool:
+        """Finish a loss sample and then the round itself."""
+        events.extend(["sample", "round"])
+        return True
+
+    await keep_venue_evidence(
+        refresh, lambda: events.count("sample"), lambda: next(looks, None) is not None
+    )
+    assert events == ["sample", "round"]
 
 
 async def test_loss_guard_that_cannot_read_does_not_hold_the_exit(
@@ -499,13 +551,72 @@ async def test_buy_claim_requires_private_open_order_read(
     client.verify_oneshot_quote_fees.assert_not_awaited()
 
 
-async def test_late_buy_probe_cannot_replace_new_request(
+async def test_read_answers_a_buy_request_renewed_meanwhile(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Reject a late response after a newer probe is queued.
+    """Keep a good read although the strategy asked again while it was running.
+
+    Given: A buy request that has waited 20 seconds for its turn.
+    When: The account read takes 15 seconds, and the strategy renews the request
+        in that time.
+    Then: The buy is claimed on this read.
+    """
+    await _forget_buy_probe(repo)
+    now = NOW
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
+    revision = await _loaded_revision(repo)
+    assert (await advance_oneshot(repo, request(Poll(now=now)))).waiting == "venue-evidence"
+    now += timedelta(seconds=20)
+
+    async def slow_answer() -> tuple[WalletVenueOrder, ...]:
+        """Answer after the strategy has replaced its first request."""
+        nonlocal now
+        now += timedelta(seconds=15)
+        assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is None
+        async with repo.session() as session:
+            assert (await _buy_slot(session, revision)).timestamp == now
+        return ()
+
+    client = _client()
+    client.read_wallet_open_orders.side_effect = slow_answer
+    await refresh_venue_evidence(repo, client, revision, now)
+    assert (await advance_oneshot(repo, request(Poll(now=now)))).envelope is not None
+    client.read_wallet_open_orders.assert_awaited_once()
+
+
+async def test_buy_answer_never_replaces_another_result(repo: SQLAlchemyRepository) -> None:
+    """Store a read only as long as somebody still asks for it.
+
+    Given: A buy request whose account read is under way.
+    When: Another read finds margin and stores that before this one returns clear.
+    Then: The buy stays refused.
+    """
+    revision = await _loaded_revision(repo)
+    asked, margin = (
+        BuyVenueProbe(instrument=INSTRUMENT, checked_at=NOW, verdict=verdict, scope="account-v1")
+        for verdict in ("requested", "margin")
+    )
+    await _overwrite_buy_slot(repo, revision, asked.model_dump_json())
+
+    async def late_answer() -> tuple[WalletVenueOrder, ...]:
+        """Answer after the other result was stored."""
+        await _overwrite_buy_slot(repo, revision, margin.model_dump_json())
+        return ()
+
+    client = _client()
+    client.read_wallet_open_orders.side_effect = late_answer
+    assert await refresh_venue_evidence(repo, client, revision, NOW)
+    assert await _buy_verdict(repo, revision) == "margin"
+    assert (await advance_oneshot(repo, request())).envelope is None
+
+
+async def test_buy_answer_that_took_too_long_cannot_claim(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Count the age of a read from its start, not from the renewed request.
 
     Given: A requested private read that first fails and then starts again.
-    When: The request expires and is replaced before the read returns.
+    When: The read returns after a minute, when the strategy has renewed its request.
     Then: The old response cannot permit a buy, but the new clear read can.
     """
     await _forget_buy_probe(repo)
@@ -555,15 +666,7 @@ async def test_invalid_buy_probe_cannot_claim(repo: SQLAlchemyRepository, value:
     When: The strategy polls.
     Then: It leaves the journal unstarted.
     """
-    revision = await _loaded_revision(repo)
-    prefix = _buy_prefix(WALLET, EXCHANGE, (revision.public_id, revision.timestamp))
-    async with repo.session() as session:
-        row = await session.scalar(
-            select(Setting).where(Setting.key == _buy_key(prefix, INSTRUMENT))
-        )
-        assert row is not None
-        row.value = value
-        await session.commit()
+    await _overwrite_buy_slot(repo, await _loaded_revision(repo), value)
     assert (await advance_oneshot(repo, request())).envelope is None
     assert await journal(repo) is None
 
@@ -843,19 +946,6 @@ async def test_failed_margin_read_never_proves_cash(
     await refresh_venue_evidence(repo, client, revision, NOW)
     assert await _buy_verdict(repo, revision) == "requested"
     assert (await advance_oneshot(repo, request())).envelope is None
-
-
-async def _buy_verdict(repo: SQLAlchemyRepository, revision: CredentialVersion) -> str:
-    """Read the stored pre-buy probe verdict of the fixture scope."""
-    prefix = _buy_prefix(WALLET, EXCHANGE, (revision.public_id, revision.timestamp))
-    async with repo.session() as session:
-        row = await session.scalar(
-            select(Setting).where(
-                Setting.key == _buy_key(prefix, INSTRUMENT), Setting.known_to == KNOWN_TO_MAX
-            )
-        )
-    assert row is not None
-    return BuyVenueProbe.model_validate_json(row.value).verdict
 
 
 async def test_margin_after_the_paid_buy_stops_the_run(repo: SQLAlchemyRepository) -> None:
