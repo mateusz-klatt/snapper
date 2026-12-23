@@ -144,11 +144,12 @@ both texts fit the journal columns.
 The strategy does not retry the buy and does not cancel a working venue order.
 It sells again only when the journal can prove that the previous sell never left
 Snapper: the command ended as `failed`, `rejected` or `expired`, and its wallet
-reservation was never claimed for sending. The poll then closes that reservation
-for good, so a late attempt on the old command is refused, and the row returns to
-`buy_filled` with its original exit deadline. A sell is not repeated if it was
-claimed for sending, if somebody cancelled it, or if later evidence can't change
-its refusal, for example because it is larger than the holding.
+reservation was never claimed for sending. An executor never sends a command that
+has ended, even if it receives it late. The poll closes the reservation for good,
+and the row returns to `buy_filled` with its original exit deadline. A sell is not
+repeated if it was claimed for sending, if somebody cancelled it, or if later
+evidence can't change its refusal, for example because it is larger than the
+holding.
 Any other rejection, a partial fill, halt, stale price, cash-proof failure,
 leftover inventory, or deadline finishes the row as `done` with outcome `incident`.
 The process then stays idle until an operator disables it. The operator
