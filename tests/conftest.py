@@ -75,6 +75,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
+from snapper.application.process_manager import manager_sessions
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade import live_halt_admission
 from snapper.auth.dependencies import CSRFManager
@@ -938,6 +939,16 @@ def _patch_create_all(db_template_path: Path) -> Generator[None]:
     yield
     SQLAlchemyRepository.create_all = _ORIGINAL_SQLALCHEMY_CREATE_ALL
     DatabaseRepository.create_all = _ORIGINAL_DATABASE_CREATE_ALL
+
+
+@pytest.fixture(autouse=True, scope="session")
+def isolated_manager_sessions(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
+    """Keep the lock files of started process managers out of the working tree."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            manager_sessions, "SESSION_DIRECTORY", tmp_path_factory.mktemp("process-managers")
+        )
+        yield
 
 
 @pytest.fixture(autouse=True, scope="session")
