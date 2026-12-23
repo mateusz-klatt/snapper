@@ -1914,6 +1914,16 @@ resolve, the executor publishes `OrderData` on
 holds its in-flight guard) and the reconciliation loop re-verifies parked
 entries each cycle until the order resolves to accepted or rejected.
 
+An adopted order gets its `orders` row before its acceptance is published,
+because only an answered submit writes that row by itself. The row starts as
+open even if the order has already ended, and the booked fill or the end of
+the order closes it. A fill can also be reported before the venue has answered
+the submit. The executor keeps such early reports for five seconds, or for two
+minutes while any submit waits for its venue order id. Once the order has its
+id, its reports stay until they are booked. A report that was dropped is
+booked later from the order's totals, without its own trade id and without the
+venue's list of fees.
+
 When a cancel fails ambiguously (for example after an unconfirmed venue
 redirect raising `AmbiguousOrderCancelError`), the executor reads back
 the order via `get_order` and finalizes `CANCELLED` only when the venue
