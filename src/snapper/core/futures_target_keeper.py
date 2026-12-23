@@ -52,7 +52,7 @@ SENT: Final[str] = "sent"
 """The order is about to leave. This record is committed before the order is sent."""
 
 ACCEPTED: Final[str] = "accepted"
-"""Kraken answered and said how much it executed."""
+"""Kraken executed the order, at least in part, and said how much."""
 
 EXPIRED: Final[str] = "expired"
 """The order was not executed because its deadline had passed, so it may be sent again."""
@@ -167,6 +167,17 @@ class KeeperScope:
     mode: KeeperMode
     instrument: str
 
+    def __post_init__(self) -> None:
+        """Write the wallet's ID the way the database returns it.
+
+        With another spelling the records of the wallet would not be found, and its open
+        position would be forgotten.
+
+        Raises:
+            ValueError: The ID is not a UUID.
+        """
+        object.__setattr__(self, "wallet_public_id", str(UUID(self.wallet_public_id)))
+
 
 @dataclass(frozen=True, slots=True)
 class KeeperPlan:
@@ -266,7 +277,7 @@ class KeeperOrder:
             A UUID made from the identity.
         """
         identity = (
-            str(UUID(self.scope.wallet_public_id)),
+            self.scope.wallet_public_id,
             self.scope.mode,
             self.scope.instrument,
             self.trading_day.isoformat(),
@@ -305,14 +316,17 @@ class KeeperRecord:
     ends_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        """Refuse an execution without a price, because it would falsify the result.
+        """Refuse an execution without a size or a price.
+
+        An unknown price would falsify the result. A size of zero would end a round although
+        nobody knows whether its order was executed.
 
         Raises:
-            ValueError: Something was executed, but the price is missing or not above zero.
+            ValueError: Size or price of an execution is missing or not above zero.
         """
         is_execution = self.event == ACCEPTED or self.event.startswith(FILL_PREFIX)
-        if is_execution and self.size and (self.price is None or self.price <= 0):
-            raise ValueError("an execution must have a price")
+        if is_execution and (self.size <= 0 or self.price is None or self.price <= 0):
+            raise ValueError("an execution must have a size and a price")
 
     @property
     def value_usd(self) -> Decimal:
@@ -640,7 +654,8 @@ def read_rounds(records: Iterable[KeeperRecord]) -> tuple[KeeperRound, ...]:
         records: Records in any order, all with the same scope.
 
     Returns:
-        The rounds, oldest first.
+        The rounds in the order in which they were opened. A test by hand can come before
+        the round of the strategy on the same day, or after it.
     """
     orders: dict[KeeperOrder, list[KeeperRecord]] = {}
     for record in records:
@@ -656,7 +671,7 @@ def read_rounds(records: Iterable[KeeperRecord]) -> tuple[KeeperRound, ...]:
         is_finished = any(item.event == FINISHED for order in members for item in orders[order])
         if openings:
             rounds.append(KeeperRound(openings, closings, is_finished))
-    return tuple(rounds)
+    return tuple(sorted(rounds, key=lambda item: item.openings[0].sent_at))
 
 
 def total_result(rounds: Iterable[KeeperRound]) -> Decimal:
@@ -712,9 +727,9 @@ def _reason_to_close(current: KeeperRound, look: KeeperLook) -> str | None:
 
 def _close(current: KeeperRound, look: KeeperLook, reason: str) -> KeeperRecord | KeeperWait:
     """Close what is left of a round, or finish it once nothing is left."""
-    age = look.clock - current.last_sent_at
-    if timedelta(0) <= age < ORDER_PAUSE:
+    if _is_too_soon([current], look):
         return KeeperWait("the last order is less than 15 seconds old")
+    age = look.clock - current.last_sent_at
     position = look.position
     size = _NOTHING if position is None else _own_part(current, position)
     if size:
@@ -726,6 +741,12 @@ def _close(current: KeeperRound, look: KeeperLook, reason: str) -> KeeperRecord 
     if position is None or position.repeats < STEADY_LOOKS or age < SETTLE_TIME:
         return KeeperWait("the position is closed, one more look has to confirm it")
     return KeeperRecord(current.first, FINISHED, current.side, _NOTHING, look.now, reason=reason)
+
+
+def _is_too_soon(rounds: Iterable[KeeperRound], look: KeeperLook) -> bool:
+    """Report whether the pause after the last order isn't over yet."""
+    ages = (look.clock - item.last_sent_at for item in rounds)
+    return any(timedelta(0) <= age < ORDER_PAUSE for age in ages)
 
 
 def _close_unseen(current: KeeperRound, look: KeeperLook, reason: str) -> KeeperRecord | KeeperWait:
@@ -769,6 +790,8 @@ def _open(
         return KeeperWait("the opening order of this round has already been sent")
     if not _is_opening_time(plan, wish, day, look.now):
         return KeeperWait("it is not the time for opening orders")
+    if _is_too_soon(rounds, look):
+        return KeeperWait("the last order is less than 15 seconds old")
     position, account = look.position, look.account
     if look.obstacle is not None:
         return KeeperWait(look.obstacle)
@@ -831,11 +854,13 @@ def _find_obstacle(
     return next((reason for is_true, reason in checks if is_true), None)
 
 
-def _has_failed(item: KeeperRound) -> bool:
-    """Report whether a round executed nothing and gets no further opening order."""
+def _has_failed(item: KeeperRound, now: datetime) -> bool:
+    """Report whether a round executed nothing and hasn't got another opening order in time."""
+    if item.is_finished or not item.is_over:
+        return False
     first = item.first
-    is_nothing = item.is_over and not item.is_finished
-    return is_nothing and _next_attempt([item], first.trading_day, first.round_number) is None
+    is_last = _next_attempt([item], first.trading_day, first.round_number) is None
+    return is_last or now - item.last_sent_at >= SETTLE_TIME
 
 
 def _clock_gap(position: KeeperPosition) -> timedelta:
@@ -865,7 +890,7 @@ def find_troubles(rounds: Sequence[KeeperRound], look: KeeperLook) -> tuple[str,
         (current is not None and len(current.closings) >= ALARM_CLOSINGS, "closing_fails"),
         (size is not None and abs(size) != own, "foreign_position"),
         (size == 0 and current is not None and current.held > 0, "position_missing"),
-        (bool(rounds) and _has_failed(rounds[-1]), "opening_failed"),
+        (bool(rounds) and _has_failed(rounds[-1], look.now), "opening_failed"),
         (position is not None and _clock_gap(position) > MAX_CLOCK_GAP, "clocks_differ"),
     )
     return tuple(code for is_true, code in checks if is_true)

@@ -14,7 +14,6 @@ from decimal import Decimal
 from typing import Protocol
 from typing import TypedDict
 from typing import cast
-from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -71,7 +70,7 @@ def _to_row(record: KeeperRecord, recorded_at: datetime) -> _Row:
     return {
         "client_order_id": order.client_order_id,
         "event": record.event,
-        "wallet_public_id": str(UUID(order.scope.wallet_public_id)),
+        "wallet_public_id": order.scope.wallet_public_id,
         "mode": order.scope.mode,
         "instrument": order.scope.instrument,
         "trading_day": order.trading_day,

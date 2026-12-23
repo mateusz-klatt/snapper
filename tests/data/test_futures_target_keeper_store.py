@@ -15,7 +15,6 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from uuid import UUID
 from uuid import uuid7
 from zoneinfo import ZoneInfo
 
@@ -155,11 +154,7 @@ async def test_known_records_are_not_new(database: _Database) -> None:
     again = replace(sent, order=replace(sent.order, scope=capitals), size=Decimal(1))
     answer = replace(sent, event=EXPIRED, size=Decimal(0), price=None, ends_at=None)
     assert await store_records(database.second, [again, answer]) == 1
-    [records] = [
-        found
-        for scope, found in (await load_records(database.first, "live")).items()
-        if UUID(scope.wallet_public_id) == UUID(database.scope.wallet_public_id)
-    ]
+    records = (await load_records(database.first, "live"))[capitals]
     assert {(record.event, record.size) for record in records} == {
         (SENT, Decimal("0.015")),
         (EXPIRED, Decimal(0)),

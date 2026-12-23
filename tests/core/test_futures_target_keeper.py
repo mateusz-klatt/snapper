@@ -239,16 +239,13 @@ def test_platform_and_losses_can_forbid_opening() -> None:
 @pytest.mark.parametrize(
     ("answers", "attempt"),
     [
-        ([(EXPIRED, "0")], 2),
-        ([(REFUSED, "0")], None),
-        ([(ACCEPTED, "0")], None),
-        ([(EXPIRED, "0"), (EXPIRED, "0")], None),
-        ([(EXPIRED, "0"), (REFUSED, "0")], None),
+        ([EXPIRED], 2),
+        ([REFUSED], None),
+        ([EXPIRED, EXPIRED], None),
+        ([EXPIRED, REFUSED], None),
     ],
 )
-def test_only_an_expired_order_is_sent_again(
-    answers: list[tuple[str, str]], attempt: int | None
-) -> None:
+def test_only_an_expired_order_is_sent_again(answers: list[str], attempt: int | None) -> None:
     """Open at most once a day, except when Kraken says that the deadline had passed.
 
     Given: Opening orders of today that executed nothing, each with its answer.
@@ -256,15 +253,42 @@ def test_only_an_expired_order_is_sent_again(
     Then: Only a single expired order leads to a second one.
     """
     records = []
-    for number, (event, size) in enumerate(answers, start=1):
+    for number, event in enumerate(answers, start=1):
         records.append(_record(SENT, "0.015", attempt=number))
-        records.append(_record(event, size, attempt=number))
+        records.append(_record(event, attempt=number))
     answer = decide(PLAN, read_rounds(records), _look("09:20", wish=_wish()))
     if attempt is None:
         assert answer == KeeperWait("the opening order of this round has already been sent")
     else:
         assert isinstance(answer, KeeperRecord)
         assert answer.order == KeeperOrder(SCOPE, DAY, 0, "open", attempt)
+
+
+@pytest.mark.parametrize(("clock", "is_sent"), [("09:03:14", False), ("09:03:15", True)])
+@pytest.mark.parametrize(
+    ("orders", "attempt"),
+    [({0: "09:03"}, 2), ({1: "09:03"}, 1), ({1: "08:10", 0: "09:03"}, 2)],
+)
+def test_pause_before_an_opening_order(
+    orders: dict[int, str], attempt: int, clock: str, is_sent: bool
+) -> None:
+    """Give Kraken 15 seconds before an opening order too.
+
+    Given: Orders whose deadline had passed: one of the strategy, one of a test by hand, or
+        both. The last one is of 09:03.
+    When: The strategy wants its position right before the pause is over, and right after.
+    Then: The order leaves only after the pause.
+    """
+    records = []
+    for number, sent_at in orders.items():
+        for record in (_record(SENT, "0.015", sent_at), _record(EXPIRED, clock=sent_at)):
+            records.append(replace(record, order=replace(record.order, round_number=number)))
+    answer = decide(PLAN, read_rounds(records), _look(clock, wish=_wish()))
+    if is_sent:
+        assert isinstance(answer, KeeperRecord)
+        assert answer.order == KeeperOrder(SCOPE, DAY, 0, "open", attempt)
+    else:
+        assert answer == KeeperWait("the last order is less than 15 seconds old")
 
 
 def test_nothing_is_opened_after_a_round_is_closed() -> None:
@@ -708,8 +732,8 @@ def test_closing_order_alone_is_no_round() -> None:
         (_held(), _look("15:15", "0.015"), ("still_open",)),
         ([*_held(), *_closing(ACCEPTED, "0.015")], _look("15:15", None), ()),
         ([_record(SENT, "0.015"), _record(REFUSED)], _look("09:20"), ("opening_failed",)),
-        ([_record(SENT, "0.015"), _record(ACCEPTED)], _look("09:20"), ("opening_failed",)),
-        ([_record(SENT, "0.015"), _record(EXPIRED)], _look("09:20"), ()),
+        ([_record(SENT, "0.015"), _record(EXPIRED)], _look("09:03:59"), ()),
+        ([_record(SENT, "0.015"), _record(EXPIRED)], _look("09:04"), ("opening_failed",)),
         (
             [_record(event, attempt=number) for number in (1, 2) for event in (SENT, EXPIRED)],
             _look("09:20"),
@@ -738,6 +762,34 @@ def test_troubles(records: list[KeeperRecord], look: KeeperLook, codes: tuple[st
     assert find_troubles(read_rounds(records), look) == codes
 
 
+@pytest.mark.parametrize(
+    ("answer", "look", "codes"),
+    [
+        (_record(REFUSED), _look("09:20"), ("opening_failed",)),
+        (_record(ACCEPTED, "0.015"), _look("09:03:01"), ()),
+    ],
+)
+def test_troubles_after_a_test_by_hand(
+    answer: KeeperRecord, look: KeeperLook, codes: tuple[str, ...]
+) -> None:
+    """Look at the newest round, also when a test by hand came before the strategy.
+
+    Given: A test that was finished at 08:12, and the strategy's opening order of 09:03.
+    When: That order is refused, or was executed so recently that Kraken doesn't show it yet.
+    Then: The rounds are in the order of their orders. Only the refusal is a trouble.
+    """
+    earlier = [
+        _record(SENT, "0.015", "08:10"),
+        _record(ACCEPTED, "0.015", "08:10"),
+        *_closing(ACCEPTED, "0.015", "08:11"),
+        _record(FINISHED, clock="08:12"),
+    ]
+    test = [replace(item, order=replace(item.order, round_number=1)) for item in earlier]
+    rounds = read_rounds([*test, _record(SENT, "0.015"), answer])
+    assert [item.first.round_number for item in rounds] == [1, 0]
+    assert find_troubles(rounds, look) == codes
+
+
 def test_client_order_id_names_one_order() -> None:
     """Give the same order the same ID everywhere, and every other order another one.
 
@@ -758,6 +810,7 @@ def test_client_order_id_names_one_order() -> None:
         replace(order, purpose="close"),
         replace(order, attempt=2),
     ]
+    assert same.scope == SCOPE
     assert order.client_order_id == same.client_order_id == "5e10132b-4f1e-58ac-b8b3-3407f0bc7a41"
     assert len({order.client_order_id, *(other.client_order_id for other in others)}) == 8
 
@@ -808,16 +861,30 @@ def test_invalid_plan_is_refused(changes: dict[str, object]) -> None:
         replace(PLAN, **changes)
 
 
-@pytest.mark.parametrize("price", [None, NOTHING])
-@pytest.mark.parametrize("event", [ACCEPTED, f"{FILL_PREFIX}a"])
-def test_execution_needs_a_price(event: str, price: Decimal | None) -> None:
-    """Refuse an execution whose value is unknown, and accept every other record.
+def test_scope_needs_a_real_wallet() -> None:
+    """Refuse a wallet that can't be one.
 
-    Given: An executed size without a usable price.
-    When: Its record is made, and the same record with nothing executed.
-    Then: Only the first one is refused.
+    Given: A word instead of an ID.
+    When: The scope is made.
+    Then: It is refused.
     """
-    record = _record(event)
-    assert replace(record, price=price).value_usd == 0
-    with pytest.raises(ValueError, match="must have a price"):
-        replace(record, size=LOT, price=price)
+    with pytest.raises(ValueError, match="UUID"):
+        replace(SCOPE, wallet_public_id="wallet")
+
+
+@pytest.mark.parametrize(
+    ("size", "price"), [(LOT, None), (LOT, NOTHING), (NOTHING, PRICE), (-LOT, PRICE)]
+)
+@pytest.mark.parametrize("event", [ACCEPTED, f"{FILL_PREFIX}a"])
+def test_execution_needs_a_size_and_a_price(
+    event: str, size: Decimal, price: Decimal | None
+) -> None:
+    """Refuse an execution that says nothing, and accept every other record.
+
+    Given: An event that reports an execution, and one that reports none.
+    When: A record of each is made without a usable size or without a usable price.
+    Then: Only the execution is refused.
+    """
+    record = replace(_record(REFUSED), size=size, price=price)
+    with pytest.raises(ValueError, match="must have a size and a price"):
+        replace(record, event=event)
