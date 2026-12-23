@@ -648,7 +648,7 @@ def _kept_session(client: object) -> Iterator[None]:
 
     The SDK replaces a session after five minutes, and it does so inside a request. The route
     is set on the old session by then, so the request would follow a proxy from the
-    environment instead.
+    environment instead, if there is one.
     """
     if not isinstance(client, SpotClient | FuturesClient):
         yield

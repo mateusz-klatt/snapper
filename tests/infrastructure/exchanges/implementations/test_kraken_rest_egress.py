@@ -1462,6 +1462,30 @@ def test_sdk_session_that_gets_too_old_during_a_call_stays(
     assert used_proxies == [{}] * 3
 
 
+def test_sdk_sessions_are_replaced_again_after_a_failed_call(
+    sdk_user: _SdkUser, used_proxies: list[dict[str, str]]
+) -> None:
+    """A call that raises doesn't keep its session for ever.
+
+    Given: A proxy in the environment, and a call that raises.
+    When: The session gets too old after that, and another call is routed.
+    Then: The other call follows the route on a new session.
+    """
+
+    def fail() -> None:
+        raise RuntimeError("no reply")
+
+    first = sdk_user.session
+
+    with pytest.raises(RuntimeError, match="no reply"):
+        sdk_user.route("private_mutation", fail)
+    sdk_user.let_session_age()
+    sdk_user.route("private_mutation", sdk_user.request)
+
+    assert sdk_user.session is not first
+    assert used_proxies == [{}]
+
+
 def test_proxy_target_without_requests_session_scopes_sdk_proxy_only() -> None:
     """Spec — missing requests session does not block SDK proxy scoping.
 
