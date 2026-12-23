@@ -180,9 +180,13 @@ def is_protective_retry_source(plan: ExecutionPlanRow, command: TradeCommandRow)
 
 def _is_live_protective_plan(plan: ExecutionPlanRow) -> bool:
     """Restrict replacement to active Kraken plans backed by the wallet send fence."""
+    return plan["status"] == ExecutionPlanStatusEnum.ACTIVE and _is_unfilled_protection(plan)
+
+
+def _is_unfilled_protection(plan: ExecutionPlanRow) -> bool:
+    """Match a live Kraken protective plan without fills, whatever its status is."""
     return (
         plan["plan_type"] in PROTECTIVE_PLAN_TYPES
-        and plan["status"] == ExecutionPlanStatusEnum.ACTIVE
         and plan["exchange"] == ExchangeEnum.KRAKEN
         and plan["mode"] == ExecutionModeEnum.LIVE
         and plan["filled_quantity"] == 0
@@ -249,11 +253,12 @@ async def retire_expired_protective_child(
 ) -> bool:
     """Persist an expired close and its exact refusal while the send fence is held.
 
-    The caller has obtained authoritative venue absence after the transport
-    expired. An existing reservation proves that this command used the fenced
-    submit path. Its permanent send claim and historical venue identities
-    still win over absence. Closing the reservation and failing the command in
-    this transaction prevents an already queued frame from winning a later send.
+    The caller knows that the transport expired. An existing reservation proves
+    that this command used the fenced submit path, so a missing send claim
+    proves that the order never left, with or without an answer from Kraken.
+    A permanent send claim and historical venue identities still win. Closing
+    the reservation and failing the command in this transaction prevents an
+    already queued frame from winning a later send.
     """
     wallet_id = previous["wallet_public_id"]
     plan_id = previous.get("plan_public_id")
@@ -292,13 +297,18 @@ async def _can_retire_expired_child(
     command: TradeCommand,
     parent: ExecutionPlan | None,
 ) -> bool:
-    """Check the locked plan, command and historical account evidence before retirement."""
+    """Check the locked plan, command and historical account evidence before retirement.
+
+    The plan's status doesn't matter here. A child that never left must end even
+    after its plan was cancelled, or its reservation and guard would hold back
+    every other exit of the position. Only an active plan replaces the child.
+    """
     if parent is None or command.status not in _AWAITING_FIRST_SEND:
         return False
     plan = repository._plan_row_to_dict(parent)
     client_id = command.client_order_id
     if not (
-        _is_live_protective_plan(plan)
+        _is_unfilled_protection(plan)
         and _is_current_child(plan, client_id)
         and _matches_unacknowledged_child(plan, repository._trade_command_to_row(command))
     ):

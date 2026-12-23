@@ -190,7 +190,7 @@ execution safety.
 
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
-| `TRADE_COMMAND_DISPATCH_TTL_S` | `30.0` | Max age, in seconds, for trade commands. Stale `CREATED` submits expire only without submit evidence, including a Kraken wallet send claim; executor stale-frame handling verifies venue state before any order placement; the executor's reconciliation sweep auto-rejects an unresolved `DISPATCHED` command on verified venue absence only after `max(120 s, 2 × TTL)`. Values `<= 0` disable the cap and the absence auto-reject. Keep this below the engine's 60 s in-flight valve. |
+| `TRADE_COMMAND_DISPATCH_TTL_S` | `30.0` | Max age, in seconds, for trade commands. Stale `CREATED` submits expire only without submit evidence, including a Kraken wallet send claim; executor stale-frame handling verifies venue state before any order placement; the executor's reconciliation sweep auto-rejects an unresolved `DISPATCHED` command on verified venue absence only after `max(120 s, 2 × TTL)`. Values `<= 0` disable the cap and the absence auto-reject. A Kraken order whose send was never claimed needs no venue answer: the executor ends it when a stale frame arrives, and otherwise `max(120 s, 2 × TTL)` after dispatch, at any age and with the cap disabled. Keep this below the engine's 60 s in-flight valve. |
 | `PAIRED_EXECUTION_GUARD_ENABLED` | `false` | Fail-closed live multi-leg strategy gate. With the default, live exchanges refuse multi-leg groups while paper multi-leg remains allowed. Enable only after the paired-execution guard is deployed. |
 | `PAIRED_EXECUTION_ASSEMBLY_TIMEOUT_S` | `5.0` | Seconds a paired-execution group waits for all sibling legs to register durable commands before the guard can break the group. |
 | `PAIRED_EXECUTION_FILL_TIMEOUT_S` | `30.0` | Seconds an armed paired-execution group waits for fills before the guard treats a lagging leg as breakage and compensates. |
@@ -796,6 +796,16 @@ Every AddOrder carries a `deadline` 30 seconds
 ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
+
+An order whose send was never claimed closes without Kraken. The claim commits
+under the wallet fence before anything is sent, so while Snapper holds that
+fence a missing claim proves that the order never left. A closed reservation
+can't be claimed either, so a late message can't send the order afterwards. The
+executor closes such a reservation when it receives a command older than
+`TRADE_COMMAND_DISPATCH_TTL_S`, and at the start of each reconciliation cycle
+for orders dispatched at least `max(120 s, 2 × TTL)` earlier that it doesn't
+track. This works during a Kraken outage, whatever the order's age. Any sign of
+the order at Kraken keeps the reservation.
 
 Snapper values Kraken Earn balances using the underlying asset price.
 An unresolved balance prevents approval of new exposure. A reduction
