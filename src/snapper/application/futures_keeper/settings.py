@@ -1,0 +1,284 @@
+"""Settings of the futures target keeper.
+
+Three settings steer the keeper:
+
+- ``futures_keeper_switch``: ``off``, ``dry_run`` or ``on``. Everything else counts as off.
+- ``futures_keeper_targets``: which strategy each contract follows, how much and when. It is
+  one JSON object with a :class:`KeeperTargetSetting` per contract.
+- ``futures_keeper_request``: the last thing that an operator asked for, a test by hand or no
+  position, as one :class:`KeeperRequest`.
+
+A missing or wrong value never opens a position, and it never keeps one open: a round knows
+its own end.
+"""
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from datetime import time
+from decimal import Decimal
+from typing import Final
+from typing import Literal
+from typing import Self
+from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfoNotFoundError
+
+from pydantic import AwareDatetime
+from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import Field
+from pydantic import model_validator
+
+from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import TEST_PATIENCE
+from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperPlan
+from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonValue
+from snapper.core.types import TradeSideEnum
+
+type KeeperSwitch = Literal["off", "dry_run", "on"]
+
+FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
+FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
+FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
+
+
+class KeeperTargetSetting(BaseModel):
+    """What the keeper may do with one contract, as an administrator writes it.
+
+    Attributes:
+        strategy_name: Name under which the paper strategy stores its signals.
+        value_usd: Wanted value of the position.
+        zone: Name of the time zone of the three times.
+        open_from: First moment of the day for an opening order.
+        open_until: End of the time for opening orders.
+        close_at: Moment from which the position is closed.
+        equity_floor_usd: Value of the futures account that an opening order needs.
+        loss_limit_usd: Own loss after which nothing is opened any more.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    strategy_name: str = Field(min_length=1, max_length=64)
+    value_usd: Decimal
+    zone: str
+    open_from: time
+    open_until: time
+    close_at: time
+    equity_floor_usd: Decimal
+    loss_limit_usd: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperTarget:
+    """The strategy that a contract follows, and the plan for it."""
+
+    strategy_name: str
+    plan: KeeperPlan
+
+
+class KeeperRequest(BaseModel):
+    """The last thing that an operator asked for.
+
+    Attributes:
+        instrument: Canonical name of the contract.
+        mode: ``live`` or ``dry_run``.
+        side: Side of a test by hand, or None to close whatever the keeper holds.
+        size: Size of the test. The plan can only lower it.
+        asked_at: When the operator asked.
+        asked_by: Who asked, for the records.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    instrument: str
+    mode: KeeperMode
+    side: TradeSideEnum | None
+    size: Decimal | None = Field(gt=0)
+    asked_at: AwareDatetime
+    asked_by: str = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def _is_complete(self) -> Self:
+        """Refuse an unknown contract, and a test without a size.
+
+        Raises:
+            ValueError: The contract isn't one of the keeper's, or only one of side and size
+                is given.
+        """
+        if self.instrument not in KEEPER_CONTRACTS:
+            raise ValueError(f"{self.instrument} is not a contract of the target keeper")
+        if (self.side is None) != (self.size is None):
+            raise ValueError("a test needs a side and a size, and closing needs neither")
+        return self
+
+    @property
+    def round_number(self) -> int:
+        """Return the number of the round that a test starts.
+
+        Returns:
+            The second of the day at which the operator asked, counted from 1. Number 0
+            belongs to the strategy.
+        """
+        moment = self.asked_at
+        return 1 + moment.hour * 3600 + moment.minute * 60 + moment.second
+
+    @property
+    def reason(self) -> str:
+        """Return what the records say about the request.
+
+        Returns:
+            Who asked for what.
+        """
+        return f"{self.asked_by} asked for {'no position' if self.side is None else 'a test'}"
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperInstructions:
+    """What the settings and the platform say right now.
+
+    Attributes:
+        switch: The switch.
+        targets: The setting with the targets, not checked yet.
+        request: The setting with the last request, not checked yet.
+        obstacle: Why the platform allows no live opening order, or None.
+    """
+
+    switch: KeeperSwitch
+    targets: JsonValue
+    request: JsonValue
+    obstacle: str | None
+
+    def allows(self, mode: KeeperMode) -> bool:
+        """Report whether the switch lets the keeper open positions in a mode.
+
+        Args:
+            mode: ``live`` or ``dry_run``.
+
+        Returns:
+            True for the one mode that the switch names.
+        """
+        return self.switch == ("on" if mode == "live" else "dry_run")
+
+    def obstacle_for(self, mode: KeeperMode) -> str | None:
+        """Return why nothing may be opened in a mode.
+
+        A rehearsal sends nothing, so it needs neither the trading mode nor the stop.
+
+        Args:
+            mode: ``live`` or ``dry_run``.
+
+        Returns:
+            The reason, or None if nothing speaks against it.
+        """
+        if not self.allows(mode):
+            return "the switch is off"
+        return self.obstacle if mode == "live" else None
+
+
+def read_switch(raw: JsonValue) -> KeeperSwitch:
+    """Read the switch.
+
+    Args:
+        raw: Value of the setting, or None if it doesn't exist.
+
+    Returns:
+        The switch. Anything that isn't exactly ``dry_run`` or ``on`` is off.
+    """
+    if raw == "on":
+        return "on"
+    return "dry_run" if raw == "dry_run" else "off"
+
+
+def read_target(raw: JsonValue, scope: KeeperScope) -> KeeperTarget | None:
+    """Read what the keeper may do with one contract.
+
+    Args:
+        raw: Value of the setting with all targets, or None if it doesn't exist.
+        scope: Wallet, mode and contract.
+
+    Returns:
+        The target, or None if the setting doesn't name the contract.
+
+    Raises:
+        ValueError: The setting isn't valid.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{FUTURES_KEEPER_TARGETS} must be an object with one entry per contract")
+    entry = raw.get(scope.instrument)
+    if entry is None:
+        return None
+    setting = KeeperTargetSetting.model_validate_json(json.dumps(entry))
+    times = (setting.open_from, setting.open_until, setting.close_at)
+    if any(clock.tzinfo is not None for clock in times):
+        raise ValueError("the times must not have a zone of their own")
+    try:
+        zone = ZoneInfo(setting.zone)
+    except ZoneInfoNotFoundError as error:
+        raise ValueError(f"{setting.zone} is not a time zone") from error
+    plan = KeeperPlan(
+        scope, setting.value_usd, zone, *times, setting.equity_floor_usd, setting.loss_limit_usd
+    )
+    return KeeperTarget(setting.strategy_name, plan)
+
+
+def read_request(raw: JsonValue, scope: KeeperScope) -> KeeperRequest | None:
+    """Read what an operator wants from one contract.
+
+    Args:
+        raw: Value of the setting, or None if nobody has asked for anything.
+        scope: Wallet, mode and contract.
+
+    Returns:
+        The request, or None if there is none for this mode and contract.
+
+    Raises:
+        ValueError: The setting isn't valid.
+    """
+    if raw is None:
+        return None
+    request = KeeperRequest.model_validate_json(json.dumps(raw))
+    is_meant = (request.instrument, request.mode) == (scope.instrument, scope.mode)
+    return request if is_meant else None
+
+
+def choose_wish(
+    rounds: Sequence[KeeperRound],
+    request: KeeperRequest | None,
+    strategy: KeeperWish | None,
+    now: datetime,
+) -> KeeperWish | None:
+    """Decide whether the operator or the strategy is heard.
+
+    A request to close ends every round that was opened before it. A test by hand starts
+    when nothing is open, and then the strategy isn't heard until it is over. In all other
+    cases the strategy decides.
+
+    Args:
+        rounds: Everything the keeper has done with the contract.
+        request: The operator's last request for it.
+        strategy: What the strategy wants.
+        now: Current time.
+
+    Returns:
+        The wish that counts, or None if nobody wants to change anything.
+    """
+    current = next((item for item in rounds if not item.is_over), None)
+    if current is not None:
+        opened_at, number = current.openings[0].sent_at, current.first.round_number
+        if request is not None and request.side is None and opened_at <= request.asked_at:
+            return KeeperWish(None, request.asked_at, request.reason, number)
+        return strategy if number == 0 else None
+    if request is None or request.side is None or now - request.asked_at >= TEST_PATIENCE:
+        return strategy
+    if any(item.openings[0].sent_at >= request.asked_at for item in rounds):
+        return strategy
+    return KeeperWish(
+        request.side, request.asked_at, request.reason, request.round_number, request.size
+    )
