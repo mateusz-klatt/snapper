@@ -35,6 +35,7 @@ from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
 from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
+from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
@@ -318,18 +319,54 @@ async def test_loss_limit_audit_and_fallback(
         assert await session.scalar(select(Control.id)) is not None
 
 
-def test_loss_limit_seed_refuses_higher_budget() -> None:
+@pytest.mark.parametrize(
+    ("key", "value", "reason"),
+    [
+        (LIVE_WALLET_LOSS_LIMIT_EUR, "51", "at most 50"),
+        (LIVE_TRADING_MODE, "Halted", "must be exactly one of"),
+    ],
+)
+def test_seed_refuses_a_live_policy_outside_its_domain(key: str, value: str, reason: str) -> None:
     """Abort before touching the settings table.
 
-    Given a seed above fifty EUR,
-    When validated,
-    Then abort before touching the settings table.
+    Given: A seed with a loss limit above fifty EUR, or with an unknown trading mode.
+    When: The seed is loaded.
+    Then: It aborts before touching the settings table.
     """
     engine = create_engine("sqlite://")
     try:
-        with engine.begin() as conn, pytest.raises(ValueError, match="at most 50"):
-            seed_settings(
-                conn, [SeedSetting(LIVE_WALLET_LOSS_LIMIT_EUR, "51", "risk", "")], SequenceTracker()
-            )
+        with engine.begin() as conn, pytest.raises(ValueError, match=reason):
+            seed_settings(conn, [SeedSetting(key, value, "risk", "")], SequenceTracker())
     finally:
         engine.dispose()
+
+
+async def test_trading_mode_keeps_a_value_the_executors_can_read(
+    policy_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither a typo nor a delete can leave the executors without a mode.
+
+    Given: A stored trading mode.
+    When: An administrator saves it with a stray line break, and then deletes it.
+    Then: Both requests are refused, the stored mode stays, and halting still works.
+    """
+    app, _ = _settings_app(policy_repo, _ADMIN, monkeypatch)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+
+        async def save(value: str) -> int:
+            """Save one text as the trading mode and return the status."""
+            response = await client.post(
+                f"/settings/{LIVE_TRADING_MODE}/set",
+                json=_mutation("setting_update", {"value": value}),
+            )
+            return response.status_code
+
+        assert await save("enabled") == 200
+        assert await save("halted\n") == 422
+        remove = await client.post(
+            f"/settings/{LIVE_TRADING_MODE}/remove", json=_mutation("remove_setting_request", {})
+        )
+        assert remove.status_code == 409
+        assert await policy_repo.get_active_setting_value(LIVE_TRADING_MODE) == ("enabled", False)
+        assert await save("halted") == 200
+    assert await policy_repo.get_active_setting_value(LIVE_TRADING_MODE) == ("halted", False)

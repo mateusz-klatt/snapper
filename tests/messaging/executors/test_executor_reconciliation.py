@@ -19,6 +19,7 @@ from sqlalchemy.exc import OperationalError
 
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.live_order_risk import LIVE_TRADING_MODES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.data.order_resolution_store import GuardKey
@@ -3408,11 +3409,11 @@ class TestLiveTradingModeRead:
         assert await ex._read_live_trading_mode() == _LIVE_TRADING_UNAVAILABLE
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("mode", ["halted", "reduce_only", "enabled"])
+    @pytest.mark.parametrize("mode", LIVE_TRADING_MODES)
     async def test_valid_value_passes_through(self, mode: str) -> None:
-        """Each of the three valid modes returns unchanged.
+        """Each mode that can be saved returns unchanged.
 
-        Given: get_setting_fresh returning a recognized mode,
+        Given: get_setting_fresh returning a mode that the settings service stores,
         When: _read_live_trading_mode runs,
         Then: it returns that exact mode.
         """

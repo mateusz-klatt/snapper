@@ -31,6 +31,8 @@ from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_order_risk import LIVE_TRADING_MODE
+from snapper.core.live_order_risk import LIVE_TRADING_MODES
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
@@ -1355,6 +1357,49 @@ async def test_live_cap_setting_validates_and_persists_exact_risk_decimal(settin
     assert call is not None
     assert call.kwargs["value"] == "12.000000000000000001"
     assert call.kwargs["category"] == "risk"
+
+
+@pytest.mark.parametrize(
+    "value", ["Enabled", "enabled\n", " enabled", "enable", "", "__unavailable__", True]
+)
+async def test_mistyped_live_trading_mode_is_refused_and_not_stored(value: str | bool) -> None:
+    """Refuse every text that the executors would treat as an unreadable mode.
+
+    Given: The halted live trading mode and a stub write transaction.
+    When: A mode with a typo, a space, a line break or another meaning is submitted.
+    Then: The refusal names the accepted modes, and neither the row nor the cache changes.
+    """
+    service = SettingsService(
+        db_url="sqlite+aiosqlite:///:memory:", zmq_broker_xsub="tcp://127.0.0.1:7500"
+    )
+    service._cache[LIVE_TRADING_MODE] = "halted"
+    store = AsyncMock()
+    with (
+        patch.object(service, "_close_and_insert_setting", store),
+        pytest.raises(LiveRiskSettingError, match="exactly one of: halted, reduce_only, enabled$"),
+    ):
+        await service.update_setting(LIVE_TRADING_MODE, value)
+    store.assert_not_awaited()
+    assert service._cache == {LIVE_TRADING_MODE: "halted"}
+
+
+@pytest.mark.parametrize("mode", LIVE_TRADING_MODES)
+async def test_accepted_live_trading_mode_is_stored_unchanged_as_a_risk_setting(mode: str) -> None:
+    """Store the exact word and keep it on the risk page.
+
+    Given: A stub write transaction and a client that sends another category.
+    When: One of the three accepted modes is submitted.
+    Then: The row gets exactly that text under the risk category.
+    """
+    service = SettingsService(
+        db_url="sqlite+aiosqlite:///:memory:", zmq_broker_xsub="tcp://127.0.0.1:7500"
+    )
+    store = AsyncMock()
+    with patch.object(service, "_close_and_insert_setting", store):
+        await service.update_setting(LIVE_TRADING_MODE, mode, category="system")
+    call = store.await_args
+    assert call is not None
+    assert (call.kwargs["value"], call.kwargs["category"]) == (mode, "risk")
 
 
 async def test_update_setting_with_force_encrypt_cleartext_false() -> None:

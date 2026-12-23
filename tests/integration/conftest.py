@@ -30,6 +30,7 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.config.app import AppSettings
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.partitioning import ShardOwnership
+from snapper.data.models import Instrument
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -177,7 +178,7 @@ async def _stop_background_process(
 
 
 async def _seed_paper_scope(repository: SQLAlchemyRepository) -> tuple[str, str]:
-    """Seed a real paper credential and the catalog entries needed to book BTC-USD."""
+    """Seed a paper credential, BTC-USD on paper and a perpetual that only the venue lists."""
     now = datetime.now(UTC)
     session_id = str(uuid7())
     operator = await repository.create_operator("Paper trader", None, session_id, 1, now)
@@ -205,6 +206,28 @@ async def _seed_paper_scope(repository: SQLAlchemyRepository) -> tuple[str, str]
                 timestamp=now,
                 session_id=session_id,
                 sequence_id=4,
+            )
+        )
+        perpetual_id = str(uuid7())
+        session.add(
+            Symbol(
+                public_id=perpetual_id,
+                native_symbol="BTC-USD-PERP",
+                base="BTC",
+                quote="USD",
+                created_at=now,
+                timestamp=now,
+                session_id=session_id,
+                sequence_id=6,
+            )
+        )
+        session.add(
+            Instrument(
+                symbol_public_id=perpetual_id,
+                exchange="kraken_futures",
+                timestamp=now,
+                session_id=session_id,
+                sequence_id=7,
             )
         )
         await session.commit()
@@ -242,7 +265,9 @@ async def paper_e2e_stack(
         db_url = f"sqlite+aiosqlite:///{tmp_path}/paper.db"
         monkeypatch.setattr(settings, "db_url", db_url)
         monkeypatch.setenv("MASTER_PASSWORD", str(uuid7()))
-        bootstrap = get_bootstrap_settings().model_copy(update={"paper_fee_bps": 10.0})
+        bootstrap = get_bootstrap_settings().model_copy(
+            update={"paper_fee_bps": 10.0, "paper_futures_fee_bps": 5.0}
+        )
         monkeypatch.setattr(
             "snapper.application.engine.service.get_bootstrap_settings", lambda: bootstrap
         )
