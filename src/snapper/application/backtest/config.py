@@ -16,9 +16,13 @@ from snapper.application.backtest.calendar import parse_timeframe
 from snapper.application.backtest.options import backtest_options
 from snapper.application.backtest.options import strategy_only_params
 from snapper.application.backtest.options import validate_backtest_params
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.json_types import JsonObject
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.strategies.factory import StrategyFactory
+
+_MAX_BPS = 500
 
 
 class BacktestExecutionMode(StrEnum):
@@ -50,7 +54,9 @@ class BacktestConfig(StrictBody):
         timeframe: Candle timeframe (e.g., "1h", "15m").
         fill_model: Simulated fill model.
         slippage_bps: Slippage in basis points.
-        commission_bps: Commission in basis points.
+        commission_bps: Commission in basis points. Required, so that no run
+            leaves out its fees by accident. Zero means no fee. See
+            ``resolve_commission_bps`` for the default of a new run.
         target_execution_exchange: Optional order-capable venue that
             simulated fills are attributed to in cross-asset runs. When
             ``None`` (default) fills are attributed to the source
@@ -74,7 +80,7 @@ class BacktestConfig(StrictBody):
     timeframe: str = "1h"
     fill_model: BacktestFillModel = BacktestFillModel.MARKET
     slippage_bps: float = 0.0
-    commission_bps: float = 0.0
+    commission_bps: float
     cancel_poll_ms: int = 500
     target_execution_exchange: OrderExchange | None = None
 
@@ -120,8 +126,8 @@ class BacktestConfig(StrictBody):
         Returns:
             Validated value.
         """
-        if v < 0 or v > 500:
-            raise ValueError("bps fields must be in [0, 500]")
+        if v < 0 or v > _MAX_BPS:
+            raise ValueError(f"bps fields must be in [0, {_MAX_BPS}]")
         return v
 
     @field_validator("initial_balance")
@@ -251,6 +257,42 @@ def compute_fingerprint(
         payload["buffer_size"] = buffer_size
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def resolve_commission_bps(
+    commission_bps: float | None,
+    exchange: str,
+    target_execution_exchange: str | None = None,
+) -> float:
+    """Fix the commission of a new run, with the fee of its venue as the default.
+
+    Whoever creates a run calls this once and stores the result. The commission is
+    part of the run's identity, so a later change of the settings must not reach it.
+    The default comes from the same settings that paper trading charges. A paper
+    target has no fee of its own: it costs what the venue of the prices costs.
+
+    Args:
+        commission_bps: Commission that the caller named, or None. Zero means no fee.
+        exchange: Venue that the candles come from.
+        target_execution_exchange: Venue that the fills belong to, if it is another.
+
+    Returns:
+        Commission in basis points that the run stores and charges.
+
+    Raises:
+        ValueError: When the venue's fee is above the limit of a backtest.
+    """
+    if commission_bps is not None:
+        return commission_bps
+    target = target_execution_exchange
+    venue = exchange if target in (None, ExchangeEnum.PAPER) else target
+    fee = get_bootstrap_settings().venue_fee_bps(venue)
+    if fee > _MAX_BPS:
+        raise ValueError(
+            f"the fee of {venue} is {fee:g} bps, but a backtest takes at most {_MAX_BPS}; "
+            "name a commission"
+        )
+    return fee
 
 
 def resolve_strategy_outputs(config: BacktestConfig) -> list[str]:

@@ -164,6 +164,12 @@ them to charge fees on fills. After changing one in `.env`, restart both
 services together. If you restart only one, the fee used for sizing can
 differ from the fee charged on fills.
 
+A backtest that names no commission uses the same settings. The API server
+and `snapper backtest-run` look the rate up once, when the run is created,
+and store it with the run. So restart the API server as well after a change.
+A backtest accepts at most 500 basis points. If the setting is higher, every
+new run has to name its own commission.
+
 Set a rate to `0` for fee-free fills. The rates must be finite and
 non-negative. Changing them leaves earlier trades and live orders
 unchanged.

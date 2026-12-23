@@ -195,6 +195,7 @@ class TestRunnerCountExceptionFallback:
                 execution_mode=BacktestExecutionMode.DIRECT_DB,
                 fill_model=BacktestFillModel.MARKET,
                 timeframe="1h",
+                commission_bps=0.0,
             )
             broken_repo = MagicMock()
             broken_repo.get_candles = AsyncMock(side_effect=RuntimeError("db down"))

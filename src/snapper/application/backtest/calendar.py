@@ -4,14 +4,19 @@ import calendar
 import re
 from datetime import date
 from datetime import datetime
+from datetime import time
 from datetime import timedelta
 from math import ceil
+from statistics import fmean
+from zoneinfo import ZoneInfo
 
 from snapper.core.market_hours import US_EQUITY_FULL_CLOSURES
 from snapper.core.market_hours import is_us_equity_market_closed
 
 _SECONDS_PER_DAY = 86_400
 _DAYS_PER_YEAR = 365
+_NEW_YORK = ZoneInfo("America/New_York")
+_US_EQUITY_OPEN = time(9, 30)
 _US_EQUITY_SESSION_SECONDS = 390 * 60
 _DEFAULT_US_EQUITY_SESSIONS = 252
 _CALENDAR_YEARS = frozenset(day.year for day in US_EQUITY_FULL_CLOSURES)
@@ -65,25 +70,56 @@ def _us_equity_sessions(year: int) -> int:
     )
 
 
-def periods_per_year(timeframe: str, equity_year: int | None = None) -> float:
+def _us_equity_session_bars(opening: datetime, seconds: int) -> int:
+    """Count the candles that one regular session touches, whole or in part.
+
+    Candles start at fixed UTC times, but New York changes its clocks. A session
+    therefore touches two 4h candles in summer and three in winter.
+    """
+    first = int(opening.timestamp())
+    return ceil((first + _US_EQUITY_SESSION_SECONDS) / seconds) - first // seconds
+
+
+def _mean_us_equity_session_bars(run: tuple[datetime, datetime], seconds: int) -> float:
+    """Average the candles per session over the sessions that open during a run.
+
+    A run without a session has no equity candles to annualize. Its days count as
+    sessions then, so that the factor stays positive.
+    """
+    start, end = (moment.astimezone(_NEW_YORK) for moment in run)
+    openings = [
+        datetime.combine(start.date() + timedelta(days=offset), _US_EQUITY_OPEN, _NEW_YORK)
+        for offset in range((end.date() - start.date()).days + 1)
+    ]
+    sessions = [
+        opening
+        for opening in openings
+        if start <= opening < end and not is_us_equity_market_closed(opening.date())
+    ]
+    return fmean(_us_equity_session_bars(opening, seconds) for opening in sessions or openings)
+
+
+def periods_per_year(timeframe: str, equity_run: tuple[datetime, datetime] | None = None) -> float:
     """Return annual candle periods for continuous or US regular-session markets.
 
     Args:
         timeframe: Candle interval (for example 15m, 4h, 1d, 1w, or 1M).
-        equity_year: US equity calendar year, or None for a continuous market.
+        equity_run: Start and end of a run on US equities, or None for a
+            continuous market.
 
     Returns:
-        Expected periods per year. Intraday equities count the final
-        partial bar as a whole bar, and weekly and monthly bars follow
+        Expected periods per year. Equities use the session count of the start
+        year. Intraday candles are counted as they lie in the sessions of the
+        run, a partial one as a whole candle. Weekly and monthly bars follow
         the calendar cadence.
     """
     count, unit = parse_timeframe(timeframe)
     if unit == "M":
         return 12 / count
     seconds = count * _SECONDS_PER_UNIT[unit]
-    if equity_year is None or unit == "w":
+    if equity_run is None or unit == "w":
         return _DAYS_PER_YEAR * _SECONDS_PER_DAY / seconds
-    sessions = _us_equity_sessions(equity_year)
+    sessions = _us_equity_sessions(equity_run[0].year)
     if unit == "d":
         return sessions / count
-    return float(sessions * ceil(_US_EQUITY_SESSION_SECONDS / seconds))
+    return sessions * _mean_us_equity_session_bars(equity_run, seconds)

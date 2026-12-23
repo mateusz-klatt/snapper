@@ -2710,7 +2710,12 @@ snapper backtest-run \
 | `--execution-mode` | str | `direct_db` | Engine type (`direct_db` or `zmq_replay`) |
 | `--fill-model` | str | `market` | Fill simulation model |
 | `--slippage-bps` | float | `0.0` | Per-fill slippage in basis points |
-| `--commission-bps` | float | `0.0` | Per-fill commission in basis points |
+| `--commission-bps` | float | fee of the exchange | Per-fill commission in basis points, from 0 to 500 |
+
+Without `--commission-bps`, the run pays what paper trading charges for the
+exchange: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and `PAPER_FEE_BPS`
+for every other one. `--commission-bps 0` runs without fees. The command
+prints the commission and stores it with the run.
 
 `--execution-mode` is persisted on the run, but the CLI computes the
 pairing config hash with execution mode excluded and currently
@@ -2745,9 +2750,10 @@ snapper backtest-cancel <run-public-id>
 ### `backtest-rerun`
 
 Re-run a CLI-compatible backtest with the fields exposed by
-`backtest-run`, including strategy params. The CLI rerun path does not
-preserve `target_execution_exchange`; use the API/process runner for
-cross-asset reruns.
+`backtest-run`, including strategy params. The new run keeps the commission
+stored with the old one, even if the fee of the exchange has changed since.
+The CLI rerun path does not preserve `target_execution_exchange`; use the
+API/process runner for cross-asset reruns.
 
 ```bash
 snapper backtest-rerun <run-public-id>
