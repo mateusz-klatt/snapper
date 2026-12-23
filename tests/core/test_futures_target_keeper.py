@@ -180,6 +180,23 @@ def test_account_must_allow_an_opening_order(
     assert decide(PLAN, (), outside) == KeeperWait(reason)
 
 
+def test_position_must_be_as_fresh_as_the_account() -> None:
+    """Open nothing on an old position, even when the account was just read.
+
+    Given: A wish and a fresh account.
+    When: The position is ten seconds old, and one second older.
+    Then: There is an order first, and no order after that.
+    """
+    look = _look("09:03", wish=_wish())
+    assert look.position is not None
+    limit = _at("09:02:50")
+    older = _at("09:02:49")
+    inside = replace(look, position=replace(look.position, read_at=limit, server_time=limit))
+    outside = replace(look, position=replace(look.position, read_at=older, server_time=older))
+    assert isinstance(decide(PLAN, (), inside), KeeperRecord)
+    assert decide(PLAN, (), outside) == KeeperWait("too old numbers")
+
+
 @pytest.mark.parametrize("sign", [1, -1])
 def test_clocks_must_agree(sign: int) -> None:
     """Open nothing while our clock and Kraken's tell different times.
