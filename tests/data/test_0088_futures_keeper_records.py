@@ -10,6 +10,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from importlib import import_module
+from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
@@ -180,3 +181,27 @@ def test_downgrade_keeps_every_record(dialect: str) -> None:
         assert _table().name not in inspect(connection).get_table_names()
         _MIGRATION.upgrade()
         assert _table().name in inspect(connection).get_table_names()
+
+
+def test_downgrade_locks_the_table_on_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep writers out between the look into the table and its end, also without a database.
+
+    Given: A connection to PostgreSQL that finds no record.
+    When: The migration is taken back.
+    Then: The table is locked before anybody looks into it, and is dropped after that.
+    """
+    calls: list[str] = []
+    bind = MagicMock()
+    bind.dialect.name = "postgresql"
+    bind.execute.side_effect = lambda statement: calls.append(str(statement))
+    bind.scalar.side_effect = lambda _statement: calls.append("look")
+    operations = MagicMock()
+    operations.get_bind.return_value = bind
+    operations.drop_table.side_effect = lambda name: calls.append(f"drop {name}")
+    monkeypatch.setattr(_MIGRATION, "op", operations)
+    _MIGRATION.downgrade()
+    assert calls == [
+        "LOCK TABLE futures_keeper_records IN ACCESS EXCLUSIVE MODE",
+        "look",
+        "drop futures_keeper_records",
+    ]

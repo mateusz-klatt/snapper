@@ -423,6 +423,7 @@ class TestSubmitManualOrderTool:
         )
         repo.session = MagicMock()
         session = repo.session.return_value.__aenter__.return_value
+        session.begin_nested = MagicMock()
         rows = [live_halt_row(latched=latched)]
         session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=rows)))
         session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
