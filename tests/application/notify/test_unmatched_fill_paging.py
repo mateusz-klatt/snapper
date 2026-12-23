@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
@@ -73,6 +74,7 @@ class _Desk:
         self.repo = repo
         self.sidecar, _apns = _make_sidecar(repo)
         self.send = AsyncMock(side_effect=self.carry)
+        self.flags: set[int] = set()
         self.executor: KrakenOrderExecutor | PaperOrderExecutor
         self.start(KrakenOrderExecutor)
 
@@ -88,7 +90,7 @@ class _Desk:
     async def carry(self, topic: str, page: UnmatchedFillPage, *, flags: int = 0) -> None:
         """Hand a notice to the notifier as the bus would. Other messages go nowhere."""
         if topic == UNMATCHED_FILL_TOPIC:
-            assert flags == zmq.NOBLOCK
+            self.flags.add(flags)
             await self.sidecar._dispatch(topic, page.publish_to(topic), datetime.now(UTC))
 
     def expire(self) -> None:
@@ -114,13 +116,19 @@ class _Desk:
 
 @pytest.fixture
 async def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Desk]:
-    """Provide a live executor and a notifier with real users, and no pause between notices."""
+    """Provide a live executor and a notifier with real users, and no pause between notices.
+
+    The executor catches every error of the bus. So the check that no notice may wait for
+    the broker stands here, where a wrong flag is heard.
+    """
     monkeypatch.setattr(executor_base, "_UNMATCHED_FILL_NOTICE_PAUSES_S", (0.0, 0.0, 0.0))
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'alerts.db'}")
     await repo.create_all()
     await _seed_owners(repo)
+    desk = _Desk(repo)
     try:
-        yield _Desk(repo)
+        yield desk
+        assert desk.flags <= {zmq.NOBLOCK}
     finally:
         await repo.engine.dispose()
 
@@ -147,11 +155,11 @@ async def test_dropped_fill_alerts_each_recipient_once(desk: _Desk) -> None:
     for alert in alerts:
         assert alert.title == "Kraken filled an unknown order"
         assert alert.body == (
-            "Kraken sold 0.00006 BTC-EUR in order OQCLML-BW3P3-BUCMWZ (wallet aabbccddeeff)."
-            " Snapper can't match this order, so its position does not contain the fill. That is"
-            " expected if somebody traded directly on Kraken. If not, compare the position with"
-            " Kraken: an order that Snapper reported as rejected may have been filled. Later"
-            " fills of this order send no new alert."
+            "Kraken sold 0.00006 BTC-EUR in order OQCLML-BW3P3-BUCMWZ (wallet aabbccddeeff),"
+            " which Snapper doesn't know. When this was sent, Snapper's position did not contain"
+            " the fill. It may still be booked later. If nobody traded directly on Kraken,"
+            " compare the position with Kraken: an order that Snapper reported as rejected may"
+            " have been filled. Later fills of this order send no new alert."
         )
         assert (alert.alert_type, alert.priority) == ("order_unknown", "high")
         assert alert.is_safety_critical is True
@@ -164,10 +172,12 @@ async def test_dropped_fill_alerts_each_recipient_once(desk: _Desk) -> None:
         }
 
 
-async def test_longest_text_fits_the_alert_table(desk: _Desk) -> None:
+@pytest.mark.parametrize("is_checked", [True, False], ids=["checked", "unchecked"])
+async def test_longest_text_fits_the_alert_table(desk: _Desk, is_checked: bool) -> None:
     """Keep the alert storable on PostgreSQL, which refuses a longer text.
 
-    Given: A purchase on the venue with the longest name, order ID and pair.
+    Given: A purchase on the venue with the longest name, order ID and pair, which the
+        executor could or could not look up.
     When: Its alert is built.
     Then: The text says "bought" and stays within the columns of the alert table.
     """
@@ -182,6 +192,7 @@ async def test_longest_text_fits_the_alert_table(desk: _Desk) -> None:
         instrument="FARTCOIN-USD-PERP",
         side=TradeSideEnum.BUY,
         quantity="123456789.12345678",
+        is_checked=is_checked,
     )
     row = (await build_unmatched_fill_alert_rows(desk.repo, page, datetime.now(UTC)))[0]
     assert row["body"].startswith("Kraken Equities bought 123456789.12345678 FARTCOIN-USD-PERP in")
@@ -272,6 +283,152 @@ async def test_only_the_missing_part_of_an_order_is_reported(desk: _Desk) -> Non
     assert all(body.startswith("Kraken sold 0.00000002 BTC-EUR in order") for body in bodies)
 
 
+async def test_later_fills_join_the_notice_of_their_order(desk: _Desk) -> None:
+    """Send one notice for an order, however many of its fills are dropped.
+
+    Given: The first notice about an order, which waits for the broker.
+    When: Two more fills of the order are dropped one after the other, both without an
+        execution ID.
+    Then: No further notice is queued, and the next copies name the sum of all three.
+    """
+    answer = asyncio.Event()
+
+    async def wait(topic: str, page: UnmatchedFillPage, *, flags: int) -> None:
+        """Hold every notice until the broker answers."""
+        await answer.wait()
+        await desk.carry(topic, page, flags=flags)
+
+    desk.send.side_effect = wait
+    executor = desk.executor
+    await executor._process_execution(_report("trade", "T-1", 0.00004))
+    desk.expire()
+    async with asyncio.timeout(5):
+        while desk.send.await_count == 0:
+            await asyncio.sleep(0.01)
+    for _ in range(2):
+        await executor._process_execution(_report("trade", None, 0.00001))
+        desk.expire()
+    assert len(executor._portfolio_drift_notification_tasks) == 1
+    answer.set()
+    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+    pages = [call.args[1] for call in desk.send.await_args_list]
+    assert [page.quantity for page in pages] == ["0.00004", "0.00006", "0.00006"]
+    assert [alert.user_public_id for alert in await desk.alerts()] == [ADMIN, OWNER]
+
+
+async def test_unknown_orders_are_looked_up_one_after_the_other(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave the connections of the database to the fills that are being booked.
+
+    Given: A read of the booked fills that takes a moment.
+    When: Fills of five unknown orders are dropped at the same time.
+    Then: No two reads overlap, and the owner and the admin have an alert for every order.
+    """
+    running = 0
+    overlaps = 0
+
+    async def read(shard_key: str) -> set[str]:
+        """Count reads that begin before the last one has ended."""
+        nonlocal running, overlaps
+        overlaps += running
+        running += 1
+        await asyncio.sleep(0)
+        running -= 1
+        return set()
+
+    monkeypatch.setattr(desk.repo, "get_fill_exec_ids_for_shard", read)
+    for number in range(5):
+        report = replace(_report("trade", f"T-{number}", 0.00001), order_id=f"O-{number}")
+        await desk.executor._process_execution(report)
+    desk.expire()
+    await asyncio.gather(*desk.executor._portfolio_drift_notification_tasks)
+    assert overlaps == 0
+    assert len(await desk.alerts()) == 10
+
+
+async def test_waiting_for_another_order_is_no_failed_read(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Send no false alert when many reports of booked fills arrive at once.
+
+    Given: A booked fill, and a read for another order that takes longer than one may take.
+    When: The report of the booked fill is dropped in the meantime.
+    Then: It waits for its turn, finds the fill, and nobody gets a notice.
+    """
+    monkeypatch.setattr(executor_base, "_UNMATCHED_FILL_READ_TIMEOUT_S", 0.01)
+    booked = AsyncMock(return_value={"T-1"})
+    monkeypatch.setattr(desk.repo, "get_fill_exec_ids_for_shard", booked)
+    async with desk.executor._unmatched_fill_read_lock:
+        await desk.executor._process_execution(_report("trade", "T-1", 0.00006))
+        desk.expire()
+        await asyncio.sleep(0.05)
+        booked.assert_not_awaited()
+    await asyncio.gather(*desk.executor._portfolio_drift_notification_tasks)
+    booked.assert_awaited_once()
+    desk.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("is_named_later", [False, True], ids=["never", "later"])
+async def test_report_without_a_pair_is_not_looked_up_in_a_wrong_market(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, is_named_later: bool
+) -> None:
+    """Say that the pair is unknown instead of looking for the fill where it can't be.
+
+    Given: A fill whose report names no pair, alone or followed by one that names it.
+    When: The reports are dropped.
+    Then: Without a pair nothing is read, and the alert says so. With one the fills are
+        looked up in its market.
+    """
+    read = AsyncMock(return_value=set())
+    monkeypatch.setattr(desk.repo, "get_fill_exec_ids_for_shard", read)
+    reports = [replace(_report("trade", "T-1", 0.00004), symbol="")]
+    if is_named_later:
+        reports.append(_report("trade", "T-2", 0.00002))
+    await desk.drop(*reports)
+    alerts = await desk.alerts()
+    assert len(alerts) == 2
+    text = (
+        ("Kraken sold 0.00006 BTC-EUR in order", "did not contain the fill")
+        if is_named_later
+        else ("Kraken sold 0.00004 of an unknown pair in order", "could not check whether")
+    )
+    assert all(part in alert.body for alert in alerts for part in text)
+    assert read.await_count == (3 if is_named_later else 0)
+    assert all(PAIR in call.args[0] for call in read.await_args_list)
+
+
+async def test_stopping_executor_leaves_no_notice_behind(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel a notice that nobody can send any more, and report its order after a restart.
+
+    Given: A report that expires after the stopping executor has drained its notices.
+    When: The executor has stopped, and the same instance gets the report again.
+    Then: The late notice was cancelled before it was sent, and the second one arrives.
+    """
+    executor = desk.executor
+    publisher = executor.msg_publisher
+    drain = executor._close_and_drain_portfolio_reconciliation
+    late: list[asyncio.Task[None]] = []
+
+    async def drain_too_early() -> None:
+        """Let the report expire when the drain is over."""
+        await drain()
+        desk.expire()
+        late.extend(executor._portfolio_drift_notification_tasks)
+
+    monkeypatch.setattr(executor, "_close_and_drain_portfolio_reconciliation", drain_too_early)
+    await executor._process_execution(_report("trade", "T-1", 0.00006))
+    await executor.stop()
+    await asyncio.gather(*late, return_exceptions=True)
+    assert [notice.cancelled() for notice in late] == [True]
+    desk.send.assert_not_awaited()
+    executor.msg_publisher = publisher
+    await desk.drop(_report("trade", "T-1", 0.00006))
+    assert [alert.user_public_id for alert in await desk.alerts()] == [ADMIN, OWNER]
+
+
 @pytest.mark.parametrize("fault", ["raises", "hangs", "missing"])
 async def test_unreadable_database_does_not_hide_a_fill(
     desk: _Desk, monkeypatch: pytest.MonkeyPatch, fault: str
@@ -280,7 +437,7 @@ async def test_unreadable_database_does_not_hide_a_fill(
 
     Given: A read of the booked fills that fails or never ends, or no repository.
     When: A fill without an order is dropped.
-    Then: The alert goes out, and the log says that the fill could not be checked.
+    Then: The alert goes out, and it says like the log that the fill could not be checked.
     """
 
     async def read(shard_key: str) -> set[str]:
@@ -297,7 +454,10 @@ async def test_unreadable_database_does_not_hide_a_fill(
     monkeypatch.setattr(executor_base, "_UNMATCHED_FILL_READ_TIMEOUT_S", 0.01)
     monkeypatch.setattr(desk.repo, "get_fill_exec_ids_for_shard", read)
     await desk.drop(_report("trade", "T-1", 0.00006))
-    assert [alert.user_public_id for alert in await desk.alerts()] == [ADMIN, OWNER]
+    alerts = await desk.alerts()
+    assert [alert.user_public_id for alert in alerts] == [ADMIN, OWNER]
+    unchecked = "Snapper could not check whether its position contains the fill. If nobody"
+    assert all(unchecked in alert.body for alert in alerts)
     assert f"Could not check whether the dropped fill of {ORDER}" in warning.call_args.args[0]
 
 

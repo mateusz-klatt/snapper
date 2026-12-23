@@ -251,6 +251,8 @@ the same resetters. A refused paper market is only logged.
 If a live executor gets a fill that matches no order and is not booked, the
 owners of that wallet and the same resetters get "Kraken filled an unknown
 order": unless somebody traded there by hand, compare the position with Kraken.
+The text says what was true when it was sent. After a lost answer the
+reconciliation can still book the fill a few minutes later.
 
 Restart recovery can restore a filled manual spot position from persisted
 executions or fully attributed venue fill events. It does not submit another

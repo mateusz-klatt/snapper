@@ -32,18 +32,20 @@ class UnmatchedFillPage(StrictDataSchema[Literal["unmatched_fill"]]):
         wallet_public_id: Live wallet of the executor that got the report.
         exchange: Venue that filled the order.
         exchange_order_id: The venue's ID of the order.
-        instrument: Traded pair.
+        instrument: Traded pair, or None if no report named it.
         side: Direction of the fills.
         quantity: Sum of the dropped fills in plain decimal notation.
+        is_checked: Whether the executor could look for the fills among the booked ones.
     """
 
     type: Literal["unmatched_fill"] = "unmatched_fill"
     wallet_public_id: str
     exchange: str
     exchange_order_id: str
-    instrument: str
+    instrument: str | None
     side: TradeSideEnum
     quantity: str
+    is_checked: bool
 
 
 async def build_unmatched_fill_alert_rows(
@@ -53,6 +55,8 @@ async def build_unmatched_fill_alert_rows(
 
     The key starts with the prefix of the live wallet pages. So the sidecar
     stores one alert per user and checks the ownership again before a late push.
+    The text stays in the list while the fill may still be booked. So it only
+    says what was true when it was sent.
 
     Args:
         repo: Repository that resolves the recipients.
@@ -65,6 +69,13 @@ async def build_unmatched_fill_alert_rows(
     wallet, order = page.wallet_public_id, page.exchange_order_id
     venue = page.exchange.replace("_", " ").title()
     traded = "bought" if page.side == TradeSideEnum.BUY else "sold"
+    market = page.instrument or "of an unknown pair"
+    position = (
+        "When this was sent, Snapper's position did not contain the fill. It may still be"
+        " booked later."
+        if page.is_checked
+        else "Snapper could not check whether its position contains the fill."
+    )
     resetters = await repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value)
     owners = await resolve_portfolio_drift_recipient_operators(
         repo=repo, wallet_public_id=wallet, now=now
@@ -77,12 +88,11 @@ async def build_unmatched_fill_alert_rows(
             is_safety_critical=True,
             title=f"{venue} filled an unknown order",
             body=(
-                f"{venue} {traded} {page.quantity} {page.instrument} in order {order} (wallet"
-                f" {compute_wallet_short(wallet)}). Snapper can't match this order, so its"
-                " position does not contain the fill. That is expected if somebody traded"
-                f" directly on {venue}. If not, compare the position with {venue}: an order that"
-                " Snapper reported as rejected may have been filled. Later fills of this order"
-                " send no new alert."
+                f"{venue} {traded} {page.quantity} {market} in order {order} (wallet"
+                f" {compute_wallet_short(wallet)}), which Snapper doesn't know. {position} If"
+                f" nobody traded directly on {venue}, compare the position with {venue}: an"
+                " order that Snapper reported as rejected may have been filled. Later fills of"
+                " this order send no new alert."
             ),
             payload={
                 "deep_link_path": "/portfolio/accounts",
