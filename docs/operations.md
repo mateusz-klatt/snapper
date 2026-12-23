@@ -2346,6 +2346,10 @@ call `latch_live_halt`.
 | `POST /api/live-halt/stop` | `stop:live_trading` | `admin` |
 | `POST /api/live-halt/reset` | `reset:live_halt` | `admin`, never an AI, delegate or service principal |
 
+The web app offers both changes to an active administrator, on phones and
+desktops. **Stop live trading** is always in the safety bar at the top.
+**Release the stop** appears next to it while a stop is set.
+
 Both `POST` routes take a JSON `reason`. Browser sessions use the normal CSRF
 token. From the application host, run
 `snapper stop-live-trading --operator NAME --reason REASON` against the
@@ -2533,6 +2537,16 @@ old-account-unreachable override releases that account's claims. Contradictory
 fills keep an ordinary release claimed and remain visible to the halt pager.
 
 ### Releasing the latch
+
+In the web app, press **Release the stop** in the safety bar. The dialog shows
+when the stop was set, who or what set it, its reason, the working orders with
+their last cancel attempt, and the open live positions. Write a reason and
+confirm. The dialog then sends the episode that was on the screen, so all rules
+below apply, and it explains a refusal in words. It never changes
+`live_trading_mode`. It offers neither `override_unresolved` nor
+`release_anchor_ids`: for those, send the request yourself.
+
+With your own request:
 
 1. Read `GET /api/live-halt/status`. It lists the episode, the working orders
     and their last cancel attempt. `pending` means the venue has not confirmed
