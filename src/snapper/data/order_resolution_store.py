@@ -39,6 +39,7 @@ from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
@@ -289,7 +290,9 @@ def _fact_exists(fact: str) -> ColumnElement[bool]:
 
 
 def fully_released(
-    wallet_public_id: str, exchange: ColumnElement[str], client_order_id: ColumnElement[str | None]
+    wallet_public_id: str,
+    exchange: InstrumentedAttribute[str],
+    client_order_id: InstrumentedAttribute[str | None],
 ) -> ColumnElement[bool]:
     """Match an order of the enclosing query whose guard is released in every generation.
 
