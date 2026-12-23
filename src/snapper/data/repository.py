@@ -49614,7 +49614,9 @@ def _oneshot_ended_refusal(wallet_public_id: str) -> ColumnElement[bool]:
     the order for good, reported its end or still didn't know it after the last
     moment to send it, or because the operator closed it. Then every generation of
     the order's guard has to be released too, because a later sign of the order
-    opens a new one. Any other event of the same order still counts by itself.
+    opens a new one. The note that the venue's answer got lost ends in the same way.
+    It proves that the order was sent, so it always needs the released guard. Any
+    other event of the same order still counts by itself.
     """
     fact = LiveWalletReservationFact
 
@@ -49631,12 +49633,16 @@ def _oneshot_ended_refusal(wallet_public_id: str) -> ColumnElement[bool]:
             .exists()
         )
 
+    refusal = VenueEvent.event_type.in_(_ONESHOT_REFUSAL_EVENT_TYPES)
+    lost_answer = VenueEvent.event_type == "order_submit_unknown"
     return and_(
-        VenueEvent.event_type.in_(_ONESHOT_REFUSAL_EVENT_TYPES),
         recorded("closed"),
         or_(
-            ~recorded("started"),
-            fully_released(wallet_public_id, VenueEvent.exchange, VenueEvent.client_order_id),
+            and_(refusal, ~recorded("started")),
+            and_(
+                or_(refusal, lost_answer),
+                fully_released(wallet_public_id, VenueEvent.exchange, VenueEvent.client_order_id),
+            ),
         ),
     )
 
