@@ -3131,6 +3131,10 @@ message reaches them. A service that was disconnected at that moment keeps the
 old value until its next restart, so restart the services after withdrawing a
 credential.
 
+A setting that live trading can't do without stays: `live_trading_mode`, the
+loss limit of the live wallets and the exemption for reducing orders answer
+409. Set the mode to `halted` instead.
+
 **Request:**
 
 ```http
