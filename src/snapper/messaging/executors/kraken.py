@@ -194,7 +194,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         A pass that fails as a whole tells nothing about single orders. It
         neither starts nor resets the time that leads to the owner's page, see
         :meth:`_close_unsent`. The page is decided after every pass, also after
-        a failed one.
+        a failed one. Its ledger reads have their own short bound on top.
         """
         try:
             async with asyncio.timeout(_END_UNSENT_TIMEOUT_S):
@@ -228,7 +228,9 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         A failed closure doesn't tell whether the order was claimed for sending.
         So the ledger is read before the page, without the wallet fence. A
         claimed order, or one that Kraken has shown, is forgotten here: only
-        Kraken can tell what became of it, and other code watches it. If the
+        Kraken can tell what became of it, and other code watches it. An order
+        whose reservation is closed blocks nothing and is forgotten too. An
+        order that its frame holds may be on its way, so it waits. If the
         ledger can't be read, nobody is paged in this cycle. The notice goes out
         in every cycle while the closure keeps failing, because a notice can get
         lost. Notify turns the repeats into one alert per order.
@@ -237,24 +239,24 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         due = [
             client_id
             for client_id, since in self._unsent_closure_failing_since.items()
-            if since < due_since
+            if since < due_since and client_id not in self.pending_orders
         ]
         try:
             async with asyncio.timeout(_UNSENT_PAGE_READ_TIMEOUT_S):
                 for client_id in due:
-                    if await self._ledger_shows_unsent(client_id):
+                    if await self._unsent_order_blocks_wallet(client_id):
                         self._schedule_wallet_safety_page(WalletSafetyIssue(client_id, unsent=True))
                     else:
                         self._unsent_closure_failing_since.pop(client_id, None)
         except Exception as exc:
             logger.warning("Cannot confirm the unsent Kraken orders {}: {!r}", due, exc)
 
-    async def _ledger_shows_unsent(self, client_id: str) -> bool:
-        """Read without the wallet fence whether an order is reserved and was never sent."""
+    async def _unsent_order_blocks_wallet(self, client_id: str) -> bool:
+        """Read without the wallet fence whether an unsent order still has an open reservation."""
         repository = self._require_sqlalchemy_repository()
         async with repository.session() as session:
             store = LiveWalletStore(session, str(UUID(self.wallet_public_id)))
-            return await store.never_sent(client_id)
+            return await store.never_sent(client_id) and not await store.has_closed_fact(client_id)
 
     async def _aged_dispatched_commands(self) -> list[TradeCommandRow]:
         """Read the unresolved orders that left the outbox too long ago to be on their way."""

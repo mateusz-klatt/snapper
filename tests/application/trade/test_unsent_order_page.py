@@ -237,6 +237,27 @@ async def test_order_that_the_step_no_longer_handles_is_forgotten(sweep: _Sweep,
     assert sweep.timed() == {request.client_order_id}
 
 
+async def test_order_that_its_frame_holds_is_not_paged(sweep: _Sweep) -> None:
+    """An order that a frame may be sending is not called unsent.
+
+    Given: An order whose closure failed once.
+    When: More than 10 minutes later its frame holds it, while the unsent orders can't be listed.
+    Then: The order is paged only after the frame has let go of it.
+    """
+    request = await sweep.dispatched()
+    pending = sweep.outage.executor.pending_orders
+    frame = PendingOrderState(request=await sweep.outage.frame(request))
+    sweep.fail_closures(sweep.monkeypatch, OSError("db"))
+    assert await sweep.run() == []
+    with sweep.monkeypatch.context() as held:
+        sweep.fail_query(held)
+        held.setitem(pending, request.client_order_id, frame)
+        assert await sweep.run(_TEN_MINUTES_S + 1) == []
+    assert sweep.timed() == {request.client_order_id}
+
+    assert await sweep.run(60) == [request.client_order_id]
+
+
 async def test_unreadable_ledger_pages_nobody_and_keeps_the_time(sweep: _Sweep) -> None:
     """Without a look at the ledger nobody can say that the order was never sent.
 
@@ -269,11 +290,15 @@ async def test_executor_without_its_credential_pages_the_blocked_order(sweep: _S
     assert await sweep.run(_TEN_MINUTES_S + 1) == [request.client_order_id]
 
 
-async def test_order_whose_share_is_free_is_not_paged(sweep: _Sweep) -> None:
+@pytest.mark.parametrize("closures_fail_later", [False, True])
+async def test_order_whose_share_is_free_is_not_paged(
+    sweep: _Sweep, closures_fail_later: bool
+) -> None:
     """Only a blocked share of the wallet is the subject of this page.
 
     Given: An unsent order whose reservation closes, but whose rejection is never published.
-    When: Passes run for more than 10 minutes while the order stays unresolved.
+    When: Passes run for more than 10 minutes while the order stays unresolved. The later
+        closures answer again, or all of them fail.
     Then: Nobody is paged, because the order no longer uses room in the wallet.
     """
     request = await sweep.dispatched()
@@ -281,6 +306,10 @@ async def test_order_whose_share_is_free_is_not_paged(sweep: _Sweep) -> None:
     sweep.monkeypatch.setattr(executor, "_publish_order_status", AsyncMock(return_value=False))
 
     assert await sweep.run() == []
+    if closures_fail_later:
+        sweep.fail_closures(sweep.monkeypatch, OSError("db"))
+    assert await sweep.run(60) == []
+    assert sweep.timed() == ({request.client_order_id} if closures_fail_later else set())
     assert await sweep.run(_TEN_MINUTES_S + 1) == []
     assert sweep.timed() == set()
     assert await sweep.outage.case.facts(request.client_order_id) == {"closed"}
