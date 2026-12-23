@@ -36,6 +36,7 @@ from loguru import logger
 from snapper.application.backtest.batch_processor import process_time_batch
 from snapper.application.backtest.cancel import CancelProbe
 from snapper.application.backtest.config import BacktestConfig
+from snapper.application.backtest.config import resolve_strategy_outputs
 from snapper.application.backtest.drain import DrainCoordinator
 from snapper.application.backtest.endpoints import allocate_replay_endpoints
 from snapper.application.backtest.market import load_market
@@ -199,15 +200,11 @@ class ZmqReplayEngine:
                 for instr in instruments
             )
 
-            all_instruments: list[str] = []
-            for instruments in config.instruments.values():
-                all_instruments.extend(instruments)
-
             strategy_config = StrategyConfig(
                 name=f"bt_{run_public_id[:8]}",
                 strategy_class=config.strategy_class,
                 inputs=sorted(expected_topics),
-                outputs=all_instruments,
+                outputs=resolve_strategy_outputs(config),
                 exchange=cast(Any, "paper"),
                 params=strategy_only_params(config.strategy_params),
             )

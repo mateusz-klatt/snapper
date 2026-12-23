@@ -123,7 +123,8 @@ own parameters.
 {
   "_backtest": {
     "fill_delay_bars": 1,
-    "accrue_funding": false
+    "accrue_funding": false,
+    "allow_short": false
   }
 }
 ```
@@ -145,16 +146,30 @@ own parameters.
   boundaries it uses the most recent known mark. The final equity sample
   settles funding through the last observed bar, bounded by the run end.
   The closed trade's PnL includes the funding accrued while it was held.
+- `allow_short` defaults to `false`. When `true`, a SELL signal from flat
+  opens a 1x-collateralized short position sized against unencumbered
+  capital (`cash - 2 * marked_short_exposure`) so short-sale proceeds
+  never compound into leverage. Positive-strength signals from the
+  opposite side close an open position without flipping in one fill.
+- In cross-asset runs where `target_execution_exchange` is set and maps
+  to a non-empty list in `instruments`, `DirectDbEngine` and
+  `ZmqReplayEngine` populate `StrategyConfig.outputs` with only those
+  target-venue symbols so observation-only feeds do not collide with
+  output validation or single-output strategy constructors.
 
 ### Position sizing and trade returns
 
 The `market` model adjusts the execution price by `slippage_bps` and
 charges `commission_bps` on each executed fill's notional. A BUY invests
-a fraction of available cash, including its commission. A SELL closes
-the long position. A zero-strength signal from either side closes the
-existing position and is a no-op when flat. Positive BUY signals can
-add to a position, and each leg of a multi-leg signal executes
-independently.
+a fraction of available cash, including its commission. By default a SELL
+closes the long position and is dropped when flat; with
+`_backtest.allow_short` set to `true`, a SELL from flat opens a short
+sized from unencumbered 1x capital (and a BUY closes an open short). A
+zero-strength signal from either side closes the existing position and is
+a no-op when flat. Positive BUY signals can add to a long position,
+positive SELL signals can add to a short position up to 1x unencumbered
+capital when shorting is enabled, and each leg of a multi-leg signal
+executes independently.
 
 The close trade records realized PnL after entry and exit commissions.
 Win rate, profit factor, average trade PnL, expectancy, and total realized
